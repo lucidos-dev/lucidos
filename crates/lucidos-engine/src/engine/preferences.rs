@@ -43,7 +43,7 @@ impl LucidosEngine {
             if value == "another-host" {
                 crate::engine::git_ops::probe_origin_landing_queue(self.repo_root()).await?;
             }
-            Some(self.landing_setting_gate.lock().await)
+            self.lock_landing_setting_gate().await
         } else {
             None
         };
@@ -105,7 +105,7 @@ impl LucidosEngine {
         actor: Option<MessageOrigin>,
     ) -> Result<bool, String> {
         let _landing_gate = if key == prefs::LANDING_SETTING.key() {
-            Some(self.landing_setting_gate.lock().await)
+            self.lock_landing_setting_gate().await
         } else {
             None
         };
@@ -262,34 +262,6 @@ mod tests {
             .apply_preference_reset(prefs::TIMEZONE.key(), None)
             .await
             .unwrap());
-        drop(engine);
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_landing_setting_reset_waits_for_the_landing_gate() {
-        let (pool, db_name) = setup_test_db().await;
-        pool.close().await;
-        let (engine, _workspace) = boot_mock_engine(&db_name).await;
-        let key = prefs::LANDING_SETTING.key();
-        PreferenceStore::set(&engine.pool, &engine.event_bus, key, "another-host", None)
-            .await
-            .unwrap();
-
-        let gate = engine.landing_setting_gate.lock().await;
-        let reset = tokio::spawn({
-            let engine = engine.clone();
-            async move { engine.apply_preference_reset(key, None).await }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(
-            !reset.is_finished(),
-            "the reset ran past a held landing gate"
-        );
-        let stored = PreferenceStore::get_all(&engine.pool).await.unwrap();
-        assert_eq!(stored.get(key).map(String::as_str), Some("another-host"));
-        drop(gate);
-        assert!(reset.await.unwrap().unwrap());
         drop(engine);
         teardown_test_db(&db_name).await;
     }

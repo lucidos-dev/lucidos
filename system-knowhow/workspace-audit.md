@@ -25,7 +25,7 @@ report. Each section carries its own scan, checks and fixes.
 | `plugins` | `system-knowhow/workspace-audit/plugins` | the `engine` requirement |
 | `mcp-servers` | `system-knowhow/workspace-audit/mcp-servers` | MCP server launch lines: unapproved, or not statically safe |
 | `artifacts` | `system-knowhow/workspace-audit/artifacts` | structural rules only |
-| `cross-cutting` | `system-knowhow/workspace-audit/cross-cutting` | credentials in code, broken references, removed flags and fields |
+| `cross-cutting` | `system-knowhow/workspace-audit/cross-cutting` | credentials, raw lookups, broken refs, removed flags/fields |
 | `prompt-footprint` | `system-knowhow/workspace-audit/prompt-footprint` | the *workspace prompt footprint*: sections over their ceilings, clipped descriptions, unused items |
 
 Load a section with `load_knowhow` and its id. A section split into parts lists

@@ -1,4 +1,5 @@
-import { connectionStatus, databaseReachable, dismissToast, removeToast, showToast, workspaceName, workspacePath, engineStartedAt, lucidosRelease, lucidosReleaseDirty, engineVersion, latestEngineVersion, latestTauriAppVersion, enginePackaged, llmConfigured, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded, configuredProviders, updateAvailable, focusedThreadId, threadMap, engineRestarting, threadsLoaded, threadListFetched, restartRequired, engineVersionReady, TOAST_AUTO_DISMISS_MS, THREAD_EVENTS_FETCH_CONCURRENCY } from '../store';
+import { connectionStatus, databaseReachable, dismissToast, removeToast, showToast, workspaceName, workspacePath, engineStartedAt, lucidosRelease, lucidosReleaseDirty, engineVersion, latestEngineVersion, latestTauriAppVersion, enginePackaged, llmConfigured, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded, configuredProviders, updateAvailable, focusedThreadId, threadMap, engineRestarting, threadsLoaded, threadListFetched, restartRequired, engineVersionReady, TOAST_AUTO_DISMISS_MS, THREAD_EVENTS_FETCH_CONCURRENCY, RESTART_PROBE_INTERVAL_MS } from '../store';
+import { effect } from '@preact/signals';
 import { checkHealth } from '../../api/client';
 import type { HealthInfo } from '../../api/client';
 import type { ConnectionStatus } from '../types';
@@ -23,6 +24,7 @@ import { isNewerBuildId } from '../../utils/version';
 import { syncClientUpdateFromBuild } from './client-update';
 import { gatewayPickerHref } from '../../utils/basePath';
 import { postClientLog } from '../../utils/clientLog';
+import { errorDetail } from '../../utils/errorDetail';
 import { watchPageAway } from '../../utils/pageVisit';
 
 let hasEverConnected = false;
@@ -234,6 +236,29 @@ export function syncDatabaseReachability(health: HealthInfo): void {
 function retireDatabaseClaim(): void {
   removeToast(DATABASE_UNREACHABLE_TOAST_KEY);
   databaseReachable.value = true;
+}
+
+export function startRestartProbe(): () => void {
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const stopTimer = () => {
+    if (timer !== null) clearInterval(timer);
+    timer = null;
+  };
+  const stopWatching = effect(() => {
+    if (!engineRestarting.value) {
+      stopTimer();
+      return;
+    }
+    timer ??= setInterval(() => {
+      checkConnection().catch((e: unknown) => {
+        postClientLog('connection', 'restart probe failed', { error: errorDetail(e) });
+      });
+    }, RESTART_PROBE_INTERVAL_MS);
+  });
+  return () => {
+    stopWatching();
+    stopTimer();
+  };
 }
 
 let connectionCheckInFlight: Promise<boolean> | null = null;

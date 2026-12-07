@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use super::git_ops::{find_worktree_for_branch, short_thread_id, worktrees_dir, WorktreeLookup};
+pub use super::git_ops::{deterministic_worktree_path, lookup_session_branch_for_thread};
+use super::git_ops::{find_worktree_for_branch, WorktreeLookup};
 
 /// INVARIANT: Keeps a session-id lookup (bound to `thread_id = $1`) to events after the
 /// thread's newest `SessionEnded { StaleResume }`. That event proves every
@@ -11,10 +12,6 @@ pub const AFTER_LAST_STALE_RESUME_SQL: &str = "sequence > COALESCE(( \
      SELECT MAX(sequence) FROM events \
      WHERE thread_id = $1 AND event_type = 'SessionEnded' \
        AND payload->>'reason' = 'stale_resume'), 0)";
-
-pub fn deterministic_worktree_path(workspace_path: &Path, thread_id: uuid::Uuid) -> PathBuf {
-    worktrees_dir(workspace_path).join(format!("thread-{}", short_thread_id(thread_id)))
-}
 
 pub async fn lookup_latest_worktree_path(
     pool: &sqlx::PgPool,
@@ -88,31 +85,6 @@ pub async fn resolve_worktree_path(
         path.display()
     );
     path
-}
-
-pub async fn lookup_session_branch_for_thread(
-    pool: &sqlx::PgPool,
-    thread_id: uuid::Uuid,
-) -> Option<String> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT payload->>'branch' FROM events \
-         WHERE thread_id = $1 AND event_type = 'SessionStarted' \
-           AND payload->>'branch' IS NOT NULL AND payload->>'branch' != '' \
-         ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(thread_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        log_legacy!(
-            "[AgentSession] Failed to look up session branch for {}: {}",
-            thread_id,
-            e
-        );
-        e
-    })
-    .ok()
-    .flatten()
 }
 
 pub async fn latest_originating_event_id(

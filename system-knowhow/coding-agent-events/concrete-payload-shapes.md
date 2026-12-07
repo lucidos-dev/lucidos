@@ -24,20 +24,21 @@ One part of `system-knowhow/coding-agent-events`, which lists every part.
 - `{ "kind": "Selected", "option_id": "..." }`
 - `{ "kind": "FreeText", "text": "...", "image_hashes": [...]? }`
 - `{ "kind": "MultiSelected", "option_ids": [...], "text": "..."?, "image_hashes": [...]? }`
-- `{ "kind": "Canceled" }`: the user closed the question without picking
+- `{ "kind": "Canceled" }`: the user dismissed the question or the engine retired it
 - `{ "kind": "Superseded" }`: a follow-up arrived that could not be the answer, so it replaced the question
 
-**A quiet pick ends the turn.** `quiet: true` on the event means the pick was only *quiet options*, with nothing typed. The engine derives it from the asked options, never from the client. A card whose every option is quiet is refused before it is written.
+**A quiet pick ends the turn.** `quiet: true` on the event means the pick was only *quiet options*, with nothing typed. The engine derives it from the asked options, never from the client. A card whose every option is quiet is refused before it is written. So is a quiet option without a non-empty *quiet reply*.
 
 A batch of several questions carries no quiet option, and a chat card with deliveries held behind it wakes the agent anyway. Otherwise a quiet pick emits no resume marker and no `ContinuationRequested`, and the projection settles the thread to `idle` instead of `running`. A live agent stops. The Claude Code hook returns `continue: false`, and the Lucidos Agent's loop ends without another model call. The tool result tells Codex or Pi to end its turn.
 
-The turn ends on the picked options' *quiet replies* (in option order, one per paragraph) when they have any: the engine emits them as the final reply, read from the stored `UserQuestionAsked`, never from the answer request. With no reply the turn ends empty, as before. A coding agent whose process has died shows no reply, because that leg opens no turn to carry it.
+The turn ends on the picked options' *quiet replies*, in option order, one per paragraph. The engine emits them as the final reply, read from the stored `UserQuestionAsked`, never from the answer request. A coding agent whose process has died shows no reply, because that leg opens no turn to carry it.
 
 **A typed answer can carry images.** `image_hashes` names the blobs the user attached, and `text` may then be empty. A coding agent reads one line per image in its answer, naming the blob's absolute path under `data/blobs/`, and opens it itself. The Lucidos Agent receives the images as image blocks after its question tool's result. An answer naming a blob the workspace never received is refused with a 409.
 
 **Why `Superseded` exists.** The coding agent is parked *inside* the call that asked, and only an answer makes that call return. So a follow-up that cannot be routed as the answer must resolve the question anyway. That releases the agent, which reaches a turn boundary and reads the follow-up. Left open, the thread deadlocked: the follow-up's own `CodingAgentPromptSent` killed the card's buttons and the typed-answer route.
 
 Coding-agent lane only. Any message landing on a question the agent already overtook still supersedes it. So does an engine re-entry when no agent session is live.
+A follow-up also supersedes questions that land after routing but before `CodingAgentPromptSent`. The engine records those answers and the prompt in one transaction.
 
 Two agent-driven shapes no longer supersede a question the user can still answer. A child-completion wake or an event-wait delivery waits in the agent's input queue (ADR 0255). An agent-sent message, such as a parent's follow-up, becomes a *held message* (ADR 0256). The tool result tells the agent its question was replaced, and that the replacement arrives as its next input.
 
@@ -48,6 +49,8 @@ The card reads "Replaced by your next message", never "Canceled". Like `Canceled
 **An engine restart alone does NOT orphan a pending question.** A thread whose newest event is an unanswered `UserQuestionAsked` is a *preserved checkpoint*. Every teardown and recovery path consults one shared predicate (`agent_recovery::thread_has_unanswered_question`) and leaves it alone. That means no boundary `ResponseAborted`, no synthetic `CodingAgentIdled`, no Continue button, and no graceful interrupt to the subprocess. Claude Code's Esc would cancel the pending `AskUserQuestion` and make the agent race past it.
 
 The card stays answerable across the restart, and answering resumes the thread through `ContinuationRequested` then `--resume`. If anything in `ThreadEvent::QUESTION_OVERTAKEN_EVENT_TYPES`, or the question's own `CodingAgentToolResult`, lands after the question, the card is dead. The thread then recovers as an ordinary interrupted turn (abort plus Continue).
+
+**Watchdog recovery cancels the dead session's unanswered questions.** The engine writes `Canceled` for queued and posted agent cards before `ContinuationRequested`. The cancellation grants nothing and does not start another turn on its own. Engine-raised cards remain open.
 
 **Answering a question the subprocess is no longer waiting for.** An answer normally travels *in band*: the engine wakes the blocked PreToolUse hook (Claude Code) or MCP call (Codex), and the answer returns as that tool's result. If the subprocess was torn down while the card was on screen, there is no blocked call to wake. The answer then emits `ContinuationRequested { reason: "answered_after_idle" }`, and the resume message carries the answer itself. `agent_recovery::continue_input_for_reason` builds it over `agent_question::answered_question_recap`: the question text, the answer, and whether the user picked an option or typed a reply.
 

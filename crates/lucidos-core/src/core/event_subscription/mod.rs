@@ -363,6 +363,15 @@ async fn recent_matchable_payloads(pool: &sqlx::PgPool, event_type: &str) -> Vec
         .collect()
 }
 
+const KNOWN_OMITTED_PAYLOAD_FIELDS: &[(&str, &str)] =
+    &[("CodingAgentPermissionRequest", "auto_resolved")];
+
+fn is_known_omitted_payload_field(event_type: &str, path: &str) -> bool {
+    KNOWN_OMITTED_PAYLOAD_FIELDS
+        .iter()
+        .any(|(et, field)| *et == event_type && *field == path)
+}
+
 pub async fn uncorroborated_path_warnings(
     pool: &sqlx::PgPool,
     event_type: &str,
@@ -381,10 +390,28 @@ pub async fn uncorroborated_path_warnings(
     }
     let unresolved: Vec<&String> = paths
         .iter()
-        .filter(|path| !samples.iter().any(|s| condition::resolves(s, path)))
+        .filter(|path| {
+            if is_known_omitted_payload_field(event_type, path)
+                && condition::path_accepts_absent(condition, path)
+            {
+                return false;
+            }
+            !samples.iter().any(|s| condition::resolves(s, path))
+        })
         .collect();
+    if unresolved.is_empty() {
+        return Vec::new();
+    }
 
     let inspected = samples.len();
+    let matches_any_sample = samples
+        .iter()
+        .any(|s| condition::evaluate(Some(condition), s));
+    let consequence = if matches_any_sample {
+        "so this filter may not narrow matches as intended"
+    } else {
+        "so this subscription may never match"
+    };
     let mut warnings: Vec<String> = unresolved
         .iter()
         .take(MAX_PATH_WARNINGS)
@@ -404,8 +431,7 @@ pub async fn uncorroborated_path_warnings(
             };
             format!(
                 "condition for '{event_type}': '{path}' resolves in none of \
-                 {inspected} sampled {event_type} payload(s), so this subscription \
-                 may never match. {advice}"
+                 {inspected} sampled {event_type} payload(s), {consequence}. {advice}"
             )
         })
         .collect();

@@ -13,6 +13,7 @@ import { installNoDrag } from './utils/noDrag';
 import { installNativeContextMenuPolicy } from './utils/nativeContextMenu';
 import { installNoKeyCodeText } from './utils/noKeyCodeText';
 import { installSegmentedControls } from '@lucidos/segmented-control';
+import { installSpinnerSync } from '@lucidos/spinner-sync';
 import { installStrayFileDropGuard } from './utils/strayFileDrop';
 import { publishScrollbarGutter } from './utils/scrollbarGutter';
 import { installSafeAreaFloor } from './utils/safeAreaFloor';
@@ -88,6 +89,7 @@ installNoDrag();
 installNativeContextMenuPolicy();
 installNoKeyCodeText();
 hmrTeardowns.push(installSegmentedControls());
+hmrTeardowns.push(installSpinnerSync());
 installStrayFileDropGuard();
 publishScrollbarGutter();
 

@@ -23,7 +23,7 @@ pub(super) fn exec_tools() -> Vec<ToolDefinition> {
             description: format!(
                 "Create and process data files. Write to data/artifacts/ with open(); changes commit atomically, so apps see the old files until then. Print freely; stdout is not file content. \
                 Hard {MAX_TIMEOUT_SECS}s ceiling: use run_python_background for slower work. \
-                A credential env var is set only when the code, or a workspace script it runs, names it: CRED_{{NAME}} (api_key, bearer, basic, secret), CRED_{{NAME}}_USERNAME and CRED_{{NAME}}_PASSWORD (password), a custom alias like GITHUB_TOKEN, and OAUTH_{{PROVIDER}}_ACCESS_TOKEN and OAUTH_{{PROVIDER}}_EMAIL (OAuth account, auto-refreshed). NAME is uppercased; hyphens, spaces and dots become _. A name built at run time needs a `# lucidos-credentials: CRED_A` comment. `lucidos credentials list` shows every name. Secret output is masked."
+                Reach a stored credential through `lucidos proxy --url <https-url>`. Gateway-managed engines also provide LUCIDOS_PROXY_URL for named proxy requests. `lucidos credentials list` shows each proxy route. General scripts receive no stored credentials or OAuth tokens; no approval enables injection. Mail uses the engine mailbox broker. Secret output is masked."
             ),
             parameters: json!({
                 "type": "object",

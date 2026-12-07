@@ -448,8 +448,8 @@ async fn workspace_activity_holds_coalesces_and_releases_on_one_tick() {
 #[test]
 fn automatic_paths_use_admission_and_explicit_api_bypasses_it() {
     let follow = include_str!("follow_main.rs");
-    let apply = include_str!("change_ops_emitters.rs");
-    let api = include_str!("../../../lucidos-agents-api/src/api/history.rs");
+    let apply = include_str!("../../../lucidos-landing/src/engine/change_ops_emitters.rs");
+    let api = include_str!("../../../lucidos-api-threads/src/api/history.rs");
     assert!(follow.contains("self.automatic_background_rebuild().await"));
     assert!(apply.contains("engine.automatic_background_rebuild().await.into()"));
     assert!(api.contains("RebuildMode::Join => state.engine.join_or_start_background_rebuild()"));

@@ -1,7 +1,7 @@
 ---
 name: Workspace audit: intents
 description: The intents audit section: frontmatter, knowhow ids that resolve, intents shadowed by a same-id knowhow doc, and user-facing tone.
-sources: ["system-knowhow/intent-registry.md", "crates/lucidos-agents-api/src/engine/chat/process/system_prompt.rs"]
+sources: ["system-knowhow/intent-registry.md", "crates/lucidos-chat/src/engine/chat/process/system_prompt.rs"]
 ---
 
 # Workspace audit section: intents
@@ -18,6 +18,8 @@ so it adds no row to the receipts.
 The registry implementation lives in `crates/lucidos-core/src/core/intents.rs`.
 
 ## Checks
+
+- **Raw credentials in general scripts.** An intent directing a script or chat command to read stored `CRED_*`, `OAUTH_*` or credential aliases is **broken**. Use the HTTP proxy or engine mailbox broker. App/provider token approvals and approved engine proxy handshakes are separate boundaries; neither enables general raw execution. See `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
 
 Version-build readings in the turn tail describe runtime state, not available intents.
 Use `system-knowhow/glossary/core-terms-15.md` § Build deferral when checking an intent that promises a new version.

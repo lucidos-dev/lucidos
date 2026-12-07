@@ -774,7 +774,9 @@ fn assert_palette_holds(palette: &[(&str, String)], context: &str) {
     let fills = [
         "--protected-bg",
         "--protected-surface",
+        "--protected-inset",
         "--protected-raised",
+        "--protected-picked",
     ]
     .map(get);
     for text in [
@@ -835,6 +837,26 @@ fn every_built_in_theme_gets_a_palette_that_holds() {
             );
         }
     }
+}
+
+#[test]
+fn light_protected_picked_tints_inset_softly_and_dark_stays_on_raised() {
+    let pick = |palette: &[(&str, String)]| {
+        palette
+            .iter()
+            .find(|(n, _)| *n == "--protected-picked")
+            .unwrap()
+            .1
+            .clone()
+    };
+
+    assert_eq!(pick(&palette_of(&[], ThemeMode::Light)), "#e8eff8");
+    assert_eq!(pick(&palette_of(&[], ThemeMode::Dark)), "#1e3e67");
+
+    let mono = BUILT_INS.iter().find(|t| t.id == "mono").unwrap();
+    let mono_light = resolve_theme_tokens(&mono.definition, ThemeMode::Light, None);
+    let mono_palette = protected_palette(&mono_light, ThemeMode::Light);
+    assert_eq!(pick(&mono_palette), "#ebebeb");
 }
 
 #[test]

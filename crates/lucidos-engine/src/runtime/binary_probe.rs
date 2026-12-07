@@ -56,7 +56,8 @@ pub fn detect_cli_binary(
     }
 }
 
-pub async fn detect_cli_binary_with_version(
+#[cfg(test)]
+async fn detect_cli_binary_with_version(
     agent_label: &str,
     binary_label: &str,
     resolved_default: std::ffi::OsString,
@@ -74,6 +75,7 @@ pub async fn detect_cli_binary_with_version(
     .await
 }
 
+#[cfg(test)]
 async fn detect_cli_binary_within(
     agent_label: &str,
     binary_label: &str,
@@ -89,6 +91,7 @@ async fn detect_cli_binary_within(
     status
 }
 
+#[cfg(test)]
 fn version_probe_target(status: &AgentBinaryStatus) -> Option<&str> {
     if !status.valid {
         return None;
@@ -120,7 +123,8 @@ const VERSION_PROBE_LOG_EXCERPT: usize = 200;
 /// binary runs, which `AgentBinaryStatus` reports in full either way, and the
 /// version is additive. Reporting "unknown" or a placeholder version instead
 /// would be exactly the silent default the no-silent-defaults rule bans.
-pub async fn probe_agent_version(
+#[cfg(test)]
+async fn probe_agent_version(
     label: &str,
     binary: &std::path::Path,
     timeout: std::time::Duration,
@@ -132,6 +136,72 @@ pub async fn probe_agent_version(
         &mut tokio::process::Command::new(binary),
     )
     .await
+}
+
+/// INVARIANT: Version probes execute installed programs without inheriting
+/// engine credentials and under the same OS boundary as agent sessions.
+pub async fn probe_agent_version_in(
+    label: &str,
+    binary: &std::path::Path,
+    timeout: std::time::Duration,
+    sandbox: &super::agent_sandbox::Sandbox,
+) -> Option<String> {
+    let mut cmd = match sandbox.command(binary) {
+        Ok(cmd) => cmd,
+        Err(error) => {
+            crate::log_legacy!("[AgentBinary] {label}: cannot prepare a version probe: {error}");
+            return None;
+        }
+    };
+    cmd.env_clear();
+    for key in ["HOME", "PATH"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    if sandbox.is_active() {
+        cmd.env(super::agent_sandbox::SANDBOXED_ENV, "1");
+    }
+    probe_agent_version_command(label, binary, timeout, &mut cmd).await
+}
+
+impl crate::engine::LucidosEngine {
+    pub async fn probe_coding_agent_version(
+        &self,
+        label: &str,
+        path: &std::path::Path,
+    ) -> Option<String> {
+        let sandbox = match super::agent_sandbox::Sandbox::resolve_for_probe(
+            self.pool(),
+            self.workspace_path(),
+        )
+        .await
+        {
+            Ok(sandbox) => sandbox,
+            Err(error) => {
+                crate::log_legacy!("[AgentBinary] {label}: cannot probe the version: {error}");
+                return None;
+            }
+        };
+        probe_agent_version_in(label, path, VERSION_PROBE_TIMEOUT, &sandbox).await
+    }
+
+    pub async fn detect_coding_agent_binary(
+        &self,
+        driver: &dyn super::agent_driver::CodingAgentDriver,
+        override_path: Option<&str>,
+        probe_override: bool,
+    ) -> AgentBinaryStatus {
+        let mut status = driver.detect_binary(override_path).await;
+        if status.valid && status.version.is_none() && (probe_override || override_path.is_none()) {
+            if let Some(path) = &status.path {
+                status.version = self
+                    .probe_coding_agent_version(driver.display_name(), std::path::Path::new(path))
+                    .await;
+            }
+        }
+        status
+    }
 }
 
 pub async fn probe_agent_version_command(
@@ -486,5 +556,26 @@ mod tests {
             "the spawn-failure message naming the preference must survive"
         );
         assert_eq!(status.version, None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod guard_tests {
+    use super::*;
+    use crate::runtime::{agent_sandbox::Sandbox, stub_executable::write_stub_executable};
+
+    #[tokio::test]
+    async fn a_version_probe_gets_the_cli_environment_without_engine_variables() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("version");
+        write_stub_executable(
+            &executable,
+            "#!/bin/sh\n[ -z \"${CARGO_MANIFEST_DIR+x}\" ] || exit 1\necho 1.2.3\n",
+        );
+        let sandbox = Sandbox::unsandboxed();
+        assert_eq!(
+            probe_agent_version_in("example", &executable, VERSION_PROBE_TIMEOUT, &sandbox).await,
+            Some("1.2.3".into()),
+        );
     }
 }

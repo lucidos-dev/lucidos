@@ -317,7 +317,7 @@ const TREE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub async fn wait_until_tree_ready(pool: &PgPool) -> bool {
     let deadline = Instant::now() + TREE_READY_TIMEOUT;
     loop {
-        if lucidos_engine::engine::summary_tree::tree_ready(pool).await {
+        if lucidos_memory::engine::summary_tree::tree_ready(pool).await {
             return true;
         }
         if Instant::now() >= deadline {
@@ -330,7 +330,7 @@ pub async fn wait_until_tree_ready(pool: &PgPool) -> bool {
 pub async fn wait_until_compacted(pool: &PgPool) -> Fallible<bool> {
     let deadline = Instant::now() + COMPACTION_TIMEOUT;
     loop {
-        if lucidos_engine::engine::summary_tree::caught_up(pool).await? {
+        if lucidos_memory::engine::summary_tree::caught_up(pool).await? {
             return Ok(true);
         }
         if Instant::now() >= deadline {
@@ -1270,7 +1270,7 @@ mod tests {
     fn the_refusal_prefix_is_the_text_the_engine_writes() {
         let run = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../lucidos-agents-api/src/engine/agentic_loop/run.rs"
+            "/../lucidos-agent-loop/src/engine/agentic_loop/run.rs"
         ));
         let failure = r#""Model returned no response ({}).""#;
         let diagnostic = r#""stop_reason: {}, output_tokens: {}"#;

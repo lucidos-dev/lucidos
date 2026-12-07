@@ -88,7 +88,7 @@ export interface EnvVarsListResponse {
 
 export interface AgentBinaryStatus {
   path: string | null;
-  source: 'override' | 'detected' | 'path' | 'not-found';
+  source: 'managed' | 'override' | 'detected' | 'path' | 'not-found';
   valid: boolean;
   error?: string;
   version?: string;

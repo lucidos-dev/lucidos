@@ -65,6 +65,9 @@ const TURN_PROGRESSION_EVENT_TYPES_SQL: &str = "'SessionStarted','CodingAgentUse
 ///
 /// A branch is `running` iff its newest lifecycle event is a `SessionStarted`,
 /// or a turn-progression event landed after its newest turn-ended event.
+/// Both reduce to one question: is the thread's newest lifecycle or progression
+/// event a progression event? `SessionStarted` is both, so one backward walk of
+/// `idx_events_thread_seq` per thread answers it.
 /// A *cache keep-alive* the stop cut off is `idle`: it had no work to resume.
 /// Everything else is `idle`. There is no third state: the caller computes
 /// `in_flight = !idle_branches.contains(branch)`, so a branch missing from both
@@ -72,16 +75,7 @@ const TURN_PROGRESSION_EVENT_TYPES_SQL: &str = "'SessionStarted','CodingAgentUse
 pub static BRANCH_CLASSIFICATION_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         format!(
-            "WITH last_lifecycle AS ( \
-            SELECT DISTINCT ON (thread_id) thread_id, event_type, sequence \
-            FROM events \
-            WHERE event_type IN ('SessionStarted',{turn_ended}) \
-              AND NOT (event_type = 'SessionEnded' \
-                       AND COALESCE(payload->>'reason','') IN ({mid_turn_ends})) \
-              AND thread_id IS NOT NULL \
-            ORDER BY thread_id, sequence DESC \
-         ), \
-         session_branches AS ( \
+            "WITH session_branches AS ( \
             SELECT DISTINCT ON (thread_id) thread_id, payload->>'branch' AS branch \
             FROM events \
             WHERE event_type = 'SessionStarted' AND thread_id IS NOT NULL \
@@ -92,22 +86,23 @@ pub static BRANCH_CLASSIFICATION_SQL: std::sync::LazyLock<String> =
                 CASE WHEN EXISTS (SELECT 1 FROM snapshot_restore_boundary WHERE singleton) \
                        AND NOT ({fresh_request}) THEN 'idle' \
                      WHEN COALESCE(ts.keep_alive_turn, FALSE) THEN 'idle' \
-                     WHEN ll.event_type = 'SessionStarted' \
-                       OR EXISTS ( \
-                           SELECT 1 FROM events e3 \
-                           WHERE e3.thread_id = ll.thread_id \
-                             AND e3.sequence > ll.sequence \
-                             AND e3.event_type IN ({progression}) \
-                       ) \
-                     THEN 'running' ELSE 'idle' END AS status \
-         FROM last_lifecycle ll \
-         JOIN session_branches sb ON sb.thread_id = ll.thread_id \
-         LEFT JOIN thread_summaries ts ON ts.thread_id = ll.thread_id",
+                     WHEN newest.event_type IN ({progression}) THEN 'running' \
+                     ELSE 'idle' END AS status \
+         FROM session_branches sb \
+         CROSS JOIN LATERAL ( \
+            SELECT event_type FROM events \
+            WHERE thread_id = sb.thread_id \
+              AND event_type IN ({progression},{turn_ended}) \
+              AND NOT (event_type = 'SessionEnded' \
+                       AND COALESCE(payload->>'reason','') IN ({mid_turn_ends})) \
+            ORDER BY sequence DESC LIMIT 1 \
+         ) newest \
+         LEFT JOIN thread_summaries ts ON ts.thread_id = sb.thread_id",
             turn_ended = TURN_ENDED_EVENT_TYPES_SQL,
             mid_turn_ends = SESSION_ENDED_MID_TURN_REASONS_SQL,
             progression = TURN_PROGRESSION_EVENT_TYPES_SQL,
             fresh_request = restore_request_after_sql(
-                "ll.thread_id::text",
+                "sb.thread_id::text",
                 "(SELECT event_sequence FROM snapshot_restore_boundary WHERE singleton)",
                 &format!("'{AUTO_RESUME_AFTER_SWITCH_REASON}'")
             ),

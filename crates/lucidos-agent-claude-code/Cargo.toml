@@ -13,6 +13,7 @@ lucidos-build-slot = { path = "../lucidos-build-slot" }
 lucidos-core = { path = "../lucidos-core" }
 lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
 lucidos-engine = { path = "../lucidos-engine" }
+lucidos-home = { path = "../lucidos-home" }
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -20,6 +21,7 @@ futures = "0.3"
 pulldown-cmark = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json"] }
 tempfile = "3"

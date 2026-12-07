@@ -75,7 +75,7 @@ The shared policy is defined in `crates/lucidos-core/src/core/agent_sandbox.rs`.
 | The socket named by `LUCIDOS_DATABASE_URL` | connectable for gateway-managed bundled databases after disk and effective password checks; its folder stays hidden |
 | Paths listed in Settings → Permissions → Private paths | hidden for newly started processes |
 | Each gateway's data dir | hidden, except its `workspaces/` folder |
-| `~/.lucidos/pi/` | read-only: agents can read and execute the managed pi |
+| `~/.lucidos/claude-code/`, `~/.lucidos/codex/`, `~/.lucidos/pi/` | read-only: agents can read and execute the managed binaries |
 | `~/.lucidos/pi/profiles/` | hidden, except a Pi session's own profile, which it can read but not write |
 | A workspace's `.lucidos/` | read-only |
 | A workspace's `.lucidos/worktrees`, `pi-sessions`, `runtime`, `tmp`, `exhaust` and `staging` | writable |

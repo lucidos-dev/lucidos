@@ -22,8 +22,11 @@ test('Pi Settings shows the pin, a failed download and an unmanaged override', a
     await navigateToApp(page);
     await openSettingsView(page, 'coding-agents');
     const row = piRow(page);
+    const binaries = page.locator('.settings-section').filter({
+      has: page.getByRole('button', { name: 'About Binaries', exact: true }),
+    });
     for (const name of ['Claude Code', 'Codex', 'Pi']) {
-      await expect(page.locator('.list-row .title:visible').filter({ hasText: new RegExp(`^${name}$`) })).toBeVisible();
+      await expect(binaries.getByText(name, { exact: true })).toBeVisible();
     }
     await expect(row.getByRole('status')).toHaveText(
       `Not installed · v${pinned_version} · ${Math.round(archive_size_bytes / 1_000_000)} MB · ${source_host}`,

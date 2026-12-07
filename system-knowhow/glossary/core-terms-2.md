@@ -166,11 +166,11 @@ See also: *Model registry*, *Provider*.
 A secret Lucidos stores on the user's behalf: an API key, bearer token, username
 and password, mailbox password, a plain **secret**, or an OAuth client
 registration. Listed under **Settings → Accounts → Credentials**, keyed by a
-**service name**. A subprocess gets it as `CRED_<NAME>`, plus an optional
-custom env var name as an extra alias. It does so only when its text names
-one of them, a *secret mention*. The proxy auth pipeline
-(`data/config/apis.json`) also resolves it to sign outbound requests. Distinct
-from a non-secret *environment variable*.
+**service name**. Subprocesses reach it through the engine *proxy*, which adds
+it to outbound requests so the value never enters them. Mail uses the *mail
+broker*. General scripts receive no stored credentials or OAuth tokens.
+Approved engine handshakes and MCP servers keep their configured secret
+mappings. Distinct from a non-secret *environment variable*.
 
 Every secret you enter lives here and nowhere else, mailbox passwords and MCP
 server env values included. A secret field may hold a *secret reference* to
@@ -184,8 +184,8 @@ unique, because `CRED_<NAME>` and `apis.json` resolve it. The two engine-owned
 types once used an `oauth:` / `email:` name prefix. The type carries that now,
 so the name is just the provider or the mailbox account.
 
-An OAuth Client is the one type NOT injected as `CRED_<NAME>`: only the OAuth
-flow reads it, from the database. A secret is never a *preference*.
+Only the OAuth flow reads an OAuth Client's secret, from the database.
+A secret is never a *preference*.
 
 **The `secret` type names no transport.** Every other type says how the value is
 sent (a key, a bearer token, basic auth, an app registration). A `secret` is a
@@ -193,5 +193,5 @@ shared secret something signs with, so it takes no base URL and no header. A
 *webhook* signing secret is one; generating it in **Settings > Webhooks** saves
 it here.
 See also: *connected account*, *environment variable*, *config*, *webhook*,
-*secret mention*, *secret reference*.
+*secret mention*, *secret reference*, *raw credential grant*, *mail broker*.
 

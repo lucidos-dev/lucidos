@@ -33,6 +33,9 @@ use crate::{
     auto_compact_trial, cc_settings, model_discovery, models, notes, repo_directory_grants,
 };
 
+// INVARIANT: Bump this when a release needs a new parser shape. Keep support for older shapes.
+pub const PROTOCOL_REVISION: u32 = 1;
+
 /// Concrete [`CodingAgentDriver`] for Claude Code.
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeDriver {
@@ -83,7 +86,7 @@ impl CodingAgentDriver for ClaudeCodeDriver {
             supports_plan_gate: true,
             supports_account_pin: true,
             supports_model_discovery: true,
-            supports_managed_install: false,
+            supports_managed_install: true,
             supports_mid_turn_queueing: true,
             permission_model: PermissionModel::HookAndFlags,
             skill_invocation: SkillInvocation::Slash,
@@ -134,17 +137,23 @@ impl CodingAgentDriver for ClaudeCodeDriver {
         self.runtime.spawn(args, cancel).await
     }
 
+    fn upstream_install_spec(
+        &self,
+    ) -> Option<&'static lucidos_engine::engine::managed_binary::UpstreamSpec> {
+        Some(&crate::managed::SPEC)
+    }
+
+    fn protocol_revision(&self) -> Option<u32> {
+        Some(PROTOCOL_REVISION)
+    }
+
     async fn is_binary_installed(&self, override_path: Option<&str>) -> bool {
         models::detect_claude_binary(override_path, crate::prefs::CODING_AGENT_CLAUDE_PATH.key())
             .valid
     }
 
     async fn detect_binary(&self, override_path: Option<&str>) -> AgentBinaryStatus {
-        models::detect_claude_binary_with_version(
-            override_path,
-            crate::prefs::CODING_AGENT_CLAUDE_PATH.key(),
-        )
-        .await
+        models::detect_claude_binary(override_path, crate::prefs::CODING_AGENT_CLAUDE_PATH.key())
     }
 
     fn profile_env(&self, args: &SpawnArgs<'_>) -> std::io::Result<Vec<(OsString, OsString)>> {

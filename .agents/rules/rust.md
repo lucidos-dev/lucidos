@@ -2,7 +2,13 @@
 paths:
   - "crates/lucidos-core/**/*.rs"
   - "crates/lucidos-engine/**/*.rs"
-  - "crates/lucidos-agents-api/**/*.rs"
+  - "crates/lucidos-api/**/*.rs"
+  - "crates/lucidos-api-proxy/**/*.rs"
+  - "crates/lucidos-api-threads/**/*.rs"
+  - "crates/lucidos-tools/**/*.rs"
+  - "crates/lucidos-chat/**/*.rs"
+  - "crates/lucidos-agent-session/**/*.rs"
+  - "crates/lucidos-agent-loop/**/*.rs"
   - "crates/lucidos-engine-bin/**/*.rs"
   - "crates/lucidos-engine-boot/**/*.rs"
   - "Cargo.toml"
@@ -92,7 +98,7 @@ Only conversational data goes through the HTTP API. DB access, vector search, em
 
 ## API URL Conventions
 
-**Every HTTP route lives under `/api/v1/`.** The engine mounts one router there (`create_router` in `crates/lucidos-agents-api/src/api/mod.rs`). Define a new route relative to the mount (`/threads/list`). The nest stamps the prefix once.
+**Every HTTP route lives under `/api/v1/`.** The engine mounts one router there (`create_router` in `crates/lucidos-api/src/api/mod.rs`). Define a new route relative to the mount (`/threads/list`). The nest stamps the prefix once.
 
 - Frontend callers build URLs from the single `API` const in `crates/lucidos-app/src/api/client.ts`.
 - SDK callers pass suffix-only paths (`request('/threads/list')`). `_fetch.ts` stamps the prefix. For a full URL (`EventSource`, `<script src>`, hrefs) use `apiUrl('/events')`.

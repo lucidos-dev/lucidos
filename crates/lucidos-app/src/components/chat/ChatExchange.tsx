@@ -266,8 +266,9 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const isInitiatorCollapsed = canCollapseInitiator
     && collapsedInitiators.value.has(`${threadId}:${exchange.userSeq}`);
   const changeId = exchangeChangeId(exchange, threadIsCC);
-  const isQueuedUserMessage = !!isQueued && isUserMessageBubble;
-  const panelHeld = isQueuedUserMessage && threadAwaitingAnswer ? {}
+  const isQueuedMessage = !!isQueued && isUserBubbleEvent(exchange.userEvent);
+  const isQueuedUserMessage = isQueuedMessage && isUserMessageBubble;
+  const panelHeld = isQueuedMessage && threadAwaitingAnswer ? {}
     : heldNote && !initiator.heldNoteInCard ? { note: heldNote } : undefined;
   const canTakeBack = !threadIsCC || (sessionCodingAgent && TAKE_BACK_STEERED[sessionCodingAgent]) || exchange.userEvent.queued_for_permission;
   const queuedMessageId = isQueuedUserMessage && canTakeBack ? exchange.userEvent._eventId : undefined;
@@ -315,13 +316,13 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
       )}
     </Disclosure>
   );
-  const readStatus = readMarker && !isQueuedUserMessage && (
+  const readStatus = readMarker && !isQueuedMessage && (
     <span class={`exchange-status-label exchange-status-${readMarker}`}>
       {readMarker === 'read' ? 'Read' : 'Sent'}
     </span>
   );
-  const initiatorStatus = isQueuedUserMessage || readStatus
-    ? <>{initiator.status}{isQueuedUserMessage && queuedStatus}{readStatus}</>
+  const initiatorStatus = isQueuedMessage || readStatus
+    ? <>{initiator.status}{isQueuedMessage && queuedStatus}{readStatus}</>
     : undefined;
   const isAbortPanel = exchange.userEvent.type === 'ResponseAborted';
   const isCancelPanel = exchange.userEvent.type === 'ResponseCanceled';
@@ -333,7 +334,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
     || exchange.userEvent.type === 'AgentSignInRequested';
   const isTurnlessPanel = isTurnlessBoundary(exchange.userEvent) && !isSignInPanel;
   const speechOnlyHasWords = !isSpeechOnly || canCollapse;
-  const showResponsePanel = status !== 'held' && (isResume || (!isChangePanel || isChangeContinuation) && (!isAbortPanel || isTerminatedContinuation) && (!isCancelPanel || isTerminatedContinuation) && !isTurnlessPanel && !isUnansweredDivider && !isEmptyContinued && !isQueuedUserMessage && !isLiveRow && speechOnlyHasWords && (hasResponse || hasEvents || showStatus));
+  const showResponsePanel = status !== 'held' && (isResume || (!isChangePanel || isChangeContinuation) && (!isAbortPanel || isTerminatedContinuation) && (!isCancelPanel || isTerminatedContinuation) && !isTurnlessPanel && !isUnansweredDivider && !isEmptyContinued && !isQueuedMessage && !isLiveRow && speechOnlyHasWords && (hasResponse || hasEvents || showStatus));
   const bodyTakesCards = showResponsePanel && canCollapse && !bodyFolded;
   const executor = describeExecutor(threadIsCC, sessionCodingAgent);
   const streamedReply = (

@@ -12,7 +12,7 @@ import {
 import { ensureHomeThread } from './db-helpers';
 
 
-const WIDTH_LADDER = [390, 340, 300, 270, 240];
+const WIDTH_LADDER = [390, 340, 300, 270, 240, 220, 200, 180];
 
 test.describe('the composer row folds its middle when it runs out of room', () => {
   test.beforeAll(async ({ browser }) => {
@@ -27,13 +27,13 @@ test.describe('the composer row folds its middle when it runs out of room', () =
     await page.close();
   });
 
-  test('folds the leading toggles before attach image, and still clears the draft', async ({ page }) => {
+  test('folds the leading toggles before attach image', async ({ page }) => {
     const restore = page.viewportSize();
     const home = ensureHomeThread();
     await navigateToApp(page);
     await page.evaluate((tid) => { location.hash = `#thread=${tid}`; }, home);
     const input = await waitForVisibleInput(page);
-    await input.fill('a draft the folded menu will clear');
+    await input.fill('a draft beside the folded row');
 
     const more = page.locator(COMPOSER_FOLD_TRIGGER);
     const attach = page.locator('.prompt-actions-row [data-role="attach-image"]:visible');
@@ -60,8 +60,7 @@ test.describe('the composer row folds its middle when it runs out of room', () =
     await expect(folded).toHaveAttribute('role', 'menuitem');
     await page.keyboard.press('Escape');
 
-    const clear = await composerControl(page, 'button.prompt-clear');
-    await clear.click();
+    await input.fill('');
     await expect.poll(() => input.inputValue()).toBe('');
 
     const startWidth = Math.max(restore?.width ?? 390, foldedAt);

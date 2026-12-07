@@ -169,7 +169,7 @@ pub async fn ask_side_question(
     let binary = crate::codex::resolve_codex_binary(
         home.as_deref(),
         args.binary_override.map(std::path::Path::new),
-    );
+    )?;
     let mut cmd = args.sandbox.command(&binary)?;
     cmd.arg("app-server")
         .current_dir(args.worktree_path)

@@ -366,9 +366,13 @@ pub trait AgentHost: Send + Sync {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+pub type RecordedProcessMessage = (Option<Uuid>, Option<PreEmittedOrigin>, String);
+
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct NoAgentHost {
     pub held_message_release_thread: Option<Uuid>,
+    pub process_message_tx: Option<tokio::sync::mpsc::UnboundedSender<RecordedProcessMessage>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -493,7 +497,7 @@ impl AgentHost for NoAgentHost {
     async fn process_message_with_steps(
         &self,
         _: &LucidosEngine,
-        _: &str,
+        user_message: &str,
         _: Option<&str>,
         _: Option<AppContext>,
         _: Option<String>,
@@ -503,7 +507,7 @@ impl AgentHost for NoAgentHost {
         _: Option<&str>,
         _: Option<bool>,
         _: Option<&str>,
-        _: Option<Uuid>,
+        thread_id: Option<Uuid>,
         _: Option<Uuid>,
         _: Option<&str>,
         _: Option<UrlContext>,
@@ -513,7 +517,7 @@ impl AgentHost for NoAgentHost {
         _: ActorMode,
         _: Option<&str>,
         _: Option<CodingAgent>,
-        _: Option<PreEmittedOrigin>,
+        pre_emitted_origin: Option<PreEmittedOrigin>,
         _: Option<&str>,
         _: Option<MessageOrigin>,
         _: Option<Uuid>,
@@ -521,6 +525,19 @@ impl AgentHost for NoAgentHost {
         _: Option<InputTurn>,
         _: Option<&crate::core::event_hooks::HookArgs>,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(tx) = &self.process_message_tx {
+            let _ = tx.send((thread_id, pre_emitted_origin, user_message.to_string()));
+            return Ok(ProcessResult {
+                response: String::new(),
+                steps: vec![],
+                images: vec![],
+                request_id: Uuid::new_v4(),
+                thread_id: thread_id.unwrap_or_else(Uuid::new_v4),
+                proposed_change: false,
+                auto_apply: false,
+                orphaned_injections: vec![],
+            });
+        }
         panic!("move this test to the agent crate");
     }
 

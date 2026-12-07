@@ -1,7 +1,7 @@
 use chrono::{Duration, Utc};
 use lucidos_engine::log_legacy;
-use lucidos_engine::memory::{EmbeddingProvider, FastEmbedProvider, MemorySource, PgVectorIndex};
 use lucidos_engine::scheduler::NotificationStore;
+use lucidos_memory::memory::{EmbeddingProvider, FastEmbedProvider, MemorySource, PgVectorIndex};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use std::path::PathBuf;
@@ -3507,7 +3507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     log_legacy!("[Populate] Schema migrated");
 
     log_legacy!("[Populate] Initializing embedder (first run downloads the model)...");
-    lucidos_engine::memory::apply_default_cache_dir(&workspace_path);
+    lucidos_memory::memory::apply_default_cache_dir(&workspace_path);
     let embedder = FastEmbedProvider::new()?;
 
     log_legacy!("[Populate] Creating memory index...");
@@ -3561,7 +3561,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &embedding,
                     embedder.model_id(),
                     msg_time,
-                    lucidos_engine::memory::EXTRACTOR_VERSION,
+                    lucidos_memory::memory::EXTRACTOR_VERSION,
                 )
                 .await?;
             event_count += 1;
@@ -3586,7 +3586,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &embedding,
                     embedder.model_id(),
                     response_time,
-                    lucidos_engine::memory::EXTRACTOR_VERSION,
+                    lucidos_memory::memory::EXTRACTOR_VERSION,
                 )
                 .await?;
             event_count += 1;
@@ -3631,7 +3631,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &embedding,
                     embedder.model_id(),
                     artifact_time,
-                    lucidos_engine::memory::EXTRACTOR_VERSION,
+                    lucidos_memory::memory::EXTRACTOR_VERSION,
                 )
                 .await?;
             event_count += 1;
@@ -3678,7 +3678,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 &embedding,
                 embedder.model_id(),
                 morning_time,
-                lucidos_engine::memory::EXTRACTOR_VERSION,
+                lucidos_memory::memory::EXTRACTOR_VERSION,
             )
             .await?;
 

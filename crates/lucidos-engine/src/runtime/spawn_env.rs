@@ -378,7 +378,7 @@ pub fn kill_child_process_group_now(pid: u32) {
     signal_child_process_group(pid, KILL_SIGNAL);
 }
 
-pub(crate) fn terminate_child_process_group(pid: u32) {
+pub fn terminate_child_process_group(pid: u32) {
     signal_child_process_group(pid, TERM_SIGNAL);
 }
 
@@ -386,7 +386,7 @@ pub(crate) fn terminate_child_process_group(pid: u32) {
 /// going away and asks it to detach. Not SIGHUP, which a supervisor may have
 /// ignored for the whole tree, and bash cannot trap a signal ignored at start.
 /// Same reaping caveat as [`kill_child_process_group_now`].
-pub(crate) fn detach_child_process_group(pid: u32) {
+pub fn detach_child_process_group(pid: u32) {
     signal_child_process_group(pid, DETACH_SIGNAL);
 }
 

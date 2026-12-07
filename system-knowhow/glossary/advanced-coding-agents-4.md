@@ -11,7 +11,6 @@ One part of `system-knowhow/glossary`, which lists every part.
 A *coding-agent thread* whose isolated *worktree* sparse-checks out the workspace git on one `data/apps/<id>/` folder. Same machinery as a Lucidos-internal one (worktree, branch, *change*, *Apply* ff-merge), but on the workspace git, not the Lucidos source repo. *Apply* restarts no engine, and Lucidos's `/harden` does not run (apps own their hardening). If *Apply* changed an iframe-bundled file, the engine emits a transient `AppUiRefreshRequested { app_id }` so open iframes reload. The *WIP app preview* shows the in-flight app from the worktree while the thread is open.
 
 Branch name shape: `lucidos-<coding-agent>-app-<app_id>-<slug>-<id>`, e.g. `lucidos-claude-code-app-habit-tracker-add-streaks-401a2d19` (ADR 0041, ADR 0076).
-See also: `docs/plans/2026-05-27-app-coding-agent-threads-design.md`.
 
 ### Review sub-thread
 An engine-enforced read-only *coding-agent thread* spawned as a *sub-thread* to review a git commit range on Lucidos or an external registered *repository*. It checks out a detached snapshot at frozen `HEAD` with no branch and removes it on finish.

@@ -1,7 +1,7 @@
 ---
 name: Workspace audit: plugins
 description: The plugins audit section: the engine requirement on installed plugins and on plugin trees the workspace authors, and the setup_revision fields of those trees.
-sources: ["system-knowhow/plugins.md", "system-knowhow/plugins/*.md", "crates/lucidos-agents-api/src/engine/tools/plugins/*", "crates/lucidos-core/src/core/plugins.rs", "crates/lucidos-agents-api/src/api/plugins.rs"]
+sources: ["system-knowhow/plugins.md", "system-knowhow/plugins/*.md", "crates/lucidos-tools/src/engine/tools/plugins/*", "crates/lucidos-core/src/core/plugins.rs", "crates/lucidos-api/src/api/plugins.rs"]
 ---
 
 # Workspace audit section: plugins
@@ -40,6 +40,9 @@ receipts="$receipts| plugin-manifests | $n |\n"
 
 ## Checks
 
+- **Plugin setup reading raw credentials.** Apply `cross-cutting`'s credentials check to setup scripts and installed code.
+  Reference `system-knowhow/plugins/shipping-widgets.md`; a plugin declaration creates no raw credential grant. Report that assumption as **broken**.
+
 - **Misclassifying plugin artifacts as trigger output.** Check against `system-knowhow/plugins/shipping-widgets.md` § Artifact provenance.
   A user-confirmed update backup and an engine-prepared upstream patch remain eligible for workspace memory.
   Their attribution requires no plugin manifest migration.
@@ -56,7 +59,7 @@ Two surfaces, read differently. Per `system-knowhow/plugins/when-a-plugin-is-the
 **a. Installed plugins: not a grep, a tool call.** Call `plugins(action="check_updates")` (no `id`) once, every pass, and add a `plugins-engine` row with the count checked to the receipts. Per installed plugin, it reports `installed_version`, `latest_version`, `changed`, `source`, and the **latest** version's `engine_requirement` / `engine_compatible` / `engine_incompatible_reason`.
 
 `engine_requirement` describes the remote manifest.
-`crates/lucidos-agents-api/src/engine/tools/plugins/registry.rs::check_plugin_updates_impl`
+`crates/lucidos-tools/src/engine/tools/plugins/registry.rs::check_plugin_updates_impl`
 reads that freshly fetched manifest.
 
 For the installed declaration, query `events` with `event_type="PluginInstalled"`.

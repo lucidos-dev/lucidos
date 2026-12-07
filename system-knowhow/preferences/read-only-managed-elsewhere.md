@@ -23,6 +23,11 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
 - `coding_agent_auto_answer`: whether Lucidos answers coding-agent command
   cards with the guard's checks and judge. Off by default, and independent of
   `command_guard`. Only it lets the judge answer a coding agent. Settings → Permissions → Coding agent permissions only.
+- `coding_agent_auto_update`: Default `false`. The owner sets it in Settings → Coding Agents → Binaries.
+  Scheduled checks can install newer versions of agents Lucidos already manages.
+  Custom paths, external installs, and skipped versions are ineligible.
+- `coding_agent_skipped_updates`: internal state for the last version the owner
+  skipped for each coding agent in this workspace. A newer version can appear in Updates.
 - `agents_unsandboxed`: Default `false`. The **Sandbox agents** toggle shows the inverse of this stored value.
   With the toggle on, every process an agent steers
   runs in an OS sandbox that hides Lucidos's private files. The sandbox also keeps each

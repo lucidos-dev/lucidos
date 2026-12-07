@@ -1,7 +1,7 @@
 ---
 name: Workspace audit: MCP servers
 description: The MCP servers audit section. Registered servers whose launch line the user never approved, or whose start command the command guard's static check does not call safe.
-sources: ["system-knowhow/running-python.md", "system-knowhow/running-python/*.md", "crates/lucidos-agents-api/src/engine/tools/mcp.rs", "crates/lucidos-core/src/core/mcp_servers.rs", "crates/lucidos-engine/src/engine/command_permission.rs"]
+sources: ["system-knowhow/running-python.md", "system-knowhow/running-python/*.md", "crates/lucidos-tools/src/engine/tools/mcp.rs", "crates/lucidos-core/src/core/mcp_servers.rs", "crates/lucidos-guard/src/engine/command_permission.rs"]
 ---
 
 # Workspace audit section: mcp-servers
@@ -35,6 +35,9 @@ The line masks every env value. Quote it as printed, and never try to recover
 a value. A server whose line reads `Launch: unknown` could not be checked.
 
 ## Checks
+
+- **Changed credential mappings.** Check mapped environment variables against `system-knowhow/running-python/pick-the-right-tool.md` § The command guard.
+  A launch approval covers its credential mapping; flag claims that a script raw credential grant replaces it as **stale**.
 
 - **Standing denies mistaken for MCP tool rules.** They apply to command
   tools. Flag recipes using them to revoke an MCP tool grant as **broken**.

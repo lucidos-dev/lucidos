@@ -374,40 +374,64 @@ plan_archive_classify() {
 
         printf '%s\t%s\t%s\n' "$path" "$verdict" "$reason" >> "$pass2_tmp"
 
-        if [ "$verdict" = "archive" ]; then
-            case "$path" in
-                docs/plans/*.md)
-                    # Only top-level docs/plans/<stem>.md contributes a stem.
-                    local base="${path#docs/plans/}"
-                    case "$base" in
-                        */*) ;;
-                        *) printf '%s\n' "${base%.md}" >> "$stems_tmp" ;;
-                    esac
-                    ;;
-            esac
-        fi
+        case "$path" in
+            docs/plans/*.md)
+                # Only top-level docs/plans/<stem>.md contributes a stem.
+                local base="${path#docs/plans/}"
+                case "$base" in
+                    */*) ;;
+                    *) printf '%s\t%s\n' "${base%.md}" "$verdict" >> "$stems_tmp" ;;
+                esac
+                ;;
+        esac
     done < "$pass1_tmp"
 
-    # Pass 3: move companion artifacts (subdirectories, -mockups/, .viz.html,
-    # -visuals.html, etc.) whose stem matches an archived plan, without ever
-    # overriding any non-unknown keep reason.
+    # Pass 3: reconcile companion artifacts (subdirectories, -mockups/,
+    # .viz.html, .layout.tsv, -visuals.html, etc.) with their longest-matching
+    # parent plan stem:
+    # - Never archive a companion of a kept plan, even if an earlier code apply
+    #   touched the companion file.
+    # - Move unknown or plan_only companions of an archived plan alongside it.
+    # - Subdirectory .md files (e.g. <stem>/verification.md) reconcile with
+    #   their parent; top-level .md files keep their own verdict.
     awk -F '\t' -v OFS='\t' '
         NR == FNR {
-            if ($0 != "") stems[$0] = 1
+            if ($1 != "") stem_verdict[$1] = $2
             next
         }
         {
             p = $1; v = $2; r = $3
-            if (v == "keep" && r == "unknown" && index(p, "docs/plans/") == 1) {
+            if (r != "protected" && index(p, "docs/plans/") == 1) {
                 rest = substr(p, 12)
-                for (s in stems) {
-                    if (index(rest, s "/") == 1 ||
-                        index(rest, s "-mockups/") == 1 ||
-                        (index(rest, s ".") == 1 && !(rest ~ /\.md$/)) ||
-                        rest == s "-visuals.html") {
-                        v = "archive"
-                        r = "companion"
-                        break
+                in_subdir = (index(rest, "/") > 0)
+                is_top_md = (!in_subdir && (rest ~ /\.md$/))
+                if (!is_top_md) {
+                    best_s = ""
+                    best_len = 0
+                    for (s in stem_verdict) {
+                        matched = 0
+                        if (in_subdir) {
+                            if (index(rest, s "/") == 1 || index(rest, s "-mockups/") == 1) matched = 1
+                        } else {
+                            if (index(rest, s ".") == 1 || rest == s "-visuals.html") matched = 1
+                        }
+                        if (matched && length(s) > best_len) {
+                            best_s = s
+                            best_len = length(s)
+                        }
+                    }
+                    if (best_s != "") {
+                        if (stem_verdict[best_s] == "keep") {
+                            if (v == "archive") {
+                                v = "keep"
+                                r = "companion_kept"
+                            }
+                        } else if (stem_verdict[best_s] == "archive") {
+                            if (v == "keep" && (r == "unknown" || r == "plan_only")) {
+                                v = "archive"
+                                r = "companion"
+                            }
+                        }
                     }
                 }
             }

@@ -158,6 +158,15 @@ one with no card. An agent may delete or restore only these, with a card. It
 may restore a snapshot only into one, with no card. A `user` or `unknown` workspace stays the
 owner's, in the picker.
 
+### Owning agent
+Any agent thread in the workspace that created a *machine-made workspace*,
+acting in that workspace. The gateway's registry records the creator. The
+agent names the workspace with `--workspace <slug>` on an ordinary `lucidos`
+verb, and it acts with no card. It archives and stops threads, settles
+changes, edits data, preferences and standing grants, and runs SQL there.
+Approving a permission card, secrets, devices and pairing stay the owner's.
+A `user` or `unknown` workspace has no owning agent.
+
 ### Workspace broker
 How an agent controls this machine's workspaces without the local token:
 `lucidos workspaces create`, `stop`, `start`, `autostart`, `rename`, `delete`,

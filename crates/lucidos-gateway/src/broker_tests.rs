@@ -267,6 +267,15 @@ fn a_broker_create_is_stamped_agent_made_with_its_creator_and_autostart_off() {
     assert!(saved.cleanup.ephemeral);
     assert_eq!(saved.cleanup.created_by, Some(caller()));
     assert!(!saved.autostart);
+    let listed = crate::stack::WorkspaceStatus::without_engine(
+        &saved,
+        Default::default(),
+        crate::stack::Health::Unhealthy,
+        None,
+    );
+    let listed = serde_json::to_value(listed).unwrap();
+    assert_eq!(listed["created_by"]["workspace_id"], caller().workspace_id);
+    assert_eq!(listed["created_by"]["thread_id"], caller().thread_id);
 }
 
 #[test]

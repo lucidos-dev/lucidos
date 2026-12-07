@@ -21,6 +21,9 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 
 ## Checks
 
+- **Ungranted credential lookups.** Compare script uses with `lucidos credentials raw-uses`; apply `cross-cutting`'s credentials check.
+  Reference `system-knowhow/lucidos-cli/subcommands-13.md` § `lucidos credentials raw-uses`; recommend proxy or mailbox broker migration; general scripts cannot obtain raw grants.
+
 - **A Pi spawn read as a started session.** The spawn's reply does not say whether pi started. Pi needs a Vertex provider and a usable pi binary in the destination workspace.
   Flag a script that reports success on the reply to `lucidos spawn-thread --coding-agent pi` alone as **stale**.
   The target thread's `SessionStarted` or `ResponseFailed` is the evidence. See `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`.

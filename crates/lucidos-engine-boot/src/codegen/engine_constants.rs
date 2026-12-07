@@ -3,7 +3,9 @@ use std::fmt::Display;
 use lucidos_engine::codegen_inputs::command_guard::{
     grants_nothing_heads, BENIGN_PREFIX_WORDS, GUARD_SHELLS, MAX_SHELL_LAYERS,
 };
-use lucidos_engine::codegen_inputs::{summary_entry_kinds, SOURCE_COMMIT_FILE};
+use lucidos_engine::codegen_inputs::{
+    summary_entry_kinds, SOURCE_COMMIT_FILE, VOICE_RESIDENT_SECTIONS,
+};
 use lucidos_engine::core::apps::WidgetSize;
 use lucidos_engine::core::event_subscription::frames::{
     SSE_KEEPALIVE_EVENT, SSE_KEEPALIVE_INTERVAL,
@@ -39,7 +41,6 @@ use lucidos_engine::llm::judgment::endpoint::{
 };
 use lucidos_engine::llm::judgment::WAKE_DECISION_DEFAULT;
 use lucidos_engine::scheduler::PresenceOutcome;
-use lucidos_engine::voice::sections::SECTIONS;
 use lucidos_gateway_constants::DATA_MUTATION_RESPONSE_DEADLINE;
 
 use super::{quoted, REGENERATE};
@@ -261,7 +262,7 @@ pub(super) fn render() -> String {
     let mut out = ts.out;
     out.push_str("/** `SECTIONS` in `voice/sections.rs`. */\n");
     out.push_str("export const VOICE_RESIDENT_SECTIONS = [\n");
-    for section in SECTIONS {
+    for section in VOICE_RESIDENT_SECTIONS {
         out.push_str(&format!(
             "  {{ id: {}, title: {} }},\n",
             quoted(section.id),

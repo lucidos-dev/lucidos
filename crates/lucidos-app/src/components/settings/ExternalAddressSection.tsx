@@ -37,11 +37,13 @@ export function publicListenerNote(info: ExternalAddressInfo): string | null {
 
 export function ExternalAddressSection({
   available,
+  gateway = null,
   info,
   tailnetDefault,
   onSaved,
 }: {
   available: boolean;
+  gateway?: string | null;
   info: Loadable<ExternalAddressInfo>;
   tailnetDefault: string | null;
   onSaved: (info: ExternalAddressInfo) => void;
@@ -98,6 +100,7 @@ export function ExternalAddressSection({
       {info.status === 'loaded' && (
         <ExternalAddressRow
           key={info.data.external_address ?? ''}
+          gateway={gateway}
           info={info.data}
           tailnetDefault={tailnetDefault}
           onSaved={onSaved}
@@ -108,10 +111,12 @@ export function ExternalAddressSection({
 }
 
 function ExternalAddressRow({
+  gateway = null,
   info,
   tailnetDefault = null,
   onSaved,
 }: {
+  gateway?: string | null;
   info?: ExternalAddressInfo;
   tailnetDefault?: string | null;
   onSaved?: (info: ExternalAddressInfo) => void;
@@ -126,7 +131,7 @@ function ExternalAddressRow({
     if (!changed || saving || !onSaved) return;
     setSaving(true);
     try {
-      onSaved(await setExternalAddress(draft.trim()));
+      onSaved(await setExternalAddress(draft.trim(), gateway));
     } catch (e) {
       showToast(`Couldn't save the external address: ${errorDetail(e)}`, 'error');
     } finally {

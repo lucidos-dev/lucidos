@@ -289,7 +289,7 @@ trusts, so the browser at the tunnel's far end refuses it. Two routes replace
 the tunnel:
 
 - **A remote gateway.** Install Lucidos on the laptop and pair the server's
-  gateway in **Settings → Access → Remote gateways** (§ Pair a gateway).
+  gateway in **Settings → Access → Remote gateways** (`system-knowhow/remote-access/settings-access-2.md` § Paired gateways).
 - **The tailnet HTTPS address** (§ Automatic), when the laptop is on the
   tailnet.
 

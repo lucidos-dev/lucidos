@@ -208,10 +208,6 @@
         width: 100%;
     }
 
-    html {
-        font-size: var(--user-ui-scale, 112.5%);
-    }
-
     .drawer-item {
         padding-left: max(0.75rem, var(--safe-area-left));
     }
@@ -388,12 +384,19 @@
         content: '';
         position: absolute;
         left: 0;
-        right: var(--scrollbar-gutter-width);
+        right: 0;
         top: 100%;
         height: var(--mobile-header-fade);
         background: linear-gradient(to bottom, var(--bg-primary), transparent);
         pointer-events: none;
         transition: opacity var(--duration-normal) ease;
+    }
+
+    .app-header[data-mobile-view="threads"]::after,
+    :root:has(.mobile-swipe-pane .content-pane-body > :not(.content-view-full-bleed)) .app-header[data-mobile-view="content"]::after,
+    :root:has(.mobile-swipe-pane .content-pane-body > .file-preview-frame :is(.diff-view, .rendered-diff, .repo-file-content, .repo-file-rendered)) .app-header[data-mobile-view="content"]::after,
+    :root:has(.mobile-swipe-pane .content-pane-body > .file-preview-frame :is(.file-preview-content .loading-fade-content :is(.markdown-content, .csv-table, .line-numbered))) .app-header[data-mobile-view="content"]::after {
+        right: var(--scrollbar-gutter-width);
     }
 
     :root:has(.app-ui-load-bar) .app-header[data-mobile-view="content"]::after {
@@ -786,6 +789,12 @@
         content: '';
         flex-shrink: 0;
         height: var(--pane-end-space);
+    }
+
+    .mobile-swipe-pane .content-pane-body:has(> .file-preview-frame :is(.diff-view, .rendered-diff, .repo-file-content, .repo-file-rendered)),
+    .mobile-swipe-pane .content-pane-body:has(> .file-preview-frame :is(.file-preview-content .loading-fade-content :is(.markdown-content, .csv-table, .line-numbered))) {
+        overflow-y: scroll;
+        scrollbar-gutter: stable;
     }
 
     .mobile-swipe-pane .thread-content-wrap {

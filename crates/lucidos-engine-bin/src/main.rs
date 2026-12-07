@@ -1,12 +1,14 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
-use lucidos_agents_api::api::create_router_with_extra_api_routes;
+use lucidos_api::api::create_router_with_api_surface;
+use lucidos_engine::engine::event_bus::{BusEvent, SystemEvent};
 use lucidos_engine::engine::thread_lifecycle::ThreadStatus;
 use lucidos_engine::engine::SharedEngine;
 use lucidos_engine::engine_runtime::build_runtime;
 use lucidos_engine::log_legacy;
 use lucidos_engine::net_config;
-use lucidos_engine::scheduler::SchedulerManager;
+use lucidos_owner_lock::engine::TEARDOWN_DEADLINE;
+use lucidos_scheduler::scheduler::{MutexSchedulerHandle, SchedulerManager};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,8 +16,8 @@ use tokio::signal;
 
 mod legacy_routes;
 mod tcp_boot;
-
-const TEARDOWN_DEADLINE: Duration = Duration::from_secs(20);
+mod teardown_report;
+mod wiring;
 
 fn arm_teardown_deadline(deadline: Duration, on_expiry: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
@@ -75,6 +77,7 @@ async fn shutdown_signal(
     log_legacy!("\n[Shutdown] Shutting down gracefully...");
     arm_teardown_deadline(TEARDOWN_DEADLINE, || std::process::exit(0));
 
+    let mut timings = teardown_report::TeardownRecorder::start(engine.workspace_path());
     let teardown_actor = engine.begin_teardown();
 
     let main_check_stopped = {
@@ -83,15 +86,20 @@ async fn shutdown_signal(
     };
 
     engine.abort_in_flight_for_restart(teardown_actor).await;
+    timings.step("abort in-flight turns");
 
     engine.settle_running_background_tasks_at_teardown().await;
+    timings.step("background tasks");
     engine
         .terminals
         .teardown(lucidos_engine::engine::bash_background_recovery::REAP_WAIT)
         .await;
+    timings.step("terminals");
 
     engine.shutdown_agent_sessions().await;
+    timings.step("agent sessions");
     engine.shutdown_active_threads().await;
+    timings.step("active threads");
 
     for handle in handles {
         handle.graceful_shutdown(Some(HTTP_DRAIN));
@@ -99,24 +107,30 @@ async fn shutdown_signal(
     socket_drain.send_replace(true);
 
     engine.shutdown_browser().await;
+    timings.step("browser");
 
     engine.stop_frontend_preview().await;
+    timings.step("frontend preview");
 
     shutdown_mcp_servers(&engine).await;
+    timings.step("MCP servers");
 
     if let Err(e) = main_check_stopped.await {
         log_legacy!("[Shutdown] Stopping the main check panicked: {}", e);
     }
+    timings.step("main check");
 
     if let Err(e) = scheduler.lock().await.shutdown().await {
         log_legacy!("[Shutdown] Error shutting down scheduler: {}", e);
     }
+    timings.step("scheduler");
 
     log_legacy!("[Shutdown] Shutdown complete.");
 }
 
 async fn shutdown_mcp_servers(engine: &SharedEngine) {
-    let running: Vec<String> = match engine.mcp_manager.list_servers().await {
+    let mcp = engine.mcp_manager();
+    let running: Vec<String> = match mcp.list_servers().await {
         Ok(servers) => servers
             .into_iter()
             .filter(|s| s.running)
@@ -134,9 +148,12 @@ async fn shutdown_mcp_servers(engine: &SharedEngine) {
         return;
     }
     log_legacy!("[Shutdown] Stopping {} MCP server(s)...", running.len());
-    futures::future::join_all(running.iter().map(|id| async move {
-        if let Err(e) = engine.mcp_manager.stop_server(id).await {
-            log_legacy!("[Shutdown] Error stopping MCP server '{}': {}", id, e);
+    futures::future::join_all(running.iter().map(|id| {
+        let mcp = mcp.clone();
+        async move {
+            if let Err(e) = mcp.stop_server(id).await {
+                log_legacy!("[Shutdown] Error stopping MCP server '{}': {}", id, e);
+            }
         }
     }))
     .await;
@@ -226,7 +243,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return build_runtime()?.block_on(run_preflight());
     }
 
-    lucidos_agents_api::api::gateway_stamp::take_stamp_key_from_starter();
+    lucidos_api::api::gateway_stamp::take_stamp_key_from_starter();
     build_runtime()?.block_on(run())
 }
 
@@ -323,7 +340,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(static_dir) = std::env::var_os("LUCIDOS_STATIC_DIR") {
         lucidos_engine::engine::register_as_build_watch_consumer(std::path::Path::new(&static_dir));
     }
+    let mut boot_stages = lucidos_engine::boot_report::BootStageTimer::start();
     let _owner_lock = own_workspace(&workspace_path).await?;
+    let previous_teardown = teardown_report::take_previous(&workspace_path);
+    boot_stages.lap("owner lock");
 
     let api_port_env = std::env::var("LUCIDOS_API_PORT").ok();
     let api_port_raw = api_port_env
@@ -393,14 +413,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         lucidos_engine::core::keep_awake::set_workspace(name);
     }
 
-    lucidos_engine::memory::apply_default_cache_dir(&workspace_path);
+    lucidos_memory::memory::apply_default_cache_dir(&workspace_path);
 
     lucidos_engine::llm::model_prices::read_overrides_from(workspace_path.clone());
 
-    match lucidos_agents_api::api::proxy_migration::migrate_apis_json_if_needed(&workspace_path) {
-        Ok(lucidos_agents_api::api::proxy_migration::MigrationOutcome::Migrated {
-            backup_path,
-        }) => {
+    match wiring::proxy::migrate_apis_json_if_needed(&workspace_path) {
+        Ok(wiring::proxy::MigrationOutcome::Migrated { backup_path }) => {
             log_legacy!(
                 "[Startup] migrated apis.json to pipeline shape (backup at {})",
                 backup_path.display()
@@ -410,7 +428,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Err(e) => log_legacy!("[Startup] apis.json migration skipped: {}", e),
     }
 
-    let proxy_load = lucidos_agents_api::api::load_proxy_config(&workspace_path);
+    let proxy_load = wiring::proxy::load_proxy_config(&workspace_path);
     let seeded_handshake_scripts = match lucidos_engine::core::handshake_approvals::seed_if_absent(
         &workspace_path,
         &proxy_load.handshake_seed_entries(),
@@ -446,13 +464,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let database_url = lucidos_engine::core::database_url();
+    boot_stages.lap("listener and config");
     log_legacy!("[Startup] Connecting to PostgreSQL...");
-    let mut boot_stages = lucidos_engine::boot_report::BootStageTimer::start();
 
     let provider_ctx =
         lucidos_engine_boot::provider_context::build_provider_context(&database_url).await;
+    boot_stages.sublap("provider context");
 
-    let agent_host = Arc::new(lucidos_agents_api::engine::agent_recovery::EngineAgentHost);
+    let agent_host = Arc::new(wiring::agent_host::EngineAgentHost);
     let workspace_providers =
         Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default());
     let agent_backend: Arc<dyn lucidos_engine::runtime::AgentBackend> =
@@ -473,6 +492,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         restore_boot,
     )
     .await?;
+    boot_stages.sublap("engine construction");
     lucidos_engine::internal_faults::start(&workspace_path, engine.event_bus.clone());
     log_legacy!("[Startup] PostgreSQL connected");
     boot_stages.lap("engine setup");
@@ -636,15 +656,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let event_store = engine.event_store().clone();
     let embedder = engine.embedder().clone();
-    let memory_index = engine.memory_index().clone();
 
     let shared_engine: SharedEngine = Arc::new(engine);
     shared_engine.set_self_arc(&shared_engine);
+    let _event_wait = wiring::event_wait::register(&shared_engine).await;
+    let guard_service = wiring::guard::register(&shared_engine);
+    let wired_memory = wiring::memory::init_and_register(&shared_engine).await;
+    let memory_index = shared_engine.memory_index().cloned();
+    let scheduler_host = wiring::scheduler::register_scheduler(&shared_engine);
 
     shared_engine.session_spawn_gate.hold();
     let serving = shared_engine.session_spawn_gate.subscribe();
     let event_hooks = Arc::new(lucidos_event_hooks::WorkspaceHooks);
     let _ = shared_engine.event_hook_catalog.set(event_hooks.clone());
+    wiring::voice::register(&shared_engine);
+    wiring::git::register(&shared_engine);
+    let landing = wiring::landing::register(&shared_engine);
+    wiring::proxy::register(&shared_engine);
+    wiring::tools::register(&shared_engine);
+    wiring::chat::register(&shared_engine);
+    wiring::agent_session::register(&shared_engine);
+    wiring::agent_loop::register(&shared_engine);
     let asker = Arc::new(lucidos_event_hooks::WorkspaceHookAsker::new(
         &shared_engine,
         serving.clone(),
@@ -657,18 +689,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         log_legacy!("[Boot] The armed event hooks were not preloaded: {e}");
     }
     lucidos_engine::engine::user_only_message_delivery::start(&shared_engine);
+    lucidos_engine::engine::coding_agent_updates::start(&shared_engine);
     shared_engine.event_bus.hold_parent_wakes();
     shared_engine.start_parent_callback_listener();
-    shared_engine.start_apply_all_driver();
-    shared_engine.start_landing_lane_driver();
-    lucidos_engine::landing_gateway::enable();
+    wiring::landing::start_early_drivers(&landing);
     lucidos_engine::gateway_users::enable();
     lucidos_engine::gateway_devices::enable(shared_engine.pool.clone());
     lucidos_engine_boot::follow_main::spawn(&shared_engine);
-    shared_engine.start_main_check_driver();
-    shared_engine.start_standing_apply_resolver();
-    lucidos_agents_api::engine::agent_recovery::start_archive_request_resolver(&shared_engine);
-    shared_engine.spawn_embedder_load();
+    wiring::landing::start_post_follow_main_drivers(&landing);
+    lucidos_agent_loop::engine::agent_recovery::start_archive_request_resolver(&shared_engine);
+    wired_memory.spawn_embedder_load(&shared_engine);
     lucidos_engine::boot_report::report(lucidos_engine::boot_report::RECOVERING);
     boot_stages.lap("pre-recovery setup");
 
@@ -683,33 +713,38 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         &shared_engine.grants_dir(),
     )
     .await;
-    lucidos_agents_api::engine::agent_recovery::recover_orphan_cc_permission_requests(
+    boot_stages.sublap("legacy grant files");
+    lucidos_agent_loop::engine::agent_recovery::recover_orphan_cc_permission_requests(
         shared_engine.pool(),
         &shared_engine.event_bus,
     )
     .await;
-    lucidos_engine::engine::command_permission::recover_orphan_command_permission_requests(
+    boot_stages.sublap("agent permission requests");
+    lucidos_guard::engine::command_permission::recover_orphan_command_permission_requests(
         shared_engine.pool(),
         &shared_engine.event_bus,
     )
     .await;
-    lucidos_engine::engine::mcp_permission::recover_orphan_mcp_permission_requests(
+    lucidos_guard::engine::mcp_permission::recover_orphan_mcp_permission_requests(
         shared_engine.pool(),
         &shared_engine.event_bus,
     )
     .await;
-    lucidos_agents_api::engine::agent_recovery::recover_unsettled_side_questions(&shared_engine)
-        .await;
+    boot_stages.sublap("command and MCP permission requests");
+    lucidos_agent_session::engine::agent_session::side_question::recover_unsettled_side_questions(
+        &shared_engine,
+    )
+    .await;
+    boot_stages.sublap("side questions");
     lucidos_engine::engine::form_requests::expire_memory_backed_requests(
         shared_engine.pool(),
         &shared_engine.event_bus,
     )
     .await;
-    lucidos_engine::voice::recovery::settle_orphan_voice_sessions(
-        shared_engine.pool(),
-        &shared_engine.event_bus,
-    )
-    .await;
+    boot_stages.sublap("form requests");
+    wiring::voice::settle_orphan_voice_sessions(shared_engine.pool(), &shared_engine.event_bus)
+        .await;
+    boot_stages.sublap("voice sessions");
     boot_stages.lap("orphan requests");
 
     if let Err(e) = sqlx::query(&format!(
@@ -741,33 +776,39 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         driver.sweep_stale_session_files(shared_engine.workspace_path());
     }
 
+    boot_stages.sublap("stale session files");
     let recovering_threads =
-        lucidos_agents_api::engine::agent_recovery::recover_orphaned_worktrees(&shared_engine)
-            .await;
+        lucidos_agent_loop::engine::agent_recovery::recover_orphaned_worktrees(
+            &shared_engine,
+            &mut boot_stages,
+        )
+        .await;
     boot_stages.lap("worktree recovery");
 
-    lucidos_agents_api::engine::agent_recovery::recover_orphan_tool_calls(&shared_engine).await;
+    lucidos_chat::engine::chat::recovery::recover_orphan_tool_calls(&shared_engine).await;
     boot_stages.lap("orphan tool calls");
 
-    lucidos_agents_api::engine::agent_recovery::recover_orphaned_threads(
+    lucidos_chat::engine::chat::recovery::recover_orphaned_threads(
         &shared_engine,
         &recovering_threads,
     )
     .await;
     boot_stages.lap("chat recovery");
 
-    lucidos_agents_api::engine::agent_recovery::settle_orphaned_running_threads(
+    lucidos_agent_loop::engine::agent_recovery::settle_orphaned_live_threads(
         shared_engine.pool(),
         &shared_engine.event_bus,
         &recovering_threads.iter().copied().collect(),
     )
     .await;
+    boot_stages.sublap("orphaned live threads");
 
-    lucidos_agents_api::engine::agent_recovery::settle_stranded_trigger_runs(
+    lucidos_agent_loop::engine::agent_recovery::settle_stranded_trigger_runs(
         shared_engine.pool(),
         &shared_engine.event_bus,
     )
     .await;
+    boot_stages.sublap("stranded trigger runs");
 
     if let Err(e) =
         lucidos_engine::engine::event_bus::EventBus::rebuild_children_counts(shared_engine.pool())
@@ -786,18 +827,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             e
         );
     }
+    boot_stages.sublap("descendant counts");
 
-    lucidos_agents_api::engine::agent_recovery::withdraw_incomplete_pending_changes_on_startup(
+    lucidos_agent_loop::engine::agent_recovery::withdraw_incomplete_pending_changes_on_startup(
         shared_engine.pool(),
         &shared_engine.event_bus,
     )
     .await;
+    boot_stages.sublap("incomplete pending changes");
 
-    lucidos_agents_api::engine::agent_recovery::refresh_branch_work_on_startup(
+    lucidos_agent_loop::engine::agent_recovery::refresh_branch_work_on_startup(
         shared_engine.pool(),
         shared_engine.workspace_path(),
     )
     .await;
+    boot_stages.sublap("branch work refresh");
     boot_stages.lap("has-diff sweep");
 
     let held_back_sweep_waits = !matches!(
@@ -816,7 +860,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(false)
         );
     if !held_back_sweep_waits {
-        lucidos_agents_api::engine::agent_recovery::propose_held_back_changes_on_startup(
+        lucidos_agent_loop::engine::agent_recovery::propose_held_back_changes_on_startup(
             shared_engine.pool(),
             &shared_engine.event_bus,
             shared_engine.workspace_path(),
@@ -824,13 +868,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await;
     }
 
-    lucidos_agents_api::engine::agent_recovery::reconcile_emptied_changes_on_startup(
+    lucidos_agent_loop::engine::agent_recovery::reconcile_emptied_changes_on_startup(
         &shared_engine,
     )
     .await;
     boot_stages.lap("change reconcile");
 
-    lucidos_engine::engine::permission::batch::close_cut_off_batches_on_startup(
+    lucidos_guard::engine::permission::batch::close_cut_off_batches_on_startup(
         &shared_engine.event_bus,
     )
     .await;
@@ -838,7 +882,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     {
         let engine = shared_engine.clone();
         tokio::spawn(async move {
-            lucidos_agents_api::engine::agent_recovery::set_aside_archived_branch_work_on_startup(
+            lucidos_agent_loop::engine::agent_recovery::set_aside_archived_branch_work_on_startup(
                 &engine,
             )
             .await
@@ -847,23 +891,38 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     lucidos_engine::engine::thread_hold::hold_set_aside_changes(&shared_engine.event_bus, None)
         .await;
+    boot_stages.sublap("cut-off batches and set-aside holds");
 
     shared_engine
         .event_bus
         .refire_unprocessed_child_completions()
         .await;
 
+    lucidos_engine::engine::card_hold::refire_owed_child_report_offers_at_boot(
+        &shared_engine,
+        &recovering_threads,
+    )
+    .await;
+    boot_stages.sublap("child completions and report offers");
+
     shared_engine.event_bus.reset_keep_alive_turns().await;
     shared_engine.start_wait_reentry_consumer();
     shared_engine.start_event_wait_dispatcher();
-    lucidos_agents_api::engine::agent_recovery::start_background_task_reaper(&shared_engine);
+    lucidos_agent_session::engine::agent_session::background_task::start_background_task_reaper(
+        &shared_engine,
+    );
+    boot_stages.sublap("keep-alive reset and wait consumers");
     lucidos_engine::engine::terminal::lifecycle::recover_at_boot(&shared_engine).await;
+    boot_stages.sublap("terminals");
     lucidos_engine::engine::terminal::lifecycle::start(&shared_engine);
     shared_engine.refire_unresolved_wait_reentries().await;
+    boot_stages.sublap("wait reentries");
 
     shared_engine.settle_abandoned_background_tasks().await;
+    boot_stages.sublap("abandoned background tasks");
 
     shared_engine.rebuild_event_waits().await;
+    boot_stages.sublap("event wait rebuild");
     boot_stages.lap("event waits");
 
     let released = shared_engine.event_bus.release_held_parent_wakes();
@@ -871,24 +930,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         log_legacy!("[Startup] Released {released} parent wake(s) held during recovery");
     }
 
-    lucidos_agents_api::engine::agent_recovery::begin_allowed_starts_on_startup(&shared_engine)
+    shared_engine
+        .agent_session_port()
+        .expect("AgentSessionPort registered")
+        .begin_allowed_starts_on_startup(&shared_engine)
         .await;
 
-    lucidos_agents_api::engine::agent_recovery::resume_answered_hook_starts_on_startup(
+    lucidos_chat::engine::chat::process::parked_hook_starts::resume_answered_hook_starts_on_startup(
         &shared_engine,
     )
     .await;
 
-    shared_engine.recover_apply_all_batches().await;
-
-    shared_engine.recover_landing_lane().await;
-
-    shared_engine.recover_main_check();
-
-    shared_engine.recover_standing_applies().await;
+    wiring::landing::recover(&landing).await;
     boot_stages.lap("apply recovery");
 
-    lucidos_engine::engine::memory_consumer::spawn(shared_engine.clone());
+    wired_memory.spawn_memory_consumer();
     lucidos_engine_boot::config_change_notifications::spawn(
         shared_engine.event_bus.clone(),
         shared_engine.pool().clone(),
@@ -896,76 +952,70 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     lucidos_engine::engine::change_summary_consumer::spawn(shared_engine.clone());
     lucidos_engine::engine::pending_change_watch::spawn(shared_engine.clone());
     lucidos_engine::engine::card_queue::spawn(shared_engine.clone());
-    lucidos_engine::engine::permission::words::spawn(shared_engine.clone());
-    lucidos_engine::engine::summary_tree::spawn(shared_engine.clone());
-    lucidos_agents_api::engine::agent_recovery::spawn_branch_work_net(shared_engine.clone());
-    lucidos_agents_api::engine::successor::start_pending_successor_sessions(shared_engine.clone())
-        .await;
+    wiring::guard::spawn_words(&guard_service);
+    wired_memory.spawn_summary_tree();
+    lucidos_agent_loop::engine::agent_recovery::spawn_branch_work_net(shared_engine.clone());
+    lucidos_chat::engine::successor::start_pending_successor_sessions(shared_engine.clone()).await;
 
     shared_engine.agent_registry().start_model_discovery(
         shared_engine.pool().clone(),
         shared_engine.workspace_path().to_path_buf(),
     );
 
-    let cleanup_wake = std::sync::Arc::new(tokio::sync::Notify::new());
-    lucidos_engine::engine::worktree_cleanup::WorktreeCleanup::spawn(
-        shared_engine.pool().clone(),
-        std::sync::Arc::new(shared_engine.event_bus.clone()),
-        workspace_path.clone(),
-        shared_engine.worktree_cleanup_active_threads(),
-        cleanup_wake.clone(),
-    );
-    lucidos_engine::engine::worktree_cleanup::DiskMonitor::spawn(
-        std::sync::Arc::new(shared_engine.event_bus.clone()),
-        workspace_path.clone(),
-        cleanup_wake,
-    );
+    wiring::git::spawn_workers(&shared_engine, workspace_path.clone());
 
     let (_dispatcher_handle, spawn_request_rx) =
-        lucidos_agents_api::engine::agent_recovery::SpawnDispatcher::spawn(
+        lucidos_engine::engine::ports::agent_session::SpawnDispatcher::spawn(
             shared_engine.pool().clone(),
             std::sync::Arc::new(shared_engine.event_bus.clone()),
         );
     shared_engine.start_spawn_request_consumer(spawn_request_rx);
 
-    lucidos_agents_api::engine::agent_recovery::ArchivableCountWorker::spawn(
+    lucidos_chat::engine::thread_triage::archivable_count::ArchivableCountWorker::spawn(
         shared_engine.pool().clone(),
         std::sync::Arc::new(shared_engine.event_bus.clone()),
     );
 
+    boot_stages.sublap("startup workers");
     let mut resumed_switch_threads: std::collections::HashSet<uuid::Uuid> = shared_engine
         .resume_pending_switches()
         .await
         .into_iter()
         .collect();
+    boot_stages.sublap("agent switch requests");
 
     let _watchdog_handle =
-        lucidos_agents_api::engine::agent_recovery::spawn_external_watchdog(&shared_engine);
+        lucidos_agent_session::engine::agent_session::external_watchdog::spawn_external_watchdog(
+            &shared_engine,
+        );
 
     shared_engine.thread_queue.begin_boot_recovery();
     shared_engine.thread_queue.recover_persisted_entries().await;
+    boot_stages.sublap("persisted thread queue");
 
     shared_engine.thread_queue.spawn_drain_hint_subscriber();
 
     resumed_switch_threads.extend(
-        lucidos_agents_api::engine::agent_recovery::resume_pending_chat_switches(&shared_engine)
-            .await,
+        lucidos_chat::engine::chat::recovery::resume_pending_chat_switches(&shared_engine).await,
     );
+    boot_stages.sublap("chat switch requests");
 
-    lucidos_agents_api::engine::agent_recovery::settle_agent_switch_threads(
+    lucidos_agent_loop::engine::agent_recovery::settle_agent_switch_threads(
         &shared_engine,
         &resumed_switch_threads,
     )
     .await;
+    boot_stages.sublap("unresumed agent settlement");
     boot_stages.lap("switch resumes");
 
     let pool = shared_engine.pool().clone();
 
-    let scheduler_engine = shared_engine.clone();
-    let mut scheduler = SchedulerManager::new(scheduler_engine, pool.clone()).await?;
-    scheduler.prepare().await?;
+    let mut scheduler = SchedulerManager::new(scheduler_host, pool.clone()).await?;
+    boot_stages.sublap("scheduler construction");
+    scheduler.prepare(&mut boot_stages).await?;
     let subscriber = scheduler.trigger_event_subscriber();
     let scheduler = Arc::new(tokio::sync::Mutex::new(scheduler));
+    let scheduler_handle = MutexSchedulerHandle::new(scheduler.clone());
 
     lucidos_engine_boot::release_notice_boot::seed_cursor_at_startup(
         shared_engine.pool(),
@@ -973,22 +1023,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )
     .await;
 
+    boot_stages.sublap("release notice cursor");
     boot_stages.lap("scheduler preparation");
 
     log_ignored_network_bind(&shared_engine).await;
 
     let started_at = chrono::Utc::now();
-    let app = create_router_with_extra_api_routes(
+    let app = create_router_with_api_surface(
         shared_engine.clone(),
         pool,
         event_store,
         embedder,
         memory_index,
         workspace_path,
-        scheduler.clone(),
+        scheduler_handle,
         started_at,
         event_hooks,
-        legacy_routes::legacy_coding_agent_alias_routes(),
+        legacy_routes::legacy_coding_agent_alias_routes()
+            .merge(wiring::proxy::routes())
+            .merge(wiring::api_threads::routes()),
+        wiring::api_threads::surface(),
     );
     shared_engine.record_engine_version_activated().await;
     let _served_frontend_sync =
@@ -1017,7 +1071,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !lucidos_engine::gateway_users::await_first_answer().await {
         let engine = shared_engine.clone();
         tokio::spawn(async move {
-            lucidos_agents_api::api::announce_users_if_changed(
+            lucidos_api::api::announce_users_if_changed(
                 &engine.event_bus,
                 lucidos_engine::gateway_users::late_first_answer(),
             )
@@ -1028,7 +1082,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if lucidos_engine::gateway_devices::known().is_none() {
         let engine = shared_engine.clone();
         tokio::spawn(async move {
-            lucidos_agents_api::api::announce_renamed_devices(
+            lucidos_api::api::announce_renamed_devices(
                 &engine.event_bus,
                 lucidos_engine::gateway_devices::late_first_answer().await,
             )
@@ -1045,20 +1099,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     })?;
     log_legacy!("[Startup] Engine socket at {}", socket_path.display());
     let (socket_drain, socket_draining) = tokio::sync::watch::channel(false);
-    let socket_server = tokio::spawn(lucidos_agents_api::api::engine_socket::serve(
-        socket_listener,
-        socket_path.clone(),
-        app.clone(),
-        socket_draining,
-        HTTP_DRAIN,
-    ));
-
     if held_back_sweep_waits {
         let engine = shared_engine.clone();
         let mut serving = serving.clone();
         tokio::spawn(async move {
             if serving.wait_for(|serving| *serving).await.is_ok() {
-                lucidos_agents_api::engine::agent_recovery::propose_held_back_changes_on_startup(
+                lucidos_agent_loop::engine::agent_recovery::propose_held_back_changes_on_startup(
                     engine.pool(),
                     &engine.event_bus,
                     engine.workspace_path(),
@@ -1067,16 +1113,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         });
     }
+    boot_stages.lap("router");
+    log_legacy!("[Startup] Boot stages: {}", boot_stages.summary());
+    shared_engine
+        .event_bus
+        .emit_or_log(
+            BusEvent::System(SystemEvent::EngineBootCompleted {
+                total_ms: boot_stages.total_ms(),
+                stages: boot_stages.into_stages(),
+                previous_teardown,
+            }),
+            "[Startup] EngineBootCompleted",
+        )
+        .await;
+
+    let socket_server = tokio::spawn(lucidos_api::api::engine_socket::serve(
+        socket_listener,
+        socket_path.clone(),
+        app.clone(),
+        socket_draining,
+        HTTP_DRAIN,
+    ));
     let shutdown = tokio::spawn(shutdown_signal(
         tcp.handles().to_vec(),
         socket_drain,
         shared_engine.clone(),
         scheduler.clone(),
     ));
-
-    boot_stages.lap("router");
-    log_legacy!("[Startup] Boot stages: {}", boot_stages.summary());
-
     tcp.publish(app);
     log_legacy!(
         "[Startup] API server listening on {}://{}  (loopback only)",
@@ -1185,6 +1248,23 @@ mod ownership_tests {
         }
     }
 
+    #[test]
+    fn the_boot_report_opens_with_the_owner_lock_wait() {
+        let source = include_str!("main.rs");
+        let body = &source[source.find("async fn run()").expect("run() exists")..];
+        let timer = body
+            .find("BootStageTimer::start()")
+            .expect("run() times its stages");
+        let owned = body.find("own_workspace(&workspace_path)").unwrap();
+        let first_lap = body.find("boot_stages.lap(").unwrap();
+        assert!(timer < owned && owned < first_lap);
+        assert!(body[first_lap..].starts_with("boot_stages.lap(\"owner lock\")"));
+        assert!(
+            body.contains("previous_teardown,"),
+            "the record carries the teardown"
+        );
+    }
+
     #[tokio::test]
     async fn a_successor_owns_the_workspace_only_after_its_predecessor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1222,10 +1302,29 @@ mod ownership_tests {
 #[cfg(test)]
 mod tcp_bind_tests {
     #[test]
+    fn boot_report_is_written_before_either_router_serves() {
+        let source = include_str!("main.rs");
+        let body = source.split_once("mod tcp_bind_tests").unwrap().0;
+        let recovery = body
+            .find("scheduler_start.prepare_backup_schedule().await")
+            .unwrap();
+        let record = body
+            .find("SystemEvent::EngineBootCompleted {")
+            .expect("boot records timings");
+        let socket = body
+            .find("tokio::spawn(lucidos_api::api::engine_socket::serve(")
+            .unwrap();
+        let tcp = body.find("tcp.publish(app)").unwrap();
+        assert!(recovery < record && record < socket && record < tcp);
+    }
+
+    #[test]
     fn the_scheduler_activates_after_api_publication() {
         let source = include_str!("main.rs");
         let body = source.split_once("mod tcp_bind_tests").unwrap().0;
-        let prepare = body.find("scheduler.prepare().await?").unwrap();
+        let prepare = body
+            .find("scheduler.prepare(&mut boot_stages).await?")
+            .unwrap();
         let seed = body
             .find("release_notice_boot::seed_cursor_at_startup(")
             .unwrap();
@@ -1234,7 +1333,7 @@ mod tcp_bind_tests {
             .find("scheduler_start.prepare_backup_schedule().await")
             .unwrap();
         let socket = body
-            .find("tokio::spawn(lucidos_agents_api::api::engine_socket::serve(")
+            .find("tokio::spawn(lucidos_api::api::engine_socket::serve(")
             .unwrap();
         let publish = body.find("tcp.publish(app)").unwrap();
         let start = body

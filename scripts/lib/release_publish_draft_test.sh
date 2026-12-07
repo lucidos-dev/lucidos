@@ -394,13 +394,13 @@ echo ""
 echo "test: a rival in-flight tag after the tag push backs this release off (executed)"
 # race_run <tag-before> <check-rc>: run the tag push and its recount under
 # recorders, and print the calls, one per comma.
-RACE_CODE="$(awk '/^tag_was_present=/{on=1} on{print} on && /^fi$/{exit}' "$PUBLISH_SH")"
+RACE_CODE="$(awk '/^release_tree_push /{on=1} on{print} on && /^fi$/{exit}' "$PUBLISH_SH")"
 race_run() {
     : >"$STUB_LOG"
     TAG_BEFORE="$1" CHECK_RC="$2" CODE="$RACE_CODE" LOG="$STUB_LOG" bash -c '
         set -Eeuo pipefail
         fail() { echo "fail" >>"$LOG"; exit 1; }
-        release_mirror_tag_sha() { printf "%s" "$TAG_BEFORE"; }
+        tag_was_present="$TAG_BEFORE"
         release_tree_push() { echo "push $3 $4" >>"$LOG"; }
         release_mirror_history_check() { echo "check $3 $4" >>"$LOG"; return "$CHECK_RC"; }
         release_tree_delete_release_tag() { echo "delete $3" >>"$LOG"; }
@@ -464,6 +464,62 @@ else
         fail "a refused advance must not settle; got: $got"
     fi
 fi
+
+echo ""
+echo "test: Phase B attaches proven RC assets before the tag can trigger the matrix"
+promotion_code="$(sed -n '/^prepare_release_draft() {/,/^end_step push /p' "$PUBLISH_SH")"
+check_promotion() {
+    local label="$1" promote="$2" state="$3" target="$4" attach_rc="$5" expected="$6" rc=0
+    : >"$STUB_LOG"
+    if [ -z "$promotion_code" ]; then
+        fail "$label: could not extract the promotion sequence"
+        return
+    fi
+    CODE="$promotion_code" LOG="$STUB_LOG" PROMOTE_RC="$promote" DRAFT_STATE="$state" \
+        DRAFT_TARGET="$target" ATTACH_RC="$attach_rc" bash -c '
+        set -Eeuo pipefail
+        fail() { echo "refuse" >>"$LOG"; exit 1; }
+        step() { :; }; end_step() { :; }
+        release_mirror_tag_sha() { :; }
+        release_rc_remote_sha() { echo COMMIT; }
+        release_draft_state() { echo "$DRAFT_STATE"; }
+        release_draft_attach_from_rc_run() {
+            echo "attach $4" >>"$LOG"
+            return "$ATTACH_RC"
+        }
+        release_mirror_history_check() { echo "history" >>"$LOG"; }
+        release_tree_push() { echo "push $3 $4" >>"$LOG"; }
+        gh() {
+            case "$1 $2" in
+                "release create") echo "create draft" >>"$LOG" ;;
+                "release edit") echo "update draft" >>"$LOG" ;;
+                "release view") echo "$DRAFT_TARGET" ;;
+                *) return 97 ;;
+            esac
+        }
+        REPO_ROOT=/nonexistent REMOTE=lucidos REPO_SLUG=fixture/mirror
+        release=0.77.0 tag=v0.77.0 commit=COMMIT BODY_FILE=/nonexistent BRANCH=main
+        mirror_main=PARENT rc_branch=rc/0.77.0
+        eval "$CODE"
+    ' >/dev/null || rc=$?
+    if [ "$(cat "$STUB_LOG")" = "$expected" ] && {
+        { [ "$expected" = "refuse" ] && [ "$rc" -eq 1 ]; } || [ "$rc" -eq 0 ];
+    }; then
+        pass "$label"
+    else
+        fail "$label: got $(cat "$STUB_LOG")"
+    fi
+}
+check_promotion "new Phase B draft attaches before triggering the workflow" COMMIT absent '' 0 \
+    $'create draft\nattach COMMIT\npush COMMIT refs/tags/v0.77.0\nhistory'
+check_promotion "same-candidate retry keeps the existing draft" COMMIT draft COMMIT 0 \
+    $'update draft\nattach COMMIT\npush COMMIT refs/tags/v0.77.0\nhistory'
+check_promotion "a draft for a different candidate stops before the tag push" COMMIT draft OLD 0 \
+    'refuse'
+check_promotion "failed RC attachment still triggers the fallback build" COMMIT absent '' 1 \
+    $'create draft\nattach COMMIT\npush COMMIT refs/tags/v0.77.0\nhistory'
+check_promotion "direct release continues to push before creating its draft" '' absent '' 0 \
+    $'push COMMIT refs/tags/v0.77.0\nhistory\ncreate draft'
 
 echo ""
 echo "── the draft publish wiring: $PASS passed, $FAIL failed ──"

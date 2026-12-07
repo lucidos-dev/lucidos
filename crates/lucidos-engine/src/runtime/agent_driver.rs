@@ -28,40 +28,10 @@ use super::agent_runtime::{
 };
 use super::agent_sandbox::SandboxedCommand;
 use super::agent_sign_in::{SignInReason, SignInSuggestion};
+pub use lucidos_core::ports::guard::{
+    canonicalize_standard_file_tool, CanonicalTool, FILE_TOOL_NO_BROAD,
+};
 use lucidos_core::runtime::{AgentCapabilities, AgentCatalogEntry, AgentId, NotesVisibility};
-
-/// Canonical classification of a coding-agent tool name for generic permission
-/// checks, command-guard routing, and grant derivation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CanonicalTool {
-    /// Shell command execution (for example `"Bash"` or `"command_execution"`).
-    Command {
-        /// Canonical tool name used for persisted workspace-wide grants (for
-        /// example `"Bash"`).
-        persisted_name: &'static str,
-        /// Whether Safe-lane commands may auto-allow even when
-        /// `coding_agent_auto_answer` is off (true for sandbox-escape approvals).
-        auto_allow_safe_without_opt_in: bool,
-    },
-    /// Single-path file write tool (for example `"Edit"`, `"Write"`,
-    /// `"MultiEdit"`, `"NotebookEdit"`).
-    FileWrite,
-    /// Multi-file patch tool whose `changes` array lists absolute target paths
-    /// (for example `"file_change"`).
-    MultiFilePatch,
-    /// File read/search tool (for example `"Read"`, `"Grep"`, `"Glob"`).
-    FileRead,
-    /// Skill invocation tool (for example `"Skill"`).
-    Skill,
-    /// Any other tool name.
-    Other,
-}
-
-impl CanonicalTool {
-    pub const fn is_command(self) -> bool {
-        matches!(self, Self::Command { .. })
-    }
-}
 
 type OwnerAttestation =
     fn(&axum::http::HeaderMap, &'static str) -> Result<(), Box<axum::response::Response>>;
@@ -106,6 +76,24 @@ pub trait CodingAgentDriver: Send + Sync {
     }
 
     fn managed_install_spec(&self) -> Option<&'static crate::engine::managed_binary::InstallSpec> {
+        None
+    }
+
+    fn upstream_install_spec(
+        &self,
+    ) -> Option<&'static crate::engine::managed_binary::UpstreamSpec> {
+        None
+    }
+
+    fn protocol_revision(&self) -> Option<u32> {
+        None
+    }
+
+    fn pinned_install_event(
+        &self,
+        _event: &crate::engine::managed_binary::InstallEvent,
+        _actor: Option<crate::engine::thread_events::MessageOrigin>,
+    ) -> Option<crate::engine::event_bus::SystemEvent> {
         None
     }
 
@@ -567,22 +555,10 @@ impl AgentRuntime for DriverRuntimeAdapter {
     }
 }
 
-pub const FILE_TOOL_NO_BROAD: &[&str] = &["Edit", "ExitPlanMode", "NotebookEdit", "Write"];
-
-pub fn canonicalize_standard_file_tool(raw_tool: &str) -> CanonicalTool {
-    match raw_tool {
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => CanonicalTool::FileWrite,
-        "Read" | "Grep" | "Glob" => CanonicalTool::FileRead,
-        "Skill" => CanonicalTool::Skill,
-        _ => CanonicalTool::Other,
-    }
-}
-
 pub(crate) fn merge_protected_path_markers<'a>(
     driver_marker_sets: impl IntoIterator<Item = &'a [&'static str]>,
 ) -> Vec<&'static str> {
-    let mut markers =
-        crate::engine::coding_command_grants::UNIVERSAL_PROTECTED_PATH_MARKERS.to_vec();
+    let mut markers = lucidos_core::ports::guard::UNIVERSAL_PROTECTED_PATH_MARKERS.to_vec();
     for set in driver_marker_sets {
         for &marker in set {
             if !markers.contains(&marker) {

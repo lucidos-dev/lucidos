@@ -1,25 +1,32 @@
 //! Cross-crate integration tests exercising `lucidos-runtime` drivers against
-//! `lucidos-agents-api` and `lucidos-engine`.
+//! `lucidos-api` and `lucidos-engine`.
+
+#[allow(dead_code)]
+#[path = "../src/wiring/agent_host.rs"]
+mod agent_host_wiring;
 
 use std::time::Duration;
 use tempfile::tempdir;
 use uuid::Uuid;
 
-use lucidos_agents_api::test_support::{
-    answer_driver_side_question_for_test, build_python_background_command,
-    execute_staged_and_clean_up_on_failure, EXTERNAL_WATCHDOG_LIMIT_MS,
-    WATCHDOG_INACTIVITY_LIMIT_MS,
+use lucidos_agent_session::test_support::{
+    answer_driver_side_question_for_test, EXTERNAL_WATCHDOG_LIMIT_MS, WATCHDOG_INACTIVITY_LIMIT_MS,
 };
 use lucidos_engine::core::shell::TaskOutcome;
-use lucidos_engine::engine::bash_background::BackgroundBashRegistry;
+use lucidos_engine::core::InheritedSecrets;
 use lucidos_engine::engine::event_bus::{BusEvent, EventBus};
+use lucidos_engine::engine::ports::event_wait::{CompletionDelivery, TaskSpec};
 use lucidos_engine::engine::thread_events::{EventMeta, ThreadEvent};
 use lucidos_engine::llm::ProviderBuildContext;
 use lucidos_engine::runtime::agent_sandbox::Sandbox;
 use lucidos_engine::runtime::CodingAgent;
 use lucidos_engine::test_support::{setup_test_db, teardown_test_db, test_db_url};
+use lucidos_event_wait::engine::bash_background::BackgroundBashRegistry;
 use lucidos_runtime::runtime::python::PythonRuntime;
 use lucidos_runtime::LocalAgentBackend;
+use lucidos_tools::test_support::{
+    build_python_background_command, execute_staged_and_clean_up_on_failure,
+};
 
 #[test]
 fn build_command_raises_cc_byte_idle_deadline_past_the_engine_watchdog() {
@@ -157,12 +164,27 @@ async fn python_via_bash_background_runs_stdlib_script_and_drains_output() {
 
     let reg = BackgroundBashRegistry::new();
     let command = build_python_background_command(runtime.python_bin(), &script_path);
+    let spec = TaskSpec {
+        timeout_secs: 10,
+        description: None,
+        delivery: CompletionDelivery::EventWait,
+        inherited: InheritedSecrets::Keep,
+    };
     let (task_id, _finish_rx) = reg
-        .spawn(&command, 10, dir.path(), &[], None, None)
+        .spawn_task(
+            &Sandbox::unsandboxed(),
+            &command,
+            dir.path(),
+            &[],
+            None,
+            spec,
+        )
         .await
         .expect("spawn");
 
-    let finished = reg.wait_for_finish(&task_id, Duration::from_secs(8)).await;
+    let finished = reg
+        .wait_until_finished(&task_id, Duration::from_secs(8))
+        .await;
     assert!(finished, "python task did not finish within 8s");
 
     let snap = reg
@@ -214,12 +236,27 @@ async fn python_via_bash_background_inherits_provided_env_vars() {
     ];
     let reg = BackgroundBashRegistry::new();
     let command = build_python_background_command(runtime.python_bin(), &script_path);
+    let spec = TaskSpec {
+        timeout_secs: 10,
+        description: None,
+        delivery: CompletionDelivery::EventWait,
+        inherited: InheritedSecrets::Keep,
+    };
     let (task_id, _finish_rx) = reg
-        .spawn(&command, 10, dir.path(), &env, None, None)
+        .spawn_task(
+            &Sandbox::unsandboxed(),
+            &command,
+            dir.path(),
+            &env,
+            None,
+            spec,
+        )
         .await
         .expect("spawn");
 
-    let finished = reg.wait_for_finish(&task_id, Duration::from_secs(8)).await;
+    let finished = reg
+        .wait_until_finished(&task_id, Duration::from_secs(8))
+        .await;
     assert!(finished);
 
     let snap = reg
@@ -323,7 +360,7 @@ done
             chatgpt_plan_access: None,
             github_copilot_token_cache: None,
         },
-        std::sync::Arc::new(lucidos_agents_api::engine::agent_recovery::EngineAgentHost),
+        std::sync::Arc::new(agent_host_wiring::EngineAgentHost),
         Box::new(lucidos_engine::engine::provider_test_support::TestProviders::default()),
         std::sync::Arc::new(LocalAgentBackend),
         vec![

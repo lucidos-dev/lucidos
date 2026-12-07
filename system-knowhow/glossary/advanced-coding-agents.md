@@ -42,7 +42,7 @@ The *landing lane*'s line in the Lucidos menu says where it stands: "Main check:
 ### Main-check setting
 Which workspace runs the *main check* (ADR 0694), in Settings → Coding Agents. `here`: this workspace checks every new `main` and repairs a red one. `another-host`: another workspace checks `main`, so nothing starts here. `off`: no main check covers this workspace.
 
-Unset, it is `here` in a checkout that can run the main check, else `off`. Under `here` and `another-host`, `/harden` leaves the slow suites to the main check. Under `off`, it runs every suite before a change lands. Two workspaces set to `here` both check and both repair: set one of them to `another-host`. `lucidos main-check setting` prints it.
+Unset, it is `here` in a checkout that can run the main check, else `off`. Under `here` and `another-host`, `/harden` leaves the slow suites to the main check. Under `off`, it runs every suite before a change lands. Two workspaces set to `here` both check and both repair: set one of them to `another-host`. A workspace an agent, demo, eval or e2e run made always acts as `another-host` (ADR 0868). `lucidos main-check setting` prints it.
 
 ### Main repair
 The single repair that owns open main-check failures and flaky tests (ADR 0682). Its fix-thread identity stays stable across continued failures.
@@ -103,7 +103,7 @@ The user-clicked **Stop** action on a working *coding-agent thread*. Like **Esc*
 
 It emits `ResponseCanceled` (the visible "Canceled" chip) and `CodingAgentIdled` (the resume anchor). *Apply*, Discard and Archive are distinct: each ends the turn with its own lifecycle event. A stopped turn proposes nothing. Its work stays on the branch as *unproposed work* with reason `turn_incomplete`, and the *Not ready* strip offers **Continue** (ADR 0400). Stopped work does not block Archive: archiving sets it aside.
 
-It routes through `interrupt_agent` (`POST /api/v1/coding-agents/stop`, default `StopReason::UserStop`). A bounded fallback hard-stops only if the agent fails to honor the interrupt. Source: `crates/lucidos-agents-api/src/engine/coding_agent/control.rs`, `agent_session/lifecycle.rs` (`idle_change_write`, `SessionEndAction`).
+It routes through `interrupt_agent` (`POST /api/v1/coding-agents/stop`, default `StopReason::UserStop`). A bounded fallback hard-stops only if the agent fails to honor the interrupt. Source: `crates/lucidos-agent-loop/src/engine/coding_agent/control.rs`, `agent_session/lifecycle.rs` (`idle_change_write`, `SessionEndAction`).
 
 ### Change
 A *coding-agent*-proposed set of file edits shown as a pending branch in the UI. It is resolved by *Apply* or Discard, or kept for later by putting its thread on *hold*. Apply is a non-disruptive merge into main; an engine-affecting change then surfaces *New version available / Switch to new version*. Lifecycle events: `ChangeProposed`, `ChangeApplied`, `ChangeDiscarded`, `ChangeSetAside`, `ChangeBroughtBack`, `ChangeWithdrawn`. Stored as a row in the `changes` table. Internal (Lucidos-repo) coding-agent threads produce changes; *external-repo coding-agent threads* skip this flow.

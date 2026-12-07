@@ -95,6 +95,10 @@ impl ConsumerLock {
 
 pub mod engine {
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// Maximum time an engine may spend shutting down before it releases ownership.
+    pub const TEARDOWN_DEADLINE: Duration = Duration::from_secs(20);
 
     pub fn lock_path(workspace: &Path) -> PathBuf {
         workspace.join(".lucidos/engine.lock")
@@ -102,6 +106,11 @@ pub mod engine {
 
     pub fn pid_path(workspace: &Path) -> PathBuf {
         workspace.join(".lucidos/engine.pid")
+    }
+
+    /// Where a stopping engine records its shutdown steps for its successor's boot report.
+    pub fn teardown_report_path(workspace: &Path) -> PathBuf {
+        workspace.join(".lucidos/engine.teardown.json")
     }
 
     pub fn successor_lock_path(workspace: &Path) -> PathBuf {

@@ -66,7 +66,7 @@ test_failures_across_both_engine_libraries_are_collected() {
     local log="$SANDBOX/both.log"
     cat "$FIXTURE" > "$log"
     cat >> "$log" <<'EOF'
-     Running unittests src/lib.rs (target/debug/deps/lucidos_agents_api-0a1b2c3d4e5f6789)
+     Running unittests src/lib.rs (target/debug/deps/lucidos_api-0a1b2c3d4e5f6789)
 failures:
     api::tests::other
 

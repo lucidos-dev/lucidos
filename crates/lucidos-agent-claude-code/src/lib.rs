@@ -15,6 +15,7 @@ pub mod billing;
 pub mod cc_settings;
 pub mod claude_code;
 pub mod driver;
+mod managed;
 pub mod model_discovery;
 pub mod models;
 pub mod notes;

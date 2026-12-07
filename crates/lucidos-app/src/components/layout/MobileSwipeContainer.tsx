@@ -25,6 +25,7 @@ import {
 import { isPerfEnabled, onPerfOptInChange } from '../../utils/perfQueue';
 import { reportNavigation } from '../../utils/navigationMarks';
 import { useFocusedFieldVisible } from '../../hooks/useFocusedFieldVisible';
+import { syncSpinners } from '@lucidos/spinner-sync';
 
 export const RUBBER_BAND = 0.3;
 
@@ -522,6 +523,7 @@ export function MobileSwipeContainer() {
     drag.interrupt(mountedRef.current);
     mountedRef.current = true;
     reportNavigation('pane');
+    if (trackRef.current) syncSpinners(trackRef.current);
   }, [mobileView.value]);
 
   useEffect(() => {

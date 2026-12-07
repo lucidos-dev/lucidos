@@ -111,8 +111,9 @@ export function deriveChanges(events, { map, observedAt }) {
       units.push({ unit, armed, applied, repo });
     }
   }
+  const observedBuilds = global.filter((e) => e.type === 'EngineBuildCompleted' && toMs(e.at) <= now);
   return units
-    .map(({ unit, armed, applied, repo }) => deriveUnit(unit, { map, now, armed, global, applied, landings: landingsByRepo.get(repo) ?? [] }))
+    .map(({ unit, armed, applied, repo }) => deriveUnit(unit, { map, now, armed, global, applied, observedBuilds, landings: landingsByRepo.get(repo) ?? [] }))
     .sort((a, b) => a.events[0].seq - b.events[0].seq);
 }
 
@@ -187,7 +188,7 @@ function armedIntervals(stream) {
   return intervals;
 }
 
-function deriveUnit(unit, { map, now, armed, global, applied, landings }) {
+function deriveUnit(unit, { map, now, armed, global, applied, observedBuilds, landings }) {
   const order = map.stages.map((s) => s.name);
   const expected = new Set(map.stages.filter((s) => s.expected).map((s) => s.name));
   const visits = [];
@@ -272,6 +273,7 @@ function deriveUnit(unit, { map, now, armed, global, applied, landings }) {
     conditions,
     firstPlanFact: firstPlan ? toMs(firstPlan.at) : null,
     landedAt: applied ? toMs(applied.at) : null,
+    engineBuild: rollsOut && applied.data.requires_restart ? buildCoverage(applied, observedBuilds, landings) : null,
     firstObservedLiveAt: live?.observedAt ?? null,
     liveAt: live?.provenAt ?? null,
     leadTime: leadTime({ firstPlan, applied, content, live, conditions }),
@@ -341,8 +343,7 @@ function findLive(applied, global, landings, revert) {
   const { requires_restart: engine, client_update: frontend } = applied.data;
   if (!engine && !frontend) return { provenAt: toMs(applied.at), atLanding: true };
 
-  const contains = (commit) => matchesLanding(commit, applied) ||
-    landings.some((e) => e.seq > applied.seq && matchesLanding(commit, e));
+  const contains = landingCoverage(applied, landings);
   const priorCommits = [];
   let baseline = false;
   let unresolved = false;
@@ -375,13 +376,23 @@ function findLive(applied, global, landings, revert) {
     if (!baseline || unresolved) return { observedAt, provenAt: null };
     const provenAt = observedAt;
     if (!engine) return { observedAt, provenAt };
-    const built = global.find(
-      (e) => e.seq > applied.seq && e.seq < event.seq && e.type === 'EngineBuildCompleted' &&
-        e.data.outcome === 'succeeded' && isCommit(e.data.built_head) && contains(e.data.built_head),
-    );
+    const built = coveringBuild(applied, global, landings, event.seq);
     return { observedAt, provenAt, switchWait: { kind: 'switch', start: built ? toMs(built.at) : null, end: provenAt } };
   }
   return revert ? { observedAt: null, provenAt: null } : null;
+}
+
+export function coveringBuild(applied, global, landings, beforeSeq = Infinity) {
+  const contains = landingCoverage(applied, landings);
+  return global.find(
+    (e) => e.seq > applied.seq && e.seq < beforeSeq && e.type === 'EngineBuildCompleted' &&
+      e.data.outcome === 'succeeded' && isCommit(e.data.built_head) && contains(e.data.built_head),
+  );
+}
+
+function landingCoverage(applied, landings) {
+  return (commit) => matchesLanding(commit, applied) ||
+    landings.some((e) => e.seq > applied.seq && matchesLanding(commit, e));
 }
 
 function engineCommit(buildId) {
@@ -392,9 +403,18 @@ function isCommit(commit) {
   return typeof commit === 'string' && /^[0-9a-f]{7,64}$/i.test(commit);
 }
 
-function matchesLanding(commit, { data }) {
-  return [data.post_merge_sha, data.landing_merge_sha].some((sha) =>
-    isCommit(sha) && matchesCommit(commit, sha));
+function buildCoverage(applied, observedBuilds, landings) {
+  if (!landingCommits(applied).length) return { build: null, reason: 'no-landing-sha' };
+  const build = coveringBuild(applied, observedBuilds, landings) ?? null;
+  return { build, reason: build ? null : 'no-covering-build' };
+}
+
+function landingCommits({ data }) {
+  return [data.post_merge_sha, data.landing_merge_sha].filter(isCommit);
+}
+
+function matchesLanding(commit, landing) {
+  return landingCommits(landing).some((sha) => matchesCommit(commit, sha));
 }
 
 function matchesCommit(commit, sha) {

@@ -107,7 +107,7 @@ Settled while finishing the change.
 - **The provider step shows only where there is a real choice.** That is two
   configured routes, or a route in force that is not configured. A workspace
   with one configured backend picks a model in two steps, as before.
-- **Every chat-picker pick remembers the backend on the model's row**, compose
+- **An explicit provider pick remembers the backend on the model's row**, compose
   included. That is the one exception to the rule that a compose pick writes no
   account-wide state, and the user asked for it: the last provider picked is
   remembered per model. The draft or thread that picked also carries its own
@@ -120,3 +120,13 @@ Settled while finishing the change.
 - **A choice is parsed strictly.** An unknown provider name is refused at the
   chat request, the trigger API and the tools, rather than read as a Vertex pin.
   Only a stored route keeps the lenient fallback.
+
+### Lucidos Agent rung picker
+
+The *rung control* reuses the configured provider already set for a model or
+pinned in the draft or thread. It asks for a provider when there is no stored
+choice and multiple routes are configured, or to recover a parked choice.
+Picking a rung without the provider step neither adds a pin nor overwrites the
+model's preference. Change a model's preference under **Settings → Models →
+Manage models → Routes → Remembered**. This does not rewrite a draft or thread
+pin.

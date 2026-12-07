@@ -3,8 +3,8 @@ use crate::support::{
     local_process_client, seed_cc_thread_summary, seed_chat_thread_summary, unique_marker,
     user_client, workspace_path,
 };
-use lucidos_agents_api::engine::successor::HANDOFF_OFFER_TOKENS;
 use lucidos_engine::core::prefs;
+use lucidos_engine::engine::handoff_state::HANDOFF_OFFER_TOKENS;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;

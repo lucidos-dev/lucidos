@@ -207,7 +207,15 @@ impl AgentRegistry {
                 .any(|prefix| branch.starts_with(prefix))
         })
     }
+}
 
+impl lucidos_core::ports::git::LegacyBranchMatcher for AgentRegistry {
+    fn is_legacy_branch(&self, branch: &str) -> bool {
+        AgentRegistry::is_legacy_branch(self, branch)
+    }
+}
+
+impl AgentRegistry {
     /// Collect all agent-contributed preference specs in registration order.
     pub fn pref_specs(&self) -> Vec<&'static PrefSpec> {
         self.drivers
@@ -662,7 +670,7 @@ impl AgentRegistry {
                         supports_plan_gate: true,
                         supports_account_pin: true,
                         supports_model_discovery: true,
-                        supports_managed_install: false,
+                        supports_managed_install: true,
                         supports_mid_turn_queueing: true,
                         permission_model: PermissionModel::HookAndFlags,
                         skill_invocation: SkillInvocation::Slash,
@@ -690,7 +698,7 @@ impl AgentRegistry {
                         supports_plan_gate: true,
                         supports_account_pin: false,
                         supports_model_discovery: false,
-                        supports_managed_install: false,
+                        supports_managed_install: true,
                         supports_mid_turn_queueing: false,
                         permission_model: PermissionModel::SandboxApproval,
                         skill_invocation: SkillInvocation::Slash,
@@ -766,6 +774,20 @@ impl crate::core::draft_submission::CodingSelectionValidator for AgentRegistry {
 
     fn parse_backend(&self, value: &str) -> Option<CodingAgent> {
         self.parse_agent(value)
+    }
+}
+
+impl lucidos_core::ports::guard::GuardToolRegistry for AgentRegistry {
+    fn canonicalize_tool_name(&self, raw_tool: &str) -> CanonicalTool {
+        AgentRegistry::canonicalize_tool_name(self, raw_tool)
+    }
+
+    fn allows_broad_grant(&self, tool_name: &str) -> bool {
+        AgentRegistry::allows_broad_grant(self, tool_name)
+    }
+
+    fn protected_path_markers(&self) -> Vec<&'static str> {
+        AgentRegistry::protected_path_markers(self)
     }
 }
 
@@ -855,11 +877,6 @@ mod tests {
 
     #[test]
     fn registry_delegates_protected_paths_tool_canonicalization_broad_grants_and_allowed_tools() {
-        use crate::engine::coding_command_grants::{
-            derive_allow_pattern_with_registry, input_touches_protected_path_with_registry,
-        };
-        use crate::engine::command_guard::TrustedHeads;
-        use crate::engine::thread_events::AllowScope;
         use crate::runtime::agent_driver::CanonicalTool;
 
         let alpha = AgentId::new("alpha-agent").unwrap();
@@ -914,44 +931,6 @@ mod tests {
         );
         assert_eq!(
             registry.render_allowed_tools(&beta, vec!["WebFetch".into()]),
-            None
-        );
-
-        let protected_cmd = serde_json::json!({ "command": "echo hi > .alpha/config.json" });
-        assert!(input_touches_protected_path_with_registry(
-            &registry,
-            "exec_shell",
-            &protected_cmd
-        ));
-        assert_eq!(
-            derive_allow_pattern_with_registry(
-                &registry,
-                "exec_shell",
-                &protected_cmd,
-                AllowScope::Narrow,
-                &TrustedHeads::NONE,
-            ),
-            None
-        );
-        assert_eq!(
-            derive_allow_pattern_with_registry(
-                &registry,
-                "exec_shell",
-                &serde_json::json!({ "command": "git status" }),
-                AllowScope::Narrow,
-                &TrustedHeads::NONE,
-            )
-            .as_deref(),
-            Some("Bash(git:*)")
-        );
-        assert_eq!(
-            derive_allow_pattern_with_registry(
-                &registry,
-                "custom_no_broad",
-                &serde_json::json!({}),
-                AllowScope::Broad,
-                &TrustedHeads::NONE,
-            ),
             None
         );
     }

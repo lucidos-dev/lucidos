@@ -16,7 +16,11 @@ type MutationFuture<'a> =
 type ThreadMutation =
     Box<dyn for<'a> FnOnce(&'a mut sqlx::PgConnection) -> MutationFuture<'a> + Send>;
 
-enum ThreadAppendEffect {
+enum ThreadAppendEffect<'a> {
+    RetireAgentQuestions {
+        answer: AnswerKind,
+        tool_use_ids: &'a mut Vec<String>,
+    },
     Mutation(ThreadMutation),
     TriggerWrite(Box<SystemEvent>),
     /// The domain events an allowing *event hook* returned (ADR 0746).
@@ -33,7 +37,7 @@ use sqlx::PgPool;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
-use crate::engine::thread_events::{CancelCause, EventMeta, ThreadEvent};
+use crate::engine::thread_events::{AnswerKind, CancelCause, EventChannel, EventMeta, ThreadEvent};
 use crate::engine::thread_lifecycle::{
     self, ArchiveState, ChangeStateKind, ThreadStatus, ThreadType,
 };
@@ -534,6 +538,12 @@ pub struct EmitResult {
     /// which has no thread row. A write that answers with it lets the client
     /// hold its optimistic state until that version arrives (ADR 0437).
     pub summary_version: Option<i64>,
+}
+
+pub struct AgentQuestionRetirement {
+    pub boundary: EmitResult,
+    pub answer: AnswerKind,
+    pub tool_use_ids: Vec<String>,
 }
 
 /// Whether a failed [`EventBus::emit`] lost at the unique index `index`.
@@ -1828,17 +1838,58 @@ impl EventBus {
             .is_some())
     }
 
+    /// Retire agent cards and record the prompt or watchdog continuation together.
+    /// The append lock orders this against concurrent question posts and answers.
+    pub async fn emit_retiring_agent_questions(
+        &self,
+        thread_id: Uuid,
+        event: ThreadEvent,
+        meta: EventMeta,
+    ) -> Result<Option<AgentQuestionRetirement>, Box<dyn std::error::Error + Send + Sync>> {
+        let answer = match &event {
+            ThreadEvent::CodingAgentPromptSent { .. } => AnswerKind::Superseded,
+            ThreadEvent::ContinuationRequested { reason }
+                if reason
+                    == crate::engine::continuation_reason::AUTO_RECOVERY_AFTER_HANG_REASON =>
+            {
+                AnswerKind::Canceled
+            }
+            _ => return Err("agent question retirement requires a follow-up or watchdog".into()),
+        };
+        let mut tool_use_ids = Vec::new();
+        let appended = self
+            .append_thread_events_with_question(
+                thread_id,
+                vec![(event, meta)],
+                thread_emit_depth(thread_id),
+                current_trigger_id(),
+                None,
+                Some(ThreadAppendEffect::RetireAgentQuestions {
+                    answer: answer.clone(),
+                    tool_use_ids: &mut tool_use_ids,
+                }),
+            )
+            .await?;
+        Ok(appended
+            .and_then(|mut results| results.pop())
+            .map(|boundary| AgentQuestionRetirement {
+                boundary,
+                answer,
+                tool_use_ids,
+            }))
+    }
+
     async fn append_thread_events_with_question(
         &self,
         thread_id: Uuid,
-        events: Vec<(ThreadEvent, EventMeta)>,
+        mut events: Vec<(ThreadEvent, EventMeta)>,
         depth: u32,
         emitting_trigger_id: Option<String>,
         question: Option<(
             Option<crate::engine::thread_events::input_order::InputPosition>,
             Option<i64>,
         )>,
-        effect: Option<ThreadAppendEffect>,
+        mut effect: Option<ThreadAppendEffect<'_>>,
     ) -> Result<Option<Vec<EmitResult>>, Box<dyn std::error::Error + Send + Sync>> {
         let Append { mut tx, ticket } = self.begin_append().await?;
 
@@ -1877,6 +1928,38 @@ impl EventBus {
                 }
             }
             _ => {}
+        }
+
+        if let Some(ThreadAppendEffect::RetireAgentQuestions {
+            answer,
+            tool_use_ids,
+        }) = &mut effect
+        {
+            let actor = events[0].1.actor.clone();
+            let cards =
+                crate::engine::question_park_sql::retirable_agent_cards(&mut tx, thread_id).await?;
+            let answers = cards.into_iter().map(|(tool_use_id, channel)| {
+                tool_use_ids.push(tool_use_id.clone());
+                (
+                    ThreadEvent::UserQuestionAnswered {
+                        compose: None,
+                        tool_use_id,
+                        answer: answer.clone(),
+                        quiet: false,
+                    },
+                    EventMeta {
+                        channel: Some(
+                            channel
+                                .as_deref()
+                                .and_then(EventChannel::from_wire)
+                                .unwrap_or(EventChannel::CODING_AGENT),
+                        ),
+                        actor: actor.clone(),
+                        ..EventMeta::NONE
+                    },
+                )
+            });
+            events.splice(..0, answers);
         }
 
         // A prompt resolved in the same atomic emit is a record, not a card.
@@ -2356,7 +2439,11 @@ impl EventBus {
                 None
             }
             Some(ThreadAppendEffect::Mutation(mutation)) => Some(mutation),
-            Some(ThreadAppendEffect::ParkHookStart(_)) | None => None,
+            Some(
+                ThreadAppendEffect::ParkHookStart(_)
+                | ThreadAppendEffect::RetireAgentQuestions { .. },
+            )
+            | None => None,
         };
         let mut system_rows = Vec::with_capacity(system_events.len());
         for event in system_events {

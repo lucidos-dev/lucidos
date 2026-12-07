@@ -69,6 +69,7 @@ mod preference_test_keys;
 mod proxy;
 mod registry;
 mod relay;
+mod relay_navigation;
 mod relay_probe_cache;
 mod relay_timing;
 mod release_check;

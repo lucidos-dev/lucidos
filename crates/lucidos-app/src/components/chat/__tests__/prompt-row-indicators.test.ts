@@ -75,12 +75,11 @@ describe('the composer wires both indicators as foldable members', () => {
     expect(prompt).toMatch(/const waitingAction = waitingIndicatorAction\(\);/);
   });
 
-  it('puts todo before waiting, and leaves the WIP preview out of them', () => {
+  it('puts todo before waiting', () => {
     const todoAt = prompt.indexOf('if (todoAction) readouts.push(todoAction);');
     const waitingAt = prompt.indexOf('if (waitingAction) readouts.push(waitingAction);');
     expect(todoAt).toBeGreaterThan(-1);
     expect(waitingAt).toBeGreaterThan(todoAt);
-    expect(prompt).toContain('wipPreview: wipPreviewAction(focusedThread),');
   });
 
   it('mounts both panels outside the fold cluster', () => {

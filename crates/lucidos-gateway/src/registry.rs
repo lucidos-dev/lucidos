@@ -31,10 +31,7 @@ impl WorkspaceOrigin {
     }
 
     pub fn is_machine_made(self) -> bool {
-        match self {
-            Self::Agent | Self::Demo | Self::Eval | Self::E2e => true,
-            Self::User | Self::Unknown => false,
-        }
+        lucidos_gateway_constants::is_machine_made_workspace_origin(self.as_str())
     }
 }
 

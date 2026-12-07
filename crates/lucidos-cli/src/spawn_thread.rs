@@ -418,7 +418,8 @@ fn post_through_own_engine(
     }
 }
 
-const PAIR_STEPS: &str = "In the target's Lucidos, open Settings → Access → Pair a gateway. \
+const PAIR_STEPS: &str =
+    "On the target gateway, choose Add gateway under Settings → Access → Paired gateways. \
      Then add it as a remote gateway here.";
 
 fn not_on_this_gateway_cause(target: &str, outgoing: Option<&[String]>) -> String {
@@ -1027,7 +1028,7 @@ mod tests {
         assert!(cause.contains("--to dev@dev-local"), "{cause}");
         assert!(cause.contains("--to dev@cloud"), "{cause}");
         assert!(!cause.contains("not paired"), "{cause}");
-        assert!(!cause.contains("Pair a gateway"), "{cause}");
+        assert!(!cause.contains("Paired gateways"), "{cause}");
         let note = unverified_spawn_note(
             "dev",
             lucidos_gateway_stamp::REASON_WORKSPACE_NOT_ON_THIS_GATEWAY,
@@ -1041,7 +1042,7 @@ mod tests {
         let cause = not_on_this_gateway_cause("dev", None);
         assert!(cause.contains("lucidos workspaces targets"), "{cause}");
         assert!(cause.contains("--to dev@<pairing>"), "{cause}");
-        assert!(cause.contains("Pair a gateway"), "{cause}");
+        assert!(cause.contains("Paired gateways"), "{cause}");
     }
 
     #[test]
@@ -1057,7 +1058,7 @@ mod tests {
             Some(&[]),
         );
         assert!(
-            unpaired.contains("Settings → Access → Pair a gateway"),
+            unpaired.contains("Settings → Access → Paired gateways"),
             "{unpaired}"
         );
         assert!(unpaired.contains("remote gateway here"), "{unpaired}");

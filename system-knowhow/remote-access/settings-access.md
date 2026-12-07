@@ -236,6 +236,9 @@ Access adds a device. **Settings → Devices** lists every device and holds
 | **Revoke** | the whole machine | Stops this device reaching Lucidos, on every workspace. |
 | **Remove** | this workspace | Forgets its push subscription and its preferences here, and leaves it paired. |
 
+Raw credential grants belong to **Settings → Accounts**, under the credential or OAuth account.
+Their **Revoke** stops an app from receiving a provider token; it does not revoke a paired device.
+
 Device preferences include **Agent icon colors** in **Settings → Appearance & Behavior**.
 Removing a device forgets that choice here along with its other preferences.
 

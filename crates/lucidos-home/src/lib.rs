@@ -37,6 +37,28 @@ pub fn managed_pi_dir_in(lucidos_home: &Path) -> PathBuf {
     lucidos_home.join("pi")
 }
 
+pub fn managed_claude_code_dir_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join("claude-code")
+}
+
+pub fn managed_codex_dir_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join("codex")
+}
+
+pub fn managed_agent_dirs_in(lucidos_home: &Path) -> [PathBuf; 3] {
+    [
+        managed_pi_dir_in(lucidos_home),
+        managed_claude_code_dir_in(lucidos_home),
+        managed_codex_dir_in(lucidos_home),
+    ]
+}
+
+pub const CODING_AGENT_UPDATES_LOCK: &str = ".coding-agent-updates.lock";
+
+pub fn coding_agent_updates_cache_path_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join("coding-agent-updates.json")
+}
+
 /// The folder in a managed pi tree that holds one profile per pi process.
 pub const MANAGED_PI_PROFILES_DIR: &str = "profiles";
 

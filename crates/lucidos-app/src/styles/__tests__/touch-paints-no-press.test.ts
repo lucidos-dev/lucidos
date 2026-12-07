@@ -33,7 +33,7 @@ describe('a tap paints no background', () => {
     const setters = all.filter(({ rule }) => rule.props.has('-webkit-tap-highlight-color'));
     expect(setters.map(where)).toEqual([
       'crates/lucidos-app/src/styles/global/base.css: html',
-      'crates/lucidos-agents-api/src/api/sdk_iframe.css: html',
+      'crates/lucidos-api/src/api/sdk_iframe.css: html',
     ]);
     for (const { rule } of setters) {
       expect(rule.props.get('-webkit-tap-highlight-color')).toBe('transparent');

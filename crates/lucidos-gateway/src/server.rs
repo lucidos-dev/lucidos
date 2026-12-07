@@ -385,6 +385,11 @@ struct BootProgress {
     since: Instant,
 }
 
+enum RespawnWindow {
+    Fresh,
+    Preserve,
+}
+
 /// Whether a boot window that opened `elapsed` ago has stalled long enough to
 /// show the manual escape page instead of the auto-refreshing splash.
 fn boot_window_stalled(elapsed: Option<Duration>) -> bool {
@@ -500,6 +505,7 @@ struct GatewayInner {
     device_splices: Arc<crate::device_splices::DeviceSplices>,
     /// B's compatibility verdicts per relayed workspace, as A.
     relay_probes: crate::relay_probe_cache::RelayProbeCache,
+    remote_navigations: crate::relay_navigation::Handovers,
     /// Keeps [`GatewayState::log_device_refusal`] to one line a minute. An
     /// unpaired browser is refused once per asset, so an ungated line would
     /// bury the one a reader came for.
@@ -724,6 +730,7 @@ impl GatewayState {
                 relay_traffic: Arc::default(),
                 device_splices: Arc::default(),
                 relay_probes: Default::default(),
+                remote_navigations: Default::default(),
                 refusal_log: Mutex::new(auth::LogThrottle::default()),
                 certs: Arc::default(),
                 engine_bin: scratch.join("lucidos-engine"),
@@ -1287,6 +1294,10 @@ impl GatewayState {
 
     pub fn relay_probes(&self) -> &crate::relay_probe_cache::RelayProbeCache {
         &self.inner.relay_probes
+    }
+
+    pub(crate) fn remote_navigations(&self) -> &crate::relay_navigation::Handovers {
+        &self.inner.remote_navigations
     }
 
     /// The credential cookie name this gateway writes (`auth::device_cookie_name`).
@@ -2094,15 +2105,37 @@ impl GatewayState {
         self.inner.stopped_at.read().ok()?.get(id).copied()
     }
 
-    /// Record the current cold-boot phase for `id`. Hot path, so no async locks.
-    pub fn set_boot_phase(&self, id: &str, phase: BootPhase) {
+    /// Start a fresh boot window for a cold start or requested restart.
+    fn start_boot_phase(&self, id: &str, phase: BootPhase) {
         if let Ok(mut p) = self.inner.boot_phases.write() {
-            p.entry(id.to_string())
-                .and_modify(|bp| bp.phase = phase)
-                .or_insert(BootProgress {
+            p.insert(
+                id.to_string(),
+                BootProgress {
                     phase,
                     since: Instant::now(),
-                });
+                },
+            );
+        }
+    }
+
+    /// Keep the episode's original start time across supervisor retries.
+    fn set_boot_phase(&self, id: &str, phase: BootPhase) {
+        if let Ok(mut p) = self.inner.boot_phases.write() {
+            p.entry(id.to_string())
+                .or_insert_with(|| BootProgress {
+                    phase,
+                    since: Instant::now(),
+                })
+                .phase = phase;
+        }
+    }
+
+    /// Late engine telemetry can update an open window only.
+    pub(crate) fn update_boot_phase(&self, id: &str, phase: BootPhase) {
+        if let Ok(mut p) = self.inner.boot_phases.write() {
+            if let Some(progress) = p.get_mut(id) {
+                progress.phase = phase;
+            }
         }
     }
 
@@ -2702,8 +2735,7 @@ impl GatewayState {
     /// A respawn somebody asked for, as opposed to the supervisor's retries,
     /// so its attempt count starts over.
     async fn respawn_requested(&self, s: &mut StackRuntime) {
-        s.restart_attempts = 0;
-        self.respawn_stack(s).await;
+        self.respawn_stack(s, RespawnWindow::Fresh).await;
     }
 
     /// Restart a workspace the previous image handed over. Its engine kept
@@ -3313,7 +3345,7 @@ impl GatewayState {
                 .validate_workspace(resolved_dir)
                 .map_err(|e| ProvisionError::terminal(e.to_string()))?;
         }
-        self.set_boot_phase(&ws.id, BootPhase::ProvisioningDatabase);
+        self.start_boot_phase(&ws.id, BootPhase::ProvisioningDatabase);
         // A new boot episode starts with a clean slate, so a stale message
         // cannot outlive the condition it described.
         self.clear_boot_failure(&ws.id);
@@ -3342,12 +3374,10 @@ impl GatewayState {
         if self.inner.disposable.is_none() {
             stack::reclaim_stale_engine(resolved_dir);
         }
+        self.update_boot_phase(&ws.id, BootPhase::StartingEngine);
         let child = self
             .spawn_engine_for(ws, resolved_dir, &prov)
             .map_err(spawn_failure)?;
-        // The engine now reports finer phases through the boot-phase control
-        // endpoint until its first healthy probe clears the phase.
-        self.set_boot_phase(&ws.id, BootPhase::StartingEngine);
         Ok((prov.handle, Some(child), Health::Booting))
     }
 
@@ -4005,6 +4035,7 @@ impl GatewayState {
         // picker lists it and an Open lazy-starts it. Never tear down the
         // user's just-restored data.
         stack::reclaim_stale_engine(&resolved_dir);
+        self.start_boot_phase(&ws.id, BootPhase::StartingEngine);
         match self.spawn_engine_for(&ws, &resolved_dir, &prov) {
             Ok(child) => {
                 let stack = StackRuntime {
@@ -4027,6 +4058,7 @@ impl GatewayState {
                 crate::log_legacy!("[Gateway] restored '{}' engine on :{}", ws.id, ws.port);
             }
             Err(e) => {
+                self.clear_boot_phase(&ws.id);
                 crate::log_legacy!(
                     "[Gateway] restored '{}' but engine spawn failed ({}) — left registered (stopped)",
                     ws.id,
@@ -4557,15 +4589,25 @@ impl GatewayState {
         .await
     }
 
-    /// Respawn one stack's engine in place: stop the old process, re-ensure its
-    /// shared-cluster database, spawn fresh. Records the error on failure
-    /// rather than panicking.
-    async fn respawn_stack(&self, s: &mut StackRuntime) {
+    /// Replace an engine after a restart request or a supervisor-observed exit.
+    /// Ensure the database again and record provisioning or spawn failures.
+    async fn respawn_stack(&self, s: &mut StackRuntime, window: RespawnWindow) {
         if self.snapshot_restore_blocks(&s.ws.id) {
             return;
         }
-        stop_engine_process(s);
-        // The stream belonged to the engine just stopped.
+        match window {
+            RespawnWindow::Fresh => {
+                stop_engine_process(s);
+                s.restart_attempts = 0;
+                self.start_boot_phase(&s.ws.id, BootPhase::ProvisioningDatabase);
+            }
+            RespawnWindow::Preserve => {
+                // The supervisor already observed the exit. A live successor
+                // can now be waiting for the same workspace lock.
+                s.engine.take();
+                self.set_boot_phase(&s.ws.id, BootPhase::ProvisioningDatabase);
+            }
+        }
         s.stop_row_subscription();
         s.last_spawn = Some(Instant::now());
         s.restart_attempts += 1;
@@ -4573,7 +4615,6 @@ impl GatewayState {
         // fresh engine start its boot window with a clean count.
         s.health_misses = 0;
 
-        self.set_boot_phase(&s.ws.id, BootPhase::ProvisioningDatabase);
         // Fresh attempt, so the previous attempt's reason no longer describes
         // anything. See the matching clear in `provision_and_start`.
         self.clear_boot_failure(&s.ws.id);
@@ -4597,6 +4638,7 @@ impl GatewayState {
         };
         s.pg = prov.handle.clone();
 
+        self.update_boot_phase(&s.ws.id, BootPhase::StartingEngine);
         match self.spawn_engine_for(&s.ws, &s.resolved_dir, &prov) {
             Ok(child) => {
                 s.engine = Some(child);
@@ -4606,7 +4648,6 @@ impl GatewayState {
                 s.keeper = EngineKeeper::Gateway;
                 s.health = Health::Booting;
                 s.last_error = None;
-                self.set_boot_phase(&s.ws.id, BootPhase::StartingEngine);
                 crate::log_legacy!(
                     "[Gateway] respawned '{}' (attempt {})",
                     s.ws.id,
@@ -4839,7 +4880,7 @@ impl GatewayState {
                         outcome,
                         alive
                     );
-                    self.respawn_stack(&mut s).await;
+                    self.respawn_stack(&mut s, RespawnWindow::Preserve).await;
                 }
                 SuperviseAction::Release => {
                     // Somebody else's engine has exited, and replacing it is not
@@ -5094,38 +5135,11 @@ fn engine_process_alive(s: &mut StackRuntime) -> bool {
     stack::adopted_engine_alive(&s.resolved_dir)
 }
 
-/// Stop a stack's engine process with SIGUSR1, which the engine stops on where
-/// it ignores SIGTERM. Reaped off-thread so the supervisor is not blocked by
-/// the engine's graceful drain.
-///
-/// **Both arms reap, and that is the invariant.** The gateway is the parent of
-/// every engine it spawns, and a signal is not a wait: an engine torn down
-/// without one stays `<defunct>` until the gateway exits. Which arm runs says
-/// only whether we still hold the `Child`, never whether the process is ours.
-/// It usually still is even in the `None` arm, because `reload_gateway` re-execs
-/// in place and keeps the pid. Any new teardown path must go through one of
-/// these two.
+/// Request graceful teardown and reap off-thread. The gateway may still be the
+/// parent of a re-adopted engine even though re-exec dropped its Child handle.
 fn stop_engine_process(s: &mut StackRuntime) {
     match s.engine.take() {
-        Some(mut child) => {
-            // If the child already exited, do NOT signal its PID — the OS may
-            // have recycled it to an unrelated process. `try_wait` has reaped it
-            // by returning `Ok(Some(_))`, so dropping the handle leaks nothing.
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            #[cfg(unix)]
-            // SAFETY: signalling a still-running child pid; ESRCH if it just died.
-            unsafe {
-                libc::kill(child.id() as libc::pid_t, libc::SIGUSR1);
-            }
-            // Reap without blocking the supervisor: a graceful drain can take
-            // seconds. A plain thread rather than `spawn_blocking`, matching
-            // the handle-less arm, so this sync helper needs no tokio runtime.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
+        Some(child) => stack::stop_owned_engine(child),
         None => stack::reclaim_stale_engine(&s.resolved_dir),
     }
 }
@@ -5443,6 +5457,7 @@ pub async fn run(
                 relay_traffic: Arc::default(),
                 device_splices: Arc::default(),
                 relay_probes: Default::default(),
+                remote_navigations: Default::default(),
                 refusal_log: Mutex::new(auth::LogThrottle::default()),
                 certs: Arc::default(),
                 engine_bin,
@@ -7929,11 +7944,15 @@ mod tests {
             .expect("spawn sleep")
     }
 
-    /// A stand-in engine that a pidfile reclaim recognises: `sleep`, copied to a
-    /// file named like the engine binary. Copied rather than linked, because both
-    /// platforms report a symlinked executable by its target's name.
+    /// Copy the fixture under the name pidfile reclamation checks.
+    /// Both platforms resolve symlinks to the target executable's name.
     #[cfg(unix)]
     fn spawn_stand_in_engine_binary(dir: &Path) -> std::process::Child {
+        spawn_reclaim_fixture(dir, "stand_in_engine_body")
+    }
+
+    #[cfg(unix)]
+    fn spawn_reclaim_fixture(dir: &Path, test: &str) -> std::process::Child {
         // This test binary, not `/bin/sleep`: macOS SIGKILLs a copied Apple
         // platform binary at exec, so that stand-in died on its own.
         let engine = dir.join("lucidos-engine");
@@ -7943,11 +7962,8 @@ mod tests {
         // for writing, which a parallel test run can briefly cause.
         for _ in 0..50 {
             match std::process::Command::new(&engine)
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "server::tests::stand_in_engine_body",
-                ])
+                .args(["--ignored", "--exact", &format!("server::tests::{test}")])
+                .current_dir(dir)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -7966,6 +7982,68 @@ mod tests {
     #[ignore = "spawned by the reclaim tests as a stand-in engine"]
     fn stand_in_engine_body() {
         std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "spawned by the bounded stop tests"]
+    async fn bounded_stop_fixture() {
+        let mut stop =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).unwrap();
+        std::fs::write("ready", "").unwrap();
+        stop.recv().await;
+        if Path::new("drain").exists() {
+            std::fs::write("drained", "").unwrap();
+        } else {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_stop_paths_allow_graceful_exit_and_escalate_if_the_engine_stalls() {
+        for (owned, drains) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (_tmp, dir) = reap_scratch_dir();
+            if drains {
+                std::fs::write(dir.join("drain"), "").unwrap();
+            }
+            let mut child = spawn_reclaim_fixture(&dir, "bounded_stop_fixture");
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dir.join("ready").exists() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("engine fixture did not install its signal handler");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let grace = if drains {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(200)
+            };
+            let started = Instant::now();
+            let reaped = if owned {
+                stack::stop_child(child, grace);
+                wait_until_reaped(pid)
+            } else {
+                stack::stop_pidfile_engine(pid, grace);
+                let reaped = wait_until_reaped(pid);
+                if !reaped {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+                reaped
+            };
+
+            assert!(reaped, "engine {pid} survived (owned={owned})");
+            assert_eq!(dir.join("drained").exists(), drains, "owned={owned}");
+            if !drains {
+                assert!(started.elapsed() >= grace);
+            }
+        }
     }
 
     /// Stand in for an engine that owns `dir`: hold its owner lock and publish
@@ -8021,12 +8099,43 @@ mod tests {
         );
     }
 
-    /// A pid that is NOT our child must not hold the reaping thread, and must
-    /// not stall the caller. `waitpid` answers `ECHILD` at once for one, which is
-    /// what makes a BLOCKING wait safe to aim at a pidfile a previous gateway
-    /// process wrote. The fixture is a child we have already reaped ourselves,
-    /// so the pid is genuinely not ours and the SIGUSR1 that precedes the wait
-    /// can reach nothing (ESRCH).
+    #[cfg(unix)]
+    #[test]
+    fn reclaiming_a_workspace_stops_and_reaps_its_waiting_successor() {
+        let (_tmp, dir) = reap_scratch_dir();
+        let successor_dir = tempfile::tempdir().unwrap();
+        let mut primary = spawn_stand_in_engine_binary(&dir);
+        let mut successor = spawn_stand_in_engine_binary(successor_dir.path());
+        let primary_pid = primary.id();
+        let successor_pid = successor.id();
+        let _owner = own_as_engine(&dir, primary_pid);
+        let _waiting = lucidos_owner_lock::OwnerLock::acquire(
+            &lucidos_owner_lock::engine::successor_lock_path(&dir),
+        )
+        .unwrap();
+        std::fs::write(
+            lucidos_owner_lock::engine::successor_pid_path(&dir),
+            successor_pid.to_string(),
+        )
+        .unwrap();
+        stack::reclaim_stale_engine(&dir);
+
+        let primary_reaped = wait_until_reaped(primary_pid);
+        let successor_reaped = wait_until_reaped(successor_pid);
+        if !primary_reaped {
+            let _ = primary.kill();
+        }
+        if !successor_reaped {
+            let _ = successor.kill();
+        }
+        let _ = primary.wait();
+        let _ = successor.wait();
+        assert!(primary_reaped, "the primary engine must be reaped");
+        assert!(successor_reaped, "the waiting successor must be reaped");
+    }
+
+    /// A stale pidfile must not block the caller. The fixture is a child we
+    /// have already reaped, leaving a PID that no longer names our engine.
     #[cfg(unix)]
     #[test]
     fn reclaiming_a_pid_that_is_not_our_child_returns_promptly() {
@@ -9426,6 +9535,133 @@ mod tests {
                 .expect("the token sits in the fragment");
             assert_eq!(tail, token);
         }
+    }
+
+    fn seed_expired_boot_window(state: &GatewayState, id: &str) -> Instant {
+        let since = Instant::now() - BOOT_ESCAPE_BUDGET;
+        state.inner.boot_phases.write().unwrap().insert(
+            id.into(),
+            BootProgress {
+                phase: BootPhase::Recovering,
+                since,
+            },
+        );
+        since
+    }
+
+    #[tokio::test]
+    async fn boot_phase_control_route_updates_only_an_open_window() {
+        use tower::ServiceExt as _;
+
+        let state = GatewayState::for_tests();
+        state
+            .inner
+            .registry
+            .lock()
+            .unwrap()
+            .add(Workspace::gateway_provisioned(
+                "sample".into(),
+                "Sample".into(),
+                51999,
+            ))
+            .unwrap();
+        let app = crate::control::router().with_state(state.clone());
+        let report = |id: &str| {
+            app.clone().oneshot(
+                axum::extract::Request::builder()
+                    .method("POST")
+                    .uri(format!("/workspaces/{id}/boot-phase"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(r#"{"phase":"migrating"}"#))
+                    .unwrap(),
+            )
+        };
+
+        let since = seed_expired_boot_window(&state, "sample");
+        assert_eq!(
+            report("sample").await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        {
+            let phases = state.inner.boot_phases.read().unwrap();
+            assert_eq!(phases["sample"].phase, BootPhase::Migrating);
+            assert_eq!(phases["sample"].since, since);
+        }
+        state.clear_runtime_state("sample");
+        for id in ["sample", "unknown"] {
+            assert_eq!(report(id).await.unwrap().status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                state.boot_elapsed(id),
+                None,
+                "a report started a window for {id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_provisioning_replaces_an_expired_boot_window() {
+        let root = tempfile::tempdir().unwrap();
+        let state = GatewayState::for_tests_with_static_dir(Some(root.path().into()));
+        // Fail validation when provisioning resumes, before touching Postgres.
+        let ws = Workspace::gateway_provisioned("invalid id".into(), "Sample".into(), 51999);
+        seed_expired_boot_window(&state, &ws.id);
+        let lock = state.inner.pg_lock.lock().await;
+        let mut start = std::pin::pin!(state.provision_and_start(&ws, root.path()));
+        assert!(futures::poll!(&mut start).is_pending());
+        assert!(state.boot_elapsed(&ws.id).unwrap() < BOOT_ESCAPE_BUDGET);
+        drop(lock);
+        assert!(start.await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn requested_respawn_replaces_an_expired_boot_window() {
+        let (_tmp, dir) = reap_scratch_dir();
+        let state = GatewayState::for_tests_with_static_dir(Some(dir.clone()));
+        let mut stack = reap_test_stack(None, dir);
+        // Pause provisioning long enough to inspect the window.
+        let id = stack.ws.id.clone();
+        seed_expired_boot_window(&state, &id);
+        let _lock = state.inner.pg_lock.lock().await;
+        let mut restart = std::pin::pin!(state.respawn_requested(&mut stack));
+        assert!(futures::poll!(&mut restart).is_pending());
+        assert!(state.boot_elapsed(&id).unwrap() < BOOT_ESCAPE_BUDGET);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_respawn_preserves_the_boot_window_and_leaves_a_successor_alone() {
+        let (_tmp, dir) = reap_scratch_dir();
+        let state = GatewayState::for_tests_with_static_dir(Some(dir.clone()));
+        let mut successor = spawn_stand_in_engine_binary(&dir);
+        let _waiting = lucidos_owner_lock::OwnerLock::acquire(
+            &lucidos_owner_lock::engine::successor_lock_path(&dir),
+        )
+        .unwrap();
+        std::fs::write(
+            lucidos_owner_lock::engine::successor_pid_path(&dir),
+            successor.id().to_string(),
+        )
+        .unwrap();
+        let mut stack = reap_test_stack(None, dir);
+        let id = stack.ws.id.clone();
+        let since = seed_expired_boot_window(&state, &id);
+        let _lock = state.inner.pg_lock.lock().await;
+        let mut retry = std::pin::pin!(state.respawn_stack(&mut stack, RespawnWindow::Preserve));
+        assert!(futures::poll!(&mut retry).is_pending());
+
+        // Give a misdirected SIGUSR1 time to terminate the fixture.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let survived = matches!(successor.try_wait(), Ok(None));
+        if survived {
+            let _ = successor.kill();
+            let _ = successor.wait();
+        }
+        assert!(survived, "an automatic retry stopped a live successor");
+
+        let phases = state.inner.boot_phases.read().unwrap();
+        assert_eq!(phases[&id].since, since);
+        assert_eq!(phases[&id].phase, BootPhase::ProvisioningDatabase);
     }
 
     #[test]

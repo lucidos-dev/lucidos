@@ -237,7 +237,7 @@ mod tests {
     fn every_test_that_reads_the_source_tree_is_a_guard_test() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut found = Vec::new();
-        for crate_name in ["lucidos-core", "lucidos-engine", "lucidos-agents-api"] {
+        for crate_name in ["lucidos-core", "lucidos-engine", "lucidos-api"] {
             let src = crates.join(crate_name).join("src");
             let mut stack = vec![src.clone()];
             while let Some(dir) = stack.pop() {

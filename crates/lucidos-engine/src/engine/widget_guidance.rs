@@ -224,12 +224,12 @@ mod tests {
     #[test]
     fn both_agents_call_this_one_builder() {
         let chat = include_str!(
-            "../../../lucidos-agents-api/src/engine/chat/process/workspace_prompt_footprint.rs"
+            "../../../lucidos-chat/src/engine/chat/process/workspace_prompt_footprint.rs"
         );
         assert!(chat.contains("crate::engine::widget_guidance::build_widgets_section("));
         assert!(chat.contains("WidgetAudience::Chat { automatic }"));
         let spawn = include_str!(
-            "../../../lucidos-agents-api/src/engine/agent_session/run_session/spawn_context.rs"
+            "../../../lucidos-agent-session/src/engine/agent_session/run_session/spawn_context.rs"
         );
         assert!(spawn.contains("crate::engine::widget_guidance::build_widgets_section("));
         assert!(spawn.contains("WidgetAudience::CodingAgent"));

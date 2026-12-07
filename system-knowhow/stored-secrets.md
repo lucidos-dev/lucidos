@@ -113,8 +113,8 @@ the old key is already there.
 
 ## What this does not protect
 
-- A script that names a credential (`CRED_*`, `OAUTH_*`) gets its plain value,
-  by design.
+- Approved engine handshakes and MCP servers receive their configured secrets.
+  General scripts receive no stored credentials or OAuth tokens.
 - Proxy requests send the credential to the base URLs it covers.
 - On the packaged Mac, another program can read the Keychain item only after
   the user approves the Keychain prompt. Elsewhere, any program running as the

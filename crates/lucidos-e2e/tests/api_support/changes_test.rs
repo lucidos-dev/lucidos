@@ -265,6 +265,25 @@ async fn apply_now_announces_a_refused_apply_once() {
         resp.text().await.unwrap_or_default()
     );
 
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let ended: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE aggregate_id = $1::text AND event_type = 'ApplyNowEnded'",
+        )
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .expect("ApplyNowEnded count query failed");
+        if ended > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for ApplyNowEnded for {thread_id}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM events WHERE aggregate_id = $1::text AND event_type = 'ChangeApplyFailed'",
     )
@@ -441,7 +460,7 @@ async fn bounded_security_fix_satisfies_the_gate_and_refuses_an_unenforceable_bo
             "head_sha": "deadbeef",
             "state": "bounded_security_fix",
             "reason": "unscoped proxy key; covered by proxy_tests::refuses_foreign_host",
-            "files": ["crates/lucidos-agents-api/src/api/proxy.rs"],
+            "files": ["crates/lucidos-api-proxy/src/api/proxy.rs"],
         }))
         .send()
         .await

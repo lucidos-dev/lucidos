@@ -283,8 +283,8 @@ worked example.
 
 The apply endpoint refuses to silently apply a change with declared files
 when the branch ref has no commits — see `recover_no_commits_branch()` in
-`crates/lucidos-engine/src/engine/git_ops.rs`, called from
-`crates/lucidos-engine/src/engine/change_ops.rs` around the
+`crates/lucidos-core/src/engine/git_ops/`, called from
+`crates/lucidos-landing/src/engine/change_ops/apply.rs` around the
 `!has_branch_commits(...)` check. Before that fix, an
 empty branch could mark a change "applied" while uncommitted CC work in
 the worktree was silently discarded.
@@ -302,9 +302,9 @@ happened.
   completes. Payload includes `commits` (subjects, oldest first) and
   `requires_restart`. Defined in
   `crates/lucidos-engine/src/engine/thread_events.rs`.
-- Engine method: `LucidosEngine::apply_change` in
-  `crates/lucidos-engine/src/engine/change_ops.rs` — the underlying logic
-  that the HTTP handler delegates to. Returns `ApplyResult` (defined in
+- Engine method: `LucidosEngine::apply_change` delegates to
+  `crates/lucidos-landing/src/engine/change_ops/apply.rs` for the underlying
+  logic that the HTTP handler calls. Returns `ApplyResult` (defined in
   `crates/lucidos-engine/src/engine/types.rs`).
 - TypeScript client: `applyChange()` in
   `crates/lucidos-app/src/api/client.ts` — typed wrapper. The

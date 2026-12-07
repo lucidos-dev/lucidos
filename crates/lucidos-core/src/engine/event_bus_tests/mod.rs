@@ -51,3 +51,4 @@ mod voice_session_projection;
 mod waiting_child;
 mod wake_decision;
 mod wake_mode;
+mod woken_child_report;

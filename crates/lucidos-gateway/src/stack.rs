@@ -118,6 +118,10 @@ pub struct WorkspaceStatus {
     pub autostart: bool,
     pub origin: crate::registry::WorkspaceOrigin,
     pub machine_made: bool,
+    /// The workspace and thread that made it. Its agents are the owning
+    /// agent, for a machine-made workspace only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<crate::registry::CreatedBy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,6 +150,7 @@ impl WorkspaceStatus {
             autostart: ws.autostart,
             origin: ws.cleanup.origin,
             machine_made: ws.cleanup.origin.is_machine_made(),
+            created_by: ws.cleanup.created_by.clone(),
             last_error,
             unread_count: None,
             last_successful_backup: None,
@@ -165,6 +170,7 @@ impl StackRuntime {
             autostart: self.ws.autostart,
             origin: self.ws.cleanup.origin,
             machine_made: self.ws.cleanup.origin.is_machine_made(),
+            created_by: self.ws.cleanup.created_by.clone(),
             last_error: self.last_error.clone(),
             unread_count: self.last_unread,
             last_successful_backup: self
@@ -187,7 +193,7 @@ fn engine_env_overrides(
         ("LUCIDOS_API_PORT", ws.port.to_string().into()),
         ("LUCIDOS_WORKSPACE_ID", ws.id.clone().into()),
         (
-            "LUCIDOS_WORKSPACE_ORIGIN",
+            lucidos_gateway_constants::WORKSPACE_ORIGIN_ENV,
             ws.cleanup.origin.as_str().into(),
         ),
         ("LUCIDOS_GATEWAY_PORT", gateway_port.to_string().into()),
@@ -375,22 +381,36 @@ pub fn adopted_engine_alive(resolved_dir: &Path) -> bool {
 
 #[cfg(unix)]
 pub fn pid_is_live(pid: u32) -> bool {
-    if pid == 0 {
+    let Some(pid) = single_process_pid(pid) else {
         return false;
+    };
+    let stopping = STOPPING_ENGINES.lock().unwrap();
+    if stopping.contains(&pid) {
+        return process_exists(pid);
     }
+    probe_and_reap_process(pid)
+}
+
+#[cfg(unix)]
+fn probe_and_reap_process(pid: libc::pid_t) -> bool {
     let mut status: libc::c_int = 0;
     // SAFETY: `waitpid` with an explicit pid and `WNOHANG` never blocks, only
     // ever touches that one pid, and writes into a stack local we own.
-    let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
     if waited > 0 {
         return false;
     }
     if waited == 0 {
         return true;
     }
+    process_exists(pid)
+}
+
+#[cfg(unix)]
+fn process_exists(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 performs existence/permission checks without delivering
     // a signal; returns 0 iff the process exists.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 #[cfg(not(unix))]
@@ -399,57 +419,154 @@ pub fn pid_is_live(_pid: u32) -> bool {
 }
 
 #[cfg(unix)]
-pub fn reap_forked_pid(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    std::thread::spawn(move || {
-        let mut status: libc::c_int = 0;
-        loop {
-            // SAFETY: an explicit pid, and a stack local we own for the status.
-            // Blocks until that one pid exits, or returns ECHILD at once if it
-            // is not our child.
-            let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-            if waited >= 0 {
-                return;
-            }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return;
-            }
+const ENGINE_RECLAIM_KILL_GRACE: Duration =
+    lucidos_owner_lock::engine::TEARDOWN_DEADLINE.saturating_add(Duration::from_secs(5));
+#[cfg(unix)]
+const ENGINE_STOP_POLL: Duration = Duration::from_millis(100);
+
+#[cfg(unix)]
+static STOPPING_ENGINES: std::sync::Mutex<std::collections::BTreeSet<libc::pid_t>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A Stop followed by an Open can encounter the same engine during its drain.
+/// Keep one reaper per PID so pidfile reclamation cannot reap an owned Child.
+#[cfg(unix)]
+struct EngineStop(libc::pid_t);
+
+#[cfg(unix)]
+impl EngineStop {
+    fn claim(pid: u32) -> Option<Self> {
+        let pid = single_process_pid(pid)?;
+        if STOPPING_ENGINES.lock().unwrap().insert(pid) {
+            Some(Self(pid))
+        } else {
+            None
         }
-    });
+    }
 }
 
-#[cfg(not(unix))]
-pub fn reap_forked_pid(_pid: u32) {}
+#[cfg(unix)]
+impl Drop for EngineStop {
+    fn drop(&mut self) {
+        STOPPING_ENGINES.lock().unwrap().remove(&self.0);
+    }
+}
 
 pub fn reclaim_stale_engine(resolved_dir: &Path) {
     #[cfg(unix)]
-    if let Some(pid) = live_engine_pid(resolved_dir) {
-        let Some(signal_pid) = single_process_pid(pid) else {
-            crate::log_legacy!(
-                "[Gateway] ignoring pidfile in {} naming pid {pid}, which is no single process",
-                resolved_dir.display()
-            );
-            return;
-        };
-        if let Some(exe) = other_program_at_pid(signal_pid, ENGINE_EXECUTABLE_NAME) {
-            crate::log_legacy!(
-                "[Gateway] pidfile in {} names pid {pid}, now running {}; not signalling it",
-                resolved_dir.display(),
-                exe.display()
-            );
-            return;
+    {
+        // Read the waiting PID first in case it becomes primary during discovery.
+        let waiting = lucidos_owner_lock::engine::waiting_pid(resolved_dir);
+        let primary = live_engine_pid(resolved_dir);
+        if let Some(pid) = waiting {
+            stop_pidfile_engine(pid, ENGINE_RECLAIM_KILL_GRACE);
         }
-        // SAFETY: kill with a valid signal number on a positive pid that is
-        // not known to run anything but the engine. A dead pid returns ESRCH.
-        unsafe {
-            libc::kill(signal_pid, libc::SIGUSR1);
+        if let Some(pid) = primary.filter(|pid| Some(*pid) != waiting) {
+            stop_pidfile_engine(pid, ENGINE_RECLAIM_KILL_GRACE);
         }
-        reap_forked_pid(pid);
     }
     #[cfg(not(unix))]
     let _ = resolved_dir;
+}
+
+pub fn stop_owned_engine(child: Child) {
+    #[cfg(unix)]
+    stop_child(child, ENGINE_RECLAIM_KILL_GRACE);
+    #[cfg(not(unix))]
+    {
+        let mut child = child;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn stop_pidfile_engine(pid: u32, grace: Duration) {
+    let Some(stop) = EngineStop::claim(pid) else {
+        return;
+    };
+    if !probe_and_reap_process(stop.0)
+        || !pid_runs_engine(stop.0)
+        || !signal_process(stop.0, libc::SIGUSR1)
+    {
+        return;
+    }
+    std::thread::spawn(move || reap_or_kill_pid(stop, grace));
+}
+
+#[cfg(unix)]
+fn reap_or_kill_pid(stop: EngineStop, grace: Duration) {
+    let pid = stop.0;
+    if wait_until_deadline(grace, || !probe_and_reap_process(pid)) {
+        return;
+    }
+    if pid_runs_engine(pid) && signal_process(pid, libc::SIGKILL) {
+        // A re-adopted engine can still be our child after a gateway re-exec.
+        // SAFETY: PID is positive and the status pointer can be null.
+        while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn stop_child(mut child: Child, grace: Duration) {
+    let Some(stop) = EngineStop::claim(child.id()) else {
+        return;
+    };
+    if matches!(child.try_wait(), Ok(None)) {
+        signal_process(stop.0, libc::SIGUSR1);
+        std::thread::spawn(move || wait_or_kill_child(stop, child, grace));
+    }
+}
+
+#[cfg(unix)]
+fn wait_or_kill_child(_stop: EngineStop, mut child: Child, grace: Duration) {
+    if !wait_until_deadline(grace, || !matches!(child.try_wait(), Ok(None))) {
+        if let Err(error) = child.kill() {
+            crate::log_legacy!(
+                "[Gateway] SIGKILL of engine pid {} failed: {error}",
+                child.id()
+            );
+        }
+        let _ = child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn wait_until_deadline(grace: Duration, mut exited: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if exited() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(ENGINE_STOP_POLL));
+    }
+}
+
+#[cfg(unix)]
+fn pid_runs_engine(pid: libc::pid_t) -> bool {
+    pid_executable(pid).is_some_and(|exe| executable_is_named(&exe, ENGINE_EXECUTABLE_NAME))
+}
+
+#[cfg(unix)]
+fn signal_process(pid: libc::pid_t, signal: libc::c_int) -> bool {
+    // SAFETY: callers checked that the PID identifies one positive process.
+    if unsafe { libc::kill(pid, signal) } == 0 {
+        return true;
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ESRCH) {
+        crate::log_legacy!("[Gateway] signal {signal} to engine pid {pid} failed: {error}");
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -927,6 +1044,20 @@ mod tests {
         assert!(exe.is_some(), "a live child's executable must be readable");
         assert_eq!(other, exe);
         assert_eq!(itself, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pidfile_escalation_rechecks_the_executable() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        reap_or_kill_pid(EngineStop::claim(child.id()).unwrap(), Duration::ZERO);
+        let result = child.try_wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            matches!(result, Ok(None)),
+            "unrelated process received SIGKILL"
+        );
     }
 
     #[cfg(unix)]

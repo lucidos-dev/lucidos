@@ -1019,6 +1019,32 @@ pub async fn seed_device(pool: &PgPool, id: &str, user_agent: Option<&str>, name
     }
 }
 
+/// A connected account plus the OAuth client it was connected through, whose
+/// `token_url` decides the account's issuer.
+pub async fn seed_oauth_connection(
+    pool: &PgPool,
+    provider: &str,
+    token_url: &str,
+    access_token: &str,
+) -> uuid::Uuid {
+    let client = serde_json::json!({
+        "client_id": format!("{provider}-client"),
+        "auth_url": token_url,
+        "token_url": token_url,
+    });
+    seed_credential(
+        pool,
+        provider,
+        token_url,
+        crate::core::AuthType::OauthClient,
+        &client.to_string(),
+    )
+    .await;
+    seed_oauth_account(pool, provider, None, None, access_token, None, None, "")
+        .await
+        .unwrap_or_else(|e| panic!("seed oauth account {provider}: {e}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn seed_oauth_account(
     pool: &PgPool,
@@ -1148,17 +1174,33 @@ pub mod source_scan {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
-    fn source_roots() -> [PathBuf; 7] {
+    fn source_roots() -> Vec<PathBuf> {
+        const SIBLINGS: &[&str] = &[
+            "lucidos-engine",
+            "lucidos-api",
+            "lucidos-api-proxy",
+            "lucidos-api-threads",
+            "lucidos-tools",
+            "lucidos-chat",
+            "lucidos-agent-session",
+            "lucidos-agent-loop",
+            "lucidos-llm-providers",
+            "lucidos-runtime",
+            "lucidos-agent-claude-code",
+            "lucidos-agent-codex",
+            "lucidos-voice",
+            "lucidos-memory",
+            "lucidos-scheduler",
+            "lucidos-git",
+            "lucidos-guard",
+            "lucidos-landing",
+            "lucidos-event-wait",
+        ];
         let root = src_root();
-        [
-            root.clone(),
-            root.join("../../lucidos-engine/src"),
-            root.join("../../lucidos-agents-api/src"),
-            root.join("../../lucidos-llm-providers/src"),
-            root.join("../../lucidos-runtime/src"),
-            root.join("../../lucidos-agent-claude-code/src"),
-            root.join("../../lucidos-agent-codex/src"),
-        ]
+        let mut out = Vec::with_capacity(SIBLINGS.len() + 1);
+        out.push(root.clone());
+        out.extend(SIBLINGS.iter().map(|c| root.join(format!("../../{c}/src"))));
+        out
     }
 
     pub fn engine_source(rel: &str) -> PathBuf {
@@ -1361,6 +1403,33 @@ pub async fn hook_refusals(pool: &PgPool, slug: &str) -> i64 {
     .fetch_one(pool)
     .await
     .unwrap()
+}
+
+pub struct Fixed384Embedder;
+
+#[async_trait::async_trait]
+impl crate::ports::memory::EmbeddingProvider for Fixed384Embedder {
+    async fn embed(
+        &self,
+        _text: &str,
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(vec![0.1f32; 384])
+    }
+
+    async fn embed_batch(
+        &self,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(texts.iter().map(|_| vec![0.1f32; 384]).collect())
+    }
+
+    fn dimensions(&self) -> usize {
+        384
+    }
+
+    fn model_id(&self) -> &str {
+        "test-fixed-384"
+    }
 }
 
 #[cfg(test)]

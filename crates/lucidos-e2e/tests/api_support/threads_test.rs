@@ -385,18 +385,25 @@ async fn test_pin_into_a_custom_folder() {
 }
 
 #[tokio::test]
-async fn a_device_cannot_take_a_threads_child_reports() {
+async fn a_device_cannot_take_or_ack_a_threads_child_reports() {
     let client = user_client().await;
-    let url = format!(
-        "{}/api/v1/threads/{}/child-reports/take",
-        base_url(),
-        uuid::Uuid::new_v4()
-    );
-    let resp = client.post(&url).send().await.expect("take request failed");
-    assert_eq!(resp.status(), 403);
-    let body = resp.text().await.unwrap_or_default();
-    assert!(
-        body.contains("lucidos"),
-        "the refusal says what to use: {body}"
-    );
+    let thread_id = uuid::Uuid::new_v4();
+    for action in ["take", "ack"] {
+        let url = format!(
+            "{}/api/v1/threads/{thread_id}/child-reports/{action}",
+            base_url()
+        );
+        let resp = client
+            .post(&url)
+            .json(&serde_json::json!({"card_ids": [uuid::Uuid::new_v4().to_string()]}))
+            .send()
+            .await
+            .expect("child report request failed");
+        assert_eq!(resp.status(), 403, "{action}");
+        let body = resp.text().await.unwrap_or_default();
+        assert!(
+            body.contains("lucidos"),
+            "the refusal says what to use: {body}"
+        );
+    }
 }

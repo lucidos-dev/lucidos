@@ -44,9 +44,11 @@ tool unreachable.
   resolved private data directory. Unset for headless, disposable and source
   gateways.
 - `LUCIDOS_AGENT_SANDBOXED`: Lucidos sets `1` on sandboxed children. A nested engine whose native probe cannot nest uses its existing inherited-sandbox mode when this marker is present. Disposable package launchers preserve a supplied `1` through environment clearing; they never invent it or pass through other values. See `system-knowhow/agent-sandbox.md`.
-- `LUCIDOS_CLI_CONNECT_WAIT_SECS`: CLI engine connection retry window in whole
-  seconds (default 30; `0` disables). Invalid values use the default.
-  See `system-knowhow/lucidos-cli.md` for retry safety and response deadlines.
+- `LUCIDOS_CLI_CONNECT_WAIT_SECS`: override both CLI engine retry windows in
+  whole seconds (`0` disables). Unset or invalid values use 30 seconds for
+  refused or unreachable connections and 10 minutes for explicit boot rejections.
+  See `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` for retry
+  safety and response deadlines.
 - `LUCIDOS_SYSTEM_KNOWHOW_DIR` / `LUCIDOS_SYSTEM_WIDGETS_DIR`: the shipped
   `system-knowhow/` and `system-widgets/` (the *built-in widgets*, ADR 0415).
   Both shipped launchers set them to the staged copies, and e2e points them at

@@ -10,6 +10,35 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 
 ## Subcommands (continued)
 
+### Hidden: `lucidos coding-agent-diff-hook`
+
+A git `post-commit` hook in Lucidos-managed coding-agent worktrees. When the
+process has `LUCIDOS_THREAD_ID` set, it posts the repo root and branch to the
+parent engine. The engine then moves the thread's `coding_agent_change_state` between
+`none` and `unproposed` right after a commit. It is silent and best-effort. It
+creates no `ChangeProposed` event and no Apply-able change: the formal proposal
+still happens when the coding-agent turn idles.
+
+Do not call it from scripts. It needs the subprocess-origin headers the CLI
+attaches in spawned subprocesses.
+
+### Hidden: `lucidos merge-driver`
+
+A git merge driver, run by git for a path whose `.gitattributes` line names
+`merge=lucidos-sorted-lines` or `merge=lucidos-blocks`.
+Git passes the base, ours and theirs files. The driver writes the merge over
+ours and exits 0 for a clean merge or 1 for a conflict.
+
+- `sorted-lines` merges a list of numbered `- ` lines by number and keeps it
+  sorted.
+- `blocks` merges markdown by heading and top-level bullet, so two entries
+  added at one spot both stay. An entry both sides edited gets git's line
+  merge.
+
+Exit 2 means it did not merge, for example a file it cannot key. The
+registered command then merges the path as plain text. Nothing registers these
+drivers except a repository's own setup, so the subcommand is inert elsewhere.
+
 ### Hidden: `lucidos cc-agent-guard`
 
 The PreToolUse hook Claude Code runs before every `Agent` call in a Lucidos
@@ -212,6 +241,23 @@ before any tool call reach the user only as a short summary, which drops the
 picture. Otherwise paste it in the reply that ends your turn.
 
 **Linking an artifact in chat: use the bare store path, never a scheme.** The clickable form is the `data/`-rooted path with no URL scheme (e.g. `artifacts/ticket-workflow/node-types-and-attributes.md`, or with the leading `data/`), which the frontend's path linkifier turns into a file-preview link. There is **no `artifact:` or `file:` scheme**, and one invented by analogy to `thread:`/`app:` is a dead link. Paste the stdout link verbatim, or keep its target and swap in a friendlier label: `[OST node types & attributes](artifacts/ticket-workflow/node-types-and-attributes.md)`.
+
+### `lucidos data read <relative>`
+
+Print one `data/` file's bytes to stdout.
+
+### `lucidos data list [--pattern <glob>]`
+
+List the files under `data/` as JSON. `--pattern` filters by a glob over
+`data/`-relative paths, such as `artifacts/**/*.md`.
+
+### `lucidos data delete <relative>`
+
+Delete one file under `data/`. The engine commits and announces the deletion.
+
+`read`, `list`, `write` and `delete` take `--workspace <name>` to act in a
+workspace you created (`system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created). `data path` does not: it names a file on this
+machine.
 
 ### `lucidos data-store add <name> <source-dir>`
 

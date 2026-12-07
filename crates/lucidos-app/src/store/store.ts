@@ -167,7 +167,7 @@ export interface SettingsNavItem {
   label: string;
   short?: string;
 }
-export type SettingsNavGroup = 'Assistant' | 'Workspace' | 'Gateway' | 'This device';
+export type SettingsNavGroup = 'This device' | 'Assistant' | 'Workspace' | 'Gateway';
 export interface SettingsHomeNavItem extends SettingsNavItem {
   group: SettingsNavGroup;
 }
@@ -191,6 +191,8 @@ export const SETTINGS_SYSTEM_SUBPANEL_ITEMS: SettingsNavItem[] = [
 ];
 
 export const SETTINGS_NAV_ITEMS: SettingsHomeNavItem[] = [
+  { key: 'appearance', label: 'Appearance & Behavior', short: 'Appearance', group: 'This device' },
+  { key: 'keyboard-shortcuts', label: 'Keyboard Shortcuts', short: 'Shortcuts', group: 'This device' },
   { key: 'providers', label: 'Providers', group: 'Assistant' },
   { key: 'models', label: 'Models', group: 'Assistant' },
   { key: 'intelligence', label: 'Intelligence', group: 'Assistant' },
@@ -207,8 +209,6 @@ export const SETTINGS_NAV_ITEMS: SettingsHomeNavItem[] = [
   { key: 'devices', label: 'Devices', group: 'Gateway' },
   { key: 'users', label: 'Users', group: 'Gateway' },
   { key: 'updates', label: 'Updates & Installs', short: 'Updates', group: 'Gateway' },
-  { key: 'appearance', label: 'Appearance & Behavior', short: 'Appearance', group: 'This device' },
-  { key: 'keyboard-shortcuts', label: 'Keyboard Shortcuts', short: 'Shortcuts', group: 'This device' },
 ];
 
 export const SETTINGS_SUBVIEW_ITEMS: SettingsNavItem[] = [
@@ -640,6 +640,7 @@ export function threadIsBlocked(thread: ThreadState): boolean {
 
 export function notReadyReason(thread: ThreadState | undefined): UnproposedReason | null {
   if (!thread || thread.meta.channel !== 'claude_code' || threadUnsettled(thread)) return null;
+  if ((thread.meta.awaitedChildrenCount ?? 0) > 0) return null;
   const change = thread.meta.codingAgentChangeState;
   if (change.kind !== 'unproposed' || change.reason === null) return null;
   return agentHoldsUnreadMessage(thread) ? null : change.reason;
@@ -1039,6 +1040,9 @@ export const applyAllBatch = signal<ApplyAllBatch | null>(null);
 export const applyAllCanceling = signal(false);
 export const EMPTY_LANDING_LANE: LandingLane = { open_batch: null, waiting: [], gathering: false };
 export const landingLane = signal<LandingLane>(EMPTY_LANDING_LANE);
+export function landerEligible(): boolean {
+  return landingLane.value.lander_eligible === true;
+}
 export type LanePlace = 'in-batch' | 'waiting';
 export function lanePlace(lane: LandingLane, changeId: string | undefined): LanePlace | null {
   if (!changeId) return null;
@@ -1274,6 +1278,7 @@ export const pageTitle = computed(() =>
   documentTitle(visibleWorkspaceName.value, unreadCount.value, REMOTE_GATEWAY)
 );
 export const credentials = signal<Loadable<CredentialInfo[]>>({ status: 'not-loaded' });
+export const rawCredentialGrantsVersion = gapRefreshedVersion();
 
 export const environmentVariables = signal<Loadable<EnvironmentVariable[]>>({ status: 'not-loaded' });
 
@@ -1766,6 +1771,8 @@ export const THREAD_EVENTS_FETCH_CONCURRENCY = 4;
 export const THREAD_EVENTS_PREFETCH_LIMIT = 8;
 
 export const CONNECTION_POLL_INTERVAL_MS = 5000;
+
+export const RESTART_PROBE_INTERVAL_MS = 500;
 
 export const HEALTH_PROBE_TIMEOUT_MS = 4500;
 

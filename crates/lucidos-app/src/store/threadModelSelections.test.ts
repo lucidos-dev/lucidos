@@ -232,4 +232,66 @@ describe('pending chat rung picks', () => {
     expect(chatTurnSelection('repick').live?.model).toBe('live');
     expect(chatTurnSelection('repick').pending).toBeUndefined();
   });
+
+  it.each([
+    'ResponseGenerated',
+    'ResponseCanceled',
+    'ResponseAborted',
+    'ResponseFailed',
+    'TriggerCompleted',
+  ] as const)('drops the old live pair once %s ends that turn', (ending) => {
+    seedThread('ended', [
+      [1, { type: 'ChatTurnSettingsResolved', model: 'old', reasoning_effort: 'medium', request_event_id: 'turn-1' } as never],
+      [2, { type: 'ChatSettingsChanged', model: 'next', reasoning_effort: 'low' } as never],
+      [3, { type: ending } as never],
+    ]);
+    expect(chatTurnSelection('ended')).toEqual({ live: undefined, pending: undefined });
+  });
+
+  it('drops the old live pair while meta.status is idle during an optimistic send on a paged thread', () => {
+    const next = new Map(threadMap.value);
+    next.set('paged-send', {
+      meta: { status: 'idle' },
+      events: new Map(),
+      pendingUserMessages: [{ text: 'hello', eventId: 'ev-2' }],
+      pairStamps: [
+        { sequence: 1, event_type: 'ChatTurnSettingsResolved', request_event_id: 'turn-1', model: 'old', reasoning_effort: 'medium', provider: '' },
+        { sequence: 2, event_type: 'ChatSettingsChanged', model: 'next', reasoning_effort: 'low', provider: '' },
+      ],
+    } as unknown as ThreadState);
+    threadMap.value = next;
+    expect(chatTurnSelection('paged-send')).toEqual({ live: undefined, pending: undefined });
+  });
+
+  it('prefers a newer turn starter MessageReceived over an older turn ChatTurnSettingsResolved', () => {
+    seedThread('new-turn', [
+      [1, { type: 'ChatTurnSettingsResolved', model: 'old', reasoning_effort: 'medium', request_event_id: 'turn-1' } as never],
+      [2, { type: 'ChatSettingsChanged', model: 'next', reasoning_effort: 'low' } as never],
+      [3, { type: 'ResponseCanceled' } as never],
+      [4, { type: 'MessageReceived', model: 'next', reasoning_effort: 'low' } as never],
+    ]);
+    expect(chatTurnSelection('new-turn').live?.model).toBe('next');
+    expect(chatTurnSelection('new-turn').pending).toBeUndefined();
+  });
+
+  it('keeps the applied pair and pending pick when a follow-up is queued behind a permission card', () => {
+    seedThread('queued-perm', [
+      [1, { type: 'MessageReceived', model: 'old', reasoning_effort: 'medium' } as never],
+      [2, { type: 'ChatTurnSettingsResolved', model: 'old', reasoning_effort: 'medium', request_event_id: 'turn-1' } as never],
+      [3, { type: 'ChatSettingsChanged', model: 'next', reasoning_effort: 'low' } as never],
+      [4, { type: 'MessageReceived', text: 'follow-up', queued_for_permission: true } as never],
+    ]);
+    expect(chatTurnSelection('queued-perm').live?.model).toBe('old');
+    expect(chatTurnSelection('queued-perm').pending?.model).toBe('next');
+  });
+
+  it('keeps ChatTurnSettingsResolved authoritative over another MessageReceived in the same open turn', () => {
+    seedThread('open-turn', [
+      [1, { type: 'ChatTurnSettingsResolved', model: 'old', reasoning_effort: 'medium', request_event_id: 'turn-1' } as never],
+      [2, { type: 'ChatSettingsChanged', model: 'next', reasoning_effort: 'low' } as never],
+      [3, { type: 'MessageReceived', text: 'extra' } as never],
+    ]);
+    expect(chatTurnSelection('open-turn').live?.model).toBe('old');
+    expect(chatTurnSelection('open-turn').pending?.model).toBe('next');
+  });
 });

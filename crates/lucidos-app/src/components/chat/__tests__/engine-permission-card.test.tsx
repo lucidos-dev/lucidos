@@ -27,7 +27,7 @@ import type { Action, Holder, Lifetime, PermissionChoice, PermissionRequest } fr
 import type { QuestionOption } from '../../../store/thread-events';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const MENU_RS = readFileSync(resolve(here, '../../../../../lucidos-engine/src/engine/permission/menu.rs'), 'utf8');
+const MENU_RS = readFileSync(resolve(here, '../../../../../lucidos-core/src/engine/permission/menu.rs'), 'utf8');
 
 interface MenuRow { action: Action; thisThread: boolean; always: boolean }
 

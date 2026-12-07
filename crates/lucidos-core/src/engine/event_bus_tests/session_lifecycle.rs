@@ -580,6 +580,7 @@ async fn test_permission_request_transitions_status_to_waiting_for_user_answer()
             tool_name: "Edit".into(),
             input: serde_json::json!({"file_path": "/tmp/x"}),
             summary: "Edit /tmp/x".into(),
+            auto_resolved: false,
             grant_offer: None,
         },
         meta: EventMeta {

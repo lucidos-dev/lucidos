@@ -1,19 +1,22 @@
 import type { LandingSetting } from '../../api/client';
 import { useDelayedFlag } from '../../hooks/useDelayedLoading';
-import { setLandingSetting } from '../../store/actions/preferences';
+import { currentLandingSetting, setLandingSetting } from '../../store/actions/preferences';
 import { landingLane, preferences } from '../../store/store';
 import { Dropdown, DropdownSkeleton, type DropdownOption } from '../shared/Dropdown';
 import { LoadableError } from '../shared/LoadableError';
 import { LoadingFade } from '../shared/LoadingFade';
+import { shownSetting } from './shownSetting';
 
-const OPTIONS: DropdownOption[] = [
+export const LANDING_SETTING_OPTIONS: DropdownOption[] = [
   { value: 'here', label: 'Here', description: 'This workspace lands changes on main' },
   { value: 'another-host', label: 'Another host', description: 'Send changes to the lander through origin' },
 ];
 
 export function LandingSettingSection() {
   const prefs = preferences.value;
-  const showSkeleton = useDelayedFlag(prefs.status !== 'loaded' && prefs.status !== 'failed');
+  const setting =
+    prefs.status === 'loaded' ? shownSetting(currentLandingSetting(), landingLane.value.setting) : null;
+  const showSkeleton = useDelayedFlag(setting === null && prefs.status !== 'failed');
 
   return (
     <div class="settings-section">
@@ -31,13 +34,13 @@ export function LandingSettingSection() {
           </div>
           <div class="list-row-actions">
             <LoadingFade class="dropdown-slot" showSkeleton={showSkeleton} skeleton={<DropdownSkeleton w="7rem" />}>
-              {prefs.status === 'loaded' && (
+              {setting !== null ? (
                 <Dropdown
-                  options={OPTIONS}
-                  value={landingLane.value.setting ?? 'here'}
+                  options={LANDING_SETTING_OPTIONS}
+                  value={setting}
                   onChange={(value) => void setLandingSetting(value as LandingSetting)}
                 />
-              )}
+              ) : null}
             </LoadingFade>
           </div>
         </div>

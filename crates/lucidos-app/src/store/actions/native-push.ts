@@ -12,6 +12,7 @@ import {
 import { dispatchDeepLink, presentInAppNotification } from './in-app-notification-toast';
 import { parseDeepLinkFromSwMessage, type DeepLinkTarget } from './notification-deeplink';
 import { postClientLog } from '../../utils/liveness';
+import { sourceGeneration } from '../../utils/restoreSourceGeneration';
 import { isInAudience } from './push-audience';
 
 export const NATIVE_PUSH_STALE_AFTER_MS = 5000;
@@ -104,6 +105,7 @@ async function showNativeBanner(payload: NativePushRequestedPayload): Promise<bo
         event_id: payload.event_id ?? null,
         tap: payload.tap ?? null,
         workspace: WORKSPACE_ID,
+        restore_generation: sourceGeneration(),
       },
     });
     return accepted === true || accepted === null;

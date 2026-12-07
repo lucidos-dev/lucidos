@@ -424,7 +424,13 @@ fn system_changes_updated_matches_server_event_shape() {
     );
     assert_eq!(
         json["data"]["landing_lane"],
-        serde_json::json!({ "open_batch": null, "waiting": [], "gathering": false, "setting": "here" })
+        serde_json::json!({
+            "open_batch": null,
+            "waiting": [],
+            "gathering": false,
+            "setting": "here",
+            "lander_eligible": false,
+        })
     );
     assert_eq!(
         json["data"]["main_check"],

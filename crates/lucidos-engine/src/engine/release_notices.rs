@@ -66,6 +66,7 @@ pub enum NoticeCondition {
     HasUngrantedCodingAgentTrigger,
     CommandGuardTurnsOn,
     HasLegacyTriggerGrants,
+    HasUngrantedRawCredentialUse,
 }
 
 impl NoticeCondition {
@@ -76,6 +77,7 @@ impl NoticeCondition {
             Self::HasUngrantedCodingAgentTrigger => facts.has_ungranted_coding_agent_trigger,
             Self::CommandGuardTurnsOn => facts.command_guard_turns_on,
             Self::HasLegacyTriggerGrants => facts.has_legacy_trigger_grants,
+            Self::HasUngrantedRawCredentialUse => facts.has_ungranted_raw_credential_use,
         }
     }
 }
@@ -87,6 +89,7 @@ pub struct NoticeFacts {
     pub(crate) has_ungranted_coding_agent_trigger: bool,
     pub(crate) command_guard_turns_on: bool,
     pub(crate) has_legacy_trigger_grants: bool,
+    pub(crate) has_ungranted_raw_credential_use: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -124,12 +127,23 @@ impl NoticeFacts {
             && (has_a_trigger(trigger_configs)
                 || exposure.unapproved_mcp_server
                 || exposure.judge_unresolved);
+        let cursor = stored_cursor(pool).await;
+        let needs_inventory = running_release()
+            .is_ok_and(|running| raw_inventory_needed(all(), &running, cursor.as_deref()));
+        let has_ungranted_raw_credential_use = needs_inventory
+            && crate::core::raw_credential_grants::has_ungranted_raw_use(pool, workspace_path)
+                .await
+                .unwrap_or_else(|e| {
+                    log_legacy!("[ReleaseNotices] Could not inventory raw credential uses: {e}");
+                    true
+                });
         Self {
             memory_module,
             has_intents: workspace_has_intents(workspace_path),
             has_ungranted_coding_agent_trigger,
             command_guard_turns_on,
             has_legacy_trigger_grants: has_legacy_trigger_grants(trigger_configs),
+            has_ungranted_raw_credential_use,
         }
     }
 }
@@ -415,6 +429,20 @@ fn answered_count(notices: &[ReleaseNoticeItem], cursor: Option<&str>) -> usize 
     cursor
         .and_then(|id| notices.iter().position(|n| n.id == id))
         .map_or(0, |i| i + 1)
+}
+
+fn raw_inventory_needed(
+    notices: &[ReleaseNoticeItem],
+    running: &Version,
+    cursor: Option<&str>,
+) -> bool {
+    notices
+        .iter()
+        .skip(answered_count(notices, cursor))
+        .any(|notice| {
+            notice.only_when == Some(NoticeCondition::HasUngrantedRawCredentialUse)
+                && applies_to(notice, running)
+        })
 }
 
 fn owed<'a>(
@@ -724,6 +752,7 @@ mod tests {
         has_ungranted_coding_agent_trigger: true,
         command_guard_turns_on: true,
         has_legacy_trigger_grants: false,
+        has_ungranted_raw_credential_use: false,
     };
     pub(super) const TREE: NoticeFacts = NoticeFacts {
         memory_module: Some(MemoryModule::Tree),
@@ -1754,6 +1783,27 @@ mod tests {
         let refused = resolve(&pool, &three(), &v("3.0.0"), &CLASSIC, "a", None).await;
         assert!(refused.is_err(), "an unreadable cursor must not be written");
         teardown_test_db(&db_name).await;
+    }
+
+    #[test]
+    fn raw_use_notice_scans_only_while_owed_and_requires_a_raw_use() {
+        let mut notices = three();
+        notices[1].only_when = Some(NoticeCondition::HasUngrantedRawCredentialUse);
+        assert!(raw_inventory_needed(&notices, &v("3.0.0"), None));
+        assert!(!raw_inventory_needed(&notices, &v("1.0.0"), None));
+        assert!(!raw_inventory_needed(&notices, &v("3.0.0"), Some("b")));
+        let clean = view(&notices, &v("3.0.0"), &TREE, Some("a"));
+        assert_eq!(clean.next_id.as_deref(), Some("c"));
+        let raw = NoticeFacts {
+            has_ungranted_raw_credential_use: true,
+            ..TREE
+        };
+        assert_eq!(
+            view(&notices, &v("3.0.0"), &raw, Some("a"))
+                .next_id
+                .as_deref(),
+            Some("b")
+        );
     }
 
     mod guard_tests {

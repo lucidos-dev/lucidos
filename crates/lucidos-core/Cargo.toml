@@ -27,6 +27,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
+cron = "0.15"
 libc = "0.2"
 lucidos-tailscale = { path = "../lucidos-tailscale" }
 lucidos-home = { path = "../lucidos-home" }

@@ -64,6 +64,7 @@ export type Action =
   | 'grant-trigger-programs'
   | 'grant-trigger-folders'
   | 'start-remote-thread'
+  | 'use-raw-credential'
   | 'create-top-thread'
   | 'detach-child'
   | 'spawn-successor';
@@ -1084,6 +1085,15 @@ export type MessageOrigin =
        *  to keep every `MessageOrigin` small. */
       remote_start?: RemoteStartAsk;
     }
+  /** Mode = Agent. An agent thread in the workspace that created this
+   *  machine-made workspace, acting here as its owning agent. Only the
+   *  gateway's `Act` stamp builds it, after the registry names the caller's
+   *  workspace as this workspace's creator. */
+  | {
+      kind: 'owning_agent';
+      workspace_id: string;
+      thread_id: string;
+    }
   /** Mode = Human, Agent, or Engine (carried in `mode`). Bidirectional link
    *  to another thread in the same workspace. `direction = Parent` means
    *  the linked thread *spawned* the receiving thread. `direction = Child`
@@ -1174,7 +1184,12 @@ export type PermissionChoice =
   | { kind: 'unpause' }
   | { kind: 'refuse' }
   | { kind: 'refuse_standing' }
-  | { kind: 'revoke' };
+  | { kind: 'revoke' }
+  | {
+      kind: 'grant_app_token';
+      provider: string;
+      app_id: string;
+    };
 
 export interface PermissionRequest {
   action: Action;
@@ -2244,10 +2259,24 @@ export type ThreadEvent =
       /** Who initiated. Absent when an internal state machine acted. */
       actor?: MessageOrigin;
     }
-  /** INVARIANT: The coding agent took a child's report mid-turn, through its own
-   *  `lucidos` call, before its driver delivered the queued copy. The engine
-   *  withdrew that copy, so the report reaches the agent once. Follows the
-   *  card, so the boot refire treats the card as handled. */
+  /** INVARIANT: The engine withdrew a child report from the agent's queue and
+   *  offered it to the CLI for a mid-turn take. The card stays owed until a
+   *  later `ChildReportTaken`, `CodingAgentInputRead`, or `QueuedMessageRemoved`
+   *  settles it. */
+  | {
+      type: 'ChildReportTakeOffered';
+      input_event_id: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  /** INVARIANT: The CLI acknowledged a child report after printing it. The engine
+   *  withdrew the queued copy before the take, persisted `ChildReportTakeOffered`,
+   *  and retries delivery if the CLI does not acknowledge it. This event settles
+   *  the card so boot refire and later redeliveries skip it. */
   | {
       type: 'ChildReportTaken';
       input_event_id: string;
@@ -2260,7 +2289,7 @@ export type ThreadEvent =
     }
   /** INVARIANT: An effort restart interrupted the turn before the coding agent read
    *  the input that opened it, so the agent never will. The input stays
-   *  owed until a later `CodingAgentInputRead` names it, and the next
+   *  owed until a later `CodingAgentInputRead` or `ChildReportTaken` names it, and the next
    *  session to start delivers it (`agent_session::stranded_follow_ups`). */
   | {
       type: 'CodingAgentInputDiscarded';
@@ -3445,6 +3474,8 @@ export type ThreadEvent =
       tool_name: string;
       input: Record<string, unknown>;
       summary: string;
+      /** INVARIANT: The engine emitted the resolution atomically with this request. */
+      auto_resolved?: boolean;
       grant_offer?: GrantOffer;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
@@ -4225,6 +4256,7 @@ const THREAD_EVENT_TYPE_FLAGS = {
   CodingAgentUserMessageSent: true,
   CodingAgentPromptSent: true,
   CodingAgentInputRead: true,
+  ChildReportTakeOffered: true,
   ChildReportTaken: true,
   CodingAgentInputDiscarded: true,
   MissingHardeningDetected: true,

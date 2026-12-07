@@ -268,6 +268,7 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
         // see its row in `status_transitions`.
         "CodingAgentInputRead" => EventClass::Metadata,
         "CodingAgentInputDiscarded" => EventClass::Metadata,
+        "ChildReportTakeOffered" => EventClass::Metadata,
         "ChildReportTaken" => EventClass::Metadata,
         "ThreadStarted" | "ThreadDiscarded" | "HomeThreadCreated" => EventClass::Metadata,
         "ImageUploaded" | "HookStartParked" => EventClass::Metadata,
@@ -442,6 +443,7 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "CodingAgentPromptSent",
         "CodingAgentInputRead",
         "CodingAgentInputDiscarded",
+        "ChildReportTakeOffered",
         "ChildReportTaken",
         "CodingAgentIdled",
         "ContinuationRequested",
@@ -688,6 +690,7 @@ pub fn resolve_transition(
         | "CodingAgentPromptSent"
         | "CodingAgentInputRead"
         | "CodingAgentInputDiscarded"
+        | "ChildReportTakeOffered"
         | "ChildReportTaken"
         | "MissingHardeningDetected"
         | "CodingAgentSettingsChanged"

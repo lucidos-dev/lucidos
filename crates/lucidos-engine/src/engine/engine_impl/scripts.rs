@@ -60,23 +60,22 @@ impl LucidosEngine {
             .await
     }
 
+    /// INVARIANT: General subprocess environment. Stored credentials and OAuth tokens
+    /// stay engine-only; HTTP and mailbox operations use broker routes (ADR 0698).
     pub(crate) async fn build_script_env_vars(
         &self,
         thread_id: Option<Uuid>,
         emitting_trigger_id: Option<&str>,
-        mentions: &crate::core::credentials::SecretMentions,
     ) -> ScriptEnv {
-        let mut env = named_secret_env_vars(&self.pool, mentions).await;
-        let mut vars = self
-            .build_env_without_secrets(subprocess_origin_env_vars(
-                thread_id,
-                crate::scheduler::user_tasks::current_event_trigger_depth(),
-                emitting_trigger_id,
-            ))
-            .await;
-        vars.append(&mut env.vars);
-        env.vars = vars;
-        env
+        ScriptEnv {
+            vars: self
+                .build_env_without_secrets(subprocess_origin_env_vars(
+                    thread_id,
+                    crate::scheduler::user_tasks::current_event_trigger_depth(),
+                    emitting_trigger_id,
+                ))
+                .await,
+        }
     }
 
     /// INVARIANT: Env for a coding agent's *background task*: what the agent's own shell
@@ -152,14 +151,25 @@ impl LucidosEngine {
         env_vars
     }
 
+    /// INVARIANT: Raw credential lookups fail with broker guidance and never raise a grant card.
     pub async fn build_tool_env_vars(
         &self,
         thread_id: Uuid,
-        mentions: &crate::core::credentials::SecretMentions,
-    ) -> ScriptEnv {
+        command: &str,
+    ) -> Result<ScriptEnv, String> {
+        let mentions =
+            crate::core::credentials::SecretMentions::of_command(command, self.workspace_path());
+        if let Some(note) =
+            crate::core::raw_credential_grants::raw_lookup_note(self.pool(), &mentions)
+                .await
+                .map_err(|e| format!("Could not check raw credential uses: {e}"))?
+        {
+            return Err(note);
+        }
         let trigger = crate::scheduler::user_tasks::current_trigger_id();
-        self.build_script_env_vars(Some(thread_id), trigger.as_deref(), mentions)
-            .await
+        Ok(self
+            .build_script_env_vars(Some(thread_id), trigger.as_deref())
+            .await)
     }
 
     pub fn trigger_execution_sandbox(
@@ -222,21 +232,26 @@ impl LucidosEngine {
         for (i, arg) in args.iter().enumerate() {
             env_vars.push((format!("LUCIDOS_ARG_{}", i), arg.clone()));
         }
-        let script_env = self
-            .build_script_env_vars(
-                None,
-                emitting_trigger_id,
-                &crate::core::credentials::SecretMentions::of_script_file(&full_path),
-            )
-            .await;
-        if let Some(note) = &script_env.secret_note {
-            log_legacy!("[Script] {script_path}: {note}");
+        let mentions = crate::core::credentials::SecretMentions::of_script_file(&full_path);
+        if let Some(note) =
+            crate::core::raw_credential_grants::raw_lookup_note(self.pool(), &mentions).await?
+        {
+            return Err(note.into());
         }
+        let script_env = self.build_script_env_vars(None, emitting_trigger_id).await;
         env_vars.extend(script_env.vars.iter().cloned());
         env_vars.extend(extra_env.iter().cloned());
 
-        let secrets =
+        let mut secrets =
             crate::core::subprocess_secret_values(&env_vars, crate::core::inherited_secret_env());
+        match crate::core::credentials::stored_secret_values(self.pool()).await {
+            Ok(stored) => secrets.extend(stored),
+            Err(e) => {
+                crate::log_legacy!(
+                    "[Script] Could not read stored secrets to mask script output: {e}"
+                )
+            }
+        }
 
         let sandbox =
             crate::runtime::agent_sandbox::Sandbox::resolve(self.pool(), self.workspace_path())
@@ -279,6 +294,15 @@ impl LucidosEngine {
                 return Err(msg.into());
             }
         };
+
+        match crate::core::credentials::stored_secret_values(self.pool()).await {
+            Ok(stored) => secrets.extend(stored),
+            Err(e) => {
+                crate::log_legacy!(
+                    "[Script] Could not read stored secrets to mask script output: {e}"
+                )
+            }
+        }
 
         let run = match result {
             Ok(run) => run,
@@ -347,85 +371,6 @@ impl LucidosEngine {
 #[derive(Debug, Default)]
 pub struct ScriptEnv {
     pub vars: Vec<(String, String)>,
-    pub secret_note: Option<String>,
-}
-
-impl ScriptEnv {
-    pub fn with_note(&self, mut result: String) -> String {
-        if let Some(note) = &self.secret_note {
-            if !result.is_empty() {
-                result.push_str("\n\n");
-            }
-            result.push_str(note);
-        }
-        result
-    }
-}
-
-pub(crate) async fn named_secret_env_vars(
-    pool: &sqlx::PgPool,
-    mentions: &crate::core::credentials::SecretMentions,
-) -> ScriptEnv {
-    use crate::core::credentials::NamedSecretVars;
-    use crate::core::credentials::{named_credential_env_vars, secret_names_note};
-    use crate::core::{oauth, CredentialStore, OAuthStore};
-    let mut named = NamedSecretVars::default();
-    let mut lookup_failed = false;
-
-    if mentions.wants_credentials() {
-        match CredentialStore::list_all_with_secrets(pool).await {
-            Ok(creds) => {
-                let resolver = crate::core::secret_reference::engine_resolver(pool);
-                named.extend(named_credential_env_vars(creds, mentions, &resolver).await)
-            }
-            Err(e) => {
-                lookup_failed = true;
-                log_legacy!("[Script] Failed to load credentials for env injection: {e}");
-            }
-        }
-    }
-
-    if mentions.wants_oauth() {
-        match OAuthStore::list_all_with_tokens(pool).await {
-            Ok(accounts) => {
-                let mut chosen = Vec::new();
-                for mut account in accounts {
-                    let names = oauth::account_env_names(&account.provider);
-                    named.known_names.extend(names.iter().cloned());
-                    if !names.iter().any(|name| mentions.names(name)) {
-                        continue;
-                    }
-                    if let Err(e) = oauth::refresh_oauth_if_needed(pool, &mut account).await {
-                        log_legacy!(
-                            "[Script] OAuth refresh failed for {}: {e}",
-                            account.provider
-                        );
-                    }
-                    chosen.push(account);
-                }
-                named.env_vars.extend(oauth::account_env_vars(chosen));
-            }
-            Err(e) => {
-                lookup_failed = true;
-                log_legacy!("[Script] Failed to load OAuth accounts for env injection: {e}");
-            }
-        }
-    }
-
-    let names_note = if lookup_failed {
-        None
-    } else {
-        secret_names_note(mentions, &named.known_names)
-    };
-    let notes: Vec<String> = [names_note, named.unavailable_note()]
-        .into_iter()
-        .flatten()
-        .collect();
-    let secret_note = (!notes.is_empty()).then(|| notes.join("\n"));
-    ScriptEnv {
-        vars: named.env_vars,
-        secret_note,
-    }
 }
 
 pub async fn stored_secret_values(pool: &sqlx::PgPool) -> Result<Vec<String>, String> {
@@ -640,132 +585,96 @@ mod tests {
         );
     }
 
-    use crate::core::credentials::SecretMentions;
-    use crate::core::{AuthType, CredentialStore, OAuthStore};
-    use crate::engine::event_bus::EventBus;
+    #[tokio::test]
+    async fn general_commands_never_receive_stored_secrets() {
+        use crate::core::AuthType;
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        crate::test_support::seed_credential(
+            &pool,
+            "example",
+            "https://api.example.com",
+            AuthType::Bearer,
+            "credential-canary",
+        )
+        .await;
+        crate::core::OAuthStore::connect(
+            &pool,
+            &engine.event_bus,
+            "google",
+            Some("user@example.com"),
+            None,
+            "oauth-canary",
+            None,
+            None,
+            "",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+        let thread = crate::test_support::seed_chat_thread(&engine.event_bus, "check env").await;
+        let dir = engine.workspace_path().join("data/scripts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("helper.sh"), "echo $CRED_EXAMPLE").unwrap();
 
-    async fn store_credentials(pool: &sqlx::PgPool, bus: &EventBus) {
-        for (name, value) in [
-            ("github", "gh-secret-value"),
-            ("slack", "slack-secret-value"),
+        for command in [
+            "echo $CRED_EXAMPLE $OAUTH_GOOGLE_ACCESS_TOKEN",
+            "sh data/scripts/helper.sh",
+            "import os; print(os.environ.get('CRED_EXAMPLE'))",
         ] {
-            CredentialStore::upsert(
-                pool,
-                bus,
-                name,
-                &[],
-                AuthType::Bearer,
-                value,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let err = engine
+                .build_tool_env_vars(thread, command)
+                .await
+                .unwrap_err();
+            assert!(err.contains("lucidos proxy"), "{command}: {err}");
         }
-    }
 
-    async fn run_script_with_its_secrets(pool: &sqlx::PgPool, script: &str) -> String {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("task.sh");
-        std::fs::write(&path, script).unwrap();
-        let env = named_secret_env_vars(pool, &SecretMentions::of_script_file(&path)).await;
-        let (output, _, _, _) = run_shell_script_with_timeout(
-            &crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-            &path,
-            dir.path(),
-            &env.vars,
-            &crate::core::InheritedSecretEnv::default(),
+        for allowed in ["env", "grep CRED_EXAMPLE data/scripts/notes.txt"] {
+            let env = engine.build_tool_env_vars(thread, allowed).await.unwrap();
+            assert!(
+                !env.vars.iter().any(|(key, value)| key.starts_with("CRED_")
+                    || key.starts_with("OAUTH_")
+                    || value.contains("credential-canary")
+                    || value.contains("oauth-canary")),
+                "{allowed}"
+            );
+        }
+
+        std::fs::write(dir.join("root.sh"), "env").unwrap();
+        let sandbox = crate::runtime::agent_sandbox::Sandbox::unsandboxed();
+        let scheduled = engine.build_script_env_vars(None, None).await;
+        let (child, _, _, _) = run_shell_script_with_timeout(
+            &sandbox,
+            &dir.join("root.sh"),
+            engine.workspace_path(),
+            &scheduled.vars,
+            crate::core::inherited_secret_env(),
             std::time::Duration::from_secs(10),
         )
         .await
         .unwrap();
-        env.with_note(String::from_utf8_lossy(&output.stdout).into_owned())
-    }
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            !output.contains("CRED_EXAMPLE=") && !output.contains("OAUTH_GOOGLE_ACCESS_TOKEN="),
+            "{output}"
+        );
 
-    #[tokio::test]
-    async fn a_subprocess_gets_only_the_credential_it_names() {
-        let (pool, db) = crate::test_support::setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-        store_credentials(&pool, &bus).await;
+        std::fs::write(dir.join("root.sh"), "echo $CRED_EXAMPLE").unwrap();
+        let error = engine
+            .execute_script("data/scripts/root.sh", &[], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lucidos proxy"), "{error}");
 
-        let out = run_script_with_its_secrets(
-            &pool,
-            "echo \"github=${CRED_GITHUB:-unset}\"\nenv | grep -c '^CRED_' || true\n",
+        let cards: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE event_type = 'UserQuestionAsked'",
         )
-        .await;
-        assert!(out.contains("github=gh-secret-value"), "{out}");
-        assert!(!out.contains("slack-secret-value"), "{out}");
-        assert!(
-            out.lines().any(|line| line == "1"),
-            "exactly one CRED_ variable: {out}"
-        );
-
-        crate::test_support::teardown_test_db(&db).await;
-    }
-
-    #[tokio::test]
-    async fn an_unknown_name_runs_and_notes_the_real_names() {
-        let (pool, db) = crate::test_support::setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-        store_credentials(&pool, &bus).await;
-
-        let out = run_script_with_its_secrets(&pool, "echo \"nope=${CRED_NOPE:-unset}\"\n").await;
-        assert!(out.contains("nope=unset"), "{out}");
-        assert!(
-            out.contains("[lucidos] CRED_NOPE is not a credential in this workspace"),
-            "{out}"
-        );
-        assert!(
-            out.contains("CRED_GITHUB") && out.contains("CRED_SLACK"),
-            "{out}"
-        );
-        assert!(
-            !out.contains("gh-secret-value") && !out.contains("slack-secret-value"),
-            "{out}"
-        );
-
-        crate::test_support::teardown_test_db(&db).await;
-    }
-
-    #[tokio::test]
-    async fn an_oauth_token_reaches_only_a_script_naming_it() {
-        let (pool, db) = crate::test_support::setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-        OAuthStore::connect(
-            &pool,
-            &bus,
-            "google",
-            Some("user@example.com"),
-            None,
-            "oauth-access-value",
-            None,
-            None,
-            "",
-            "",
-            None,
-        )
+        .fetch_one(&pool)
         .await
         .unwrap();
-
-        let named = named_secret_env_vars(
-            &pool,
-            &SecretMentions::scan("curl -H \"Bearer $OAUTH_GOOGLE_ACCESS_TOKEN\""),
-        )
-        .await;
-        assert!(named
-            .vars
-            .iter()
-            .any(|(k, v)| k == "OAUTH_GOOGLE_ACCESS_TOKEN" && v == "oauth-access-value"));
-        assert!(named.secret_note.is_none());
-
-        for text in ["ls -la", "echo $CRED_GITHUB"] {
-            let unnamed = named_secret_env_vars(&pool, &SecretMentions::scan(text)).await;
-            assert!(
-                !unnamed.vars.iter().any(|(k, _)| k.starts_with("OAUTH_")),
-                "{text}"
-            );
-        }
+        assert_eq!(cards, 0, "scripts never raise raw credential cards");
 
         crate::test_support::teardown_test_db(&db).await;
     }
@@ -842,6 +751,7 @@ mod tests {
              that dies mid-request prints the request it was making, so the error path is \
              the likelier leak."
             );
+            assert!(body.contains("stored_secret_values("));
             assert!(
                 src.contains("crate::core::InheritedSecrets::Strip(inherited)"),
                 "a scheduled shell script must not inherit the engine's secrets"

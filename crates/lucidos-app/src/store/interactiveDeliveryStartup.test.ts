@@ -1,10 +1,10 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { InteractiveDeliveryService } from './interactiveDeliveryService';
 
-const mocks = vi.hoisted(() => ({ idle: undefined as undefined | { preload(): Promise<unknown> }, preload: vi.fn(), install: vi.fn(), toast: vi.fn() }));
+const mocks = vi.hoisted(() => ({ idle: undefined as undefined | { preload(): Promise<unknown> }, preload: vi.fn(), install: vi.fn(), toast: vi.fn(), removeToast: vi.fn() }));
 vi.mock('../utils/idlePrefetch', () => ({ prefetchWhenIdle: (surface: { preload(): Promise<unknown> }) => { mocks.idle = surface; } }));
 vi.mock('../utils/lazyComponent', () => ({ lazyModule: () => ({ preload: mocks.preload, get: () => ({ installInteractiveDelivery: mocks.install }) }) }));
-vi.mock('./store', () => ({ showToast: mocks.toast }));
+vi.mock('./store', () => ({ showToast: mocks.toast, removeToast: mocks.removeToast }));
 import { installDeferredInteractiveDelivery } from './interactiveDeliveryStartup';
 import { submitInteractiveRequest, resolveInteractiveForm, synchronizeInteractiveForms, snapshotInteractiveForms } from './interactiveDeliveryService';
 
@@ -60,6 +60,28 @@ it('keeps early requests through a failed load and retries without a rejected ca
   retry();
   await vi.waitFor(() => expect(service.submit).toHaveBeenCalledOnce());
   expect(mocks.preload).toHaveBeenCalledTimes(2);
+  expect(mocks.removeToast).toHaveBeenCalledWith('interactive-delivery-error');
+  stop();
+});
+
+it('keeps a failed submit error toast across background reconsider and dismisses it when Retry succeeds', async () => {
+  const stop = installDeferredInteractiveDelivery();
+  await mocks.idle!.preload();
+  vi.mocked(service.submit)
+    .mockRejectedValueOnce(new Error('Storage full'))
+    .mockResolvedValueOnce(undefined);
+  submitInteractiveRequest({ kind: 'navigation', payload: {}, preference: { threadId: 'source' } }, 'event');
+  await vi.waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+    'Interactive request delivery failed: Storage full',
+    'error',
+    expect.objectContaining({ key: 'interactive-delivery-error' }),
+  ));
+  await vi.waitFor(() => expect(service.reconsider).toHaveBeenCalledOnce());
+  expect(mocks.removeToast).not.toHaveBeenCalledWith('interactive-delivery-error');
+
+  const retry = mocks.toast.mock.calls[mocks.toast.mock.calls.length - 1]![2].action.onClick as () => void;
+  retry();
+  await vi.waitFor(() => expect(mocks.removeToast).toHaveBeenCalledWith('interactive-delivery-error'));
   stop();
 });
 

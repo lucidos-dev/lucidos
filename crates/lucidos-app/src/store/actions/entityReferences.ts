@@ -5,7 +5,7 @@ import { onDashboardEvent, refreshDashboardsNaming } from './dashboards';
 import type { Dashboard } from '../../generated/thread-event-wire';
 import { forgetAppById } from './appsById';
 import { reloadFilterFacetsIfLoaded } from './thread-loading';
-import { panelOverlay, appsList, installedPlugins, marketplaceCatalog, marketplaceScanning, triggers, credentials, environmentVariables, chatModels, oauthAccounts, repositories, llmConfigured, configuredProviders, mcpServersVersion, webhooksVersion, eventHooksVersion, permissionGrantsVersion, handshakeScriptsVersion, memoryEntriesVersion, promptFootprintVersion } from '../store';
+import { panelOverlay, appsList, installedPlugins, marketplaceCatalog, marketplaceScanning, triggers, credentials, rawCredentialGrantsVersion, environmentVariables, chatModels, oauthAccounts, repositories, llmConfigured, configuredProviders, mcpServersVersion, webhooksVersion, eventHooksVersion, permissionGrantsVersion, handshakeScriptsVersion, memoryEntriesVersion, promptFootprintVersion } from '../store';
 import { checkHealth } from '../../api/client';
 import { loadApps } from './apps';
 import { loadInstalledPlugins } from './plugins';
@@ -339,6 +339,10 @@ export function processSSEForReferences(type: string, data: Record<string, unkno
       break;
     case 'HandshakeScriptApproved':
       handshakeScriptsVersion.value++;
+      break;
+    case 'RawCredentialAccessGranted':
+    case 'RawCredentialAccessRevoked':
+      rawCredentialGrantsVersion.value++;
       break;
     case 'OAuthAccountConnected':
       handleOAuthAccountConnected(data as {

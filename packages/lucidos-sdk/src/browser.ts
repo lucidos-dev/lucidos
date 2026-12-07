@@ -19,6 +19,7 @@ import { installCapabilityRenewal, installDocumentRelativeUrls } from './frameCa
 import { inSidewaysBox, installWidgetFrame } from './widgetFrame';
 import { installOneSound } from './oneSound';
 import { installSegmentedControls } from './segmentedControl';
+import { installSpinnerSync } from './spinnerSync';
 
 export * from './index';
 
@@ -31,6 +32,7 @@ if (typeof document !== 'undefined') {
   installWidgetFrame();
   installOneSound();
   installSegmentedControls();
+  installSpinnerSync();
   if (isBridged()) {
     primeBridgedStorage()
       .catch((err) => {

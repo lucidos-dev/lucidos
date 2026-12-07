@@ -45,6 +45,19 @@ const QUEUED: Exchange = {
   steps: [],
 };
 
+const QUEUED_FROM_PARENT: Exchange = {
+  userEvent: {
+    type: 'MessageReceived',
+    text: 'Parent follow-up not read yet',
+    mode: 'agent',
+    origin: { kind: 'thread_link', thread_id: 'parent-1', title: 'Parent Thread' },
+    created: '2026-01-01T12:02:00Z',
+    _eventId: 'queued-parent-1',
+  },
+  userSeq: 7,
+  steps: [],
+};
+
 let host: HTMLDivElement;
 
 beforeEach(() => {
@@ -57,7 +70,7 @@ afterEach(() => {
   host.remove();
 });
 
-function draw(exchange: Exchange, awaitingAnswer: boolean, extra: { isQueued?: boolean } = {}) {
+function draw(exchange: Exchange, awaitingAnswer: boolean, extra: { isQueued?: boolean; readMarker?: 'sent' | 'read' } = {}) {
   act(() => {
     render(
       <ChatExchange
@@ -123,6 +136,25 @@ describe('a queued message', () => {
   it('stays at full strength behind a running turn', () => {
     draw(QUEUED, false, { isQueued: true });
     expect(host.querySelector('[data-held]')).toBeNull();
+  });
+
+  it('shows Queued and dims for a queued message from a parent behind an open question', () => {
+    draw(QUEUED_FROM_PARENT, true, { isQueued: true, readMarker: 'sent' });
+    const panel = host.querySelector('.initiator-panel');
+    expect(panel?.hasAttribute('data-held')).toBe(true);
+    expect(host.querySelector('.exchange-status-queued')?.textContent).toBe('Queued');
+    expect(host.querySelector('.exchange-status-sent')).toBeNull();
+    expect(host.querySelector('.response-panel')).toBeNull();
+    expect(host.querySelector('.queued-message-edit')).toBeNull();
+    expect(host.querySelector('.queued-message-remove')).toBeNull();
+  });
+
+  it('shows Queued at full strength for a queued message from a parent behind a running turn', () => {
+    draw(QUEUED_FROM_PARENT, false, { isQueued: true, readMarker: 'sent' });
+    expect(host.querySelector('[data-held]')).toBeNull();
+    expect(host.querySelector('.exchange-status-queued')?.textContent).toBe('Queued');
+    expect(host.querySelector('.exchange-status-sent')).toBeNull();
+    expect(host.querySelector('.response-panel')).toBeNull();
   });
 });
 

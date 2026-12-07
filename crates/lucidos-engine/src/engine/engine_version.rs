@@ -971,7 +971,7 @@ impl LucidosEngine {
     /// Whether recovery queued this thread for auto-resume. Only answers before
     /// [`resume_pending_switches`](Self::resume_pending_switches) drains the
     /// queue, so a caller must run between agent recovery and that drain.
-    pub(crate) fn switch_resume_queued(&self, thread_id: uuid::Uuid) -> bool {
+    pub fn switch_resume_queued(&self, thread_id: uuid::Uuid) -> bool {
         self.pending_switch_resumes
             .lock()
             .unwrap()
@@ -1576,7 +1576,7 @@ impl LucidosEngine {
         crate::engine::background_build::join_or_start(self);
     }
 
-    pub(crate) async fn automatic_background_rebuild(
+    pub async fn automatic_background_rebuild(
         self: &Arc<Self>,
     ) -> super::build_deferral::BuildDeferral {
         if crate::runtime::is_packaged() {

@@ -28,6 +28,10 @@ A thread another workspace spawned carries `origin: { "kind": "workspace", "work
 
 A spawn the gateway did not vouch for is `{ "kind": "unattested_caller", "claimed_workspace" }` instead. Its claimed name is a hint, never proof. Optional `claimed_thread_id` preserves the named thread as a display hint, never authority. Old events omit it.
 
+### Owning agent: `origin.kind == "owning_agent"`
+
+An act from the workspace that created this machine-made workspace carries `origin: { "kind": "owning_agent", "workspace_id", "thread_id" }` and `mode: "agent"`. `thread_id` names the acting thread in the creating workspace. Only the gateway's act stamp builds this origin, after its registry names the caller's workspace as the creator. It is an agent, never the owner: it passes no human-only gate and starts no coding agent. How an agent acts this way: `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created.
+
 ### Engine origins: `origin.kind == "engine"`
 
 When the engine writes a message or prompt, the event carries `origin: { "kind": "engine", "reason": { "kind": … } }` and `mode: "engine"`. The reason says why. The one exception is an event-wait re-entry anchor, which keeps `mode: "agent"` (§ The re-entry anchor). Two reasons seed a whole thread and name what the engine acted on:

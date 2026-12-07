@@ -1,0 +1,12 @@
+name = "lucidos-updates-worker"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+routes = [
+  { pattern = "updates.lucidos.dev/coding-agents/*", zone_name = "lucidos.dev" }
+]
+
+[[r2_buckets]]
+binding = "VERDICTS_BUCKET"
+bucket_name = "lucidos-updates-agents"

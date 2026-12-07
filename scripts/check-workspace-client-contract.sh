@@ -34,7 +34,8 @@ MODE = sys.argv[1]
 STAMP = pathlib.Path('crates/lucidos-gateway-stamp/src/workspace_client.rs')
 RECORD = pathlib.Path('crates/lucidos-gateway-stamp/workspace-client-surface.txt')
 ROUTES = [
-    pathlib.Path('crates/lucidos-agents-api/src'),
+    pathlib.Path('crates/lucidos-api/src'),
+    *sorted(pathlib.Path('crates').glob('lucidos-api-*/src')),
     *sorted(pathlib.Path('crates').glob('lucidos-agent-*/src')),
 ]
 SURFACE = pathlib.Path('docs/generated/agent-surface.json')

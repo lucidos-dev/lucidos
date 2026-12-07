@@ -20,7 +20,9 @@ pub(crate) struct Target {
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
-    /// Request another workspace's restore as the issuing agent. Never retries.
+    /// Request another workspace's restore. In a machine-made workspace this
+    /// one created it runs as the owning agent, with no card. Elsewhere it
+    /// asks as the issuing agent. Never retries.
     Restore {
         handle: String,
         /// Exact gateway workspace slug, never a filesystem path.
@@ -181,7 +183,8 @@ fn wait_job(ws: &Workspace, mut body: Value) -> Result<(u8, Value), BoxError> {
 }
 
 pub(crate) fn run(action: Action) -> Result<u8, BoxError> {
-    let (target, method, path, body, wait) = match action {
+    use crate::routing::ActRequest as Act;
+    let (target, method, path, body, wait, act) = match action {
         Action::Restore {
             handle,
             workspace,
@@ -220,6 +223,10 @@ pub(crate) fn run(action: Action) -> Result<u8, BoxError> {
             "/snapshots".into(),
             Some(json!({"label":label,"keep":keep})),
             wait,
+            (!wait).then(|| Act::SnapshotCreate {
+                label: label.clone(),
+                keep,
+            }),
         ),
         Action::List { target } => (
             target,
@@ -227,6 +234,7 @@ pub(crate) fn run(action: Action) -> Result<u8, BoxError> {
             "/snapshots".into(),
             None,
             false,
+            Some(Act::SnapshotList),
         ),
         Action::Get { handle, target } => (
             target,
@@ -234,6 +242,7 @@ pub(crate) fn run(action: Action) -> Result<u8, BoxError> {
             handle_path(&handle)?,
             None,
             false,
+            Some(Act::SnapshotGet { handle }),
         ),
         Action::Check { handle, target } => (
             target,
@@ -241,6 +250,7 @@ pub(crate) fn run(action: Action) -> Result<u8, BoxError> {
             format!("{}/check", handle_path(&handle)?),
             None,
             true,
+            None,
         ),
         Action::Status {
             job_id,
@@ -252,6 +262,7 @@ pub(crate) fn run(action: Action) -> Result<u8, BoxError> {
             format!("/snapshots/jobs/{job_id}"),
             None,
             wait,
+            None,
         ),
         Action::Delete { handle, target } => (
             target,
@@ -259,9 +270,14 @@ pub(crate) fn run(action: Action) -> Result<u8, BoxError> {
             handle_path(&handle)?,
             None,
             false,
+            None,
         ),
     };
     let ws = target_workspace(&target)?;
+    if let Some(reply) = act_in_created_workspace(&ws, act)? {
+        print_result(&reply, target.json)?;
+        return Ok(0);
+    }
     let (mut code, mut result) = request(&ws, method, &path, body.as_ref())?;
     if code == 0 && wait {
         (code, result) = wait_job(&ws, result)?;
@@ -269,12 +285,52 @@ pub(crate) fn run(action: Action) -> Result<u8, BoxError> {
     if code == 0 && result["state"]["phase"] == "failed" {
         code = 4;
     }
-    if target.json {
-        println!("{}", serde_json::to_string(&result)?);
-    } else {
-        println!("{}", serde_json::to_string_pretty(&result)?);
-    }
+    print_result(&result, target.json)?;
     Ok(code)
+}
+
+fn print_result(result: &Value, json_output: bool) -> Result<(), BoxError> {
+    if json_output {
+        println!("{}", serde_json::to_string(result)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(result)?);
+    }
+    Ok(())
+}
+
+/// The act's reply when `ws` is a machine-made workspace this agent's
+/// workspace created. `None` sends the verb straight to `ws`, as before the
+/// act existed. That covers a verb with no act and a shell with no origin
+/// token. It also covers any refusal that stopped the act before it ran.
+/// A read falls back on any failure; a write never runs twice after an
+/// uncertain outcome.
+fn act_in_created_workspace(
+    ws: &Workspace,
+    act: Option<crate::routing::ActRequest>,
+) -> Result<Option<Value>, BoxError> {
+    let Some(act) = act.filter(|_| http::has_origin_token()) else {
+        return Ok(None);
+    };
+    let Ok(own) = workspace::resolve_from_env() else {
+        return Ok(None);
+    };
+    let Some(slug) = ws
+        .root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|slug| ws.root != own.root && lucidos_gateway_stamp::is_plain_target(slug))
+    else {
+        return Ok(None);
+    };
+    let mutates = act.resolve()?.mutates();
+    match crate::routing::act_as_owner(&own, slug, act) {
+        Ok(crate::routing::OwnerAct::Done(reply)) => Ok(Some(reply)),
+        Ok(crate::routing::OwnerAct::NotOwner(_) | crate::routing::OwnerAct::Refused(_)) => {
+            Ok(None)
+        }
+        Err(_) if !mutates => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn restore_status(

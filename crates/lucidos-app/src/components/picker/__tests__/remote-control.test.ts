@@ -30,7 +30,7 @@ describe('a refused hop call says why in plain words', () => {
   it('names the missing control grant and where B turns it on', () => {
     const reason = hopRefusalReason(new GatewayError('not granted', 403, 'control-not-granted'), 'lab');
     expect(reason).toContain('lab has not allowed this gateway');
-    expect(reason).toContain('Settings → Access → Pair a gateway');
+    expect(reason).toContain('Workspaces for this gateway under Settings → Access → Paired gateways');
   });
 
   it('names an old gateway', () => {

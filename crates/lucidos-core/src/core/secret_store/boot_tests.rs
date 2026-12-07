@@ -5,6 +5,20 @@ use crate::core::secret_store::{
 };
 use crate::test_support::{setup_test_db, teardown_test_db};
 
+#[test]
+fn boot_tables_names_every_secret_table_once() {
+    use std::collections::BTreeSet;
+
+    let expected: BTreeSet<_> = SECRET_COLUMNS
+        .iter()
+        .chain(MOVED_SECRET_COLUMNS)
+        .map(|spec| spec.table)
+        .collect();
+    let tables = boot_tables();
+    assert_eq!(tables.len(), expected.len());
+    assert_eq!(tables.into_iter().collect::<BTreeSet<_>>(), expected);
+}
+
 async fn plain_database() -> (PgPool, String) {
     let (pool, db_name) = setup_test_db().await;
     seed_before_sealing(

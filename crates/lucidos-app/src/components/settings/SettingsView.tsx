@@ -1,6 +1,6 @@
 import { PREF_EXTERNAL_LINK_TARGET, PREF_IMAGE_MODEL } from '@lucidos/preference-catalog';
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
-import { aliasRetiredSettingsAnchor, currentModel, preferences, showToast, showConfirm, oauthAccounts, credentials, settingsSubview, settingsScrollTarget, settingsLinkedFragment, settingsSubviewLabel, repositories, knownOAuthProviders, oauthConnectPrefill, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded } from '../../store/store';
+import { aliasRetiredSettingsAnchor, currentModel, preferences, showToast, showConfirm, oauthAccounts, credentials, rawCredentialGrantsVersion, settingsSubview, settingsScrollTarget, settingsLinkedFragment, settingsSubviewLabel, repositories, knownOAuthProviders, oauthConnectPrefill, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded, landerEligible } from '../../store/store';
 import { devices, getDeviceId, updateDeviceName, removeDevice } from '../../store/actions/devices';
 import { currentAgentIconColors, setAgentIconColors, type AgentIconColors, setImageModel, setThemeMode, setFontFamily, setChatModelSelection, setTriggerModelSelection, currentTriggerModel, accountChatEffort, currentThemeMode, currentFontFamily, currentUiScale, currentImageModel,  currentMemoryModule, currentCommandGuard, setCommandGuard, currentCommandGuardJudge, setCommandGuardJudge, currentCodingAgentAutoAnswer, setCodingAgentAutoAnswer, currentAgentsUnsandboxed, setAgentsUnsandboxed, currentNotificationToasts, setNotificationToasts, currentInAppBrowser, setInAppBrowser, currentExternalLinkTarget, setExternalLinkTarget, externalLinkTargetConfigurable, currentMaxToolCalls, setMaxToolCalls, estimateTurnDuration, MAX_TOOL_CALLS_DEFAULT, MAX_TOOL_CALLS_MIN, MAX_TOOL_CALLS_MAX, currentStyleOverrides, clearStyleOverrides, setMotion, setThemeEffects, type ExternalLinkTarget, type ThemeMode, type FontPreference } from '../../store/actions/preferences';
 import { DEFAULT_THEME_MODE, THEME_EFFECTS_PREFS, THEME_MODES, MOTION_PREFS, type ThemeEffectsPref, type MotionPref } from '@lucidos/appearance';
@@ -28,6 +28,7 @@ import { settingsLinkAnchor } from '../search/searchIndex';
 import { setDevicePushEnabled } from '../../store/actions/push';
 import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
+import { useVersionedRefresh } from '../../hooks/useVersionedRefresh';
 import { SETTINGS_SECTION_REFRESH } from './settingsSectionRefresh';
 import {
   lucidosModelChoices, LUCIDOS_TIER_VOCABULARY, PROVIDER_DEFAULT_EFFORT_LABEL, rememberProvider,
@@ -88,6 +89,8 @@ import { warmSettingsReads } from '../../store/actions/settingsReads';
 import { isTauri, describeDeviceUserAgent } from '../../utils/platform';
 import { viewportIsMobile } from '../../utils/viewport';
 import { CredentialItem } from '../credentials/CredentialItem';
+import { RawAccessList } from '../credentials/RawAccessList';
+import { rawCredentialGrants, loadRawCredentialGrants } from '../../store/actions/rawCredentialGrants';
 import { OnePasswordSection } from './OnePasswordSection';
 import { openAddCredential } from '../../store/actions/credentials';
 import { loadRepositories } from '../../store/actions/chat';
@@ -500,6 +503,12 @@ export function SettingsView() {
     });
   }, [settingsScrollTarget.value, settingsLinkedFragment.value, settingsSubview.value]);
 
+  const onAccounts = settingsSubview.value === 'accounts';
+  useEffect(() => {
+    if (onAccounts && rawCredentialGrants.value.status === 'not-loaded') void loadRawCredentialGrants();
+  }, [onAccounts]);
+  useVersionedRefresh(rawCredentialGrantsVersion.value, !onAccounts, () => void loadRawCredentialGrants());
+
   useEffect(() => {
     if (settingsSubview.value !== 'accounts') return;
     if (knownOAuthProviders.value.status !== 'not-loaded') return;
@@ -523,8 +532,12 @@ export function SettingsView() {
     if (credLoadable.status !== 'loaded') {
       return null;
     }
+    const grantsLoadable = rawCredentialGrants.value;
     return (
       <div class="list-rows">
+        {grantsLoadable.status === 'failed' && (
+          <LoadableError noun="raw credential grants" error={grantsLoadable.error} />
+        )}
         {credLoadable.data
           .filter((cred) => cred.auth_type !== 'onepassword_service_account')
           .map((cred) => (
@@ -584,6 +597,7 @@ export function SettingsView() {
                 </div>
               )}
               {consoleRow && <ProviderPermissionsHint row={consoleRow} />}
+              <RawAccessList target={{ kind: 'oauth', provider: account.provider }} label={account.provider} />
               <div class="list-row-date">
                 <span data-tooltip={formatDateTime(new Date(account.created_at))}>
                   Connected {formatShortDateWithYear(new Date(account.created_at))}
@@ -822,8 +836,8 @@ export function SettingsView() {
         <CodingAgentBinariesSection />
         <CodingAgentPermissionSection />
         <CodingAgentContextCeilingSection />
-        <LandingSettingSection />
-        <MainCheckSettingSection />
+        {landerEligible() && <LandingSettingSection />}
+        {landerEligible() && <MainCheckSettingSection />}
         <CacheKeepAlivePointer />
         <div class="settings-section">
           <div class="settings-section-title" data-search-anchor="coding-agents:intelligence">Intelligence ladders</div>

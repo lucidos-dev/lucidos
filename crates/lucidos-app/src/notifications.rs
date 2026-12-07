@@ -118,9 +118,9 @@ mod imp {
 
     use block2::RcBlock;
     use objc2::rc::Retained;
-    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
     use objc2::{define_class, msg_send, AllocAnyThread};
-    use objc2_foundation::{NSArray, NSError, NSString};
+    use objc2_foundation::{NSArray, NSDictionary, NSError, NSString};
     use objc2_user_notifications::{
         UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
         UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
@@ -131,6 +131,30 @@ mod imp {
     static APP: OnceLock<AppHandle> = OnceLock::new();
 
     const MAX_PENDING: usize = 256;
+    const USER_INFO_LINK_KEY: &str = "lucidos_link";
+
+    pub(super) fn encode_link_user_info(
+        link: &serde_json::Value,
+    ) -> Retained<NSDictionary<AnyObject, AnyObject>> {
+        let key = NSString::from_str(USER_INFO_LINK_KEY);
+        let value = NSString::from_str(&link.to_string());
+        let dict: Retained<NSDictionary<NSString, NSString>> =
+            NSDictionary::from_slices(&[&*key], &[&*value]);
+        // SAFETY: NSDictionary<NSString, NSString> has the exact same Objective-C
+        // runtime representation as NSDictionary<AnyObject, AnyObject>, and
+        // UNMutableNotificationContent::setUserInfo only reads property-list entries.
+        unsafe { Retained::cast_unchecked(dict) }
+    }
+
+    pub(super) fn decode_link_user_info(
+        user_info: &NSDictionary<AnyObject, AnyObject>,
+    ) -> Option<serde_json::Value> {
+        let key = NSString::from_str(USER_INFO_LINK_KEY);
+        let key_obj: &AnyObject = key.as_ref();
+        let raw = user_info.objectForKey(key_obj)?;
+        let json_str = raw.downcast_ref::<NSString>()?.to_string();
+        serde_json::from_str(&json_str).ok()
+    }
 
     fn pending() -> &'static Mutex<HashMap<String, serde_json::Value>> {
         static P: OnceLock<Mutex<HashMap<String, serde_json::Value>>> = OnceLock::new();
@@ -157,19 +181,25 @@ mod imp {
                 response: &UNNotificationResponse,
                 completion_handler: &block2::DynBlock<dyn Fn()>,
             ) {
-                let identifier = response.notification().request().identifier().to_string();
+                let request = response.notification().request();
+                let identifier = request.identifier().to_string();
                 let action = response.actionIdentifier().to_string();
                 let routed = !super::is_dismiss_action(&action);
 
-                let link = pending().lock().unwrap().remove(&identifier).or_else(|| {
-                    let (workspace, notification_id) = super::split_identifier(&identifier);
-                    (!notification_id.is_empty()).then(|| {
-                        serde_json::json!({
-                            "notification_id": notification_id,
-                            "workspace": workspace,
+                let link = pending()
+                    .lock()
+                    .unwrap()
+                    .remove(&identifier)
+                    .or_else(|| decode_link_user_info(&request.content().userInfo()))
+                    .or_else(|| {
+                        let (workspace, notification_id) = super::split_identifier(&identifier);
+                        (!notification_id.is_empty()).then(|| {
+                            serde_json::json!({
+                                "notification_id": notification_id,
+                                "workspace": workspace,
+                            })
                         })
-                    })
-                });
+                    });
                 eprintln!(
                     "[Tauri] native notification tap: id={identifier:?} routed={routed} \
                      link_present={}",
@@ -252,6 +282,10 @@ mod imp {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(title));
         content.setBody(&NSString::from_str(body));
+        let user_info = encode_link_user_info(&link);
+        // SAFETY: user_info maps an NSString key to a JSON-encoded NSString value,
+        // which is property-list-serializable as required by UNMutableNotificationContent.
+        unsafe { content.setUserInfo(&user_info) };
 
         if !identifier.is_empty() {
             let mut map = pending().lock().unwrap();
@@ -636,5 +670,25 @@ mod tests {
         ));
         assert!(!is_dismiss_action("my.custom.action"));
         assert!(!is_dismiss_action(""));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_info_round_trips_full_link_including_restore_generation() {
+        for generation in [
+            serde_json::Value::Null,
+            json!("11111111-1111-4111-8111-111111111111"),
+        ] {
+            let link = json!({
+                "notification_id": "n-42",
+                "thread_id": "t-1",
+                "event_id": "e-1",
+                "tap": { "kind": "modal" },
+                "workspace": "myws",
+                "restore_generation": generation,
+            });
+            let encoded = imp::encode_link_user_info(&link);
+            assert_eq!(imp::decode_link_user_info(&encoded), Some(link));
+        }
     }
 }

@@ -277,11 +277,70 @@ fn test_sanitize_ascii_only_unchanged() {
 }
 
 #[test]
-fn test_sanitize_strips_non_ascii_in_quotes() {
+fn test_sanitize_drops_non_ascii_criteria_and_keeps_ascii_superset() {
+    assert_eq!(sanitize_search_query("FROM \"Café Latté\""), "");
     assert_eq!(
-        sanitize_search_query("FROM \"Café Latté\""),
-        "FROM \"Caf Latt\""
+        sanitize_search_query("SUBJECT \"Blåbær\" SINCE 25-Feb-2026"),
+        "SINCE 25-Feb-2026"
     );
+    assert_eq!(
+        sanitize_search_query("UNSEEN FROM \"Café Latté\""),
+        "UNSEEN"
+    );
+    assert_eq!(
+        sanitize_search_query("NOT SUBJECT \"Blåbær\" SINCE 25-Feb-2026"),
+        "SINCE 25-Feb-2026"
+    );
+    assert_eq!(
+        sanitize_search_query("NOT (UNSEEN SUBJECT \"Blåbær\") SINCE 25-Feb-2026"),
+        "SINCE 25-Feb-2026"
+    );
+    assert_eq!(
+        sanitize_search_query("CHARSET UTF-8 SUBJECT \"Blåbær\""),
+        ""
+    );
+    assert_eq!(
+        sanitize_search_query("CHARSET UTF-8 SUBJECT \"Blåbær\" SINCE 25-Feb-2026"),
+        "SINCE 25-Feb-2026"
+    );
+    assert_eq!(
+        sanitize_search_query("SUBJECT Blåbær SINCE 25-Feb-2026"),
+        "SINCE 25-Feb-2026"
+    );
+    assert_eq!(
+        sanitize_search_query("(UNSEEN SUBJECT \"Blåbær\")"),
+        "UNSEEN"
+    );
+}
+
+#[test]
+fn test_filter_not_and_grouped_criteria() {
+    let email = EmailSummary {
+        uid: 1,
+        message_id: String::new(),
+        from: "Café <cafe@example.com>".to_string(),
+        subject: "Blåbær".to_string(),
+        date: String::new(),
+        preview: String::new(),
+    };
+    assert!(!matches_search_filter(&email, "NOT SUBJECT \"Blåbær\""));
+    assert!(matches_search_filter(&email, "NOT SUBJECT \"Eple\""));
+    assert!(matches_search_filter(&email, "NOT BODY \"Blåbær\""));
+    assert!(matches_search_filter(&email, "(UNSEEN SUBJECT \"Blåbær\")"));
+    assert!(!matches_search_filter(&email, "(UNSEEN SUBJECT \"Eple\")"));
+
+    let quoted = EmailSummary {
+        uid: 2,
+        message_id: String::new(),
+        from: "sender@example.com".to_string(),
+        subject: "Say \"Blåbær\"".to_string(),
+        date: String::new(),
+        preview: String::new(),
+    };
+    assert!(matches_search_filter(
+        &quoted,
+        "SUBJECT \"Say \\\"Blåbær\\\"\""
+    ));
 }
 
 #[test]
@@ -293,7 +352,11 @@ fn test_sanitize_preserves_keywords() {
 fn test_sanitize_multiple_criteria() {
     assert_eq!(
         sanitize_search_query("OR SUBJECT \"Ålborg\" FROM \"café@example.com\""),
-        "OR SUBJECT \"lborg\" FROM \"caf@example.com\""
+        ""
+    );
+    assert_eq!(
+        sanitize_search_query("OR SUBJECT \"Ålborg\" FROM \"alice@example.com\" SINCE 25-Feb-2026"),
+        "SINCE 25-Feb-2026"
     );
 }
 
@@ -438,7 +501,7 @@ async fn stalled_listener() -> (u16, tokio::task::JoinHandle<()>) {
     (port, hold)
 }
 
-fn plain_tcp_test_account(imap_port: i32, smtp_port: i32) -> EmailAccount {
+pub(super) fn plain_tcp_test_account(imap_port: i32, smtp_port: i32) -> EmailAccount {
     EmailAccount {
         id: uuid::Uuid::nil(),
         name: "test".to_string(),

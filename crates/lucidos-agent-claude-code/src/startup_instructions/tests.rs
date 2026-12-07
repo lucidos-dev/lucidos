@@ -1,4 +1,4 @@
-use super::ledger::{claude_version, StartupCheck};
+use super::ledger::{claude_version, probe_claude_version, StartupCheck};
 use super::text::load;
 use super::*;
 use std::collections::BTreeMap;
@@ -520,29 +520,44 @@ fn fake_claude(dir: &Path, banner: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-#[test]
-fn the_version_is_what_the_binary_prints() {
+#[tokio::test]
+async fn the_version_is_what_the_binary_prints() {
     let dir = tempfile::tempdir().unwrap();
     let bin = fake_claude(dir.path(), "9.9.9 (Claude Code)");
     assert_eq!(
-        claude_version(bin.as_os_str()).as_deref(),
+        probe_claude_version(
+            bin.as_os_str(),
+            &crate::runtime::agent_sandbox::Sandbox::unsandboxed()
+        )
+        .await
+        .as_deref(),
         Some("9.9.9 (Claude Code)")
     );
 }
 
 #[cfg(unix)]
-#[test]
-fn an_upgraded_binary_is_read_again() {
+#[tokio::test]
+async fn an_upgraded_binary_is_read_again() {
     let dir = tempfile::tempdir().unwrap();
     let bin = fake_claude(dir.path(), "1.0.0 (Claude Code)");
     assert_eq!(
-        claude_version(bin.as_os_str()).as_deref(),
+        probe_claude_version(
+            bin.as_os_str(),
+            &crate::runtime::agent_sandbox::Sandbox::unsandboxed()
+        )
+        .await
+        .as_deref(),
         Some("1.0.0 (Claude Code)")
     );
     std::thread::sleep(std::time::Duration::from_millis(1100));
     fake_claude(dir.path(), "2.0.0 (Claude Code)");
     assert_eq!(
-        claude_version(bin.as_os_str()).as_deref(),
+        probe_claude_version(
+            bin.as_os_str(),
+            &crate::runtime::agent_sandbox::Sandbox::unsandboxed()
+        )
+        .await
+        .as_deref(),
         Some("2.0.0 (Claude Code)")
     );
 }

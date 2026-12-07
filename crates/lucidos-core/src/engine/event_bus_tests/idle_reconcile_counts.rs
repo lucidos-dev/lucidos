@@ -352,6 +352,7 @@ async fn test_cc_idle_with_waiting_for_user_answer_sibling_keeps_count() {
             tool_name: "Edit".into(),
             input: serde_json::json!({"file_path": "/tmp/x"}),
             summary: "Edit /tmp/x".into(),
+            auto_resolved: false,
             grant_offer: None,
         },
         meta: EventMeta {

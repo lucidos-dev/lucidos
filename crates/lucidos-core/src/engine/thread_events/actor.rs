@@ -393,6 +393,14 @@ pub enum MessageOrigin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_start: Option<Box<RemoteStartAsk>>,
     },
+    /// Mode = Agent. An agent thread in the workspace that created this
+    /// machine-made workspace, acting here as its owning agent. Only the
+    /// gateway's `Act` stamp builds it, after the registry names the caller's
+    /// workspace as this workspace's creator.
+    OwningAgent {
+        workspace_id: String,
+        thread_id: uuid::Uuid,
+    },
     /// Mode = Human, Agent, or Engine (carried in `mode`). Bidirectional link
     /// to another thread in the same workspace. `direction = Parent` means
     /// the linked thread *spawned* the receiving thread. `direction = Child`
@@ -526,7 +534,7 @@ impl MessageOrigin {
             Self::Device { .. } | Self::SavedDraft { .. } => ActorMode::Human,
             Self::Api { mode, .. } | Self::UnattestedCaller { mode, .. } => *mode,
             Self::Workspace { mode, .. } | Self::ThreadLink { mode, .. } => *mode,
-            Self::Agent { .. } => ActorMode::Agent,
+            Self::Agent { .. } | Self::OwningAgent { .. } => ActorMode::Agent,
             Self::Webhook { .. } | Self::EventHook { .. } | Self::Engine { .. } | Self::System => {
                 ActorMode::Engine
             }

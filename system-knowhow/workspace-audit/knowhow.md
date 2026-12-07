@@ -17,6 +17,9 @@ so it adds no row to the receipts.
 
 ## Checks
 
+- **Raw credential instructions.** Apply `cross-cutting`'s credentials check to examples that read `CRED_*` or `OAUTH_*`.
+  Reference `system-knowhow/best-practices/workspace-layout.md` and recommend the proxy; a header comment creates no raw credential grant.
+
 Resolve app-scoped knowhow IDs through the engine loader. A matching file alone
 does not prove that its ID resolves from the intended scope.
 

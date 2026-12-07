@@ -74,6 +74,7 @@ CMD=(cargo test --locked -p lucidos-e2e --test api)
 # The bin-only gateway chain fixture is also selectable for focused iteration.
 # Do not send its name to the API binary, where it would silently run zero tests.
 if [ "$FILTER" = "chain_tests::an_app_frames_own_files_load_through_a_gateway" ] || \
+   [ "$FILTER" = "chain_tests::an_owning_agent_acts_only_in_the_machine_made_workspace_it_created" ] || \
    [ "$FILTER" = "server::snapshot_roundtrip_tests::isolated_snapshot_cli_roundtrip" ] || \
    [ "$FILTER" = "server::routing_topology_tests::isolated_directional_gateway_routing" ] || \
    [ "$FILTER" = "relay::tests::isolation::remote_production_client_continuity" ]; then
@@ -116,6 +117,9 @@ if [ -z "$FILTER" ]; then
         || echo "  It skips the restore-origin proof: the engine has no gateway identity here."
     cargo test --locked -p lucidos-gateway -- --ignored --exact \
         chain_tests::an_app_frames_own_files_load_through_a_gateway
+    echo "Running the owning-agent chain test (an act through a gateway into a real engine)"
+    cargo test --locked -p lucidos-gateway -- --ignored --exact \
+        chain_tests::an_owning_agent_acts_only_in_the_machine_made_workspace_it_created
     echo "Running isolated snapshot CLI restore and Undo (private workspaces and database)"
     cargo test --locked -p lucidos-gateway -- --ignored --exact \
         server::snapshot_roundtrip_tests::isolated_snapshot_cli_roundtrip

@@ -8,7 +8,7 @@ import {
 } from './css-rule-helpers';
 import { docFamilyText } from '../../test-doc-family';
 
-const SHAPES = 'crates/lucidos-agents-api/src/api/sdk_iframe_shapes.css';
+const SHAPES = 'crates/lucidos-api/src/api/sdk_iframe_shapes.css';
 const css: string = readFileSync(resolve(REPO_ROOT, SHAPES), 'utf8');
 const styleRules = cssRules(css).filter((r) => !r.atRules.includes('@keyframes'));
 const jsSdk = docFamilyText(REPO_ROOT, 'system-knowhow/js-sdk.md');

@@ -57,6 +57,24 @@ entry's removal condition should name them).
 
 ## 1. Temporary measures & workarounds
 
+### Temporary `api/chat.rs` orphan-chain shim and facade anchor in `lucidos-agents-api`
+
+- **Added:** 2026-12-07
+- **Lives in:** `crates/lucidos-agents-api/src/api/chat.rs`
+  (`process_orphan_chain` and the two `const _: ()` dead-code anchors).
+- **Impermanent because:** Wave D Round 3 runs Unit 5 (`lucidos-agent-loop`)
+  and Unit 6 (`lucidos-api-threads`) in parallel. Keeping this shim avoids
+  editing Unit 5's `engine/**` files and untouched Round 1/2 facades while
+  both builders are active.
+- **Removal / resolution condition:** Wave D Round 3 merges Unit 5 and
+  Unit 6 and Phase 4 drops temporary facades. Route orphan-chain callers in
+  `lucidos-agent-loop` and `lucidos-agents-api` through one shared owner,
+  delete `crates/lucidos-agents-api/src/api/chat.rs`, and verify
+  `make lint` passes.
+- **Status:** `removed` (2026-12-07 — deleted `crates/lucidos-agents-api/src/api/chat.rs` and dead Round 3 facades at Round 3 merge; `wiring/agent_host.rs` calls `lucidos_api_threads::process_orphan_chain` directly).
+- **Investigation:** n/a. Tracked under
+  `docs/plans/2026-12-06-crate-stack-wave-d.md`.
+
 ### Legacy `.claude/` path normalization in codegen and harden-suites
 
 - **Added:** 2026-11-29
@@ -215,7 +233,7 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
 
 - **Added:** 2026-10-26
 - **Lives in:** `PREFILL_BEATS_ENABLED`, `prefill_memory` and `SkipReason::PrefillPaused`
-  in `crates/lucidos-engine/src/engine/event_wait/keep_alive.rs`;
+  in `crates/lucidos-event-wait/src/engine/event_wait/keep_alive.rs`;
   `Remembered::PrefillPaused` in the adjacent `remembered_requests.rs`;
   `CacheKeepAliveNotKeptReason::PrefillPaused` in
   `crates/lucidos-core/src/engine/thread_events/keep_alive_status.rs`;
@@ -2266,7 +2284,7 @@ outside the retired probe.
     `anthropic_wire.rs`'s test module. Three other tests there construct a
     `WireTarget` and need the field dropped, not deleting.
   - the `scope` wrapper around `provider.chat` in
-    `crates/lucidos-agents-api/src/engine/agentic_loop/run.rs`.
+    `crates/lucidos-agent-loop/src/engine/agentic_loop/run.rs`.
 
   Writes to engine.log only: no event, no DB row, no UI.
 - **Impermanent because:** Pure telemetry for the **first-of-turn prompt-cache
@@ -3153,7 +3171,7 @@ condition; fix the condition rather than acting on it.
 ### "Narrating it does not do it" on an event-wait re-arm
 
 - **Added:** 2026-08-06
-- **Lives in:** `crates/lucidos-engine/src/engine/event_wait/mod.rs` (the final
+- **Lives in:** `crates/lucidos-event-wait/src/engine/event_wait/mod.rs` (the final
   sentence of the `WAIT_SPENT_NOTICE` const, "Narrating it does not do it: a turn
   that ends with no new call leaves nothing watching for this, whatever the
   sentence said") and `crates/lucidos-core/src/llm/tools/misc.rs` (the
@@ -3325,7 +3343,7 @@ condition; fix the condition rather than acting on it.
 
 - **Added:** 2026-06-30
 - **Lives in:** `crates/lucidos-engine/src/engine/inline_tool_call_repair.rs` +
-  its wiring in `crates/lucidos-agents-api/src/engine/agentic_loop/run.rs`
+  its wiring in `crates/lucidos-agent-loop/src/engine/agentic_loop/run.rs`
   (mid-stream suppression in the token callback + the post-response
   `tool_call_repair` block).
 - **Impermanent because (tolerates):** The chat model sometimes emits a tool call
@@ -3361,7 +3379,7 @@ condition; fix the condition rather than acting on it.
   `docs/plans/2026-08-15-inline-question-leak-object-body-and-degenerate-tag.md`.
 - **Lives in:** `crates/lucidos-engine/src/engine/inline_question_repair.rs`,
   with its tests in the sibling `inline_question_repair_tests.rs`. Wired in
-  `crates/lucidos-agents-api/src/engine/agentic_loop/run.rs`: mid-stream
+  `crates/lucidos-agent-loop/src/engine/agentic_loop/run.rs`: mid-stream
   suppression, the post-response `inline_repair` block, and the
   `QuestionReaskCause::LeakedAsText` arm of the re-ask guard.
 - **Impermanent because (tolerates):** The same leak class as the entry above, for
@@ -3535,7 +3553,7 @@ condition; fix the condition rather than acting on it.
 - **Added:** 2026-08-09
 - **Lives in:** `crates/lucidos-engine/src/engine/tool_arg_entity_repair.rs`
   (+ its tests in the sibling `tool_arg_entity_repair_tests.rs`) and its wiring
-  in `crates/lucidos-agents-api/src/engine/agentic_loop/run.rs`, the third
+  in `crates/lucidos-agent-loop/src/engine/agentic_loop/run.rs`, the third
   post-response repair block. The two guards that pin the bisection are
   `tool_argument_special_characters_survive_the_sse_accumulator`
   (`llm/anthropic_wire.rs`) and

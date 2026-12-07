@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::engine::handoff_sql::pending_handoff_sql;
 use crate::engine::pending_handoff::{pending_handoff, Implementer};
-use crate::engine::session_capture_sql::current_session_capture_sql;
+use crate::engine::session_capture_sql::{begin_latest_capture_read, current_session_capture_sql};
 use crate::engine::thread_events::{HandoffCause, HandoffOpening, HandoffRequest, SessionStart};
 use crate::runtime::agent_registry::AgentRegistry;
 use crate::runtime::intelligence_ladder::drops_context_variant;
@@ -112,11 +112,13 @@ pub async fn session_reading(
 ) -> Result<SessionReading, sqlx::Error> {
     let sql = format!(
         "SELECT (SELECT tokens FROM ( \
-                   SELECT sequence, (payload->'usage'->>'input_tokens')::bigint AS tokens \
-                     FROM events WHERE thread_id = $1 AND {capture} \
+                   (SELECT sequence, (payload->'usage'->>'input_tokens')::bigint AS tokens \
+                      FROM events WHERE thread_id = $1 AND {capture} \
+                     ORDER BY sequence DESC LIMIT 1) \
                    UNION ALL \
-                   SELECT sequence, (payload->>'post_tokens')::bigint FROM events \
-                    WHERE thread_id = $1 AND event_type = 'CodingAgentCompacted' AND {scope} \
+                   (SELECT sequence, (payload->>'post_tokens')::bigint FROM events \
+                     WHERE thread_id = $1 AND event_type = 'CodingAgentCompacted' AND {scope} \
+                     ORDER BY sequence DESC LIMIT 1) \
                  ) readings ORDER BY sequence DESC LIMIT 1), \
                 (SELECT (payload->>'context_window')::bigint FROM events \
                   WHERE thread_id = $1 AND {capture} \
@@ -125,8 +127,12 @@ pub async fn session_reading(
         capture = current_session_capture_sql("$1"),
         scope = super::session_scope::in_current_session_sql("$1", "sequence"),
     );
-    let (tokens, window): (Option<i64>, Option<i64>) =
-        sqlx::query_as(&sql).bind(thread_id).fetch_one(pool).await?;
+    let mut tx = begin_latest_capture_read(pool).await?;
+    let (tokens, window): (Option<i64>, Option<i64>) = sqlx::query_as(&sql)
+        .bind(thread_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
     let unsigned = |v: Option<i64>| v.and_then(|t| u64::try_from(t).ok());
     Ok(SessionReading {
         tokens: unsigned(tokens),
@@ -644,9 +650,9 @@ pub async fn predecessor_of(pool: &PgPool, thread_id: Uuid) -> Result<Option<Uui
     .flatten())
 }
 
-pub(crate) const MAX_HANDOFF_HOPS: usize = 16;
+pub const MAX_HANDOFF_HOPS: usize = 16;
 
-pub(crate) async fn lineage_root(pool: &PgPool, thread_id: Uuid) -> Result<Uuid, sqlx::Error> {
+pub async fn lineage_root(pool: &PgPool, thread_id: Uuid) -> Result<Uuid, sqlx::Error> {
     let mut root = thread_id;
     for _ in 0..MAX_HANDOFF_HOPS {
         match predecessor_of(pool, root).await? {

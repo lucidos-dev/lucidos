@@ -170,6 +170,49 @@ async fn a_machine_made_role_cannot_write_restore_authority_or_human_only_prefer
 }
 
 #[tokio::test]
+async fn the_agent_role_cannot_write_a_raw_credential_grant() {
+    let (pool, db_name) = setup_test_db().await;
+    crate::test_support::seed_credential(
+        &pool,
+        "github",
+        "https://api.github.com",
+        crate::core::AuthType::Bearer,
+        "ghp-the-token",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO raw_credential_grants (oauth_provider, subject_kind, app_id) \
+         VALUES ('google', 'app', 'mail-reader')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let url = provision(&pool, &test_db_url(&db_name), Some("agent"))
+        .await
+        .unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+
+    for statement in [
+        "INSERT INTO raw_credential_grants (oauth_provider, subject_kind, app_id) VALUES ('google', 'app', 'another-app')",
+        "UPDATE raw_credential_grants SET app_id = 'another-app'",
+        "DELETE FROM raw_credential_grants",
+    ] {
+        let result = sqlx::raw_sql(&format!("BEGIN READ WRITE; {statement}; COMMIT;"))
+            .execute(&mut conn)
+            .await;
+        assert!(denied(result), "the agent role ran: {statement}");
+        sqlx::raw_sql("ROLLBACK").execute(&mut conn).await.unwrap();
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM raw_credential_grants")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "the agent role still reads grants");
+    conn.close().await.unwrap();
+    drop_role(&pool, &db_name).await;
+}
+
+#[tokio::test]
 async fn the_agent_role_reaches_no_other_database() {
     let (pool, db_name) = setup_test_db().await;
     let (other_pool, other_db) = setup_test_db().await;
@@ -508,23 +551,6 @@ async fn a_schema_create_right_that_survives_provisioning_fails_it() {
     );
 }
 
-#[test]
-fn only_known_machine_origins_widen_grants() {
-    for origin in ["agent", "demo", "eval", "e2e"] {
-        assert!(is_machine_made(Some(origin)));
-    }
-    for origin in [
-        None,
-        Some("user"),
-        Some("unknown"),
-        Some("future"),
-        Some("AGENT"),
-        Some(""),
-    ] {
-        assert!(!is_machine_made(origin));
-    }
-}
-
 #[tokio::test]
 async fn origin_controls_writes_and_reclassification_removes_them() {
     let (pool, db_name) = setup_test_db().await;
@@ -550,7 +576,7 @@ async fn origin_controls_writes_and_reclassification_removes_them() {
             let result = sqlx::query(&format!("DELETE FROM {table} WHERE false"))
                 .execute(&mut conn)
                 .await;
-            if is_machine_made(origin) {
+            if crate::core::workspace_origin::is_machine_made(origin) {
                 result.unwrap();
             } else {
                 assert!(denied(result), "{table} writable for {origin:?}");

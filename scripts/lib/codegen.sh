@@ -25,11 +25,17 @@ CODEGEN_INPUT_ROOTS=(
     packages/lucidos-sdk/src/index.ts
     crates/lucidos-agent-claude-code
     crates/lucidos-agent-codex
+    crates/lucidos-agent-loop
     crates/lucidos-agent-pi
     crates/lucidos-agent-sandbox
-    crates/lucidos-agents-api
+    crates/lucidos-agent-session
+    crates/lucidos-agent-verdicts
+    crates/lucidos-api
+    crates/lucidos-api-proxy
+    crates/lucidos-api-threads
     crates/lucidos-build-slot
     crates/lucidos-capabilities
+    crates/lucidos-chat
     crates/lucidos-claude-code-managed
     crates/lucidos-core/Cargo.toml
     crates/lucidos-core/build.rs
@@ -39,8 +45,16 @@ CODEGEN_INPUT_ROOTS=(
     crates/lucidos-engine
     crates/lucidos-engine-bin
     crates/lucidos-engine-boot
+    crates/lucidos-event-wait
+    crates/lucidos-git
+    crates/lucidos-guard
+    crates/lucidos-landing
     crates/lucidos-llm-providers
+    crates/lucidos-memory
     crates/lucidos-runtime
+    crates/lucidos-scheduler
+    crates/lucidos-tools
+    crates/lucidos-voice
     crates/lucidos-cli
     crates/lucidos-installs
     crates/lucidos-update-channel

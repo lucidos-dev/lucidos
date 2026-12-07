@@ -10,19 +10,17 @@ export function ThreadTerminalButton({ threadId }: { threadId: string }) {
   const live = threadHasLiveTerminal(threadId);
   const label = live ? 'Terminal (running)' : 'Open terminal';
   return (
-    <span class="thread-view-header-actions">
-      <ToggleIconButton
-        tone="glyph"
-        pressed={terminalOpenFor(threadId)}
-        class="header-icon thread-terminal-button"
-        data-live={live || undefined}
-        aria-label={label}
-        data-tooltip={tooltipWithShortcut(label, 'toggleThreadTerminal')}
-        onClick={() => openThreadTerminal(threadId)}
-      >
-        <TerminalIcon />
-        {live && <span class="thread-terminal-live-dot" aria-hidden="true" />}
-      </ToggleIconButton>
-    </span>
+    <ToggleIconButton
+      tone="glyph"
+      pressed={terminalOpenFor(threadId)}
+      class="header-icon thread-terminal-button"
+      data-live={live || undefined}
+      aria-label={label}
+      data-tooltip={tooltipWithShortcut(label, 'toggleThreadTerminal')}
+      onClick={() => openThreadTerminal(threadId)}
+    >
+      <TerminalIcon />
+      {live && <span class="thread-terminal-live-dot" aria-hidden="true" />}
+    </ToggleIconButton>
   );
 }

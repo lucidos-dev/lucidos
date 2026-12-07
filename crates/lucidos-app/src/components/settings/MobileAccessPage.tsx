@@ -38,6 +38,8 @@ import { PairGatewaySection, RemoteGatewaysSection } from './GatewayPairingSecti
 import { PairDeviceSection } from './PairDeviceSection';
 import { PairingRequestsSection } from './PairingRequestsSection';
 import { ExternalAddressSection } from './ExternalAddressSection';
+import { AdminRefused, adminRefusal, type AdminRefusal } from './remoteGatewaySections';
+import { pairedRemoteGateways } from '../../store/actions/settingsGateway';
 import type { PairTarget } from './PairDeviceSection';
 import { useDelayedFlag } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
@@ -435,8 +437,8 @@ function DeviceStepsSection({ state }: { state: DeviceSetupState }) {
   );
 }
 
-export function MobileAccessPage() {
-  if (gatewayIsOurOrigin) return <GatewayAccessPage />;
+export function MobileAccessPage({ gateway = null }: { gateway?: string | null }) {
+  if (gatewayIsOurOrigin) return <GatewayAccessPage key={gateway ?? ''} gateway={gateway} />;
   return (
     <div class="settings-section">
       <div class="settings-section-desc">
@@ -447,13 +449,16 @@ export function MobileAccessPage() {
   );
 }
 
-function GatewayAccessPage() {
-  const showMachineHalf = isTauri() && enginePackaged.value;
+type AccessRead<T> = Loadable<T> & { refusal?: AdminRefusal | null };
+
+function GatewayAccessPage({ gateway }: { gateway: string | null }) {
+  const local = gateway === null;
+  const showMachineHalf = local && isTauri() && enginePackaged.value;
   const [connectInfo, setConnectInfo] = useState<Loadable<ConnectInfo>>({ status: 'not-loaded' });
-  const [netConfig, setNetConfig] = useState<Loadable<GatewayNetworkConfig>>({ status: 'not-loaded' });
-  const [tailnetStatus, setTailnetStatus] = useState<Loadable<GatewayTailnetStatus>>({ status: 'not-loaded' });
-  const [externalAddress, setExternalAddressState] = useState<Loadable<ExternalAddressInfo>>({ status: 'not-loaded' });
-  const [gatewayTls, setGatewayTls] = useState<Loadable<GatewayTls>>({ status: 'not-loaded' });
+  const [netConfig, setNetConfig] = useState<AccessRead<GatewayNetworkConfig>>({ status: 'not-loaded' });
+  const [tailnetStatus, setTailnetStatus] = useState<AccessRead<GatewayTailnetStatus>>({ status: 'not-loaded' });
+  const [externalAddress, setExternalAddressState] = useState<AccessRead<ExternalAddressInfo>>({ status: 'not-loaded' });
+  const [gatewayTls, setGatewayTls] = useState<AccessRead<GatewayTls>>({ status: 'not-loaded' });
   const [busy, setBusy] = useState<null | 'up'>(null);
   const serveRunning = tailscaleServeRun.value !== null;
   const [authKey, setAuthKey] = useState('');
@@ -511,11 +516,19 @@ function GatewayAccessPage() {
     gatewayHttps: gatewayTls.status === 'loaded' ? gatewayTls.data.https_origin : null,
     bind,
   });
-  const tailnetDefault = tailnetStatus.status === 'loaded'
-    ? tailnetOrigin(tailnetInput(tailnetStatus.data))
-    : null;
+  const remoteTailnet = (gatewayTls.status === 'loaded' ? gatewayTls.data.https_origin : null)
+    ?? tailnet?.serve_origin ?? null;
+  const tailnetDefault = local
+    ? (tailnet === null ? null : tailnetOrigin(tailnetInput(tailnet)))
+    : remoteTailnet;
 
   function pairTarget(): PairTarget {
+    if (!local) {
+      const remotes = pairedRemoteGateways.value;
+      const address = remotes.status === 'loaded' ? remotes.data.find((entry) => entry.name === gateway)?.address : null;
+      const url = [external, remoteTailnet, address].find((origin) => origin?.startsWith('https://'));
+      if (url) return { kind: 'origin', url };
+    }
     if (connectReadsError !== null || externalAddress.status === 'failed' || gatewayTls.status === 'failed') {
       return { kind: 'unknown' };
     }
@@ -527,30 +540,33 @@ function GatewayAccessPage() {
     ) {
       return { kind: 'resolving' };
     }
-    const url = pairingOrigin({ ...tailnetInput(tailnetStatus.data), external, lan });
+    const url = local ? pairingOrigin({ ...tailnetInput(tailnetStatus.data), external, lan }) : null;
     return url === null ? { kind: 'none' } : { kind: 'origin', url };
   }
 
   const reload = useCallback((): Promise<unknown> => {
+    const failed = <T,>(error: unknown): AccessRead<T> => ({
+      ...toFailed<T>(error), refusal: local ? null : adminRefusal(error),
+    });
     setNetConfig(loadingIfFresh);
-    const reads: Promise<void>[] = [getGatewayNetworkConfig().then(
+    const reads: Promise<void>[] = [getGatewayNetworkConfig(gateway).then(
       (data) => setNetConfig({ status: 'loaded', data }),
-      (e) => setNetConfig(toFailed(e)),
+      (e) => setNetConfig(failed(e)),
     )];
     setTailnetStatus(loadingIfFresh);
-    reads.push(getGatewayTailnetStatus().then(
+    reads.push(getGatewayTailnetStatus(gateway).then(
       (data) => setTailnetStatus({ status: 'loaded', data }),
-      (e) => setTailnetStatus(toFailed(e)),
+      (e) => setTailnetStatus(failed(e)),
     ));
     setExternalAddressState(loadingIfFresh);
-    reads.push(getExternalAddress().then(
+    reads.push(getExternalAddress(gateway).then(
       (data) => setExternalAddressState({ status: 'loaded', data }),
-      (e) => setExternalAddressState(toFailed(e)),
+      (e) => setExternalAddressState(failed(e)),
     ));
     setGatewayTls(loadingIfFresh);
-    reads.push(getGatewayTls().then(
+    reads.push(getGatewayTls(gateway).then(
       (data) => setGatewayTls({ status: 'loaded', data }),
-      (e) => setGatewayTls(toFailed(e)),
+      (e) => setGatewayTls(failed(e)),
     ));
     if (!showMachineHalf) return Promise.all(reads);
     setConnectInfo(loadingIfFresh);
@@ -559,7 +575,7 @@ function GatewayAccessPage() {
       (e) => setConnectInfo(toFailed(e)),
     ));
     return Promise.all(reads);
-  }, [showMachineHalf]);
+  }, [gateway, local, showMachineHalf]);
 
   useEffect(() => { void reload(); }, [reload]);
   usePanelRefresh('mobile access', reload);
@@ -624,12 +640,14 @@ function GatewayAccessPage() {
     if (!addressesReady || netConfig.status !== 'loaded' || tailnetStatus.status !== 'loaded') {
       return settled(null);
     }
-    const tailnetRows = tailnetConnectRows({ ...tailnetInput(tailnetStatus.data), scope: SCOPE_PATH });
+    const tailnetRows = local
+      ? tailnetConnectRows({ ...tailnetInput(tailnetStatus.data), scope: SCOPE_PATH })
+      : remoteTailnet === null ? [] : [{ label: 'Tailscale', url: remoteTailnet, hint: tailnetHint(true) }];
     if (lan === null && tailnetRows.length === 0 && external === null) {
       return settled(
         <div class="settings-section-desc">
-        No address reaches this workspace from another device yet. The Tailscale section
-        below says what is missing.
+        {local ? 'No address reaches this workspace from another device yet.' : 'No Tailscale HTTPS or external address is reported for this gateway.'}
+        {' '}See the Tailscale section below.
         </div>,
       );
     }
@@ -648,7 +666,7 @@ function GatewayAccessPage() {
         {external !== null && (
           <UrlRow
             label="External address"
-            url={workspaceUrlAt(external, SCOPE_PATH)}
+            url={local ? workspaceUrlAt(external, SCOPE_PATH) : external}
             hint={external.startsWith('https:') ? 'your own route · HTTPS' : 'your own route · plain HTTP, so no app install or push'}
           />
         )}
@@ -661,10 +679,13 @@ function GatewayAccessPage() {
     if (netConfig.status === 'failed') {
       return <LoadableError noun="this machine's Tailscale state" error={netConfig.error} />;
     }
+    if (!local && host.kind === 'on-tailnet') {
+      return <InfoRow title={`${gateway} is on a tailnet`}>Tailnet address: <strong>{host.ip}</strong>.</InfoRow>;
+    }
     return (
       <HostTailnetRow
         state={host}
-        readerIsHost={device.kind === 'same-machine'}
+        readerIsHost={local && device.kind === 'same-machine'}
         reachable={tailnetReachable}
       />
     );
@@ -744,16 +765,22 @@ function GatewayAccessPage() {
     );
   }
 
+  const refusal = [netConfig, tailnetStatus, externalAddress, gatewayTls].find((read) => read.refusal)?.refusal;
+  if (gateway !== null && refusal) return <AdminRefused gateway={gateway} refusal={refusal} />;
+
   return (
     <>
-      <PairingRequestsSection available={gatewayIsOurOrigin} />
-
-      <PairDeviceSection canMint={gatewayIsOurOrigin} target={pairTarget()} />
+      {local && (
+        <>
+          <PairingRequestsSection available={gatewayIsOurOrigin} />
+          <PairDeviceSection canMint={gatewayIsOurOrigin} target={pairTarget()} />
+        </>
+      )}
 
       {otherAddressesSection()}
 
-      <PairGatewaySection available={gatewayIsOurOrigin} target={pairTarget()} />
-      <RemoteGatewaysSection available={gatewayIsOurOrigin} />
+      <PairGatewaySection available={gatewayIsOurOrigin} gateway={gateway} target={pairTarget()} />
+      {local && <RemoteGatewaysSection available={gatewayIsOurOrigin} />}
 
       <div class="settings-section">
         <div class="settings-section-title" data-search-anchor="access:tailscale">
@@ -779,23 +806,27 @@ function GatewayAccessPage() {
 
       <div class="settings-section">
         <div class="settings-section-title" data-search-anchor="access:machine">
-          1. The machine running Lucidos
+          {local ? '1. The machine running Lucidos' : `On ${gateway}`}
         </div>
         {hostSection()}
         <GatewayHttpsRow tls={gatewayTls} />
       </div>
 
-      <div class="settings-section">
-        <div class="settings-section-title" data-search-anchor="access:device">
-          2. This device
-        </div>
-        <DeviceTailscaleRow state={device} />
-      </div>
-
-      <DeviceStepsSection state={device} />
+      {local && (
+        <>
+          <div class="settings-section">
+            <div class="settings-section-title" data-search-anchor="access:device">
+              2. This device
+            </div>
+            <DeviceTailscaleRow state={device} />
+          </div>
+          <DeviceStepsSection state={device} />
+        </>
+      )}
 
       <ExternalAddressSection
         available={gatewayIsOurOrigin}
+        gateway={gateway}
         info={externalAddress}
         tailnetDefault={tailnetDefault}
         onSaved={(data) => setExternalAddressState({ status: 'loaded', data })}

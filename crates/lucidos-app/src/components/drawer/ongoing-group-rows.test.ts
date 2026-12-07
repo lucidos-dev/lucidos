@@ -613,6 +613,26 @@ describe('threadIsBlocked', () => {
         }))).toBe(true);
     });
 
+    it('keeps a thread awaiting sub-threads out of Blocked and in In flight while hardening_missing', () => {
+        const reviewing = makeThread('reviewing', {
+            channel: 'claude_code',
+            codingAgentChangeState: { kind: 'unproposed', reason: 'hardening_missing' },
+            awaitedChildrenCount: 1,
+        });
+        expect(threadIsBlocked(reviewing)).toBe(false);
+        expect(threadIsInFlight(reviewing)).toBe(true);
+        expect(rootIds(inFlightThreads(asMap([reviewing])))).toEqual(['reviewing']);
+        expect(blockedThreads(asMap([reviewing]))).toEqual([]);
+
+        const settled = makeThread('settled', {
+            channel: 'claude_code',
+            codingAgentChangeState: { kind: 'unproposed', reason: 'hardening_missing' },
+            awaitedChildrenCount: 0,
+        });
+        expect(threadIsBlocked(settled)).toBe(true);
+        expect(threadIsInFlight(settled)).toBe(false);
+    });
+
     it('is false for a running thread', () => {
         expect(threadIsBlocked(makeThread('a', { status: 'running' }))).toBe(false);
     });

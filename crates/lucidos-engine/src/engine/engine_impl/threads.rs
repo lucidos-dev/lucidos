@@ -21,8 +21,8 @@ impl LucidosEngine {
         &self.embedder
     }
 
-    pub fn memory_index(&self) -> &Option<PgVectorIndex> {
-        &self.memory_index
+    pub fn memory_index(&self) -> Option<&Arc<dyn MemoryIndexHandle>> {
+        self.memory_index.get()
     }
 
     pub fn is_rebuilding_memory(&self) -> bool {
@@ -31,6 +31,96 @@ impl LucidosEngine {
 
     pub fn cancel_memory_rebuild(&self) {
         self.cancel_rebuild.store(true, Ordering::SeqCst);
+    }
+
+    pub async fn search_memory_ranked(
+        &self,
+        q: &str,
+        limit: Option<i64>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let Some(svc) = self.memory_service() else {
+            return Err("memory service not available".into());
+        };
+        svc.search_memory_ranked(q, limit).await
+    }
+
+    pub async fn memory_source(
+        &self,
+        id: Uuid,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let Some(svc) = self.memory_service() else {
+            return Err("memory service not available".into());
+        };
+        svc.memory_source(id).await
+    }
+
+    pub async fn rebuild_memory(
+        &self,
+        force: bool,
+        re_extract_stale: bool,
+        event_bus: Option<crate::engine::event_bus::EventBus>,
+    ) {
+        let Some(svc) = self.memory_service() else {
+            log_legacy!(@Memory, "Memory service not registered, skipping rebuild");
+            return;
+        };
+        svc.rebuild_memory(force, re_extract_stale, event_bus).await;
+    }
+
+    pub async fn summarize_artifact(
+        &self,
+        path: &str,
+        content: &str,
+        thread_id: Uuid,
+    ) -> Option<String> {
+        let svc = self.memory_service()?;
+        svc.summarize_artifact(path, content, thread_id).await
+    }
+
+    pub async fn extraction_context_base(&self) -> String {
+        let Some(svc) = self.memory_service() else {
+            return String::new();
+        };
+        svc.extraction_context_base().await
+    }
+
+    pub fn extraction_context_with_conversation(
+        base_context: &str,
+        recent_messages: &str,
+    ) -> String {
+        lucidos_core::ports::memory::extraction_context_with_conversation(
+            base_context,
+            recent_messages,
+        )
+    }
+
+    pub async fn index_memory(
+        &self,
+        source: crate::memory::MemorySource,
+        content: &str,
+        src_created_at: chrono::DateTime<chrono::Utc>,
+        context: Option<&str>,
+    ) -> bool {
+        let Some(svc) = self.memory_service() else {
+            return false;
+        };
+        svc.index_memory(source, content, src_created_at, context)
+            .await
+    }
+
+    pub async fn retrieve_context(
+        &self,
+        query: &str,
+        classification: &crate::memory::QueryClassification,
+    ) -> (String, Vec<crate::engine::thread_events::RecalledMemory>) {
+        let Some(svc) = self.context_service() else {
+            return (String::new(), Vec::new());
+        };
+        svc.retrieve_context(query, classification).await
+    }
+
+    pub async fn post_import_index(&self, dest_relative: &str, _commit_sha: &str) {
+        log_legacy!(@import_bg, "Background processing complete for {}", dest_relative);
     }
 
     /// INVARIANT: Tell this thread's handle that the agentic loop just took `n` injected
@@ -313,6 +403,16 @@ impl LucidosEngine {
         }
         if !crate::core::snapshot::boundary::thread_turn_after_restore(self.pool(), child_thread_id)
             .await?
+        {
+            return Ok(());
+        }
+        if parent_is_coding_agent
+            && crate::engine::thread_stop::child_report_was_taken(
+                self.pool(),
+                parent_thread_id,
+                child_completed_event_id,
+            )
+            .await
         {
             return Ok(());
         }

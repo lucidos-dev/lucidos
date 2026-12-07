@@ -224,13 +224,13 @@ pub(super) fn request_credential_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: tn::REQUEST_CREDENTIAL.to_string(),
-            description: "Request an API credential through a secure modal that keeps the secret out of the conversation and event log. ONE at a time: wait for each to resolve. Refused when a configured builtin provider proxy holds its key (e.g. 'openai', 'gpt'): call proxy_request instead. A non-token auth_type, or a host outside the proxy's base, proceeds.".to_string(),
+            description: "Collect a credential securely outside chat/events. Wait for each request to resolve. Configured builtin provider keys use proxy_request instead; non-token auth or hosts outside that proxy's base proceed.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": with_oauth_endpoints(json!({
                     "service_name": {
                         "type": "string",
-                        "description": "Service name (e.g. 'oura'). For 'oauth_client' pass the BARE provider name: the auth type marks the row as an app registration."
+                        "description": "Service name. For oauth_client use the bare provider name; auth_type identifies app registrations."
                     },
                     "prompt": {
                         "type": "string",
@@ -239,16 +239,16 @@ pub(super) fn request_credential_tools() -> Vec<ToolDefinition> {
                     "base_urls": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Every host it may be sent to; an API host and a git host differ. Required except for 'secret'. A host an existing credential misses reopens that one to widen, never a second credential."
+                        "description": "Every destination host (API and git hosts differ). Required except for secret. Missing hosts widen the existing credential, never duplicate it."
                     },
                     "auth_type": {
                         "type": "string",
                         "enum": crate::core::AuthType::agent_requestable_values(),
-                        "description": "Default api_key. 'password' is username plus password, injected as Basic auth. 'secret' is signed with rather than sent: no base_url, no host, read by scripts as CRED_<NAME>. PREFER connect_oauth_account over 'oauth_client'. It opens the client modal; call it again after completion to authorize. For 'oauth_client', load_knowhow('system-knowhow/oauth-providers') first and pass its endpoints below."
+                        "description": "Default api_key; password sends Basic auth via proxy. secret has no host and serves approved engine handshakes. For oauth_client, load_knowhow('system-knowhow/oauth-providers') and pass endpoints. Authorize with connect_oauth_account; prefer it for setup too."
                     },
                     "env_var_name": {
                         "type": "string",
-                        "description": "Extra env var besides CRED_<NAME>, given only to a command naming it (`gh pr list  # GITHUB_TOKEN`). Must match [A-Z_][A-Z0-9_]*, not engine-owned. Single-value auth types only."
+                        "description": "Migration alias only; never injected. [A-Z_][A-Z0-9_]*, non-engine name, single-value auth only."
                     }
                 }), "oauth_client: "),
                 // INVARIANT: `base_urls` is required for every type but `secret`, which is
@@ -270,7 +270,7 @@ pub(super) fn connect_oauth_tools() -> Vec<ToolDefinition> {
                 "properties": with_oauth_endpoints(json!({
                     "provider": {
                         "type": "string",
-                        "description": "Provider name (e.g. 'google'). Use a distinct name for a dedicated connection that must not carry other scopes, e.g. 'ghealth' on Google's endpoints."
+                        "description": "Provider name, e.g. 'google'. A distinct one ('ghealth' on Google's endpoints) keeps scopes apart. Named proxies take it as the apis.json oauth provider, URL calls as oauth_provider."
                     },
                     "scopes": {
                         "type": "string",
@@ -329,11 +329,11 @@ pub(super) fn ask_user_question_tools() -> Vec<ToolDefinition> {
                                             },
                                             "quiet": {
                                                 "type": "boolean",
-                                                "description": "True only when this pick needs no work from you (\"Not now\"); it ends your turn."
+                                                "description": "Ends turn with no work (\"Not now\"); requires quiet_reply."
                                             },
                                             "quiet_reply": {
                                                 "type": "string",
-                                                "description": "Quiet options only: the fixed reply shown when picked."
+                                                "description": "Required when quiet is true (and only then): fixed reply shown when picked."
                                             }
                                         },
                                         "required": ["label"]

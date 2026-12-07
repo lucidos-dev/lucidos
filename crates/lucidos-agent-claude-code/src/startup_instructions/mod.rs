@@ -3,7 +3,9 @@ mod text;
 
 #[cfg(test)]
 pub(crate) use ledger::Verdict;
-pub(crate) use ledger::{claude_version, KeyState, StartupCheck, StartupFollowUp, StartupLedger};
+pub(crate) use ledger::{
+    claude_version, probe_claude_version, KeyState, StartupCheck, StartupFollowUp, StartupLedger,
+};
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};

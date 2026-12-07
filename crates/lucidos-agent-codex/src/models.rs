@@ -14,9 +14,7 @@ use lucidos_engine::runtime::agent_commands::model_and_effort_commands;
 use lucidos_engine::runtime::agent_sign_in::{
     mcp_login_suggestion, SignInReason, SignInSuggestion,
 };
-use lucidos_engine::runtime::{
-    detect_cli_binary, detect_cli_binary_with_version, AgentBinaryStatus,
-};
+use lucidos_engine::runtime::{detect_cli_binary, AgentBinaryStatus};
 
 const CODEX_MENU_OPTIONS_JSON: &str = include_str!("codex_menu_options.json");
 
@@ -71,10 +69,23 @@ pub fn codex_command_definitions() -> serde_json::Value {
     model_and_effort_commands(codex_model_options(), codex_reasoning_effort_options())
 }
 
-pub fn resolve_codex_binary(home: Option<&Path>, override_path: Option<&Path>) -> OsString {
-    if let Some(p) = override_path {
-        return p.as_os_str().to_os_string();
+pub fn resolve_codex_binary(
+    home: Option<&Path>,
+    override_path: Option<&Path>,
+) -> std::io::Result<OsString> {
+    if let Some(path) = override_path {
+        return Ok(path.as_os_str().to_os_string());
     }
+    Ok(crate::managed::SPEC
+        .installed_in(home)
+        .map_err(std::io::Error::other)?
+        .map_or_else(
+            || external_codex_binary(home),
+            |binary| binary.binary.into_os_string(),
+        ))
+}
+
+fn external_codex_binary(home: Option<&Path>) -> OsString {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(home) = home {
         candidates.push(home.join(".local/bin/codex"));
@@ -91,27 +102,17 @@ pub fn resolve_codex_binary(home: Option<&Path>, override_path: Option<&Path>) -
 
 pub fn detect_codex_binary(override_path: Option<&str>, pref_key: &str) -> AgentBinaryStatus {
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    if override_path.is_none() {
+        if let Some(status) = crate::managed::SPEC.detect_installed(home.as_deref()) {
+            return status;
+        }
+    }
     detect_cli_binary(
         "Codex (`codex`)",
-        resolve_codex_binary(home.as_deref(), None),
+        external_codex_binary(home.as_deref()),
         override_path,
         pref_key,
     )
-}
-
-pub async fn detect_codex_binary_with_version(
-    override_path: Option<&str>,
-    pref_key: &str,
-) -> AgentBinaryStatus {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    detect_cli_binary_with_version(
-        "codex",
-        "Codex (`codex`)",
-        resolve_codex_binary(home.as_deref(), None),
-        override_path,
-        pref_key,
-    )
-    .await
 }
 
 pub fn codex_sign_in_suggestion(
@@ -120,7 +121,7 @@ pub fn codex_sign_in_suggestion(
     binary_override: Option<&str>,
 ) -> Option<SignInSuggestion> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let binary = resolve_codex_binary(home.as_deref(), binary_override.map(Path::new));
+    let binary = resolve_codex_binary(home.as_deref(), binary_override.map(Path::new)).ok()?;
     match target {
         AgentSignInTarget::McpServer { name } => mcp_login_suggestion(&binary, name, reason),
         AgentSignInTarget::ModelLogin => None,

@@ -60,16 +60,6 @@ function isListChoice(literal: ts.Node): boolean {
     && ts.isArrayLiteralExpression(parent.parent.parent);
 }
 
-function scalarStringLiterals(ast: ts.SourceFile): string[] {
-  const out: string[] = [];
-  walk(ast, (node) => {
-    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && !isListChoice(node)) {
-      out.push(node.text);
-    }
-  });
-  return out;
-}
-
 function feedsAFallback(call: ts.Node): boolean {
   let node = call;
   while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
@@ -80,6 +70,27 @@ function feedsAFallback(call: ts.Node): boolean {
       || parent.operatorToken.kind === ts.SyntaxKind.BarBarToken);
 }
 
+interface SourceScan {
+  readonly file: string;
+  readonly scalarStringLiterals: string[];
+  readonly fallbackFedPreferenceLines: number[];
+}
+
+const SCANS: SourceScan[] = SOURCES.map(({ file, ast }) => {
+  const scan: SourceScan = { file, scalarStringLiterals: [], fallbackFedPreferenceLines: [] };
+  walk(ast, (node) => {
+    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && !isListChoice(node)) {
+      scan.scalarStringLiterals.push(node.text);
+    } else if (ts.isCallExpression(node)
+      && ts.isIdentifier(node.expression)
+      && node.expression.text === 'currentPreference'
+      && feedsAFallback(node)) {
+      scan.fallbackFedPreferenceLines.push(ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1);
+    }
+  });
+  return scan;
+});
+
 describe('no preference default is restated outside the catalog', () => {
   it('finds the distinctive defaults it scans for', () => {
     expect(DISTINCTIVE_DEFAULTS).toContain(PREFERENCE_CATALOG.chat_model.fallback);
@@ -88,12 +99,9 @@ describe('no preference default is restated outside the catalog', () => {
   });
 
   it('spells no distinctive text default as a scalar string literal', () => {
-    const offenders: string[] = [];
-    for (const { file, ast } of SOURCES) {
-      for (const literal of scalarStringLiterals(ast)) {
-        if (DISTINCTIVE_DEFAULTS.includes(literal)) offenders.push(`${file}: '${literal}'`);
-      }
-    }
+    const offenders = SCANS.flatMap(({ file, scalarStringLiterals }) => scalarStringLiterals
+      .filter((literal) => DISTINCTIVE_DEFAULTS.includes(literal))
+      .map((literal) => `${file}: '${literal}'`));
     expect(
       offenders,
       'These files restate a preference default. Read it from PREFERENCE_CATALOG '
@@ -102,17 +110,8 @@ describe('no preference default is restated outside the catalog', () => {
   });
 
   it('never follows a currentPreference call with a second fallback', () => {
-    const offenders: string[] = [];
-    for (const { file, ast } of SOURCES) {
-      walk(ast, (node) => {
-        if (ts.isCallExpression(node)
-          && ts.isIdentifier(node.expression)
-          && node.expression.text === 'currentPreference'
-          && feedsAFallback(node)) {
-          offenders.push(`${file}:${ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1}`);
-        }
-      });
-    }
+    const offenders = SCANS.flatMap(({ file, fallbackFedPreferenceLines }) =>
+      fallbackFedPreferenceLines.map((line) => `${file}:${line}`));
     expect(
       offenders,
       `currentPreference already resolves the catalog default; drop the fallback after it:\n${offenders.join('\n')}`,

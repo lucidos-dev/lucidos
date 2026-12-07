@@ -16,10 +16,7 @@ static CODE: LazyLock<Regex> =
 /// INVARIANT: The largest side the frontend accepts in a hint (five digits).
 const MAX_SIDE: u32 = 99_999;
 
-pub(crate) fn add_size_hints(
-    markdown: &str,
-    size_of: impl Fn(&str) -> Option<(u32, u32)>,
-) -> String {
+pub fn add_size_hints(markdown: &str, size_of: impl Fn(&str) -> Option<(u32, u32)>) -> String {
     let code: Vec<_> = CODE.find_iter(markdown).map(|m| m.range()).collect();
     let mut out = String::with_capacity(markdown.len());
     let mut copied_to = 0;
@@ -74,13 +71,13 @@ fn measure_workspace_image(
 }
 
 impl LucidosEngine {
-    pub(crate) fn with_image_size_hints(&self, markdown: &str) -> String {
+    pub fn with_image_size_hints(&self, markdown: &str) -> String {
         add_size_hints(markdown, |path| {
             measure_workspace_image(path, |p| self.resolve_data_path(p).ok().map(|(_, abs)| abs))
         })
     }
 
-    pub(crate) fn option_with_image_size_hints(&self, option: QuestionOption) -> QuestionOption {
+    pub fn option_with_image_size_hints(&self, option: QuestionOption) -> QuestionOption {
         QuestionOption {
             description: option.description.map(|d| self.with_image_size_hints(&d)),
             preview: option.preview.map(|p| self.with_image_size_hints(&p)),

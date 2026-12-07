@@ -15,14 +15,14 @@ function read(relPath: string): string {
 
 const CONSUMERS = [
   'crates/lucidos-app/src/styles/global/base.css',
-  'crates/lucidos-agents-api/src/api/sdk_iframe.css',
+  'crates/lucidos-api/src/api/sdk_iframe.css',
 ] as const;
 
 describe('a `font` shorthand does not silently re-enable ligatures', () => {
   const CSS_ROOTS = [
     'crates/lucidos-app/src/styles',
     'crates/lucidos-app/src/components',
-    'crates/lucidos-agents-api/src/api',
+    'crates/lucidos-api/src/api',
   ] as const;
 
   function cssFiles(dir: string): string[] {

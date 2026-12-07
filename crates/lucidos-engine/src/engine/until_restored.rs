@@ -3,7 +3,7 @@
 //! recovery runs. A message handled first would act on an empty state.
 
 #[derive(Debug)]
-pub(crate) struct UntilRestored<T> {
+pub struct UntilRestored<T> {
     held: Option<Vec<T>>,
 }
 
@@ -16,7 +16,7 @@ impl<T> Default for UntilRestored<T> {
 }
 
 impl<T> UntilRestored<T> {
-    pub(crate) fn admit(&mut self, msg: T, is_restore: bool) -> Vec<T> {
+    pub fn admit(&mut self, msg: T, is_restore: bool) -> Vec<T> {
         match self.held.take() {
             None => vec![msg],
             Some(held) if is_restore => std::iter::once(msg).chain(held).collect(),

@@ -6,8 +6,8 @@ use super::super::{
 };
 use super::propagation::{
     detach_child_from_parent, hold_parent_recount_lock, load_blocking_sample,
-    mark_parent_callback_pending, mark_stopped_child, parent_of, propagate_blocking_change,
-    reconcile_awaited_from, reconcile_descendant_counts_from,
+    mark_parent_callback_pending, mark_stopped_child, mark_woken_parent_callback_pending,
+    parent_of, propagate_blocking_change, reconcile_awaited_from, reconcile_descendant_counts_from,
     reconcile_parent_active_children_count, reconcile_proposal_lifecycle_end,
     reincrement_parent_active_count_if_revived, settle_parent_callback,
 };
@@ -1495,13 +1495,29 @@ impl EventBus {
                 }
                 Vec::new()
             }
-            ThreadEvent::UserQuestionAsked { .. }
-            | ThreadEvent::CodingAgentPermissionRequest { .. }
+            ThreadEvent::UserQuestionAsked { .. } => {
+                sqlx::query(&format!(
+                    "UPDATE thread_summaries SET last_activity = NOW(), last_agent_action = NOW(), \
+                     status = {WAITING_FOR_USER_ANSWER} WHERE thread_id = $1",
+                ))
+                .bind(thread_id)
+                .execute(&mut **tx)
+                .await?;
+                Vec::new()
+            }
+            // INVARIANT: A permission prompt parks only while a prompt is still open. A
+            // queued prompt can post after its own resolution, and must not
+            // re-park a thread no live waiter will ever release.
+            ThreadEvent::CodingAgentPermissionRequest { .. }
             | ThreadEvent::CommandPermissionRequested { .. }
             | ThreadEvent::McpPermissionRequested { .. } => {
                 sqlx::query(&format!(
                     "UPDATE thread_summaries SET last_activity = NOW(), last_agent_action = NOW(), \
-                     status = {WAITING_FOR_USER_ANSWER} WHERE thread_id = $1",
+                     status = CASE WHEN {open} THEN {WAITING_FOR_USER_ANSWER} ELSE status END \
+                     WHERE thread_id = $1",
+                    open = crate::engine::question_park_sql::unresolved_permission_prompt_exists_sql(
+                        "$1::text"
+                    ),
                 ))
                 .bind(thread_id)
                 .execute(&mut **tx)
@@ -1813,17 +1829,16 @@ impl EventBus {
             // `notify_parent_if_child`) left a crash window where the typed
             // event committed but the marker didn't; the next terminal event
             // then re-fired the fan-in and handed the parent a duplicate
-            // completion card. The parent's wake-up + agentic-loop replay
-            // handle the actual side effect — no other projection state
-            // changes for the parent row itself.
+            // completion card.
             //
             // The same write settles a stopped child. It lands on the child's
             // row, outside this event's own attention sample. So the child's
             // ancestors are reconciled after the climb, and its aggregate is
             // rebroadcast.
             //
-            // A filed report settles the child the same way. It writes nothing
-            // on the parent's own row: the parent does not wake.
+            // A completion card starts the parent's wake turn, so the parent
+            // now owes its own parent a report. A filed report settles the
+            // child the same way, but the parent does not wake.
             ThreadEvent::ChildThreadCompleted {
                 child_thread_id, ..
             }
@@ -1833,6 +1848,9 @@ impl EventBus {
                 if settle_parent_callback(tx, *child_thread_id).await? {
                     extra_ancestors.push(*child_thread_id);
                     descendant_recount_anchors.extend(parent_of(tx, *child_thread_id).await?);
+                }
+                if matches!(event, ThreadEvent::ChildThreadCompleted { .. }) {
+                    mark_woken_parent_callback_pending(tx, thread_id).await?;
                 }
                 Vec::new()
             }
@@ -2029,6 +2047,7 @@ impl EventBus {
             | ThreadEvent::MessageHeld { .. }
             | ThreadEvent::HeldMessageReleased { .. }
             | ThreadEvent::CodingAgentInputDiscarded { .. }
+            | ThreadEvent::ChildReportTakeOffered { .. }
             | ThreadEvent::ChildReportTaken { .. }
             | ThreadEvent::ContextDismissed { .. }
             | ThreadEvent::ContextKeptOpen { .. }

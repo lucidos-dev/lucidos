@@ -6,15 +6,16 @@ import { usePiInstallStatus } from '../../hooks/usePiInstallStatus';
 import { openProviderSettings } from '../../store/actions/menu';
 import { piInstallProgress, piInstallRevision } from '../../store/piInstall';
 import { errorDetail } from '../../utils/errorDetail';
-import { Disclosure } from '../shared/Disclosure';
 import { LoadableError } from '../shared/LoadableError';
 import { LoadingFade } from '../shared/LoadingFade';
 import { ListSkeletonOf, SkText } from '../shared/Skeleton';
 import { AgentBinaryPath } from './AgentBinaryPath';
+import { BinaryPathDisclosure, ManagedAgentProgress, ManagedBinaryRowFrame } from './ManagedAgentBinaryRow';
+import { codingAgentUpdatesRevision, formatAgentProgress } from '../../store/codingAgentUpdates';
 
 function defaultManagedAgent(): AgentCatalogEntry {
-  const entry = AGENT_CATALOG.find((candidate) => candidate.capabilities.supports_managed_install);
-  if (!entry) throw new Error('AGENT_CATALOG has no agent with supports_managed_install');
+  const entry = AGENT_CATALOG.find((candidate) => candidate.id === 'pi');
+  if (!entry) throw new Error('AGENT_CATALOG has no Pi entry');
   return entry;
 }
 const DEFAULT_MANAGED_AGENT: AgentCatalogEntry = defaultManagedAgent();
@@ -61,16 +62,13 @@ export function PiBinaryRow({
       setError({ revision: piInstallRevision.peek() + 1, message: errorDetail(e) });
     } finally {
       piInstallRevision.value++;
+      codingAgentUpdatesRevision.value++;
       setBusy(null);
     }
   }
 
-  const total = progress?.total ?? status?.archive_size_bytes;
-  const installVerb = progress?.updating ? 'Updating' : 'Downloading';
-  const detail = installing
-    ? progress?.downloaded
-      ? `${installVerb} ${megabytes(progress.downloaded)}${total ? ` of ${megabytes(total)}` : ''} MB`
-      : `${installVerb}…`
+  const progressView = installing
+    ? formatAgentProgress(progress, status?.archive_size_bytes, busy === 'install' && status?.update_pending === true)
     : null;
   const reason = status?.last_error ?? (error?.revision === revision ? error.message : null);
 
@@ -80,56 +78,66 @@ export function PiBinaryRow({
         <div class="list-row"><SkText as="div" w="9rem" /></div>
       )} />
     }>
-    {(status || loadable.status === 'failed') && <div class="list-row repo-add-form pi-binary-row" data-role="pi-binary-row" data-search-anchor={`coding-agents:${agent.id}`}>
-      <div class="list-row-info pi-binary-info">
-        <div class="title">{agent.displayName}</div>
-        {loadable.status === 'failed'
-          ? <LoadableError noun={`${agent.displayName} status`} error={loadable.error} />
-          : !status
-            ? <SkText class="list-row-details" as="div" w="9rem" />
-            : (
-              <>
-                <div class="list-row-details" data-role="pi-install-status" role="status">
-                  {installing ? detail : status.state === 'provider-missing' ? `${agent.displayName} needs a configured provider`
-                    : status.state === 'unavailable-on-this-platform' ? 'Unavailable on this platform'
-                    : status.state === 'installed' ? (
-                      <>
-                        {status.installed_version && <span>v{status.installed_version}</span>}
-                        <span>{status.unmanaged ? 'Unmanaged binary' : 'Managed by Lucidos'}</span>
-                        {status.update_pending && <span>Updates to v{status.pinned_version} on the next {agent.displayName} turn</span>}
-                      </>
-                    ) : status.unmanaged ? 'Unmanaged binary' : [
-                      'Not installed', `v${status.pinned_version}`,
-                      status.archive_size_bytes === null ? null : `${megabytes(status.archive_size_bytes)} MB`,
-                      status.source_host,
-                    ].filter(Boolean).join(' · ')}
-                </div>
-                {!installing && reason && <div class="list-row-details error-text" role="alert">{reason}</div>}
-                <div class="list-row-actions pi-binary-actions">
-                  {installing ? <button class="action-btn action-btn-confirm" disabled>Installing…</button>
-                    : status.state === 'installed' && !status.unmanaged
-                      || status.state === 'provider-missing' && status.installed_version && !status.unmanaged
-                      ? <button class="action-btn action-btn-danger" disabled={busy !== null} onClick={() => void change('remove')}>Remove</button>
-                      : status.state === 'not-installed' && !status.unmanaged
-                        ? <button class="action-btn action-btn-confirm" onClick={() => void change('install')}>{reason ? 'Retry' : 'Install'}</button>
-                        : null}
-                  {status.state === 'provider-missing' && <button class="action-btn" onClick={() => openProviderSettings()}>Set up a provider</button>}
-                </div>
-              </>
-            )}
-        <button class="pi-binary-disclosure" aria-expanded={open} onClick={() => setOpen(!open)}>
-          <span aria-hidden="true">{open ? '⌄' : '›'}</span> Use my own {agent.binaryName} binary
-        </button>
-        <Disclosure open={open}>
+    {(status || loadable.status === 'failed') && (
+      <ManagedBinaryRowFrame
+        agent={agent}
+        details={
+          loadable.status === 'failed'
+            ? <LoadableError noun={`${agent.displayName} status`} error={loadable.error} />
+            : !status
+              ? <SkText class="list-row-details" as="div" w="9rem" />
+              : progressView
+                ? null
+                : (
+                  <div class="list-row-details" data-role="pi-install-status" role="status">
+                    {status.state === 'provider-missing' ? `${agent.displayName} needs a configured provider`
+                      : status.state === 'unavailable-on-this-platform' ? 'Unavailable on this platform'
+                      : status.state === 'installed' ? (
+                        <>
+                          {status.installed_version && <span>v{status.installed_version}</span>}
+                          <span>{status.unmanaged ? 'Unmanaged binary' : 'Managed by Lucidos'}</span>
+                          {status.update_pending && <span>Updates to v{status.pinned_version} on the next {agent.displayName} turn</span>}
+                        </>
+                      ) : status.unmanaged ? 'Unmanaged binary' : [
+                        'Not installed', `v${status.pinned_version}`,
+                        status.archive_size_bytes === null ? null : `${megabytes(status.archive_size_bytes)} MB`,
+                        status.source_host,
+                      ].filter(Boolean).join(' · ')}
+                  </div>
+                )
+        }
+        actions={
+          loadable.status !== 'failed' && status && !installing && (
+            <div class="list-row-actions pi-binary-actions">
+              {status.state === 'installed' && !status.unmanaged
+                || status.state === 'provider-missing' && status.installed_version && !status.unmanaged
+                ? <button class="action-btn action-btn-danger" disabled={busy !== null} onClick={() => void change('remove')}>Remove</button>
+                : status.state === 'not-installed' && !status.unmanaged
+                  ? <button class="action-btn action-btn-confirm" onClick={() => void change('install')}>{reason ? 'Retry' : 'Install'}</button>
+                  : null}
+              {status.state === 'installed' && !status.unmanaged && status.update_pending &&
+                <button class="action-btn action-btn-confirm" disabled={busy !== null} onClick={() => void change('install')}>{reason ? 'Retry' : 'Update'}</button>}
+              {status.state === 'provider-missing' && <button class="action-btn" onClick={() => openProviderSettings()}>Set up a provider</button>}
+            </div>
+          )
+        }
+      >
+        {loadable.status !== 'failed' && status && progressView && (
+          <ManagedAgentProgress view={progressView} dataRole="pi-install-status" />
+        )}
+        {loadable.status !== 'failed' && status && !installing && reason && (
+          <div class="list-row-details error-text" role="alert">{reason}</div>
+        )}
+        <BinaryPathDisclosure name={agent.binaryName} open={open} onToggle={() => setOpen(!open)}>
           {prefs.status === 'failed' && <LoadableError noun={`${agent.displayName} binary path`} error={prefs.error} />}
           {(!status?.unmanaged || storedPrefs) && (
             <AgentBinaryPath pref={pathPref} label={agent.displayName} stored={stored}
               placeholder={`/path/to/${agent.binaryName}`} clearedToast={`${agent.displayName} path cleared. Lucidos manages ${agent.binaryName} again`}
               onChanged={() => { piInstallRevision.value++; }} />
           )}
-        </Disclosure>
-      </div>
-    </div>}
+        </BinaryPathDisclosure>
+      </ManagedBinaryRowFrame>
+    )}
     </LoadingFade>
   );
 }

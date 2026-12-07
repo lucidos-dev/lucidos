@@ -637,16 +637,23 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "is_false")]
         verbatim: bool,
     },
-    /// INVARIANT: The coding agent took a child's report mid-turn, through its own
-    /// `lucidos` call, before its driver delivered the queued copy. The engine
-    /// withdrew that copy, so the report reaches the agent once. Follows the
-    /// card, so the boot refire treats the card as handled.
+    /// INVARIANT: The engine withdrew a child report from the agent's queue and
+    /// offered it to the CLI for a mid-turn take. The card stays owed until a
+    /// later `ChildReportTaken`, `CodingAgentInputRead`, or `QueuedMessageRemoved`
+    /// settles it.
+    ChildReportTakeOffered {
+        input_event_id: uuid::Uuid,
+    },
+    /// INVARIANT: The CLI acknowledged a child report after printing it. The engine
+    /// withdrew the queued copy before the take, persisted `ChildReportTakeOffered`,
+    /// and retries delivery if the CLI does not acknowledge it. This event settles
+    /// the card so boot refire and later redeliveries skip it.
     ChildReportTaken {
         input_event_id: uuid::Uuid,
     },
     /// INVARIANT: An effort restart interrupted the turn before the coding agent read
     /// the input that opened it, so the agent never will. The input stays
-    /// owed until a later `CodingAgentInputRead` names it, and the next
+    /// owed until a later `CodingAgentInputRead` or `ChildReportTaken` names it, and the next
     /// session to start delivers it (`agent_session::stranded_follow_ups`).
     CodingAgentInputDiscarded {
         input_event_id: uuid::Uuid,
@@ -1408,6 +1415,9 @@ pub enum ThreadEvent {
         tool_name: String,
         input: Value,
         summary: String,
+        /// INVARIANT: The engine emitted the resolution atomically with this request.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_resolved: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grant_offer: Option<crate::engine::thread_events::GrantOffer>,
     },

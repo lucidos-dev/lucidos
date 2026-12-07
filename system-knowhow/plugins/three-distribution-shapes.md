@@ -7,7 +7,7 @@ One part of `system-knowhow/plugins`, which lists every part.
 
 ## Three distribution shapes
 
-`plugins(action="install", source)` detects the shape by string format (`crates/lucidos-agents-api/src/engine/tools/plugins/source.rs::detect_source`).
+`plugins(action="install", source)` detects the shape by string format (`crates/lucidos-tools/src/engine/tools/plugins/source.rs::detect_source`).
 
 ### 1. Single-repo plugin: plain git URL
 
@@ -56,7 +56,7 @@ cd my-plugin
 zip -r ../my-plugin.lucidos-plugin .
 ```
 
-**Do not use `tar`, `tar -czf`, `gzip`, or any non-zip format.** The custom extension does not change the format. The engine opens it with `zip::ZipArchive::new()` (`crates/lucidos-agents-api/src/engine/tools/plugins/source.rs::extract_zip`), which only understands PKZip. A gzipped tarball or raw gzip stream fails with an opaque "read archive: ..." parse error, and the user has to repackage. If `zip` is not installed, install it (`brew install zip`, `apt install zip`) rather than substituting another archiver.
+**Do not use `tar`, `tar -czf`, `gzip`, or any non-zip format.** The custom extension does not change the format. The engine opens it with `zip::ZipArchive::new()` (`crates/lucidos-tools/src/engine/tools/plugins/source.rs::extract_zip`), which only understands PKZip. A gzipped tarball or raw gzip stream fails with an opaque "read archive: ..." parse error, and the user has to repackage. If `zip` is not installed, install it (`brew install zip`, `apt install zip`) rather than substituting another archiver.
 
 Install URL: an absolute filesystem path ending in `.lucidos-plugin` (`/Users/me/Downloads/my-plugin.lucidos-plugin`). The engine extracts the zip into a temp dir and validates as if it were a git checkout.
 
@@ -121,7 +121,7 @@ Semver is enforced at parse time: `0.1.0`, `1.4.2-beta.1` parse, `latest` and `1
 
 **A version bump alone does not re-run setup.** An update re-runs it when the new `setup` text differs, or when `setup_revision` is greater than the installed one. Raise the revision on a release that changes a file setup installs outside `data/`. See "A release can ask for setup to run again".
 
-`plugins(action="check_updates", id?)` (`crates/lucidos-agents-api/src/engine/tools/plugins/registry.rs::check_plugin_updates_impl`):
+`plugins(action="check_updates", id?)` (`crates/lucidos-tools/src/engine/tools/plugins/registry.rs::check_plugin_updates_impl`):
 
 - With `id` omitted, surveys every currently-installed plugin (newest `PluginInstalled` event for each `aggregate_id`, skipped if a later `PluginUninstalled` exists).
 - For each plugin, fetches the manifest from the recorded `manifest.source` (shallow clone to temp, read `manifest.toml`, discard).
@@ -138,7 +138,7 @@ Semver is enforced at parse time: `0.1.0`, `1.4.2-beta.1` parse, `latest` and `1
 ]
 ```
 
-`plugins(action="update", id)` (`crates/lucidos-agents-api/src/engine/tools/plugins/mod.rs::stage_install_request`):
+`plugins(action="update", id)` (`crates/lucidos-tools/src/engine/tools/plugins/mod.rs::stage_install_request`):
 
 - Looks up the newest `PluginInstalled` for `id` (must not be followed by `PluginUninstalled`).
 - Re-fetches the remote manifest from the recorded `source`.

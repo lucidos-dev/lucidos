@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { activeInlineForm, panelOverlay } from '../store';
+import { activeInlineForm, panelOverlay, toasts } from '../store';
+import { DeviceDatabaseReleasedError } from '../deviceDatabase';
 import type { CredentialRequest } from '../types';
 import type { FormRequestEvent } from '../thread-events/thread-event-types';
 import type { PendingFormRequest } from '../../api/client/settings';
@@ -39,13 +40,14 @@ const {
   syncPendingFormRequests,
 } = await import('./form-requests');
 
+const synchronizeInteractiveForms = vi.fn((body: () => Promise<void>) => body());
 const submitInteractiveRequest = vi.fn((request, _id?: string) => {
   presentFormRequest(request.payload.threadId, request.payload.event);
 });
 const resolveInteractiveForm = vi.fn();
 const reconcileInteractiveForms = vi.fn();
 const snapshotInteractiveForms = vi.fn(async () => [] as string[]);
-vi.mock('../interactiveDeliveryService', () => ({ synchronizeInteractiveForms: (body: () => Promise<void>) => body(), submitInteractiveRequest: (...args: Parameters<typeof submitInteractiveRequest>) => submitInteractiveRequest(...args), resolveInteractiveForm: (id: string) => resolveInteractiveForm(id), reconcileInteractiveForms: (...args: string[][]) => reconcileInteractiveForms(...args), snapshotInteractiveForms: () => snapshotInteractiveForms() }));
+vi.mock('../interactiveDeliveryService', () => ({ synchronizeInteractiveForms: (body: () => Promise<void>) => synchronizeInteractiveForms(body), submitInteractiveRequest: (...args: Parameters<typeof submitInteractiveRequest>) => submitInteractiveRequest(...args), resolveInteractiveForm: (id: string) => resolveInteractiveForm(id), reconcileInteractiveForms: (...args: string[][]) => reconcileInteractiveForms(...args), snapshotInteractiveForms: () => snapshotInteractiveForms() }));
 const THREAD = 'thread-1';
 
 function credentialRequest(requestId: string, service = 'weather'): FormRequestEvent {
@@ -242,6 +244,27 @@ describe('the automatic delivery boundary', () => {
   it('records resolution even when the answering device keeps its form', () => {
     closeResolvedFormRequest('resolved', 'completed', { kind: 'device', device_id: THIS_DEVICE });
     expect(resolveInteractiveForm).toHaveBeenCalledWith('resolved');
+  });
+
+  it('silently retries transient AbortError and pagehide release during form sync, and dismisses the error toast on Retry', async () => {
+    toasts.value = [];
+    listPendingFormRequests.mockResolvedValue([]);
+    synchronizeInteractiveForms.mockRejectedValueOnce(new DOMException('Lock aborted', 'AbortError'));
+    await syncPendingFormRequests();
+    expect(toasts.value.find((t) => t.key === 'interactive-form-reconciliation')).toBeUndefined();
+
+    synchronizeInteractiveForms.mockRejectedValueOnce(new DeviceDatabaseReleasedError('lucidos-interactive-delivery'));
+    await syncPendingFormRequests();
+    expect(toasts.value.find((t) => t.key === 'interactive-form-reconciliation')).toBeUndefined();
+    window.dispatchEvent(new Event('pageshow'));
+    await vi.waitFor(() => expect(listPendingFormRequests).toHaveBeenCalledTimes(2));
+
+    synchronizeInteractiveForms.mockRejectedValueOnce(new Error('Web Locks unavailable'));
+    await syncPendingFormRequests();
+    const errorToast = toasts.value.find((t) => t.key === 'interactive-form-reconciliation');
+    expect(errorToast).toBeDefined();
+    errorToast!.action!.onClick();
+    await vi.waitFor(() => expect(toasts.value.find((t) => t.key === 'interactive-form-reconciliation')).toBeUndefined());
   });
 });
 

@@ -4,8 +4,8 @@ use std::sync::LazyLock;
 use crate::engine::{
     event_bus::{BusEvent, EventBus, SystemEvent},
     managed_binary::{
-        Binary, BinaryLayout, InstallError, InstallEvent, InstallSpec, InstalledBinary,
-        ReleaseArchive,
+        ArtifactFormat, Binary, BinaryLayout, InstallError, InstallEvent, InstallSpec,
+        InstalledBinary, ReleaseArchive,
     },
     thread_events::MessageOrigin,
 };
@@ -18,6 +18,7 @@ pub fn spec() -> &'static InstallSpec {
     static SPEC: LazyLock<InstallSpec> = LazyLock::new(|| InstallSpec {
         display_name: "Pi",
         layout: BinaryLayout {
+            format: ArtifactFormat::PackageTree,
             archive_root: pin::BINARY_NAME,
             executable: pin::BINARY_NAME,
         },
@@ -74,21 +75,36 @@ pub async fn ensure_pinned_before_turn(
 }
 
 async fn emit(bus: &EventBus, actor: Option<MessageOrigin>, event: InstallEvent) {
-    let event = match event {
+    bus.emit_or_log(
+        BusEvent::System(pinned_install_event(&event, actor)),
+        "[Pi] managed binary installer",
+    )
+    .await;
+}
+
+pub(crate) fn pinned_install_event(
+    event: &InstallEvent,
+    actor: Option<MessageOrigin>,
+) -> SystemEvent {
+    match event {
         InstallEvent::Started { updating } => SystemEvent::PiInstallStarted {
             version: pin::VERSION.into(),
-            updating,
+            updating: *updating,
             actor,
         },
         InstallEvent::Progress(progress) => SystemEvent::PiDownloadProgressed {
             downloaded_bytes: progress.downloaded_bytes,
             total_bytes: progress.total_bytes,
         },
-        InstallEvent::Finished(Ok(version)) => SystemEvent::PiInstalled { version, actor },
-        InstallEvent::Finished(Err(error)) => SystemEvent::PiInstallFailed { error, actor },
-    };
-    bus.emit_or_log(BusEvent::System(event), "[Pi] managed binary installer")
-        .await;
+        InstallEvent::Finished(Ok(version)) => SystemEvent::PiInstalled {
+            version: version.clone(),
+            actor,
+        },
+        InstallEvent::Finished(Err(error)) => SystemEvent::PiInstallFailed {
+            error: error.clone(),
+            actor,
+        },
+    }
 }
 
 /// True when any configured Lucidos provider serves at least one model on Pi's menu

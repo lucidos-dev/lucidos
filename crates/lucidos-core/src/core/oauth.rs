@@ -335,6 +335,139 @@ pub fn provider_for_url(url: &str) -> Option<&'static str> {
     }
 }
 
+/// INVARIANT: The provider family that mints tokens at the token endpoint `url`.
+///
+/// Every API host family is also its own token host family, plus GitHub's
+/// token endpoint on exactly `github.com`. That host is never an API host:
+/// [`provider_for_url`] still sends a GitHub token only to `api.github.com`.
+/// Fails closed exactly as [`provider_for_url`] does.
+pub fn token_issuer_for_url(url: &str) -> Option<&'static str> {
+    if let Some(family) = provider_for_url(url) {
+        return Some(family);
+    }
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let github = parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("github.com"));
+    github.then_some("github")
+}
+
+/// INVARIANT: The provider family whose tokens the connection `provider` holds.
+///
+/// The token endpoint of its OAuth client decides, never its name. So a
+/// *derived provider* such as `gyoutube` on Google's endpoints reads as Google.
+/// A connection named `google` on another token host reads as nothing. Whoever
+/// can edit `token_url` already receives the refresh token there, so this adds
+/// no trust. A missing client or unreadable `token_url` is `None`.
+pub async fn connection_issuer(
+    pool: &PgPool,
+    provider: &str,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    let client =
+        super::CredentialStore::get_oauth_client(pool, &client_provider_name(provider)).await?;
+    Ok(client.and_then(|client| {
+        let config: serde_json::Value = serde_json::from_str(client.stored_value()).ok()?;
+        token_issuer_for_url(config["token_url"].as_str()?)
+    }))
+}
+
+/// INVARIANT: Why the `provider` connection's token must not go to `url`, or
+/// `None` when it may.
+///
+/// It may only when the connection's issuer and the URL's API host family are
+/// the same known family. Every proxy path that sends a connection's token asks
+/// this, so a name can never stand in for an issuer. A provider with no OAuth
+/// client gets the same "connect it" refusal its token lookup would give.
+pub async fn token_destination_refusal(
+    pool: &PgPool,
+    provider: &str,
+    url: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let issuer = connection_issuer(pool, provider).await?;
+    Ok(match issuer {
+        Some(family) if provider_for_url(url) == Some(family) => None,
+        Some(family) => Some(format!(
+            "the {provider} OAuth token comes from {family}, so it goes only to \
+             {family}'s own https hosts, and {url} is not one"
+        )),
+        None if super::CredentialStore::get_oauth_client(pool, &client_provider_name(provider))
+            .await?
+            .is_none() =>
+        {
+            Some(provider_not_connected_msg(provider))
+        }
+        None => Some(format!(
+            "the {provider} connection's OAuth client has no token_url on a known \
+             provider's https host (Google, Microsoft, GitHub, Dropbox, Spotify), so \
+             the proxy sends its token nowhere"
+        )),
+    })
+}
+
+/// Which connected account's token a request to a URL carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlAccount {
+    Uncovered,
+    Account(String),
+    Refused(String),
+}
+
+/// INVARIANT: The connected account whose token goes to `url`, never a silent pick.
+///
+/// Unnamed, the candidates are the accounts whose issuer is the URL's family.
+/// One candidate is the answer, and two or more refuse and list them all.
+/// Named, the account must be connected and its token may go to `url`.
+pub async fn account_for_url(
+    pool: &PgPool,
+    url: &str,
+    named: Option<&str>,
+) -> Result<UrlAccount, sqlx::Error> {
+    let mut connected: Vec<String> = OAuthStore::list(pool)
+        .await?
+        .into_iter()
+        .map(|account| account.provider)
+        .collect();
+    connected.dedup();
+    if let Some(name) = named.map(str::trim).filter(|name| !name.is_empty()) {
+        if !connected.iter().any(|provider| provider == name) {
+            return Ok(UrlAccount::Refused(format!(
+                "no connected account is named '{name}'. Connected: {}",
+                list_or_none(&connected)
+            )));
+        }
+        return Ok(match token_destination_refusal(pool, name, url).await? {
+            Some(refusal) => UrlAccount::Refused(refusal),
+            None => UrlAccount::Account(name.to_string()),
+        });
+    }
+    let Some(family) = provider_for_url(url) else {
+        return Ok(UrlAccount::Uncovered);
+    };
+    let mut covering = Vec::new();
+    for provider in connected {
+        if connection_issuer(pool, &provider).await? == Some(family) {
+            covering.push(provider);
+        }
+    }
+    Ok(match covering.len() {
+        0 => UrlAccount::Uncovered,
+        1 => UrlAccount::Account(covering.remove(0)),
+        n => UrlAccount::Refused(format!(
+            "{n} connected accounts can send a token to {url}: {}. Name one with \
+             oauth_provider (`lucidos proxy --url <url> --oauth-provider <name>`)",
+            covering.join(", ")
+        )),
+    })
+}
+
+fn list_or_none(names: &[String]) -> String {
+    match names.is_empty() {
+        true => "none".to_string(),
+        false => names.join(", "),
+    }
+}
+
 const SECRET_BEARING_ENDPOINTS: [&str; 3] = ["auth_url", "token_url", "userinfo_url"];
 
 fn is_loopback_host(host: &str) -> bool {

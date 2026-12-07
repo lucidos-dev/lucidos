@@ -327,47 +327,6 @@ async fn a_replayed_start_replaces_rather_than_duplicating() {
 }
 
 #[tokio::test]
-async fn a_wait_id_armed_again_after_its_resolution_is_live_in_both_views() {
-    let (pool, db_name) = setup_test_db().await;
-    let (bus, _rx) = EventBus::new(pool.clone());
-
-    let (thread_id, wait_id) = idle_thread_with_wait(&bus, &pool).await;
-    bus.emit(BusEvent::Thread {
-        thread_id,
-        event: ThreadEvent::EventWaitExpired { wait_id },
-        meta: EventMeta::NONE,
-    })
-    .await
-    .unwrap();
-    assert_eq!(live_waits(&pool, thread_id).await.0, 0);
-
-    emit_wait_started(&bus, thread_id, wait_id).await;
-
-    let (count, waits) = live_waits(&pool, thread_id).await;
-    assert_eq!(count, 1, "the re-armed wait is live again");
-    assert_eq!(waits[0].wait_id, wait_id);
-
-    let cache = crate::engine::event_wait::LiveWaits::new();
-    crate::engine::event_wait::rebuild_live_waits(&pool, &cache)
-        .await
-        .unwrap();
-    let rebuilt: Vec<Uuid> = cache
-        .for_thread(thread_id)
-        .await
-        .iter()
-        .map(|w| w.wait_id)
-        .collect();
-    assert_eq!(
-        rebuilt,
-        vec![wait_id],
-        "the dispatcher's rebuild and the projection must name the same waits"
-    );
-
-    pool.close().await;
-    teardown_test_db(&db_name).await;
-}
-
-#[tokio::test]
 async fn an_arm_racing_a_resolution_does_not_resurrect_the_resolved_wait() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
@@ -438,41 +397,6 @@ async fn the_waits_reach_both_the_aggregate_and_the_thread_summary() {
         .expect("the thread is in the drawer list");
     assert_eq!(summary.live_event_wait_count, 1);
     assert_eq!(summary.live_event_waits, aggregate.live_event_waits);
-
-    pool.close().await;
-    teardown_test_db(&db_name).await;
-}
-
-#[tokio::test]
-async fn a_non_uuid_domain_row_cannot_break_the_boot_rebuild() {
-    let (pool, db_name) = setup_test_db().await;
-    let (bus, _rx) = EventBus::new(pool.clone());
-
-    let (thread_id, wait_id) = idle_thread_with_wait(&bus, &pool).await;
-
-    sqlx::query(
-        "INSERT INTO events (id, event_type, payload, aggregate, aggregate_id) \
-         VALUES ($1, 'EventWaitStarted', $2, 'domain', 'EventWaitStarted')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(serde_json::json!({ "summary": "an app made this up" }))
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let cache = crate::engine::event_wait::LiveWaits::new();
-    let loaded = crate::engine::event_wait::rebuild_live_waits(&pool, &cache)
-        .await
-        .expect("a non-uuid domain aggregate_id must not fail the rebuild");
-
-    assert_eq!(loaded, 1, "the real wait is still loaded");
-    let rebuilt: Vec<Uuid> = cache
-        .for_thread(thread_id)
-        .await
-        .iter()
-        .map(|w| w.wait_id)
-        .collect();
-    assert_eq!(rebuilt, vec![wait_id]);
 
     pool.close().await;
     teardown_test_db(&db_name).await;

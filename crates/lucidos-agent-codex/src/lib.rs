@@ -16,6 +16,7 @@ pub(crate) mod codex_error;
 pub(crate) mod codex_parse;
 pub mod codex_side_question;
 pub mod driver;
+mod managed;
 pub mod models;
 pub mod prefs;
 pub mod prompt;

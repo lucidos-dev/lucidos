@@ -16,7 +16,7 @@ fn production_checks_precede_workspace_mutation() {
     assert!(
         verify
             < run
-                .find("proxy_migration::migrate_apis_json_if_needed")
+                .find("wiring::proxy::migrate_apis_json_if_needed")
                 .unwrap()
     );
     let construction = include_str!("../../lucidos-engine/src/engine/engine_impl/construction.rs");

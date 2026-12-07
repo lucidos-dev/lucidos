@@ -127,6 +127,7 @@ pub struct CredentialInfo {
     pub env_var_name: Option<String>,
     pub env_var_names: Vec<String>,
     pub secret_reference: bool,
+    pub proxied: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -145,7 +146,8 @@ pub struct CredentialMetadata {
 ///
 /// **The stored value is private.** It may be a *secret reference*, so a
 /// consumer reads the secret through [`Self::secret`], which resolves it.
-/// Only reveal and edit read [`Self::stored_value`].
+/// Only reveal, edit and an OAuth client's non-secret endpoint fields read
+/// [`Self::stored_value`].
 #[derive(Clone)]
 pub struct Credential {
     pub id: Uuid,
@@ -202,8 +204,7 @@ impl Credential {
     }
 
     pub fn holds_reference(&self) -> bool {
-        secret_field_raw(self.auth_type, &self.stored_value)
-            .is_some_and(|raw| matches!(SecretField::parse(&raw), Ok(SecretField::Reference(_))))
+        holds_secret_reference(self.auth_type, &self.stored_value)
     }
 
     pub async fn secret(&self, pool: &PgPool) -> Result<String, String> {
@@ -254,6 +255,25 @@ fn secret_field_raw(auth_type: AuthType, stored: &str) -> Option<String> {
             .as_str()
             .map(str::to_string),
     }
+}
+
+pub fn holds_secret_reference(auth_type: AuthType, stored: &str) -> bool {
+    secret_field_raw(auth_type, stored)
+        .is_some_and(|raw| matches!(SecretField::parse(&raw), Ok(SecretField::Reference(_))))
+}
+
+pub async fn stored_secret_values(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    let credentials = CredentialStore::list_all_with_secrets(pool).await?;
+    let accounts = crate::core::OAuthStore::list_all_with_tokens(pool).await?;
+    let credential_values = credentials.iter().filter_map(|c| {
+        let raw = secret_field_raw(c.auth_type, c.stored_value())?;
+        matches!(SecretField::parse(&raw), Ok(SecretField::Stored(_))).then_some(raw)
+    });
+    let account_tokens = accounts
+        .into_iter()
+        .flat_map(|a| [Some(a.access_token), a.refresh_token])
+        .flatten();
+    Ok(credential_values.chain(account_tokens).collect())
 }
 
 async fn resolve_secret_fields<R: SecretResolver + ?Sized>(
@@ -351,6 +371,18 @@ fn parse_credential(row: CredentialRow) -> Credential {
     }
 }
 
+fn is_http_url(url: &str) -> bool {
+    reqwest::Url::parse(url.trim())
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+
+fn is_http_proxied(auth_type: AuthType, base_urls: &[String]) -> bool {
+    matches!(
+        auth_type,
+        AuthType::ApiKey | AuthType::Bearer | AuthType::Basic | AuthType::Password
+    ) && base_urls.iter().any(|u| is_http_url(u))
+}
+
 fn parse_credential_info(row: CredentialRow) -> CredentialInfo {
     let credential = parse_credential(row);
     let secret_reference = credential.holds_reference();
@@ -368,6 +400,7 @@ fn parse_credential_info(row: CredentialRow) -> CredentialInfo {
     CredentialInfo {
         env_var_names: credential_env_var_names(&service_name, auth_type, env_var_name.as_deref()),
         secret_reference,
+        proxied: is_http_proxied(auth_type, &base_urls),
         id,
         service_name,
         base_urls,
@@ -1005,12 +1038,71 @@ impl CredentialStore {
 }
 
 fn longest_matching_scope(base_urls: &[String], request_url: &str) -> Option<usize> {
-    base_urls
-        .iter()
-        .filter(|base| credential_base_url_matches(base, request_url))
-        .filter_map(|base| reqwest::Url::parse(base.trim()).ok())
-        .map(|base| base.path().trim_end_matches('/').len())
-        .max()
+    narrowest_covering_member(base_urls, request_url).map(|(len, _)| len)
+}
+
+fn narrowest_covering_member<'a>(
+    base_urls: &'a [String],
+    request_url: &str,
+) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, &str)> = None;
+    for base in base_urls {
+        if !credential_base_url_matches(base, request_url) {
+            continue;
+        }
+        let Ok(parsed) = reqwest::Url::parse(base.trim()) else {
+            continue;
+        };
+        let len = parsed.path().trim_end_matches('/').len();
+        if best.is_none_or(|(seen, _)| len > seen) {
+            best = Some((len, base.trim()));
+        }
+    }
+    best
+}
+
+pub fn covering_scope_member<'a>(base_urls: &'a [String], request_url: &str) -> Option<&'a str> {
+    narrowest_covering_member(base_urls, request_url).map(|(_, member)| member)
+}
+
+pub fn auth_header_value(auth_type: AuthType, secret: String) -> String {
+    match auth_type {
+        AuthType::Bearer => format!("Bearer {secret}"),
+        AuthType::Basic => format!("Basic {secret}"),
+        AuthType::Password => match serde_json::from_str::<serde_json::Value>(&secret) {
+            Ok(parsed) => {
+                use base64::Engine as _;
+                let user = parsed["username"].as_str().unwrap_or("");
+                let pass = parsed["password"].as_str().unwrap_or("");
+                let encoded =
+                    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+                format!("Basic {encoded}")
+            }
+            Err(_) => secret,
+        },
+        _ => secret,
+    }
+}
+
+#[derive(Debug)]
+pub struct UrlCredential {
+    pub stored: Option<Credential>,
+    pub oauth: crate::core::oauth::UrlAccount,
+}
+
+/// INVARIANT: Single credential resolver shared by `http_request` and
+/// `/api/v1/proxy-url`, so both pick identically for every URL, refusals
+/// included. `oauth_provider` names the connected account when several could
+/// send a token.
+pub async fn credential_for_url(
+    pool: &PgPool,
+    url: &str,
+    oauth_provider: Option<&str>,
+) -> Result<UrlCredential, sqlx::Error> {
+    Ok(UrlCredential {
+        stored: CredentialStore::find_by_url(pool, url).await?,
+        oauth: crate::core::oauth::account_for_url(pool, url, oauth_provider).await?,
+    })
 }
 
 pub fn credential_scope_covers(base_urls: &[String], request_url: &str) -> bool {
@@ -1073,8 +1165,6 @@ const SECRET_VAR_PREFIXES: [&str; 2] = ["CRED_", "OAUTH_"];
 
 const MENTION_SCAN_MAX_BYTES: u64 = 256 * 1024;
 
-const MENTION_SCAN_MAX_SIBLINGS: usize = 32;
-
 #[derive(Debug, Default, Clone)]
 pub struct SecretMentions {
     words: BTreeSet<String>,
@@ -1094,36 +1184,21 @@ impl SecretMentions {
     pub fn of_command(text: &str, workspace: &std::path::Path) -> Self {
         let mut mentions = Self::scan(text);
         for script in named_workspace_scripts(text, workspace) {
-            mentions.add_script(&script);
+            mentions.add_file(&script);
         }
         mentions
     }
 
     pub fn of_script_file(path: &std::path::Path) -> Self {
         let mut mentions = Self::default();
-        mentions.add_script(path);
+        mentions.add_file(path);
         mentions
     }
 
-    fn add_script(&mut self, path: &std::path::Path) {
-        self.add_file(path);
-        let Some(entries) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
-            return;
-        };
-        let siblings = entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|sibling| {
-                sibling != path
-                    && sibling.is_file()
-                    && matches!(
-                        sibling.extension().and_then(|ext| ext.to_str()),
-                        Some("py" | "sh")
-                    )
-            })
-            .take(MENTION_SCAN_MAX_SIBLINGS);
-        for sibling in siblings {
-            self.add_file(&sibling);
-        }
+    pub fn of_file(path: &std::path::Path) -> Self {
+        let mut mentions = Self::default();
+        mentions.add_file(path);
+        mentions
     }
 
     fn add_text(&mut self, text: &str) {
@@ -1163,18 +1238,30 @@ impl SecretMentions {
         self.words.contains(var)
     }
 
+    pub fn looks_up(&self, var: &str) -> bool {
+        self.looked_up.contains(var)
+    }
+
+    pub fn has_raw_lookup(&self) -> bool {
+        self.looked_up_secret_names().next().is_some()
+    }
+
+    #[cfg(test)]
     pub fn wants_credentials(&self) -> bool {
         self.asks_for_names() || self.words.iter().any(|word| !word.starts_with("OAUTH_"))
     }
 
+    #[cfg(test)]
     pub fn wants_oauth(&self) -> bool {
         self.asks_for_names() || self.secret_names().any(|name| name.starts_with("OAUTH_"))
     }
 
+    #[cfg(test)]
     fn asks_for_names(&self) -> bool {
         !self.searched_prefixes.is_empty()
     }
 
+    #[cfg(test)]
     fn secret_names(&self) -> impl Iterator<Item = &str> {
         secret_names_in(&self.words)
     }
@@ -1279,6 +1366,7 @@ fn named_workspace_scripts(text: &str, workspace: &std::path::Path) -> Vec<std::
     scripts
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct NamedSecretVars {
     pub env_vars: Vec<(String, String)>,
@@ -1288,13 +1376,8 @@ pub struct NamedSecretVars {
     pub unavailable: Vec<String>,
 }
 
+#[cfg(test)]
 impl NamedSecretVars {
-    pub fn extend(&mut self, other: NamedSecretVars) {
-        self.env_vars.extend(other.env_vars);
-        self.known_names.extend(other.known_names);
-        self.unavailable.extend(other.unavailable);
-    }
-
     pub fn unavailable_note(&self) -> Option<String> {
         if self.unavailable.is_empty() {
             return None;
@@ -1308,27 +1391,9 @@ impl NamedSecretVars {
     }
 }
 
-/// INVARIANT: The `CRED_*` variables for the credentials `mentions` names.
-///
-/// - **A mention injects the whole credential.** Naming either half of a
-///   `password` pair, or its bare `CRED_<NAME>`, injects both halves.
-/// - **A custom alias counts.** Naming `GITHUB_TOKEN` injects that credential,
-///   under both its alias and `CRED_<NAME>`.
-/// - **`oauth_client` and a service account token are never injected**
-///   ([`AuthType::is_injectable`]).
-/// - **Only a named credential is resolved.** A *secret reference* runs `op`
-///   only when the text names its credential. One that cannot be read is left
-///   out with a reason in [`NamedSecretVars::unavailable`], and the rest load.
-/// - **A name two credentials claim is never set, and names neither.** A
-///   credential claims the names it sets and its bare `CRED_<NAME>`.
-///   `my-api` and `my_api` both claim `CRED_MY_API`, so setting it could hand
-///   a script the other's secret. Each credential's own names still load.
-///   A shared name the text names, or a named credential would set, gets a
-///   reason.
-///
-/// A caller holding one credential the user configured by name (a
-/// `script_handshake` layer's `credential` field) calls
-/// [`credential_env_vars_for`] instead.
+/// INVARIANT: Legacy test adapter for env conversion fixtures. General execution
+/// uses broker routes only; this resolver is excluded from production builds.
+#[cfg(test)]
 pub async fn named_credential_env_vars<R: SecretResolver + ?Sized>(
     credentials: Vec<Credential>,
     mentions: &SecretMentions,
@@ -1343,19 +1408,17 @@ pub async fn named_credential_env_vars<R: SecretResolver + ?Sized>(
                 cred.auth_type,
                 cred.env_var_name.as_deref(),
             );
-            let prefix = format!("CRED_{}", crate::core::env_var_segment(&cred.service_name));
+            let prefix = bare_credential_name(&cred.service_name);
             (cred, names, prefix)
         })
         .collect();
-    let mut claimants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (cred, names, prefix) in &injectable {
-        for name in names.iter().chain([prefix]) {
-            claimants
-                .entry(name.clone())
-                .or_default()
-                .insert(cred.service_name.clone());
-        }
-    }
+    let claimants = name_claimants(injectable.iter().map(|(cred, names, prefix)| {
+        (
+            cred.service_name.as_str(),
+            names.as_slice(),
+            prefix.as_str(),
+        )
+    }));
     let shared = |name: &str| {
         claimants
             .get(name)
@@ -1404,6 +1467,65 @@ pub async fn named_credential_env_vars<R: SecretResolver + ?Sized>(
     named
 }
 
+fn bare_credential_name(service_name: &str) -> String {
+    format!("CRED_{}", crate::core::env_var_segment(service_name))
+}
+
+fn name_claimants<'a>(
+    credentials: impl Iterator<Item = (&'a str, &'a [String], &'a str)>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut claimants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (service_name, names, prefix) in credentials {
+        for name in names.iter().map(String::as_str).chain([prefix]) {
+            claimants
+                .entry(name.to_string())
+                .or_default()
+                .insert(service_name.to_string());
+        }
+    }
+    claimants
+}
+
+pub fn credential_names_reaching_one(
+    credentials: &[CredentialInfo],
+) -> Vec<(&CredentialInfo, Vec<String>)> {
+    let named: Vec<(&CredentialInfo, Vec<String>, String)> = credentials
+        .iter()
+        .filter(|cred| cred.auth_type.is_injectable())
+        .map(|cred| {
+            let names = env_var_names_for(
+                &cred.service_name,
+                cred.auth_type,
+                cred.env_var_name.as_deref(),
+            );
+            (cred, names, bare_credential_name(&cred.service_name))
+        })
+        .collect();
+    let claimants = name_claimants(named.iter().map(|(cred, names, prefix)| {
+        (
+            cred.service_name.as_str(),
+            names.as_slice(),
+            prefix.as_str(),
+        )
+    }));
+    named
+        .into_iter()
+        .map(|(cred, names, prefix)| {
+            let reaching: Vec<String> = names
+                .into_iter()
+                .chain([prefix])
+                .filter(|name| {
+                    claimants
+                        .get(name)
+                        .is_some_and(|services| services.len() == 1)
+                })
+                .collect();
+            (cred, reaching)
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub fn secret_names_note(
     mentions: &SecretMentions,
     known_names: &BTreeSet<String>,
@@ -1524,7 +1646,7 @@ fn env_var_names_for(
     auth_type: AuthType,
     env_var_name: Option<&str>,
 ) -> Vec<String> {
-    let prefix = format!("CRED_{}", crate::core::env_var_segment(service_name));
+    let prefix = bare_credential_name(service_name);
     if auth_type == AuthType::Password {
         return vec![format!("{prefix}_USERNAME"), format!("{prefix}_PASSWORD")];
     }
@@ -2340,7 +2462,7 @@ mod tests {
     }
 
     #[test]
-    fn a_named_script_brings_its_sibling_scripts_mentions() {
+    fn a_named_script_does_not_scan_unrelated_siblings() {
         let workspace = tempfile::TempDir::new().expect("tempdir");
         let dir = workspace.path().join("data/triggers/watch");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2352,7 +2474,7 @@ mod tests {
             SecretMentions::of_command("sh data/triggers/watch/run.sh", workspace.path());
         let by_scheduler = SecretMentions::of_script_file(&dir.join("run.sh"));
         for mentions in [by_command, by_scheduler] {
-            assert!(mentions.names("CRED_GITHUB"));
+            assert!(!mentions.names("CRED_GITHUB"));
             assert!(!mentions.names("CRED_SLACK"), "only scripts count");
         }
     }
@@ -3657,5 +3779,65 @@ mod tests {
 
         pool.close().await;
         teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn stored_secret_values_collects_plain_secrets_and_skips_references() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
+        for (name, auth_type, value) in [
+            ("openai", AuthType::ApiKey, "sk-stored-value-one"),
+            (
+                "mailbox",
+                AuthType::Password,
+                r#"{"username":"me","password":"pw-stored-value-two"}"#,
+            ),
+            ("vaulted", AuthType::Bearer, "op://vault/item/field"),
+        ] {
+            CredentialStore::upsert(&pool, &bus, name, &[], auth_type, value, None, None, None)
+                .await
+                .unwrap();
+        }
+        let mut values = stored_secret_values(&pool).await.unwrap();
+        values.sort();
+        assert_eq!(values, ["pw-stored-value-two", "sk-stored-value-one"]);
+        assert!(holds_secret_reference(
+            AuthType::Bearer,
+            "op://vault/item/field"
+        ));
+        assert!(!holds_secret_reference(
+            AuthType::Password,
+            r#"{"username":"me","password":"pw"}"#
+        ));
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn http_proxied_excludes_email_password_secrets_and_non_http_schemes() {
+        let https = vec!["https://api.example.com".to_string()];
+        let smtp = vec!["smtp://mail.example.com:587".to_string()];
+        let mixed = vec![
+            "smtp://mail.example.com:587".to_string(),
+            "https://api.example.com".to_string(),
+        ];
+
+        assert!(is_http_proxied(AuthType::ApiKey, &https));
+        assert!(is_http_proxied(AuthType::Bearer, &https));
+        assert!(is_http_proxied(AuthType::Basic, &https));
+        assert!(is_http_proxied(AuthType::Password, &https));
+        assert!(is_http_proxied(AuthType::ApiKey, &mixed));
+
+        assert!(!is_http_proxied(AuthType::ApiKey, &[]));
+        assert!(!is_http_proxied(AuthType::ApiKey, &smtp));
+        assert!(!is_http_proxied(AuthType::EmailPassword, &smtp));
+        assert!(!is_http_proxied(AuthType::EmailPassword, &https));
+        assert!(!is_http_proxied(AuthType::Secret, &https));
+        assert!(!is_http_proxied(AuthType::OauthClient, &https));
+        assert!(!is_http_proxied(
+            AuthType::OnepasswordServiceAccount,
+            &https
+        ));
+        assert!(!is_http_proxied(AuthType::Unknown, &https));
     }
 }

@@ -104,7 +104,3 @@ async fn retire_waiting(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "card_retirement_tests.rs"]
-mod tests;

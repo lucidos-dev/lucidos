@@ -1296,13 +1296,8 @@ async fn stop(
     Ok(StatusCode::ACCEPTED)
 }
 
-/// Record the booting engine's current phase for the boot splash. Best-effort
-/// telemetry: an unknown phase string is accepted and ignored (a newer engine
-/// may report a phase this gateway doesn't render), and an unknown/healthy
-/// workspace is a harmless no-op (the splash only renders for a stopped slug;
-/// the next healthy probe clears the phase). 204 on success (400 only for a
-/// malformed id, which the engine never sends); either way the engine's
-/// fire-and-forget caller ignores the response, so a report can't fail the boot.
+/// Accept best-effort boot telemetry for an open boot window. An unrecognized
+/// phase or a report that arrives outside a boot window is a no-op.
 async fn set_boot_phase(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
@@ -1310,7 +1305,7 @@ async fn set_boot_phase(
 ) -> Result<StatusCode, ApiError> {
     reject_invalid_id(&id)?;
     if let Some(phase) = crate::boot_phase::BootPhase::from_wire(&body.phase) {
-        state.set_boot_phase(&id, phase);
+        state.update_boot_phase(&id, phase);
     }
     Ok(StatusCode::NO_CONTENT)
 }

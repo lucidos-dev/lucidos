@@ -53,6 +53,71 @@
     margin: 0 0 0.5rem;
 }
 
+.gateway-pairing-card {
+    display: grid;
+    gap: var(--space-md);
+    min-width: 0;
+    padding: var(--space-md);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-surface);
+    background: var(--bg-secondary);
+}
+
+.gateway-pairing-card + .gateway-pairing-card {
+    margin-top: var(--space-md);
+}
+
+.gateway-pairing-add {
+    padding: var(--space-md) var(--focus-ring-width) var(--focus-ring-width);
+    margin-inline: calc(-1 * var(--focus-ring-width));
+}
+
+.gateway-pairing-draft {
+    padding-top: var(--space-md);
+}
+
+.gateway-pairing-title {
+    font-size: var(--font-size-xl);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.gateway-pairing-subtitle,
+.gateway-pairing-permissions-title {
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+}
+
+.gateway-pairing-permissions-title {
+    margin-bottom: var(--space-sm);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.gateway-pairing-controls,
+.gateway-pairing-control,
+.gateway-pairing-actions {
+    display: flex;
+    align-items: center;
+}
+
+.gateway-pairing-controls {
+    flex-wrap: wrap;
+    gap: var(--space-sm) var(--space-lg);
+}
+
+.gateway-pairing-control {
+    gap: var(--space-sm);
+}
+
+.gateway-pairing-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+    padding-top: var(--space-sm);
+    border-top: 1px solid var(--border-color);
+}
+
 .settings-section-title.settings-nav-row {
     margin-bottom: 0;
     font-size: var(--font-size-md);

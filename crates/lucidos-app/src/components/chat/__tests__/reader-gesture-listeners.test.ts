@@ -20,6 +20,8 @@ import {
   TOUCH_COAST_MAX_MS,
 } from '../scrollState';
 import { READER_SCROLL_EVENT_WAIT_MS, READER_CERTAIN_SCROLL_WAIT_MS } from '../readerInput';
+import { followState } from '../scrollRide';
+import { RESTING_SLACK_PX } from '../scrollSurface';
 
 describe('what the reader-gesture listeners count as a scroll', () => {
   function makeContainer() {
@@ -175,14 +177,49 @@ describe('what the reader-gesture listeners count as a scroll', () => {
     expect(followingLiveEdge.value).toBe(false);
   });
 
-  it('gives up waiting for an upward wheel notch that never scrolled', () => {
+  it('retires the follow on an upward wheel notch whose scroll the platform dropped', () => {
     const { el, onResize } = riding();
-    el.fire('wheel', { deltaY: -200 });
+    const edge = el.scrollTop;
+    el.fire('wheel', { deltaY: -200, deltaMode: 0 });
     el.scrollHeight += 60;
     onResize();
     vi.advanceTimersByTime(READER_CERTAIN_SCROLL_WAIT_MS + 1);
-    expect(el.scrollTop).toBe(el.scrollHeight - el.clientHeight);
+    expect(followingLiveEdge.value).toBe(false);
+    expect(el.scrollTop).toBe(edge);
+  });
+
+  it('keeps the follow for wheels that cannot leave the live edge', () => {
+    const { el } = riding();
+    el.fire('wheel', { deltaY: -RESTING_SLACK_PX, deltaMode: 0 });
+    el.fire('wheel', { deltaY: -200, deltaMode: 0, ctrlKey: true });
+    el.fire('wheel', { deltaY: 200, deltaMode: 0 });
     expect(followingLiveEdge.value).toBe(true);
+  });
+
+  it('keeps the follow while an inner scroller takes the upward wheel', () => {
+    const { el } = riding();
+    const output = { parentElement: el, scrollHeight: 800, clientHeight: 400, scrollTop: 100, overscroll: 'auto' };
+    const contained = { ...output, scrollTop: 0, overscroll: 'contain' };
+    const unscrolled = { ...output, scrollTop: 0 };
+    vi.stubGlobal('getComputedStyle', (node: typeof output) => ({
+      overflowY: 'auto', overscrollBehaviorY: node.overscroll,
+    }));
+    try {
+      el.fire('wheel', { deltaY: -200, deltaMode: 0, target: output });
+      el.fire('wheel', { deltaY: -200, deltaMode: 0, target: contained });
+      expect(followingLiveEdge.value).toBe(true);
+      el.fire('wheel', { deltaY: -200, deltaMode: 0, target: unscrolled });
+      expect(followingLiveEdge.value).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('parks rather than disarms on an upward wheel notch once the reply is done', () => {
+    const { el } = riding();
+    setTranscriptLive(false);
+    el.fire('wheel', { deltaY: -3, deltaMode: 1 });
+    expect(followState()).toBe('parked');
   });
 
   it('counts a finger travelling', () => {

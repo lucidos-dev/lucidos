@@ -32,8 +32,97 @@ pub struct InstalledBinary {
 
 #[derive(Clone, Copy)]
 pub struct BinaryLayout {
+    pub format: ArtifactFormat,
     pub archive_root: &'static str,
     pub executable: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub enum ArtifactFormat {
+    PackageTree,
+    RawBinary,
+    FlatPackage {
+        manifest: &'static str,
+        required_executables: &'static [&'static str],
+    },
+}
+
+/// A descriptor validated before any download or installation work begins.
+#[derive(Clone, Debug)]
+pub struct ResolvedRelease {
+    version: semver::Version,
+    url: reqwest::Url,
+    sha256: String,
+    size_bytes: u64,
+}
+
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXPANDED_TAR_BYTES: u64 = 1024 * 1024 * 1024;
+
+impl ResolvedRelease {
+    pub fn new(
+        version: semver::Version,
+        url: &str,
+        sha256: &str,
+        size_bytes: u64,
+    ) -> Result<Self, InstallError> {
+        let url = reqwest::Url::parse(url).map_err(|_| InstallError::InvalidUrl)?;
+        if !allowed_url(&url) {
+            return Err(InstallError::InvalidUrl);
+        }
+        if !valid_sha256(sha256) {
+            return Err(InstallError::InvalidInstall(
+                "missing or invalid release SHA-256".into(),
+            ));
+        }
+        if size_bytes == 0 {
+            return Err(InstallError::InvalidInstall("missing release size".into()));
+        }
+        if size_bytes > MAX_DOWNLOAD_BYTES {
+            return Err(InstallError::TooLarge {
+                limit: MAX_DOWNLOAD_BYTES,
+            });
+        }
+        Ok(Self {
+            version,
+            url,
+            sha256: sha256.to_ascii_lowercase(),
+            size_bytes,
+        })
+    }
+
+    pub fn version(&self) -> &semver::Version {
+        &self.version
+    }
+
+    pub fn url(&self) -> &reqwest::Url {
+        &self.url
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    pub fn require_sha256(&self, expected: &str) -> Result<(), InstallError> {
+        if !valid_sha256(expected) || self.sha256 != expected.to_ascii_lowercase() {
+            return Err(InstallError::InvalidInstall(
+                "release SHA-256 differs from signed verdict".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, binary: &InstalledBinary) -> bool {
+        self.version.to_string() == binary.version && self.sha256 == binary.sha256
+    }
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub struct ReleaseArchive<'a> {
@@ -58,6 +147,7 @@ pub enum InstallError {
     InvalidUrl,
     Download(reqwest::Error),
     TooLarge { limit: u64 },
+    SizeMismatch { expected: u64, actual: u64 },
     HashMismatch { expected: String, actual: String },
     UnsafeArchive(String),
     InvalidInstall(String),
@@ -87,11 +177,15 @@ impl InstallError {
             Self::Download(e) => write!(f, "{name} download failed: {}", with_causes(e)),
             Self::TooLarge { limit } => write!(
                 f,
-                "{name} download stopped: it is larger than the {limit} bytes of the pinned archive"
+                "{name} download stopped: it is larger than the {limit} byte limit"
+            ),
+            Self::SizeMismatch { expected, actual } => write!(
+                f,
+                "{name} download size mismatch: expected {expected} bytes, received {actual}"
             ),
             Self::HashMismatch { expected, actual } => write!(
                 f,
-                "{name} archive SHA-256 mismatch: expected {expected}, received {actual}"
+                "{name} download SHA-256 mismatch: expected {expected}, received {actual}"
             ),
             Self::UnsafeArchive(reason) => write!(f, "Unsafe {name} archive: {reason}"),
             Self::InvalidInstall(reason) => write!(f, "Invalid {name} installation: {reason}"),
@@ -154,7 +248,7 @@ struct Receipt {
 
 impl BinaryLayout {
     fn staging_prefix(self) -> String {
-        format!(".{}-install-", self.executable)
+        format!(".{}-install-", self.archive_root)
     }
 
     /// The root belongs exclusively to this installer and must be agent read-only.
@@ -163,106 +257,113 @@ impl BinaryLayout {
         root: &Path,
         base: &str,
         archive: &ReleaseArchive<'_>,
-        mut progress: impl FnMut(DownloadProgress),
+        progress: impl FnMut(DownloadProgress),
     ) -> Result<InstalledBinary, InstallError> {
-        let ReleaseArchive {
-            version,
-            file_name,
-            sha256: expected_hash,
-            size_bytes: max_bytes,
-        } = *archive;
+        let file_name = archive.file_name;
+        let url = reqwest::Url::parse(&format!("{}/{file_name}", base.trim_end_matches('/')))
+            .map_err(|_| InstallError::InvalidUrl)?;
+        self.install(
+            root,
+            Download {
+                version: archive.version.to_owned(),
+                url: &url,
+                expected_hash: archive.sha256,
+                max_bytes: archive.size_bytes,
+                exact_size: false,
+            },
+            progress,
+        )
+        .await
+    }
+
+    pub async fn install_resolved(
+        self,
+        root: &Path,
+        release: &ResolvedRelease,
+        progress: impl FnMut(DownloadProgress),
+    ) -> Result<InstalledBinary, InstallError> {
+        self.install(
+            root,
+            Download {
+                version: release.version.to_string(),
+                url: &release.url,
+                expected_hash: &release.sha256,
+                max_bytes: release.size_bytes,
+                exact_size: true,
+            },
+            progress,
+        )
+        .await
+    }
+
+    async fn install(
+        self,
+        root: &Path,
+        download: Download<'_>,
+        progress: impl FnMut(DownloadProgress),
+    ) -> Result<InstalledBinary, InstallError> {
+        if !allowed_url(download.url) {
+            return Err(InstallError::InvalidUrl);
+        }
         let lock = lock_root(root)?;
         clean_staging(root, &self.staging_prefix())?;
+        if download.exact_size {
+            let matching = self.installed(root).ok().flatten().filter(|binary| {
+                binary.version == download.version && binary.sha256 == download.expected_hash
+            });
+            if let Some(binary) = matching {
+                return Ok(binary);
+            }
+        }
         let stage = tempfile::Builder::new()
             .prefix(&self.staging_prefix())
             .tempdir_in(root)?;
-        let url = reqwest::Url::parse(&format!("{}/{file_name}", base.trim_end_matches('/')))
-            .map_err(|_| InstallError::InvalidUrl)?;
-        if !allowed_url(&url) {
-            return Err(InstallError::InvalidUrl);
-        }
-        let require_tls = url.scheme() == "https";
-        let client = reqwest::Client::builder()
-            .use_native_tls()
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= 10 {
-                    attempt.error("too many download redirects")
-                } else if !allowed_url(attempt.url())
-                    || (require_tls && attempt.url().scheme() != "https")
-                {
-                    attempt.error("download redirected to an insecure URL")
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()?;
-        let mut response = client.get(url).send().await?.error_for_status()?;
-        let total_bytes = response.content_length();
-        // INVARIANT: No byte past the pinned size reaches the disk. The hash is checked
-        // only after the download, so the size is all that stops a wrong origin first.
-        if total_bytes.is_some_and(|total| total > max_bytes) {
-            return Err(InstallError::TooLarge { limit: max_bytes });
-        }
-        let archive_path = stage.path().join("archive.tar.gz");
-        let mut output = tokio::fs::File::create(&archive_path).await?;
-        let mut downloaded_bytes = 0;
-        progress(DownloadProgress {
-            downloaded_bytes,
-            total_bytes,
-        });
-        while let Some(chunk) = response.chunk().await? {
-            downloaded_bytes += chunk.len() as u64;
-            if downloaded_bytes > max_bytes {
-                return Err(InstallError::TooLarge { limit: max_bytes });
-            }
-            output.write_all(&chunk).await?;
-            progress(DownloadProgress {
-                downloaded_bytes,
-                total_bytes,
-            });
-        }
-        output.flush().await?;
-        drop(output);
+        let artifact = stage.path().join("download");
+        download.verify(&artifact, progress).await?;
 
-        let mut input = tokio::fs::File::open(&archive_path).await?;
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0; 64 * 1024];
-        loop {
-            let count = input.read(&mut buffer).await?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buffer[..count]);
-        }
-        let actual = format!("{:x}", hash.finalize());
-        if actual != expected_hash {
-            return Err(InstallError::HashMismatch {
-                expected: expected_hash.into(),
-                actual,
-            });
-        }
-        drop(input);
-
-        // INVARIANT: No decompression or extraction occurs until the complete file
-        // matched the pin. The staging guard removes every byte on any error.
-        let input = tokio::io::BufReader::new(tokio::fs::File::open(archive_path).await?);
-        let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(input);
+        // INVARIANT: The complete artifact is verified before it can be unpacked
+        // or made executable. Any failure drops the staging directory.
         let tar_path = stage.path().join("archive.tar");
-        let mut tar_file = tokio::fs::File::create(&tar_path).await?;
-        tokio::io::copy(&mut decoder, &mut tar_file).await?;
-        tar_file.flush().await?;
-        drop(tar_file);
-        let version = version.to_owned();
-        let expected_hash = expected_hash.to_owned();
+        if !matches!(self.format, ArtifactFormat::RawBinary) {
+            let input = tokio::io::BufReader::new(tokio::fs::File::open(&artifact).await?);
+            let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(input);
+            let mut tar_file = tokio::fs::File::create(&tar_path).await?;
+            if download.exact_size {
+                let mut bounded = decoder.take(MAX_EXPANDED_TAR_BYTES + 1);
+                if tokio::io::copy(&mut bounded, &mut tar_file).await? > MAX_EXPANDED_TAR_BYTES {
+                    return Err(InstallError::TooLarge {
+                        limit: MAX_EXPANDED_TAR_BYTES,
+                    });
+                }
+            } else {
+                tokio::io::copy(&mut decoder, &mut tar_file).await?;
+            }
+            tar_file.flush().await?;
+        }
+        let version = download.version;
+        let expected_hash = download.expected_hash.to_owned();
         // Move both guards into the worker: cancelling this future cannot unlock
         // the root while extraction is still using its staging directory.
         let (stage, _lock) = tokio::task::spawn_blocking(move || {
             let payload = stage.path().join("payload");
             fs::create_dir(&payload)?;
-            unpack(&tar_path, &payload, self.archive_root)?;
-            self.validate_tree(&payload.join(self.archive_root), &version)?;
+            let tree = payload.join(self.archive_root);
+            match self.format {
+                ArtifactFormat::PackageTree => {
+                    unpack(&tar_path, &payload, Some(self.archive_root))?
+                }
+                ArtifactFormat::RawBinary => {
+                    fs::create_dir(&tree)?;
+                    let binary = tree.join(self.executable);
+                    fs::rename(artifact, &binary)?;
+                    mark_executable(&binary)?;
+                }
+                ArtifactFormat::FlatPackage { .. } => {
+                    fs::create_dir(&tree)?;
+                    unpack(&tar_path, &tree, None)?;
+                }
+            }
+            self.validate_tree(&tree, &version)?;
             let receipt = serde_json::to_vec(&Receipt {
                 version,
                 sha256: expected_hash,
@@ -300,6 +401,105 @@ impl BinaryLayout {
     }
 }
 
+struct Download<'a> {
+    version: String,
+    url: &'a reqwest::Url,
+    expected_hash: &'a str,
+    max_bytes: u64,
+    exact_size: bool,
+}
+
+impl Download<'_> {
+    async fn verify(
+        &self,
+        path: &Path,
+        mut progress: impl FnMut(DownloadProgress),
+    ) -> Result<(), InstallError> {
+        let Self {
+            url,
+            expected_hash,
+            max_bytes,
+            exact_size,
+            ..
+        } = *self;
+        let client = release_client(url.scheme() == "https")?;
+        let mut response = client.get(url.clone()).send().await?.error_for_status()?;
+        let total_bytes = response.content_length();
+        // INVARIANT: No byte past the size bound reaches disk.
+        if total_bytes.is_some_and(|total| total > max_bytes) {
+            return Err(InstallError::TooLarge { limit: max_bytes });
+        }
+        let mut output = tokio::fs::File::create(path).await?;
+        let mut downloaded_bytes = 0;
+        progress(DownloadProgress {
+            downloaded_bytes,
+            total_bytes,
+        });
+        while let Some(chunk) = response.chunk().await? {
+            downloaded_bytes += chunk.len() as u64;
+            if downloaded_bytes > max_bytes {
+                return Err(InstallError::TooLarge { limit: max_bytes });
+            }
+            output.write_all(&chunk).await?;
+            progress(DownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+            });
+        }
+        output.flush().await?;
+        drop(output);
+
+        if exact_size && downloaded_bytes != max_bytes {
+            return Err(InstallError::SizeMismatch {
+                expected: max_bytes,
+                actual: downloaded_bytes,
+            });
+        }
+
+        let mut input = tokio::fs::File::open(path).await?;
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let count = input.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+        }
+        let actual = format!("{:x}", hash.finalize());
+        if actual != expected_hash {
+            return Err(InstallError::HashMismatch {
+                expected: expected_hash.into(),
+                actual,
+            });
+        }
+        drop(input);
+
+        Ok(())
+    }
+}
+
+fn release_client(require_tls: bool) -> Result<reqwest::Client, InstallError> {
+    Ok(reqwest::Client::builder()
+        .use_native_tls()
+        .https_only(require_tls)
+        .user_agent("Lucidos")
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many download redirects")
+            } else if !allowed_url(attempt.url())
+                || (require_tls && attempt.url().scheme() != "https")
+            {
+                attempt.error("download redirected to an insecure URL")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()?)
+}
+
 fn sync_tree(directory: &Path) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -315,7 +515,11 @@ fn sync_tree(directory: &Path) -> io::Result<()> {
 
 fn allowed_url(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
-        || (url.scheme() == "http"
+        || (cfg!(any(
+            test,
+            feature = "test-support",
+            feature = "e2e-test-hooks"
+        )) && url.scheme() == "http"
             && url.host_str().is_some_and(|host| {
                 host == "localhost"
                     || host
@@ -336,7 +540,7 @@ impl Drop for Candidate {
     }
 }
 
-pub(super) struct RootLock(File);
+pub(crate) struct RootLock(File);
 impl Drop for RootLock {
     fn drop(&mut self) {
         // Forked subprocesses can briefly inherit this open file description.
@@ -349,7 +553,7 @@ fn lock_root(root: &Path) -> Result<RootLock, InstallError> {
     lock_named(root, ".install.lock")
 }
 
-pub(super) fn lock_named(root: &Path, name: &str) -> Result<RootLock, InstallError> {
+pub(crate) fn lock_named(root: &Path, name: &str) -> Result<RootLock, InstallError> {
     fs::create_dir_all(root)?;
     let file = fs::OpenOptions::new()
         .read(true)
@@ -409,10 +613,7 @@ impl BinaryLayout {
     fn read_release(self, release: &Path) -> Result<InstalledBinary, InstallError> {
         let receipt: Receipt = serde_json::from_slice(&fs::read(release.join(RECEIPT))?)
             .map_err(|e| InstallError::InvalidInstall(e.to_string()))?;
-        if semver::Version::parse(&receipt.version).is_err()
-            || receipt.sha256.len() != 64
-            || !receipt.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if semver::Version::parse(&receipt.version).is_err() || !valid_sha256(&receipt.sha256) {
             return Err(InstallError::InvalidInstall(
                 "invalid verification receipt".into(),
             ));
@@ -426,29 +627,25 @@ impl BinaryLayout {
     }
 
     fn validate_tree(self, tree: &Path, version: &str) -> Result<(), InstallError> {
-        let executable = fs::symlink_metadata(tree.join(self.executable))?;
-        if !executable.is_file() {
-            return Err(InstallError::InvalidInstall(format!(
-                "{} is not a regular file",
-                self.executable
-            )));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if executable.permissions().mode() & 0o111 == 0 {
-                return Err(InstallError::InvalidInstall(format!(
-                    "{} is not executable",
-                    self.executable
-                )));
+        validate_executable(&tree.join(self.executable))?;
+        let manifest = match self.format {
+            ArtifactFormat::RawBinary => return Ok(()),
+            ArtifactFormat::PackageTree => "package.json",
+            ArtifactFormat::FlatPackage {
+                manifest,
+                required_executables,
+            } => {
+                for executable in required_executables {
+                    validate_executable(&tree.join(executable))?;
+                }
+                manifest
             }
-        }
-        let package: serde_json::Value =
-            serde_json::from_slice(&fs::read(tree.join("package.json"))?)
-                .map_err(|e| InstallError::InvalidInstall(e.to_string()))?;
+        };
+        let package: serde_json::Value = serde_json::from_slice(&fs::read(tree.join(manifest))?)
+            .map_err(|e| InstallError::InvalidInstall(e.to_string()))?;
         if package["version"].as_str() != Some(version) {
             return Err(InstallError::InvalidInstall(
-                "package version does not match the pin".into(),
+                "package version does not match the release".into(),
             ));
         }
         Ok(())
@@ -471,9 +668,26 @@ impl BinaryLayout {
     }
 }
 
-fn safe_path(path: &Path, archive_root: &str) -> bool {
+fn validate_executable(path: &Path) -> Result<(), InstallError> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(InstallError::InvalidInstall(format!(
+            "{} is not a regular executable",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn mark_executable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+fn safe_path(path: &Path, archive_root: Option<&str>) -> bool {
     let mut components = path.components();
-    matches!(components.next(), Some(Component::Normal(name)) if name == archive_root)
+    matches!(components.next(), Some(Component::Normal(name)) if archive_root.is_none_or(|root| name == root))
         && components.all(|c| matches!(c, Component::Normal(_)))
         && !path.to_string_lossy().contains('\\')
 }
@@ -499,7 +713,11 @@ fn safe_link(path: &Path, target: &Path, hard: bool, archive_root: &str) -> bool
         && stack.first().is_some_and(|name| *name == archive_root)
 }
 
-fn unpack(archive: &Path, destination: &Path, archive_root: &str) -> Result<(), InstallError> {
+fn unpack(
+    archive: &Path,
+    destination: &Path,
+    archive_root: Option<&str>,
+) -> Result<(), InstallError> {
     let mut archive = tar::Archive::new(File::open(archive)?);
     let mut seen = HashSet::new();
     let mut links = Vec::new();
@@ -514,11 +732,14 @@ fn unpack(archive: &Path, destination: &Path, archive_root: &str) -> Result<(), 
         }
         let kind = entry.header().entry_type();
         if kind.is_symlink() || kind.is_hard_link() {
+            let root = archive_root.ok_or_else(|| {
+                InstallError::UnsafeArchive(format!("unexpected link: {}", path.display()))
+            })?;
             let target = entry
                 .link_name()?
                 .ok_or_else(|| InstallError::UnsafeArchive("missing link target".into()))?
                 .into_owned();
-            if !safe_link(&path, &target, kind.is_hard_link(), archive_root) {
+            if !safe_link(&path, &target, kind.is_hard_link(), root) {
                 return Err(InstallError::UnsafeArchive(format!(
                     "escaping link: {}",
                     path.display()
@@ -534,7 +755,10 @@ fn unpack(archive: &Path, destination: &Path, archive_root: &str) -> Result<(), 
     }
     // INVARIANT: Links are created last. No archive entry is ever extracted
     // through a link, even if both its name and target appear lexically safe.
-    let tree = destination.join(archive_root).canonicalize()?;
+    if links.is_empty() {
+        return Ok(());
+    }
+    let tree = destination.join(archive_root.unwrap()).canonicalize()?;
     for (path, target, hard) in &links {
         let output = destination.join(path);
         let parent = output.parent().unwrap();
@@ -587,9 +811,12 @@ fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
 }
 
 mod installer;
+mod upstream;
 #[cfg(any(test, feature = "test-support"))]
 pub use installer::{begin, BUSY_RECHECK};
+pub(crate) use installer::{newer_than, operation_status};
 pub use installer::{Binary, InstallEvent, InstallSpec, State, Status};
+pub use upstream::{fetch_release_metadata, UpstreamSpec};
 
 #[cfg(test)]
 mod tests;

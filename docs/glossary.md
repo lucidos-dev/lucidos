@@ -85,7 +85,7 @@ The Claude Code profile a *coding-agent thread* is permanently bound to: the one
 
 `lookup_pinned_cc_config_dir` reads the earliest recorded `claude_config_dir` and `claude_config_dir_explicit` across the thread's `CodingAgentSettingsChanged` / `CodingAgentIdled` events. The engine replays the pin on *every* later spawn: resume, fresh, post-stale-resume retry, recovery and side question. So a live `CLAUDE_CONFIG_DIR` toggle never moves an existing thread to another account. Only a thread's very first turn adopts the live toggle, and thereby establishes the pin.
 
-Rows from before the marker resolve as the default profile when their dir is `~/.claude`, unless the live env sets exactly that path. The auto-detected resume session id is scoped to the pinned dir (`lookup_latest_cc_session_id_for_config_dir`). Claude-Code-specific: Codex records no config dir, so it has no pin. See `crates/lucidos-engine/src/runtime/agent_runtime.rs`, `crates/lucidos-agents-api/src/engine/agent_session/resume.rs` and `run_session/run.rs`.
+Rows from before the marker resolve as the default profile when their dir is `~/.claude`, unless the live env sets exactly that path. The auto-detected resume session id is scoped to the pinned dir (`lookup_latest_cc_session_id_for_config_dir`). Claude-Code-specific: Codex records no config dir, so it has no pin. See `crates/lucidos-engine/src/runtime/agent_runtime.rs`, `crates/lucidos-agent-session/src/engine/agent_session/resume.rs` and `run_session/run.rs`.
 
 ### Host id (ChatGPT plan)
 The `ext_agent_host_id` a workspace sends with every Sign in with ChatGPT request: a `urn:uuid:` v4 that names no user. The engine mints it once, before the first sign-in, in `chatgpt_plan_accounts.host_id`. Sign-out and restart keep it, so OpenAI attributes the workspace's plan usage to one host. Rust: `Registration::host_id` in `llm/chatgpt_plan/account.rs`. See ADR 0636.
@@ -165,10 +165,25 @@ which agent CLI a session runs.
 
 ### Managed binary installer
 
-The engine component that installs a coding agent's machine-wide binary.
-It verifies the pinned archive before unpacking and publishes a versioned
-path. The driver supplies the release spec and decides whether the binary
-is usable in the workspace.
+The engine component that installs a coding agent binary shared by workspaces
+using the same Lucidos home. It verifies Pi against the compiled pin and
+Claude Code and Codex against their upstream release metadata. It publishes
+an immutable versioned path and atomically swaps `current`. The driver
+supplies the release spec and decides whether the binary is usable in the
+workspace. See [ADR 0861](adr/0861-managed-coding-agent-installs-and-updates.md).
+
+### Verdict feed
+
+The signed list of verified and withdrawn coding-agent versions, served at
+`updates.lucidos.dev/coding-agents/verdicts.json`. Each verified entry records
+a protocol revision and per-platform SHA-256 artifact digests. A rising serial
+prevents an older feed from replacing a newer cached feed.
+
+### Protocol revision
+
+The integer that identifies the protocol shapes a coding-agent driver accepts.
+A new revision adds support for a shape that a newer agent release requires.
+The driver must still accept releases verified at lower revisions.
 
 ### Provider error
 `llm::ProviderError`: how every failed model call reads, whichever provider
@@ -614,7 +629,7 @@ A hash of the Claude Code version and the *startup instructions* mirror's output
 Only a verified key moves a session's instructions. A new version or a changed file gives a new key, which re-verifies first.
 
 ### Engine system prompt
-The block of rules the engine appends to an *agent session*'s system prompt. It is built in `crates/lucidos-agents-api/src/engine/agent_session/prompts.rs`. It arrives with system-prompt authority, which outranks the *always-loaded set*'s user-message delivery, unless a verified *mirror key* moved that set into the system prompt too. *Claude Code* reads it from a 0600 file named by `--append-system-prompt-file`, and *Codex* gets it as `developerInstructions`. It names no per-session value, so sessions of one workspace and flavor share its cache entry. Those values ride the *session context block* (ADR 0491).
+The block of rules the engine appends to an *agent session*'s system prompt. It is built in `crates/lucidos-agent-session/src/engine/agent_session/prompts.rs`. It arrives with system-prompt authority, which outranks the *always-loaded set*'s user-message delivery, unless a verified *mirror key* moved that set into the system prompt too. *Claude Code* reads it from a 0600 file named by `--append-system-prompt-file`, and *Codex* gets it as `developerInstructions`. It names no per-session value, so sessions of one workspace and flavor share its cache entry. Those values ride the *session context block* (ADR 0491).
 
 There are seven flavors, one per session shape: Lucidos-source worktree, external repo, app worktree, their three recovery variants, and conflict resolution. Each is assembled from shared consts plus per-flavor inline text. `append_driver_prompt_rules` appends instructions from the driver and applies its question-tool override.
 
@@ -779,6 +794,9 @@ It runs only when `LUCIDOS_PACKAGED=1` is set and `SHLVL` is absent, so a termin
 - names-only logging, never a value.
 
 Distinct from and composed with the engine's static PATH floor (`crates/lucidos-core/src/core/user_path.rs`), which prepends the well-known install dirs with no subprocess. Hydration picks up a version manager's shims, and the floor covers what hydration missed. The allowlist itself is documented in the `lucidos-env-vars` skill.
+
+### Boot stage report
+The ordered timings for engine construction, recovery and router setup, logged as `Boot stages` and persisted as [`EngineBootCompleted`](system-events.md#build-and-version-facts) before the live router serves. A substage breaks down part of its parent; it is not added to the boot total.
 
 ### Stable gateway port
 The fixed TCP port the **packaged gateway** binds, default `5252`, so the mobile connect URL is constant across restarts. The legacy single-engine launcher took a random free port instead. Consumed by the gateway as `LUCIDOS_API_PORT`.
@@ -1174,7 +1192,7 @@ An apply's thread is a link to the event its phase started at. A *pending engine
 ### Bootstrap snapshot
 One read of the workspace-wide state the shell draws outside any one thread. The engine serves it at `GET /api/v1/bootstrap`. No client calls the route yet (`docs/plans/2026-11-19-bootstrap-snapshot.md`, with what Phase 1 found in `docs/plans/2026-11-19-bootstrap-snapshot-phase-1-results.md`).
 
-- A **slice reader** is one row of the engine's slice table: a slice key and the read that answers it (`SliceReader` in `crates/lucidos-agents-api/src/api/bootstrap_slice.rs`). A row calls the read function its narrow route's handler calls, so the two answers cannot differ.
+- A **slice reader** is one row of the engine's slice table: a slice key and the read that answers it (`SliceReader` in `crates/lucidos-engine/src/api_shared/bootstrap_slice.rs`). A row calls the read function its narrow route's handler calls, so the two answers cannot differ.
 - The engine's table is two constants in `api/bootstrap.rs`: `API_SLICES` and `THREADS_API_SLICES`. The route reads both, at most `BOOTSTRAP_READ_CONCURRENCY` slices at a time.
 - Every answer carries all 25 keys. A read that fails answers an error slice with the code and message its route sends. A reader that panics answers a 500 slice.
 - The answer is the calling device's view, named by `x-lucidos-device-id`. It carries a weak `ETag`, and a matching `If-None-Match` gets a bodiless 304.
@@ -2045,7 +2063,7 @@ For everything an identity cannot decide the boundary is **egress**, which needs
 
 ### Route reach
 
-The engine's per-route answer to whether an *app frame* may call it, in `crates/lucidos-agents-api/src/api/app_reach.rs` (ADR 0231). Four values: `App` with the methods it opens, `Asset` for something the app document loads as a tag, `Host`, and `Agent`.
+The engine's per-route answer to whether an *app frame* may call it, in `crates/lucidos-api/src/api/app_reach.rs` (ADR 0231). Four values: `App` with the methods it opens, `Asset` for something the app document loads as a tag, `Host`, and `Agent`.
 
 **Absence is denial**, and a test scans the router for a route the table does not answer for, so a new endpoint cannot ship unclassified. The `App` rows are generated into `packages/lucidos-sdk/src/generated/app-reach.ts`, which is what the *app bridge* and `lucidos.request` both read, so the client keeps no second list.
 
@@ -3404,7 +3422,7 @@ The `.prompt-actions-row` contract: it is ONE row, nothing leaves its box, and t
 
 Exactly one control never folds: the *action slot*'s. It fits at any width the app supports, so a row too narrow for its members is not a state it can settle in. Everything else folds, and the `⋯` stands at the row's left edge. No member shortens instead: the rung pill and the action slot keep one width per *composer face set* (ADR 0573, 0576): the compact faces (the phone layout, or a row under 36rem) or the desktop ones.
 
-The row draws the call, follow and side-question toggles first, left to right. The coding-agent menu follows them. Next come attach image, the todo and waiting indicators, the WIP preview and clear draft. Then the right-hand cluster: Diff and the standing apply, then the rung pill.
+The row draws the call, follow and side-question toggles first, left to right. The coding-agent menu follows them. Next come attach image and the todo and waiting indicators. Then the right-hand cluster: Diff and the standing apply, then the rung pill.
 
 Fold order is that order with the todo and waiting indicators moved to the front, since they only report state. The fold takes a PREFIX of it, so the last one standing is the one nearest the action slot. A fold only removes boxes, so no standing member crosses another, and a row with room to spare looks unchanged.
 
@@ -3413,8 +3431,6 @@ The row holds one icon tap target of height whatever stands (`min-height` on `.p
 The coding-agent menu and the rung stay mounted while folded. Their `⋯` rows open their panels against the `⋯` trigger, and a typed `/` still opens the menu.
 
 `computePromptCollapse` takes WIDTHS rather than counts, because an icon box sits beside an Apply split button several times its size. It walks every count from 0 to N and takes the smallest that fits. No rule says "never fold one": folding one icon saves nothing and will not fit, while folding one wide button saves its width.
-
-**Merge step.** Diff and the standing apply, when both stand, may draw as ONE icon box before the row's first member after the readouts folds (`mergeAt`). The box is an `OverflowMenu` whose face is the Diff glyph, in the armed tone while the standing apply is armed (`DiffApplyMenu`, role `diff-apply-menu`). Its rows are the two members' own menu rows. Candidates run unmerged up to that member, then merged, and a merged pair folds whole into two rows of the `⋯`. The banner state never merges.
 
 **A measured width cannot lie, because no member may shrink.** Every member is `flex-shrink: 0`. Without that, `.action-btn`'s `min-width` lets a button squeeze while its nowrap label spills, and the fold reads the squeezed box and folds nothing. Every other input is a count or a remembered width, never a read of the rendered set, so the decision cannot oscillate. A folded member's width is remembered by key, and the cluster's gaps are counted from the candidate rather than from the DOM.
 
@@ -3687,6 +3703,14 @@ snapshot and explains why the lander failed or removed it. The source records
 the result before deleting the ref. Successful landings are recovered from
 `main`. The public mirror accepts neither queue refs nor result refs.
 
+### Lander lock
+
+The exclusive file lock `<git common dir>/lucidos-lander.lock` that elects one
+*lander* per host and repository (ADR 0868). A `here` engine takes it on its
+first intake from `origin` and keeps it while it runs. An engine refused it
+takes in no *queue ref* and shows `waiting_for_origin`. Switching to
+`another-host` drops it.
+
 ### Carried certificate
 
 The full hardening marker the *landing lane* carries to a clean catch-up head.
@@ -3754,7 +3778,7 @@ The gate checks tracked working files, rejects missing or malformed inputs, and 
 `scripts/lib/check_retired_terms_test.sh` exercises the contract without services.
 
 ### Empty completion
-A chat agentic-loop turn that ends with no text and no tool calls. `classify_empty_completion` (`crates/lucidos-agents-api/src/engine/agentic_loop/helpers.rs`) classifies it by *why* it was empty, uniformly across providers and thread types. It first maps the raw provider finish reason through `normalize_finish_reason` onto `FinishClass::{Clean, Truncated, Blocked, Unknown}`. The mapping ignores case, so Anthropic `end_turn`, Gemini `STOP` and OpenAI `completed` all collapse to `Clean`.
+A chat agentic-loop turn that ends with no text and no tool calls. `classify_empty_completion` (`crates/lucidos-agent-loop/src/engine/agentic_loop/helpers.rs`) classifies it by *why* it was empty, uniformly across providers and thread types. It first maps the raw provider finish reason through `normalize_finish_reason` onto `FinishClass::{Clean, Truncated, Blocked, Unknown}`. The mapping ignores case, so Anthropic `end_turn`, Gemini `STOP` and OpenAI `completed` all collapse to `Clean`.
 
 A **benign empty completion** is a `Clean` stop with no dropped-output signal: the model ended its turn and simply produced no text. It emits an *empty* `ResponseGenerated`, so the thread completes Idle with no red dot. The UI renders a neutral "empty response" note (`ResponseEvent { type: 'empty' }`).
 
@@ -3768,7 +3792,7 @@ See ADR 0009 and `system-knowhow/thread-events.md` (`ResponseGenerated` / `Respo
 Right for the product, and wrong for an eval task turn. So the *context-handling benchmark* reads it per turn rather than per response, and retries it. See *unrecovered empty completion*.
 
 ### Engine crate tiers
-The `lucidos-core` library owns event types, the EventBus and its projections, the stores, migrations, and model providers. The `lucidos-engine` library orchestrates scheduling and shared runtime facilities. The `lucidos-agents-api` library owns agent execution and the HTTP API. The `lucidos-engine-bin` executable links the libraries and injects the concrete `AgentHost` at startup. See ADR 0392.
+The `lucidos-core` library owns event types, the EventBus and its projections, the stores, migrations, and model providers. The `lucidos-engine` library orchestrates scheduling, shared runtime facilities, and shared HTTP/port contracts. Tier-6/7 libraries (`lucidos-chat`, `lucidos-agent-session`, `lucidos-agent-loop`, `lucidos-tools`, `lucidos-api-proxy`, `lucidos-api-threads`, and `lucidos-api`) own agent execution and the HTTP API. The `lucidos-engine-bin` executable links the libraries and injects the concrete `AgentHost` and ports at startup. See ADR 0392.
 
 ### Tier map
 
@@ -3844,6 +3868,11 @@ The version reader creates the toast only when it has not been deferred. Otherwi
 A source build whose published executable has been probed uncached and proved to differ from the running engine and cover HEAD. Only that proof produces `BuildState::Ready`. Script exit success first produces **Verifying**, a progress state that offers no Switch yet.
 
 An undelivered executable gets one fresh retry per HEAD in a build attempt, then a named failure with **Retry build**. HEAD movement asks for an incremental build only when the artifact already covers the starting HEAD. A manual retry starts another attempt. This replaces the retired dead-end verdict; see [ADR 0617](adr/0617-engine-build-delivery-proof.md).
+
+### Engine build breakdown
+Two *scoreboard* measurements of the source-build path after Apply. Per build completion, it counts slot leases and splits duration into first-lease wait, cargo (including any clean), and other first-lease work. It also separates retries, checks between retries, and time outside the leases. A skipped-locked completion counts without a split. When the lease is known but the cargo step is not, the lease hold stays known and its two parts stay unknown.
+
+Per engine change, the *scoreboard* uses the same commit match as rollout proof to find the first successful covering build. It splits the change's pre-build queue into overlap with earlier builds and the remaining start delay, which can include deferral. A change that lands during its covering build counts only the build time after it landed. One completion can cover several changes, so the build counts once. Each covered change records how many changes shared that build. Missing evidence has a reason and does not contribute a zero to the timing samples.
 
 ### Joined build
 An engine background build that an Apply or a self-heal tick arrived at while it was running (`engine::background_build`, ADR 0412). The request leaves the build alone, sets no state and emits no `EngineBuildStateChanged`. When the build finishes, the task asks whether its result covers HEAD: the published binary's commit for a success, the started-from commit otherwise. If a restart-requiring change sits between that commit and HEAD, the same task builds once more, still `Building`. So any number of joins costs at most one follow-up.
@@ -4039,7 +4068,12 @@ The *workspace-client contracts* A last probed on B, signed into a relayed reque
 B's own client, served by A at A's origin for B's workspaces under a *trusted pairing* (ADR 0807). A fetches it over the *gateway relay* only when B advertises the `peer-served-client` capability. A answers through `peer_client_response`, which strips origin-wide headers and adds no sandbox CSP. A stamps a `lucidos-peer-client` meta naming B. The client then prefixes every storage key and IndexedDB name with `peer:<name>:`. Without the capability, or on a failed fetch, A serves its own shell with `lucidos-peer-client-unavailable`, and `PeerClientBanner` shows.
 
 ### Relay probe cache
-A's memory of B's health and contract verdict per relayed workspace (`relay_probe_cache.rs`). One probe serves a burst of data requests for 30 seconds. A navigation always probes. A store write, B's refusal or a transport error drops the verdict. It holds no authorization: B checks the claim and the *contract binding* on every request. A B without `claim-bound-contract` gets a probe on every request.
+A's memory of B's health and contract verdict per relayed workspace (`relay_probe_cache.rs`). One probe serves a burst of data requests for 30 seconds. A fresh navigation probes and warms the cache. A picker preflight can reuse the verdict, but a *remote navigation handover* holds its own result. A pairing store write, B's refusal or a transport error drops the verdict.
+
+The cache holds no authorization: B checks the claim and the *contract binding* on each request. A peer without `claim-bound-contract` gets a fresh probe.
+
+### Remote navigation handover
+The gateway's one-shot continuation of a remote workspace document request that outlasts the boot splash grace period (`relay_navigation.rs`). The splash waits for the result, then reloads the exact URL. Only the same device, pairing generation and target can take it. The gateway rechecks the *contract binding* before serving a prepared shell. It does not share peer HTML across independent navigations.
 
 ### Control hop
 A's forward of a device's picker action to a *remote gateway*'s control plane (ADR 0811). A serves `/~/api/v1/remote-gateways/<name>/control/*` and forwards to B's `/~/api/gateway/v1/control/*`. B serves an exact allow-list, and only while the pairing carries the *control grant* or the *admin grant*. Its claim names the fixed prefix `/~/control/`, so it never verifies on a relay or manage route. It shares `gateway_hop.rs` with the manage hop and the *admin hop*.
@@ -4267,7 +4301,7 @@ One of the seven top-level destinations the *content pane* shows when no *panel 
 ### In-loop watchdog
 The 10-minute inactivity timer in the `run_session` loop
 (`WATCHDOG_INACTIVITY_LIMIT_MS` in
-`crates/lucidos-agents-api/src/engine/agent_session/lifecycle.rs`). When the
+`crates/lucidos-agent-session/src/engine/agent_session/lifecycle.rs`). When the
 inactivity gate fires, the watchdog cancels the agent token. The loop emits
 `ContinuationRequested` so the spawn dispatcher can issue a fresh `--resume`.
 
@@ -4611,7 +4645,7 @@ Two more things widen it. The snapshot serves the raw JSONB column, so an old ro
 The crate `lucidos-wire-codegen`. It parses Rust source with `syn` and writes the *wire shape* as TypeScript, into `thread-event-wire.ts`. It reads source and compiles none, so it depends on no workspace crate. Its library serves the engine's codegen in `lucidos-engine-boot`. Its binary writes the same file without an engine compile.
 
 ### MCP tool surface
-What the running *MCP servers* contribute to ONE thread's tool array right now, plus the generation stamp saying when that was true. `McpToolSurface` in `crates/lucidos-engine/src/mcp/mod.rs`, read by `McpManager::tool_surface`, which takes the thread's *enabled MCP servers* (`thread_summaries.enabled_mcp_servers`). Every tool of every running server the thread enabled, under its *wire tool name*. A stopped server contributes nothing, nor does a running one the thread did not enable, and a *disabled tool* is absent by definition (ADR 0430).
+What the running *MCP servers* contribute to ONE thread's tool array right now, plus the generation stamp saying when that was true. `McpToolSurface` in `crates/lucidos-guard/src/mcp/mod.rs`, read by `McpManager::tool_surface`, which takes the thread's *enabled MCP servers* (`thread_summaries.enabled_mcp_servers`). Every tool of every running server the thread enabled, under its *wire tool name*. A stopped server contributes nothing, nor does a running one the thread did not enable. A *disabled tool* is absent by definition (ADR 0430).
 
 It is fitted under the *MCP tool ceiling*, and it carries what the ceiling left out (`dropped`). The turn tells the model that in one line, so the model can tell the user.
 
@@ -4622,7 +4656,7 @@ The counter is bumped under the registry's write lock and read under its read lo
 `TurnTools` (`engine/agentic_loop/helpers.rs`) is the consumer. It holds the turn's whole array and the thread's enabled set. When the generation moves it re-reads the set, recomputes its own slice, and swaps the slice only when it differs. So a server enabled in one thread never changes another thread's bytes. Everything else is a function of workspace capability rather than of the turn (ADR 0088), fixed for the turn's whole life. See ADR 0195 for why the prompt-cache write that a mid-turn swap costs is the right price.
 
 ### MCP tool ceiling
-The chars the tools of the *MCP servers* one thread enabled may take in one request together: a quarter of the request's char budget for the resolved model's window. `mcp_tool_char_ceiling` in `crates/lucidos-engine/src/mcp/mod.rs`. A `tools/list` is third-party input, and an uncapped one once took the whole budget. The conversation was trimmed to nothing, and then every turn failed.
+The char limit for all enabled *MCP servers* in one request: a quarter of the model window's char budget. `mcp_tool_char_ceiling` in `crates/lucidos-guard/src/mcp/mod.rs`. A `tools/list` is third-party input, and an uncapped one once took the whole budget. The conversation was trimmed to nothing, and then every turn failed.
 
 The fit is deterministic. Servers go in id order, and each gets a max-min fair share: a server asking for less than an even split keeps all of it, and the rest share what it leaves. Within its share a server keeps its tools in its own listed order and skips any that no longer fit. The request and the cost report run the same fit. The report is `McpBudget`, served as `budget` by `GET /api/v1/mcp/servers`: the request's char budget, the ceiling, what a request sends (`sent_*`), what is dropped, and a warning from 80% of the ceiling.
 
@@ -4940,7 +4974,7 @@ It exists because `engine/chat/process/history.rs` renders each turn as `User:` 
 Carried into the projection as `SessionMessage.agent`, read off the persisted actor by `messages::build::authoring_agent` rather than inferred from position: two agents interleave, and only the writer knew which one wrote. `None` there means a user turn, or an assistant turn from before the actor existed; both render `Assistant`. The first *guest* is the voice *talker* (`docs/plans/2026-08-28-voice-joins-a-thread-as-a-participant.md`), which is also why the label is a free string: the surface that adds a participant names it.
 
 ### PreEmittedOrigin
-The Rust enum in `crates/lucidos-agents-api/src/engine/chat/process/mod.rs` telling `process_message_with_steps` that the turn's exchange-starter event is ALREADY persisted. So the turn must not emit its own `MessageReceived`. It has three variants, and the distinction is load-bearing rather than cosmetic.
+The Rust enum in `crates/lucidos-chat/src/engine/chat/process/mod.rs` telling `process_message_with_steps` that the turn's exchange-starter event is ALREADY persisted. So the turn must not emit its own `MessageReceived`. It has three variants, and the distinction is load-bearing rather than cosmetic.
 
 **`Message(Uuid)`** is a message a person or an agent actually sent. Examples are the chat API boundary's *emit-before-ack* and the Thread Queue executor's eager child `MessageReceived`. It routes exactly like one the turn emitted itself. So on a live thread it injects as `UserText`, is acknowledged with a `PromptInjected`, and arms the Codex redirect interrupt.
 
@@ -5048,6 +5082,8 @@ that can.
 A model id paired with a reasoning effort, resolved together for one surface. The tiers offered are the model's *supported reasoning tiers*, so the pair is never independently valid. Every model picker resolves one through `useModelSelection`. Distinct from *per-thread model memory*, which is where a chat thread's selection is remembered.
 
 **On the Lucidos Agent's surfaces it carries a backend too**, the *preferred provider* chosen in a third step. The step comes LAST, since the backend is the rarely changed part. It appears only where there is a real choice: two configured *routes*, or a route in force that is not configured, so a refused turn stays fixable. The tier step shows the would-be backend's tiers, and a provider pick snaps the held effort onto the chosen one's. Hosts opt in by passing each model's `providers`, so the coding-agent menu and the auxiliary rows never show the step. The backend is NAMED wherever a host passes them, choice or not: in the selection's label (`Opus 5.5 · High · Vertex`) and as each model row's muted note.
+
+The Lucidos Agent *rung control* combines the model and tier steps into one row. It skips the provider step when an available pin or remembered provider already settles the choice. See [ADR 0247](adr/0247-one-model-row-many-routes.md#lucidos-agent-rung-picker).
 
 **One thing, so ONE pick, reached in TWO steps.** Step 1 lists models: the one in force reads its whole pair, `Opus 5 (1M) · X-High`, and every other reads its name alone. Picking one opens step 2, that model's *supported reasoning tiers*, and choosing there reports both halves. Nothing is written between the steps, so backing out of step 2 leaves the model exactly as it was. A model with no tiers has no step 2 and commits on step 1. There is no separate Reasoning control anywhere.
 
@@ -5705,7 +5741,7 @@ See also: *legacy unmapped*, *permission grant*.
 A *tool grant* line its lane's matcher does not recognize, found by the one-time import (`GrantFile::recognizes`). It keeps granting what it granted in the file, which is an exact match at most. Permissions labels the row so the owner can review or revoke it.
 
 ### Signer
-A WebAssembly module that signs outbound proxy requests with credentials (HMAC, OAuth, vendor-specific). Loaded by the `WasmSignerLayer` in the proxy pipeline. Installed under `data/auth-modules/` as a `.wasm` + optional *signer manifest* sidecar — see user-facing *auth module*. Real-artifact tests live in `crates/lucidos-e2e/tests/wasm_signers.rs`; inline-WAT tests live in `crates/lucidos-agents-api/tests/proxy_wasm_engine.rs`.
+A WebAssembly module that signs outbound proxy requests with credentials (HMAC, OAuth, vendor-specific). Loaded by the `WasmSignerLayer` in the proxy pipeline. Installed under `data/auth-modules/` as a `.wasm` + optional *signer manifest* sidecar — see user-facing *auth module*. Real-artifact tests live in `crates/lucidos-e2e/tests/wasm_signers.rs`; inline-WAT tests live in `crates/lucidos-api-proxy/tests/proxy_wasm_engine.rs`.
 
 ### Signer capability
 One of the strings a *signer manifest* declares in `capabilities` and a provider's `apis.json` grants in `granted_capabilities`. **Both halves are required** (`capability_granted` in `proxy_wasm_signer.rs`): a module cannot grant itself one by declaring it, and a blanket provider grant never reaches a module that never asked. Two exist.
@@ -5827,7 +5863,7 @@ A card Lucidos raises that a turn holds for: the call polls for its answer (`run
 See also: *card hold*, *card retirement*.
 
 ### ThreadQueueExecutor
-The *Thread Queue* manager's execution seam (`crates/lucidos-engine/src/engine/thread_queue/executor.rs`): `prepare` (admission-time hook, awaited inline — the sub-thread kind emits its eager `MessageReceived` here so the parent's `active_children_count` increments before the spawning tool call returns) and `execute` (run the entry's work; the manager completes the capacity slot when it resolves, panics included). Production installs `EngineThreadQueueExecutor` from `LucidosEngine::set_self_arc`; tests install gated mocks so admission mechanics are testable without an LLM.
+The *Thread Queue* manager's execution seam (`crates/lucidos-event-wait/src/engine/thread_queue/executor.rs`): `prepare` is an admission-time hook awaited inline, where sub-threads emit their eager `MessageReceived` so `active_children_count` increments before returning. `execute` runs the entry's work and releases the capacity slot when it resolves, panics included. Production wires `EngineThreadQueueExecutor` when `EventWaitServiceImpl` registers at startup; tests install gated mocks so admission mechanics are testable without an LLM.
 
 ### ThreadQueueRequest
 The serializable description of one background spawn, persisted verbatim in the `ThreadQueued` event payload and the `thread_queue.request` column so a restart can re-fire entries that never ran to completion. Variants: `EventTrigger`, `Cron`, `SubThread` (the `run_thread` tool), `CodingAgent` (the `run_claude` tool), `AgentChat` (agent/engine-mode `POST /chat/submit` starting a new thread — cross-workspace tasks, `lucidos spawn-thread`). Images travel as content-addressed blob hashes, never inline base64. `kind()` maps a request to its capacity bucket (`ThreadQueueKind`: `event-trigger` / `cron` / `sub-thread` / `coding-agent`).
@@ -6372,7 +6408,9 @@ The rule that a human message on a Lucidos Agent thread is either taken back or 
 Once a `QueuedMessageRemoved` names a message, the bus refuses its `MessageReceived` and each consumer marker. Callers read that through `is_removed_refusal` and drop the message quietly. A removal of a consumed message is refused, and `POST /api/v1/chat/queued-message/remove` answers 409 `already_read`. The coding-agent lane is exempt, since its *withdraw* already waits for the holder. See [ADR 0706](adr/0706-a-chat-removal-is-a-consumption-claim.md).
 
 ### Child report take
-A coding agent taking a child's report mid-turn, through its own `lucidos` call, before its driver delivered the queued copy (`agent_session::child_reports`). The run loop withdraws each waiting report from the driver (a *withdraw* with purpose `TakeChildReport`) and records `ChildReportTaken` instead of a tombstone. A copy the agent already read answers `AlreadyRead` and is not taken, so the agent reads each report once. Three calls carry it: `lucidos threads child-reports`, a `lucidos background-task wait` that returns early, and the stderr note most other calls print from the `lucidos-child-reports-waiting` response header. See [ADR 0566](adr/0566-a-mid-turn-child-report-reaches-the-agent-through-its-own-calls.md).
+A coding agent reads a child's report mid-turn through `lucidos threads child-reports` or `lucidos background-task wait` (`agent_session::child_reports`). The run loop first withdraws the queued copy (`TakeChildReport`). A copy the driver already delivered answers `AlreadyRead` and is not taken. Other calls only note waiting reports on stderr.
+
+Before replying, the engine persists `ChildReportTakeOffered` (failing closed to a retry on persist error). The card stays owed until `ChildReportTaken`, `CodingAgentInputRead`, or `QueuedMessageRemoved` settles it. Unsettled offers recover on live retry, next session startup, hold lift or card close, and clean-idle boot. See [ADR 0566](adr/0566-a-mid-turn-child-report-reaches-the-agent-through-its-own-calls.md).
 
 ### Child-status block
 The `[CHILD THREADS]` block at the end of a Lucidos Agent turn's user message (`chat/process/child_status.rs`). It lists the thread's unarchived child threads, newest activity first, at most eight. Each row gives the child's *thread liveness* now and the age of its newest report on this thread (`ChildThreadCompleted` or `ChildReportFiled`). It is read once at turn start and rides in the turn tail, so the cached system block stays thread-independent.
@@ -7151,7 +7189,7 @@ It is not a *Route*, which is one way the model registry serves a model.
 It checks the session key and forwards through the workspace’s Vertex provider.
 It reads each call’s token counts from Vertex’s answer and hands them to the key’s holder, which records them.
 The route records a call itself when the call outlives its pi process.
-See [pi_vertex.rs](../crates/lucidos-agents-api/src/api/pi_vertex.rs).
+See [pi_model_route/mod.rs](../crates/lucidos-agent-pi/src/pi_model_route/mod.rs).
 
 ### Strict reader
 

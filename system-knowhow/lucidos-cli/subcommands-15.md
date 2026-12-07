@@ -333,3 +333,50 @@ For Claude Code sessions it also writes a skill file at `<worktree>/.claude/skil
 - Shared engine wiring: `crates/lucidos-engine/src/runtime/lucidos_cli.rs`. `lucidos_cli_dir` discovers the binary, `ensure_workspace_bin_symlink` installs the workspace-relative symlink, `workspace_script_env_vars` builds the env var bundle.
 - Used by `claude_code.rs` (Claude Code sessions) and `build_script_env_vars` in `crates/lucidos-engine/src/engine/engine_impl/scripts.rs` (Python and bash tool calls, scheduled scripts).
 - For the in-browser equivalent used by app UIs, see [`js-sdk.md`](.././js-sdk.md).
+
+## `lucidos mail`
+
+### `lucidos mail folders` / `lucidos mail folder` / `lucidos mail sync` / `lucidos mail find`
+
+`lucidos mail` operates on engine-configured email accounts without exposing
+passwords or OAuth tokens. Every command requires `--account <name>`.
+`folders` lists folder names; `folder --folder <name>` returns status.
+`sync` and `find` return one JSON page of summaries, flags, `uid_validity`
+and `next_before_uid`. `find` requires `--search '<IMAP criteria>'`.
+
+Pass `--before-uid` and `--uid-validity` for the next page; null ends pagination.
+The default page size is 20, maximum 100. Fetch bodies and attachments separately.
+
+```bash
+lucidos mail sync --account demo --folder INBOX --limit 20
+lucidos mail read --account demo --folder INBOX \
+  --message '{"kind":"uid","uid":42,"uid_validity":7}'
+lucidos mail unread --account demo --folder INBOX \
+  --message '{"kind":"message-id","message_id":"id@example.com"}'
+```
+
+### `lucidos mail read` / `lucidos mail seen` / `lucidos mail unread` / `lucidos mail archive` / `lucidos mail trash` / `lucidos mail restore` / `lucidos mail attachment`
+
+`read` preserves flags. `seen` marks read; `unread` clears Seen. `archive`,
+`trash`, and `restore` move one message from `--folder`; restore targets INBOX.
+Archive/trash use server special-use folders, or explicit `--destination`.
+All require `--message` with exact Message-ID or UID plus UIDVALIDITY.
+`attachment` adds `--index` (zero based) and returns base64 in JSON.
+
+Never reuse a UID after an epoch change. If a mutation fails or times out,
+reconcile source and destination by Message-ID before retrying; it may have
+partly completed. Errors exit nonzero, never masquerading as empty mail.
+
+### `lucidos mail send`
+
+`lucidos mail send --account demo --to '["reader@example.com"]' --subject 'Hello'
+--body 'Message'` opens the existing send confirmation form in the authenticated
+calling thread. Optional `--cc`, `--bcc`, `--attachments` are JSON arrays;
+`--reply-to-message-id` preserves threading. The result is
+`status: awaiting-confirmation, sent: false`; it is never a delivery receipt.
+
+A threadless scheduled script is refused because it has no confirmation thread.
+There is no host, authentication override or arbitrary IMAP command argument.
+Apps cannot call the mailbox routes. Chat's `read_emails`, `read_email`, and
+`save_email_attachment` share this broker; UID reads/downloads require the
+returned `uid_validity`. The existing chat `send_email` contract is unchanged.

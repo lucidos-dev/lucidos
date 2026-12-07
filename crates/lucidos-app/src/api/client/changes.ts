@@ -59,6 +59,7 @@ export type LandingSetting = 'here' | 'another-host';
 
 export interface LandingLane {
   setting?: LandingSetting;
+  lander_eligible?: boolean;
   open_batch: LaneOpenBatch | null;
   waiting: string[];
   multiple_landers?: boolean;

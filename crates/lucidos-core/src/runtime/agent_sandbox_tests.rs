@@ -80,6 +80,7 @@ fn the_policy_hides_secrets_and_protects_every_workspace() {
     });
     for hidden in [
         home.join("private"),
+        home.join("pi/profiles"),
         home.join("local-token"),
         home.join("network.toml"),
         home.join(".local-token.lock"),
@@ -97,6 +98,9 @@ fn the_policy_hides_secrets_and_protects_every_workspace() {
         assert!(policy.hides(hidden), "{hidden:?}: {policy:?}");
     }
     assert!(!policy.hides(&listed));
+    for agent in ["pi", "claude-code", "codex"] {
+        assert!(policy.read_only.contains(&home.join(agent)));
+    }
     for ws in [&own, &listed] {
         assert!(policy.read_only.contains(&ws.join(".lucidos")));
         for writable in AGENT_WRITABLE_SUBPATHS {
@@ -1059,44 +1063,46 @@ async fn a_pi_profile_is_read_by_its_own_process_only_and_written_by_none() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
-async fn managed_pi_is_readable_executable_and_not_agent_writable() {
+async fn managed_agents_are_readable_executable_and_not_agent_writable() {
     if let Availability::Unavailable(why) = lucidos_agent_sandbox::probe() {
         panic!("the real sandbox is unavailable: {why}");
     }
     let scratch = tempfile::tempdir().unwrap();
     let home = scratch.path().join("home/.lucidos");
-    let root = lucidos_home::managed_pi_dir_in(&home);
-    std::fs::create_dir_all(&root).unwrap();
-    let binary = root.join("pi");
-    std::fs::write(&binary, "#!/bin/sh\necho pi\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let roots = lucidos_home::managed_agent_dirs_in(&home);
     let policy = policy_from(&PolicyInputs {
         lucidos_home: Some(home),
         data_dirs: vec![],
         workspaces: vec![],
     });
     let sandbox = Sandbox::enforced_for_test(policy);
-    let output = sandbox.command(&binary).unwrap().output().await.unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let output = sandbox
-        .command("/bin/sh")
-        .unwrap()
-        .args([
-            "-c",
-            "cat \"$1/pi\" && ! touch \"$1/injected\" && ! echo bad > \"$1/pi\"",
-            "sh",
-        ])
-        .arg(&root)
-        .output()
-        .await
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(!root.join("injected").exists());
-    assert_eq!(
-        std::fs::read_to_string(binary).unwrap(),
-        "#!/bin/sh\necho pi\n"
-    );
+    use std::os::unix::fs::PermissionsExt;
+    for root in roots {
+        let binary = root.join("releases/revision/bin");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "#!/bin/sh\necho ready\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = sandbox.command(&binary).unwrap().output().await.unwrap();
+        assert!(output.status.success(), "{root:?}: {output:?}");
+        let output = sandbox
+            .command("/bin/sh")
+            .unwrap()
+            .args([
+                "-c",
+                "cat \"$2\" && ! touch \"$1/injected\" && ! echo bad > \"$2\"",
+                "sh",
+            ])
+            .args([&root, &binary])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{root:?}: {output:?}");
+        assert!(!root.join("injected").exists());
+        assert_eq!(
+            std::fs::read_to_string(binary).unwrap(),
+            "#!/bin/sh\necho ready\n"
+        );
+    }
 }
 
 #[test]

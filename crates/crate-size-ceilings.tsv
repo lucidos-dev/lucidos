@@ -1,5 +1,4 @@
 # Package and maximum physical lines per compilation target
-lucidos-agents-api	277837
 lucidos-core	246529
-lucidos-engine	314828
-lucidos-gateway	76982
+lucidos-engine	111368
+lucidos-gateway	84779

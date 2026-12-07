@@ -1,0 +1,34 @@
+[package]
+name = "lucidos-memory"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = ["lucidos-core/test-support"]
+real-embedder-tests = ["lucidos-core/real-embedder-tests"]
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+fastembed = "4"
+futures = "0.3"
+hf-hub = { version = "0.4", default-features = false, features = ["ureq", "native-tls"] }
+lucidos-core = { path = "../lucidos-core" }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-home = { path = "../lucidos-home" }
+rand = "0.8"
+rayon = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }

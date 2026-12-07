@@ -1,4 +1,5 @@
 import { sourceGeneration } from '../../utils/restoreSourceGeneration';
+import { restoreAdmissionReady, waitForRestoreAdmission } from '../../utils/restoreAdmission';
 import { batch } from '@preact/signals';
 import {
   notifications,
@@ -287,11 +288,17 @@ function notificationName(id: string): string {
   return `notification ${id}`;
 }
 
-export function markReadOptimistic(id: string, generation = sourceGeneration() ?? 'none'): void {
-  if (generation !== (sourceGeneration() ?? 'none')) return;
+export function markReadOptimistic(id: string, generation?: string): void {
+  if (generation === 'unknown') return;
+  if (generation !== undefined && !restoreAdmissionReady()) {
+    void waitForRestoreAdmission().then(() => markReadOptimistic(id, generation), () => {});
+    return;
+  }
+  const expected = generation ?? (sourceGeneration() ?? 'none');
+  if (expected !== (sourceGeneration() ?? 'none')) return;
   const owner = holdReads([id]);
   retryTransient(() => {
-    if (generation !== (sourceGeneration() ?? 'none')) {
+    if (expected !== (sourceGeneration() ?? 'none')) {
       throw new Error('Workspace restored; notification read canceled');
     }
     return markNotificationRead(id);
@@ -307,9 +314,10 @@ export function markReadOptimistic(id: string, generation = sourceGeneration() ?
 
 export async function viewNotification(
   id: string,
-  generation = sourceGeneration() ?? 'none',
+  generation?: string,
   signal?: AbortSignal,
 ): Promise<void> {
+  const localGeneration = generation === undefined ? (sourceGeneration() ?? 'none') : null;
   const now = Date.now();
   if (signal?.aborted) return;
   if (id === lastView?.id && !lastView.signal?.aborted && now - lastView.at < 10_000) return;
@@ -337,7 +345,11 @@ export async function viewNotification(
     }
     openNotificationDetail(notification);
     if (!browseListHas(id)) await loadNotifications();
-    markReadOptimistic(id, generation);
+    if (localGeneration !== null) {
+      if (localGeneration === (sourceGeneration() ?? 'none')) markReadOptimistic(id);
+    } else {
+      markReadOptimistic(id, generation);
+    }
   } catch (error) {
     if (lastView === view) lastView = null;
     if (!signal?.aborted) showToast('Failed to load notification: ' + errorDetail(error), 'error');

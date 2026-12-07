@@ -1,7 +1,6 @@
 use super::event_bus::{BusEvent, EventBus};
+use super::git_ops::{plan_blob_if_present, plan_version};
 use super::thread_events::{EventMeta, PlanKind, PlanScope, ThreadEvent};
-use sha2::{Digest, Sha256};
-use std::io::{Error as PlanReadError, ErrorKind};
 use uuid::Uuid;
 
 /// INVARIANT: Serialize planning starts across engines. Retrying after an acknowledged or
@@ -60,107 +59,10 @@ async fn lock_marker(
     Ok(claim)
 }
 
-pub(super) async fn committed_plan_version(
-    repo: &std::path::Path,
-    branch: &str,
-    path: &str,
-) -> Result<Option<String>, PlanReadError> {
-    let Some(sha) = plan_blob_if_present(repo, branch, path).await? else {
-        return Ok(None);
-    };
-    plan_version(repo, &sha).await.map(Some)
-}
-
 async fn plan_blob(repo: &std::path::Path, branch: &str, path: &str) -> Result<String, Failure> {
     plan_blob_if_present(repo, branch, path)
         .await?
         .ok_or_else(|| "the plan must be committed on the marked branch".into())
-}
-
-async fn plan_blob_if_present(
-    repo: &std::path::Path,
-    branch: &str,
-    path: &str,
-) -> Result<Option<String>, PlanReadError> {
-    if path.is_empty()
-        || std::path::Path::new(path)
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        || path.contains('\\')
-    {
-        return Err(PlanReadError::new(
-            ErrorKind::InvalidData,
-            "plan_path must be a relative file path without traversal",
-        ));
-    }
-    let branch_ref = format!("refs/heads/{branch}");
-    let output = super::git_ops::git_cmd(
-        &[
-            "--literal-pathspecs",
-            "ls-tree",
-            "-z",
-            &branch_ref,
-            "--",
-            path,
-        ],
-        repo,
-    )
-    .await
-    .map_err(PlanReadError::other)?;
-    if !output.status.success() {
-        return Err(PlanReadError::other(
-            "could not read the branch's committed plan",
-        ));
-    }
-    if output.stdout.is_empty() {
-        return Ok(None);
-    }
-    let entry = std::str::from_utf8(&output.stdout).map_err(PlanReadError::other)?;
-    let Some((metadata, _)) = entry.split_once('\t') else {
-        return Err(PlanReadError::other("could not read the plan's tree entry"));
-    };
-    match metadata
-        .split_ascii_whitespace()
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["100644" | "100755", "blob", sha] => Ok(Some((*sha).into())),
-        _ => Err(PlanReadError::new(
-            ErrorKind::InvalidData,
-            "the plan must name a regular file",
-        )),
-    }
-}
-
-async fn plan_version(repo: &std::path::Path, sha: &str) -> Result<String, PlanReadError> {
-    let blob = super::git_ops::git_cmd(&["cat-file", "blob", sha], repo)
-        .await
-        .map_err(PlanReadError::other)?;
-    if !blob.status.success() {
-        return Err(PlanReadError::other("could not read the committed plan"));
-    }
-    let text = std::str::from_utf8(&blob.stdout)
-        .map_err(|error| PlanReadError::new(ErrorKind::InvalidData, error))?;
-    Ok(hash_plan_text(text))
-}
-
-fn hash_plan_text(text: &str) -> String {
-    use crate::core::plan_status::{is_plan_status_line, APPROVED_STATUS};
-
-    let mut digest = Sha256::new();
-    let mut found = false;
-    for line in text.split_inclusive('\n') {
-        if !found && is_plan_status_line(line) {
-            found = true;
-            digest.update(APPROVED_STATUS);
-            if line.ends_with('\n') {
-                digest.update(b"\n");
-            }
-        } else {
-            digest.update(line);
-        }
-    }
-    format!("{:x}", digest.finalize())
 }
 
 async fn prior_implementation_approval(

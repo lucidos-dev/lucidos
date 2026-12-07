@@ -931,7 +931,7 @@ async fn drive_repeat(
             }
             manipulation::check_tree_path(
                 *arm,
-                lucidos_engine::engine::summary_tree::tree_ready(&endpoint.pool).await,
+                lucidos_memory::engine::summary_tree::tree_ready(&endpoint.pool).await,
             )?;
             let marker = driver::task_marker(run_id, repeat, *arm, &task.id);
             let driven = driver::drive_task(

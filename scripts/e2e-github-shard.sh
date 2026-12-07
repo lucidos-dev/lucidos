@@ -107,8 +107,8 @@ EOF
     }
 }
 
-# Where resolve_claude_binary (lucidos-agent-claude-code/src/models.rs) looks first, under the
-# home directory. e2e_github_test.sh pins it to that function.
+# Where external_claude_binary (lucidos-agent-claude-code/src/models.rs) looks first, under the
+# home directory, when no managed install exists. e2e_github_test.sh pins it to that function.
 FAKE_CLAUDE_CODE_HOME_PATH=".local/bin/claude"
 FAKE_CLAUDE_CODE="$PROJECT_DIR/crates/lucidos-app/e2e/fake-claude-code/claude.mjs"
 

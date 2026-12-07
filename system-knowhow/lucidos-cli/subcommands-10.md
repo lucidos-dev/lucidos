@@ -123,6 +123,27 @@ If you need the underlying URL for an operation the CLI covers, use
 § "Workspace resolution" for why. See `docs/apply-change-api.md` for the apply
 response shape and the full workflow.
 
+### `lucidos changes discard | set-aside | bring-back | revert <change-id>`
+
+Act on one change, as its buttons do. `discard` throws the pending work away.
+`set-aside` moves it out of the pending list and keeps its work, and
+`bring-back` returns it. `revert` undoes an applied change with a new commit.
+Each prints the engine's JSON reply. Add `--workspace <name>` to act in a
+workspace you created (`system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created).
+
+### `lucidos changes apply-all | discard-all`
+
+Apply every pending change whose thread has settled, or discard every pending
+change. Each prints the engine's JSON reply and takes `--workspace <name>` the
+same way.
+
+### `lucidos db query | exec --sql <statement> --workspace <name>`
+
+Run one SQL statement in a workspace you created, as its agent role. `query`
+is read-only and prints at most 1000 rows. `exec` commits and prints
+`rows_affected`. In your own workspace use `psql "$LUCIDOS_DATABASE_URL"`
+instead. Details: `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created.
+
 ### `lucidos landing`
 
 Read the *landing setting* for the current workspace.
@@ -130,8 +151,9 @@ Read the *landing setting* for the current workspace.
 ### `lucidos landing setting`
 
 Prints `here` if the workspace is a *lander*, or `another-host` if it hands
-queued Lucidos-source changes to the lander through `origin`. To change
-the setting, use **Settings → Coding Agents**.
+queued Lucidos-source changes to the lander through `origin`. A machine-made
+workspace prints `another-host` whatever it stores. To change the setting,
+use **Settings → Coding Agents**.
 
 ### `lucidos main-check status [--json]`
 

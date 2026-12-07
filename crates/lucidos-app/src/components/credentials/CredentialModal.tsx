@@ -510,8 +510,8 @@ function CredentialFormInner({
                 label={<>Env var name <span class="form-hint">(optional)</span></>}
               >
                   <p>
-                    Also injects the secret under this name, in addition to the default{' '}
-                    <code>CRED_&lt;NAME&gt;</code>.
+                    Legacy alias for migration from <code>CRED_&lt;NAME&gt;</code>.
+                    General scripts receive no stored credentials. Use the proxy or an engine broker.
                   </p>
               </FieldLabel>
               <input

@@ -139,6 +139,22 @@ fn busy(root: &Path) -> bool {
     FileExt::try_lock_shared(&file).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
 }
 
+pub(crate) fn operation_status(root: &Path, display_name: &str) -> (bool, Option<String>) {
+    let attempt = fs::read(root.join("attempt.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Attempt>(&bytes).ok())
+        .unwrap_or_default();
+    let active = busy(root);
+    let error = if attempt.in_progress && !active {
+        Some(format!(
+            "{display_name} installation was interrupted. Retry Install."
+        ))
+    } else {
+        attempt.error
+    };
+    (active, error)
+}
+
 /// Reads never create state. A stale journal with no live lock is a retryable
 /// interruption, not an install which can stay stuck after a restart.
 impl InstallSpec {
@@ -149,19 +165,11 @@ impl InstallSpec {
         provider: bool,
         platform: bool,
     ) -> Status {
-        let attempt = fs::read(root.join("attempt.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Attempt>(&bytes).ok())
-            .unwrap_or_default();
         let binary = self.resolve(root, override_path);
-        let active = busy(root);
+        let (active, last_error) = operation_status(root, self.display_name);
         let last_error = match &binary {
             Err(error) => Some(self.error_message(error)),
-            _ if attempt.in_progress && !active => Some(format!(
-                "{} installation was interrupted. Retry Install.",
-                self.display_name
-            )),
-            _ => attempt.error,
+            _ => last_error,
         };
         let binary = binary.ok().flatten();
         let update_pending = override_path.is_none()
@@ -272,7 +280,35 @@ impl InstallSpec {
         root: &Path,
         base: &str,
         updating: bool,
-        mut emit: F,
+        emit: F,
+    ) -> Result<InstalledBinary, InstallError>
+    where
+        F: FnMut(InstallEvent) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        self.install_pin(root, base, updating, false, emit).await
+    }
+
+    pub(crate) async fn install_newer<F, Fut>(
+        &self,
+        root: &Path,
+        base: &str,
+        emit: F,
+    ) -> Result<InstalledBinary, InstallError>
+    where
+        F: FnMut(InstallEvent) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        self.install_pin(root, base, true, true, emit).await
+    }
+
+    async fn install_pin<F, Fut>(
+        &self,
+        root: &Path,
+        base: &str,
+        updating: bool,
+        only_newer: bool,
+        emit: F,
     ) -> Result<InstalledBinary, InstallError>
     where
         F: FnMut(InstallEvent) -> Fut,
@@ -280,72 +316,28 @@ impl InstallSpec {
     {
         let _lock = operation_lock(root)?;
         if updating {
-            match self.layout.installed(root)? {
-                None => return Err(InstallError::InvalidInstall(self.install_first.into())),
-                Some(binary) if self.is_pinned(&binary) => return Ok(binary),
-                Some(_) => {}
+            let binary = self
+                .layout
+                .installed(root)?
+                .ok_or_else(|| InstallError::InvalidInstall(self.install_first.into()))?;
+            if self.is_pinned(&binary) || (only_newer && !newer_than(self.version, &binary.version))
+            {
+                return Ok(binary);
             }
         }
-        mark_in_progress(root)?;
-        emit(InstallEvent::Started { updating }).await;
-        let result = self.download_and_journal(root, base, &mut emit).await;
-        let outcome = result
-            .as_ref()
-            .map(|binary| binary.version.clone())
-            .map_err(|error| self.error_message(error));
-        emit(InstallEvent::Finished(outcome)).await;
-        result
-    }
-
-    async fn download_and_journal<F, Fut>(
-        &self,
-        root: &Path,
-        base: &str,
-        emit: &mut F,
-    ) -> Result<InstalledBinary, InstallError>
-    where
-        F: FnMut(InstallEvent) -> Fut,
-        Fut: std::future::Future<Output = ()>,
-    {
-        let (send, mut receive) = tokio::sync::mpsc::channel(1);
-        let mut download = std::pin::pin!(async {
-            let archive = self
-                .archive
-                .as_ref()
-                .ok_or(InstallError::UnavailablePlatform)?;
-            self.layout
-                .install_release(root, base, archive, |progress| {
-                    let _ = send.try_send(progress);
-                })
-                .await
-        });
-        let result = loop {
-            tokio::select! {
-                result = &mut download => break result,
-                Some(progress) = receive.recv() => {
-                    emit(InstallEvent::Progress(progress)).await;
-                }
-            }
+        let artifact = InstallArtifact::Pinned {
+            base,
+            archive: self.archive.as_ref(),
         };
-        let journaled = save(
+        run_install(
             root,
-            &Attempt {
-                in_progress: false,
-                error: result.as_ref().err().map(|error| self.error_message(error)),
-            },
-        );
-        match (result, journaled) {
-            (Ok(_), Err(journal)) => Err(journal),
-            (Err(failure), Err(journal)) => {
-                crate::log_legacy!(
-                    "[{}] the install journal could not record a failed install: {}",
-                    self.display_name,
-                    journal
-                );
-                Err(failure)
-            }
-            (result, Ok(())) => result,
-        }
+            self.layout,
+            self.display_name,
+            updating,
+            artifact,
+            emit,
+        )
+        .await
     }
 
     pub fn remove(&self, root: &Path) -> Result<(), InstallError> {
@@ -397,4 +389,140 @@ impl InstallSpec {
             InstallError::InvalidInstall(format!("{} is not installed", self.display_name))
         })
     }
+}
+
+enum InstallArtifact<'a> {
+    Pinned {
+        base: &'a str,
+        archive: Option<&'a ReleaseArchive<'static>>,
+    },
+    Resolved(&'a ResolvedRelease),
+}
+
+/// Both entry points hold the same operation lock across journal writes and publication.
+async fn run_install<F, Fut>(
+    root: &Path,
+    layout: BinaryLayout,
+    display_name: &str,
+    updating: bool,
+    artifact: InstallArtifact<'_>,
+    mut emit: F,
+) -> Result<InstalledBinary, InstallError>
+where
+    F: FnMut(InstallEvent) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    mark_in_progress(root)?;
+    emit(InstallEvent::Started { updating }).await;
+    let (send, mut receive) = tokio::sync::mpsc::channel(1);
+    let notify = |progress| {
+        let _ = send.try_send(progress);
+    };
+    let mut download = std::pin::pin!(async {
+        match artifact {
+            InstallArtifact::Pinned { base, archive } => {
+                layout
+                    .install_release(
+                        root,
+                        base,
+                        archive.ok_or(InstallError::UnavailablePlatform)?,
+                        notify,
+                    )
+                    .await
+            }
+            InstallArtifact::Resolved(release) => {
+                layout.install_resolved(root, release, notify).await
+            }
+        }
+    });
+    let result = loop {
+        tokio::select! {
+            result = &mut download => break result,
+            Some(progress) = receive.recv() => emit(InstallEvent::Progress(progress)).await,
+        }
+    };
+    let outcome = result
+        .as_ref()
+        .map(|binary| binary.version.clone())
+        .map_err(|error| error.describe(display_name));
+    let journaled = save(
+        root,
+        &Attempt {
+            in_progress: false,
+            error: outcome.as_ref().err().cloned(),
+        },
+    );
+    let outcome = match (outcome, &journaled) {
+        (Ok(_), Err(error)) => Err(error.describe(display_name)),
+        (outcome, _) => outcome,
+    };
+    emit(InstallEvent::Finished(outcome)).await;
+    match (result, journaled) {
+        (Ok(_), Err(journal)) => Err(journal),
+        (Err(failure), Err(journal)) => {
+            crate::log_legacy!(
+                "[{display_name}] the install journal could not record a failed install: {journal}"
+            );
+            Err(failure)
+        }
+        (result, Ok(())) => result,
+    }
+}
+
+impl UpstreamSpec {
+    pub(crate) async fn install<F, Fut>(
+        &self,
+        root: &Path,
+        release: &ResolvedRelease,
+        require_managed: bool,
+        display_name: &str,
+        emit: F,
+    ) -> Result<(), InstallError>
+    where
+        F: FnMut(InstallEvent) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _lock = operation_lock(root)?;
+        let current = self.layout.installed(root);
+        // An auto-update never installs following a concurrent removal. A
+        // manual install can repair a damaged managed copy.
+        let current = match current {
+            Ok(current) => current,
+            Err(error) if require_managed => return Err(error),
+            Err(_) => None,
+        };
+        if require_managed && current.is_none() {
+            return Ok(());
+        }
+        if current.as_ref().is_some_and(|binary| {
+            release.matches(binary)
+                || semver::Version::parse(&binary.version)
+                    .is_ok_and(|version| version.cmp_precedence(release.version()).is_gt())
+        }) {
+            return Ok(());
+        }
+        run_install(
+            root,
+            self.layout,
+            display_name,
+            current.is_some(),
+            InstallArtifact::Resolved(release),
+            emit,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) fn remove(&self, root: &Path) -> Result<(), InstallError> {
+        let _lock = operation_lock(root)?;
+        self.layout.remove(root)?;
+        save(root, &Attempt::default())
+    }
+}
+
+pub(crate) fn newer_than(latest: &str, installed: &str) -> bool {
+    semver::Version::parse(latest)
+        .ok()
+        .zip(semver::Version::parse(installed).ok())
+        .is_some_and(|(latest, installed)| latest.cmp_precedence(&installed).is_gt())
 }

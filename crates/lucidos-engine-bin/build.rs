@@ -165,7 +165,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let asset = repo
             .path()
-            .join("crates/lucidos-agents-api/src/api/sdk_iframe.css");
+            .join("crates/lucidos-api/src/api/sdk_iframe.css");
         std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
         std::fs::write(&asset, "body {}").unwrap();
         let before = hash_sources(repo.path());
