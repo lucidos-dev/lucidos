@@ -23,11 +23,13 @@ Both output formats use the accepting workspace's ID when it provides one, even 
 
 **How the target trusts you.** From a thread, a spawn into another workspace goes to your own engine first. It checks your thread as it checks a coding-agent start, and the gateway carries that verdict to the target. A thread the owner started spawns with no tap. A trigger with no coding-agent grant cannot start a coding agent there either, and the refusal names it.
 
-A workspace on another gateway on this machine works the same way after one *gateway pairing* (`system-knowhow/remote-access/settings-access-2.md` § Pair a gateway). Your gateway asks each paired gateway, and relays the spawn to the one that serves the target.
+A workspace on another gateway on this machine works the same way after one *gateway pairing* (`system-knowhow/remote-access/settings-access-2.md` § Paired gateways). Your gateway asks each paired gateway, and relays the spawn to the one that serves the target.
 
 With no gateway between the two workspaces, an unpaired one, or from a plain terminal, the spawn reaches the target unverified. A coding agent it starts there waits for the owner's Allow. From a thread, the CLI names a missing gateway or pairing on stderr. If the workspace name cannot use gateway routing, it prints a generic direct-call note instead.
 
-When the name or path matches no gateway, the CLI reads this gateway's outgoing pairings. If there are any, it names `--to <workspace>@<pairing>` for each, and repeats that hint if the direct call then fails. With none, it points to Settings → Access → Pair a gateway on the target, then adding that remote gateway here. The wait is not a failure, so do not send the spawn again. Don't allow closes it as refused. If Lucidos cannot raise the card, the run fails with that cause instead.
+When the name or path matches no gateway, the CLI reads this gateway's outgoing pairings. If there are any, it names `--to <workspace>@<pairing>` for each, and repeats that hint if the direct call then fails. With none, it points to **Add gateway** under **Settings → Access → Paired gateways** on the target. Then add that remote gateway here.
+
+The wait is not a failure, so do not send the spawn again. Don't allow closes it as refused. If Lucidos cannot raise the card, the run fails with that cause instead.
 
 `--relation top` (the default) starts an independent thread that does not report back. `--relation child` is a same-workspace spawn with a callback: the child reports to the calling thread when it finishes.
 
@@ -91,7 +93,9 @@ $ lucidos spawn-thread --to dev --coding-agent claude-code \
 [Ideation session](thread:dev/9b07…)
 ```
 
-**Integrated sub-threads:** `--integrated` spawns an *integrated sub-thread*, a follow-up of your own work that folds into your branch. Use it for follow-ups of your own Lucidos-source work, so the whole set lands as your one change. It needs `--relation child` and a coding-agent flag, and does not work with `--mode human`. The child must be Lucidos source (no `--folder`), and you must be a Lucidos-source coding-agent thread. The CLI or the engine refuses anything else, naming the flag to fix.
+**Integrated sub-threads:** `--integrated` spawns an *integrated sub-thread*, a follow-up of your own work that folds into your branch. Choose it whenever you will merge the child's branch instead of landing it separately, so both land as one change. It needs `--relation child` and a coding-agent flag, and does not work with `--mode human`. The child must be Lucidos source (no `--folder`), and you must be a Lucidos-source coding-agent thread. The CLI or the engine refuses anything else, naming the flag to fix.
+
+Never brief an independent child to skip `/harden`. Unhardened work stays unproposed and surfaces in Blocked until the child runs `/harden`.
 
 - The child runs the *fast tier* of `/harden` and proposes nothing. It has no change and no Apply.
 - Its report names its branch and the head its `/harden` certified. Merge it into your branch with `git merge <branch>` when it arrives. The engine never writes your branch.

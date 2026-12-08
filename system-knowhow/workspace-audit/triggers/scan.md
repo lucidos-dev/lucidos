@@ -15,6 +15,9 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 
 ## Checks
 
+- **Unattended raw credential reads.** Apply `cross-cutting`'s credentials check to each live trigger's scripts and knowhow.
+  Reference `system-knowhow/triggers/actor.md`; report an ungranted scheduled lookup as **broken**, and recommend the proxy.
+
 - **A tool-name condition that fits one backend only.** Pi reports a shell command as `command_execution`, and its file tools as `Read`, `Edit` and `Write`.
   Read each `CodingAgentToolCalled` trigger's condition on `name`. Flag one that names `Bash` as **stale** when the sessions it watches run Codex or Pi: it never fires for them.
   See `system-knowhow/coding-agent-events.md` § Backend selection.
@@ -136,6 +139,10 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
   Flag recipes treating Human mode alone as an owner-opened turn or an unrestricted spawn grant as **broken**.
   Keep the acceptance event and submitting thread identities when recording provenance; never replace them with a synthetic device.
 
+- **Owning-agent origin mistaken for owner authority.** Review origin filters against `system-knowhow/thread-events/wire-format-and-metadata.md` § Owning agent.
+  An `owning_agent` act comes from another workspace's agent, never from the owner.
+  Flag recipes treating it as an owner-opened turn or a spawn grant as **broken**.
+
 - **A trigger retrying a provider billing refusal immediately.** Check against `system-knowhow/thread-events/concrete-payload-shapes-selected-2.md` § Provider spend-cap holds.
   Background sends wait during an engine provider hold; coding-agent billing notices do not create those holds.
   Flag recipes that clear the hold repeatedly as **drift**. Direct the owner to Settings → Providers after raising the cap.
@@ -155,6 +162,8 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
 Per the engine prompt's taxonomy section and the worked example in `docs/taxonomy.md` (mirrored in best-practices). Trigger threads discover knowhow at fire time via `load_knowhow`, as chat does, with no per-trigger allow-list. For each *live* trigger, reduce its `TriggerCreated` and later `TriggerUpdated` events to the *latest* `run` (most recent payload by sequence), then apply these checks:
 
 - **Knowhow promising unlimited restart replays or no interruption report.** Read each trigger's knowhow against `system-knowhow/triggers/writing-cron-expressions.md` § "A fire due while the engine restarts". Flag instructions that assume scripts always requeue, or that tell a run to duplicate the engine's interruption notification. Severity: **stale**, since the recovery contract bounds retries and owns that report.
+  Recovery settles an interrupted fire against the persisted trigger definition
+  after replaying the trigger registry.
 
 - **Knowhow saying the `claude-gateway` proxy serves chat only.** Read each trigger's proxy instructions against `system-knowhow/js-sdk/lucidos-media.md` § `lucidos.proxy`, which owns the supported callers and wire contract. Severity: **stale**.
 
@@ -205,6 +214,8 @@ Per the engine prompt's taxonomy section and the worked example in `docs/taxonom
 - **Per-trigger knowhow dir orphaned from any live trigger**: for each directory under `data/triggers/<slug>/knowhow/`, confirm `<slug>` matches an active (non-deleted) trigger's slug. The system prompt scopes by exact slug match, so knowhow under an unreferenced slug is invisible. Recommend renaming the directory to a live slug or deleting it. If the trigger runs a **script**, moving its folder also needs `triggers(action="update", run.path=…)`, since the registered path does not follow the folder. Deleting the old folder before that event lands breaks the next fire (see `system-knowhow/triggers/running-an-existing-trigger-once-off-sch.md` § "Renamed trigger → stale `run.path`"). Reference: `system-knowhow/triggers.md`.
 
 - **Notification routing: `tap` opt-ins for CTA-shaped triggers.** Take each trigger whose `run.intent` mentions `send_notification`, plus each `NotificationCreated` event traceable to a trigger. Look the body's shape up in the table under `system-knowhow/triggers/actor.md` § "Notification routing". Report each trigger whose `app_id`, `tap` or `event_id` disagrees with its row, quoting the row as the fix. Severity: **drift**, since the default works and the opt-in only tightens UX. Skip a trigger that already sets `tap` to a non-default value.
+
+- **Notification trigger on `CodingAgentPermissionRequest` without an `auto_resolved` filter.** Engine-answered denials emit `CodingAgentPermissionRequest` with `auto_resolved: true` (`system-knowhow/coding-agent-events/concrete-payload-shapes-2.md` § "`CodingAgentPermissionRequest` / `CodingAgentPermissionResolved`"). Flag a notification trigger whose subscription omits the filter so automatic denials do not send a push. Severity: **drift**.
 
 - **An MCP server a trigger uses but does not list.** A trigger's fires may call only the MCP servers in its `mcp_servers` (`system-knowhow/triggers/grouping-triggers.md` § "MCP servers the fires use: `mcp_servers`"). A trigger that used one before that rule, or whose fire enabled one mid-turn, now has those calls refused. Find each pair over the last 30 days:
 

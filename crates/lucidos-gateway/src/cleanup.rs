@@ -30,24 +30,43 @@ impl RegisteredResources {
             .ok_or("missing recovery parent")?
             .canonicalize()?
             .join(directory.file_name().ok_or("missing recovery name")?);
-        for registered in &self.directories {
-            let registered = reserved_directory(registered)?;
-            if registered.starts_with(&directory) || directory.starts_with(&registered) {
-                return Err("recovery folder overlaps a registration".into());
-            }
+        if self.overlaps(&directory)? {
+            return Err("recovery folder overlaps a registration".into());
         }
         Ok(())
     }
 
     pub fn require_unowned_directory(&self, directory: &Path) -> Result<(), BoxError> {
-        let directory = std::fs::canonicalize(directory)?;
-        for registered in &self.directories {
-            let registered = reserved_directory(registered)?;
-            if registered.starts_with(&directory) || directory.starts_with(&registered) {
-                return Err("workspace folder overlaps another registration".into());
-            }
+        if self.overlaps(&std::fs::canonicalize(directory)?)? {
+            return Err("workspace folder overlaps another registration".into());
         }
         Ok(())
+    }
+
+    fn overlaps(&self, physical: &Path) -> Result<bool, BoxError> {
+        for registered in &self.directories {
+            let registered = reserved_directory(registered)?;
+            if registered.starts_with(physical) || physical.starts_with(&registered) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn reserved_children(&self, root: &Path) -> Result<BTreeSet<PathBuf>, BoxError> {
+        let mut children = BTreeSet::new();
+        for directory in &self.directories {
+            let directory = reserved_directory(directory)?;
+            if root.starts_with(&directory) {
+                return Err("workspace storage root overlaps another registration".into());
+            }
+            if let Ok(relative) = directory.strip_prefix(root) {
+                if let Some(child) = relative.components().next() {
+                    children.insert(root.join(child));
+                }
+            }
+        }
+        Ok(children)
     }
 }
 

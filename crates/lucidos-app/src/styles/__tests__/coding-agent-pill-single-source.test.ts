@@ -61,11 +61,11 @@ describe('CodingAgentPill single source of truth', () => {
     expect(usersRule?.props.get('margin-left')).toBe('0');
   });
 
-  it('pins the mobile pill and users button together in a flush-right trailing cluster with a zero-height single-line spacer', () => {
+  it('pins the mobile badge and users button top-right in a flex trailing cluster aligned with the first title line', () => {
     const drawerCss = readFileSync(resolve(STYLES, 'drawer.css'), 'utf-8');
     const rules = cssRules(drawerCss);
     const barRule = rules.find(r => r.selector === '.mobile-thread-title-bar');
-    expect(barRule?.props.get('position')).toBe('relative');
+    expect(barRule?.props.get('display')).toBe('flex');
     expect(barRule?.props.get('align-items')).toBe('flex-start');
     const barWithBadge = rules.find(r => r.selector === '.mobile-thread-title-bar:has(.thread-harness-badge)');
     expect(barWithBadge?.props.get('--title-icon-box')).toBe('var(--coding-agent-pill-height)');
@@ -73,25 +73,15 @@ describe('CodingAgentPill single source of truth', () => {
     expect(barWithUsers?.props.get('--title-icon-box')).toBe('1.75rem');
     const mobileTitle = rules.find(r => r.selector === '.mobile-thread-title-bar .thread-title');
     expect(mobileTitle?.props.get('flex')).toBe('1 1 auto');
+    expect(mobileTitle?.props.get('min-width')).toBe('0');
     const trailing = rules.find(r => r.selector === '.mobile-thread-title-trailing');
-    expect(trailing?.props.get('position')).toBe('absolute');
-    expect(trailing?.props.get('inset-inline-end')).toBe('0');
-    expect(trailing?.props.get('top')).toBe('50%');
+    expect(trailing?.props.get('position')).toBeUndefined();
     expect(trailing?.props.get('display')).toBe('inline-flex');
+    expect(trailing?.props.get('flex')).toBe('0 0 auto');
     expect(trailing?.props.get('align-items')).toBe('center');
-    const trailingWrapped = rules.find(
-      r => r.selector === '.mobile-thread-title-bar[data-pill-below="true"] .mobile-thread-title-trailing',
-    );
-    expect(trailingWrapped?.props.get('bottom')).toBe('0');
-    const mobileSpacer = rules.find(r => r.selector === '.mobile-thread-title-bar .thread-title-label .thread-title-trailing-spacer');
-    expect(mobileSpacer?.props.get('display')).toBe('inline-block');
-    expect(mobileSpacer?.props.get('height')).toBe('0');
-    expect(mobileSpacer?.props.get('vertical-align')).toBe('baseline');
-    const mobileSpacerWrapped = rules.find(
-      r => r.selector === '.mobile-thread-title-bar[data-pill-below="true"] .thread-title-label .thread-title-trailing-spacer',
-    );
-    expect(mobileSpacerWrapped?.props.get('vertical-align')).toBe('top');
-    expect(mobileSpacerWrapped?.props.get('padding-top')).toBe('0.125rem');
+    expect(trailing?.props.get('margin-top')).toBe('max(0px, calc((var(--title-line-box) - var(--title-icon-box)) / 2))');
+    expect(rules.find(r => r.selector.includes('data-pill-below'))).toBeUndefined();
+    expect(rules.find(r => r.selector.includes('thread-title-trailing-spacer'))).toBeUndefined();
     const mobileUsers = rules.find(r => r.selector === '.mobile-thread-title-trailing .thread-users-button');
     expect(mobileUsers?.props.get('align-self')).toBe('center');
     const mobileUsersPointerRestore = rules.find(
@@ -141,5 +131,52 @@ describe('CodingAgentPill single source of truth', () => {
     expect(activeRule?.props.get('background')).toBe('var(--bg-secondary)');
     expect(activeRule?.props.get('color')).toBe('var(--text-primary)');
     expect(activeRule?.props.get('font-weight')).toBe('600');
+  });
+
+  it('drops the coding-agent name in the thread header on mobile and narrow widths, keeping the icon', () => {
+    const drawerCss = readFileSync(resolve(STYLES, 'drawer.css'), 'utf-8');
+    const drawerRules = cssRules(drawerCss);
+    const desktopHeader = drawerRules.find(r => r.atRules === '' && r.selector === '.thread-view-header');
+    const mobileHeader = drawerRules.find(r => r.atRules === '' && r.selector === '.mobile-thread-title-bar');
+    expect(desktopHeader?.props.get('container-type')).toBe('inline-size');
+    expect(desktopHeader?.props.get('container-name')).toBe('thread-title-bar');
+    expect(mobileHeader?.props.get('container-type')).toBe('inline-size');
+    expect(mobileHeader?.props.get('container-name')).toBe('thread-title-bar');
+
+    const hostCss = readFileSync(resolve(SRC, HOST_COMPONENTS), 'utf-8');
+    const hostRules = cssRules(hostCss);
+    const labelSelector = '.coding-agent-pill.thread-harness-badge .coding-agent-pill-label';
+    const narrowRule = hostRules.find(
+      r => r.atRules === '@container thread-title-bar (max-width: 30rem)' && r.selector === labelSelector,
+    );
+    const phoneRule = hostRules.find(
+      r => r.atRules === '@media (--phone-layout)' && r.selector === labelSelector,
+    );
+    expect(narrowRule?.props.get('display')).toBe('none');
+    expect(phoneRule?.props.get('display')).toBe('none');
+  });
+
+  it('insets .thread-harness-badge only when it is the last item, centering under the mobile menu icon and keeping desktop symmetric', () => {
+    const hostCss = readFileSync(resolve(SRC, HOST_COMPONENTS), 'utf-8');
+    const hostRules = cssRules(hostCss);
+    const svgRule = hostRules.find(r => r.atRules === '' && r.selector === '.coding-agent-pill svg');
+    expect(svgRule?.props.get('width')).toBe('var(--coding-agent-pill-icon)');
+    expect(svgRule?.props.get('height')).toBe('var(--coding-agent-pill-icon)');
+
+    const drawerCss = readFileSync(resolve(STYLES, 'drawer.css'), 'utf-8');
+    const drawerRules = cssRules(drawerCss);
+    const mobileLastBadge = drawerRules.find(
+      r => r.atRules === '' && r.selector === '.mobile-thread-title-trailing .thread-harness-badge:last-child',
+    );
+    expect(mobileLastBadge?.props.get('margin-right')).toBe(
+      'calc((var(--mobile-header-icon-box) - var(--coding-agent-pill-icon)) / 2)',
+    );
+
+    const desktopHeader = drawerRules.find(r => r.atRules === '' && r.selector === '.thread-view-header');
+    expect(desktopHeader?.props.get('padding')).toBe('0.25rem var(--header-padding-x) 0.25rem 1rem');
+    const desktopLastBadge = drawerRules.find(
+      r => r.atRules === '' && r.selector === '.thread-view-header > .thread-harness-badge:last-child',
+    );
+    expect(desktopLastBadge?.props.get('margin-right')).toBe('calc(1rem - var(--header-padding-x))');
   });
 });

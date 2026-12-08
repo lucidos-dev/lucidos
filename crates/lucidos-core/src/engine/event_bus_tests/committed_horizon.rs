@@ -213,7 +213,7 @@ async fn a_watermark_never_passes_an_uncommitted_replay() {
             bus.replay_historical_event(HistoricalReplay {
                 event_id,
                 aggregate: "test",
-                aggregate_id: "replayed",
+                aggregate_id: Some("replayed"),
                 event_type: "HistoryReplayed",
                 payload: &payload,
                 thread_id: None,

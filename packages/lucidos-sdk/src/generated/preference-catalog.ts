@@ -763,6 +763,13 @@ export const PREF_CODING_AGENT_AUTO_ANSWER = {
   fallback: "false",
 } as const;
 
+export const PREF_CODING_AGENT_AUTO_UPDATE = {
+  key: "coding_agent_auto_update",
+  scope: "global",
+  type: "flag",
+  fallback: "false",
+} as const;
+
 export const PREF_AGENTS_UNSANDBOXED = {
   key: "agents_unsandboxed",
   scope: "global",
@@ -1211,6 +1218,7 @@ export const PREFERENCE_CATALOG = {
   "terminal_enabled": PREF_TERMINAL_ENABLED,
   "command_guard_judge": PREF_COMMAND_GUARD_JUDGE,
   "coding_agent_auto_answer": PREF_CODING_AGENT_AUTO_ANSWER,
+  "coding_agent_auto_update": PREF_CODING_AGENT_AUTO_UPDATE,
   "agents_unsandboxed": PREF_AGENTS_UNSANDBOXED,
   "model_command_judge": PREF_MODEL_COMMAND_JUDGE,
   "reasoning_command_judge": PREF_REASONING_COMMAND_JUDGE,

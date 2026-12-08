@@ -2123,8 +2123,8 @@ mod tests {
         let result = plan_search(&plan_provider(&base, Default::default()))
             .await
             .unwrap();
-        assert!(result.text.contains("News café"));
-        assert!(result.text.contains("https://example.com/news"));
+        assert!(result.answer.as_str().contains("News café"));
+        assert!(result.answer.as_str().contains("https://example.com/news"));
         assert_eq!(result.usage.unwrap().input_tokens, 12);
         assert_eq!(
             result.provider,
@@ -2211,11 +2211,13 @@ mod tests {
         const EMPTY: &str = "event: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
         const INCOMPLETE: &str = "event: response.incomplete\ndata: {\"response\":{\"status\":\"incomplete\",\"output\":[]}}\n\n";
         let (base, _) = serve_plan(|_| (200, EMPTY)).await;
-        assert!(plan_search(&plan_provider(&base, Default::default()))
-            .await
-            .unwrap()
-            .text
-            .contains("No search results found"));
+        assert_eq!(
+            plan_search(&plan_provider(&base, Default::default()))
+                .await
+                .unwrap()
+                .answer,
+            crate::llm::web_search::SearchAnswer::Empty
+        );
         for answer in [0, 1] {
             let (base, _) = if answer == 0 {
                 serve_plan(|_| (200, INCOMPLETE)).await

@@ -66,7 +66,7 @@ enum Step {
 }
 
 fn step_of(pair: crate::core::store::ResumeToolPair) -> Option<(Uuid, Step)> {
-    if !KNOWHOW_TOOLS.contains(&pair.tool_name.as_str()) || !pair.succeeded {
+    if !KNOWHOW_TOOLS.contains(&pair.tool_name.as_str()) || !pair.succeeded() {
         return None;
     }
     let result = pair.result?;

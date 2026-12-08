@@ -141,10 +141,11 @@ from other devices:
   Access → External address or with `lucidos external-address`;
   `LUCIDOS_EXTERNAL_ADDRESS` in the gateway's environment overrides both.
 - From another Lucidos: pair the two gateways. On the machine being opened,
-  Settings → Access → **Pair a gateway** (or `lucidos pair --gateway`) mints a
-  code. On the opening machine, **Add a remote gateway** takes the `https`
-  address and the code. Its workspaces then list as `<slug>@<name>`, for every
-  device paired with it. See `system-knowhow/remote-access/settings-access-2.md` § Pair a gateway.
+  choose **Add gateway** under **Settings → Access → Paired gateways**, or run
+  `lucidos pair --gateway`. On the opening machine, **Add a remote gateway**
+  takes the HTTPS address and the secret. The workspaces then list as
+  `<slug>@<name>` for every device paired with the opening gateway.
+  See [`Paired gateways`](system-knowhow/remote-access/settings-access-2.md#paired-gateways).
 
 **Always-on service & multiple gateways.** The default install registers a
 **user-level service** named after the instance. On macOS a launchd LaunchAgent
@@ -169,6 +170,18 @@ The instance name is the stable identity; the **port is a property you can
 change** on a re-run. This is how a terminal install coexists with a dev gateway
 and the packaged `.app`.
 
+**Workspace files.** The packaged app and headless gateway put new managed
+workspaces in `~/.lucidos/workspaces/<slug>/`, outside private gateway data.
+The folder name can have a collision suffix without changing the workspace
+address. Adopted folders stay where you registered them. On upgrade, the
+gateway moves a legacy managed workspace when nothing is running in it. A
+running workspace moves on its next restart.
+
+A Claude Code session whose transcript cannot be verified never blocks the
+move. It starts fresh in the moved workspace, and its thread history stays in
+the events. When a move cannot happen, the app shows a card with the reason
+and a **Retry move** button.
+
 **Manage / uninstall.** List instances, then stop + remove one (or all). Data is
 **kept** unless you pass `--purge`:
 
@@ -185,14 +198,15 @@ and the packaged `.app`.
 > **`--purge` is irreversible and asks for no confirmation.** An instance's data
 > dir (`<prefix>/<name>/`) is not installer scratch: it holds the **embedded
 > PostgreSQL cluster** (every thread, message, memory and setting of every
-> workspace that gateway serves) and, for any workspace you created through the
-> picker without choosing a path of your own, the **workspace directory itself**
-> (`<prefix>/<name>/workspaces/<id>/`, i.e. your artifacts, apps, triggers and
-> knowhow). `--all --purge` does that for every instance and deletes the shared
-> runtime too. Back up anything you want to keep before adding the flag. Note
-> that a *bare* uninstall is not a dry run either: it stops the gateway and
-> removes its service, and only your **data** survives (it prints where it left
-> it). The one command that changes nothing is `--list`, so start there.
+> workspace that gateway serves). Purge also removes that install's verified
+> managed workspace folders, including legacy folders still inside its data dir.
+> It does not delete adopted folders or another install's workspace files.
+> Back up anything you want to keep.
+
+Upgrade the installed runtime first if it cannot verify ownership. `--all --purge`
+purges every headless instance and removes the shared runtime after every purge
+succeeds. A bare uninstall stops and removes the service but keeps your data.
+Use `--list` to inspect without changes.
 
 Installed via the one-liner, so you have no checkout? The front door serves the
 uninstaller beside the installer. Pass the same flags after `sh -s --`:
@@ -320,7 +334,14 @@ Env var beats `lucidos.toml`. A pinned port is never walked off: a foreign progr
 | `OPENAI_API_KEY` | (none) | OpenAI key (for `gpt-*` models). Fallback below a stored `openai` credential; if unset too, the engine auto-detects a key from the Codex CLI's `${CODEX_HOME:-~/.codex}/auth.json` (`apikey` login only). |
 | `ANTHROPIC_API_KEY` | (none) | Anthropic key (for direct `claude-*` models). Fallback below a stored `anthropic` credential. Always used as an API key, never as a subscription OAuth token. |
 
-**Per-workspace environment variables:** beyond the global `.env` the engine loads at startup, each workspace can define its own non-secret environment variables in **Settings → System → Environment variables** (DB-backed). The engine injects them as real env vars into every subprocess it spawns (`run_bash`, `run_python`, scheduled scripts, triggers, and coding-agent sessions) alongside `CRED_*`/`OAUTH_*`. Use them for per-workspace identity (e.g. `GH_CONFIG_DIR` / `GIT_SSH_COMMAND` so `gh` / `git push` authenticate as the right account). Changes take effect on the next subprocess, no restart. They are non-secret (real secrets belong in credentials). The legacy `<workspace>/data/.env` file is migrated into this store on startup and removed.
+**Per-workspace environment variables:** each workspace can define non-secret variables in **Settings → System → Environment variables** (DB-backed).
+These supplement the global `.env` loaded at startup.
+The engine injects them into Bash, Python, scheduled scripts, triggers, and coding-agent sessions.
+Stored credentials instead go through the engine proxy by default (ADR 0698).
+
+Use workspace variables for identity, such as `GH_CONFIG_DIR` or `GIT_SSH_COMMAND`.
+Changes affect the next subprocess. Store secrets in credentials.
+The engine migrates the legacy `<workspace>/data/.env` file into this store at startup, then removes it.
 <!--devsetup-end-->
 
 ---
@@ -401,7 +422,7 @@ instead.
 
 ```
 /workspace/
-  .lucidos/            # Ephemeral runtime (deletable)
+  .lucidos/            # Runtime files, worktrees and protected workspace records
   data/
     artifacts/         # Git-tracked user files
     apps/              # App UIs + their knowhow, intents, scripts, triggers

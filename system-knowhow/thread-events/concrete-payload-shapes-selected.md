@@ -245,7 +245,7 @@ no tool calls. The thread completes Idle with no red error, and the frontend
 shows a neutral note that the agent finished without writing a reply. The genuine failure shapes (truncation, safety block,
 dropped output, unrecognised stop) still emit `ResponseFailed`. The split is
 provider-agnostic: see `classify_empty_completion` / `normalize_finish_reason`
-in `crates/lucidos-agents-api/src/engine/agentic_loop/helpers.rs`.
+in `crates/lucidos-agent-loop/src/engine/agentic_loop/helpers.rs`.
 
 ### `ResponseCanceled` / `ResponseAborted` / `ResponseFailed`
 
@@ -301,7 +301,7 @@ The session entry's drop-guard emits it.
 
 On a *coding-agent thread*, `user_stop` is a **resumable turn boundary**, not a terminator. The `Cancel` button uses the backend's native interrupt, so the session stays alive. `CodingAgentIdled` follows (with the `cc_session_id` when available), the branch is kept, and the next message resumes the conversation. `user_action` (Apply / Discard / Archive) DOES terminate, via its own lifecycle event. See `system-knowhow/coding-agent-events/billing-evidence.md` § `CodingAgentIdled` "Cancel = Esc".
 
-`superseded_by_followup` is mechanically a cancel, but the user **steered** rather than stopped. There is no `ResponseGenerated` and no proposal for the partial work. The branch is kept, and the follow-up turn's proposal includes both turns' files. The frontend renders it **neutrally**: a plain "Done", with no "Canceled ✕" badge and no "Response canceled" panel. Only Codex produces it: Claude Code steers a mid-turn follow-up via stdin, and idle-Codex follow-ups use `turn/start`. See `docs/plans/2026-06-21-codex-followup-redirect-label.md`.
+`superseded_by_followup` is mechanically a cancel, but the user **steered** rather than stopped. There is no `ResponseGenerated` and no proposal for the partial work. The branch is kept, and the follow-up turn's proposal includes both turns' files. The frontend renders it **neutrally**: a plain "Done", with no "Canceled ✕" badge and no "Response canceled" panel. Only Codex produces it: Claude Code steers a mid-turn follow-up via stdin, and idle-Codex follow-ups use `turn/start`.
 
 `effort_restart` is the same kind of redirect, with the same rendering, branch and parent rules.
 

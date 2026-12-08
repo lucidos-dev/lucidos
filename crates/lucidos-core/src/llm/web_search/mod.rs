@@ -1,16 +1,100 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
+use crate::engine::thread_events::{http_tool_failure, tool_failure_summary};
 use crate::llm::api_usage::ApiUsage;
+use crate::llm::chatgpt_plan_error::{ChatGptPlanError, ChatGptPlanFailure};
 use crate::llm::metered::CallToken;
+use crate::llm::{ProviderError, ProviderErrorKind};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchAnswer {
+    Data(String),
+    Empty,
+}
+
+impl SearchAnswer {
+    pub const EMPTY_TEXT: &'static str = "No search results found.";
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Data(text) => text,
+            Self::Empty => Self::EMPTY_TEXT,
+        }
+    }
+}
+
 pub struct WebSearchResult {
-    pub text: String,
+    pub answer: SearchAnswer,
+    pub recovery: Option<SearchRecovery>,
     pub usage: Option<ApiUsage>,
     pub model: String,
     pub provider: Option<crate::llm::billing_provider::BillingProvider>,
+}
+
+pub struct SearchRecovery {
+    pub backend: &'static str,
+    pub failures: Vec<String>,
+}
+
+impl SearchRecovery {
+    pub fn summary(&self, empty: bool) -> String {
+        let recovered = if empty {
+            "No results after fallback to"
+        } else {
+            "Recovered via"
+        };
+        format!("{recovered} {}: {}", self.backend, self.failures.join("; "))
+    }
+}
+
+#[derive(Debug)]
+pub struct SearchBackendsFailed(Vec<String>);
+
+impl std::fmt::Display for SearchBackendsFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Search failed: {}", self.0.join("; "))
+    }
+}
+
+impl std::error::Error for SearchBackendsFailed {}
+
+fn search_failure_reason(error: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(error) = error.downcast_ref::<ProviderError>() {
+        if let Some(status) = error.status {
+            return http_tool_failure(status);
+        }
+        return match error.kind {
+            ProviderErrorKind::Internal => "Provider failed",
+            ProviderErrorKind::Overloaded => "Provider overloaded",
+            ProviderErrorKind::RateLimited => "Rate-limited",
+            ProviderErrorKind::Timeout => "Search timed out",
+            ProviderErrorKind::RequestTooLarge => "Search request too large",
+            ProviderErrorKind::InvalidRequest => "Invalid search request",
+            ProviderErrorKind::Authentication => "Authentication failed",
+            ProviderErrorKind::Permission => "Access refused",
+            ProviderErrorKind::NotFound => "Not found",
+            ProviderErrorKind::Unknown(_) => "Search backend failed",
+        }
+        .into();
+    }
+    if let Some(error) = error.downcast_ref::<ChatGptPlanError>() {
+        if let Some(status) = error.status {
+            return http_tool_failure(status);
+        }
+        return match error.failure {
+            ChatGptPlanFailure::LimitReached => "Plan usage limit reached",
+            ChatGptPlanFailure::Unavailable => "Plan usage unavailable",
+            ChatGptPlanFailure::NotEligible => "Plan not eligible",
+            ChatGptPlanFailure::UnsupportedCapability { .. } => "Search not supported by plan",
+            ChatGptPlanFailure::InvalidUser => "Authentication failed",
+            ChatGptPlanFailure::NotConfigured => "Plan route not configured",
+        }
+        .into();
+    }
+    tool_failure_summary(&error.to_string()).unwrap_or_else(|| "Search backend failed".into())
 }
 
 #[async_trait]
@@ -43,14 +127,11 @@ pub const SEARCH_SYSTEM_PROMPT: &str =
 /// of the same result. Callers do their own selection (capping to
 /// `max_results`, de-duplicating) before handing the pairs over.
 ///
-/// An answer with no text and no sources renders as the "no results" line —
-/// returned by callers as `Ok`, because a genuinely empty search is a success
-/// and must stop the chain rather than falling through (see
-/// [`WebSearchChain::search`]).
-pub fn format_search_result(answer: &str, sources: &[(String, String)]) -> String {
+/// INVARIANT: A result with no answer or sources stops the chain as `Empty`.
+pub fn format_search_result(answer: &str, sources: &[(String, String)]) -> SearchAnswer {
     let answer = answer.trim();
     if answer.is_empty() && sources.is_empty() {
-        return "No search results found.".to_string();
+        return SearchAnswer::Empty;
     }
     let mut out = String::from(answer);
     if !sources.is_empty() {
@@ -65,7 +146,7 @@ pub fn format_search_result(answer: &str, sources: &[(String, String)]) -> Strin
             .collect();
         out.push_str(&rendered.join("\n\n"));
     }
-    out
+    SearchAnswer::Data(out)
 }
 
 pub const NO_SEARCH_BACKEND: &str = concat!(
@@ -125,14 +206,19 @@ impl WebSearchProvider for WebSearchChain {
         for backend in &self.backends {
             crate::llm::call_trace::backend_began();
             match backend.search(query, max_results, call).await {
-                Ok(result) => return Ok(result),
+                Ok(mut result) => {
+                    if !failures.is_empty() {
+                        result.recovery = Some(SearchRecovery {
+                            backend: backend.id(),
+                            failures,
+                        });
+                    }
+                    return Ok(result);
+                }
                 Err(e) => {
-                    crate::log_legacy!(
-                        "[Search] backend '{}' unavailable, trying the next: {}",
-                        backend.id(),
-                        e
-                    );
-                    failures.push(format!("{}: {}", backend.id(), e));
+                    let reason = search_failure_reason(e.as_ref());
+                    crate::log_legacy!("[Search] {} failed: {reason}", backend.id());
+                    failures.push(format!("{}: {reason}", backend.id()));
                 }
             }
         }
@@ -140,11 +226,7 @@ impl WebSearchProvider for WebSearchChain {
         if failures.is_empty() {
             return Err(NO_SEARCH_BACKEND.into());
         }
-        Err(format!(
-            "web_search failed on every configured backend — {}",
-            failures.join("; ")
-        )
-        .into())
+        Err(SearchBackendsFailed(failures).into())
     }
 
     fn id(&self) -> &'static str {
@@ -159,7 +241,7 @@ mod tests {
 
     struct StubBackend {
         id: &'static str,
-        outcome: Result<String, String>,
+        outcome: Result<SearchAnswer, String>,
         calls: AtomicUsize,
     }
 
@@ -167,7 +249,7 @@ mod tests {
         fn ok(id: &'static str, body: &str) -> Arc<Self> {
             Arc::new(Self {
                 id,
-                outcome: Ok(body.to_string()),
+                outcome: Ok(format_search_result(body, &[])),
                 calls: AtomicUsize::new(0),
             })
         }
@@ -194,7 +276,8 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match &self.outcome {
                 Ok(body) => Ok(WebSearchResult {
-                    text: body.clone(),
+                    answer: body.clone(),
+                    recovery: None,
                     usage: None,
                     model: self.id.to_string(),
                     provider: None,
@@ -216,6 +299,7 @@ mod tests {
                 ("Second".to_string(), "https://b".to_string()),
             ],
         );
+        let out = out.as_str();
         assert!(out.starts_with("Answer text."), "answer is trimmed: {out}");
         assert!(out.contains("1. First\n   https://a"), "{out}");
         assert!(out.contains("2. Second\n   https://b"), "{out}");
@@ -223,12 +307,13 @@ mod tests {
 
     #[test]
     fn formatter_renders_the_no_results_line_when_wholly_empty() {
-        assert_eq!(format_search_result("   ", &[]), "No search results found.");
+        assert_eq!(format_search_result("   ", &[]), SearchAnswer::Empty);
     }
 
     #[test]
     fn formatter_handles_sources_without_answer_text() {
         let out = format_search_result("", &[("Only".to_string(), "https://a".to_string())]);
+        let out = out.as_str();
         assert!(out.starts_with("Sources:"), "{out}");
         assert!(out.contains("1. Only"), "{out}");
     }
@@ -244,7 +329,8 @@ mod tests {
                 .search("q", 5, CallToken::for_test())
                 .await
                 .unwrap()
-                .text,
+                .answer
+                .as_str(),
             "from vertex"
         );
         assert_eq!(
@@ -256,33 +342,31 @@ mod tests {
 
     #[tokio::test]
     async fn availability_failure_falls_through() {
-        let first = StubBackend::err("vertex-grounding", "404 Not Found");
+        let first = StubBackend::err("vertex-grounding", "HTTP 429: private response");
         let second = StubBackend::ok("anthropic-server-tool", "from anthropic");
-        let chain = WebSearchChain::new(vec![first.clone(), second.clone()]);
+        let chain = WebSearchChain::new(vec![first, second.clone()]);
 
+        let result = chain.search("q", 5, CallToken::for_test()).await.unwrap();
+        assert_eq!(result.answer.as_str(), "from anthropic");
         assert_eq!(
-            chain
-                .search("q", 5, CallToken::for_test())
-                .await
-                .unwrap()
-                .text,
-            "from anthropic"
+            result.recovery.unwrap().summary(false),
+            "Recovered via anthropic-server-tool: vertex-grounding: Rate-limited (HTTP 429)"
         );
         assert_eq!(second.calls(), 1);
     }
 
     #[tokio::test]
     async fn no_results_is_terminal_not_a_fallthrough() {
-        let first = StubBackend::ok("vertex-grounding", "No search results found for: xyzzy");
+        let first = StubBackend::ok("vertex-grounding", "");
         let second = StubBackend::ok("anthropic-server-tool", "from anthropic");
         let chain = WebSearchChain::new(vec![first.clone(), second.clone()]);
 
         let out = chain
             .search("xyzzy", 5, CallToken::for_test())
             .await
-            .unwrap()
-            .text;
-        assert!(out.contains("No search results found"), "{out}");
+            .unwrap();
+        assert_eq!(out.answer, SearchAnswer::Empty);
+        assert!(out.recovery.is_none());
         assert_eq!(
             second.calls(),
             0,
@@ -306,8 +390,8 @@ mod tests {
     #[tokio::test]
     async fn exhausted_chain_reports_every_backend() {
         let chain = WebSearchChain::new(vec![
-            StubBackend::err("vertex-grounding", "404 Not Found"),
-            StubBackend::err("anthropic-server-tool", "401 Unauthorized"),
+            StubBackend::err("vertex-grounding", "HTTP 404: private response body"),
+            StubBackend::err("anthropic-server-tool", "HTTP 401: Bearer fake-token"),
         ]);
         let msg = chain
             .search("q", 5, CallToken::for_test())
@@ -315,10 +399,15 @@ mod tests {
             .err()
             .expect("every backend failed")
             .to_string();
-        assert!(msg.contains("vertex-grounding: 404 Not Found"), "{msg}");
         assert!(
-            msg.contains("anthropic-server-tool: 401 Unauthorized"),
+            msg.contains("vertex-grounding: Not found (HTTP 404)"),
             "{msg}"
         );
+        assert!(
+            msg.contains("anthropic-server-tool: Authentication failed (HTTP 401)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("private response body"), "{msg}");
+        assert!(!msg.contains("fake-token"), "{msg}");
     }
 }

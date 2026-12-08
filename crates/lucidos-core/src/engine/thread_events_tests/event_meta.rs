@@ -203,11 +203,15 @@ fn indexable_text_returns_none_for_non_chat_events() {
     .indexable_text()
     .is_none());
     assert!(ThreadEvent::ToolResult {
+        outcome: None,
+        failure_kind: None,
+        summary: None,
         name: "x".into(),
         result: "ok".into(),
         images: vec![],
         success: true,
         tool_called_event_id: None,
+        retry_of_tool_called_event_id: None,
     }
     .indexable_text()
     .is_none());

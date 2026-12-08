@@ -44,9 +44,11 @@ tool unreachable.
   resolved private data directory. Unset for headless, disposable and source
   gateways.
 - `LUCIDOS_AGENT_SANDBOXED`: Lucidos sets `1` on sandboxed children. A nested engine whose native probe cannot nest uses its existing inherited-sandbox mode when this marker is present. Disposable package launchers preserve a supplied `1` through environment clearing; they never invent it or pass through other values. See `system-knowhow/agent-sandbox.md`.
-- `LUCIDOS_CLI_CONNECT_WAIT_SECS`: CLI engine connection retry window in whole
-  seconds (default 30; `0` disables). Invalid values use the default.
-  See `system-knowhow/lucidos-cli.md` for retry safety and response deadlines.
+- `LUCIDOS_CLI_CONNECT_WAIT_SECS`: override both CLI engine retry windows in
+  whole seconds (`0` disables). Unset or invalid values use 30 seconds for
+  refused or unreachable connections and 10 minutes for explicit boot rejections.
+  See `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` for retry
+  safety and response deadlines.
 - `LUCIDOS_SYSTEM_KNOWHOW_DIR` / `LUCIDOS_SYSTEM_WIDGETS_DIR`: the shipped
   `system-knowhow/` and `system-widgets/` (the *built-in widgets*, ADR 0415).
   Both shipped launchers set them to the staged copies, and e2e points them at
@@ -55,6 +57,9 @@ tool unreachable.
   serves both, `core::shipped_dir::resolve_shipped_dir`.
 - `DATABASE_URL` — Postgres connection string for the engine, set by the gateway. The engine caches it, then removes it from its own env at boot, so no subprocess inherits it (ADR 0481). A user variable named `DATABASE_URL` still reaches subprocesses: it is the user's own project setting.
   - A packaged gateway hands the engine a socket URL naming a private `passfile`. The host is the *cluster socket directory* (ADR 0452).
+- `LUCIDOS_ENGINE_RESTART_SPAN`: per-launch restart timestamps from the gateway. The engine adds them to `EngineBootCompleted` when present.
+- `LUCIDOS_RELOAD_RESTART_SPANS`: workspace-keyed restart timestamps carried across a gateway re-exec. The gateway forwards only the matching workspace's span.
+- `LUCIDOS_GATEWAY_RELOAD_METADATA` carries drain PIDs, signal times and the observed gateway build ID and mtime across a gateway re-exec. The successor resumes scoped reaping and seeds the build check only if the ID and mtime match. The gateway removes this variable from engine launches.
 - `LUCIDOS_MANAGED_DATABASE`: gateway-only provenance for a database provisioned by the bundled password-only backend. The gateway sets `1` only for embedded provisioning and removes inherited values otherwise. The engine pins it with `DATABASE_URL` before user overlays and scrubs it before children spawn. Stored user variables cannot set it. An unmarked Unix database refuses sandboxed spawns; TCP databases and explicit owner sandbox opt-out retain their behavior (ADR 0720).
   - Boot preserves the launcher's marker across dotenv loading; a workspace or parent `.env` cannot grant provenance.
 - `LUCIDOS_WORKSPACE_ORIGIN`: the gateway's registered origin, passed to each

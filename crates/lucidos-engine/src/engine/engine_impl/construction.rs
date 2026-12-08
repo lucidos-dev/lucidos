@@ -1,7 +1,15 @@
 use super::super::*;
 
 impl LucidosEngine {
-    pub const DEFAULT_REPO_NAME: &'static str = "Lucidos";
+    pub const DEFAULT_REPO_NAME: &'static str = lucidos_core::ports::git::DEFAULT_REPO_NAME;
+
+    pub fn register_git_service(&self, service: Arc<dyn lucidos_core::ports::git::GitService>) {
+        let _ = self.git_service.set(service);
+    }
+
+    pub fn git_service(&self) -> Option<&Arc<dyn lucidos_core::ports::git::GitService>> {
+        self.git_service.get()
+    }
 
     pub fn worktree_cleanup_active_threads(&self) -> Arc<dyn worktree_cleanup::ActiveThreads> {
         Arc::new(worktree_cleanup::EngineActiveThreads::new(
@@ -509,7 +517,7 @@ impl LucidosEngine {
                                 // engine-driven: nothing else is watching it. The
                                 // in-memory watchdogs only scan live
                                 // `agent_sessions`, and
-                                // `settle_orphaned_running_threads`
+                                // `settle_orphaned_live_threads`
                                 // runs only at boot, so a `running` projection
                                 // left behind here survives until the user clicks
                                 // Stop. Safe to run for EVERY settling error, not
@@ -767,6 +775,34 @@ impl LucidosEngine {
         restore_boot: Option<crate::core::snapshot::first_boot::VerifiedRestoreBoot<'_>>,
         settlement: &dyn restore_boot::RestoreSettlement,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::new_with_settlement_timed(
+            workspace_path,
+            database_url,
+            provider_ctx,
+            agent_host,
+            workspace_providers,
+            agent_backend,
+            extracted_drivers,
+            restore_boot,
+            settlement,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_settlement_timed(
+        workspace_path: PathBuf,
+        database_url: &str,
+        provider_ctx: crate::llm::ProviderBuildContext,
+        agent_host: Arc<dyn agent_host::AgentHost>,
+        workspace_providers: Box<dyn provider_host::WorkspaceProviders>,
+        agent_backend: Arc<dyn AgentBackend>,
+        extracted_drivers: Vec<Arc<dyn crate::runtime::CodingAgentDriver>>,
+        restore_boot: Option<crate::core::snapshot::first_boot::VerifiedRestoreBoot<'_>>,
+        settlement: &dyn restore_boot::RestoreSettlement,
+        boot_stages: Option<&mut crate::boot_report::BootStageTimer>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         match &restore_boot {
             Some(restore_boot) => restore_boot.validate_binding(&workspace_path, database_url)?,
             None => crate::core::snapshot::boot_guard::ensure_normal_boot(database_url)?,
@@ -781,6 +817,7 @@ impl LucidosEngine {
             extracted_drivers,
             restore_boot,
             settlement,
+            boot_stages,
         )
         .await
     }
@@ -796,6 +833,7 @@ impl LucidosEngine {
         extracted_drivers: Vec<Arc<dyn crate::runtime::CodingAgentDriver>>,
         restore_boot: Option<crate::core::snapshot::first_boot::VerifiedRestoreBoot<'_>>,
         settlement: &dyn restore_boot::RestoreSettlement,
+        mut boot_stages: Option<&mut crate::boot_report::BootStageTimer>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // INVARIANT: Install the subprocess-origin token before anything spawns a
         // subprocess. See `api::actor` module docs.
@@ -944,7 +982,7 @@ impl LucidosEngine {
         crate::core::backup::key::move_legacy_file_at_boot(&workspace_path);
         // INVARIANT: Subprocesses sign in as the agent role, which cannot read a secret
         // column. Without it, boot fails rather than hand out this role.
-        let workspace_origin = std::env::var("LUCIDOS_WORKSPACE_ORIGIN").ok();
+        let workspace_origin = crate::core::workspace_origin::of_this_engine();
         let agent_pref_specs: Vec<&'static crate::core::preference_catalog::PrefSpec> =
             extracted_drivers
                 .iter()
@@ -970,6 +1008,12 @@ impl LucidosEngine {
         // INVARIANT: Restored apply authority must be durably ended before any boot job
         // or subscriber can dispatch work. A failure keeps normal boot closed.
         settlement.settle(&event_bus, restore_boot).await?;
+        let relocation = crate::core::workspace_relocation::AppliedRelocation::at_boot(
+            &event_bus,
+            &workspace_path,
+        )
+        .await
+        .map_err(|e| format!("Rebasing paths after workspace relocation failed: {e}"))?;
         crate::core::secret_reference::install_notice_bus(&event_bus);
         crate::runtime::agent_sandbox::install_notice_bus(&event_bus);
         // INVARIANT: Recover durable archive jobs under both locks before live HTTP
@@ -982,63 +1026,93 @@ impl LucidosEngine {
             event_bus.clone(),
         )
         .await?;
+        let mut sublap = |name: &'static str| {
+            if let Some(t) = boot_stages.as_deref_mut() {
+                t.sublap(name);
+            }
+        };
+        sublap("construction: pool & migrations");
 
-        // INVARIANT: One-shot, idempotent: convert legacy base64 image payloads
-        // (MessageReceived.user_images, thread_summaries.compose_images) to
-        // content-addressed blobs under data/blobs/ + hash-array fields.
-        // Run before publishing the live router so readers never see a mixed shape.
-        // Re-runs are no-ops once the gate query matches zero rows.
-        match crate::core::image_migration::migrate_legacy_image_payloads(&pool, &workspace_path)
+        // INVARIANT: The DB backfills below and the read-only git repo
+        // discovery (`main_worktree` + `root_commit_sha`) are independent, so
+        // run them concurrently. All mutations that depend on `repo_root`
+        // (starting with `auto_commit_safe_files_if_dirty`) stay sequential
+        // below.
+        let db_backfills = async {
+            // INVARIANT: Run ImageDescribed backfill only after image payload
+            // migration succeeds, so a transient error cannot set its
+            // done-marker before `user_image_hashes` exist.
+            match crate::core::image_migration::migrate_legacy_image_payloads_if_needed(
+                &pool,
+                &workspace_path,
+            )
             .await
-        {
-            Ok((events, drafts)) if events > 0 || drafts > 0 => log_legacy!(
-                "[ImageMigration] migrated {} event(s) and {} draft(s) to content-addressed blobs",
-                events,
-                drafts
-            ),
-            Ok(_) => {}
-            Err(e) => log_legacy!("[ImageMigration] failed: {}", e),
-        }
+            {
+                Ok((events, drafts)) => {
+                    if events > 0 || drafts > 0 {
+                        log_legacy!(
+                            "[ImageMigration] migrated {} event(s) and {} draft(s) to content-addressed blobs",
+                            events,
+                            drafts
+                        );
+                    }
+                    match crate::core::image_described_backfill::backfill_image_described_from_legacy_payload(
+                        &pool,
+                        &event_bus,
+                    )
+                    .await
+                    {
+                        Ok(0) => {}
+                        Ok(n) => log_legacy!(
+                            "[ImageDescribedBackfill] backfilled {} ImageDescribed event(s) from legacy MessageReceived rows",
+                            n
+                        ),
+                        Err(e) => log_legacy!("[ImageDescribedBackfill] failed: {}", e),
+                    }
+                }
+                Err(e) => log_legacy!("[ImageMigration] failed: {}", e),
+            }
 
-        match crate::core::image_described_backfill::backfill_image_described_from_legacy_payload(
-            &pool,
-            &event_bus,
-        )
-        .await
-        {
-            Ok(0) => {}
-            Ok(n) => log_legacy!(
-                "[ImageDescribedBackfill] backfilled {} ImageDescribed event(s) from legacy MessageReceived rows",
-                n
-            ),
-            Err(e) => log_legacy!("[ImageDescribedBackfill] failed: {}", e),
-        }
+            let from_events = event_store.backfill_trigger_id_from_events().await?;
+            if from_events > 0 {
+                log_legacy!(
+                    "[Engine] Backfilled {} thread_summaries rows: trigger_id NULL → first TriggerStarted event",
+                    from_events
+                );
+            }
 
-        let from_events = event_store.backfill_trigger_id_from_events().await?;
-        if from_events > 0 {
-            log_legacy!(
-                "[Engine] Backfilled {} thread_summaries rows: trigger_id NULL → first TriggerStarted event",
-                from_events
-            );
-        }
+            let backfilled = event_store.backfill_trigger_id_v5_to_config_id().await?;
+            if backfilled > 0 {
+                log_legacy!(
+                    "[Engine] Backfilled {} thread_summaries rows: trigger_id v5-hash → config.id",
+                    backfilled
+                );
+            }
 
-        let backfilled = event_store.backfill_trigger_id_v5_to_config_id().await?;
-        if backfilled > 0 {
-            log_legacy!(
-                "[Engine] Backfilled {} thread_summaries rows: trigger_id v5-hash → config.id",
-                backfilled
-            );
-        }
+            let repo_names = event_store.backfill_repo_names_from_changes().await?;
+            if repo_names > 0 {
+                log_legacy!(
+                    "[Engine] Backfilled {} repo_names rows from changes.repo_root (pre-RepositoryAdded repos)",
+                    repo_names
+                );
+            }
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let git_discovery = async {
+            let repo_root = git_ops::main_worktree().await;
+            let default_repo_root_commit = if crate::paths::has_lucidos_source() {
+                git_ops::root_commit_sha(&repo_root).await
+            } else {
+                None
+            };
+            (repo_root, default_repo_root_commit)
+        };
+        let (backfills_result, (repo_root, default_repo_root_commit)) =
+            tokio::join!(db_backfills, git_discovery);
+        backfills_result?;
+        sublap("construction: backfills & repo discovery");
 
-        let repo_names = event_store.backfill_repo_names_from_changes().await?;
-        if repo_names > 0 {
-            log_legacy!(
-                "[Engine] Backfilled {} repo_names rows from changes.repo_root (pre-RepositoryAdded repos)",
-                repo_names
-            );
-        }
         let python_runtime = agent_backend.new_python(workspace_path.clone())?;
-        let repo_root = git_ops::main_worktree().await;
 
         let (system_widgets_dir, system_widgets_warning) = crate::core::resolve_system_widgets_dir(
             std::env::var(crate::core::system_widgets::SYSTEM_WIDGETS_DIR.env_var)
@@ -1062,28 +1136,13 @@ impl LucidosEngine {
         // lands. Until then every embed errors descriptively and consumers
         // degrade (memory tools report it, thread search → text-only, context
         // build skips recall — see `memory::EmbedderSlot`).
-        let embedder = crate::memory::embedder_slot::EmbedderSlot::empty();
+        let embedder = crate::memory::EmbedderSlot::empty();
 
         let browser_runtime = agent_backend.new_browser(workspace_path.clone(), pool.clone());
 
         let openai_api_key = crate::llm::provider_credentials::openai_api_key(&pool)
             .await
             .map(|(key, _source)| key);
-
-        let memory_index = match PgVectorIndex::new(pool.clone()).await {
-            Ok(index) => {
-                let count = index.len().await.unwrap_or(0);
-                log_legacy!("[Memory] Index initialized (pgvector, {} entries)", count);
-                Some(index)
-            }
-            Err(e) => {
-                log_legacy!(
-                    "[Memory] Could not initialize index: {}. Memory search disabled.",
-                    e
-                );
-                None
-            }
-        };
 
         let user_profile =
             crate::engine::user_profile::UserProfileCache::load_from_workspace(&workspace_path);
@@ -1122,8 +1181,7 @@ impl LucidosEngine {
         }
 
         if crate::paths::has_lucidos_source() {
-            let default_repo_root_commit = git_ops::root_commit_sha(&repo_root).await;
-            if let Err(e) = crate::core::repositories::RepositoryStore::register(
+            match crate::core::repositories::RepositoryStore::register(
                 &pool,
                 &event_bus,
                 Self::DEFAULT_REPO_NAME,
@@ -1134,50 +1192,50 @@ impl LucidosEngine {
             )
             .await
             {
-                log_legacy!(
+                // INVARIANT: The orphan repair must point at the actual registered id.
+                Ok(repo) => match event_store
+                    .backfill_cc_repo_id_to_deterministic(repo.id)
+                    .await
+                {
+                    Ok(n) if n > 0 => log_legacy!(
+                        "[Engine] Backfilled {} thread_summaries rows: cc_repo_id → {}",
+                        n,
+                        repo.id
+                    ),
+                    Ok(_) => {}
+                    Err(e) => log_legacy!("[Startup] cc_repo_id backfill failed: {}", e),
+                },
+                Err(e) => log_legacy!(
                     "[Startup] Failed to register default Lucidos repository: {}",
                     e
-                );
-            }
-
-            // INVARIANT: One-time, marker-guarded: re-point coding-agent threads orphaned by
-            // the old random-UUID registry onto the default repo's deterministic
-            // id (every lucidos/legacy thread targets the Lucidos source by
-            // definition). Must run AFTER `RepositoryStore::register` above so
-            // the live row already carries the new id.
-            let default_repo_det_id = crate::core::repositories::deterministic_id(
-                default_repo_root_commit.as_deref(),
-                &repo_root.to_string_lossy(),
-            );
-            match event_store
-                .backfill_cc_repo_id_to_deterministic(default_repo_det_id)
-                .await
-            {
-                Ok(n) if n > 0 => log_legacy!(
-                    "[Engine] Backfilled {} thread_summaries rows: cc_repo_id → deterministic repo id {}",
-                    n,
-                    default_repo_det_id
                 ),
-                Ok(_) => {}
-                Err(e) => log_legacy!("[Startup] cc_repo_id deterministic backfill failed: {}", e),
             }
         } else {
             log_legacy!("[Startup] Packaged build (no source checkout) — skipping Lucidos source repo registration");
         }
 
+        sublap("construction: config & repo registration");
+
         auto_commit_safe_files_if_dirty(&repo_root).await;
+        sublap("construction: auto-commit dirty files");
 
         // INVARIANT: Must run before list_pending()-based reconciliation below, so any
         // recovered pending row is visible to the stale-branch discard.
         match event_bus
             .changes_projection()
-            .rebuild_missing_from_events()
+            .rebuild_missing_with_relocation(relocation.as_ref())
             .await
         {
             Ok(0) => {}
             Ok(n) => log_legacy!("[Startup] Rebuilt {} missing change row(s) from events", n),
+            Err(e) if relocation.is_some() => {
+                return Err(
+                    format!("Rebuilding changes after workspace relocation failed: {e}").into(),
+                )
+            }
             Err(e) => log_legacy!("[Startup] rebuild_missing_from_events failed: {}", e),
         }
+        sublap("construction: rebuild changes projection");
 
         let stale_merges = match event_bus.changes_projection().with_merge_worktree().await {
             Ok(v) => v,
@@ -1282,9 +1340,7 @@ impl LucidosEngine {
                 );
             }
         }
-
-        let mcp_manager =
-            crate::mcp::McpManager::new(pool.clone(), event_bus.clone(), workspace_path.clone());
+        sublap("construction: stale merge & apply cleanup");
 
         let user_dir = lucidos_home::path();
 
@@ -1376,17 +1432,9 @@ impl LucidosEngine {
         // trigger write, and a lock only the engine held would not serialize it.
         let trigger_write_lock = Arc::new(tokio::sync::Mutex::new(()));
         let shutting_down = Arc::new(AtomicBool::new(false));
-
-        let capacity_policy = thread_queue::ThreadQueue::load_policy(&pool).await;
-        let thread_queue_manager = Arc::new(thread_queue::ThreadQueue::new(
-            pool.clone(),
-            event_bus.clone(),
-            trigger_configs.clone(),
-            workspace_path.clone(),
-            trigger_write_lock.clone(),
-            capacity_policy,
-            shutting_down.clone(),
-        ));
+        let event_wait_service: Arc<
+            std::sync::OnceLock<Arc<dyn crate::engine::ports::event_wait::EventWaitPort>>,
+        > = Arc::new(std::sync::OnceLock::new());
 
         let version_tracking = crate::engine::engine_version::VersionTracking::from_env();
         if version_tracking == crate::engine::engine_version::VersionTracking::PinnedToBuild {
@@ -1434,7 +1482,7 @@ impl LucidosEngine {
                 })
             })
             .collect();
-        Ok(Self {
+        let engine = Self {
             agent_host,
             agent_backend,
             artifact_manager,
@@ -1448,7 +1496,10 @@ impl LucidosEngine {
             llm: llm_handle,
             web_search: web_search_handle,
             embedder,
-            memory_index,
+            memory_index: std::sync::OnceLock::new(),
+            memory_service: std::sync::OnceLock::new(),
+            context_service: std::sync::OnceLock::new(),
+            summary_tree_service: std::sync::OnceLock::new(),
             vertex_project_id,
             vertex_location,
             vertex_token_cache,
@@ -1457,8 +1508,8 @@ impl LucidosEngine {
             workspace_providers,
             openai_api_key,
             summarizing_threads: Default::default(),
-            rebuilding_memory: AtomicBool::new(false),
-            cancel_rebuild: AtomicBool::new(false),
+            rebuilding_memory: Arc::new(AtomicBool::new(false)),
+            cancel_rebuild: Arc::new(AtomicBool::new(false)),
             shutting_down,
             archive_job_slot,
             database_health: Default::default(),
@@ -1485,7 +1536,6 @@ impl LucidosEngine {
             frontend_refresh_started: std::sync::Mutex::new(None),
             frontend_build_watch_stopped: std::sync::Mutex::new(None),
             frontend_worktree_pin_warned: std::sync::atomic::AtomicBool::new(false),
-            summary_tree: Default::default(),
             frontend_preview: tokio::sync::Mutex::new(None),
             frontend_preview_lifecycle: tokio::sync::Mutex::new(()),
             restart_actor: std::sync::Mutex::new(None),
@@ -1541,7 +1591,9 @@ impl LucidosEngine {
             },
             presence_tracker: crate::engine::presence_tracker::PresenceTracker::new(),
             sse_connections: crate::engine::sse_connections::SseConnectionCounter::new(),
-            voice_sessions: crate::voice::registry::LiveVoiceSessions::new(),
+            voice_sessions: crate::engine::ports::voice::LiveVoiceSessions::new(),
+            voice_call_host: std::sync::OnceLock::new(),
+            git_service: std::sync::OnceLock::new(),
             threads_being_named: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             pool,
             proxy_token_cache: Arc::new(
@@ -1559,28 +1611,23 @@ impl LucidosEngine {
             sign_in_contexts: Default::default(),
             sent_device_contexts: Arc::default(),
             apply_claims: Arc::default(),
-            view_snapshots: Default::default(),
+            apply_now_claims: Arc::default(),
             find_cache: Default::default(),
             session_spawn_gate: Default::default(),
             agent_runtimes,
             agent_registry,
-            live_waits: Arc::new(crate::engine::event_wait::LiveWaits::new()),
-            keep_alive_beats: Default::default(),
-            keep_alive_durations: Default::default(),
-            keep_alive_re_estimates: Default::default(),
-            remembered_requests: Default::default(),
-            keep_alive_status_writes: Default::default(),
-            wait_reentry_tx: {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                crate::engine::WAIT_REENTRY_RX.with(|cell| cell.borrow_mut().replace(rx));
-                tx
-            },
+            live_waits: crate::engine::ports::event_wait::LiveWaitsHandle::new(
+                event_wait_service.clone(),
+            ),
+            remembered_requests: crate::engine::ports::event_wait::RememberedRequestsHandle::new(
+                event_wait_service.clone(),
+            ),
             cc_system_prompts: std::sync::Mutex::new(HashMap::new()),
             pending_app_spawn: std::sync::Mutex::new(HashMap::new()),
             accepted_messages: Default::default(),
             turn_start_gate: Default::default(),
             cc_startup_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
-            mcp_manager,
+            guard_service: std::sync::OnceLock::new(),
             pending_agent_permission: Arc::new(std::sync::Mutex::new(
                 agent_permission::PermissionState::default(),
             )),
@@ -1590,42 +1637,38 @@ impl LucidosEngine {
             pending_mcp_permission: Arc::new(std::sync::Mutex::new(
                 agent_permission::PermissionState::default(),
             )),
-            question_wait_registry: cc_question_wait::QuestionWaitRegistry::new(),
+            question_wait_registry: crate::engine::ports::event_wait::QuestionWaitHandle::new(
+                event_wait_service.clone(),
+            ),
             pending_apply_actors: pending_apply_actors::PendingApplyActors::default(),
-            apply_all_batches: Arc::new(tokio::sync::Mutex::new(
-                apply_all_batches::ApplyAllRegistry::default(),
-            )),
             apply_estimates: Arc::default(),
-            apply_all_drive_tx: {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                APPLY_ALL_DRIVE_RX.with(|cell| cell.borrow_mut().replace(rx));
-                tx
-            },
-            landing_lane_tx: {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                crate::engine::LANDING_LANE_RX.with(|cell| cell.borrow_mut().replace(rx));
-                tx
-            },
-            landing_setting_gate: tokio::sync::Mutex::new(()),
-            landing_lane_snapshot: std::sync::RwLock::default(),
+            machine_made_workspace: crate::core::workspace_origin::is_machine_made(
+                workspace_origin.as_deref(),
+            ),
             follow_main_nudge: tokio::sync::Notify::new(),
-            main_check_tx: {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                crate::engine::MAIN_CHECK_RX.with(|cell| cell.borrow_mut().replace(rx));
-                tx
-            },
-            main_check_snapshot: std::sync::RwLock::default(),
-            main_check_runner: Arc::default(),
-            standing_applies: Arc::new(crate::engine::standing_apply::ArmedThreads::default()),
+            landing_service: std::sync::OnceLock::new(),
             self_arc: std::sync::OnceLock::new(),
             trigger_configs,
             trigger_groups: Arc::default(),
             trigger_group_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             trigger_write_lock,
-            bash_background: crate::engine::bash_background::BackgroundBashRegistry::new(),
+            scheduler_service: std::sync::OnceLock::new(),
+            proxy_port: std::sync::OnceLock::new(),
+            tool_registry_port: std::sync::OnceLock::new(),
+            chat_port: std::sync::OnceLock::new(),
+            agent_loop_port: std::sync::OnceLock::new(),
+            agent_session_port: std::sync::OnceLock::new(),
+            bash_background: crate::engine::ports::event_wait::BackgroundBashHandle::new(
+                event_wait_service.clone(),
+            ),
             terminals: crate::engine::terminal::TerminalRegistry::new(),
-            thread_queue: thread_queue_manager,
-        })
+            thread_queue: crate::engine::ports::event_wait::ThreadQueueHandle::new(
+                event_wait_service.clone(),
+            ),
+            event_wait_service,
+        };
+        sublap("construction: providers & assembly");
+        Ok(engine)
     }
 
     fn load_cc_commands_cache(

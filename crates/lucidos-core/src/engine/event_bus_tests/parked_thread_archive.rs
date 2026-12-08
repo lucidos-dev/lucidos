@@ -31,6 +31,7 @@ async fn emit_question(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         event: ThreadEvent::UserQuestionAsked {
             tool_use_id: "tu-1".into(),
+            batch: None,
             cc_session_id: String::new(),
             question: "Which angle tonight?".into(),
             options: vec![],

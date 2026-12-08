@@ -1,5 +1,6 @@
 use super::*;
 use crate::runtime::agent_runtime::SessionContextBlock;
+use crate::runtime::agent_runtime::ToolCallStatus;
 use tokio::sync::oneshot;
 
 const NONCE: &str = "nonce-1";
@@ -420,7 +421,7 @@ fn a_run_streams_its_text_its_tools_and_its_usage_then_ends_in_a_result() {
         ))
         .as_slice(),
         [AgentEvent::ToolResult { output, status, id, .. }]
-            if output == "a.txt\n" && status == "completed" && id == "call-1"
+            if output == "a.txt\n" && status == &ToolCallStatus::Success && id == "call-1"
     ));
 
     record(&mut t, assistant_end("Finished.", "stop", None));
@@ -996,7 +997,7 @@ fn a_session_that_dies_mid_turn_closes_its_tools_and_answers_its_inputs() {
         [
             AgentEvent::ToolResult { status, id, .. },
             AgentEvent::Result { error: Some(error), turn_end: Some(facts), .. },
-        ] if status == "error" && id == "call-1" && error == "pi exited unexpectedly"
+        ] if status == &ToolCallStatus::Error && id == "call-1" && error == "pi exited unexpectedly"
             && facts.status == TurnEndStatus::Synthesized
     ));
     assert!(t.fail("again".to_string()).is_empty());

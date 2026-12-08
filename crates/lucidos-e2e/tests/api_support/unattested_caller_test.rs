@@ -2,7 +2,7 @@ use crate::support::{
     as_stamped_device, base_url, db_url, http_client, register_device, seed_chat_thread_summary,
     unattested_user_client, unique_marker, user_client, E2E_DEVICE_ID,
 };
-use lucidos_agents_api::api::actor::NOT_ATTESTED_AS_OWNER;
+use lucidos_engine::api_shared::actor::NOT_ATTESTED_AS_OWNER;
 use lucidos_engine::core::prefs;
 use serde_json::{json, Value};
 use uuid::Uuid;

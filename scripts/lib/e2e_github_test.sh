@@ -1674,11 +1674,11 @@ test_the_fake_installs_only_on_a_runner_and_never_over_a_claude() {
     rel="$(bash -c 'source "$1"; printf %s "$FAKE_CLAUDE_CODE_HOME_PATH"' _ "$shard")"
     fake="$(bash -c 'source "$1"; printf %s "$FAKE_CLAUDE_CODE"' _ "$shard")"
     rust="$SCRIPT_DIR/../../crates/lucidos-agent-claude-code/src/models.rs"
-    # The engine's first probe, the first home.join() in resolve_claude_binary.
-    if [ "$(sed -n '/fn resolve_claude_binary(/,/^}/p' "$rust" | grep -o 'home\.join("[^"]*")' | head -1)" = "home.join(\"$rel\")" ]; then
-        pass "the fake goes where resolve_claude_binary looks first"
+    # The engine's first external probe, the first home.join() in external_claude_binary.
+    if [ "$(sed -n '/fn external_claude_binary(/,/^}/p' "$rust" | grep -o 'home\.join("[^"]*")' | head -1)" = "home.join(\"$rel\")" ]; then
+        pass "the fake goes where external_claude_binary looks first"
     else
-        fail "FAKE_CLAUDE_CODE_HOME_PATH ($rel) is not resolve_claude_binary's first probe"
+        fail "FAKE_CLAUDE_CODE_HOME_PATH ($rel) is not external_claude_binary's first probe"
     fi
     target="$home/$rel"
     mkdir -p "$home"

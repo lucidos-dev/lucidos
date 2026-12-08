@@ -1,7 +1,14 @@
-import { deriveChanges, dropReemits, mergeEvidence, USER_WAITS } from './stage-rules.mjs';
+import { deriveChanges, dropReemits, mergeEvidence, unionLength, USER_WAITS } from './stage-rules.mjs';
 import { LUCIDOS_STAGE_MAP } from './lucidos-stage-map.mjs';
 
 export const TOO_FEW_BELOW = 5;
+export const ENGINE_BUILD_LABEL = 'engine build';
+export const FRESH_ENGINE_BUILD_LABEL = `fresh ${ENGINE_BUILD_LABEL}`;
+const ENGINE_BUILD_LEASE_LABEL = new RegExp(`^${ENGINE_BUILD_LABEL} \\([\\w-]+\\)$`);
+
+export function isEngineBuildLeaseLabel(label) {
+  return ENGINE_BUILD_LEASE_LABEL.test(label);
+}
 
 export const SCOREBOARD_EVIDENCE = mergeEvidence(LUCIDOS_STAGE_MAP.evidence, {
   ChangeProposed: ['files'],
@@ -9,7 +16,8 @@ export const SCOREBOARD_EVIDENCE = mergeEvidence(LUCIDOS_STAGE_MAP.evidence, {
   HandoffCheckpointReached: ['name', 'progress'],
   CodingAgentSettingsChanged: ['coding_agent', 'model', 'reasoning_effort'],
   MessageReceived: ['mode'],
-  BuildSlotReleased: ['label', 'wait_ms', 'hold_ms', 'outcome'],
+  BuildSlotReleased: ['label', 'wait_ms', 'hold_ms', 'outcome', 'request_id', 'class'],
+  BuildSlotStepCompleted: ['label', 'request_id', 'duration_ms', 'outcome'],
   MainCheckFailed: [],
 });
 
@@ -56,12 +64,17 @@ export function buildScoreboard(events, { observedAt, days, crates = null }) {
     stages: stageTimes(rows),
     classes: classTable(rows),
     unit_costs: {
+      ready_to_land_breakdown: readyToLandBreakdown(rows),
       rounds_per_change: summarize(landedCode.map((r) => r.rounds.length)),
       changes_without_rounds: landedCode.filter((r) => r.rounds.length === 0).length,
       failed_phases: countBy(rows.flatMap((r) => r.rounds.filter((x) => x.verdict === 'fail').map((x) => x.failed_phase || 'unnamed'))),
       round_seconds: roundSecondsSummary(rows),
       build_slot: slotHolds(distinct.filter((e) => e.type === 'BuildSlotReleased' && after(e))),
       engine_builds: engineBuilds(distinct.filter((e) => e.type === 'EngineBuildCompleted' && after(e))),
+      engine_build_breakdown: {
+        builds: engineBuildBreakdown(distinct, { since, now }),
+        changes: engineChangeBreakdown(inWindow, distinct, { now }),
+      },
       frontend_refresh: summarize(rows.filter((r) => r.scope === 'frontend' && r.change.liveAt != null).map((r) => r.change.liveAt - r.change.landedAt)),
     },
     rework: {
@@ -103,6 +116,69 @@ function stageTimes(rows) {
   }
   const order = LUCIDOS_STAGE_MAP.stages.map((s) => s.name).filter((s) => stages[s]);
   return Object.fromEntries(order.map((s) => [s, { visits: summarize(stages[s].durations), unknown: stages[s].unknown, open: stages[s].open }]));
+}
+
+export function readyToLandBreakdown(rows) {
+  const records = [];
+  const coverage = {
+    visits: 0, closed: 0, changes: 0, repeat_visits: 0, changes_with_repeats: 0,
+    with_apply_wait: 0, standing_apply_at_entry: 0, no_apply_wait_other: 0,
+    open: 0, unknown: 0, missing: {}, clipped: 0,
+  };
+  for (const { change } of rows) {
+    const visits = change.visits.filter((v) => v.stage === 'ready-to-land');
+    if (!visits.length) continue;
+    const waits = change.conditions.filter((c) => c.kind === 'apply' && c.end != null);
+    let closed = 0;
+    for (const [index, visit] of visits.entries()) {
+      const { start, end, armedAtEntry = false } = visit;
+      const state = visit.endUnknown ? 'unknown' : visit.censored ? 'open' : end == null ? 'missing' : 'closed';
+      let visitMs = null;
+      let applyMs = null;
+      if (state === 'missing') coverage.missing[change.end] = (coverage.missing[change.end] ?? 0) + 1;
+      else coverage[state]++;
+      if (state === 'closed') {
+        closed++;
+        visitMs = end - start;
+        const intervals = [];
+        for (const wait of waits) {
+          const from = Math.max(start, wait.start);
+          const to = Math.min(end, wait.end);
+          if (to <= from) continue;
+          if (from !== wait.start || to !== wait.end) coverage.clipped++;
+          intervals.push([from, to]);
+        }
+        applyMs = unionLength(intervals);
+        if (applyMs > 0) coverage.with_apply_wait++;
+        if (armedAtEntry) coverage.standing_apply_at_entry++;
+        else if (applyMs === 0) coverage.no_apply_wait_other++;
+      }
+      records.push({
+        thread: change.thread, change_id: change.changeId, index, start, end,
+        visit_ms: visitMs, apply_wait_ms: applyMs, rest_ms: visitMs == null ? null : visitMs - applyMs,
+        standing_apply_at_entry: armedAtEntry, state,
+      });
+    }
+    if (closed > 0) coverage.changes++;
+    if (closed > 1) {
+      coverage.repeat_visits += closed - 1;
+      coverage.changes_with_repeats++;
+    }
+  }
+  coverage.visits = records.length;
+  const closedVisits = records.filter((v) => v.state === 'closed');
+  const parts = {
+    visit: summarize(closedVisits.map((v) => v.visit_ms)),
+    apply_wait: summarize(closedVisits.map((v) => v.apply_wait_ms)),
+    rest: summarize(closedVisits.map((v) => v.rest_ms)),
+    apply_wait_when_recorded: summarize(closedVisits.filter((v) => v.apply_wait_ms > 0).map((v) => v.apply_wait_ms)),
+  };
+  const longest = parts.visit.tooFew ? [] : closedVisits.filter((v) => v.visit_ms >= parts.visit.p90);
+  return {
+    coverage, parts,
+    longest: { visits: longest.length, apply_majority: longest.filter((v) => v.apply_wait_ms > v.rest_ms).length },
+    records,
+  };
 }
 
 function changeRow(change, { threads, crates }) {
@@ -185,6 +261,138 @@ function engineBuilds(builds) {
   const byOutcome = {};
   for (const { data } of builds) (byOutcome[data.outcome || 'unknown'] ||= []).push(data.duration_ms);
   return Object.fromEntries(Object.keys(byOutcome).sort().map((o) => [o, summarize(byOutcome[o])]));
+}
+
+const BUILD_PARTS = ['duration', 'slot_wait', 'hold', 'compile', 'in_slot_rest', 'retry', 'outside_slot'];
+const SKIPPED_LOCKED = 'skipped-locked';
+
+export function engineBuildBreakdown(events, { since, now }) {
+  const windows = [];
+  const releases = [];
+  const steps = new Map();
+  let skipped_locked = 0;
+  for (const event of events) {
+    const { type, data } = event;
+    const end = Date.parse(event.at);
+    if (!(end <= now)) continue;
+    if (type === 'EngineBuildCompleted') {
+      if (data.outcome === SKIPPED_LOCKED) skipped_locked += Number(end >= since);
+      else windows.push(buildWindow(event));
+    } else if (type === 'BuildSlotReleased' && isEngineBuildLeaseLabel(data.label)) {
+      releases.push(event);
+    } else if (type === 'BuildSlotStepCompleted' && data.request_id != null &&
+      (data.label === ENGINE_BUILD_LABEL || data.label === FRESH_ENGINE_BUILD_LABEL || isEngineBuildLeaseLabel(data.label))) {
+      if (!steps.has(data.request_id)) steps.set(data.request_id, []);
+      steps.get(data.request_id).push(data.duration_ms);
+    }
+  }
+  const leaseClaims = new Map();
+  const buildRequests = new Map();
+  for (const build of windows) {
+    if (build.start == null) continue;
+    const matched = containedSlotRequests(releases, build.start, build.end).sort((a, b) => a.start - b.start);
+    buildRequests.set(build, matched);
+    for (const r of matched) leaseClaims.set(r.event, (leaseClaims.get(r.event) ?? 0) + 1);
+  }
+  const groups = new Map();
+  for (const build of windows) {
+    if (build.end < since) continue;
+    const outcome = build.event.data.outcome || 'unknown';
+    if (!groups.has(outcome)) groups.set(outcome, []);
+    groups.get(outcome).push(measureBuild(build, windows, buildRequests.get(build) ?? [], leaseClaims, steps));
+  }
+  const by_outcome = Object.fromEntries([...groups.keys()].sort().map((outcome) => {
+    const samples = groups.get(outcome);
+    return [outcome, {
+      coverage: {
+        total: samples.length,
+        joined: samples.filter((s) => s.reason == null).length,
+        missing: countBy(samples.flatMap((s) => s.reason == null ? [] : [s.reason])),
+        attempts: countBy(samples.flatMap((s) => s.attempts == null ? [] : [s.attempts])),
+      },
+      parts: Object.fromEntries(BUILD_PARTS.map((part) => [part, summarize(samples.map((s) => s[part]))])),
+    }];
+  }));
+  return { by_outcome, skipped_locked };
+}
+
+function buildWindow(event) {
+  const end = Date.parse(event.at);
+  const duration = nonNegativeMs(event.data.duration_ms) ? event.data.duration_ms : null;
+  return { event, end, duration, start: Number.isFinite(end) && duration != null ? end - duration : null };
+}
+
+function nonNegativeMs(value) {
+  return Number.isFinite(value) && value >= 0;
+}
+
+function measureBuild(build, windows, requests, leaseClaims, steps) {
+  const { start, end, duration } = build;
+  const unknown = { duration, slot_wait: null, hold: null, compile: null, in_slot_rest: null, retry: null, outside_slot: null, attempts: null };
+  if (start == null) return { ...unknown, reason: 'no-build-duration' };
+  if (windows.some((w) => w !== build && w.start != null && Math.max(start, w.start) < Math.min(end, w.end))) {
+    return { ...unknown, reason: 'ambiguous' };
+  }
+  const first = requests[0];
+  if (!first) return { ...unknown, reason: 'no-lease' };
+  const retry = requests.at(-1).end - first.end;
+  const { wait_ms: slot_wait, hold_ms: hold, request_id } = first.data;
+  const outside_slot = duration - slot_wait - hold - retry;
+  if (overlappingRequests(requests) || requests.some((r) => leaseClaims.get(r.event) > 1) || outside_slot < 0) {
+    return { ...unknown, reason: 'ambiguous' };
+  }
+  const durations = steps.get(request_id);
+  const cargo = durations?.every(nonNegativeMs) ? durations.reduce((sum, ms) => sum + ms, 0) : null;
+  const compile = cargo != null && cargo <= hold ? cargo : null;
+  return {
+    duration, slot_wait, hold, compile, retry, outside_slot, attempts: requests.length,
+    in_slot_rest: compile == null ? null : hold - compile,
+    reason: compile == null ? 'no-step' : null,
+  };
+}
+
+const CHANGE_BUILD_PARTS = ['queue', 'behind_build', 'start_delay', 'build_time'];
+
+export function engineChangeBreakdown(changes, events, { now }) {
+  const windows = events.filter((e) => e.type === 'EngineBuildCompleted' && e.thread == null && e.data.outcome !== SKIPPED_LOCKED)
+    .map(buildWindow).filter((w) => w.start != null && w.end <= now);
+  const records = changes.filter((c) => c.engineBuild != null && c.landedAt <= now).map((c) => measureChangeBuild(c, windows));
+  const covered = records.filter((r) => r.reason == null);
+  const sharing = countBy(covered.map((r) => r.build_seq));
+  for (const r of covered) r.sharing = sharing[r.build_seq];
+  const shared = covered.filter((r) => r.sharing > 1).length;
+  return {
+    coverage: {
+      total: records.length, covered: covered.length,
+      missing: countBy(records.filter((r) => r.reason != null).map((r) => r.reason)),
+      sole: covered.length - shared, shared, timing: countBy(covered.map((r) => r.timing)),
+    },
+    parts: Object.fromEntries(CHANGE_BUILD_PARTS.map((part) => [part, summarize(covered.map((r) => r[part]))])),
+    records,
+  };
+}
+
+function measureChangeBuild(change, windows) {
+  const { build, reason } = change.engineBuild;
+  const { landedAt, changeId: change_id, thread } = change;
+  const identity = { thread, change_id };
+  const window = build == null ? null : buildWindow(build);
+  if (window?.start == null || !(window.end >= landedAt)) {
+    return {
+      ...identity, build_seq: null, sharing: null, timing: null,
+      queue: null, behind_build: null, start_delay: null, build_time: null,
+      reason: build == null ? (reason ?? 'no-covering-build') : (window.start == null ? 'no-build-duration' : 'invalid-build-window'),
+    };
+  }
+  const { start, end } = window;
+  const queue = Math.max(0, start - landedAt);
+  const behind_build = queue === 0 ? 0 : unionLength(windows.filter((w) => w.event.seq < build.seq)
+    .map((w) => [Math.max(landedAt, w.start), Math.min(start, w.end)]));
+  return {
+    ...identity, build_seq: build.seq, sharing: null, reason: null,
+    timing: start < landedAt ? 'joined-in-flight' : 'started-after-landing',
+    queue, behind_build, start_delay: queue - behind_build, build_time: end - Math.max(start, landedAt),
+  };
 }
 
 function threadContext(events) {
@@ -307,25 +515,34 @@ function classTable(rows) {
   );
 }
 
+function containedSlotRequests(releases, startMs, endMs) {
+  const requests = [];
+  for (const event of releases) {
+    const { at, data } = event;
+    if (![data.wait_ms, data.hold_ms].every(nonNegativeMs)) continue;
+    const end = Date.parse(at);
+    const waitEnd = end - data.hold_ms;
+    const start = waitEnd - data.wait_ms;
+    if (start >= startMs - 1000 && end <= endMs + 2000) requests.push({ event, start, waitEnd, end, data });
+  }
+  return requests;
+}
+
 function joinedSlotRequests(step, labels, releases) {
   if (!labels?.length) return null;
+  const candidates = containedSlotRequests(releases, step.start * 1000, step.end * 1000);
   const requests = [];
   for (const label of labels) {
-    const candidates = [];
-    for (const { at, data } of releases) {
-      if (data.label !== label || ![data.wait_ms, data.hold_ms].every((ms) => Number.isFinite(ms) && ms >= 0)) continue;
-      const end = Date.parse(at);
-      const waitEnd = end - data.hold_ms;
-      const start = waitEnd - data.wait_ms;
-      if (start >= (step.start - 1) * 1000 && end <= (step.end + 2) * 1000) {
-        candidates.push({ start, waitEnd, end });
-      }
-    }
-    if (candidates.length !== 1) return null;
-    requests.push(candidates[0]);
+    const matching = candidates.filter((r) => r.data.label === label);
+    if (matching.length !== 1) return null;
+    requests.push(matching[0]);
   }
   requests.sort((a, b) => a.start - b.start);
-  return requests.some((r, i) => i > 0 && r.start < requests[i - 1].end) ? null : requests;
+  return overlappingRequests(requests) ? null : requests;
+}
+
+function overlappingRequests(requests) {
+  return requests.some((r, i) => i > 0 && r.start < requests[i - 1].end);
 }
 
 export function laneWaitBreakdown(round, target, { cargo, slotLabels = new Map(), releases = [] }) {

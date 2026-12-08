@@ -58,16 +58,52 @@ function resolveLastPendingStep(
   }
 }
 
-function toolResultOutcome(event: StoredEvent): StepOutcome {
-  return (event as { success?: boolean }).success === false ? 'error' : 'success';
+type ToolResultEvent = Extract<StoredEvent, { type: 'ToolResult' | 'CodingAgentToolResult' }>;
+
+function isStepRow<T extends Step | ResponseEvent>(row: T): row is T & Step {
+  return !('type' in row) || row.type === 'step';
 }
 
-function answeredBy(
-  event: StoredEvent,
-  legacy: (s: StepLike) => boolean,
-): (s: StepLike) => boolean {
-  const callId = (event as { tool_called_event_id?: string }).tool_called_event_id;
-  return callId ? s => s.call_event_id === callId && legacy(s) : legacy;
+function settleToolStep<T extends Step | ResponseEvent>(rows: T[], result: ToolResultEvent): (T & Step) | undefined {
+  const chat = result.type === 'ToolResult';
+  const callId = chat ? result.tool_called_event_id : toolUseIdOf(result);
+  const channel = chat ? 'chat' : 'coding_agent';
+  const outcome = result.outcome ?? (result.success === false ? 'error' : 'success');
+  const routineFailure = outcome === 'error' && result.failure_kind === 'routine';
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (!isStepRow(row) || row.tool_channel !== channel) continue;
+    if (callId) {
+      if ((chat ? row.call_event_id : row.tool_use_id) !== callId) continue;
+    } else if (row.outcome !== 'pending' || (result.name && row.tool_name !== result.name)) {
+      continue;
+    }
+    if (isLiveStep(row)) row.outcome = routineFailure ? 'success' : outcome;
+    row.detail = routineFailure ? undefined : result.summary;
+
+    const retryOf = chat ? result.retry_of_tool_called_event_id : undefined;
+    if (callId && retryOf && row.outcome === outcome && outcome !== 'error') {
+      foldRecoveredLookup(rows, i, row, retryOf);
+    }
+    return row;
+  }
+}
+
+function foldRecoveredLookup<T extends Step | ResponseEvent>(rows: T[], index: number, retry: Step, retryOf: string): void {
+  for (let i = index - 1; i >= 0; i--) {
+    const failed = rows[i];
+    if (!isStepRow(failed) || !failed.tool_channel) continue;
+    // INVARIANT: The engine proved identity from unstripped args. Only fold the
+    // preceding call in this exchange, never a match inferred from its label.
+    if (failed.call_event_id !== retryOf || failed.outcome !== 'error' || failed.tool_channel !== 'chat') return;
+    const retryNote = retry.outcome === 'empty' ? 'retry returned no results'
+      : retry.outcome === 'partial' ? (retry.detail ? `retry: ${retry.detail}` : 'retry returned partial results')
+        : 'retry succeeded';
+    retry.detail = `${failed.detail ?? 'First attempt failed'}; ${retryNote}`;
+    retry.outcome = 'partial';
+    rows.splice(i, 1);
+    return;
+  }
 }
 
 function resolvePendingSteps(
@@ -81,10 +117,6 @@ function resolvePendingSteps(
 }
 
 const isLiveStep = (s: StepLike) => s.outcome === 'pending' || s.outcome === 'blocked';
-
-function settleMatchedCallStep(step: StepLike): void {
-  if (step.outcome === 'pending' || step.outcome === 'blocked') step.outcome = 'success';
-}
 
 function needsLiveThinkingRow(opts: {
   exchange: Exchange;
@@ -101,7 +133,6 @@ function needsLiveThinkingRow(opts: {
 }
 
 export const isThinking = (s: StepLike) => s.description === 'Thinking';
-const isNotThinking = (s: StepLike) => !isThinking(s);
 
 export function memoryRecalledLabel(results: number): string {
   if (results <= 0) return 'No memories recalled';
@@ -256,11 +287,10 @@ export function exchangeSteps(exchange: Exchange, isLast = true, threadIdle = fa
   const steps: Step[] = [];
   let terminal: TerminalKind = null;
   let legacyAcc: LegacyContextEvents = {};
-  let lastThinkingIdx = -1;
+  let lastThinking: Step | undefined;
   const callCaptures = new Map<string, ContextCapture>();
   const refreshLegacySnapshot = () => {
-    if (lastThinkingIdx < 0) return;
-    steps[lastThinkingIdx].contextCapture = synthesizeContextCapture(legacyAcc);
+    if (lastThinking) lastThinking.contextCapture = synthesizeContextCapture(legacyAcc);
   };
   for (const { seq, event } of exchange.steps) {
     switch (event.type) {
@@ -287,14 +317,14 @@ export function exchangeSteps(exchange: Exchange, isLast = true, threadIdle = fa
         resolveLastPendingStep(steps, isThinking);
         const ctx = event as { context_tokens?: number; context_messages?: number; trimmed?: boolean; text?: string };
         legacyAcc = { thinking: ctx };
-        steps.push({
+        lastThinking = {
           description: 'Thinking',
           outcome: 'pending',
           context_tokens: ctx.context_tokens,
           context_messages: ctx.context_messages,
           trimmed: ctx.trimmed,
-        });
-        lastThinkingIdx = steps.length - 1;
+        };
+        steps.push(lastThinking);
         if (ctx.context_tokens != null || ctx.context_messages != null) {
           refreshLegacySnapshot();
         }
@@ -345,17 +375,18 @@ export function exchangeSteps(exchange: Exchange, isLast = true, threadIdle = fa
         }
         break;
       case 'ToolCalled': {
-        const e = event as { name: string; args: unknown; description?: string };
         const naming = {
-          description: e.description || describeEngineTool(e.name, e.args),
+          description: event.description || describeEngineTool(event.name, event.args),
           outcome: callOutcome(exchange, seq),
-          ...(event._eventId ? { call_event_id: event._eventId } : {}),
+          tool_name: event.name,
+          tool_channel: 'chat' as const,
+          call_event_id: event._eventId,
         };
-        if (!nameThinkingRow(steps, naming)) steps.push({ ...naming });
+        if (!nameThinkingRow(steps, naming)) steps.push(naming);
         break;
       }
-      case 'ToolResult':
-        resolveLastPendingStep(steps, answeredBy(event, isNotThinking), toolResultOutcome(event));
+      case 'ToolResult': case 'CodingAgentToolResult':
+        settleToolStep(steps, event);
         break;
       case 'CodingAgentPromptSent':
         if (!steps.some(s => s.outcome === 'pending' && isThinking(s))) {
@@ -368,28 +399,16 @@ export function exchangeSteps(exchange: Exchange, isLast = true, threadIdle = fa
         const apiCall = apiCallIdOf(event);
         const naming = {
           description: (e.description && e.description !== e.name) ? e.description : describeCCTool(e.name, e.args),
+          tool_name: e.name,
+          tool_channel: 'coding_agent' as const,
+          call_event_id: event._eventId,
           tool_use_id: toolUseIdOf(event),
           ...(parent ? { parent_tool_use_id: parent } : {}),
           ...(apiCall ? { api_call_id: apiCall } : {}),
           outcome: callOutcome(exchange, seq),
         };
-        if (parent || !nameThinkingRow(steps, naming)) steps.push({ ...naming });
+        if (parent || !nameThinkingRow(steps, naming)) steps.push(naming);
         terminal = null;
-        break;
-      }
-      case 'CodingAgentToolResult': {
-        const id = toolUseIdOf(event);
-        let resolved = false;
-        if (id) {
-          for (const step of steps) {
-            if (step.tool_use_id === id) {
-              settleMatchedCallStep(step);
-              resolved = true;
-              break;
-            }
-          }
-        }
-        if (!resolved) resolveLastPendingStep(steps, isNotThinking);
         break;
       }
       case 'ResponseGenerated': case 'CodingAgentIdled':
@@ -447,16 +466,6 @@ function lastStepIndex(events: ResponseEvent[], pred?: (s: StepLike) => boolean)
 
 function lastPendingStepIndex(events: ResponseEvent[], pred?: (s: StepLike) => boolean): number {
   return lastStepIndex(events, s => s.outcome === 'pending' && (!pred || pred(s)));
-}
-
-function lastDeniedStepAwaitingResult(
-  events: ResponseEvent[],
-  answers: (s: StepLike) => boolean,
-): Extract<ResponseEvent, { type: 'step' }> | null {
-  const idx = lastStepIndex(events, s => s.outcome === 'denied' && answers(s));
-  const step = idx >= 0 ? events[idx] : undefined;
-  if (!step || step.type !== 'step' || step.result !== undefined) return null;
-  return step;
 }
 
 function resolveLastPendingResponseStep(
@@ -645,25 +654,24 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
           created,
           seq,
           ...(event._eventId ? { call_event_id: event._eventId } : {}),
-          ...(e.args_stripped ? { args_stripped: true, tool_channel: 'chat' as const } : {}),
+          args_stripped: e.args_stripped,
+          tool_channel: 'chat' as const,
         };
         if (!nameThinkingStep(events, naming)) pushStep({ type: 'step', ...naming });
         break;
       }
-      case 'ToolResult': {
-        const toolResult = event as { name?: string; result?: string; images?: string[]; result_stripped?: boolean };
-        const answers = answeredBy(event, toolResult.name === AWAIT_EVENT_TOOL ? isAwaitEventStep : isNotThinking);
-        const resolved = resolveLastPendingResponseStep(events, answers, toolResultOutcome(event))
-          ?? lastDeniedStepAwaitingResult(events, answers);
+      case 'ToolResult': case 'CodingAgentToolResult': {
+        const row = settleToolStep(events, event);
+        const resolved = row?.type === 'step' ? row : undefined;
         if (resolved) {
-          if (toolResult.result !== undefined) resolved.result = toolResult.result;
-          if (event._eventId) resolved.result_event_id = event._eventId;
-          if (toolResult.result_stripped) resolved.result_stripped = true;
+          resolved.result = event.result;
+          resolved.result_event_id = event._eventId;
+          resolved.result_stripped = event.result_stripped;
         }
-        if (toolResult.images?.length) {
+        if (event.type === 'ToolResult' && event.images?.length) {
           const prompt = resolved?.tool_name === 'generate_image' ? resolved.full : undefined;
-          for (const b64 of toolResult.images) {
-            events.push({ type: 'image', base64: b64, mime_type: 'image/jpeg', ...(prompt ? { prompt } : {}) });
+          for (const b64 of event.images) {
+            events.push({ type: 'image', seq, base64: b64, mime_type: 'image/jpeg', ...(prompt ? { prompt } : {}) });
           }
         }
         break;
@@ -706,35 +714,11 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
           created,
           seq,
           ...(event._eventId ? { call_event_id: event._eventId } : {}),
-          ...(e.args_stripped ? { args_stripped: true, tool_channel: 'coding_agent' as const } : {}),
+          args_stripped: e.args_stripped,
+          tool_channel: 'coding_agent' as const,
         };
         if (parent || !nameThinkingStep(events, naming)) pushStep({ type: 'step', ...naming });
         terminal = null;
-        break;
-      }
-      case 'CodingAgentToolResult': {
-        const id = toolUseIdOf(event);
-        const cc = event as { result?: string; result_stripped?: boolean };
-        const land = (step: Extract<ResponseEvent, { type: 'step' }>) => {
-          if (cc.result !== undefined) step.result = cc.result;
-          if (event._eventId) step.result_event_id = event._eventId;
-          if (cc.result_stripped) step.result_stripped = true;
-        };
-        let resolved = false;
-        if (id) {
-          for (const e of events) {
-            if (e.type === 'step' && e.tool_use_id === id) {
-              settleMatchedCallStep(e);
-              land(e);
-              resolved = true;
-              break;
-            }
-          }
-        }
-        if (!resolved) {
-          const fallback = resolveLastPendingResponseStep(events, isNotThinking);
-          if (fallback) land(fallback);
-        }
         break;
       }
       case 'CodingAgentThoughtStreamed': {
@@ -1022,6 +1006,8 @@ export function stepStatus(outcome: StepOutcome): { label: string; className: St
   switch (outcome) {
     case 'pending': return { label: 'In progress', className: 'pending' };
     case 'success': return { label: 'Completed', className: 'success' };
+    case 'empty': return { label: 'No results', className: 'empty' };
+    case 'partial': return { label: 'Partial result', className: 'partial' };
     case 'error': return { label: 'Failed', className: 'error' };
     case 'unfinished': return { label: 'Did not finish', className: 'unfinished' };
     case 'blocked': return { label: 'Needs approval', className: 'blocked' };

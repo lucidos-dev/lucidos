@@ -132,6 +132,7 @@ const NOT_SECRETS: &[(&str, &str)] = &[
     ("email_accounts", "oauth_account_id"),
     ("mcp_servers", "env_credentials"),
     ("oauth_accounts", "token_expiry"),
+    ("raw_credential_grants", "oauth_provider"),
     ("webhooks", "token_hash"),
 ];
 

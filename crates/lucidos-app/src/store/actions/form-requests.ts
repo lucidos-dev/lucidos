@@ -1,8 +1,9 @@
-import { activeInlineForm, panelOverlay, showToast } from '../store';
+import { activeInlineForm, panelOverlay, removeToast, showToast } from '../store';
+import { rerunWhenPageShows } from '../deviceDatabase';
 import type { FormRequestEvent, FormRequestOutcome } from '../thread-events/thread-event-types';
 import type { MessageOrigin } from '../../generated/thread-event-wire';
 import { listPendingFormRequests, listResolvedFormRequests } from '../../api/client/settings';
-import { errorDetail } from '../../utils/errorDetail';
+import { errorDetail, isAbortError } from '../../utils/errorDetail';
 import { openCredentialRequest } from './credentials';
 import { openPluginInstallRequest } from './plugin-install';
 import { openPluginUninstallRequest } from './plugin-uninstall';
@@ -74,11 +75,21 @@ function requestIsForThisDevice(event: FormRequestEvent): boolean {
   return isForThisDevice(event.actor);
 }
 
+const FORM_RECONCILIATION_TOAST_KEY = 'interactive-form-reconciliation';
+
 export async function syncPendingFormRequests(): Promise<void> {
-  try { await synchronizeInteractiveForms(syncPendingFormRequestsPass); }
-  catch (error) {
+  try {
+    try {
+      await synchronizeInteractiveForms(syncPendingFormRequestsPass);
+    } catch (error) {
+      if (!isAbortError(error)) throw error;
+      await synchronizeInteractiveForms(syncPendingFormRequestsPass);
+    }
+    removeToast(FORM_RECONCILIATION_TOAST_KEY);
+  } catch (error) {
+    if (rerunWhenPageShows(error, () => { void syncPendingFormRequests(); })) return;
     showToast(`Could not reconcile interactive forms: ${errorDetail(error)}`, 'error', {
-      key: 'interactive-form-reconciliation', action: { label: 'Retry', onClick: () => { void syncPendingFormRequests(); } },
+      key: FORM_RECONCILIATION_TOAST_KEY, action: { label: 'Retry', onClick: () => { void syncPendingFormRequests(); } },
     });
   }
 }

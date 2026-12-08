@@ -441,8 +441,8 @@
           (src/utils/bootSplash.test.ts and proxy.rs), so dropping one fails a
           test rather than silently unstyling the gateway splash.
         • Every length here is in FIXED px, never rem. This document's <html>
-          font-size is var(--user-ui-scale) (base.css, 112.5% by default on
-          mobile.css) and the gateway's is the browser default, so one rem value
+          font-size is var(--user-ui-scale) (base.css, the user's UI scale)
+          and the gateway's is the browser default, so one rem value
           paints at two different sizes: at 137.5% scale a 15rem mark was 330px
           here and 240px there, and it visibly grew when this document took over.
     -->
@@ -584,8 +584,13 @@
          there is no reveal to wait out. A notification tap shows its own
          status from the first frame. A refresh waits for the delayed boot
          status. */
+      :root[data-boot-splash-quiet],
       :root[data-boot-splash-quiet] .boot-splash::before {
         background: var(--bg-primary, #07172e);
+      }
+      :root[data-theme-mode="light"][data-boot-splash-quiet],
+      :root[data-theme-mode="light"][data-boot-splash-quiet] .boot-splash::before {
+        background: var(--bg-primary, #ffffff);
       }
       :root[data-boot-splash-quiet] .boot-splash-mark { display: none; }
       /* No mark to hang from, so the status takes the centre itself. */
@@ -950,7 +955,8 @@
         if (splash) {
           var status = splash.querySelector('.boot-splash-status');
           if (status && d.hasAttribute('data-boot-notification')) {
-            status.textContent = 'Opening notification';
+            var notificationStatusText = 'Opening notification';
+            status.textContent = notificationStatusText;
             status.classList.add('notification-progress-status');
           } else if (status) {
             status.textContent = '';

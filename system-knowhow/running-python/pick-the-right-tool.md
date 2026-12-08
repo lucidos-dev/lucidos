@@ -191,6 +191,10 @@ The success test is **`exit_code == 0`**, nothing weaker:
 engine runs commands under `bash -o pipefail`, so `pytest … | tee run.log`
 reports pytest's status, not `tee`'s `0`. You do NOT need a sidecar file for
 the exit code: `exit_code` is trustworthy on its own.
+A foreground `run_bash` call with a non-zero exit records a failed tool result,
+even when stdout contains data. Ordinary non-zero exits record
+`failure_kind: "routine"` while keeping `[tool_outcome: error]` for the model;
+timeouts and folder-sandbox refusals record `failure_kind: "actionable"`.
 
 `pipefail` reports the **rightmost failing** stage, and `0` only when every
 stage succeeded. So `sh -c 'exit 42' | sh -c 'exit 7'` reports `7`, not `42`.
@@ -257,7 +261,9 @@ While the command guard is on, which is the default, every `run_bash` / `run_bas
   Such a command **pauses and shows the user a permission card**, and the thread waits like `ask_user_question`. If the user allows, the command runs. If they deny (or pick "Allow for this thread" / "Always allow" for similar commands), a tool result tells you the outcome. A denied command was NOT run. Don't retry it: explain what you intended, or choose a side-effect-free alternative.
 - **In-workspace deletion/overwrite → runs, with a one-click Undo.** Destroying files *inside* the workspace (`rm -rf data/tmp`, clobbering `data/artifacts/x`) is recoverable, so the guard doesn't prompt. It snapshots the workspace, runs the command, and leaves a one-click **Undo** on the command's card. You need do nothing. Undo removes files the command created and restores files it deleted or overwrote. It keeps any file edited since the command ran.
 
-A trigger's irreversible command runs when the trigger's program grant covers it. Otherwise an intent run pauses on a permission request in its own thread, and a notification links it. Allow once or Always allow carries the run on, and Don't allow ends it. A script run fails instead, and its request offers to grant the program and run again.
+A trigger's irreversible command runs when the trigger's program grant covers it. If the guard can offer a covering grant, an intent run pauses on a permission request in its own thread. A notification links it. Allow once or Always allow carries the run on, and Don't allow ends it. A script run fails instead, and its request offers to grant the program and run again.
+
+A Bash program grant can cover a command that starts with a proven move into the workspace, such as `cd data`. The guard checks the tool's launch environment and the directory on disk. An unproven move or a command that needs several grants may fail without a card. Read the refusal before telling the owner what happened.
 
 On either card, Always deny ends the run and saves a *trigger deny*. Later runs that need the program then end at once, with no card. The upgrade review asks the owner to allow scopes from recorded runs. See `system-knowhow/triggers/grouping-triggers.md` § Program grants.
 
@@ -281,5 +287,7 @@ A workspace can turn the guard off. Its other checks then stop, but the catastro
 
 A gated command on a trigger fails the run. The failure text ends with a `Decision trace:` line. It names the deciding layer, the static evidence and the judge's distribution, and never the command text.
 
-**With the judge turned off, the static pass decides alone, and it asks more often.** A command it cannot see through asks the user, and on a trigger it needs the `other` grant. That covers a command substitution (`$(…)`), a path-qualified head (`data/bin/tool`) and a code-injecting `VAR=` preamble. It also covers Python that installs packages, shells out, or uses a network or mail library. A head it simply does not know (`cargo build`) still runs. An in-workspace deletion keeps the Undo lane, unless the same command holds one of those shapes.
+**With the judge off, the static pass decides alone.** In chat it asks about shapes it cannot prove safe, such as command substitutions, path-qualified heads, and preambles that can inject code. It also asks about Python that installs packages, shells out, or uses a network or mail library.
+
+An unknown head such as `cargo build` can still run. An in-workspace deletion keeps the Undo lane unless the same command holds one of those ambiguous shapes.
 

@@ -424,7 +424,13 @@ fn system_changes_updated_matches_server_event_shape() {
     );
     assert_eq!(
         json["data"]["landing_lane"],
-        serde_json::json!({ "open_batch": null, "waiting": [], "gathering": false, "setting": "here" })
+        serde_json::json!({
+            "open_batch": null,
+            "waiting": [],
+            "gathering": false,
+            "setting": "here",
+            "lander_eligible": false,
+        })
     );
     assert_eq!(
         json["data"]["main_check"],
@@ -978,6 +984,10 @@ fn live_event_json(event: ThreadEvent) -> serde_json::Value {
 #[test]
 fn a_live_coding_agent_result_leaves_its_text_for_the_modal_to_fetch() {
     let event = live_event_json(ThreadEvent::CodingAgentToolResult {
+        success: false,
+        outcome: Some(crate::engine::thread_events::ToolResultOutcome::Error),
+        failure_kind: Some(crate::engine::thread_events::ToolFailureKind::Routine),
+        summary: Some("Command exited with code 1".into()),
         name: "Bash".into(),
         result: "test output\n".repeat(1_000),
         coding_agent: crate::engine::thread_events::CodingAgent::ClaudeCode,
@@ -992,19 +1002,32 @@ fn a_live_coding_agent_result_leaves_its_text_for_the_modal_to_fetch() {
     assert_eq!(event["name"], "Bash");
     assert_eq!(event["tool_use_id"], "toolu_1");
     assert_eq!(event["type"], "CodingAgentToolResult");
+    assert_eq!(event["success"], false);
+    assert_eq!(event["outcome"], "error");
+    assert_eq!(event["failure_kind"], "routine");
+    assert_eq!(event["summary"], "Command exited with code 1");
 }
 
 #[test]
-fn a_live_chat_tool_result_keeps_its_text() {
+fn a_live_chat_tool_result_keeps_its_text_and_retry_link() {
+    let first = uuid::Uuid::new_v4();
+    let retry = uuid::Uuid::new_v4();
     let event = live_event_json(ThreadEvent::ToolResult {
-        name: "read_file".into(),
-        result: "file body".into(),
+        outcome: Some(crate::engine::thread_events::ToolResultOutcome::Success),
+        failure_kind: None,
+        summary: None,
+        name: "http_request".into(),
+        result: "schedule".into(),
         images: vec![],
         success: true,
-        tool_called_event_id: None,
+        tool_called_event_id: Some(retry),
+        retry_of_tool_called_event_id: Some(first),
     });
-    assert_eq!(event["result"], "file body");
+    assert_eq!(event["result"], "schedule");
+    assert_eq!(event["tool_called_event_id"], retry.to_string());
+    assert_eq!(event["retry_of_tool_called_event_id"], first.to_string());
     assert!(event.get("result_stripped").is_none());
+    assert!(event.get("failure_kind").is_none());
 }
 
 #[test]

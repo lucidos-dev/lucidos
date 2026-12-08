@@ -19,7 +19,8 @@ const LIGHT_FILL_MIN_LUMINANCE: f64 = 0.40;
 const MIN_BUTTON_CHROMA: f64 = 0.1;
 const HUE_CHROMA: f64 = 0.05;
 const LIGHTNESS_STEP: f64 = 0.005;
-const PICKED_TINT: f64 = 0.12;
+const DARK_PICKED_TINT: f64 = 0.12;
+const LIGHT_PICKED_TINT: f64 = 0.06;
 /// INVARIANT: How far inside a band a pinned hue lands. Rounding to a hex colour and
 /// the lightness walk each move the hue a little, and an edge would lose it.
 const HUE_PIN_MARGIN: f64 = 10.0;
@@ -216,15 +217,15 @@ pub fn palette(source: &Source) -> Vec<(&'static str, String)> {
     let polarity = Polarity::of(page);
     let fill = |c: Rgba| walk_lightness(c, polarity.fill_end(), |c| polarity.fill_fits(c));
     let bg = fill(page);
+    let surface = fill(source.get("--surface-bg").over(bg));
+    let inset = fill(source.get("--bg-secondary").over(bg));
     let raised = fill(source.get("--bg-tertiary").over(bg));
-    let picked = fill(source.get("--accent").over(bg).mix(PICKED_TINT, raised));
-    let fills = [
-        bg,
-        fill(source.get("--surface-bg").over(bg)),
-        fill(source.get("--bg-secondary").over(bg)),
-        raised,
-        picked,
-    ];
+    let accent = source.get("--accent").over(bg);
+    let picked = fill(match polarity {
+        Polarity::Dark => accent.mix(DARK_PICKED_TINT, raised),
+        Polarity::Light => accent.mix(LIGHT_PICKED_TINT, inset),
+    });
+    let fills = [bg, surface, inset, raised, picked];
     let bands: Vec<Rgba> = source.scanlines.iter().map(|s| s.over(bg)).collect();
     let readable = |c: Rgba| {
         walk_lightness(c, polarity.text_end(), |c| {

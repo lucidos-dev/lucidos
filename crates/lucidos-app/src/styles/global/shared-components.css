@@ -698,6 +698,7 @@ html:not([data-theme-mode="light"]) .action-btn-confirm {
 }
 
 .list-row-name {
+    display: block;
     margin-bottom: 0.25rem;
     overflow: hidden;
     text-overflow: ellipsis;

@@ -12,6 +12,7 @@ lucidos-agent-sandbox = { path = "../lucidos-agent-sandbox" }
 lucidos-core = { path = "../lucidos-core" }
 lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
 lucidos-engine = { path = "../lucidos-engine" }
+lucidos-home = { path = "../lucidos-home" }
 async-trait = "0.1"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }

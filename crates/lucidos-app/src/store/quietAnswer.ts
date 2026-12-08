@@ -15,11 +15,14 @@ export function answerIsQuiet(answer: AnswerKind, options: readonly QuestionOpti
   }
 }
 
-export function askedOptions(thread: ThreadState | undefined, toolUseId: string): readonly QuestionOption[] {
+export function askedQuestion(thread: ThreadState | undefined, toolUseId: string) {
   for (const event of thread?.events.values() ?? []) {
-    if (event.type === 'UserQuestionAsked' && event.tool_use_id === toolUseId) return event.options ?? [];
+    if (event.type === 'UserQuestionAsked' && event.tool_use_id === toolUseId) return event;
   }
-  return [];
+}
+
+export function askedOptions(thread: ThreadState | undefined, toolUseId: string): readonly QuestionOption[] {
+  return askedQuestion(thread, toolUseId)?.options ?? [];
 }
 
 export function questionAnswerText(answer: AnswerKind, options: readonly QuestionOption[]): string {

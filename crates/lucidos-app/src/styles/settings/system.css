@@ -125,9 +125,27 @@
     margin-top: 0.5rem;
 }
 
+.install-row-name {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-xs) var(--space-sm);
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+}
+
 .install-live {
-    color: var(--accent);
+    font-size: var(--font-size-2xs);
     font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: color-mix(in srgb, var(--accent) 70%, var(--text-primary));
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
+    padding: 0.0625rem 0.375rem;
+    border-radius: calc(var(--radius-control) * 0.375);
+    max-width: 100%;
 }
 
 .system-actions {
@@ -230,10 +248,36 @@
     gap: var(--space-sm);
 }
 
+.pi-binary-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+}
+
+.pi-binary-head-info {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+    flex: 1;
+    min-width: 0;
+}
+
+.pi-binary-head-info .list-row-details {
+    margin-bottom: 0;
+}
+
 .pi-binary-actions {
-    justify-content: flex-start;
+    justify-content: flex-end;
     gap: var(--space-sm);
     margin-top: var(--space-xs);
+}
+
+.pi-binary-head .pi-binary-actions {
+    align-self: flex-start;
+    max-width: 100%;
+    margin-top: 0;
 }
 
 .pi-binary-actions:empty {

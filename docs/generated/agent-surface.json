@@ -350,10 +350,61 @@
             "aliases": [],
             "commands": [],
             "flags": [
-              "help"
+              "help",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "apply"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "apply-all"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "bring-back"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "discard"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "discard-all"
           },
           {
             "aliases": [],
@@ -370,6 +421,34 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "apply-all"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "bring-back"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "discard"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "discard-all"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "help"
               },
               {
@@ -378,6 +457,20 @@
                 "flags": [],
                 "hidden": false,
                 "name": "list"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "revert"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "set-aside"
               }
             ],
             "flags": [],
@@ -390,14 +483,44 @@
             "flags": [
               "help",
               "my-sub-threads",
-              "sub-threads-of"
+              "sub-threads-of",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "list"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "revert"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "set-aside"
           }
         ],
         "flags": [
-          "help"
+          "help",
+          "to",
+          "via",
+          "workspace"
         ],
         "hidden": false,
         "name": "changes"
@@ -647,6 +770,13 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "raw-uses"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "set-base-urls"
               }
             ],
@@ -664,6 +794,16 @@
             ],
             "hidden": false,
             "name": "list"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "json"
+            ],
+            "hidden": false,
+            "name": "raw-uses"
           },
           {
             "aliases": [],
@@ -689,7 +829,26 @@
         "commands": [
           {
             "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "delete"
+          },
+          {
+            "aliases": [],
             "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "delete"
+              },
               {
                 "aliases": [],
                 "commands": [],
@@ -702,7 +861,21 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "list"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "path"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "read"
               },
               {
                 "aliases": [],
@@ -721,7 +894,23 @@
             "commands": [],
             "flags": [
               "help",
-              "mkdir"
+              "pattern",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "list"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "mkdir",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "path"
@@ -730,15 +919,33 @@
             "aliases": [],
             "commands": [],
             "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "read"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
               "from",
-              "help"
+              "help",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "write"
           }
         ],
         "flags": [
-          "help"
+          "help",
+          "to",
+          "via",
+          "workspace"
         ],
         "hidden": false,
         "name": "data"
@@ -783,6 +990,74 @@
         ],
         "hidden": false,
         "name": "data-store"
+      },
+      {
+        "aliases": [],
+        "commands": [
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "sql",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "exec"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "exec"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "help"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "query"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "help"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "sql",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "query"
+          }
+        ],
+        "flags": [
+          "help",
+          "to",
+          "via",
+          "workspace"
+        ],
+        "hidden": false,
+        "name": "db"
       },
       {
         "aliases": [],
@@ -1116,7 +1391,8 @@
               "to",
               "type",
               "until",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "count"
@@ -1129,7 +1405,8 @@
               "payload",
               "summary",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "emit"
@@ -1185,7 +1462,8 @@
               "type",
               "types",
               "until",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "query"
@@ -1194,7 +1472,8 @@
         "flags": [
           "help",
           "to",
-          "via"
+          "via",
+          "workspace"
         ],
         "hidden": false,
         "name": "events"
@@ -1789,7 +2068,49 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "apply-all"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "bring-back"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "discard"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "discard-all"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "list"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "revert"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "set-aside"
               }
             ],
             "flags": [],
@@ -1905,6 +2226,13 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "raw-uses"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "set-base-urls"
               }
             ],
@@ -1920,7 +2248,28 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "delete"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "list"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "path"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "read"
               },
               {
                 "aliases": [],
@@ -1948,6 +2297,28 @@
             "flags": [],
             "hidden": false,
             "name": "data-store"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "exec"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "query"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "db"
           },
           {
             "aliases": [],
@@ -2391,6 +2762,98 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "archive"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "attachment"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "find"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "folder"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "folders"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "read"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "restore"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "seen"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "send"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "sync"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "trash"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "unread"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "mail"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "setting"
               },
               {
@@ -2614,6 +3077,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "batch"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "grant"
               },
               {
                 "aliases": [],
@@ -2967,7 +3437,21 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "answer"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "archive"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "cancel"
               },
               {
                 "aliases": [],
@@ -2982,6 +3466,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "context-ceiling"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "continue"
               },
               {
                 "aliases": [],
@@ -3003,6 +3494,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "detach"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "dismiss"
               },
               {
                 "aliases": [],
@@ -3645,7 +4143,8 @@
               "reason",
               "surface",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "remove-model"
@@ -3658,7 +4157,8 @@
               "reason",
               "surface",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "set-default"
@@ -3671,7 +4171,8 @@
               "reason",
               "surface",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "set-rungs"
@@ -3684,7 +4185,8 @@
               "reason",
               "surface",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "sort"
@@ -3696,7 +4198,8 @@
           "surface",
           "thread",
           "to",
-          "via"
+          "via",
+          "workspace"
         ],
         "hidden": false,
         "name": "intelligence-ladder"
@@ -3798,6 +4301,270 @@
         ],
         "hidden": false,
         "name": "landing"
+      },
+      {
+        "aliases": [],
+        "commands": [
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "destination",
+              "folder",
+              "help",
+              "message"
+            ],
+            "hidden": false,
+            "name": "archive"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "folder",
+              "help",
+              "index",
+              "message"
+            ],
+            "hidden": false,
+            "name": "attachment"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "before-uid",
+              "folder",
+              "help",
+              "limit",
+              "search",
+              "uid-validity"
+            ],
+            "hidden": false,
+            "name": "find"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "folder",
+              "help"
+            ],
+            "hidden": false,
+            "name": "folder"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "help"
+            ],
+            "hidden": false,
+            "name": "folders"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "archive"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "attachment"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "find"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "folder"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "folders"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "help"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "read"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "restore"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "seen"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "send"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "sync"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "trash"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "unread"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "help"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "folder",
+              "help",
+              "message"
+            ],
+            "hidden": false,
+            "name": "read"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "folder",
+              "help",
+              "message"
+            ],
+            "hidden": false,
+            "name": "restore"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "folder",
+              "help",
+              "message"
+            ],
+            "hidden": false,
+            "name": "seen"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "attachments",
+              "bcc",
+              "body",
+              "cc",
+              "help",
+              "reply-to-message-id",
+              "subject",
+              "to"
+            ],
+            "hidden": false,
+            "name": "send"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "before-uid",
+              "folder",
+              "help",
+              "limit",
+              "search",
+              "uid-validity"
+            ],
+            "hidden": false,
+            "name": "sync"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "destination",
+              "folder",
+              "help",
+              "message"
+            ],
+            "hidden": false,
+            "name": "trash"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "account",
+              "folder",
+              "help",
+              "message"
+            ],
+            "hidden": false,
+            "name": "unread"
+          }
+        ],
+        "flags": [
+          "help"
+        ],
+        "hidden": false,
+        "name": "mail"
       },
       {
         "aliases": [],
@@ -4365,10 +5132,26 @@
             "commands": [],
             "flags": [
               "help",
-              "items"
+              "items",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "batch"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "pattern",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "grant"
           },
           {
             "aliases": [],
@@ -4379,6 +5162,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "batch"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "grant"
               },
               {
                 "aliases": [],
@@ -4411,7 +5201,10 @@
             "commands": [],
             "flags": [
               "all",
-              "help"
+              "help",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "list"
@@ -4421,14 +5214,20 @@
             "commands": [],
             "flags": [
               "help",
-              "permission-id"
+              "permission-id",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "revoke"
           }
         ],
         "flags": [
-          "help"
+          "help",
+          "to",
+          "via",
+          "workspace"
         ],
         "hidden": false,
         "name": "permissions"
@@ -4624,7 +5423,10 @@
             "commands": [],
             "flags": [
               "device-id",
-              "help"
+              "help",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "get"
@@ -4670,7 +5472,10 @@
             "commands": [],
             "flags": [
               "help",
-              "key"
+              "key",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "reset"
@@ -4682,14 +5487,20 @@
               "device-id",
               "help",
               "key",
-              "value"
+              "to",
+              "value",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "set"
           }
         ],
         "flags": [
-          "help"
+          "help",
+          "to",
+          "via",
+          "workspace"
         ],
         "hidden": false,
         "name": "preferences"
@@ -4704,7 +5515,9 @@
           "header",
           "help",
           "include",
-          "request"
+          "oauth-provider",
+          "request",
+          "url"
         ],
         "hidden": false,
         "name": "proxy"
@@ -5314,9 +6127,26 @@
             "commands": [],
             "flags": [
               "help",
+              "option",
+              "text",
               "thread",
               "to",
-              "via"
+              "tool-use-id",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "answer"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "thread",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "archive"
@@ -5326,8 +6156,22 @@
             "commands": [],
             "flags": [
               "help",
+              "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "cancel"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "child-reports"
@@ -5339,10 +6183,24 @@
               "help",
               "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "context-ceiling"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "thread",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "continue"
           },
           {
             "aliases": [],
@@ -5358,7 +6216,8 @@
               "source",
               "status",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "count"
@@ -5379,7 +6238,8 @@
               "retry-key",
               "text",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "create-draft"
@@ -5391,7 +6251,8 @@
               "help",
               "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "detach"
@@ -5401,10 +6262,25 @@
             "commands": [],
             "flags": [
               "help",
+              "thread",
+              "to",
+              "tool-use-id",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "dismiss"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
               "limit",
               "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "drafts"
@@ -5419,7 +6295,8 @@
               "thread",
               "to",
               "urgent",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "follow-up"
@@ -5431,7 +6308,8 @@
               "help",
               "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "get"
@@ -5443,7 +6321,8 @@
               "help",
               "limit",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "held-messages"
@@ -5456,7 +6335,21 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "answer"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "archive"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "cancel"
               },
               {
                 "aliases": [],
@@ -5471,6 +6364,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "context-ceiling"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "continue"
               },
               {
                 "aliases": [],
@@ -5492,6 +6392,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "detach"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "dismiss"
               },
               {
                 "aliases": [],
@@ -5592,7 +6499,8 @@
               "reason",
               "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "hold"
@@ -5612,7 +6520,8 @@
               "source",
               "status",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "list"
@@ -5625,7 +6534,8 @@
               "ids",
               "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "liveness"
@@ -5637,7 +6547,8 @@
               "help",
               "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "messages"
@@ -5649,7 +6560,8 @@
               "help",
               "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "resume"
@@ -5661,7 +6573,8 @@
               "help",
               "limit",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "search"
@@ -5676,7 +6589,8 @@
               "revision",
               "thread",
               "to",
-              "via"
+              "via",
+              "workspace"
             ],
             "hidden": false,
             "name": "submit-draft"
@@ -5685,7 +6599,8 @@
         "flags": [
           "help",
           "to",
-          "via"
+          "via",
+          "workspace"
         ],
         "hidden": false,
         "name": "threads"
@@ -5902,7 +6817,8 @@
               "provider",
               "reasoning-effort",
               "run",
-              "slug"
+              "slug",
+              "wake-on-grant-answer"
             ],
             "hidden": false,
             "name": "create"
@@ -6012,7 +6928,8 @@
               "revoke-program-grants",
               "run",
               "side-effect-grant",
-              "slug"
+              "slug",
+              "wake-on-grant-answer"
             ],
             "hidden": false,
             "name": "update"
@@ -6781,6 +7698,12 @@
       "NotificationsAllRead",
       "PreferencesChanged",
       "ReleaseNoticeResolved",
+      "CodingAgentInstallStarted",
+      "CodingAgentDownloadProgressed",
+      "CodingAgentInstalled",
+      "CodingAgentInstallFailed",
+      "CodingAgentRemoved",
+      "CodingAgentUpdatesChanged",
       "PiInstallStarted",
       "PiDownloadProgressed",
       "PiInstalled",
@@ -6848,6 +7771,7 @@
       "FrontendPreviewStarted",
       "FrontendPreviewStopped",
       "EngineBuildCompleted",
+      "EngineBootCompleted",
       "EngineVersionActivated",
       "ServedFrontendCommitChanged",
       "EngineBuildStateChanged",
@@ -6864,6 +7788,8 @@
       "TriggerCompleted",
       "TriggerSlotsSkipped",
       "ChangeDiscarded",
+      "OwningAgentActed",
+      "OwningAgentSqlExecuted",
       "DeviceVisible",
       "DeviceHidden",
       "PresenceCheck",
@@ -6961,6 +7887,7 @@
       "InternalFaultRecorded",
       "DiagnosticBundleSent",
       "DiagnosticBundleReceived",
+      "EmailMailboxChanged",
       "EmailSent",
       "ProxyModulesReloaded",
       "HandshakeScriptApproved",
@@ -6985,7 +7912,9 @@
       "GitHubCopilotSignedOut",
       "GitHubCopilotSignInStarted",
       "GitHubCopilotSignInCanceled",
-      "GitHubCopilotSignInFailed"
+      "GitHubCopilotSignInFailed",
+      "RawCredentialAccessGranted",
+      "RawCredentialAccessRevoked"
     ],
     "thread": [
       "MessageReceived",
@@ -7021,6 +7950,7 @@
       "CodingAgentPromptSent",
       "CodingAgentInputRead",
       "CodingAgentInputDiscarded",
+      "ChildReportTakeOffered",
       "ChildReportTaken",
       "MissingHardeningDetected",
       "CodingAgentIdled",

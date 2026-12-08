@@ -351,20 +351,16 @@ pub async fn persist_last_run(pool: &PgPool, run: &BackupLastRun) -> Result<(), 
     Ok(())
 }
 
-pub async fn load_last_run(pool: &PgPool) -> Option<BackupLastRun> {
+pub async fn load_last_run(pool: &PgPool) -> Result<Option<BackupLastRun>, BoxError> {
     let key = prefs::BACKUP_LAST_RUN.key();
-    let raw = match prefs::BACKUP_LAST_RUN.try_stored(pool).await {
-        Ok(raw) => raw?,
-        Err(e) => {
-            crate::log_legacy!("[Backup] Could not read {key}: {e}");
-            return None;
-        }
+    let Some(raw) = prefs::BACKUP_LAST_RUN.try_stored(pool).await? else {
+        return Ok(None);
     };
     match serde_json::from_str(&raw) {
-        Ok(run) => Some(run),
+        Ok(run) => Ok(Some(run)),
         Err(e) => {
             crate::log_legacy!("[Backup] Ignoring malformed {key}: {e}");
-            None
+            Ok(None)
         }
     }
 }
@@ -379,33 +375,30 @@ pub struct BackupRunSummary {
     pub error: Option<String>,
 }
 
-pub async fn load_recent_runs(pool: &PgPool, limit: i64) -> Vec<BackupRunSummary> {
+pub async fn load_recent_runs(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<BackupRunSummary>, sqlx::Error> {
     use sqlx::Row;
 
-    let rows = match sqlx::query(
+    let rows = sqlx::query(
         "SELECT event_type, payload, created FROM events \
          WHERE event_type IN ('BackupCompleted', 'BackupFailed') \
          ORDER BY created DESC LIMIT $1",
     )
     .bind(limit)
     .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            crate::log_legacy!("[Backup] Failed to load recent runs: {e}");
-            return Vec::new();
-        }
-    };
+    .await?;
 
-    rows.iter()
+    Ok(rows
+        .iter()
         .filter_map(|row| {
             let event_type: String = row.get("event_type");
             let payload: serde_json::Value = row.get("payload");
             let created: DateTime<Utc> = row.get("created");
             backup_run_from_event(&event_type, &payload, created)
         })
-        .collect()
+        .collect())
 }
 
 /// INVARIANT: When the newest SUCCESSFUL backup run finished, or `None` when this workspace
@@ -419,8 +412,8 @@ pub async fn load_recent_runs(pool: &PgPool, limit: i64) -> Vec<BackupRunSummary
 /// A query failure is an `Err`, NOT an empty answer. `None` means "never backed
 /// up", which the picker states out loud in its warning colour. A transient
 /// `sqlx` failure reported as `None` would therefore be a wrong answer rather
-/// than a missing one. [`load_recent_runs`] degrades instead, because an empty
-/// history list says nothing false.
+/// than a missing one. [`load_recent_runs`] and [`load_last_run`] also return
+/// `Err` on database query failure, skipping only malformed individual payloads.
 pub async fn load_last_successful_backup(pool: &PgPool) -> Result<Option<DateTime<Utc>>, BoxError> {
     Ok(load_last_successful_backup_run(pool)
         .await?

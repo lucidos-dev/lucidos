@@ -64,6 +64,8 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
     ("SpendCapSource", "llm/spend_cap.rs"),
     ("SpendCapFallback", "llm/spend_cap.rs"),
     ("ProviderKind", "../../lucidos-capabilities/src/provider.rs"),
+    ("ToolResultOutcome", "engine/thread_events/event.rs"),
+    ("ToolFailureKind", "engine/thread_events/event.rs"),
     ("RecoveredCompose", "engine/thread_events/event.rs"),
     ("AgentDraft", "engine/thread_events/event.rs"),
     ("AgentSignInTarget", "engine/thread_events/event.rs"),
@@ -126,6 +128,7 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
     ("AnswerKind", "engine/thread_events/question.rs"),
     ("HookChoice", "core/event_hooks.rs"),
     ("HookInputCard", "core/event_hooks.rs"),
+    ("QuestionBatch", "engine/thread_events/question.rs"),
     ("QuestionOption", "engine/thread_events/question.rs"),
     ("WidgetEmbed", "engine/thread_events/question.rs"),
     ("OwnerApproval", "engine/thread_events/question.rs"),
@@ -606,9 +609,13 @@ fn is_registered(name: &str) -> bool {
 
 /// Map a Rust type onto its wire spelling.
 ///
-/// `Option` is peeled here. A caller decides optionality from the serde
-/// attributes instead, because the wire omits the key rather than sending null.
+/// A field's optionality comes from its serde attributes. Within a collection,
+/// `None` occupies a slot and serializes as `null` instead.
 fn ts_type(ty: &syn::Type) -> Result<String, String> {
+    ts_type_inner(ty, false)
+}
+
+fn ts_type_inner(ty: &syn::Type, in_collection: bool) -> Result<String, String> {
     let syn::Type::Path(path) = ty else {
         return Err("only a path type can appear in an event payload".into());
     };
@@ -635,9 +642,10 @@ fn ts_type(ty: &syn::Type) -> Result<String, String> {
             .ok_or_else(|| format!("`{name}` needs a type argument at position {i}"))
     };
     match name.as_str() {
-        "Option" | "Box" => ts_type(arg(0)?),
-        "Vec" => Ok(format!("{}[]", ts_type(arg(0)?)?)),
-        "HashMap" | "BTreeMap" => Ok(format!("Record<string, {}>", ts_type(arg(1)?)?)),
+        "Option" if in_collection => Ok(format!("({} | null)", ts_type(arg(0)?)?)),
+        "Option" | "Box" => ts_type_inner(arg(0)?, in_collection),
+        "Vec" => Ok(format!("{}[]", ts_type_inner(arg(0)?, true)?)),
+        "HashMap" | "BTreeMap" => Ok(format!("Record<string, {}>", ts_type_inner(arg(1)?, true)?)),
         "String" | "str" => Ok("string".into()),
         "bool" => Ok("boolean".into()),
         "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" | "f32"

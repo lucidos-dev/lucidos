@@ -860,8 +860,24 @@ fn test_walkdir_recursive() {
 #[tokio::test]
 async fn last_run_absent_by_default() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
-    assert!(load_last_run(&pool).await.is_none());
+    assert!(load_last_run(&pool).await.unwrap().is_none());
     crate::test_support::teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn unreadable_backup_history_is_not_empty_history() {
+    let (pool, db) = crate::test_support::setup_test_db().await;
+    crate::core::PreferenceStore::set_silent(&pool, prefs::BACKUP_LAST_RUN.key(), "not a run")
+        .await
+        .unwrap();
+    assert!(
+        load_last_run(&pool).await.unwrap().is_none(),
+        "malformed cached last-run preference should be ignored rather than breaking backup status"
+    );
+    pool.close().await;
+    assert!(load_last_run(&pool).await.is_err());
+    assert!(load_recent_runs(&pool, 10).await.is_err());
+    crate::test_support::teardown_test_db(&db).await;
 }
 
 #[tokio::test]
@@ -878,7 +894,10 @@ async fn last_run_success_round_trips() {
         .await
         .unwrap();
 
-    let loaded = load_last_run(&pool).await.expect("a persisted run");
+    let loaded = load_last_run(&pool)
+        .await
+        .unwrap()
+        .expect("a persisted run");
     assert_eq!(loaded.status, BackupRunStatus::Success);
     assert_eq!(loaded.filename.as_deref(), Some(entry.filename.as_str()));
     assert_eq!(loaded.size_bytes, Some(entry.size_bytes));
@@ -904,7 +923,10 @@ async fn last_run_failure_overwrites_success() {
         .await
         .unwrap();
 
-    let loaded = load_last_run(&pool).await.expect("a persisted run");
+    let loaded = load_last_run(&pool)
+        .await
+        .unwrap()
+        .expect("a persisted run");
     assert_eq!(loaded.status, BackupRunStatus::Failure);
     assert_eq!(loaded.error.as_deref(), Some("pg_dump failed"));
     assert!(loaded.started_at.is_some(), "started_at must round-trip");

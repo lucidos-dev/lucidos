@@ -1194,7 +1194,10 @@ describe('index.html inline boot splash', () => {
       const head = html.split('</head>')[0];
       expect(source && head.includes(source)).toBe(true);
       expect(html).toMatch(
-        /:root\[data-boot-splash-quiet\]\s+\.boot-splash::before\s*\{[^}]*background:\s*var\(--bg-primary/,
+        /:root\[data-boot-splash-quiet\],\s*:root\[data-boot-splash-quiet\]\s+\.boot-splash::before\s*\{[^}]*background:\s*var\(--bg-primary, #07172e\)/,
+      );
+      expect(html).toMatch(
+        /:root\[data-theme-mode="light"\]\[data-boot-splash-quiet\],\s*:root\[data-theme-mode="light"\]\[data-boot-splash-quiet\]\s+\.boot-splash::before\s*\{[^}]*background:\s*var\(--bg-primary, #ffffff\)/,
       );
       expect(html).toMatch(/:root\[data-boot-splash-quiet\]\s+\.boot-splash-mark\s*\{[^}]*display:\s*none/);
       expect(html).toMatch(

@@ -410,6 +410,45 @@ async fn the_fresh_median_reads_the_tenth_call_of_a_successor_session() {
     teardown_test_db(&db).await;
 }
 
+#[tokio::test]
+async fn the_fresh_median_limits_both_sources_together_before_skipping_missing_calls() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    for index in 0..RECENT_SAMPLES + 2 {
+        let parent = seed_coding_thread(&bus, None).await;
+        let thread = if index % 2 == 0 {
+            seed_handoff(&bus, parent, None).await
+        } else {
+            insert(
+                &pool,
+                parent,
+                "SessionStarted",
+                serde_json::json!({"continuity": {"kind": "handoff", "opening": "narrative"}}),
+            )
+            .await;
+            parent
+        };
+        calls(&pool, thread, (FRESH_CALL - 1) as usize).await;
+        if index == RECENT_SAMPLES + 1 {
+            continue;
+        }
+        let tokens = if (2..2 + RECENT_SAMPLES / 2).contains(&index) {
+            70_000
+        } else {
+            90_000
+        };
+        insert(
+            &pool,
+            thread,
+            "ContextCaptured",
+            serde_json::json!({"model": OPUS, "usage": {"input_tokens": tokens}}),
+        )
+        .await;
+    }
+    assert_eq!(fresh_tokens_median(&pool).await.unwrap(), Some(70_000.0));
+    teardown_test_db(&db).await;
+}
+
 #[test]
 fn the_median_of_an_even_count_averages_the_middle_pair() {
     assert_eq!(median_of_recent(&[4.0, 1.0, 3.0, 2.0]), Some(2.5));

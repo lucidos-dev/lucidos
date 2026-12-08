@@ -9,7 +9,12 @@ pub(crate) trait BuildHost: Send + Sync + 'static {
     fn build_state(&self) -> BuildState;
     fn set_build_state(&self, state: BuildState);
     async fn emit_build_state_changed(&self, state: &BuildState);
-    async fn run_build(&self, previous_failure: Option<&str>, generation: u64) -> FinishedBuild;
+    async fn run_build(
+        &self,
+        previous_failure: Option<&str>,
+        generation: u64,
+        wait_for_quiet: bool,
+    ) -> FinishedBuild;
     async fn covers_head(&self, finished: &FinishedBuild) -> bool;
     async fn automatic_deferral(&self) -> BuildDeferral;
     async fn deferred_build_needed(&self) -> bool;
@@ -73,7 +78,7 @@ pub(crate) fn join_or_start<H: BuildHost>(host: &Arc<H>) {
         );
         return;
     }
-    start(host, &mut slot, None);
+    start(host, &mut slot, None, false);
 }
 
 pub(crate) async fn automatic<H: BuildHost>(host: &Arc<H>) -> BuildDeferral {
@@ -93,7 +98,7 @@ pub(crate) async fn automatic_with_deferral<H: BuildHost>(
         }
         match &deferral {
             BuildDeferral::Admit => {
-                start(host, &mut slot, None);
+                start(host, &mut slot, None, true);
                 None
             }
             BuildDeferral::Defer(_) => {
@@ -125,7 +130,7 @@ pub(crate) async fn start_deferred_build_if_admitted<H: BuildHost>(host: &Arc<H>
             return;
         }
         if needed {
-            start(host, &mut slot, None);
+            start(host, &mut slot, None, true);
             None
         } else {
             let state = match host.build_state() {
@@ -148,10 +153,15 @@ pub(crate) fn restart<H: BuildHost>(host: &Arc<H>) {
         old.abort();
         crate::log_legacy!("[Rebuild] restarting the engine build in flight on request");
     }
-    start(host, &mut slot, superseded);
+    start(host, &mut slot, superseded, false);
 }
 
-fn start<H: BuildHost>(host: &Arc<H>, slot: &mut BuildSlot, superseded: Option<JoinHandle<()>>) {
+fn start<H: BuildHost>(
+    host: &Arc<H>,
+    slot: &mut BuildSlot,
+    superseded: Option<JoinHandle<()>>,
+    wait_for_quiet: bool,
+) {
     slot.generation += 1;
     slot.joined = false;
     let building = BuildState::building_now();
@@ -165,6 +175,7 @@ fn start<H: BuildHost>(host: &Arc<H>, slot: &mut BuildSlot, superseded: Option<J
         building,
         superseded,
         previous_failure,
+        wait_for_quiet,
     )));
 }
 
@@ -174,6 +185,7 @@ async fn drive<H: BuildHost>(
     building: BuildState,
     superseded: Option<JoinHandle<()>>,
     mut previous_failure: Option<String>,
+    mut wait_for_quiet: bool,
 ) {
     // INVARIANT: Push `building` over SSE so a connected client shows the spinner
     // immediately. A version-status read can miss this transient window;
@@ -191,8 +203,9 @@ async fn drive<H: BuildHost>(
     }
     let settled = loop {
         let finished = host
-            .run_build(previous_failure.as_deref(), generation)
+            .run_build(previous_failure.as_deref(), generation, wait_for_quiet)
             .await;
+        wait_for_quiet = false;
         match settle(&host, generation, &finished).await {
             Settled::Done => break host.build_state(),
             Settled::Restarted => return,

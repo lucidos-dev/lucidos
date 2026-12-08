@@ -38,12 +38,13 @@ impl WebSearchProvider for VertexGroundingSearch {
         max_results: usize,
         _call: CallToken,
     ) -> Result<WebSearchResult, Box<dyn std::error::Error + Send + Sync>> {
-        let (text, usage) = self
+        let (answer, usage) = self
             .provider
             .search_with_grounding(query, max_results)
             .await?;
         Ok(WebSearchResult {
-            text,
+            answer,
+            recovery: None,
             usage,
             model: GROUNDING_MODEL.to_string(),
             provider: Some(crate::engine::thread_events::billing_provider::BillingProvider::Vertex),

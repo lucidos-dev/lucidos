@@ -3,7 +3,7 @@ use crate::support::{
     workspace_tree_lock, write_data_fixture,
 };
 use axum::{http::StatusCode, routing::get, Router};
-use lucidos_engine::engine::managed_binary::BinaryLayout;
+use lucidos_engine::engine::managed_binary::{ArtifactFormat, BinaryLayout};
 #[path = "../../../lucidos-agent-pi/src/install_pin.rs"]
 mod pin;
 use serde_json::{json, Value};
@@ -71,6 +71,7 @@ impl Fixture {
 
     fn assert_no_install(&self) {
         assert!((BinaryLayout {
+            format: ArtifactFormat::PackageTree,
             archive_root: pin::BINARY_NAME,
             executable: pin::BINARY_NAME
         })
@@ -229,7 +230,7 @@ async fn pi_settings_recovers_an_interrupted_install_and_remove_clears_it() {
 }
 
 #[tokio::test]
-async fn pi_settings_refuses_install_and_remove_from_a_subprocess() {
+async fn managed_agent_settings_refuse_mutations_from_a_subprocess() {
     let _lock = PI_SETTINGS.lock().await;
     let fixture = Fixture::new(true);
     let client = user_client().await;
@@ -244,8 +245,19 @@ async fn pi_settings_refuses_install_and_remove_from_a_subprocess() {
 
 token = os.environ["LUCIDOS_AGENT_ORIGIN_TOKEN"]
 results = []
-for url in [{install:?}, {remove:?}]:
-    request = urllib.request.Request(url, method="POST", headers={{"x-lucidos-agent-origin-token": token}})
+requests = [
+    ({install:?}, None), ({remove:?}, None),
+    ({base:?} + "/claude-code/install", None),
+    ({base:?} + "/codex/remove", None),
+    ({base:?} + "/updates/check", None),
+    ({base:?} + "/updates/skip", [{{"agent": "codex", "version": "1.0.0"}}]),
+    ({base:?} + "/updates/install-all", [{{"agent": "codex", "version": "1.0.0"}}]),
+]
+for url, body in requests:
+    request = urllib.request.Request(
+        url, method="POST", data=json.dumps(body).encode() if body is not None else None,
+        headers={{"x-lucidos-agent-origin-token": token, **({{"Content-Type": "application/json"}} if body is not None else {{}})}},
+    )
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             results.append([response.status, response.read().decode()])
@@ -258,6 +270,7 @@ staged.replace(path)
 "#,
         install = endpoint("install"),
         remove = endpoint("remove"),
+        base = format!("{}/api/v1/coding-agents", base_url()),
     );
     fs::write(fixture.root.join("fixture-source"), "invalid fixture URL").unwrap();
     {
@@ -320,14 +333,16 @@ staged.replace(path)
     assert_eq!(created["success"], true, "{created}");
     assert!(event.status().is_success());
     let results = verdict.expect("the script did not report its origin probe");
-    for result in results.as_array().unwrap() {
+    for (index, result) in results.as_array().unwrap().iter().enumerate() {
         assert_eq!(result[0], 403, "{result}");
-        assert!(result[1]
-            .as_str()
-            .unwrap()
-            .contains("An agent cannot do this"));
+        let message = if index < 2 {
+            "An agent cannot do this"
+        } else {
+            "Only the owner can"
+        };
+        assert!(result[1].as_str().unwrap().contains(message), "{result}");
     }
-    assert_eq!(results.as_array().unwrap().len(), 2);
+    assert_eq!(results.as_array().unwrap().len(), 7);
     assert!(!fixture.root.join("attempt.json").exists());
 }
 

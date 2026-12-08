@@ -66,25 +66,47 @@ fn member_flags_sql() -> String {
     )
 }
 
+const MEMBER_COLUMNS: [&str; 8] = [
+    "archive_state",
+    "is_saved",
+    "status",
+    "live_event_wait_count",
+    "hold",
+    "coding_agent_change_state",
+    "compose_text",
+    "compose_images",
+];
+
+fn member_columns(alias: &str) -> String {
+    MEMBER_COLUMNS.map(|c| format!("{alias}.{c}")).join(", ")
+}
+
+/// INVARIANT: Index-driven for a small scope. `roots` is read once, and `fam`
+/// carries every member column `m` reads. A re-join of `thread_summaries` by
+/// id makes the planner scan the whole table.
 fn query_sql(root_filter: &str, shown_filter: &str) -> String {
     let member_flags = member_flags_sql();
+    let root_columns = member_columns("r");
+    let child_columns = member_columns("c");
     format!(
-        "WITH RECURSIVE fam AS ( \
-           SELECT r.thread_id AS root, r.thread_id AS member, 0 AS depth, \
-             r.archive_state = 'inbox' AS inbox_path \
-           FROM thread_summaries r WHERE {root_filter} \
+        "WITH RECURSIVE roots AS MATERIALIZED ( \
+           SELECT r.* FROM thread_summaries r WHERE {root_filter} \
+         ), fam AS ( \
+           SELECT r.thread_id AS root, r.thread_id, 0 AS depth, \
+             r.archive_state = 'inbox' AS inbox_path, {root_columns} \
+           FROM roots r \
            UNION ALL \
            SELECT fam.root, c.thread_id, fam.depth + 1, \
-             fam.inbox_path AND c.archive_state = 'inbox' \
-           FROM fam JOIN thread_summaries c ON c.parent_thread_id = fam.member \
+             fam.inbox_path AND c.archive_state = 'inbox', {child_columns} \
+           FROM fam JOIN thread_summaries c ON c.parent_thread_id = fam.thread_id \
            WHERE c.state <> 'discarded' AND fam.depth < 64 \
          ), m AS ( \
-           SELECT fam.root, fam.depth, fam.inbox_path, t.is_saved, \
+           SELECT t.root, t.depth, t.inbox_path, t.is_saved, \
              t.archive_state = 'inbox' AND (t.status IN ('running', 'paused') \
                OR t.live_event_wait_count > 0) AS busy, \
              {member_flags}, \
              EXISTS (SELECT 1 FROM changes ch WHERE ch.thread_id = t.thread_id) AS ever_proposed \
-           FROM fam JOIN thread_summaries t ON t.thread_id = fam.member \
+           FROM fam t \
          ), sub AS ( \
            SELECT root, \
              bool_or(question) FILTER (WHERE depth = 0) AS question, \
@@ -103,7 +125,7 @@ fn query_sql(root_filter: &str, shown_filter: &str) -> String {
              bool_or(ever_proposed) AS ever_proposed \
            FROM m GROUP BY root \
          ), up AS ( \
-           SELECT root, root AS node, 0 AS hops FROM fam WHERE depth = 0 \
+           SELECT r.thread_id AS root, r.thread_id AS node, 0 AS hops FROM roots r \
            UNION ALL \
            SELECT up.root, p.thread_id, up.hops + 1 \
            FROM up JOIN thread_summaries n ON n.thread_id = up.node \
@@ -136,7 +158,7 @@ fn query_sql(root_filter: &str, shown_filter: &str) -> String {
              WHERE o.trigger_id = t.trigger_id AND o.source = 'trigger' \
                AND o.parent_thread_id IS NULL AND o.state <> 'discarded' \
                AND o.created_at > t.created_at) AS newest_run \
-         FROM thread_summaries t JOIN sub ON sub.root = t.thread_id \
+         FROM roots t JOIN sub ON sub.root = t.thread_id \
          JOIN top ON top.root = t.thread_id \
          JOIN thread_summaries fr ON fr.thread_id = top.family_root \
          WHERE {shown_filter} \

@@ -425,3 +425,120 @@ async fn gateway_restore_origin_from_spawned_child(
     assert!(restore.status().is_success());
     assert_eq!(result, Ok(()));
 }
+
+/// The harness key the e2e engine trusts as its gateway's, and the workspace
+/// id its stamps name.
+fn harness_stamp_key(workspace: &Path) -> (lucidos_gateway_stamp::StampKey, String) {
+    let text = std::fs::read_to_string(workspace.join(".lucidos/e2e-stamp-key"))
+        .expect("the harness writes .lucidos/e2e-stamp-key");
+    let mut lines = text.lines();
+    let key = lucidos_gateway_stamp::StampKey::read_handover(
+        lines.next().expect("a handover key line").as_bytes(),
+    )
+    .expect("a valid handover key");
+    (key, lines.next().expect("a workspace id line").to_owned())
+}
+
+/// Send one owning-agent act from workspace `source` to the live engine,
+/// registered with `origin`, through a real gateway router.
+async fn act_through_gateway(
+    engine: &LiveEngine,
+    origin: crate::registry::WorkspaceOrigin,
+    request: lucidos_gateway_stamp::workspace_operation::ActRequest,
+) -> (StatusCode, serde_json::Value) {
+    use lucidos_gateway_stamp::workspace_operation::{
+        OperationEnvelope, RoutingRequest, SignedOperation, WorkspaceOperation,
+    };
+    use lucidos_gateway_stamp::{Claim, StampKey};
+    use tower::ServiceExt;
+    let token = lucidos_local_token::read().expect("the machine-local token");
+    let (engine_key, id) = harness_stamp_key(&engine.workspace);
+    let state = GatewayState::for_tests_with(None, &token).with_live_engine_sockets();
+    state.register_for_test(Workspace {
+        id: id.clone(),
+        name: id.clone(),
+        dir: engine.workspace.to_str().expect("workspace path").into(),
+        port: engine.port,
+        database_url: None,
+        cleanup: crate::registry::WorkspaceCleanup {
+            origin,
+            created_by: Some(crate::registry::CreatedBy {
+                workspace_id: "source".into(),
+                thread_id: "00000000-0000-0000-0000-000000000001".into(),
+            }),
+            ..Default::default()
+        },
+        autostart: false,
+    });
+    state.adopt_running_engines_for_test().await;
+    state.set_stamp_key_for_test(&id, engine_key);
+    let source = StampKey::generate().expect("a source key");
+    let signer = StampKey::read_handover(source.handover_line().as_bytes()).expect("a copy");
+    state.set_stamp_key_for_test("source", source);
+    let envelope = OperationEnvelope {
+        request: RoutingRequest {
+            via: None,
+            to: Some(id),
+            operation: WorkspaceOperation::Act { request },
+        },
+        caller_gateway: String::new(),
+        caller_workspace: "source".into(),
+        caller_thread_id: "00000000-0000-0000-0000-000000000001".into(),
+        verdict: String::new(),
+        nonce: crate::auth::mint_credential().expect("a nonce"),
+    };
+    let digest = envelope.digest().expect("a digest");
+    let stamp = signer.sign_now(Claim::WorkspaceOperation(envelope.claim(&digest)));
+    let response = crate::server::gateway_router(state.clone())
+        .oneshot(
+            axum::http::Request::post("/~/api/v1/workspace-operations")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(crate::auth::HEADER_LOCAL_TOKEN, state.local_token())
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&SignedOperation { envelope, stamp }).expect("JSON"),
+                ))
+                .expect("a request"),
+        )
+        .await
+        .expect("the router answers");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("a body");
+    (
+        status,
+        serde_json::from_slice(&body)
+            .unwrap_or_else(|_| panic!("{status}: {}", String::from_utf8_lossy(&body))),
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs a live engine; run through ./scripts/e2e-api.sh"]
+async fn an_owning_agent_acts_only_in_the_machine_made_workspace_it_created() {
+    use crate::registry::WorkspaceOrigin;
+    use lucidos_gateway_stamp::workspace_operation::{ActRequest, NOT_OWNING_AGENT};
+    let engine = LiveEngine::from_env();
+    let path = "artifacts/owning-agent-chain/probe.txt";
+    let on_disk = engine.workspace.join("data").join(path);
+    let write = || ActRequest::DataWrite {
+        path: path.into(),
+        content_base64: "cHJvYmU=".into(),
+    };
+
+    let (status, body) = act_through_gateway(&engine, WorkspaceOrigin::User, write()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason"], NOT_OWNING_AGENT);
+    assert!(!on_disk.exists(), "a user-made workspace took the write");
+
+    let (status, body) = act_through_gateway(&engine, WorkspaceOrigin::Agent, write()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(std::fs::read(&on_disk).expect("the written file"), b"probe");
+    let (status, body) = act_through_gateway(
+        &engine,
+        WorkspaceOrigin::Agent,
+        ActRequest::DataDelete { path: path.into() },
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(!on_disk.exists());
+}

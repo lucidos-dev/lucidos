@@ -2,6 +2,7 @@ use super::git_ops::{follow_origin_main, FollowOutcome, LandingOrder, MAIN_LOCKS
 use super::LucidosEngine;
 use crate::core::prefs;
 use crate::engine::event_bus::{BusEvent, SystemEvent};
+use crate::engine::thread_events::landing_lane::LandingSetting;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +31,7 @@ pub trait FollowHost: Send + Sync + 'static {
 }
 
 impl LucidosEngine {
-    pub(crate) async fn automatic_source_builds_enabled(&self) -> bool {
+    pub async fn automatic_source_builds_enabled(&self) -> bool {
         automatic_source_builds_enabled(self.pool()).await
     }
 
@@ -59,17 +60,15 @@ impl FollowHost for LucidosEngine {
     }
 
     async fn landing_order(&self) -> LandingOrder {
-        match prefs::LANDING_SETTING.try_read(self.pool()).await {
-            Ok(setting) if setting == "another-host" => LandingOrder::OriginFirst,
+        match self.landing_setting().await {
+            Ok(LandingSetting::AnotherHost) => LandingOrder::OriginFirst,
             // INVARIANT: An atomic push can land on origin even if its response is lost.
             // Keep following main while a remote member awaits reconciliation.
             Ok(_) if !self.landing_lane_snapshot().remote_members.is_empty() => {
                 LandingOrder::OriginFirst
             }
-            Ok(_) => crate::landing_gateway::landing_order().await,
-            Err(error) => {
-                LandingOrder::Unknown(format!("could not read the landing setting: {error}"))
-            }
+            Ok(_) => LucidosEngine::landing_order(self).await,
+            Err(error) => LandingOrder::Unknown(error),
         }
     }
 

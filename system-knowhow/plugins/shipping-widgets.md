@@ -50,6 +50,8 @@ Artifact provenance changes no plugin manifest fields or installation confirmati
 - On an update, **Triggers that use these files**: every *affected trigger*, open by default. Each row names the trigger, the removed path, and why it matched. The staged payload carries them as `affected_triggers` (see "Affected triggers")
 - The `setup` field rendered as markdown, if present. On an update it adds a line saying whether setup runs again after this update, and why. The staged payload carries `setup_run`: `null` when confirming starts no setup thread, otherwise the occasion it would seed
 
+A staging refusal is a failed tool result in chat and a request error in the Plugins panel. A successfully staged request still needs confirmation; it does not mean the plugin is installed.
+
 The user clicks **Install** (or **Update**) or **Cancel**. Until they click, no bytes hit `data/`.
 
 - **Install** or **Update** writes the files and **commits them to the workspace git repo in one commit**, `"Install plugin: <id> v<version>"`. An update also deletes the files under **Files to remove** in that same commit. It emits `PluginInstalled`, and reloads WASM signers if any `auth-modules/` file changed. The plugin's files are then version-controlled like `write_file`/`edit_file` writes: with history, recoverable on a hard reset, and visible to git-based backups.
@@ -87,6 +89,7 @@ What this means for plugin authors:
 
   On confirm, the setup thread's agent reads it, plans it as a todo list and walks the user through it. It asks for what it needs (credentials, choices) and does the wiring it can (e.g. pasting the `apis.json` snippet for a signer plugin). Write `setup` as instructions *to the agent about what to do with the user*, not as a static checklist.
   This is also the only way to ship anything that is workspace state rather than a file, a webhook above all.
+- **Ship scripts that call APIs through the proxy.** Use `lucidos proxy` or `$LUCIDOS_PROXY_URL` for HTTP and the engine mailbox broker for mail. Plugin scripts never receive stored credentials, and no manifest field, file grant or card can enable raw access. See `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
 - **Make every setup step that installs a shipped file outside `data/` safe to re-run.** A release can ask for setup to run again, so the step must check what is already there. It asks before it overwrites a local edit. A worked example, for a plugin that ships a Claude Code skill in `knowhow/<name>/skill/`:
 
   > Copy `data/knowhow/<name>/skill/` to `~/.claude/skills/<name>/`. If that folder already exists, compare it with the shipped copy. When they match, say so and skip the copy. When the user changed their copy, show the difference and ask before you overwrite it.

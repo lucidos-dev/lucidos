@@ -70,16 +70,18 @@ fn the_policy_hides_secrets_and_protects_every_workspace() {
     let scratch = tempfile::tempdir().unwrap();
     let home = scratch.path().join(".lucidos");
     let data = home.join("gateway");
-    let listed = data.join("workspaces/ws-1");
+    let legacy = data.join("workspaces/ws-1");
+    let listed = home.join("workspaces/ws-2");
     let own = scratch.path().join("elsewhere/dev");
-    std::fs::create_dir_all(&listed).unwrap();
+    std::fs::create_dir_all(&legacy).unwrap();
     let policy = policy_from(&PolicyInputs {
         lucidos_home: Some(home.clone()),
         data_dirs: vec![data.clone()],
-        workspaces: vec![own.clone()],
+        workspaces: vec![own.clone(), listed.clone()],
     });
     for hidden in [
         home.join("private"),
+        home.join("pi/profiles"),
         home.join("local-token"),
         home.join("network.toml"),
         home.join(".local-token.lock"),
@@ -87,7 +89,8 @@ fn the_policy_hides_secrets_and_protects_every_workspace() {
     ] {
         assert!(policy.hidden.contains(&hidden), "{hidden:?}: {policy:?}");
     }
-    assert_eq!(policy.open_within_hidden, vec![data.join("workspaces")]);
+    assert!(policy.open_within_hidden.is_empty());
+    assert!(policy.hides(&legacy));
     let registry = data.join("config/workspaces.json");
     let trash = data.join("deleted");
     std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
@@ -97,6 +100,9 @@ fn the_policy_hides_secrets_and_protects_every_workspace() {
         assert!(policy.hides(hidden), "{hidden:?}: {policy:?}");
     }
     assert!(!policy.hides(&listed));
+    for agent in ["pi", "claude-code", "codex"] {
+        assert!(policy.read_only.contains(&home.join(agent)));
+    }
     for ws in [&own, &listed] {
         assert!(policy.read_only.contains(&ws.join(".lucidos")));
         for writable in AGENT_WRITABLE_SUBPATHS {
@@ -105,6 +111,135 @@ fn the_policy_hides_secrets_and_protects_every_workspace() {
                 .contains(&ws.join(writable)));
         }
     }
+}
+
+fn legacy_policy_fixture(top: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let data = top.join("gateway");
+    let mine = data.join("workspaces/mine");
+    let neighbor = data.join("workspaces/neighbor");
+    for ws in [&mine, &neighbor] {
+        std::fs::create_dir_all(ws.join(crate::paths::WORKTREES_SUBPATH)).unwrap();
+        std::fs::write(ws.join("notes.txt"), "notes").unwrap();
+    }
+    std::fs::create_dir(data.join("config")).unwrap();
+    std::fs::write(
+        data.join("config/workspaces.json"),
+        r#"{"workspaces":[{"id":"mine","dir":"workspaces/mine"},{"id":"neighbor","dir":"workspaces/neighbor"}]}"#,
+    )
+    .unwrap();
+    (data, mine, neighbor)
+}
+
+#[test]
+fn compatibility_requires_the_registered_physical_active_workspace() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (data, own, neighbor) = legacy_policy_fixture(scratch.path());
+    let policy = topology_policy(std::slice::from_ref(&data), &own);
+    assert_eq!(policy.open_within_hidden, vec![own.clone()]);
+    assert!(!policy.hides(&own.join("notes.txt")));
+    for path in [&data, &data.join("workspaces"), &neighbor] {
+        assert!(policy.hides(path), "{}", path.display());
+    }
+    let unrelated = scratch.path().join("unrelated");
+    std::fs::create_dir_all(unrelated.join(".lucidos")).unwrap();
+    assert!(topology_policy(std::slice::from_ref(&data), &unrelated)
+        .open_within_hidden
+        .is_empty());
+    std::fs::rename(&own, scratch.path().join("old")).unwrap();
+    std::os::unix::fs::symlink(&unrelated, &own).unwrap();
+    assert!(topology_policy(&[data], &own).open_within_hidden.is_empty());
+}
+
+#[test]
+fn legacy_workspace_file_tools_respect_the_exact_compatibility_boundary() {
+    const CHILD: &str = "LUCIDOS_TEST_LEGACY_FILE_TOOLS";
+    if let Some(home) = std::env::var_os(CHILD) {
+        let (data, own, neighbor) = legacy_policy_fixture(Path::new(&home));
+        let owner_only = own.join("owner-only");
+        std::fs::create_dir(&owner_only).unwrap();
+        lucidos_home::private::replace_paths(
+            &lucidos_home::private::workspace_paths_file(&own),
+            &[],
+            std::slice::from_ref(&owner_only),
+        )
+        .unwrap();
+        let alias = own.join("neighbor-link");
+        std::os::unix::fs::symlink(&neighbor, &alias).unwrap();
+        let protected = own.join(".lucidos/command-permissions.json");
+        std::fs::write(&protected, "{}").unwrap();
+        let worktrees = own.join(crate::paths::WORKTREES_SUBPATH);
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let grant_alias = worktrees.join("grant-link");
+        std::os::unix::fs::symlink(&protected, &grant_alias).unwrap();
+
+        let check = private_file_check(&own);
+        let write_check = private_file_write_check(&own);
+        assert!(check(&own.join("notes.txt")).is_ok());
+        assert!(check(&own.join("future.txt")).is_ok());
+        assert!(check(&protected).is_ok());
+        assert!(write_check(&own.join("notes.txt")).is_ok());
+        assert!(write_check(&worktrees.join("branch/notes.txt")).is_ok());
+        assert!(write_check(&protected).is_err());
+        assert!(write_check(&grant_alias).is_err());
+        for path in [
+            owner_only.join("future.txt"),
+            data.join("config/workspaces.json"),
+            neighbor.join("notes.txt"),
+            alias.join("notes.txt"),
+        ] {
+            assert!(check(&path).is_err(), "{}", path.display());
+            assert!(write_check(&path).is_err(), "{}", path.display());
+        }
+        return;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("HOME", home.path())
+        .env(lucidos_home::GATEWAY_DATA_ENV, home.path().join("gateway"))
+        .env(CHILD, home.path())
+        .args([
+            "--exact",
+            "core::agent_sandbox::tests::legacy_workspace_file_tools_respect_the_exact_compatibility_boundary",
+        ])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && log.contains("1 passed"), "{log}");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn legacy_policy_confines_an_agent_to_its_own_private_workspace() {
+    if let Availability::Unavailable(why) = lucidos_agent_sandbox::probe() {
+        panic!("the real sandbox is unavailable: {why}");
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let (data, own, neighbor) = legacy_policy_fixture(scratch.path());
+    let policy = topology_policy(std::slice::from_ref(&data), &own);
+    let worktrees = own.join(crate::paths::WORKTREES_SUBPATH);
+    let output = lucidos_agent_sandbox::command("/bin/sh", &policy)
+        .unwrap()
+        .args([
+            "-c",
+            r#"
+            cat "$1/../../notes.txt" &&
+            touch "$1/new" &&
+            ! touch "$1/../protected" &&
+            ! ls "$2/workspaces" &&
+            ! cat "$2/config/workspaces.json" &&
+            ! cat "$3/notes.txt"
+        "#,
+            "sh",
+        ])
+        .args([&worktrees, &data, &neighbor])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(worktrees.join("new").is_file());
+    assert!(!own.join(".lucidos/protected").exists());
 }
 
 #[test]
@@ -1059,44 +1194,46 @@ async fn a_pi_profile_is_read_by_its_own_process_only_and_written_by_none() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
-async fn managed_pi_is_readable_executable_and_not_agent_writable() {
+async fn managed_agents_are_readable_executable_and_not_agent_writable() {
     if let Availability::Unavailable(why) = lucidos_agent_sandbox::probe() {
         panic!("the real sandbox is unavailable: {why}");
     }
     let scratch = tempfile::tempdir().unwrap();
     let home = scratch.path().join("home/.lucidos");
-    let root = lucidos_home::managed_pi_dir_in(&home);
-    std::fs::create_dir_all(&root).unwrap();
-    let binary = root.join("pi");
-    std::fs::write(&binary, "#!/bin/sh\necho pi\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let roots = lucidos_home::managed_agent_dirs_in(&home);
     let policy = policy_from(&PolicyInputs {
         lucidos_home: Some(home),
         data_dirs: vec![],
         workspaces: vec![],
     });
     let sandbox = Sandbox::enforced_for_test(policy);
-    let output = sandbox.command(&binary).unwrap().output().await.unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let output = sandbox
-        .command("/bin/sh")
-        .unwrap()
-        .args([
-            "-c",
-            "cat \"$1/pi\" && ! touch \"$1/injected\" && ! echo bad > \"$1/pi\"",
-            "sh",
-        ])
-        .arg(&root)
-        .output()
-        .await
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(!root.join("injected").exists());
-    assert_eq!(
-        std::fs::read_to_string(binary).unwrap(),
-        "#!/bin/sh\necho pi\n"
-    );
+    use std::os::unix::fs::PermissionsExt;
+    for root in roots {
+        let binary = root.join("releases/revision/bin");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "#!/bin/sh\necho ready\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = sandbox.command(&binary).unwrap().output().await.unwrap();
+        assert!(output.status.success(), "{root:?}: {output:?}");
+        let output = sandbox
+            .command("/bin/sh")
+            .unwrap()
+            .args([
+                "-c",
+                "cat \"$2\" && ! touch \"$1/injected\" && ! echo bad > \"$2\"",
+                "sh",
+            ])
+            .args([&root, &binary])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{root:?}: {output:?}");
+        assert!(!root.join("injected").exists());
+        assert_eq!(
+            std::fs::read_to_string(binary).unwrap(),
+            "#!/bin/sh\necho ready\n"
+        );
+    }
 }
 
 #[test]

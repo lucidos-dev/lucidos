@@ -312,6 +312,12 @@ impl RemoteGatewayStore {
             .unwrap_or_default()
     }
 
+    pub(crate) fn pairing_snapshot(&self, name: &str) -> Option<(RemoteGateway, u64)> {
+        let data = self.data.lock().ok()?;
+        let remote = data.gateways.iter().find(|gateway| gateway.name == name)?;
+        Some((remote.clone(), self.generation()))
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.list().iter().any(|g| g.name == name)
     }
@@ -572,11 +578,13 @@ impl RemoteGatewayStore {
         register_secrets(&next);
         self.save_sealed(&next)
             .map_err(|e| format!("could not save the remote gateway store: {e}"))?;
-        *self.data.lock().map_err(unavailable)? = next;
-        let next_gen = self
-            .generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+        let next_gen = {
+            let mut data = self.data.lock().map_err(unavailable)?;
+            *data = next;
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1
+        };
         let _ = self.changes_tx.send(next_gen);
         Ok(())
     }

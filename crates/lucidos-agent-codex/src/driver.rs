@@ -26,6 +26,9 @@ use lucidos_engine::runtime::agent_sign_in::{SignInReason, SignInSuggestion};
 
 use crate::models;
 
+// INVARIANT: Bump this when a release needs a new parser shape. Keep support for older shapes.
+pub const PROTOCOL_REVISION: u32 = 1;
+
 /// Concrete [`CodingAgentDriver`] for Codex.
 #[derive(Debug, Clone)]
 pub struct CodexDriver {
@@ -76,7 +79,7 @@ impl CodingAgentDriver for CodexDriver {
             supports_plan_gate: true,
             supports_account_pin: false,
             supports_model_discovery: false,
-            supports_managed_install: false,
+            supports_managed_install: true,
             supports_mid_turn_queueing: false,
             permission_model: PermissionModel::SandboxApproval,
             skill_invocation: SkillInvocation::Slash,
@@ -123,17 +126,23 @@ impl CodingAgentDriver for CodexDriver {
         self.runtime.spawn(args, cancel).await
     }
 
+    fn upstream_install_spec(
+        &self,
+    ) -> Option<&'static lucidos_engine::engine::managed_binary::UpstreamSpec> {
+        Some(&crate::managed::SPEC)
+    }
+
+    fn protocol_revision(&self) -> Option<u32> {
+        Some(PROTOCOL_REVISION)
+    }
+
     async fn is_binary_installed(&self, override_path: Option<&str>) -> bool {
         models::detect_codex_binary(override_path, crate::prefs::CODING_AGENT_CODEX_PATH.key())
             .valid
     }
 
     async fn detect_binary(&self, override_path: Option<&str>) -> AgentBinaryStatus {
-        models::detect_codex_binary_with_version(
-            override_path,
-            crate::prefs::CODING_AGENT_CODEX_PATH.key(),
-        )
-        .await
+        models::detect_codex_binary(override_path, crate::prefs::CODING_AGENT_CODEX_PATH.key())
     }
 
     fn profile_env(&self, args: &SpawnArgs<'_>) -> std::io::Result<Vec<(OsString, OsString)>> {
@@ -253,7 +262,7 @@ impl CodingAgentDriver for CodexDriver {
 fn codex_profile_command(args: &SpawnArgs<'_>) -> std::io::Result<SandboxedCommand> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let binary =
-        crate::codex::resolve_codex_binary(home.as_deref(), args.binary_override.map(Path::new));
+        crate::codex::resolve_codex_binary(home.as_deref(), args.binary_override.map(Path::new))?;
     let (env, removed) = crate::codex::baked_lucidos_env(
         args,
         crate::runtime::lucidos_cli::lucidos_cli_dir(),

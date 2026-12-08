@@ -139,6 +139,7 @@ impl ThreadEvent {
             Self::CodingAgentPromptSent { .. } => "CodingAgentPromptSent",
             Self::CodingAgentInputRead { .. } => "CodingAgentInputRead",
             Self::CodingAgentInputDiscarded { .. } => "CodingAgentInputDiscarded",
+            Self::ChildReportTakeOffered { .. } => "ChildReportTakeOffered",
             Self::ChildReportTaken { .. } => "ChildReportTaken",
             Self::MissingHardeningDetected { .. } => "MissingHardeningDetected",
             Self::CodingAgentIdled { .. } => "CodingAgentIdled",
@@ -331,6 +332,7 @@ impl ThreadEvent {
         "CodingAgentPromptSent",
         "CodingAgentInputRead",
         "CodingAgentInputDiscarded",
+        "ChildReportTakeOffered",
         "ChildReportTaken",
         "MissingHardeningDetected",
         "CodingAgentIdled",
@@ -684,6 +686,7 @@ impl ThreadEvent {
                 owner_approval,
                 permission_request,
                 hook_input,
+                batch,
             } => Self::UserQuestionQueued {
                 tool_use_id,
                 cc_session_id,
@@ -694,6 +697,7 @@ impl ThreadEvent {
                 owner_approval,
                 permission_request,
                 hook_input,
+                batch,
             },
             other => other,
         }
@@ -711,6 +715,7 @@ impl ThreadEvent {
                 owner_approval,
                 permission_request,
                 hook_input,
+                batch,
             } => Self::UserQuestionAsked {
                 tool_use_id,
                 cc_session_id,
@@ -721,6 +726,7 @@ impl ThreadEvent {
                 owner_approval,
                 permission_request,
                 hook_input,
+                batch,
             },
             other => other,
         }

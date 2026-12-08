@@ -487,7 +487,7 @@ fn files_have_client_update_ignores_files_outside_the_bundle() {
         "crates/lucidos-app/e2e/transcript-window-fills-the-pane.spec.ts",
         "crates/lucidos-app/e2e/fixture.html",
         "crates/lucidos-app/dev-build-watch.mjs",
-        "crates/lucidos-agents-api/src/api/sdk_iframe_audio.js",
+        "crates/lucidos-api/src/api/sdk_iframe_audio.js",
         "packages/lucidos-sdk/tests/preferences.test.ts",
         "scripts/lib/e2e.ts",
         "crates/lucidos-engine/src/main.rs",
@@ -897,10 +897,10 @@ fn files_require_restart_for_sdk_bundle_sources() {
 #[test]
 fn files_require_restart_for_engine_bundled_iframe_assets() {
     assert!(files_require_restart(&[
-        "crates/lucidos-agents-api/src/api/sdk_iframe.css".into()
+        "crates/lucidos-api/src/api/sdk_iframe.css".into()
     ]));
     assert!(files_require_restart(&[
-        "crates/lucidos-agents-api/src/api/sdk_iframe_audio.js".into()
+        "crates/lucidos-api/src/api/sdk_iframe_audio.js".into()
     ]));
 }
 

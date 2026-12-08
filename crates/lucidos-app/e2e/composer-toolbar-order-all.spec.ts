@@ -2,7 +2,7 @@ import { test, expect } from './fixtures';
 import { assertHealthy, navigateToApp, waitForVisibleInput } from './helpers';
 import { psql, seedChatThread } from './db-helpers';
 
-test('composer icons and right-aligned controls stay put when clear draft toggles', async ({ page }) => {
+test('composer icons and right-aligned controls stay put when draft text changes', async ({ page }) => {
   const threadId = seedChatThread({ turns: 1, needles: [], title: 'Composer toolbar order' });
   psql(`INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id)
     VALUES (gen_random_uuid(), 'TodoListWritten',
@@ -31,16 +31,12 @@ test('composer icons and right-aligned controls stay put when clear draft toggle
     await expect(row.locator('.prompt-clear')).toHaveCount(0);
 
     await input.fill('Draft text');
-    const clear = row.locator('.prompt-clear');
-    await expect(clear).toBeVisible();
-    const clearBox = (await clear.boundingBox())!;
-    expect(clearBox.x).toBeGreaterThanOrEqual(empty[2]!.x + empty[2]!.width);
-    expect(clearBox.x + clearBox.width).toBeLessThanOrEqual(empty[3]!.x);
+    await expect(row.locator('.prompt-clear')).toHaveCount(0);
     await expect.poll(positions).toEqual(empty);
 
-    await clear.click();
+    await input.fill('');
     await expect(input).toHaveValue('');
-    await expect(clear).toHaveCount(0);
+    await expect(row.locator('.prompt-clear')).toHaveCount(0);
     await expect.poll(positions).toEqual(empty);
   } finally {
     psql(`DELETE FROM events WHERE thread_id = '${threadId}';

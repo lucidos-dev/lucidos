@@ -142,7 +142,7 @@ async fn write_missing(
             .replay_historical_event(HistoricalReplay {
                 event_id,
                 aggregate: "thread",
-                aggregate_id: &call.thread_id.to_string(),
+                aggregate_id: Some(&call.thread_id.to_string()),
                 event_type: "ContextCaptured",
                 payload: &event.to_payload(&EventMeta::NONE),
                 thread_id: Some(call.thread_id),

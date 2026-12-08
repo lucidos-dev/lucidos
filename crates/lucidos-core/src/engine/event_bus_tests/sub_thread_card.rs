@@ -3,6 +3,7 @@ use super::*;
 fn question(tool_use_id: &str) -> ThreadEvent {
     ThreadEvent::UserQuestionAsked {
         tool_use_id: tool_use_id.into(),
+        batch: None,
         cc_session_id: String::new(),
         question: "A private question".into(),
         options: vec![],

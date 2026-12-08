@@ -154,3 +154,22 @@ it('keeps live ingress and refusal banners on the error tint', () => {
     expect(backgrounds[0]).toContain('var(--accent-red)');
   }
 });
+
+it('keeps .list-row-name block-level so overflow: hidden clips even on inline spans', () => {
+  const rowName = baseRule('global/shared-components.css', '.list-row-name');
+  expect(rowName.props.get('display')).toBe('block');
+  expect(rowName.props.get('overflow')).toBe('hidden');
+  expect(rowName.props.get('text-overflow')).toBe('ellipsis');
+});
+
+it('wraps .install-row-name so long titles and the live badge never overflow narrow panels', () => {
+  const installName = baseRule('settings/system.css', '.install-row-name');
+  expect(installName.props.get('display')).toBe('flex');
+  expect(installName.props.get('flex-wrap')).toBe('wrap');
+  expect(installName.props.get('white-space')).toBe('normal');
+  expect(installName.props.get('overflow-wrap')).toBe('anywhere');
+
+  const installLive = baseRule('settings/system.css', '.install-live');
+  expect(installLive.props.get('white-space')).not.toBe('nowrap');
+  expect(installLive.props.get('max-width')).toBe('100%');
+});

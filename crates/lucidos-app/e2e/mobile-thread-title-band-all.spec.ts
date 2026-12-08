@@ -40,7 +40,7 @@ test.describe('Mobile thread title band', () => {
     await assertHealthy(page);
   });
 
-  test('centers the Users badge on a one-line title, pins it to the last row of a wrapped one, and opens the panel below it', async ({ page }) => {
+  test('centers the Users badge on a one-line title, keeps it pinned top-right on a wrapped one, and opens the panel below it', async ({ page }) => {
     const driver = { id: 'sam', name: 'Sam' };
     const users = { users: [{ ...driver, has_device: true }], you: driver.id, team: true };
     await page.route('**/api/v1/users', (route) => route.fulfill({ json: users }));
@@ -64,28 +64,27 @@ test.describe('Mobile thread title band', () => {
     const title = row.locator('.thread-title-menu');
     const badge = row.getByRole('button', { name: 'Users in this thread' });
     await expect(badge).toBeVisible();
-    const bar = row.locator('.mobile-thread-title-bar');
     const setTitleText = (text: string) => title.locator('.thread-title-label').evaluate((label, next) => {
       const textNode = Array.from(label.childNodes).find((n) => n.nodeType === Node.TEXT_NODE && n.textContent?.trim());
       textNode!.textContent = next;
     }, text);
 
     await setTitleText('Short');
-    await expect(bar).not.toHaveAttribute('data-pill-below', 'true');
     const oneLineTitle = (await title.boundingBox())!;
     const oneLineBadge = (await badge.boundingBox())!;
     expect(Math.abs(oneLineTitle.y + oneLineTitle.height / 2 - oneLineBadge.y - oneLineBadge.height / 2)).toBeLessThan(1);
 
     await setTitleText('A long title that wraps onto a second line on a phone-width header row');
-    await expect(bar).toHaveAttribute('data-pill-below', 'true');
     const titleBox = (await title.boundingBox())!;
     const badgeBox = (await badge.boundingBox())!;
-    expect(Math.abs(titleBox.y + titleBox.height - badgeBox.y - badgeBox.height)).toBeLessThan(1);
+    expect(titleBox.height).toBeGreaterThan(oneLineTitle.height + 5);
+    expect(Math.abs(badgeBox.y - titleBox.y)).toBeLessThan(1);
+    expect(badgeBox.x).toBeGreaterThanOrEqual(titleBox.x + titleBox.width - 1);
 
     await badge.click();
     const panel = row.locator('[data-role="thread-users-panel"]');
     await expect(panel.getByRole('button', { name: 'Edit users' })).toBeInViewport();
-    await expect.poll(async () => (await panel.boundingBox())?.y).toBeGreaterThanOrEqual(badgeBox.y + badgeBox.height - 1);
+    await expect.poll(async () => (await panel.boundingBox())?.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 1);
     expect(await title.boundingBox()).toEqual(titleBox);
     expect(await badge.boundingBox()).toEqual(badgeBox);
 

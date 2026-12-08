@@ -5,30 +5,35 @@ pub mod agent_context;
 pub mod agent_drafts;
 pub mod agent_host;
 pub mod agent_pause;
-pub mod agent_question;
 mod api_router;
-mod apply_all_batches;
-pub mod apply_all_driver;
-pub(crate) mod apply_estimate;
+pub mod apply_all_driver {
+    pub use crate::engine::ports::landing::{ApplyAllBatchSnapshot, ApplyAllOutcome};
+}
+pub mod apply_estimate;
 pub mod approved_plan;
 pub mod archive_family;
 pub mod archive_family_rules;
 pub mod archive_policy;
-pub mod aux_purpose;
 mod background_build;
-pub mod bash_background;
-pub mod bash_background_recovery;
-pub mod branch_recovery_queries;
-pub(crate) mod build_deferral;
+mod event_wait_facades;
+pub use event_wait_facades::{
+    agent_question, bash_background, bash_background_recovery, cc_question_wait, event_wait,
+    expected_wake, held_deliveries, question_flushes, thread_queue,
+};
+pub mod build_deferral;
+pub mod coding_agent_updates;
 pub mod managed_binary;
 pub mod model_swap;
 pub mod sign_in_contexts;
 pub mod terminal;
 pub mod thread_hold;
+pub mod user_facing_links;
 pub use build_deferral::BuildRequest;
-pub mod agent_permission;
+mod guard_facades;
+pub use guard_facades::{
+    agent_permission, command_guard, command_permission, mcp_permission, permission,
+};
 pub mod cache_ttl;
-pub mod cc_question_wait;
 pub mod change_ops;
 pub use change_ops::{apply_claim::ApplyClaim, LiveSessionInfo};
 pub use pending_handoff::Implementer;
@@ -39,10 +44,13 @@ pub mod change_summary_consumer;
 pub mod changelog;
 pub mod child_limits;
 pub mod child_report_channel;
-pub mod coding_command_grants;
 pub mod coding_task;
 pub mod coding_turn_end;
 pub mod continuation_queries;
+pub mod provider_host;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod provider_test_support;
 pub mod replay_inputs;
 pub mod resume_anchor;
 pub mod review_snapshot;
@@ -51,32 +59,18 @@ pub mod session_spawn_gate;
 pub mod sse_connections;
 pub mod thread_stop;
 pub mod turn_start_gate;
-// Scheduler boot recovery shares the turn boundary list with chat sweeps.
-pub(crate) use restore_boot::turn_terminal_events;
-pub mod command_guard;
-pub mod provider_host;
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub mod provider_test_support;
 pub use command_guard::SideEffectCategory;
-#[doc(hidden)]
-pub mod command_guard_corpus;
-pub(crate) mod command_judge;
-pub use command_judge::{classify_for_eval as classify_command_for_eval, EvalVerdict};
-pub(crate) mod command_judge_questions;
-pub mod command_permission;
 pub mod config_change;
 /// The MCP surface and the request packer share one definition of context cost.
 pub mod context;
 pub mod context_ceiling;
+pub mod context_curation;
 pub mod context_guidance;
 pub mod db_health;
 pub mod engine_version;
 /// The eval-only full-capture gate (ADR 0110). Inert without
 /// `LUCIDOS_EVAL_FULL_CAPTURE`, which only the eval harness sets.
 pub mod eval_capture;
-pub mod event_wait;
-pub mod expected_wake;
 pub mod failure_terminator;
 pub mod file_text;
 pub mod find_cache;
@@ -91,9 +85,7 @@ pub mod git_ops;
 pub mod handoff_estimate;
 pub(crate) mod handoff_history;
 pub mod handoff_state;
-pub mod held_deliveries;
-pub mod home_thread;
-pub(crate) mod image_size_hint;
+pub mod image_size_hint;
 pub mod in_place_merge;
 pub mod inline_question_repair;
 pub mod inline_tool_call_repair;
@@ -101,30 +93,30 @@ pub mod integrated;
 pub mod landing_lane;
 pub mod loaded_knowhow;
 pub mod main_check;
-pub mod mcp_permission;
 /// The memory search endpoint and pre-turn injection share the same ranking.
-pub mod memory;
-pub mod memory_consumer;
+pub mod memory {
+    pub use lucidos_core::ports::memory::{MEMORY_CORRECTED, MEMORY_CORRECTION_THRESHOLD};
+}
 pub mod merge_prompts;
 pub mod message_events;
-pub mod model_call;
+pub mod notification_plain_text;
 pub mod open_question;
 pub mod pending_answers;
 mod pending_apply_actors;
 pub mod pending_change_watch;
 pub mod pending_plugins;
-pub mod permission;
 pub mod plan_lifecycle;
+pub mod ports;
 pub(crate) mod preferences;
 pub mod presence_tracker;
 pub mod prompt_footprint;
 pub(crate) mod proxy_wasm_host;
 pub mod proxy_wasm_signer;
-pub mod question_flushes;
+pub mod raw_credential_ask;
 pub mod read_request;
 pub mod release_notices;
 pub mod reviewed_heads;
-pub(crate) mod session_capture_sql;
+pub mod session_capture_sql;
 pub mod session_claim;
 pub mod session_claim_refusal;
 pub mod session_copy;
@@ -133,31 +125,69 @@ pub mod session_follow_ups;
 pub mod session_queries;
 pub mod session_seed;
 pub mod side_question_policy;
-pub mod standing_apply;
+pub mod standing_apply {
+    pub use crate::engine::ports::landing::{
+        read_turn_settle, settling_thread_ids, standing_verdict, thread_to_resolve, AgentSessions,
+        ArmedChange, DisarmScope, SettleFacts, StandingApply, StandingVerdict, TurnSettle,
+        DISARMED_BY_OWNER,
+    };
+}
 pub mod start_failure;
-pub mod summary_tree;
+pub mod summary_tree {
+    pub use lucidos_core::engine::aux_purpose::{CompactorSelection, COMPACTOR_DEFAULTS};
+    pub use lucidos_core::ports::memory::{
+        BackfillProgress, BackfillSpend, Bounds, EffortCost, MemoryModule, ModelCost, NodeAddr,
+        NodeId, RecallLine, SearchHit, StartEstimate, StoredNode, SummaryScope, Surface,
+        TreeBackfill, TreeBackfillEstimate, TreeThread, TreeTop, ViewBlocks, ViewBudgets,
+        WorkspaceView,
+    };
+
+    pub mod log {
+        pub use lucidos_core::ports::memory::{EntryKind, ENTRY_EVENT_TYPES, TURN_END_EVENT_TYPES};
+    }
+
+    pub mod module {
+        pub use lucidos_core::ports::memory::{
+            BackfillProgress, MemoryModule, Surface, TreeBackfill, ViewBudgets,
+        };
+    }
+
+    pub mod view {
+        pub use lucidos_core::ports::memory::{
+            coding_agent_section, NodeId, ViewBlocks, WorkspaceView,
+        };
+    }
+
+    pub mod recall {
+        pub use lucidos_core::ports::memory::{RecallLine, SearchHit, TreeTop};
+    }
+
+    pub mod store {
+        pub use lucidos_core::ports::memory::{
+            summary_tree_delete_family as delete_family,
+            summary_tree_family_rebuild_count as family_rebuild_count, StoredNode, TreeThread,
+        };
+    }
+}
 pub mod supervisor_respawn_sidecar;
 pub mod switch_estimate;
 pub mod text_search;
 pub mod thread_agent;
 pub mod thread_liveness;
-pub mod thread_queue;
 pub mod thread_search;
 pub mod thread_users;
 pub mod title_match;
 pub mod todo_consumer;
 pub mod todo_state;
 pub mod tool_arg_entity_repair;
-pub mod tool_arguments;
 pub mod triage_facts;
 pub mod triage_policy;
 pub mod trigger_group_writes;
 pub mod trigger_writes;
-pub(crate) mod trusted_repo_scripts;
 pub mod turn_requirements;
 pub mod types;
 pub mod undelivered_input;
-pub(crate) mod until_restored;
+pub mod until_restored;
 pub mod user_only_message_delivery;
 pub mod user_profile;
 pub mod widget_fit;
@@ -165,16 +195,14 @@ pub mod widget_fit_sessions;
 pub mod widget_guidance;
 pub mod widgets;
 pub mod workspace_classification;
-mod workspace_deletion;
+pub mod workspace_deletion;
 pub mod workspace_directory;
-pub mod worktree_artifacts;
+pub use lucidos_core::engine::{worktree_artifacts, worktree_provision, worktree_removal};
 pub mod worktree_cleanup;
-pub mod worktree_provision;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use change_ops::bind_in_place_conflict_resolution;
 pub(crate) use change_ops::now_epoch_millis;
-pub use model_call::AuxCapture;
 // Re-exported for `api::claude_code`, which classifies an `apply_now` refusal
 // into an HTTP status by identity against this const (a 404 there means "no
 // live session" to the frontend, so misclassifying it runs the wrong fallback).
@@ -186,7 +214,7 @@ pub(crate) use context::format_history_steps;
 pub use engine_impl::release_change_claim;
 pub use landing_lane::LaneRemoval;
 pub use main_check::CloseRefusal as MainCheckCloseRefusal;
-pub(crate) use main_check::MainCheckSnapshot;
+pub use main_check::MainCheckSnapshot;
 pub use message_events::emit_routing_failure;
 pub use thread_agent::thread_agent;
 pub use thread_agent::ThreadAgent;
@@ -206,9 +234,10 @@ pub use types::*;
 
 use crate::core::{AppManager, ArtifactManager, EventStore};
 use crate::llm::LlmProvider;
-use crate::memory::{EmbedderSlot, PgVectorIndex};
+use crate::memory::{EmbedderSlot, MemoryIndexHandle};
 use crate::runtime::{AgentBackend, AgentRuntime, BrowserBackend, CodingAgent, PythonBackend};
 use git_ops::auto_commit_safe_files_if_dirty;
+use lucidos_core::ports::memory::{ContextService, MemoryService, SummaryTreeService};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -560,7 +589,10 @@ pub struct LucidosEngine {
     /// lands. Until then memory features degrade descriptively. See
     /// `memory::EmbedderSlot`.
     pub embedder: Arc<EmbedderSlot>,
-    pub memory_index: Option<PgVectorIndex>,
+    memory_index: std::sync::OnceLock<Arc<dyn MemoryIndexHandle>>,
+    memory_service: std::sync::OnceLock<Arc<dyn MemoryService>>,
+    context_service: std::sync::OnceLock<Arc<dyn ContextService>>,
+    summary_tree_service: std::sync::OnceLock<Arc<dyn SummaryTreeService>>,
     /// Vertex project ID — used to build image providers on demand.
     pub vertex_project_id: String,
     /// Shared region handle, updated in place when `vertex_region` changes.
@@ -585,8 +617,8 @@ pub struct LucidosEngine {
     /// Ephemeral by design. Losing it on restart permits a duplicate call and
     /// nothing worse: the cache is the `ConversationSummarized` event.
     pub summarizing_threads: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
-    rebuilding_memory: AtomicBool,
-    cancel_rebuild: AtomicBool,
+    rebuilding_memory: Arc<AtomicBool>,
+    cancel_rebuild: Arc<AtomicBool>,
     /// Set once the engine has begun graceful shutdown or a restart (`main.rs`
     /// signal handler and `abort_in_flight_for_restart`). Never reset; the
     /// process is on its way out.
@@ -692,9 +724,6 @@ pub struct LucidosEngine {
     /// engines each get their own latch. See
     /// `engine::frontend_refresh::warn_once_if_frontend_worktree_pinned`.
     frontend_worktree_pin_warned: std::sync::atomic::AtomicBool,
-    /// The Tree memory module's compactor, once the workspace first chose
-    /// Tree. Runtime only: the backfill's durable state is in the database.
-    summary_tree: crate::engine::summary_tree::Runtime,
     /// Dev-only: the one supervised Vite dev server showing a coding-agent
     /// worktree's frontend before Apply. One slot per workspace by design (see
     /// `engine::frontend_preview`). Ephemeral by the statelessness rule: it is a
@@ -834,9 +863,8 @@ pub struct LucidosEngine {
     pub sent_device_contexts: Arc<agent_context::SentDeviceContexts>,
     /// The changes an apply holds right now. See `change_ops::apply_claim`.
     pub(crate) apply_claims: Arc<change_ops::apply_claim::ApplyClaims>,
-    /// The live workspace *view snapshots* of the Tree memory module, one per
-    /// view budget. A cache: a restart folds them afresh.
-    pub view_snapshots: crate::engine::summary_tree::view::ViewSnapshots,
+    /// Threads currently running an `apply_now` request or background task.
+    pub apply_now_claims: Arc<in_place_merge::ApplyNowClaims>,
     /// Cached verdicts of the recall tool's `find`, by query and line.
     pub find_cache: find_cache::FindCache,
     /// Registered coding-agent backends (Claude Code, Codex, …).
@@ -870,8 +898,10 @@ pub struct LucidosEngine {
     /// Limits concurrent CC process startups to prevent CPU contention.
     /// Acquired before spawn_or_resume(), released after Init event.
     pub cc_startup_semaphore: Arc<tokio::sync::Semaphore>,
-    /// MCP server manager — handles lifecycle, tool discovery, and tool calls
-    pub mcp_manager: crate::mcp::McpManager,
+    /// Registered once at boot by `lucidos-engine-bin` with the `lucidos-guard`
+    /// implementation (command guard, permissions, and MCP server manager).
+    pub(crate) guard_service:
+        std::sync::OnceLock<Arc<dyn lucidos_core::ports::guard::GuardService>>,
     /// Pending coding-agent permission prompts, deduped by `(thread, tool, input)` so
     /// parallel/repeat tool calls collapse onto one card. See
     /// `agent_permission` module docs.
@@ -886,58 +916,31 @@ pub struct LucidosEngine {
     /// dedup / session-allow mechanism. The chat agent's loop blocks in-process
     /// on the entry's broadcast. See `mcp_permission`.
     pub pending_mcp_permission: Arc<std::sync::Mutex<agent_permission::PermissionState>>,
-    /// Rendezvous map for the AskUserQuestion PreToolUse hook — the hook's
-    /// long-poll handler waits on a receiver here; `answer_pending_question`
-    /// notifies it when the user picks an answer. See `cc_question_wait` docs.
-    pub question_wait_registry: cc_question_wait::QuestionWaitRegistry,
+    /// Root-registered event-wait service (`lucidos-event-wait`). Owns all
+    /// live event waits, wait re-entry, cache keep-alive state, thread queue,
+    /// background bash tasks, and question wait rendezvous.
+    pub(crate) event_wait_service:
+        Arc<std::sync::OnceLock<Arc<dyn crate::engine::ports::event_wait::EventWaitPort>>>,
+    /// Zero-state handle to the `QuestionWaitRegistry` in `lucidos-event-wait`.
+    pub question_wait_registry: crate::engine::ports::event_wait::QuestionWaitHandle,
     /// Per-`change_id` stash for the actor of an in-flight Apply that hands
     /// the merge off to a fresh Claude Code subprocess (Tier 3 slow path / conflict
     /// resolution). The cleanup in `agent_session::run_session` takes the
     /// actor back out so `ChangeApplied` / `ChangeApplyFailed` carry the
     /// device that clicked Apply instead of collapsing to "Lucidos Engine".
     pub pending_apply_actors: pending_apply_actors::PendingApplyActors,
-    /// In-flight Apply All batches (see `apply_all_batches`). Each entry is
-    /// the live state of one batch — what's been applied, what's failed,
-    /// what's still pending. The driver advances the batch from inside
-    /// `emit_change_applied` / `emit_apply_failed` so the conflict-recovery
-    /// suspension+resume happens organically: the recovery CC's eventual
-    /// `ChangeApplied` for the conflict member triggers the next apply
-    /// via the same hook the happy path uses.
-    pub apply_all_batches: Arc<tokio::sync::Mutex<apply_all_batches::ApplyAllRegistry>>,
     /// How long hardening and conflict resolution usually take, served to the
     /// Changes panel and its apply toasts. A cache over the events table.
     pub apply_estimates: Arc<apply_estimate::ApplyEstimateCache>,
-    /// Sender for the apply-all driver task. `emit_change_applied` /
-    /// `emit_apply_failed` push `Applied` / `Failed` messages here; the
-    /// driver task (spawned at engine startup via `start_apply_all_driver`)
-    /// is the only consumer. The channel decouples the recursive
-    /// `apply_change → emit_change_applied → driver → apply_change` cycle —
-    /// without it the futures form an async recursion the compiler can't
-    /// auto-trait-check for Send.
-    pub(crate) apply_all_drive_tx:
-        tokio::sync::mpsc::UnboundedSender<apply_all_driver::ApplyAllDriveMsg>,
-    /// The landing lane's driver channel. Apply, the change emitters, Discard
-    /// and Set aside send here, and only the driver task reads it.
-    pub(crate) landing_lane_tx: tokio::sync::mpsc::UnboundedSender<landing_lane::LaneMsg>,
-    /// The lane as clients see it. Only the lane's driver writes it, after
-    /// each message it handles.
-    pub(crate) landing_setting_gate: tokio::sync::Mutex<()>,
-    pub(crate) landing_lane_snapshot: std::sync::RwLock<landing_lane::LaneSnapshot>,
+    /// INVARIANT: An agent, demo, eval or e2e workspace. It never lands or checks
+    /// main, whatever its settings say (ADR 0868).
+    pub machine_made_workspace: bool,
     /// Wakes the follow task before its interval runs out. A paired gateway
     /// that just landed sends it (ADR 0589).
     pub(crate) follow_main_nudge: tokio::sync::Notify,
-    /// The main check's driver channel. The bus subscriber, Close and
-    /// recovery send here, and only the driver task reads it.
-    pub(crate) main_check_tx: tokio::sync::mpsc::UnboundedSender<main_check::MainCheckMsg>,
-    /// The main check as clients see it. Only its driver writes it.
-    pub(crate) main_check_snapshot: std::sync::RwLock<main_check::MainCheckSnapshot>,
-    /// The running check's child, so shutdown can stop it.
-    pub(crate) main_check_runner: Arc<main_check::RunnerSlot>,
-    /// Threads carrying a *standing apply*: the owner's instruction to apply a
-    /// change once the thread settles (ADR 0168 clause 5). The in-memory half
-    /// of `standing_applies`, so the bus subscriber filters on a lock rather
-    /// than a query. See `engine::standing_apply`.
-    pub(crate) standing_applies: Arc<standing_apply::ArmedThreads>,
+    /// Root-registered landing service (`lucidos-landing`).
+    pub(crate) landing_service:
+        std::sync::OnceLock<Arc<dyn crate::engine::ports::landing::LandingPort>>,
     /// Weak self-reference for spawning background tasks that need Arc<Self>
     self_arc: std::sync::OnceLock<std::sync::Weak<LucidosEngine>>,
     /// EventBus — single emission point for all domain events.
@@ -960,7 +963,12 @@ pub struct LucidosEngine {
     /// upgrade is refused and every start stays paired with one end. Transient:
     /// a call cannot outlive the process holding its socket, and the boot sweep
     /// settles what a dead one left behind.
-    pub voice_sessions: crate::voice::registry::LiveVoiceSessions,
+    pub voice_sessions: crate::engine::ports::voice::LiveVoiceSessions,
+    /// Root-registered host implementing voice calls from `lucidos-voice`.
+    pub(crate) voice_call_host:
+        std::sync::OnceLock<Arc<dyn crate::engine::ports::voice::VoiceCallHost>>,
+    /// Root-registered disk-usage and worktree-cleanup service from `lucidos-git`.
+    pub(crate) git_service: std::sync::OnceLock<Arc<dyn lucidos_core::ports::git::GitService>>,
     /// Threads with a namer at work: generating a name, or waiting to retry one.
     ///
     /// A thread is named once, and the namer's "no title yet" read alone cannot
@@ -1008,53 +1016,30 @@ pub struct LucidosEngine {
     /// direct apply lands in sequence order, and the subscriber's ordered
     /// replay can then only agree with it.
     pub(crate) trigger_write_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Tasks for the `run_bash_background` chat tool: the running ones, plus
-    /// completions retained briefly so a `bash_output` drain arriving at the
-    /// completion instant still gets the final tail. Every finish is persisted
-    /// to the events stream as `BackgroundBashCompleted`, which is what serves
-    /// a drain after the retention window closes. See
-    /// `bash_background.rs`.
-    pub bash_background: bash_background::BackgroundBashRegistry,
+    /// Registered once at boot by `lucidos-engine-bin` with the `lucidos-scheduler`
+    /// implementation.
+    pub(crate) scheduler_service:
+        std::sync::OnceLock<Arc<dyn lucidos_core::ports::scheduler::SchedulerService>>,
+    /// Root-registered Wave D ports (`lucidos-api-proxy`, `lucidos-tools`,
+    /// `lucidos-chat`, `lucidos-agent-loop`, `lucidos-agent-session`).
+    pub(crate) proxy_port: std::sync::OnceLock<Arc<dyn crate::engine::ports::proxy::ProxyPort>>,
+    pub(crate) tool_registry_port:
+        std::sync::OnceLock<Arc<dyn crate::engine::ports::tools::ToolRegistryPort>>,
+    pub(crate) chat_port: std::sync::OnceLock<Arc<dyn crate::engine::ports::chat::ChatPort>>,
+    pub(crate) agent_loop_port:
+        std::sync::OnceLock<Arc<dyn crate::engine::ports::agent_loop::AgentLoopPort>>,
+    pub(crate) agent_session_port:
+        std::sync::OnceLock<Arc<dyn crate::engine::ports::agent_session::AgentSessionPort>>,
+    /// Zero-state handle to `BackgroundBashRegistry` in `lucidos-event-wait`.
+    pub bash_background: crate::engine::ports::event_wait::BackgroundBashHandle,
     /// Each thread's live terminal (ADRs 0356 and 0820). See `terminal/mod.rs`.
     pub terminals: terminal::TerminalRegistry,
-    /// The *Thread Queue* — system-wide admission control for background
-    /// spawns (event-trigger fires, cron fires, agent-driven sub-thread /
-    /// coding-agent spawns). User-initiated chat never routes through it.
-    /// In-memory queue/active state mirrors the `thread_queue` projection
-    /// and is rebuilt from it at boot (`recover_persisted_entries`).
-    pub thread_queue: Arc<thread_queue::ThreadQueue>,
-    /// Live *event waits* (`engine::event_wait`): the threads currently parked
-    /// on, or watching for, an event. One `Arc` so the bus subscriber, the
-    /// deadline sweep, the `await_event` tool (registration, the duplicate
-    /// refusal and the live-wait cap) and the cancel sites all address the same
-    /// cache.
-    ///
-    /// Allowed-ephemeral per CLAUDE.md, and unusually strictly so: the
-    /// persisted `EventWaitStarted` **is** the wait (ADR 0047), and
-    /// `rebuild_event_waits` reconstructs this whole map from the event store
-    /// at boot. There is no `thread_event_waits` table and must not be one.
-    pub live_waits: Arc<event_wait::LiveWaits>,
-    /// Sender for the event-wait re-entry task. A resolved wait pushes a
-    /// [`event_wait::WaitReentryRequest`] here and the consumer (started at boot
-    /// via `start_wait_reentry_consumer`) runs the actual turn.
-    ///
-    /// The indirection is required, not stylistic: see `WAIT_REENTRY_RX`.
-    pub(crate) wait_reentry_tx: tokio::sync::mpsc::UnboundedSender<event_wait::WaitReentryRequest>,
-    /// When the engine last sent each thread a *cache keep-alive*. A cache
-    /// only: it stops a second beat while the first one's request is still
-    /// on its way. The schedule itself derives from persisted events.
-    pub(crate) keep_alive_beats: event_wait::KeepAliveBeats,
-    /// How long this workspace's keep-alive waits ran, for the odds a
-    /// status shows. A cache, rebuilt hourly from events.
-    pub(crate) keep_alive_durations: Arc<event_wait::WaitDurationsCache>,
-    /// The keep-alive's re-estimates asked for when a ping plan ran out.
-    pub(crate) keep_alive_re_estimates: event_wait::ReEstimates,
-    /// Each Lucidos Agent thread's last request, for its prefill beats. A
-    /// cache: a restart loses it, and the thread pays one rewrite.
-    pub remembered_requests: Arc<event_wait::RememberedRequests>,
-    /// Held by a keep-alive tick and by the per-thread switch. A tick that read
-    /// a thread before the switch never writes its stale status after it.
-    pub(crate) keep_alive_status_writes: tokio::sync::Mutex<()>,
+    /// Zero-state handle to `ThreadQueue` in `lucidos-event-wait`.
+    pub thread_queue: crate::engine::ports::event_wait::ThreadQueueHandle,
+    /// Zero-state handle to `LiveWaits` in `lucidos-event-wait`.
+    pub live_waits: crate::engine::ports::event_wait::LiveWaitsHandle,
+    /// Zero-state handle to `RememberedRequests` in `lucidos-event-wait`.
+    pub remembered_requests: crate::engine::ports::event_wait::RememberedRequestsHandle,
 }
 
 /// RAII guard that removes a thread from active_threads when dropped.
@@ -1114,23 +1099,6 @@ impl Drop for ThreadGuard {
 // to start_parent_callback_listener() (called after Arc::new(engine)).
 thread_local! {
     static PARENT_CALLBACK_RX: std::cell::RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<event_bus::ParentCallback>>> = const { std::cell::RefCell::new(None) };
-    /// Apply-All driver receiver — same pattern as PARENT_CALLBACK_RX. The
-    /// channel is created inside `LucidosEngine::new`; the tx is stored on
-    /// the engine struct, and the rx is stashed here so
-    /// `start_apply_all_driver` (called after `Arc::new(engine)`) can pick
-    /// it up.
-    static APPLY_ALL_DRIVE_RX: std::cell::RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<apply_all_driver::ApplyAllDriveMsg>>> = const { std::cell::RefCell::new(None) };
-    /// Landing lane receiver, same pattern as `APPLY_ALL_DRIVE_RX`.
-    static LANDING_LANE_RX: std::cell::RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<landing_lane::LaneMsg>>> = const { std::cell::RefCell::new(None) };
-    /// Main check receiver, same pattern as `APPLY_ALL_DRIVE_RX`.
-    static MAIN_CHECK_RX: std::cell::RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<main_check::MainCheckMsg>>> = const { std::cell::RefCell::new(None) };
-    /// Event-wait re-entry receiver, same pattern again. Here the channel is
-    /// load-bearing rather than a convenience: registration runs its catch-up
-    /// scan inline, so without it `run_agentic_loop` awaits a delivery which
-    /// awaits a re-entry into `run_agentic_loop`, a cyclic future whose
-    /// `Send`-ness rustc cannot infer (exactly as noted on
-    /// `apply_all_drive_tx`). A plain-data message over a channel has no cycle.
-    static WAIT_REENTRY_RX: std::cell::RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<event_wait::WaitReentryRequest>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// What one read of the bus asks of a subscriber that mirrors a setting.
@@ -1485,6 +1453,7 @@ pub(crate) fn migrate_legacy_auth_modules_dir(workspace_path: &Path) {
 
 pub mod engine_impl;
 pub mod restore_boot;
+pub mod restore_boot_settlement;
 pub use engine_impl::{mask_stored_events, ScriptRun};
 
 /// `processing_thread_ids - all_cc_thread_ids`. Idle coding-agent sessions stay in
@@ -2050,9 +2019,6 @@ mod event_bus_engine_tests;
 mod changes_reader_tests;
 
 #[cfg(test)]
-mod shell_label_tests;
-
-#[cfg(test)]
 mod plugin_release_tests;
 
 #[cfg(test)]
@@ -2068,3 +2034,39 @@ mod resume_history_tests;
 mod announced_surfaces_tests;
 #[cfg(test)]
 mod retired_question_tests;
+
+#[cfg(test)]
+mod model_call_trigger_tests {
+    use crate::engine::event_bus::EventBus;
+    use crate::engine::model_call::CallDetail;
+    use crate::engine::{AuxCapture, ContextPurpose};
+    use crate::test_support::{setup_test_db, teardown_test_db};
+
+    #[tokio::test]
+    async fn a_capture_stated_as_a_trigger_fire_stamps_its_row() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+
+        AuxCapture::for_thread_or_home(&bus, None, ContextPurpose::Proxy)
+            .for_trigger_fire(Some("trg-hourly".into()))
+            .record_usage_detailed("gpt-5.4", 10, None, CallDetail::default())
+            .await;
+        crate::scheduler::user_tasks::ACTIVE_TRIGGER_ID
+            .scope("trg-ambient".into(), async {
+                AuxCapture::for_thread_or_home(&bus, None, ContextPurpose::Proxy)
+                    .record_usage_detailed("gpt-5.4", 10, None, CallDetail::default())
+                    .await;
+            })
+            .await;
+
+        let stamps: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT emitting_trigger_id FROM events \
+             WHERE event_type = 'ContextCaptured' ORDER BY sequence",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stamps, vec![Some("trg-hourly".to_string()), None]);
+        teardown_test_db(&db).await;
+    }
+}

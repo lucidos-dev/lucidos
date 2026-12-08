@@ -173,7 +173,7 @@ function TreeThreadRow({ thread, onOpen }: { thread?: SummaryTreeThread; onOpen?
   return (
     <div class={`list-row tree-thread-row${sk ? '' : ' clickable'}`} onClick={sk ? undefined : onOpen}>
       <div class="list-row-info">
-        <SkText class="title list-row-name" w="12rem">
+        <SkText class="title list-row-name" as="div" w="12rem">
           {thread && storedThreadTitle(thread.title)}
         </SkText>
         <div class="list-row-details">

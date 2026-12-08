@@ -36,10 +36,11 @@ describe('settings navigation', () => {
     expect(settingsSubviewLabel('access')).toBe('Access');
   });
 
-  it('groups the home rows into contiguous runs, so a heading is emitted on change', () => {
+  it('groups the home rows into contiguous runs with This device first, so Appearance stays on the first screen', () => {
     const groups = SETTINGS_NAV_ITEMS.map((i) => i.group);
     const runs = groups.filter((g, i) => g !== groups[i - 1]);
-    expect(runs).toEqual(['Assistant', 'Workspace', 'Gateway', 'This device']);
+    expect(runs).toEqual(['This device', 'Assistant', 'Workspace', 'Gateway']);
+    expect(SETTINGS_NAV_ITEMS[0]?.key).toBe('appearance');
   });
 
   it('labels every home row in Title Case', () => {

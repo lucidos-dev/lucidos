@@ -34,7 +34,7 @@ fn codex_driver_identity_and_capabilities() {
     assert!(caps.supports_plan_gate);
     assert!(!caps.supports_account_pin);
     assert!(!caps.supports_model_discovery);
-    assert!(!caps.supports_managed_install);
+    assert!(caps.supports_managed_install);
     assert_eq!(caps.permission_model, PermissionModel::SandboxApproval);
     assert_eq!(caps.skill_invocation, SkillInvocation::Slash);
     assert!(driver.legacy_branch_prefixes().is_empty());

@@ -63,8 +63,9 @@ also drops any unredeemed receipt immediately.
 
 Return access (and an ordinary pairing) lets an agent *ask* to start a thread.
 Whether the receiving gateway lets it is a second, per-pairing choice there:
-its **remote start setting**, `allow`, `ask` or `deny`. Default `deny`, for
-new and existing pairings alike.
+its **remote start setting**, `allow`, `ask` or `deny`. This amendment
+originally defaulted all pairings to `deny`. The local mint amendment below
+changes that default only for new secrets minted on the receiving gateway.
 
 - The receiving gateway decides, because only it knows its own pairing. It
   refuses a `deny` spawn with a message naming the setting. It signs `allow`
@@ -97,6 +98,18 @@ list. Also rejected: asking the sending gateway's owner, who does not own the
 receiving workspace. Also rejected: probing the engine's health for the
 capability before a spawn. That costs a hop, and the engine can change between
 the probe and the spawn. The route itself is the capability.
+
+### Amendment: default to Ask me on a local mint
+
+When the receiving gateway mints a new secret from its own Settings or CLI,
+it defaults to `ask`. A permitted start can reach the owner for a decision,
+but no model runs until the owner allows it. In Settings, the user can choose
+`allow`, `ask` or `deny` before minting.
+
+Existing pairings keep their setting. Stored pairings without a setting still
+read as `deny`. A secret minted through the Admin hop starts at `deny`, and
+the hop refuses any explicit remote start setting ([ADR 0830](0830-remote-gateway-admin-hop.md)).
+A gateway's Admin grant cannot give another pairing thread-start permission.
 
 ## Consequences
 

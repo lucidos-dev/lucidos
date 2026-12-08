@@ -154,13 +154,13 @@ app runs in. The whole reachable set, with the methods each opens:
 
 Most of those have a namespace of their own, which is the better way to call
 them. The SDK's copy of the list is generated from `ROUTE_REACH` in
-`crates/lucidos-agents-api/src/api/app_reach.rs`, so it cannot drift.
+`crates/lucidos-api/src/api/app_reach.rs`, so it cannot drift.
 
 Denied, and why:
 
 | Denied | Why |
 |---|---|
-| credentials, backup keys, OAuth accounts, the email account | the secret never enters the iframe, which is what `lucidos.proxy` exists for |
+| credentials, backup keys, OAuth accounts, the email account, `/email/mailbox`, `/email/mail/*` | the secret never enters the iframe, which is what `lucidos.proxy` exists for |
 | `/chat/stream`, thread creation, follow-ups, compose | `lucidos.ui.startThread()` prefills and never submits, so the user always sends their own prompt |
 | answering a question, every consent route, the `/internal/` tree | an app never answers as the user |
 | `/permissions`, permission batches, a thread's `/hold` | only the owner grants, revokes, holds or resumes, and an app is never the owner |
@@ -176,7 +176,7 @@ Provider hold status and manual clear are host-only: apps cannot call `/models/s
 Use Settings → Providers for **Try now**. Provider hold notifications use the existing navigation tap to that page.
 
 If your app needs a denied route, say so rather than working around it. The
-list lives in `crates/lucidos-agents-api/src/api/app_reach.rs`, and opening a route
+list lives in `crates/lucidos-api/src/api/app_reach.rs`, and opening a route
 is a deliberate decision (ADR 0231).
 
 **Prefer a namespace where one exists.** `lucidos.data.read` gives you text
@@ -185,6 +185,15 @@ and `lucidos.proxy` handles a non-JSON body. This is the hatch, not the front
 door.
 
 ## lucidos.oauth: OAuth Token Access
+
+Use `lucidos.proxy(provider).fetch(...)` for HTTP calls. Raw tokens are for a
+browser library that needs one in the page, such as Spotify Web Playback or
+Google Picker. Inside the shell, the owner must choose **Always for this app**
+on the permission card in the home thread. Until then, the call returns 403
+with reason `raw_credential_not_granted`. Settings lists grants with Revoke.
+
+A standalone same-origin app tab carries no app stamp (ADR 0231) and keeps
+owner access. The per-app gate applies inside the Lucidos shell only.
 
 Fetch a short-lived OAuth access token for a connected provider, for in-browser SDKs that need a bearer token in JavaScript (e.g. the Spotify Web Playback SDK). The engine looks up the connected account and refreshes the token if it is expired or expires within 60s. It returns ONLY the access token: the refresh token never leaves the engine.
 

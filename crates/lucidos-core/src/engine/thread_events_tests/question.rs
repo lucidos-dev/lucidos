@@ -4,6 +4,7 @@ use super::*;
 fn user_question_asked_serialization() {
     let event = ThreadEvent::UserQuestionAsked {
         tool_use_id: "tu_1".into(),
+        batch: None,
         cc_session_id: "sess_abc".into(),
         question: "Pick one:".into(),
         options: vec![
@@ -51,6 +52,30 @@ fn user_question_asked_serialization() {
         "None preview should be skipped"
     );
     assert_eq!(v["worktree_path"], "/tmp/cc-abc");
+    assert!(v.get("batch").is_none());
+}
+
+#[test]
+fn user_question_batch_survives_queue_round_trip() {
+    let batch = serde_json::json!({"index": 1, "headers": ["Scope", null, "Timing"]});
+    let mut raw = serde_json::json!({
+        "type": "UserQuestionAsked",
+        "tool_use_id": "tu_1",
+        "cc_session_id": "sess_abc",
+        "question": "Which profile?",
+    });
+    let legacy: ThreadEvent = serde_json::from_value(raw.clone()).unwrap();
+    assert!(serde_json::to_value(legacy).unwrap().get("batch").is_none());
+
+    raw["batch"] = batch.clone();
+    let event: ThreadEvent = serde_json::from_value(raw).unwrap();
+    let queued = serde_json::to_value(event.into_queued()).unwrap();
+    assert_eq!(queued["type"], "UserQuestionQueued");
+    assert_eq!(queued["batch"], batch);
+    let queued: ThreadEvent = serde_json::from_value(queued).unwrap();
+    let posted = serde_json::to_value(queued.queued_into_asked()).unwrap();
+    assert_eq!(posted["type"], "UserQuestionAsked");
+    assert_eq!(posted["batch"], batch);
 }
 
 #[test]
@@ -101,6 +126,7 @@ fn answer_images_round_trip() {
 fn user_question_asked_empty_options_skipped() {
     let event = ThreadEvent::UserQuestionAsked {
         tool_use_id: "tu_1".into(),
+        batch: None,
         cc_session_id: "sess_abc".into(),
         question: "Continue?".into(),
         options: vec![],
@@ -125,6 +151,7 @@ fn user_question_asked_empty_options_skipped() {
 fn user_question_asked_event_type() {
     let event = ThreadEvent::UserQuestionAsked {
         tool_use_id: "tu_1".into(),
+        batch: None,
         cc_session_id: "sess_abc".into(),
         question: "?".into(),
         options: vec![],
@@ -142,6 +169,7 @@ fn user_question_asked_event_type() {
 fn user_question_asked_carries_multi_select() {
     let event = ThreadEvent::UserQuestionAsked {
         tool_use_id: "tu_1".into(),
+        batch: None,
         cc_session_id: "sess".into(),
         question: "Pick many:".into(),
         options: vec![],

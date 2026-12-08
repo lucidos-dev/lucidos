@@ -28,6 +28,7 @@ export type {
   MessageOrigin,
   PluginSetupCause,
   PluginSetupOccasion,
+  QuestionBatch,
   QuestionOption,
   RetryOf,
   RetrySkipReason,
@@ -67,8 +68,15 @@ export function isEngineRaisedCard(event: Extract<ThreadEvent, { type: 'UserQues
   return !!event.hook_input || (event.permission_request !== undefined && event.permission_request.prepared === undefined);
 }
 
+export function isWakingEnginePermission(event: Extract<ThreadEvent, { type: 'UserQuestionAsked' }>): boolean {
+  const request = event.permission_request;
+  return !event.hook_input && request?.wakes_thread === true && request.prepared === undefined;
+}
+
 export function wakesNoAgent(event: Extract<ThreadEvent, { type: 'UserQuestionAsked' }>): boolean {
-  return isEngineRaisedCard(event) && !engineSteps.has(event.permission_request?.action ?? '');
+  return isEngineRaisedCard(event)
+    && !isWakingEnginePermission(event)
+    && !engineSteps.has(event.permission_request?.action ?? '');
 }
 
 const engineSteps: ReadonlySet<string> = new Set(ENGINE_STEP_ACTIONS);
@@ -140,6 +148,7 @@ export function originMode(origin: MessageOrigin | undefined): ActorMode {
     case 'workspace':   return origin.mode ?? 'human';
     case 'thread_link': return origin.mode ?? 'agent';
     case 'agent':       return 'agent';
+    case 'owning_agent': return 'agent';
     case 'webhook':     return 'engine';
     case 'event_hook':  return 'engine';
     case 'engine':      return 'engine';

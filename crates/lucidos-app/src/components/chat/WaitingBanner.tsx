@@ -9,9 +9,8 @@ import { exitItems, threadBlocker } from '../../store/actions/threadBlockers';
 import type { ThreadState } from '../../store/thread-events';
 import { viewThreadCcDiff } from '../../store/actions/repositories';
 import { ToggleIconButton } from '../shared/ToggleIconButton';
-import { ArchiveIcon, CheckIcon, DiffIcon, InFlightIcon, MoreIcon, HoldIcon, StandingApplyIcon, TrashIcon } from '../shared/icons';
-import { renderMenuAction, type HeaderActionSpec } from '../layout/headerActions';
-import { OverflowMenu } from '../shared/OverflowMenu';
+import { ArchiveIcon, CheckIcon, DiffIcon, InFlightIcon, HoldIcon, StandingApplyIcon, TrashIcon } from '../shared/icons';
+import type { HeaderActionSpec } from '../layout/headerActions';
 import { useTouchActivated } from '../../hooks/useTouchActivated';
 import { blurPromptInputIfFocused } from './promptFocus';
 import { tooltipWithShortcut } from '../../store/actions/keybindings';
@@ -24,11 +23,6 @@ const DIFF_TOOLTIP = 'Show what this thread changed';
 
 const DIFF_KEY = 'thread-diff';
 const STANDING_APPLY_KEY = 'standing-apply';
-
-export const DIFF_APPLY_MERGE = {
-  keys: [DIFF_KEY, STANDING_APPLY_KEY],
-  foldKey: 'diff-and-standing-apply',
-} as const;
 
 const BANNER_CLOSE_KINDS: ReadonlySet<string> = new Set(['discard', 'apply', 'hold', 'archive']);
 
@@ -314,19 +308,6 @@ export function DiffButton({ threadId, attrs }: { threadId: string; attrs?: Reco
     >
       <DiffIcon />
     </button>
-  );
-}
-
-export function DiffApplyMenu({ members, attrs }: { members: readonly HeaderActionSpec[]; attrs: Record<string, string> }) {
-  const armed = members.some((m) => m.key === STANDING_APPLY_KEY && m.active);
-  const label = armed ? 'Diff and standing apply (armed)' : 'Diff and standing apply';
-  return (
-    <OverflowMenu
-      ariaLabel={label}
-      triggerAttrs={{ ...attrs, 'data-role': 'diff-apply-menu', ...(armed ? { 'data-tone': 'armed', 'aria-pressed': 'true' } : {}) }}
-      face={{ class: 'icon-btn header-icon', label, children: <MoreIcon /> }}
-      items={(ctx) => members.map((a) => renderMenuAction(a, ctx))}
-    />
   );
 }
 

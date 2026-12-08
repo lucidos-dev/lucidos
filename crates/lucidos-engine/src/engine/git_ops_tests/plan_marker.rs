@@ -169,14 +169,14 @@ fn validate_plan_files_trims_and_drops_empty_entries() {
 #[test]
 fn bounded_fix_violations_names_only_what_left_the_bound() {
     let bound = vec![
-        "crates/lucidos-agents-api/src/api/proxy.rs".to_string(),
-        "crates/lucidos-agents-api/src/api/proxy_tests.rs".to_string(),
+        "crates/lucidos-api-proxy/src/api/proxy.rs".to_string(),
+        "crates/lucidos-api-proxy/src/api/proxy_tests.rs".to_string(),
     ];
     assert!(bounded_fix_violations(&bound, &bound).is_empty());
     assert!(bounded_fix_violations(&bound, &[]).is_empty());
 
     let strayed = vec![
-        "crates/lucidos-agents-api/src/api/proxy.rs".to_string(),
+        "crates/lucidos-api-proxy/src/api/proxy.rs".to_string(),
         "crates/lucidos-app/src/main.tsx".to_string(),
     ];
     assert_eq!(
@@ -185,7 +185,7 @@ fn bounded_fix_violations_names_only_what_left_the_bound() {
     );
 
     let with_plan = vec![
-        "crates/lucidos-agents-api/src/api/proxy.rs".to_string(),
+        "crates/lucidos-api-proxy/src/api/proxy.rs".to_string(),
         "docs/plans/2026-08-29-wider.md".to_string(),
     ];
     assert!(bounded_fix_violations(&bound, &with_plan).is_empty());
@@ -675,8 +675,8 @@ async fn bounded_security_fix_stores_and_returns_its_bound() {
     let head_sha = current_head_sha(&repo_path).await.unwrap();
 
     let bound = vec![
-        "crates/lucidos-agents-api/src/api/proxy.rs".to_string(),
-        "crates/lucidos-agents-api/src/api/proxy_tests.rs".to_string(),
+        "crates/lucidos-api-proxy/src/api/proxy.rs".to_string(),
+        "crates/lucidos-api-proxy/src/api/proxy_tests.rs".to_string(),
     ];
     record_planned(
         &pool,
@@ -712,9 +712,9 @@ async fn bounded_security_fix_stores_and_returns_its_bound() {
     );
 
     let wider = vec![
-        "crates/lucidos-agents-api/src/api/proxy.rs".to_string(),
-        "crates/lucidos-agents-api/src/api/proxy_tests.rs".to_string(),
-        "crates/lucidos-agents-api/src/api/proxy_builtin.rs".to_string(),
+        "crates/lucidos-api-proxy/src/api/proxy.rs".to_string(),
+        "crates/lucidos-api-proxy/src/api/proxy_tests.rs".to_string(),
+        "crates/lucidos-api-proxy/src/api/proxy_builtin.rs".to_string(),
     ];
     record_planned(
         &pool,

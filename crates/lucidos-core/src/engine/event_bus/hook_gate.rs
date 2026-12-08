@@ -100,6 +100,7 @@ impl EventBus {
         input.starter_id = Some(start.starter_id);
         let event = ThreadEvent::UserQuestionAsked {
             tool_use_id: start.card_id.to_string(),
+            batch: None,
             cc_session_id: String::new(),
             question: input.label.clone(),
             options: input.question_options(),

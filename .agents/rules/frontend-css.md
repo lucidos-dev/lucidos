@@ -2,17 +2,14 @@
 paths:
   - "crates/lucidos-app/src/**/*.css"
   - "crates/lucidos-app/src/**/*.tsx"
-  - "crates/lucidos-agents-api/src/api/sdk_iframe.css"
-  - "crates/lucidos-agents-api/src/api/sdk_iframe_shapes.css"
-  - "crates/lucidos-agents-api/src/api/sdk_iframe_control_theme_parts.css"
+  - "crates/lucidos-api/src/api/sdk_iframe.css"
+  - "crates/lucidos-api/src/api/sdk_iframe_shapes.css"
+  - "crates/lucidos-api/src/api/sdk_iframe_control_theme_parts.css"
 ---
 
 # Frontend CSS & Component Conventions
 
 This half of the frontend rules carries the design tokens, the three-file component split and the class contract. `frontend.md` carries the TypeScript and state contract. Reasons and scars: [`docs/frontend-css-conventions.md`](../../docs/frontend-css-conventions.md).
-
-Reading CSS or TSX loads this rule. TSX components apply the classes.
-Plain TS loads only `frontend.md`.
 
 ## CSS & Component Rules
 
@@ -51,7 +48,7 @@ Each `--duration-*` token is its 1x literal times `var(--duration-scale)`. That 
 - **No system dialogs**: use `showToast(msg, type)` and `await showConfirm(msg, okLabel, { variant })`. `variant` is required: `'danger'` only for an action that loses something for good, else `'default'`.
 - **A dialog message is ONE string, and a blank line is a paragraph.** Render it through `<DialogMessage message={…} />` (`components/shared/DialogMessage.tsx`). Never hand-roll a `<p class="confirm-message">` or use `white-space: pre-line`. Change the paragraph rule and `system-knowhow/js-sdk/lucidos-ui-ui-control-2.md` § Confirmation dialogs and § Prompts together.
 - **No native tooltips**: use `data-tooltip="text"`. Host and apps share `installTooltips()` (`packages/lucidos-sdk/src/tooltip.ts`).
-- **A tap paints no background.** Wrap every `:hover` rule in `@media (hover: hover)` or scope it under `body:not(.is-touch)`. No `:active` fill (a scale is fine). Never restate the tap-highlight reset in `base.css`. A cursor class set on `mouseenter` takes the same gate. Pinned by `touch-paints-no-press.test.ts`.
+- **A tap paints no background, and hover-hidden controls stay reachable on touch.** Gate `:hover` and hover-revealed `opacity: 0` / `visibility: hidden` in `@media (hover: hover)` or `body:not(.is-touch)` (or add a touch override). No `:active` fill (a scale is fine). Never restate the tap-highlight reset in `base.css`. A cursor class set on `mouseenter` takes the same gate. Pinned by `touch-paints-no-press.test.ts`.
 - **No left-accent stripe on a card, callout, banner or notice, strictly forbidden.** That covers a coloured `border-left`, and a faux bar via `::before` or an inset `box-shadow`. Use bold text, a raised `--bg-tertiary` surface, spacing or an inline icon.
 - **Component CSS is split three ways by audience:**
   - **Reusable (host + apps)** goes in `styles/global/shared-components.css`: the `.action-btn` family, `.icon-btn`, `.label`, `.title`, `.list-row*`, `.segmented-control`, `.pill-bar`, `.toggle-switch`, `.mini-spinner`, `.markdown-content`, `.progress-bar`, `.empty-state`, `.accent-link`, `h1`–`h6`, the dropdown classes. The engine `include_str!`s this file into `/api/v1/sdk-iframe.css` (`sdk.rs`), so a change ships to host and apps at once. **Never copy these rules into `sdk_iframe.css`.** A component apps also need moves here, never an app-only copy (`exported-components-single-source.test.ts`). `surface.css` and `text-input.css` are served the same way. `iframe-css-no-shared-component-restyle.test.ts` bans a colour, background, border, radius, padding, font-size or box-shadow on their classes in `sdk_iframe.css`.

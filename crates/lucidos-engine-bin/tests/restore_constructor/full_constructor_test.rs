@@ -1,9 +1,10 @@
-use lucidos_agents_api::engine;
-use lucidos_agents_api::test_support;
+use lucidos_api::engine;
+use lucidos_api::test_support;
 use lucidos_engine::core::secret_store::key_store::TestKeyStore;
 use lucidos_engine::core::snapshot::first_boot::{read_marker, RestoreBoot};
 use lucidos_engine::test_support::{seed_credential, seed_device, setup_test_db, test_db_url};
-use lucidos_engine::{core, llm, paths, scheduler};
+use lucidos_engine::{core, llm, paths};
+use lucidos_scheduler::scheduler;
 
 #[tokio::test]
 async fn full_constructor_completes_restore_in_isolated_process() {
@@ -102,7 +103,7 @@ async fn full_constructor_completes_restore_in_isolated_process() {
     };
     let (fixture_bus, _rx) = engine::event_bus::EventBus::new(pool.clone());
     let old_grant = test_support::seed_snapshot_grant(&fixture_bus).await;
-    let old_cut = scheduler::cut_fires::tests::seed_snapshot_cut(&fixture_bus).await;
+    let old_cut = scheduler::cut_fires::seed_snapshot_cut(&fixture_bus).await;
     let old_running = uuid::Uuid::new_v4();
     fixture_bus
         .emit(engine::event_bus::BusEvent::Thread {
@@ -210,7 +211,7 @@ async fn full_constructor_completes_restore_in_isolated_process() {
         workspace.clone(),
         &url,
         ctx,
-        std::sync::Arc::new(engine::agent_recovery::EngineAgentHost),
+        std::sync::Arc::new(crate::agent_host_wiring::EngineAgentHost),
         Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default()),
         std::sync::Arc::new(lucidos_runtime::LocalAgentBackend),
         vec![
@@ -219,6 +220,7 @@ async fn full_constructor_completes_restore_in_isolated_process() {
             std::sync::Arc::new(lucidos_agent_pi::PiDriver::new()),
         ],
         Some(verified),
+        None,
     )
     .await
     .expect("full restored engine construction");
@@ -282,7 +284,7 @@ async fn full_constructor_completes_restore_in_isolated_process() {
             .unwrap();
     assert_eq!(restored_access, current_access);
     test_support::assert_snapshot_grant_expired(&fixture_bus, old_grant).await;
-    scheduler::cut_fires::tests::assert_snapshot_cut_excluded(&pool, old_cut).await;
+    scheduler::cut_fires::assert_snapshot_cut_excluded(&pool, old_cut).await;
     let boundary = boundary::read(&pool).await.unwrap().unwrap();
     assert!(
         !boundary::permits_slot(&pool, boundary.restored_at - chrono::Duration::seconds(1))
@@ -290,8 +292,9 @@ async fn full_constructor_completes_restore_in_isolated_process() {
             .unwrap()
     );
     let engine = std::sync::Arc::new(engine);
-    test_support::recover_orphaned_threads(&engine, &[]).await;
-    scheduler::assert_snapshot_catch_up_excluded(&engine).await;
+    lucidos_chat::test_support::recover_orphaned_threads(&engine, &[]).await;
+    let scheduler_host = crate::scheduler_wiring::shared_host(&engine);
+    scheduler::assert_snapshot_catch_up_excluded(&scheduler_host).await;
     let replayed: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE thread_id = $1 AND sequence > $2 AND event_type IN ('MessageReceived', 'TriggerStarted', 'PermissionSpent')")
         .bind(old_running).bind(boundary.event_sequence).fetch_one(&pool).await.unwrap();
     assert_eq!(replayed, 0);
@@ -302,6 +305,8 @@ async fn full_constructor_completes_restore_in_isolated_process() {
             .await
             .unwrap();
     assert_ne!(running, "running");
-    test_support::verify_recovered_compose(engine, generation.restore_id).await;
+    crate::api_threads_wiring::install_test_support();
+    crate::recovered_compose_http_tests::verify_recovered_compose(engine, generation.restore_id)
+        .await;
     pool.close().await;
 }

@@ -41,11 +41,33 @@ describe('the compose destination picker on desktop', () => {
     expect(row['width']).toBeUndefined();
     expect(row['align-self']).toBeUndefined();
     expect(row['flex-wrap']).toBe('wrap-reverse');
+
+    const stacked = declarationsOf(`${ROW}[data-stacked="true"]`, 'any');
+    expect(stacked['flex-direction']).toBe('column');
+    expect(stacked['flex-wrap']).toBe('nowrap');
+    expect(stacked['align-items']).toBe('flex-start');
+    expect(declarationsOf(`${ROW}[data-stacked="true"] .compose-destination-picker`, 'any')['max-width']).toBe('100%');
   });
 
   it('does not grow the picker or its trigger', () => {
     expect(declarationsOf(PICKER, 'any')['flex']).toBeUndefined();
     expect(declarationsOf(TRIGGER, 'any')['width']).toBeUndefined();
+  });
+
+  it('matches the dropdown and coding-agent segmented toggle to one shared height so row padding never shifts', () => {
+    const row = declarationsOf(ROW, 'any');
+    expect(row['--compose-destination-control-height']).toBe('1.5rem');
+    expect(row['--compose-toggle-track-padding']).toBe('0.125rem');
+
+    const trigger = declarationsOf(TRIGGER, 'any');
+    expect(trigger['height']).toBe('var(--compose-destination-control-height)');
+
+    const segmented = declarationsOf('.compose-coding-agent-pills > .segmented-control', 'any');
+    expect(segmented['height']).toBe('var(--compose-destination-control-height)');
+    expect(segmented['padding']).toBe('var(--compose-toggle-track-padding)');
+    expect(segmented['--coding-agent-pill-height']).toBe(
+      'calc(var(--compose-destination-control-height) - 2 * var(--compose-toggle-track-padding))',
+    );
   });
 });
 
@@ -58,6 +80,7 @@ describe('the compose destination picker on a phone', () => {
 
   it('grows the picker to fill the row instead of its label width', () => {
     expect(declarationsOf(PICKER, 'phone')['flex']).toBe('1 1 auto');
+    expect(declarationsOf(`${ROW}[data-stacked="true"] .compose-destination-picker`, 'phone')['width']).toBe('100%');
   });
 
   it('stretches the trigger button to fill the picker', () => {

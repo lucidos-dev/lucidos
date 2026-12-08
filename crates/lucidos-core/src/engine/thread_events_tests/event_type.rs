@@ -139,11 +139,15 @@ fn thread_event_type_name_extraction() {
         ),
         (
             ThreadEvent::ToolResult {
+                outcome: None,
+                failure_kind: None,
+                summary: None,
                 name: "x".into(),
                 result: "ok".into(),
                 images: vec![],
                 success: true,
                 tool_called_event_id: None,
+                retry_of_tool_called_event_id: None,
             },
             "ToolResult",
         ),
@@ -248,6 +252,10 @@ fn thread_event_type_name_extraction() {
         ),
         (
             ThreadEvent::CodingAgentToolResult {
+                success: true,
+                outcome: None,
+                failure_kind: None,
+                summary: None,
                 name: "n".into(),
                 result: "r".into(),
                 coding_agent: crate::engine::thread_events::CodingAgent::ClaudeCode,

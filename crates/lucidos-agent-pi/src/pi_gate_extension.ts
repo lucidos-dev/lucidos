@@ -147,12 +147,13 @@ export default function (pi: any) {
                 Type.Boolean({
                   description:
                     "True for an option that needs nothing more from you, such as \"Not now\". " +
-                    "Picking it ends your turn. Never for an option that promises work.",
+                    "Picking it ends your turn and requires quiet_reply. Never for an option that promises work.",
                 }),
               ),
               quiet_reply: Type.Optional(
                 Type.String({
-                  description: "Quiet options only: the fixed answer the thread shows when this is picked.",
+                  description:
+                    "Required when quiet is true (and only then): the fixed answer the thread shows when this is picked.",
                 }),
               ),
             }),

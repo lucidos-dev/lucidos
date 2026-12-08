@@ -36,7 +36,7 @@ write the crate's own numbering.
 
 The `cron` crate numbers days 1 (Sunday) through 7 (Saturday).
 `translate_dow_for_cron_crate` in
-`crates/lucidos-agents-api/src/engine/tools/scheduler.rs` rewrites each plain
+`crates/lucidos-tools/src/engine/tools/scheduler.rs` rewrites each plain
 numeric day, or plain `a-b` range, as `(n % 7) + 1`.
 
 | Day | Write (standard) | `cron` crate sees |
@@ -119,6 +119,8 @@ A day-of-month that the month is never long enough to contain is valid syntax an
 
 The engine replays trigger configuration and settles interrupted fires during
 startup. Cron workers and the event subscriber begin firing after the API is ready.
+The replay reads each trigger's lifecycle events, plus its latest run time and
+outcome since its last create or delete. A long run history does not slow startup.
 
 A scheduled fire never starts on an engine that is shutting down, because its run could not reach the API. The slot stays unrun, and the next engine's **missed-slot catch-up** fires it when it starts. A fire already waiting in the Thread Queue stays queued and runs on the next engine instead.
 
@@ -235,7 +237,7 @@ The sender's entire body sits under `payload`, and the request headers you allow
 | `{ "action": "completed" }` | matches nothing, ever |
 | `{ "payload.action": "completed" }` | correct |
 
-`delivery_payload` in `crates/lucidos-agents-api/src/api/webhooks.rs` builds the envelope. Two tests pin it: `a_senders_own_fields_land_under_payload` beside it, and `a_delivery_becomes_summary_headers_and_payload` in `crates/lucidos-e2e/tests/api_support/webhook_delivery_test.rs`, which reads the stored row back.
+`delivery_payload` in `crates/lucidos-api/src/api/webhooks.rs` builds the envelope. Two tests pin it: `a_senders_own_fields_land_under_payload` beside it, and `a_delivery_becomes_summary_headers_and_payload` in `crates/lucidos-e2e/tests/api_support/webhook_delivery_test.rs`, which reads the stored row back.
 
 **Nothing warns you, and that makes this expensive.** A missing path and a present-but-null field both read as null, and the matcher cannot tell them apart. A subscription that can never match looks exactly like one patiently waiting. It arms clean, its panel row stays healthy, and `last_run` keeps the last real fire's timestamp.
 

@@ -21,6 +21,7 @@ pub mod prefs;
 mod prompt;
 
 pub use driver::PiDriver;
+pub use lucidos_pi_tools;
 
 #[cfg(test)]
 use lucidos_engine::test_support;

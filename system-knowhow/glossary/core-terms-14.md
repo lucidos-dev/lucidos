@@ -158,6 +158,15 @@ one with no card. An agent may delete or restore only these, with a card. It
 may restore a snapshot only into one, with no card. A `user` or `unknown` workspace stays the
 owner's, in the picker.
 
+### Owning agent
+Any agent thread in the workspace that created a *machine-made workspace*,
+acting in that workspace. The gateway's registry records the creator. The
+agent names the workspace with `--workspace <slug>` on an ordinary `lucidos`
+verb, and it acts with no card. It archives and stops threads, settles
+changes, edits data, preferences and standing grants, and runs SQL there.
+Approving a permission card, secrets, devices and pairing stay the owner's.
+A `user` or `unknown` workspace has no owning agent.
+
 ### Workspace broker
 How an agent controls this machine's workspaces without the local token:
 `lucidos workspaces create`, `stop`, `start`, `autostart`, `rename`, `delete`,
@@ -184,9 +193,11 @@ without starting an engine. Entries stay until a restore or until a paired
 device empties Trash.
 
 ### Workspace address
-The path a *workspace* is served at (`/personal/`), also its folder and database name. It derives from the name at creation (lower-cased, anything not a letter or digit turned into `-`). Then it is **fixed forever**: a rename changes the label, never the address. The picker shows the address only when it would surprise you: after a rename, or when two workspaces share a label.
+The path a *workspace* is served at (`/personal/`). It derives from the name at creation (lower-cased, anything not a letter or digit turned into `-`). Then it is **fixed forever**: renaming or moving a workspace does not change its address. The picker shows the address after a rename or when two workspaces share a label.
 
-**No two workspaces can share an address, and no two can share a name either.** Creating or renaming to a taken name is refused, naming the holder. Names match ignoring case and surrounding spaces, since "Work" and "work" look the same in a list. A name a running restore is about to use counts as taken, and you can wait for it.
+The address is not the folder name. For example, an install can use `~/.lucidos/workspaces/demo-2/` for the address `/demo/` when another install already uses the `demo` folder.
+
+**Within one gateway, workspace addresses and names are unique.** Creating or renaming to a taken name is refused, naming the holder. Names match ignoring case and surrounding spaces, since "Work" and "work" look the same in a list. A name a running restore is about to use counts as taken, and you can wait for it.
 
 The address alone may be taken, by a workspace since renamed. A create then gets the next free address, `/personal-2/`, and the picker says so first. A restore is refused instead, since a suffixed address would quietly make a second copy. Workspaces that shared a name before this rule keep working, and the picker shows their addresses.
 

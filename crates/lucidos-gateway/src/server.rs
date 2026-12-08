@@ -28,7 +28,7 @@ use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use lucidos_gateway_stamp::StampKey;
+use lucidos_gateway_stamp::{restart_span::GatewayRestartSpan, StampKey};
 use lucidos_gateway_tls as tls;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -49,6 +49,10 @@ mod finish_delete;
 mod snapshot_restore;
 #[path = "trash_actions.rs"]
 pub(crate) mod trash_actions;
+#[path = "workspace_native_resume.rs"]
+mod workspace_native_resume;
+#[path = "workspace_relocation.rs"]
+pub(crate) mod workspace_relocation;
 
 /// Build id baked in by `build.rs`: git short SHA plus a hash of any
 /// uncommitted gateway-source diff. Deterministic for identical source, so a
@@ -385,6 +389,35 @@ struct BootProgress {
     since: Instant,
 }
 
+pub(crate) const RELOAD_RESTART_SPANS_ENV: &str = "LUCIDOS_RELOAD_RESTART_SPANS";
+pub(crate) const RELOAD_METADATA_ENV: &str = "LUCIDOS_GATEWAY_RELOAD_METADATA";
+
+pub(crate) fn restart_timestamp_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EngineStart {
+    AdoptOrStart,
+    ReplaceDraining,
+}
+
+enum RespawnWindow {
+    Fresh,
+    AlreadyDraining,
+    /// The supervisor replaces an idle engine. It holds the stack lock and no
+    /// operation lock, so it never waits for the old engine to move the
+    /// workspace: a requested restart moves it.
+    Refresh,
+    Preserve,
+}
+
+impl RespawnWindow {
+    fn moves_legacy_workspace(&self) -> bool {
+        matches!(self, Self::Fresh | Self::AlreadyDraining)
+    }
+}
+
 /// Whether a boot window that opened `elapsed` ago has stalled long enough to
 /// show the manual escape page instead of the auto-refreshing splash.
 fn boot_window_stalled(elapsed: Option<Duration>) -> bool {
@@ -442,8 +475,14 @@ struct GatewayInner {
     /// the isolated socket root used by ordinary unit tests.
     #[cfg(test)]
     engine_address_factory: fn(&std::path::Path, u16) -> EngineAddress,
+    #[cfg(test)]
+    relocation_query: Mutex<Option<workspace_native_resume::TestQuery>>,
+    /// Why each workspace's last move attempt was skipped. A cache: every
+    /// attempt rewrites it and a finished move clears it.
+    relocation_skips: Mutex<HashMap<String, String>>,
     /// Base dir for relative workspace dirs, `deleted/`, and `config/`.
     app_data: PathBuf,
+    workspaces_root: PathBuf,
     /// The packaged desktop service launched this gateway in its own data dir.
     has_desktop_client: bool,
     /// Stable per data directory; disclosed only on authenticated pairing routes.
@@ -500,6 +539,7 @@ struct GatewayInner {
     device_splices: Arc<crate::device_splices::DeviceSplices>,
     /// B's compatibility verdicts per relayed workspace, as A.
     relay_probes: crate::relay_probe_cache::RelayProbeCache,
+    remote_navigations: crate::relay_navigation::Handovers,
     /// Keeps [`GatewayState::log_device_refusal`] to one line a minute. An
     /// unpaired browser is refused once per asset, so an ungated line would
     /// bury the one a reader came for.
@@ -596,7 +636,8 @@ struct GatewayInner {
     binary_check: Mutex<GatewayBinaryCheck>,
     /// The workspaces a scheduled `reload_gateway` hands to the new image, each
     /// with its [`Handover`], or `None` while no reload is scheduled (ADR 0461).
-    scheduled_reload: Mutex<Option<BTreeMap<String, Handover>>>,
+    scheduled_reload: Mutex<Option<ReloadRequest>>,
+    restart_spans: Mutex<BTreeMap<String, GatewayRestartSpan>>,
     /// The workspaces the previous image handed to this one and this one has
     /// not restarted yet. A Stop takes its workspace out.
     handed_over: Mutex<BTreeSet<String>>,
@@ -624,7 +665,43 @@ enum RunningEngine {
 #[derive(Default)]
 struct GatewayBinaryCheck {
     last_mtime: Option<std::time::SystemTime>,
+    disk_id: Option<String>,
     update_available: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ObservedGatewayBinary {
+    mtime: std::time::SystemTime,
+    build_id: String,
+}
+
+impl GatewayBinaryCheck {
+    fn observed_binary(&self) -> Option<ObservedGatewayBinary> {
+        Some(ObservedGatewayBinary {
+            mtime: self.last_mtime?,
+            build_id: self.disk_id.clone()?,
+        })
+    }
+
+    fn after_exec(observed: Option<ObservedGatewayBinary>, exe: Option<&Path>) -> Self {
+        let Some(observed) = observed else {
+            return Self::default();
+        };
+        if observed.build_id != GATEWAY_BUILD_ID
+            || exe.and_then(gateway_binary_mtime) != Some(observed.mtime)
+        {
+            return Self::default();
+        }
+        Self {
+            last_mtime: Some(observed.mtime),
+            disk_id: Some(observed.build_id),
+            update_available: false,
+        }
+    }
+}
+
+fn gateway_binary_mtime(exe: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(exe).and_then(|m| m.modified()).ok()
 }
 
 impl GatewayState {
@@ -641,9 +718,7 @@ impl GatewayState {
     /// [`Self::for_tests`], with a frontend dir, for a test that needs a real
     /// shell served rather than "no frontend configured".
     ///
-    /// A supplied dir also roots the gateway event log, in a subdirectory of
-    /// its own. Every test in the binary shares the default scratch dir, so a
-    /// bare fixture gets a log dir of its own under it.
+    /// A supplied directory also roots the fixture's gateway state and workspaces.
     #[cfg(test)]
     pub fn for_tests_with_static_dir(static_dir: Option<PathBuf>) -> Self {
         Self::for_tests_with(static_dir, "test-local-token")
@@ -655,34 +730,13 @@ impl GatewayState {
     #[cfg(test)]
     pub fn for_tests_with(static_dir: Option<PathBuf>, local_token: &str) -> Self {
         static SHARED_SCRATCH: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        let scratch = match static_dir.as_ref() {
-            Some(dir) => dir.join("state"),
-            None => SHARED_SCRATCH
-                .get_or_init(|| tempfile::tempdir().unwrap())
-                .path()
-                .to_path_buf(),
-        };
-        // Bare fixtures share cached files, but represent independent gateways.
-        // Give their host-wide operation lock an independent home. Tests that
-        // model peers explicitly inject the same home into both states.
-        let log_home = if static_dir.is_some() {
-            scratch.clone()
-        } else {
-            tempfile::Builder::new()
-                .prefix("event-log-")
-                .tempdir_in(&scratch)
+        let fixture = static_dir.clone().unwrap_or_else(|| {
+            tempfile::tempdir_in(SHARED_SCRATCH.get_or_init(|| tempfile::tempdir().unwrap()))
                 .unwrap()
                 .keep()
-        };
-        let snapshot_home = if static_dir.is_some() {
-            scratch.join("snapshot-home")
-        } else {
-            tempfile::Builder::new()
-                .prefix("snapshot-home-")
-                .tempdir_in(&scratch)
-                .unwrap()
-                .keep()
-        };
+        });
+        let scratch = fixture.join("state");
+        let snapshot_home = scratch.join("snapshot-home");
         let badge_events = crate::badge_events::BadgeEvents::new();
         let remote_gateways = crate::remote_gateways::RemoteGatewayStore::load(
             crate::remote_gateways::remote_gateways_path(&scratch),
@@ -693,8 +747,12 @@ impl GatewayState {
             inner: Arc::new(GatewayInner {
                 #[cfg(test)]
                 engine_address_factory: EngineAddress::for_workspace,
+                #[cfg(test)]
+                relocation_query: Mutex::new(Some(Arc::new(|_, _| Ok("[]".into())))),
+                relocation_skips: Mutex::default(),
                 gateway_id: crate::gateway_identity::load_or_create(&scratch).unwrap(),
                 app_data: scratch.clone(),
+                workspaces_root: lucidos_home::workspaces_dir_in(&fixture),
                 has_desktop_client: false,
                 registry_path: scratch.join("workspaces.json"),
                 gateway_port: 5251,
@@ -704,7 +762,7 @@ impl GatewayState {
                 device_cookie_name: auth::device_cookie_name(&scratch),
                 directory: Mutex::new(crate::gateway_event_log::Directory::default()),
                 event_log: Mutex::new(
-                    crate::gateway_event_log::open(&log_home, None)
+                    crate::gateway_event_log::open(&scratch, None)
                         .expect("a scratch dir opens an empty log")
                         .0,
                 ),
@@ -724,6 +782,7 @@ impl GatewayState {
                 relay_traffic: Arc::default(),
                 device_splices: Arc::default(),
                 relay_probes: Default::default(),
+                remote_navigations: Default::default(),
                 refusal_log: Mutex::new(auth::LogThrottle::default()),
                 certs: Arc::default(),
                 engine_bin: scratch.join("lucidos-engine"),
@@ -757,6 +816,7 @@ impl GatewayState {
                 exe_path: None,
                 binary_check: Mutex::new(GatewayBinaryCheck::default()),
                 scheduled_reload: Mutex::new(None),
+                restart_spans: Mutex::new(BTreeMap::new()),
                 handed_over: Mutex::new(BTreeSet::new()),
                 // Not packaged and no executable path, so the gate is shut and
                 // no test can reach the network through this.
@@ -964,8 +1024,10 @@ impl GatewayState {
             + Send
             + 'static,
     ) -> Result<(), ApiError> {
-        self.restore_trash_with_peers(id, &self.cleanup_peer_paths(), restore)
-            .await
+        let peers = self
+            .storage_peer_paths()
+            .map_err(|e| ApiError::conflict(e.to_string()).unchanged())?;
+        self.restore_trash_with_peers(id, &peers, restore).await
     }
 
     async fn restore_trash_with_peers(
@@ -990,28 +1052,35 @@ impl GatewayState {
         let _publication = self
             .resource_publication_lock()
             .map_err(ApiError::unchanged)?;
-        {
-            let others = self
-                .inner
-                .registry
-                .lock()
-                .unwrap()
-                .workspaces
-                .iter()
-                .filter(|other| other.id != workspace.id)
-                .cloned()
-                .collect::<Vec<_>>();
-            let resources = crate::cleanup::registered_resources(&others, self.app_data(), peers)
-                .map_err(|e| failure(e).unchanged())?;
-            resources
-                .require_unowned_database(
-                    &postgres::database_name(&workspace.id).map_err(|e| failure(e).unchanged())?,
-                )
-                .map_err(|e| failure(e).unchanged())?;
-            resources
-                .require_unowned_destination(&entry.original_dir)
-                .map_err(|e| failure(e).unchanged())?;
+        if let Some(message) = workspace_relocation::blocked(self.app_data(), &workspace.id) {
+            return Err(ApiError::conflict(message).unchanged());
         }
+        crate::workspace_storage::require_unreserved_archive_address(
+            self.app_data(),
+            &workspace.id,
+            None,
+        )
+        .map_err(|e| failure(e).unchanged())?;
+        let others = self
+            .inner
+            .registry
+            .lock()
+            .unwrap()
+            .workspaces
+            .iter()
+            .filter(|other| other.id != workspace.id)
+            .cloned()
+            .collect::<Vec<_>>();
+        let resources = crate::cleanup::registered_resources(&others, self.app_data(), peers)
+            .map_err(|e| failure(e).unchanged())?;
+        resources
+            .require_unowned_database(
+                &postgres::database_name(&workspace.id).map_err(|e| failure(e).unchanged())?,
+            )
+            .map_err(|e| failure(e).unchanged())?;
+        resources
+            .require_unowned_destination(&entry.original_dir)
+            .map_err(|e| failure(e).unchanged())?;
         let (mut entry, root) = crate::trash::Entry::load(&self.app_data().join("deleted"), id)
             .map_err(|e| failure(e).unchanged())?;
         if entry.workspace.as_ref() != Some(&workspace)
@@ -1037,19 +1106,39 @@ impl GatewayState {
             self.clear_stop(&workspace_id);
             return Ok(());
         }
+        if !matches!(
+            entry.phase,
+            crate::trash::Phase::Completed
+                | crate::trash::Phase::Restoring
+                | crate::trash::Phase::DatabaseDropped
+                | crate::trash::Phase::Moved
+        ) {
+            return Err(ApiError::conflict("Trash entry is not awaiting recovery").unchanged());
+        }
+        let destination = self
+            .trash_relocation(&workspace, &entry, &root, &resources)
+            .map_err(|e| failure(e).unchanged())?;
+        let mut restored = workspace.clone();
+        if let Some(destination) = &destination {
+            restored.dir = destination
+                .target
+                .to_str()
+                .ok_or_else(|| ApiError::conflict("workspace directory is not UTF-8").unchanged())?
+                .to_owned();
+            restored.cleanup.provisioning = Some(destination.provisioning.clone());
+        }
+        if self
+            .inner
+            .registry
+            .lock()
+            .unwrap()
+            .get(&workspace.id)
+            .is_some_and(|existing| {
+                entry.phase == crate::trash::Phase::Completed
+                    || (existing != &workspace && existing != &restored)
+            })
         {
-            let registry = self.inner.registry.lock().unwrap();
-            if let Some(existing) = registry.get(&workspace.id) {
-                if !matches!(
-                    entry.phase,
-                    crate::trash::Phase::Restoring
-                        | crate::trash::Phase::DatabaseDropped
-                        | crate::trash::Phase::Moved
-                ) || existing != &workspace
-                {
-                    return Err(ApiError::conflict("workspace is already registered").unchanged());
-                }
-            }
+            return Err(ApiError::conflict("workspace is already registered").unchanged());
         }
         let snapshots = self
             .snapshot_root(&workspace.id)
@@ -1060,28 +1149,69 @@ impl GatewayState {
         if !metadata.is_file() {
             return Err(ApiError::conflict("Trash has no database recovery copy").unchanged());
         }
-        let (mut entry, root) = tokio::task::spawn_blocking(move || -> Result<_, BoxError> {
-            entry.begin_recovery(&root)?;
-            restore(&entry, &dump)?;
-            entry.recover_folder(&root)?;
-            entry.recover_snapshots(&root, &snapshots)?;
-            Ok((entry, root))
-        })
-        .await
-        .map_err(|e| ApiError::conflict(e.to_string()))?
-        .map_err(failure)?;
+        let state = self.clone();
+        let original = workspace.clone();
+        let (mut entry, root, _owners, restored) =
+            tokio::task::spawn_blocking(move || -> Result<_, BoxError> {
+                let mut restored = restored;
+                let owners = destination
+                    .as_ref()
+                    .map(|_| {
+                        crate::workspace_storage::lock_stopped_workspace(
+                            &entry.recovery_location(&root)?,
+                        )
+                    })
+                    .transpose()?;
+                entry.begin_recovery_at(&root, destination.clone())?;
+                restore(&entry, &dump)?;
+                if let Some(destination) = &destination {
+                    let present = entry.recovery_location(&root)?;
+                    let paths = workspace_native_resume::MovePaths {
+                        recorded_source: &entry.original_dir,
+                        source: &destination.source,
+                        present: &present,
+                        target: &destination.target,
+                    };
+                    if let Err(error) = state
+                        .native_resume_bindings(&original)
+                        .and_then(|rows| workspace_native_resume::preserve(&rows, &paths))
+                    {
+                        entry.retain_original_recovery(&root)?;
+                        crate::log_legacy!(
+                            "[Gateway] restoring '{}' to its original path: {error}",
+                            original.id
+                        );
+                        restored = original;
+                    }
+                }
+                entry.recover_folder(&root)?;
+                entry.recover_snapshots(&root, &snapshots)?;
+                if let Some(destination) = entry.recovery_destination() {
+                    destination
+                        .provisioning
+                        .write(&destination.target, &state.inner.gateway_id)?;
+                }
+                Ok((entry, root, owners, restored))
+            })
+            .await
+            .map_err(|e| ApiError::conflict(e.to_string()))?
+            .map_err(failure)?;
         {
             let mut registry = self.inner.registry.lock().unwrap();
             let mut updated = registry.clone();
-            if let Some(existing) = updated.get(&workspace.id) {
-                if existing != &workspace {
+            if let Some(existing) = updated.get_mut(&workspace.id) {
+                if existing != &workspace && existing != &restored {
                     return Err(ApiError::conflict("workspace registration changed"));
                 }
+                *existing = restored;
             } else {
-                updated.add(workspace.clone()).map_err(failure)?;
+                updated.add(restored).map_err(failure)?;
             }
             updated.save(&self.inner.registry_path).map_err(failure)?;
             *registry = updated;
+            std::fs::File::open(self.inner.registry_path.parent().expect("registry parent"))
+                .and_then(|file| file.sync_all())
+                .map_err(|e| failure(e.into()))?;
         }
         entry.phase = crate::trash::Phase::Restored;
         entry.save(&root).map_err(failure)?;
@@ -1287,6 +1417,10 @@ impl GatewayState {
 
     pub fn relay_probes(&self) -> &crate::relay_probe_cache::RelayProbeCache {
         &self.inner.relay_probes
+    }
+
+    pub(crate) fn remote_navigations(&self) -> &crate::relay_navigation::Handovers {
+        &self.inner.remote_navigations
     }
 
     /// The credential cookie name this gateway writes (`auth::device_cookie_name`).
@@ -1949,6 +2083,16 @@ impl GatewayState {
         if let Some(scope) = &self.inner.disposable {
             scope.validate_workspace(resolved_dir)?;
         }
+        let restart_span =
+            self.inner
+                .restart_spans
+                .lock()
+                .unwrap()
+                .remove(&ws.id)
+                .map(|mut span| {
+                    span.spawn_requested_at_ms = Some(restart_timestamp_ms());
+                    serde_json::json!(span).to_string()
+                });
         let spawned = stack::spawn_engine(
             &self.inner.engine_bin,
             ws,
@@ -1959,6 +2103,7 @@ impl GatewayState {
                 proto: self.engine_scheme(),
                 disposable: self.inner.disposable.is_some(),
                 managed_database: provisioned.is_managed(),
+                restart_span: restart_span.as_deref(),
                 preview_key: Some(&lucidos_gateway_stamp::frontend_preview::key(
                     self.gateway_id(),
                 )),
@@ -2094,15 +2239,37 @@ impl GatewayState {
         self.inner.stopped_at.read().ok()?.get(id).copied()
     }
 
-    /// Record the current cold-boot phase for `id`. Hot path, so no async locks.
-    pub fn set_boot_phase(&self, id: &str, phase: BootPhase) {
+    /// Start a fresh boot window for a cold start or requested restart.
+    fn start_boot_phase(&self, id: &str, phase: BootPhase) {
         if let Ok(mut p) = self.inner.boot_phases.write() {
-            p.entry(id.to_string())
-                .and_modify(|bp| bp.phase = phase)
-                .or_insert(BootProgress {
+            p.insert(
+                id.to_string(),
+                BootProgress {
                     phase,
                     since: Instant::now(),
-                });
+                },
+            );
+        }
+    }
+
+    /// Keep the episode's original start time across supervisor retries.
+    fn set_boot_phase(&self, id: &str, phase: BootPhase) {
+        if let Ok(mut p) = self.inner.boot_phases.write() {
+            p.entry(id.to_string())
+                .or_insert_with(|| BootProgress {
+                    phase,
+                    since: Instant::now(),
+                })
+                .phase = phase;
+        }
+    }
+
+    /// Late engine telemetry can update an open window only.
+    pub(crate) fn update_boot_phase(&self, id: &str, phase: BootPhase) {
+        if let Ok(mut p) = self.inner.boot_phases.write() {
+            if let Some(progress) = p.get_mut(id) {
+                progress.phase = phase;
+            }
         }
     }
 
@@ -2246,19 +2413,21 @@ impl GatewayState {
                 let path = ws.resolve_dir(self.app_data());
                 let mut status = WorkspaceStatus::without_engine(&ws, path, health, last_error);
                 status.delete_interrupted = cleanup_failure.is_some();
+                status.relocation_skipped = self.relocation_skip(&ws);
                 out.push(status);
                 continue;
             }
-            if let Some(stack) = stacks.get(&ws.id) {
-                out.push(stack.lock().await.status());
-            } else {
-                out.push(WorkspaceStatus::without_engine(
+            let mut status = match stacks.get(&ws.id) {
+                Some(stack) => stack.lock().await.status(),
+                None => WorkspaceStatus::without_engine(
                     &ws,
                     ws.resolve_dir(self.app_data()),
                     Health::Unhealthy,
                     Some("not started".to_string()),
-                ));
-            }
+                ),
+            };
+            status.relocation_skipped = self.relocation_skip(&ws);
+            out.push(status);
         }
         out
     }
@@ -2392,11 +2561,11 @@ impl GatewayState {
         let Some(exe) = self.inner.exe_path.clone() else {
             return false;
         };
-        let mtime = std::fs::metadata(&exe).and_then(|m| m.modified()).ok();
+        let mtime = gateway_binary_mtime(&exe);
         // Fast path: mtime unchanged since the last check → reuse the verdict.
         {
             let cache = self.inner.binary_check.lock().unwrap();
-            if cache.last_mtime == mtime {
+            if mtime.is_some() && cache.last_mtime == mtime {
                 return cache.update_available;
             }
         }
@@ -2417,6 +2586,7 @@ impl GatewayState {
             crate::build_id::disk_id_is_upgrade(&exe, &disk_id, GATEWAY_BUILD_ID).await;
         let mut cache = self.inner.binary_check.lock().unwrap();
         cache.last_mtime = mtime;
+        cache.disk_id = Some(disk_id);
         cache.update_available = update_available;
         update_available
     }
@@ -2520,17 +2690,14 @@ impl GatewayState {
     /// once it has adopted the running engines (ADR 0461). If the exec fails,
     /// this image restarts it instead, so the switch still happens.
     pub fn reload_gateway(&self, restart_after: Option<&str>) -> Result<(), BoxError> {
-        self.reload_gateway_for(
-            restart_after
-                .map(|id| (id.to_string(), Handover::Restart))
-                .into_iter()
-                .collect(),
-        )
+        self.reload_gateway_for(|scheduled| {
+            scheduled.merge(restart_after.map(|id| (id.to_string(), Handover::Restart)));
+        })
     }
 
-    /// [`Self::reload_gateway`], handing over every workspace in `handover`
-    /// in one step, so none can miss an exec that a slow one delayed.
-    fn reload_gateway_for(&self, handover: Vec<(String, Handover)>) -> Result<(), BoxError> {
+    /// Prepare the handover under the reload lock, after validating the exec.
+    /// This keeps the signal and handover together when joining a pending exec.
+    fn reload_gateway_for(&self, prepare: impl FnOnce(&mut ReloadRequest)) -> Result<(), BoxError> {
         if self.inner.disposable.is_some() {
             return Err("disposable gateways cannot reload".into());
         }
@@ -2539,8 +2706,11 @@ impl GatewayState {
         // A reload already scheduled carries these workspaces too, so two
         // switches in its delay both happen.
         if let Some(scheduled) = scheduled.as_mut() {
-            merge_handover(scheduled, handover);
+            prepare(scheduled);
             return Ok(());
+        }
+        if !self.inner.handed_over.lock().unwrap().is_empty() || stack::engine_drain_in_progress() {
+            return Err("a previous engine handover is still in progress".into());
         }
         let exe = self
             .inner
@@ -2561,8 +2731,8 @@ impl GatewayState {
                         relaunch from the real checkout"
                 .into());
         }
-        let mut first = BTreeMap::new();
-        merge_handover(&mut first, handover);
+        let mut first = ReloadRequest::default();
+        prepare(&mut first);
         *scheduled = Some(first);
         drop(scheduled);
         crate::log_legacy!(
@@ -2579,9 +2749,10 @@ impl GatewayState {
                 // exec drops its request. It fails visibly rather than joining
                 // a reload this exec would cancel.
                 let mut scheduled = me.inner.scheduled_reload.lock().unwrap();
-                let handover: Vec<(String, Handover)> = scheduled
+                let request = scheduled.as_ref().expect("reload remains scheduled");
+                let handover: Vec<_> = request
+                    .handover
                     .iter()
-                    .flatten()
                     .map(|(id, kind)| (id.clone(), *kind))
                     .collect();
                 let args = reload_args(std::env::args().skip(1), &handover);
@@ -2631,7 +2802,29 @@ impl GatewayState {
                         });
                     }
                 }
+                let restart_spans: BTreeMap<_, _> = {
+                    let spans = me.inner.restart_spans.lock().unwrap();
+                    let exec_attempted_at_ms = Some(restart_timestamp_ms());
+                    handover
+                        .iter()
+                        .filter_map(|(id, _)| {
+                            let mut span = spans.get(id)?.clone();
+                            span.exec_attempted_at_ms = exec_attempted_at_ms;
+                            Some((id.clone(), span))
+                        })
+                        .collect()
+                };
+                cmd.env(
+                    RELOAD_RESTART_SPANS_ENV,
+                    serde_json::json!(restart_spans).to_string(),
+                );
+                let metadata = GatewayReloadMetadata {
+                    drains: request.drains.clone(),
+                    binary: me.inner.binary_check.lock().unwrap().observed_binary(),
+                };
+                cmd.env(RELOAD_METADATA_ENV, serde_json::json!(metadata).to_string());
                 let err = cmd.exec();
+                me.inner.restart_spans.lock().unwrap().extend(restart_spans);
                 if let Some(&fd) = OWNER_LOCK_FD.get() {
                     // SAFETY: the exec failed, so this image keeps running.
                     // Restore close-on-exec, or every engine spawned next
@@ -2643,7 +2836,7 @@ impl GatewayState {
                 drop(key_pipe);
                 // Before the reload lock drops, so a Stop from here on
                 // finds each start and cancels it.
-                me.keep_starts_handed_over(&handover);
+                me.keep_fallbacks_handed_over(&handover);
                 *scheduled = None;
                 (err, handover)
             };
@@ -2653,23 +2846,39 @@ impl GatewayState {
         Ok(())
     }
 
-    /// Whether a scheduled reload hands `id` to the new image. An engine
-    /// this image started meanwhile would be adopted there and never replaced.
-    fn hand_over_scheduled(&self, id: &str) -> bool {
-        self.inner
-            .scheduled_reload
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|scheduled| scheduled.contains_key(id))
+    fn defer_start_to_reload(&self, id: &str) -> bool {
+        let mut scheduled = self.inner.scheduled_reload.lock().unwrap();
+        let Some(scheduled) = scheduled.as_mut() else {
+            return false;
+        };
+        if scheduled.drains.contains_key(id) {
+            scheduled.merge([(id.to_owned(), Handover::Start)]);
+        }
+        scheduled.handover.contains_key(id)
     }
 
-    /// Mark each start of a failed hand-over as handed over to this image,
-    /// so [`Self::stop_for_snapshot`] can cancel it like a new image's.
-    fn keep_starts_handed_over(&self, handover: &[(String, Handover)]) {
+    fn hand_over_scheduled(&self, id: &str) -> bool {
+        let scheduled = self.inner.scheduled_reload.lock().unwrap();
+        scheduled.as_ref().is_some_and(|request| {
+            request.handover.contains_key(id) || request.drains.contains_key(id)
+        }) || self.inner.handed_over.lock().unwrap().contains(id)
+    }
+
+    // Check while holding the stack lock so the handover and a probe cannot
+    // both decide to spawn a successor.
+    fn reload_owns_respawn(&self, id: &str) -> bool {
+        let scheduled = self.inner.scheduled_reload.lock().unwrap();
+        scheduled
+            .as_ref()
+            .is_some_and(|request| request.handover.get(id) == Some(&Handover::Respawn))
+            || self.inner.handed_over.lock().unwrap().contains(id)
+    }
+
+    /// Keep pending starts and respawns cancellable after an exec failure.
+    fn keep_fallbacks_handed_over(&self, handover: &[(String, Handover)]) {
         let starts = handover
             .iter()
-            .filter(|(_, kind)| *kind == Handover::Start)
+            .filter(|(_, kind)| *kind != Handover::Restart)
             .map(|(id, _)| id.clone());
         self.inner.handed_over.lock().unwrap().extend(starts);
     }
@@ -2680,6 +2889,7 @@ impl GatewayState {
             match kind {
                 Handover::Restart => self.respawn_on_this_image(&id).await,
                 Handover::Start => self.start_handed_over(&id).await,
+                Handover::Respawn => self.respawn_handed_over(&id).await,
             }
         }
     }
@@ -2693,6 +2903,7 @@ impl GatewayState {
 
     /// Respawn `id` on this image, for a hand-over whose re-exec failed.
     async fn respawn_on_this_image(&self, id: &str) {
+        let _operation = self.workspace_operation(id).await;
         let Some(stack) = self.inner.stacks.lock().await.get(id).cloned() else {
             return;
         };
@@ -2702,8 +2913,7 @@ impl GatewayState {
     /// A respawn somebody asked for, as opposed to the supervisor's retries,
     /// so its attempt count starts over.
     async fn respawn_requested(&self, s: &mut StackRuntime) {
-        s.restart_attempts = 0;
-        self.respawn_stack(s).await;
+        self.respawn_stack(s, RespawnWindow::Fresh).await;
     }
 
     /// Restart a workspace the previous image handed over. Its engine kept
@@ -2746,6 +2956,61 @@ impl GatewayState {
         self.start_holding_operation(id, operation).await;
     }
 
+    /// A replacement uses the same port and starts behind the owner lock.
+    async fn respawn_handed_over(&self, id: &str) {
+        let _operation = self.workspace_operation(id).await;
+        let stack = self.inner.stacks.lock().await.get(id).cloned();
+        let mut runtime = match &stack {
+            Some(stack) => Some(stack.lock().await),
+            None => None,
+        };
+        if !self.still_handed_over(id) {
+            return;
+        }
+        if self.snapshot_restore_blocks(id) {
+            self.take_handed_over(id);
+            self.inner.restart_spans.lock().unwrap().remove(id);
+            return;
+        }
+        if let Some(s) = runtime.as_deref_mut() {
+            self.clear_stop(id);
+            self.respawn_stack(s, RespawnWindow::AlreadyDraining).await;
+        } else {
+            let ws = self.inner.registry.lock().unwrap().get(id).cloned();
+            if let Some(ws) = ws {
+                let dir = ws.resolve_dir(self.app_data());
+                let ws = self.relocate_once_stopped(ws, &dir).await;
+                self.bring_up_engine(ws, EngineStart::ReplaceDraining).await;
+            }
+        }
+        self.take_handed_over(id);
+    }
+
+    /// Reapers cross the exec even when Stop cancels the replacement.
+    fn launch_reload_respawns(
+        &self,
+        handover: &[(String, Handover)],
+        drains: BTreeMap<String, stack::EngineDrain>,
+    ) -> HashSet<String> {
+        let mut skip_boot: HashSet<_> = drains.keys().cloned().collect();
+        for (id, drain) in drains {
+            let ws = self.inner.registry.lock().unwrap().get(&id).cloned();
+            if let Some(ws) = ws {
+                self.record_stop(&id);
+                drain.resume(&ws.resolve_dir(self.app_data()));
+            }
+        }
+        for (id, kind) in handover {
+            if *kind == Handover::Respawn {
+                skip_boot.insert(id.clone());
+                let state = self.clone();
+                let id = id.clone();
+                tokio::spawn(async move { state.respawn_handed_over(&id).await });
+            }
+        }
+        skip_boot
+    }
+
     /// Whether `id` still waits for its hand-over restart, or a Stop took it out.
     fn still_handed_over(&self, id: &str) -> bool {
         let waiting = self.inner.handed_over.lock().unwrap().contains(id);
@@ -2769,6 +3034,10 @@ impl GatewayState {
     /// start the workspace fresh. Starting it while the old engine answers
     /// would adopt that engine, and the switch would silently not happen.
     async fn replace_unadopted_engine(&self, id: &str) {
+        if self.snapshot_restore_blocks(id) {
+            self.take_handed_over(id);
+            return;
+        }
         crate::log_legacy!(
             "[Gateway] '{id}' was not adopted within {HANDOVER_ADOPT_WAIT:?}; replacing its engine"
         );
@@ -2777,7 +3046,7 @@ impl GatewayState {
             return;
         };
         let dir = ws.resolve_dir(self.app_data());
-        stack::reclaim_stale_engine(&dir);
+        let sigusr1_at_ms = stack::reclaim_stale_engine(&dir).then(restart_timestamp_ms);
         // The draining engine still answers, so without this record a
         // discovery pass adopts it and the start below finds it installed.
         self.record_stop(id);
@@ -2791,17 +3060,33 @@ impl GatewayState {
         if !self.take_handed_over(id) {
             return;
         }
+        if let Some(span) = self.inner.restart_spans.lock().unwrap().get_mut(id) {
+            span.sigusr1_at_ms = sigusr1_at_ms;
+        }
         self.start_holding_operation(id, operation).await;
     }
 
     // ── Lifecycle ──────────────────────────────────────────────────────────────
 
+    async fn boot_registered_workspaces(
+        &self,
+        handover: &[(String, Handover)],
+        drains: BTreeMap<String, stack::EngineDrain>,
+    ) {
+        if let Err(error) = self.recover_archive_storage() {
+            crate::log_legacy!("[Gateway] archive restore recovery needs attention: {error}");
+        }
+        self.relocate_legacy_workspaces().await;
+        self.recover_snapshot_restores().await;
+        let skip_boot = self.launch_reload_respawns(handover, drains);
+        self.adopt_or_start_registered(&skip_boot).await;
+    }
+
     /// Bring up registered workspaces on gateway startup, concurrently and
     /// failure-isolated. [`should_bring_up`] decides which. One left stopped is
     /// still listed in the picker and starts on an explicit open
     /// ([`Self::lazy_start`]).
-    async fn boot_all(&self) {
-        self.recover_snapshot_restores().await;
+    async fn adopt_or_start_registered(&self, skip_boot: &HashSet<String>) {
         // Consumed exactly once, here, before anything is brought up. Empty in
         // dev, where nothing writes the record.
         let restore: Arc<HashSet<String>> =
@@ -2819,34 +3104,37 @@ impl GatewayState {
             let reg = self.inner.registry.lock().unwrap();
             reg.workspaces.clone()
         };
-        let futures = workspaces.into_iter().map(|ws| {
-            let me = self.clone();
-            let restore = Arc::clone(&restore);
-            async move {
-                let dir = ws.resolve_dir(me.app_data());
-                let probe = stack::probe_engine(&me.engine_address_of(&ws), &dir).await;
-                let found = match (probe.outcome, probe.started_by_gateway) {
-                    (ProbeOutcome::Healthy, true) => FoundEngine::AGatewaysOwn,
-                    (ProbeOutcome::Healthy, false) => FoundEngine::AnotherStarters,
-                    _ => FoundEngine::None,
-                };
-                if keyless_until_respawned(found, probe.calls_gateway_over_tls) {
-                    crate::log_legacy!(
-                        "[Gateway] '{}' runs an engine older than the https loopback, so it \
+        let futures = workspaces
+            .into_iter()
+            .filter(|ws| !skip_boot.contains(&ws.id) && !self.snapshot_restore_blocks(&ws.id))
+            .map(|ws| {
+                let me = self.clone();
+                let restore = Arc::clone(&restore);
+                async move {
+                    let dir = ws.resolve_dir(me.app_data());
+                    let probe = stack::probe_engine(&me.engine_address_of(&ws), &dir).await;
+                    let found = match (probe.outcome, probe.started_by_gateway) {
+                        (ProbeOutcome::Healthy, true) => FoundEngine::AGatewaysOwn,
+                        (ProbeOutcome::Healthy, false) => FoundEngine::AnotherStarters,
+                        _ => FoundEngine::None,
+                    };
+                    if keyless_until_respawned(found, probe.calls_gateway_over_tls) {
+                        crate::log_legacy!(
+                            "[Gateway] '{}' runs an engine older than the https loopback, so it \
                          is respawned once idle",
-                        ws.id
-                    );
-                    me.forget_stamp_key(&ws.id);
+                            ws.id
+                        );
+                        me.forget_stamp_key(&ws.id);
+                    }
+                    match boot_action(&ws, found, &restore) {
+                        // `bring_up` re-adopts a healthy engine and only spawns when
+                        // none is running, so it is right for both cases.
+                        BootAction::Start => me.bring_up(ws).await,
+                        BootAction::Adopt => me.adopt_running_engine(ws).await,
+                        BootAction::Leave => {}
+                    }
                 }
-                match boot_action(&ws, found, &restore) {
-                    // `bring_up` re-adopts a healthy engine and only spawns when
-                    // none is running, so it is right for both cases.
-                    BootAction::Start => me.bring_up(ws).await,
-                    BootAction::Adopt => me.adopt_running_engine(ws).await,
-                    BootAction::Leave => {}
-                }
-            }
-        });
+            });
         futures::future::join_all(futures).await;
     }
 
@@ -2859,21 +3147,39 @@ impl GatewayState {
         self.start_holding_operation(id, operation).await;
     }
 
-    async fn start_holding_operation(
-        &self,
-        id: &str,
-        _operation: tokio::sync::OwnedMutexGuard<()>,
-    ) {
+    async fn start_holding_operation(&self, id: &str, operation: tokio::sync::OwnedMutexGuard<()>) {
         if self.snapshot_restore_blocks(id) {
             return;
         }
         if self.inner.stacks.lock().await.contains_key(id) {
             return;
         }
-        if self.hand_over_scheduled(id) {
+        if self.defer_start_to_reload(id) || self.inner.handed_over.lock().unwrap().contains(id) {
             crate::log_legacy!("[Gateway] '{id}' starts on the new gateway image, not this one");
             return;
         }
+        let ws = self.inner.registry.lock().unwrap().get(id).cloned();
+        let _operation = if let Some(ws) =
+            ws.filter(|ws| crate::workspace_storage::legacy_relative_dir(ws).is_some())
+        {
+            self.start_cluster_for_relocation().await;
+            let state = self.clone();
+            match tokio::task::spawn_blocking(move || {
+                // A skip is logged and reported; the start goes ahead in place.
+                let _ = state.retry_relocation(&ws);
+                operation
+            })
+            .await
+            {
+                Ok(operation) => operation,
+                Err(error) => {
+                    crate::log_legacy!("[Gateway] '{id}' relocation worker failed: {error}");
+                    return;
+                }
+            }
+        } else {
+            operation
+        };
         {
             let mut starting = self.inner.starting.lock().await;
             if !starting.insert(id.to_string()) {
@@ -3153,6 +3459,10 @@ impl GatewayState {
     }
 
     async fn bring_up_after_snapshot(&self, ws: Workspace) {
+        self.bring_up_engine(ws, EngineStart::AdoptOrStart).await;
+    }
+
+    async fn bring_up_engine(&self, ws: Workspace, start: EngineStart) {
         #[cfg(test)]
         if let Some(probe) = self.inner.snapshot_test.lock().unwrap().clone() {
             assert_eq!(
@@ -3175,7 +3485,7 @@ impl GatewayState {
             crate::log_legacy!("[Gateway] {} create dir failed: {}", ws.id, e);
         }
 
-        let stack = match self.provision_and_start(&ws, &resolved_dir).await {
+        let stack = match self.provision_and_start(&ws, &resolved_dir, start).await {
             Ok((pg, engine, health)) => StackRuntime {
                 ws: ws.clone(),
                 resolved_dir,
@@ -3305,6 +3615,7 @@ impl GatewayState {
         &self,
         ws: &Workspace,
         resolved_dir: &Path,
+        start: EngineStart,
     ) -> Result<(PgHandle, Option<std::process::Child>, Health), ProvisionError> {
         // First splash phase: provisioning Postgres can pull or start a
         // container, or run `initdb` on a first-ever open.
@@ -3313,13 +3624,14 @@ impl GatewayState {
                 .validate_workspace(resolved_dir)
                 .map_err(|e| ProvisionError::terminal(e.to_string()))?;
         }
-        self.set_boot_phase(&ws.id, BootPhase::ProvisioningDatabase);
+        self.start_boot_phase(&ws.id, BootPhase::ProvisioningDatabase);
         // A new boot episode starts with a clean slate, so a stale message
         // cannot outlive the condition it described.
         self.clear_boot_failure(&ws.id);
         let prov = self.ensure_postgres(ws).await?;
 
-        if self.inner.disposable.is_none()
+        let may_adopt = start == EngineStart::AdoptOrStart && self.inner.disposable.is_none();
+        if may_adopt
             && stack::probe_health(
                 &EngineAddress::for_workspace(resolved_dir, ws.port),
                 resolved_dir,
@@ -3339,15 +3651,13 @@ impl GatewayState {
             return Ok((prov.handle, None, Health::Healthy));
         }
 
-        if self.inner.disposable.is_none() {
+        if may_adopt {
             stack::reclaim_stale_engine(resolved_dir);
         }
+        self.update_boot_phase(&ws.id, BootPhase::StartingEngine);
         let child = self
             .spawn_engine_for(ws, resolved_dir, &prov)
             .map_err(spawn_failure)?;
-        // The engine now reports finer phases through the boot-phase control
-        // endpoint until its first healthy probe clears the phase.
-        self.set_boot_phase(&ws.id, BootPhase::StartingEngine);
         Ok((prov.handle, Some(child), Health::Booting))
     }
 
@@ -3449,15 +3759,62 @@ impl GatewayState {
             Some(slug) => slug.to_string(),
         };
         refuse_an_id_postgres_would_truncate(name, &id).map_err(ApiError::unchanged)?;
+        if let Some(message) = self.cleanup_failure(&id) {
+            return Err(ApiError::conflict(message).unchanged());
+        }
+        crate::workspace_storage::require_unreserved_archive_address(self.app_data(), &id, None)
+            .map_err(|e| ApiError::conflict(e.to_string()).unchanged())?;
         let port = reg
             .allocate_port()
             .map_err(|e| ApiError::internal(e.to_string()).unchanged())?;
-        let ws = shape(Workspace::gateway_provisioned(id, name.to_string(), port));
-        reg.add(ws.clone())
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        reg.save(&self.inner.registry_path)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut ws = shape(Workspace::new(id, name.to_string(), port));
+        let directory = self
+            .allocate_workspace_directory(&ws.id, &reg)
+            .map_err(|e| ApiError::internal(e.to_string()).unchanged())?;
+        if let Err(e) = directory
+            .record(&mut ws, &self.inner.gateway_id)
+            .and_then(|()| reg.add_and_save(ws.clone(), &self.inner.registry_path))
+        {
+            directory.cleanup();
+            return Err(ApiError::internal(e.to_string()).unchanged());
+        }
         Ok(ws)
+    }
+
+    fn allocate_workspace_directory(
+        &self,
+        id: &str,
+        registry: &Registry,
+    ) -> Result<crate::workspace_storage::AllocatedDirectory, BoxError> {
+        let root = crate::workspace_storage::prepare_root(
+            &self.inner.workspaces_root,
+            self.app_data(),
+            self.inner.relocated_private.as_deref(),
+        )?;
+        if !self.inner.registry_path.try_exists()? {
+            registry.save(&self.inner.registry_path)?;
+        }
+        let peers = self.storage_peer_paths()?;
+        let resources =
+            crate::cleanup::registered_resources(&registry.workspaces, self.app_data(), &peers)?;
+        let reserved = resources.reserved_children(&root)?;
+        crate::workspace_storage::mark_install(self.app_data())?;
+        crate::workspace_storage::AllocatedDirectory::allocate(&root, id, &reserved)
+    }
+
+    fn storage_peer_paths(&self) -> Result<Vec<PathBuf>, BoxError> {
+        crate::workspace_storage::peer_registry_paths(self.app_data(), self.install_inventory())
+    }
+
+    fn recover_archive_storage(&self) -> Result<(), BoxError> {
+        let _publication =
+            cleanup_actions::ResourcePublicationLock::acquire(&self.inner.snapshot_home)?;
+        crate::workspace_storage::recover_archive_restore(
+            self.app_data(),
+            &self.inner.workspaces_root,
+            &self.inner.registry.lock().unwrap(),
+            &self.inner.gateway_id,
+        )
     }
 
     /// Register a workspace directory that ALREADY EXISTS, without provisioning
@@ -3465,7 +3822,7 @@ impl GatewayState {
     ///
     /// The sibling of [`Self::create_workspace`], for a directory somebody else
     /// owns: the context-mode eval's arms, or a tree copied off another machine.
-    /// `create` provisions a NEW directory under app-data and slugs a display
+    /// `create` provisions a new workspace directory and slugs a display
     /// name. This one takes the directory as given and slugs its basename, the
     /// name a caller already addresses it by.
     ///
@@ -3541,6 +3898,15 @@ impl GatewayState {
         // Serialize origin changes with delete authorization through completion.
         let _operation = self.workspace_operation(&id).await;
         let _publication = self.resource_publication_lock()?;
+        if let Some(message) = workspace_relocation::blocked(self.app_data(), &id) {
+            return Err(ApiError::conflict(message));
+        }
+        crate::workspace_storage::require_unreserved_archive_address(
+            self.app_data(),
+            &id,
+            Some(dir),
+        )
+        .map_err(|e| ApiError::conflict(e.to_string()).unchanged())?;
         let name = name.map(str::trim).filter(|n| !n.is_empty());
         // Once every refusal has passed, and before the registry changes, so a
         // refused adopt leaves the directory as it found it.
@@ -3669,8 +4035,7 @@ impl GatewayState {
                             ephemeral,
                             expires_at: cleanup.expires_at,
                             owner_token_digest,
-                            last_opened_at: None,
-                            created_by: None,
+                            ..Default::default()
                         },
                         autostart: autostart.unwrap_or(false),
                     };
@@ -3915,7 +4280,7 @@ impl GatewayState {
             (slug, port, archive_tmp)
         };
 
-        let ws = Workspace::gateway_provisioned(id.clone(), name.clone(), port);
+        let ws = Workspace::new(id.clone(), name.clone(), port);
         let me = self.clone();
         tokio::spawn(async move {
             let outcome = me.run_restore(ws, &archive_tmp, &backup_key).await;
@@ -3932,33 +4297,37 @@ impl GatewayState {
     /// removes only what this attempt created.
     async fn run_restore(
         &self,
-        ws: Workspace,
+        mut ws: Workspace,
         archive_tmp: &Path,
         backup_key: &str,
     ) -> Result<Vec<String>, String> {
         let _publication = self
             .resource_publication_lock()
             .map_err(|e| format!("{e:?}"))?;
-        let resolved_dir = ws.resolve_dir(self.app_data());
-        // Created exclusively, because every failure below deletes this tree.
-        // The id is free in the registry, not on disk: a delete whose move to
-        // trash failed leaves its data at exactly this address.
-        if let Some(parent) = resolved_dir.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create workspaces dir: {e}"))?;
+        use crate::workspace_storage as storage;
+        storage::require_no_pending_archive_restore(self.app_data()).map_err(|e| e.to_string())?;
+        if let Some(message) = self.cleanup_failure(&ws.id) {
+            return Err(message.into());
         }
-        lucidos_home::create_new_storage_root(&resolved_dir).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "{} already exists and may hold a workspace's files. Move it aside, \
-                     or restore under a different name.",
-                    resolved_dir.display()
-                )
-            } else {
-                format!("create workspace dir: {e}")
+        let directory = self
+            .allocate_workspace_directory(&ws.id, &self.inner.registry.lock().unwrap())
+            .map_err(|e| e.to_string())?;
+        let cleanup = || {
+            if directory.cleanup() {
+                if let Err(error) = storage::clear_archive_restore(self.app_data()) {
+                    crate::log_legacy!(
+                        "[Gateway] could not clear archive restore journal: {error}"
+                    );
+                }
             }
-        })?;
-        if let Err(e) = std::fs::create_dir_all(resolved_dir.join("data")) {
-            self.cleanup_failed_restore(&resolved_dir, None);
+        };
+        if let Err(e) = storage::record_archive_restore(self.app_data(), &ws.id, &directory) {
+            cleanup();
+            return Err(format!("record archive restore: {e}"));
+        }
+        let resolved_dir = directory.path().to_path_buf();
+        if let Err(e) = std::fs::create_dir(resolved_dir.join("data")) {
+            cleanup();
             return Err(format!("create workspace dir: {e}"));
         }
 
@@ -3966,10 +4335,20 @@ impl GatewayState {
         // and the engine server. Re-provisioning would, on the embedded
         // backend, restart the cluster on a new port between the two steps.
         // So spawn the engine directly here rather than calling `bring_up`.
-        let prov = match self.ensure_postgres(&ws).await {
+        let provisioned = {
+            let _guard = self.inner.pg_lock.lock().await;
+            postgres::ensure(
+                &self.inner.pg_backend,
+                &ws.id,
+                self.app_data(),
+                postgres::DatabaseStartup::Restore,
+            )
+            .await
+        };
+        let prov = match provisioned {
             Ok(p) => p,
             Err(e) => {
-                self.cleanup_failed_restore(&resolved_dir, None);
+                cleanup();
                 return Err(format!("provision postgres: {e}"));
             }
         };
@@ -3981,22 +4360,33 @@ impl GatewayState {
         {
             Ok(warnings) => warnings,
             Err(e) => {
-                self.cleanup_failed_restore(&resolved_dir, Some(&prov.handle));
+                prov.handle.teardown();
+                cleanup();
                 return Err(e);
             }
         };
 
-        // Commit the registry entry now that the dir + database carry the restore.
+        let published = directory
+            .record(&mut ws, &self.inner.gateway_id)
+            .and_then(|()| {
+                self.inner
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .add_and_save(ws.clone(), &self.inner.registry_path)
+            });
+        if let Err(e) = published {
+            prov.handle.teardown();
+            cleanup();
+            return Err(format!("register workspace: {e}"));
+        }
+        if let Err(error) =
+            std::fs::File::open(self.inner.registry_path.parent().expect("registry parent"))
+                .and_then(|file| file.sync_all())
+                .map_err(BoxError::from)
+                .and_then(|()| storage::clear_archive_restore(self.app_data()))
         {
-            let mut reg = self.inner.registry.lock().unwrap();
-            let added = reg
-                .add(ws.clone())
-                .and_then(|()| reg.save(&self.inner.registry_path));
-            if let Err(e) = added {
-                drop(reg);
-                self.cleanup_failed_restore(&resolved_dir, Some(&prov.handle));
-                return Err(format!("register workspace: {e}"));
-            }
+            crate::log_legacy!("[Gateway] could not finish archive restore publication: {error}");
         }
 
         // Spawn the engine on the already-restored database. Its construction
@@ -4005,6 +4395,7 @@ impl GatewayState {
         // picker lists it and an Open lazy-starts it. Never tear down the
         // user's just-restored data.
         stack::reclaim_stale_engine(&resolved_dir);
+        self.start_boot_phase(&ws.id, BootPhase::StartingEngine);
         match self.spawn_engine_for(&ws, &resolved_dir, &prov) {
             Ok(child) => {
                 let stack = StackRuntime {
@@ -4027,6 +4418,7 @@ impl GatewayState {
                 crate::log_legacy!("[Gateway] restored '{}' engine on :{}", ws.id, ws.port);
             }
             Err(e) => {
+                self.clear_boot_phase(&ws.id);
                 crate::log_legacy!(
                     "[Gateway] restored '{}' but engine spawn failed ({}) — left registered (stopped)",
                     ws.id,
@@ -4112,25 +4504,6 @@ impl GatewayState {
         })
     }
 
-    /// Tear down a half-provisioned restore: stop the Postgres this attempt
-    /// provisioned and remove the freshly-created workspace dir. Only ever
-    /// touches state THIS attempt created: `run_restore` creates the dir
-    /// exclusively, and commits the registry entry only after a successful restore.
-    fn cleanup_failed_restore(&self, resolved_dir: &Path, pg: Option<&PgHandle>) {
-        if let Some(pg) = pg {
-            pg.teardown();
-        }
-        if resolved_dir.exists() {
-            if let Err(e) = std::fs::remove_dir_all(resolved_dir) {
-                crate::log_legacy!(
-                    "[Gateway] restore cleanup: could not remove {}: {}",
-                    resolved_dir.display(),
-                    e
-                );
-            }
-        }
-    }
-
     async fn ensure_postgres(
         &self,
         ws: &Workspace,
@@ -4140,7 +4513,9 @@ impl GatewayState {
             &self.inner.pg_backend,
             &ws.id,
             self.app_data(),
-            ws.database_url.as_deref(),
+            postgres::DatabaseStartup::Open {
+                legacy_url: ws.database_url.as_deref(),
+            },
         )
         .await
     }
@@ -4215,7 +4590,9 @@ impl GatewayState {
     /// starts it, so its engine comes from the new gateway (ADR 0461).
     async fn start_stopped(&self, id: &str, moves_first: bool) {
         if moves_first {
-            match self.reload_gateway_for(vec![(id.to_string(), Handover::Start)]) {
+            match self.reload_gateway_for(|scheduled| {
+                scheduled.merge([(id.to_string(), Handover::Start)]);
+            }) {
                 Ok(()) => return,
                 Err(e) => crate::log_legacy!("[Gateway] starting on the current image: {e}"),
             }
@@ -4243,6 +4620,7 @@ impl GatewayState {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
+        let requested_at_ms = restart_timestamp_ms();
         let mut outcomes = Vec::with_capacity(ids.len());
         let mut moves_first = None;
         let mut handover = Vec::with_capacity(ids.len());
@@ -4261,6 +4639,10 @@ impl GatewayState {
                 continue;
             }
             let mut s = stack.lock_owned().await;
+            if self.reload_owns_respawn(id) {
+                outcomes.push((id.to_string(), Ok(true)));
+                continue;
+            }
             // BEFORE the respawn, whose first act is to signal the engine.
             // Awaited rather than spawned: the actor must be stashed by the
             // time the engine reaches its shutdown handler, and losing that
@@ -4270,6 +4652,15 @@ impl GatewayState {
                 Some(known) => known,
                 None => *moves_first.insert(self.gateway_moves_first().await),
             };
+            {
+                let mut spans = self.inner.restart_spans.lock().unwrap();
+                spans
+                    .entry(id.to_owned())
+                    .or_insert_with(|| GatewayRestartSpan {
+                        requested_at_ms,
+                        ..GatewayRestartSpan::default()
+                    });
+            }
             if moves_first {
                 handover.push((id.to_string(), operation, s));
             } else {
@@ -4280,13 +4671,17 @@ impl GatewayState {
         if handover.is_empty() {
             return outcomes;
         }
-        // After every intent, so each engine already holds the actor when the
-        // new image signals it.
-        let restarts = handover
-            .iter()
-            .map(|(id, ..)| (id.clone(), Handover::Restart))
-            .collect();
-        match self.reload_gateway_for(restarts) {
+        match self.reload_gateway_for(|scheduled| {
+            for (id, _, s) in &mut handover {
+                let drain = stop_engine_process(s);
+                if let Some(span) = self.inner.restart_spans.lock().unwrap().get_mut(id) {
+                    span.sigusr1_at_ms = drain.sigusr1_at_ms;
+                    span.reload_scheduled_at_ms = Some(restart_timestamp_ms());
+                }
+                self.record_stop(id);
+                scheduled.respawn(id, drain);
+            }
+        }) {
             Ok(()) => outcomes.extend(handover.into_iter().map(|(id, ..)| (id, Ok(true)))),
             Err(e) => {
                 crate::log_legacy!("[Gateway] restarting on the current image: {e}");
@@ -4297,6 +4692,16 @@ impl GatewayState {
             }
         }
         outcomes
+    }
+
+    /// The re-exec path can forward the response timing to the new engine.
+    /// Same-image restarts already spawned by the time the handler returns.
+    pub(crate) fn note_restart_accepted(&self, id: &str, accepted_at_ms: i64) {
+        if let Some(span) = self.inner.restart_spans.lock().unwrap().get_mut(id) {
+            if span.reload_scheduled_at_ms.is_some() {
+                span.accepted_at_ms = Some(accepted_at_ms);
+            }
+        }
     }
 
     /// Start a registered workspace that is not running, and return at once: the
@@ -4356,15 +4761,27 @@ impl GatewayState {
         }
         // A Stop that wins against a scheduled reload takes this workspace out
         // of the hand-over, or the new image would start it again.
-        if let Some(handover) = self.inner.scheduled_reload.lock().unwrap().as_mut() {
-            handover.remove(id);
-        }
-        let handed_over = self.inner.handed_over.lock().unwrap().remove(id);
-        let removed = self.inner.stacks.lock().await.remove(id);
-        if let Some(stack) = removed {
-            let mut s = stack.lock().await;
-            self.notify_restart_intent(&s, requested_by).await;
-            stop_engine_process(&mut s);
+        let stack = self.inner.stacks.lock().await.get(id).cloned();
+        let mut runtime = match &stack {
+            Some(stack) => Some(stack.lock().await),
+            None => None,
+        };
+        let mut stacks = self.inner.stacks.lock().await;
+        let (handed_over, removed) = {
+            let mut scheduled = self.inner.scheduled_reload.lock().unwrap();
+            if let Some(scheduled) = scheduled.as_mut() {
+                scheduled.cancel(id);
+            }
+            let handed_over = self.inner.handed_over.lock().unwrap().remove(id);
+            self.inner.restart_spans.lock().unwrap().remove(id);
+            (handed_over, stacks.remove(id))
+        };
+        drop(stacks);
+        if let Some(s) = runtime.as_deref_mut().filter(|_| removed.is_some()) {
+            if self.stop_record(id).is_none() {
+                self.notify_restart_intent(s, requested_by).await;
+                stop_engine_process(s);
+            }
             // A signalled engine keeps answering for its whole graceful drain,
             // so record the stop: without it the next discovery pass re-adopts
             // the engine this call is tearing down.
@@ -4373,7 +4790,7 @@ impl GatewayState {
             // The previous image handed this engine over and this one has not
             // adopted it yet, so signal it through its pidfile.
             let ws = self.inner.registry.lock().unwrap().get(id).cloned();
-            if let Some(ws) = ws {
+            if let Some(ws) = ws.filter(|_| self.stop_record(id).is_none()) {
                 let key = self.stamp_key(id);
                 let signer = key.as_deref().map(|key| (id, key));
                 stack::notify_restart_intent(&self.engine_address_of(&ws), signer, requested_by)
@@ -4493,7 +4910,7 @@ impl GatewayState {
             self.reconcile_cleanup_entry(
                 &mut entry,
                 &root,
-                &cleanup_actions::FrozenResource::Registered { workspace: ws },
+                &cleanup_actions::FrozenResource::registered(ws),
                 &mut database_exists,
             )
             .await
@@ -4557,15 +4974,47 @@ impl GatewayState {
         .await
     }
 
-    /// Respawn one stack's engine in place: stop the old process, re-ensure its
-    /// shared-cluster database, spawn fresh. Records the error on failure
-    /// rather than panicking.
-    async fn respawn_stack(&self, s: &mut StackRuntime) {
+    /// A requested restart is a legacy workspace's chance to move: the old
+    /// engine exits first, then the new one starts at the moved path.
+    async fn move_stack_once_stopped(&self, s: &mut StackRuntime) {
+        let moved = self
+            .relocate_once_stopped(s.ws.clone(), &s.resolved_dir)
+            .await;
+        let dir = moved.resolve_dir(self.app_data());
+        if dir != s.resolved_dir {
+            s.resolved_dir = dir;
+            s.ws = moved;
+            self.set_route(&s.ws.id, self.engine_address_of(&s.ws));
+        }
+    }
+
+    /// Replace an engine after a restart request or a supervisor-observed exit.
+    /// Ensure the database again and record provisioning or spawn failures.
+    async fn respawn_stack(&self, s: &mut StackRuntime, window: RespawnWindow) {
         if self.snapshot_restore_blocks(&s.ws.id) {
             return;
         }
-        stop_engine_process(s);
-        // The stream belonged to the engine just stopped.
+        match window {
+            RespawnWindow::Fresh | RespawnWindow::AlreadyDraining | RespawnWindow::Refresh => {
+                if !matches!(window, RespawnWindow::AlreadyDraining) {
+                    let sigusr1_at_ms = stop_engine_process(s).sigusr1_at_ms;
+                    if let Some(span) = self.inner.restart_spans.lock().unwrap().get_mut(&s.ws.id) {
+                        span.sigusr1_at_ms = sigusr1_at_ms;
+                    }
+                }
+                s.restart_attempts = 0;
+                self.start_boot_phase(&s.ws.id, BootPhase::ProvisioningDatabase);
+            }
+            RespawnWindow::Preserve => {
+                // The supervisor already observed the exit. A live successor
+                // can now be waiting for the same workspace lock.
+                s.engine.take();
+                self.set_boot_phase(&s.ws.id, BootPhase::ProvisioningDatabase);
+            }
+        }
+        if window.moves_legacy_workspace() {
+            self.move_stack_once_stopped(s).await;
+        }
         s.stop_row_subscription();
         s.last_spawn = Some(Instant::now());
         s.restart_attempts += 1;
@@ -4573,7 +5022,6 @@ impl GatewayState {
         // fresh engine start its boot window with a clean count.
         s.health_misses = 0;
 
-        self.set_boot_phase(&s.ws.id, BootPhase::ProvisioningDatabase);
         // Fresh attempt, so the previous attempt's reason no longer describes
         // anything. See the matching clear in `provision_and_start`.
         self.clear_boot_failure(&s.ws.id);
@@ -4597,6 +5045,7 @@ impl GatewayState {
         };
         s.pg = prov.handle.clone();
 
+        self.update_boot_phase(&s.ws.id, BootPhase::StartingEngine);
         match self.spawn_engine_for(&s.ws, &s.resolved_dir, &prov) {
             Ok(child) => {
                 s.engine = Some(child);
@@ -4606,7 +5055,6 @@ impl GatewayState {
                 s.keeper = EngineKeeper::Gateway;
                 s.health = Health::Booting;
                 s.last_error = None;
-                self.set_boot_phase(&s.ws.id, BootPhase::StartingEngine);
                 crate::log_legacy!(
                     "[Gateway] respawned '{}' (attempt {})",
                     s.ws.id,
@@ -4646,7 +5094,7 @@ impl GatewayState {
             let (id, engine, dir, last_spawn, keeper, stream_respawn_owed) = {
                 let s = stack.lock().await;
                 // A stack capped as Unhealthy is left for manual retry/delete.
-                if s.health == Health::Unhealthy {
+                if s.health == Health::Unhealthy || self.reload_owns_respawn(&s.ws.id) {
                     continue;
                 }
                 (
@@ -4703,7 +5151,9 @@ impl GatewayState {
             // checked WHILE holding the stack lock, matching the delete path's
             // ordering so a concurrent delete is observed as absent.
             let present = self.inner.stacks.lock().await.contains_key(&t.id);
-            if probe_result_is_stale(present, t.last_spawn, s.last_spawn, s.health) {
+            if self.reload_owns_respawn(&t.id)
+                || probe_result_is_stale(present, t.last_spawn, s.last_spawn, s.health)
+            {
                 continue;
             }
             let was_healthy = s.health == Health::Healthy;
@@ -4735,7 +5185,7 @@ impl GatewayState {
                          devices read as unattested, and it runs no turn",
                         t.id
                     );
-                    self.respawn_requested(&mut s).await;
+                    self.respawn_stack(&mut s, RespawnWindow::Refresh).await;
                 } else if stream_respawn_due(t.may_respawn_for_stream, probe.event_filter, idle)
                     && !self.snapshot_restore_blocks(&t.id)
                 {
@@ -4745,7 +5195,7 @@ impl GatewayState {
                         t.id
                     );
                     s.row_subscription.note_stream_respawn();
-                    self.respawn_requested(&mut s).await;
+                    self.respawn_stack(&mut s, RespawnWindow::Refresh).await;
                 }
                 continue;
             }
@@ -4839,7 +5289,7 @@ impl GatewayState {
                         outcome,
                         alive
                     );
-                    self.respawn_stack(&mut s).await;
+                    self.respawn_stack(&mut s, RespawnWindow::Preserve).await;
                 }
                 SuperviseAction::Release => {
                     // Somebody else's engine has exited, and replacing it is not
@@ -5094,39 +5544,12 @@ fn engine_process_alive(s: &mut StackRuntime) -> bool {
     stack::adopted_engine_alive(&s.resolved_dir)
 }
 
-/// Stop a stack's engine process with SIGUSR1, which the engine stops on where
-/// it ignores SIGTERM. Reaped off-thread so the supervisor is not blocked by
-/// the engine's graceful drain.
-///
-/// **Both arms reap, and that is the invariant.** The gateway is the parent of
-/// every engine it spawns, and a signal is not a wait: an engine torn down
-/// without one stays `<defunct>` until the gateway exits. Which arm runs says
-/// only whether we still hold the `Child`, never whether the process is ours.
-/// It usually still is even in the `None` arm, because `reload_gateway` re-execs
-/// in place and keeps the pid. Any new teardown path must go through one of
-/// these two.
-fn stop_engine_process(s: &mut StackRuntime) {
+/// Request graceful teardown and reap off-thread. The gateway may still be the
+/// parent of a re-adopted engine even though re-exec dropped its Child handle.
+fn stop_engine_process(s: &mut StackRuntime) -> stack::EngineDrain {
     match s.engine.take() {
-        Some(mut child) => {
-            // If the child already exited, do NOT signal its PID — the OS may
-            // have recycled it to an unrelated process. `try_wait` has reaped it
-            // by returning `Ok(Some(_))`, so dropping the handle leaks nothing.
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            #[cfg(unix)]
-            // SAFETY: signalling a still-running child pid; ESRCH if it just died.
-            unsafe {
-                libc::kill(child.id() as libc::pid_t, libc::SIGUSR1);
-            }
-            // Reap without blocking the supervisor: a graceful drain can take
-            // seconds. A plain thread rather than `spawn_blocking`, matching
-            // the handle-less arm, so this sync helper needs no tokio runtime.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        None => stack::reclaim_stale_engine(&s.resolved_dir),
+        Some(child) => stack::drain_owned_engine(child),
+        None => stack::drain_pidfile_engines(&s.resolved_dir),
     }
 }
 
@@ -5243,6 +5666,10 @@ pub async fn run(
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls CryptoProvider");
+    let mut reload_metadata: GatewayReloadMetadata = std::env::var(RELOAD_METADATA_ENV)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
     let desktop_data = std::env::var_os(lucidos_diagnostic_log::DESKTOP_GATEWAY_DATA_ENV);
     if disposable.is_none() {
         let _ = dotenvy::dotenv();
@@ -5402,6 +5829,10 @@ pub async fn run(
     // The release check needs both, and `app_data` moves into the struct below.
     let exe_path = std::env::current_exe().ok();
     let release_app_data = app_data.clone();
+    let workspaces_root = match &disposable {
+        Some(scope) => scope.workspaces(),
+        None => lucidos_home::workspaces_dir().ok_or("Lucidos home unavailable")?,
+    };
     let install_roots = if disposable.is_none() {
         lucidos_installs::ScanRoots::for_machine()
     } else {
@@ -5418,12 +5849,16 @@ pub async fn run(
                 #[cfg(test)]
                 engine_address_factory: EngineAddress::for_workspace,
                 device_cookie_name: auth::device_cookie_name(&app_data),
+                #[cfg(test)]
+                relocation_query: Mutex::new(None),
+                relocation_skips: Mutex::default(),
                 gateway_id: crate::gateway_identity::load_or_create(&app_data)?,
                 restore_uploads: crate::restore_upload::RestoreUploads::new(
                     crate::restore_upload::restore_uploads_path(&app_data),
                 ),
                 restore: RwLock::new(PickerRestore::load(&app_data)?),
                 app_data,
+                workspaces_root,
                 has_desktop_client,
                 registry_path,
                 gateway_port,
@@ -5443,6 +5878,7 @@ pub async fn run(
                 relay_traffic: Arc::default(),
                 device_splices: Arc::default(),
                 relay_probes: Default::default(),
+                remote_navigations: Default::default(),
                 refusal_log: Mutex::new(auth::LogThrottle::default()),
                 certs: Arc::default(),
                 engine_bin,
@@ -5471,8 +5907,17 @@ pub async fn run(
                 pending_binds: RwLock::new(BTreeSet::new()),
                 public_port: std::sync::OnceLock::new(),
                 exe_path: exe_path.clone(),
-                binary_check: Mutex::new(GatewayBinaryCheck::default()),
+                binary_check: Mutex::new(GatewayBinaryCheck::after_exec(
+                    reload_metadata.binary.take(),
+                    exe_path.as_deref(),
+                )),
                 scheduled_reload: Mutex::new(None),
+                restart_spans: Mutex::new(
+                    std::env::var(RELOAD_RESTART_SPANS_ENV)
+                        .ok()
+                        .and_then(|json| serde_json::from_str(&json).ok())
+                        .unwrap_or_default(),
+                ),
                 handed_over: Mutex::new(BTreeSet::new()),
                 release_check: release_check::ReleaseCheck::new(
                     &release_check::Deployment::from_env(packaged, exe_path, release_app_data),
@@ -5494,17 +5939,6 @@ pub async fn run(
         crate::installs::log_boot_summary(&state.install_inventory());
     }
 
-    // Re-adopt running engines and spawn the auto-start workspaces (ADR 0014).
-    // A first-run empty registry is a no-op: nothing is auto-created, so the
-    // smart root serves the picker and the user names their first workspace.
-    if state.inner.disposable.is_none() {
-        state.boot_all().await;
-    }
-
-    // A switch that re-execed this gateway first hands its workspaces over.
-    // This image restarts each once it has adopted its engine, or starts it
-    // when it was stopped (ADR 0461).
-    // Each runs on its own, so no start waits behind a restart's adoption.
     let handed_over = handover_after_reload(std::env::args().skip(1));
     state
         .inner
@@ -5512,14 +5946,23 @@ pub async fn run(
         .lock()
         .unwrap()
         .extend(handed_over.iter().map(|(id, _)| id.clone()));
+    if state.inner.disposable.is_none() {
+        state
+            .boot_registered_workspaces(&handed_over, reload_metadata.drains)
+            .await;
+    }
+
     for (id, kind) in handed_over {
         let restarter = state.clone();
-        tokio::spawn(async move {
-            match kind {
-                Handover::Restart => restarter.restart_handed_over(&id).await,
-                Handover::Start => restarter.start_handed_over(&id).await,
+        match kind {
+            Handover::Restart => {
+                tokio::spawn(async move { restarter.restart_handed_over(&id).await });
             }
-        });
+            Handover::Start => {
+                tokio::spawn(async move { restarter.start_handed_over(&id).await });
+            }
+            Handover::Respawn => {}
+        }
     }
 
     // Durable remote credential rotation: recover on startup, then retry hourly.
@@ -7301,30 +7744,58 @@ enum Handover {
     Start,
     /// The workspace's engine runs, so the new image adopts and restarts it.
     Restart,
+    /// The old image stopped the engine. Spawn behind its owner lock.
+    Respawn,
 }
 
 impl Handover {
-    const ALL: [Handover; 2] = [Handover::Start, Handover::Restart];
+    const ALL: [Handover; 3] = [Handover::Start, Handover::Restart, Handover::Respawn];
 
     /// Where a `reload_gateway` re-exec names a workspace of this kind.
     fn arg_prefix(self) -> &'static str {
         match self {
             Handover::Start => "--start-workspace-after-reload=",
             Handover::Restart => "--restart-workspace-after-reload=",
+            Handover::Respawn => "--respawn-workspace-after-reload=",
         }
     }
 }
 
-/// Add `handover` to `scheduled`. A workspace handed over as both kinds is
-/// restarted, since a restart also covers a stack that came up meanwhile.
-fn merge_handover(
-    scheduled: &mut BTreeMap<String, Handover>,
-    handover: impl IntoIterator<Item = (String, Handover)>,
-) {
-    for (id, kind) in handover {
-        let entry = scheduled.entry(id).or_insert(kind);
-        *entry = (*entry).max(kind);
+#[derive(Default)]
+struct ReloadRequest {
+    handover: BTreeMap<String, Handover>,
+    drains: BTreeMap<String, stack::EngineDrain>,
+}
+
+impl ReloadRequest {
+    fn merge(&mut self, handover: impl IntoIterator<Item = (String, Handover)>) {
+        for (id, kind) in handover {
+            let kind = if self.drains.contains_key(&id) {
+                Handover::Respawn
+            } else {
+                kind
+            };
+            self.handover
+                .entry(id)
+                .and_modify(|previous| *previous = (*previous).max(kind))
+                .or_insert(kind);
+        }
     }
+
+    fn respawn(&mut self, id: &str, drain: stack::EngineDrain) {
+        self.drains.entry(id.to_owned()).or_insert(drain);
+        self.handover.insert(id.to_owned(), Handover::Respawn);
+    }
+
+    fn cancel(&mut self, id: &str) {
+        self.handover.remove(id);
+    }
+}
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct GatewayReloadMetadata {
+    drains: BTreeMap<String, stack::EngineDrain>,
+    binary: Option<ObservedGatewayBinary>,
 }
 
 /// How long a new image waits to adopt a handed-over engine, and how often it
@@ -7929,11 +8400,15 @@ mod tests {
             .expect("spawn sleep")
     }
 
-    /// A stand-in engine that a pidfile reclaim recognises: `sleep`, copied to a
-    /// file named like the engine binary. Copied rather than linked, because both
-    /// platforms report a symlinked executable by its target's name.
+    /// Copy the fixture under the name pidfile reclamation checks.
+    /// Both platforms resolve symlinks to the target executable's name.
     #[cfg(unix)]
     fn spawn_stand_in_engine_binary(dir: &Path) -> std::process::Child {
+        spawn_reclaim_fixture(dir, "stand_in_engine_body")
+    }
+
+    #[cfg(unix)]
+    fn spawn_reclaim_fixture(dir: &Path, test: &str) -> std::process::Child {
         // This test binary, not `/bin/sleep`: macOS SIGKILLs a copied Apple
         // platform binary at exec, so that stand-in died on its own.
         let engine = dir.join("lucidos-engine");
@@ -7943,11 +8418,8 @@ mod tests {
         // for writing, which a parallel test run can briefly cause.
         for _ in 0..50 {
             match std::process::Command::new(&engine)
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "server::tests::stand_in_engine_body",
-                ])
+                .args(["--ignored", "--exact", &format!("server::tests::{test}")])
+                .current_dir(dir)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -7966,6 +8438,68 @@ mod tests {
     #[ignore = "spawned by the reclaim tests as a stand-in engine"]
     fn stand_in_engine_body() {
         std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "spawned by the bounded stop tests"]
+    async fn bounded_stop_fixture() {
+        let mut stop =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).unwrap();
+        std::fs::write("ready", "").unwrap();
+        stop.recv().await;
+        if Path::new("drain").exists() {
+            std::fs::write("drained", "").unwrap();
+        } else {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_stop_paths_allow_graceful_exit_and_escalate_if_the_engine_stalls() {
+        for (owned, drains) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (_tmp, dir) = reap_scratch_dir();
+            if drains {
+                std::fs::write(dir.join("drain"), "").unwrap();
+            }
+            let mut child = spawn_reclaim_fixture(&dir, "bounded_stop_fixture");
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dir.join("ready").exists() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("engine fixture did not install its signal handler");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let grace = if drains {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(200)
+            };
+            let started = Instant::now();
+            let reaped = if owned {
+                stack::stop_child(child, grace);
+                wait_until_reaped(pid)
+            } else {
+                stack::stop_pidfile_engine(pid, grace);
+                let reaped = wait_until_reaped(pid);
+                if !reaped {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+                reaped
+            };
+
+            assert!(reaped, "engine {pid} survived (owned={owned})");
+            assert_eq!(dir.join("drained").exists(), drains, "owned={owned}");
+            if !drains {
+                assert!(started.elapsed() >= grace);
+            }
+        }
     }
 
     /// Stand in for an engine that owns `dir`: hold its owner lock and publish
@@ -8021,12 +8555,43 @@ mod tests {
         );
     }
 
-    /// A pid that is NOT our child must not hold the reaping thread, and must
-    /// not stall the caller. `waitpid` answers `ECHILD` at once for one, which is
-    /// what makes a BLOCKING wait safe to aim at a pidfile a previous gateway
-    /// process wrote. The fixture is a child we have already reaped ourselves,
-    /// so the pid is genuinely not ours and the SIGUSR1 that precedes the wait
-    /// can reach nothing (ESRCH).
+    #[cfg(unix)]
+    #[test]
+    fn reclaiming_a_workspace_stops_and_reaps_its_waiting_successor() {
+        let (_tmp, dir) = reap_scratch_dir();
+        let successor_dir = tempfile::tempdir().unwrap();
+        let mut primary = spawn_stand_in_engine_binary(&dir);
+        let mut successor = spawn_stand_in_engine_binary(successor_dir.path());
+        let primary_pid = primary.id();
+        let successor_pid = successor.id();
+        let _owner = own_as_engine(&dir, primary_pid);
+        let _waiting = lucidos_owner_lock::OwnerLock::acquire(
+            &lucidos_owner_lock::engine::successor_lock_path(&dir),
+        )
+        .unwrap();
+        std::fs::write(
+            lucidos_owner_lock::engine::successor_pid_path(&dir),
+            successor_pid.to_string(),
+        )
+        .unwrap();
+        stack::reclaim_stale_engine(&dir);
+
+        let primary_reaped = wait_until_reaped(primary_pid);
+        let successor_reaped = wait_until_reaped(successor_pid);
+        if !primary_reaped {
+            let _ = primary.kill();
+        }
+        if !successor_reaped {
+            let _ = successor.kill();
+        }
+        let _ = primary.wait();
+        let _ = successor.wait();
+        assert!(primary_reaped, "the primary engine must be reaped");
+        assert!(successor_reaped, "the waiting successor must be reaped");
+    }
+
+    /// A stale pidfile must not block the caller. The fixture is a child we
+    /// have already reaped, leaving a PID that no longer names our engine.
     #[cfg(unix)]
     #[test]
     fn reclaiming_a_pid_that_is_not_our_child_returns_promptly() {
@@ -8049,31 +8614,74 @@ mod tests {
         );
     }
 
-    /// A delete whose move to trash failed leaves the data at the address,
-    /// unregistered. A restore under the same name must refuse it rather than
-    /// write into it, because a failed restore deletes the tree it ran in.
-    #[tokio::test]
-    async fn a_restore_never_runs_in_a_directory_it_did_not_create() {
+    #[test]
+    fn managed_create_uses_a_new_directory_outside_gateway_data() {
         let root = tempfile::tempdir().unwrap();
         let state = GatewayState::for_tests_with_static_dir(Some(root.path().to_path_buf()));
-        let ws = Workspace::gateway_provisioned("myws".into(), "myws".into(), 5000);
-        let leftover = ws
-            .resolve_dir(state.app_data())
-            .join("data/artifacts/notes.md");
-        std::fs::create_dir_all(leftover.parent().unwrap()).unwrap();
-        std::fs::write(&leftover, "keep me").unwrap();
+        let workspaces = root.path().join(lucidos_home::WORKSPACES_DIR_NAME);
+        let occupied = workspaces.join("myws");
+        std::fs::create_dir_all(&occupied).unwrap();
+        let note = occupied.join("keep-me");
+        std::fs::write(&note, "belongs to another gateway").unwrap();
 
-        let refused = state
-            .run_restore(ws, &root.path().join("archive.enc"), "a-wrong-key")
-            .await;
-
-        assert!(
-            refused
-                .as_ref()
-                .is_err_and(|e| e.contains("already exists")),
-            "{refused:?}"
+        let _publication = state.resource_publication_lock().unwrap();
+        let created = state.reserve_new_workspace("Myws", None, |ws| ws).unwrap();
+        let saved = Registry::load(&state.inner.registry_path).unwrap();
+        assert_eq!(saved.get("myws"), Some(&created));
+        let dir = created.resolve_dir(state.app_data());
+        assert_eq!(dir, workspaces.canonicalize().unwrap().join("myws-2"));
+        assert!(dir.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(note).unwrap(),
+            "belongs to another gateway"
         );
-        assert_eq!(std::fs::read_to_string(&leftover).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn managed_create_rolls_back_a_registry_write_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let state = GatewayState::for_tests_with_static_dir(Some(root.path().to_path_buf()));
+        std::fs::create_dir_all(&state.inner.registry_path).unwrap();
+        let workspaces = root.path().join(lucidos_home::WORKSPACES_DIR_NAME);
+        let occupied = workspaces.join("myws");
+        std::fs::create_dir_all(&occupied).unwrap();
+        let _publication = state.resource_publication_lock().unwrap();
+
+        assert!(state.reserve_new_workspace("Myws", None, |ws| ws).is_err());
+        assert!(!state.inner.registry.lock().unwrap().contains("myws"));
+        assert!(occupied.is_dir());
+        assert!(!workspaces.join("myws-2").exists());
+    }
+
+    #[tokio::test]
+    async fn managed_archive_restore_reserves_a_fresh_directory_before_provisioning_postgres() {
+        let root = tempfile::tempdir().unwrap();
+        let state = GatewayState::for_tests_with_static_dir(Some(root.path().to_path_buf()));
+        let workspaces = root.path().join(lucidos_home::WORKSPACES_DIR_NAME);
+        let occupied = workspaces.join("myws");
+        std::fs::create_dir_all(&occupied).unwrap();
+        let note = occupied.join("keep-me");
+        std::fs::write(&note, "keep me").unwrap();
+        let ws = Workspace::gateway_provisioned("myws".into(), "myws".into(), 5000);
+        let archive = root.path().join("archive.enc");
+
+        let _postgres = state.inner.pg_lock.lock().await;
+        let mut restore = std::pin::pin!(state.run_restore(ws, &archive, "unused"));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(restore.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        assert!(workspaces.join("myws-2/data").is_dir());
+        assert!(
+            crate::workspace_storage::require_no_pending_archive_restore(state.app_data()).is_err()
+        );
+        assert!(!state
+            .app_data()
+            .join(lucidos_home::WORKSPACES_DIR_NAME)
+            .exists());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep me");
     }
 
     /// The lock check and the `kill` are two steps, and the OS reuses pids. A
@@ -8217,7 +8825,7 @@ mod tests {
             "validate_engine_bin(",
             "Registry::load(",
             "ensure_local_token()",
-            ".boot_all()",
+            ".boot_registered_workspaces(",
             "serve(state",
         ] {
             let at = run.find(later).unwrap_or_else(|| panic!("{later} moved"));
@@ -8237,7 +8845,7 @@ mod tests {
             .expect("run() creates the loopback CA");
         for later in [
             "PeerConnection::new()",
-            ".boot_all()",
+            ".boot_registered_workspaces(",
             "handover_after_reload(",
         ] {
             let at = run.find(later).unwrap_or_else(|| panic!("{later} moved"));
@@ -8261,6 +8869,7 @@ mod tests {
         let handover = vec![
             ("dev".to_string(), Handover::Restart),
             ("myws".to_string(), Handover::Start),
+            ("eval".to_string(), Handover::Respawn),
         ];
         let args = reload_args(strings(&["--flag"]), &handover);
         assert_eq!(args[0], "--flag");
@@ -8270,10 +8879,13 @@ mod tests {
     /// A restart also covers a stack that came up after the start was asked for.
     #[test]
     fn a_restart_wins_over_a_start_of_the_same_workspace() {
-        for kinds in [Handover::ALL, [Handover::Restart, Handover::Start]] {
-            let mut scheduled = BTreeMap::new();
-            merge_handover(&mut scheduled, kinds.map(|k| ("dev".to_string(), k)));
-            assert_eq!(scheduled.get("dev"), Some(&Handover::Restart));
+        for kinds in [
+            [Handover::Start, Handover::Restart],
+            [Handover::Restart, Handover::Start],
+        ] {
+            let mut scheduled = ReloadRequest::default();
+            scheduled.merge(kinds.map(|k| ("dev".to_string(), k)));
+            assert_eq!(scheduled.handover.get("dev"), Some(&Handover::Restart));
         }
     }
 
@@ -8297,11 +8909,17 @@ mod tests {
         let state = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()));
         register_stopped(&state, dir.path(), "dev");
         // A reload is already scheduled, so this one joins it rather than exec.
-        *state.inner.scheduled_reload.lock().unwrap() = Some(BTreeMap::new());
+        *state.inner.scheduled_reload.lock().unwrap() = Some(ReloadRequest::default());
 
         state.start_stopped("dev", true).await;
 
-        let handover = state.inner.scheduled_reload.lock().unwrap().clone();
+        let handover = state
+            .inner
+            .scheduled_reload
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|request| request.handover.clone());
         assert_eq!(
             handover,
             Some([("dev".to_string(), Handover::Start)].into_iter().collect())
@@ -8316,8 +8934,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()));
         register_stopped(&state, dir.path(), "dev");
-        *state.inner.scheduled_reload.lock().unwrap() =
-            Some([("dev".to_string(), Handover::Start)].into_iter().collect());
+        *state.inner.scheduled_reload.lock().unwrap() = Some(ReloadRequest {
+            handover: [("dev".to_string(), Handover::Start)].into_iter().collect(),
+            ..ReloadRequest::default()
+        });
 
         state.lazy_start("dev").await;
 
@@ -8351,7 +8971,7 @@ mod tests {
             ("eval".to_string(), Handover::Restart),
         ];
 
-        state.keep_starts_handed_over(&handover);
+        state.keep_fallbacks_handed_over(&handover);
         let waiting = state.inner.handed_over.lock().unwrap().clone();
         assert_eq!(waiting, ["dev".to_string()].into_iter().collect());
         state.stop_workspace("dev", None).await.unwrap();
@@ -8378,18 +8998,25 @@ mod tests {
             });
         }
         for stopped in [Handover::Restart, Handover::Start] {
-            *state.inner.scheduled_reload.lock().unwrap() = Some(
-                [
+            *state.inner.scheduled_reload.lock().unwrap() = Some(ReloadRequest {
+                handover: [
                     ("dev".to_string(), Handover::Restart),
                     ("eval".to_string(), stopped),
                 ]
                 .into_iter()
                 .collect(),
-            );
+                ..ReloadRequest::default()
+            });
 
             state.stop_workspace("eval", None).await.unwrap();
 
-            let handover = state.inner.scheduled_reload.lock().unwrap().clone();
+            let handover = state
+                .inner
+                .scheduled_reload
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|request| request.handover.clone());
             assert_eq!(handover, Some(restarts(&["dev"]).into_iter().collect()));
         }
     }
@@ -8451,14 +9078,17 @@ mod tests {
     #[test]
     fn a_restart_posts_the_intent_before_the_gateway_moves_first() {
         let source = include_str!("server.rs");
-        let restart = &source[source
-            .find("pub async fn restart_workspace(")
-            .expect("restart_workspace exists")..];
+        let (_, restart) = source
+            .split_once("pub async fn restart_running<")
+            .expect("restart_running exists");
+        let (restart, _) = restart
+            .split_once("pub(crate) fn note_restart_accepted(")
+            .expect("restart_running ends before restart acceptance");
         let notified = restart
-            .find("self.notify_restart_intent(&s, requested_by)")
+            .find("self.notify_restart_intent(&s, requested_by).await")
             .expect("restart_running posts the intent");
         let reloaded = restart
-            .find("self.reload_gateway_for(restarts)")
+            .find("self.reload_gateway_for(|scheduled|")
             .expect("restart_running can move the gateway first");
         let respawned = restart
             .find("self.respawn_requested(&mut s)")
@@ -8466,17 +9096,143 @@ mod tests {
         assert!(notified < reloaded && notified < respawned);
     }
 
-    /// The new image restarts the handed-over workspace only once it has
-    /// adopted the running engines, so the restart replaces the old engine.
     #[test]
-    fn the_new_image_restarts_the_hand_over_after_its_boot_pass() {
+    fn a_respawn_starts_before_boot_adoption_and_legacy_restart_waits() {
         let source = include_str!("server.rs");
-        let run = &source[source.find("pub async fn run(").expect("run() exists")..];
-        let booted = run.find(".boot_all()").expect("run() boots");
-        let handed = run
-            .find("handover_after_reload(std::env::args()")
-            .expect("run() reads the hand-over");
-        assert!(booted < handed);
+        let (_, boot) = source
+            .split_once("async fn boot_registered_workspaces(")
+            .unwrap();
+        let (boot, _) = boot
+            .split_once("async fn adopt_or_start_registered(")
+            .unwrap();
+        let archive = boot.find(".recover_archive_storage()").unwrap();
+        let relocated = boot.find(".relocate_legacy_workspaces()").unwrap();
+        let recovered = boot.find(".recover_snapshot_restores()").unwrap();
+        let early = boot.find(".launch_reload_respawns(").unwrap();
+        let adopted = boot.find(".adopt_or_start_registered(&skip_boot)").unwrap();
+        assert!(archive < relocated && relocated < recovered);
+        assert!(recovered < early && early < adopted);
+
+        let (_, run) = source.split_once("pub async fn run(").unwrap();
+        let booted = run.find(".boot_registered_workspaces(").unwrap();
+        let legacy = run.find("restarter.restart_handed_over(").unwrap();
+        assert!(booted < legacy);
+    }
+
+    #[test]
+    fn a_reload_keeps_the_drain_when_stop_cancels_the_respawn() {
+        let mut reload = ReloadRequest::default();
+        reload.respawn("dev", stack::EngineDrain::default());
+        reload.cancel("dev");
+        assert!(reload.handover.is_empty());
+        assert!(reload.drains.contains_key("dev"));
+        reload.merge([("dev".into(), Handover::Start)]);
+        assert_eq!(reload.handover["dev"], Handover::Respawn);
+    }
+
+    #[tokio::test]
+    async fn a_reload_keeps_restart_timing_until_spawn_or_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()));
+        register_stopped(&state, dir.path(), "dev");
+        state.inner.handed_over.lock().unwrap().insert("dev".into());
+        state.inner.restart_spans.lock().unwrap().insert(
+            "dev".into(),
+            GatewayRestartSpan {
+                requested_at_ms: 42,
+                ..GatewayRestartSpan::default()
+            },
+        );
+        state.launch_reload_respawns(
+            &[("dev".into(), Handover::Respawn)],
+            BTreeMap::from([("dev".into(), stack::EngineDrain::default())]),
+        );
+
+        assert!(state.stop_record("dev").is_some());
+        assert_eq!(
+            state.inner.restart_spans.lock().unwrap()["dev"].requested_at_ms,
+            42
+        );
+
+        state.stop_workspace("dev", None).await.unwrap();
+
+        assert!(!state
+            .inner
+            .restart_spans
+            .lock()
+            .unwrap()
+            .contains_key("dev"));
+    }
+
+    #[test]
+    fn reload_validation_precedes_drain_preparation() {
+        let state = GatewayState::for_tests();
+        assert!(state
+            .reload_gateway_for(|_| panic!("drain requested"))
+            .is_err());
+    }
+
+    #[test]
+    fn reload_seeds_the_binary_cache_only_for_the_image_it_observed() {
+        let exe = tempfile::NamedTempFile::new().unwrap();
+        let mtime = gateway_binary_mtime(exe.path()).unwrap();
+        for (build_id, observed_mtime, expected) in [
+            (GATEWAY_BUILD_ID, mtime, Some(mtime)),
+            ("different-build", mtime, None),
+            (GATEWAY_BUILD_ID, std::time::UNIX_EPOCH, None),
+        ] {
+            let cache = GatewayBinaryCheck::after_exec(
+                Some(ObservedGatewayBinary {
+                    mtime: observed_mtime,
+                    build_id: build_id.to_string(),
+                }),
+                Some(exe.path()),
+            );
+            assert_eq!(cache.last_mtime, expected);
+            assert!(!cache.update_available);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_reload_keeps_ownership_of_the_draining_stack() {
+        let (_tmp, dir) = reap_scratch_dir();
+        let mut draining = spawn_stand_in_engine_binary(&dir);
+        let _owner =
+            lucidos_owner_lock::OwnerLock::acquire(&lucidos_owner_lock::engine::lock_path(&dir))
+                .unwrap();
+        std::fs::write(
+            lucidos_owner_lock::engine::pid_path(&dir),
+            draining.id().to_string(),
+        )
+        .unwrap();
+        let state = GatewayState::for_tests_with_static_dir(Some(dir.clone()));
+        let runtime = reap_test_stack(None, dir);
+        let id = runtime.ws.id.clone();
+        let runtime = Arc::new(AsyncMutex::new(runtime));
+        state
+            .inner
+            .stacks
+            .lock()
+            .await
+            .insert(id.clone(), runtime.clone());
+        let handover = vec![(id.clone(), Handover::Respawn)];
+        state.keep_fallbacks_handed_over(&handover);
+        let _provision = state.inner.pg_lock.lock().await;
+        let mut fallback = std::pin::pin!(state.finish_on_this_image(handover));
+
+        assert!(futures::poll!(&mut fallback).is_pending());
+        assert!(state.boot_elapsed(&id).is_some());
+        let second_reload = state.reload_gateway(None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let still_draining = draining.try_wait().unwrap().is_none();
+        let _ = draining.kill();
+        let _ = draining.wait();
+        assert!(still_draining);
+        assert_eq!(
+            second_reload.unwrap_err().to_string(),
+            "a previous engine handover is still in progress"
+        );
     }
 
     /// Rust writes both pidfiles and the shell launchers read them, so the
@@ -9426,6 +10182,134 @@ mod tests {
                 .expect("the token sits in the fragment");
             assert_eq!(tail, token);
         }
+    }
+
+    fn seed_expired_boot_window(state: &GatewayState, id: &str) -> Instant {
+        let since = Instant::now() - BOOT_ESCAPE_BUDGET;
+        state.inner.boot_phases.write().unwrap().insert(
+            id.into(),
+            BootProgress {
+                phase: BootPhase::Recovering,
+                since,
+            },
+        );
+        since
+    }
+
+    #[tokio::test]
+    async fn boot_phase_control_route_updates_only_an_open_window() {
+        use tower::ServiceExt as _;
+
+        let state = GatewayState::for_tests();
+        state
+            .inner
+            .registry
+            .lock()
+            .unwrap()
+            .add(Workspace::gateway_provisioned(
+                "sample".into(),
+                "Sample".into(),
+                51999,
+            ))
+            .unwrap();
+        let app = crate::control::router().with_state(state.clone());
+        let report = |id: &str| {
+            app.clone().oneshot(
+                axum::extract::Request::builder()
+                    .method("POST")
+                    .uri(format!("/workspaces/{id}/boot-phase"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(r#"{"phase":"migrating"}"#))
+                    .unwrap(),
+            )
+        };
+
+        let since = seed_expired_boot_window(&state, "sample");
+        assert_eq!(
+            report("sample").await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        {
+            let phases = state.inner.boot_phases.read().unwrap();
+            assert_eq!(phases["sample"].phase, BootPhase::Migrating);
+            assert_eq!(phases["sample"].since, since);
+        }
+        state.clear_runtime_state("sample");
+        for id in ["sample", "unknown"] {
+            assert_eq!(report(id).await.unwrap().status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                state.boot_elapsed(id),
+                None,
+                "a report started a window for {id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_provisioning_replaces_an_expired_boot_window() {
+        let root = tempfile::tempdir().unwrap();
+        let state = GatewayState::for_tests_with_static_dir(Some(root.path().into()));
+        // Fail validation when provisioning resumes, before touching Postgres.
+        let ws = Workspace::gateway_provisioned("invalid id".into(), "Sample".into(), 51999);
+        seed_expired_boot_window(&state, &ws.id);
+        let lock = state.inner.pg_lock.lock().await;
+        let mut start =
+            std::pin::pin!(state.provision_and_start(&ws, root.path(), EngineStart::AdoptOrStart));
+        assert!(futures::poll!(&mut start).is_pending());
+        assert!(state.boot_elapsed(&ws.id).unwrap() < BOOT_ESCAPE_BUDGET);
+        drop(lock);
+        assert!(start.await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn requested_respawn_replaces_an_expired_boot_window() {
+        let (_tmp, dir) = reap_scratch_dir();
+        let state = GatewayState::for_tests_with_static_dir(Some(dir.clone()));
+        let mut stack = reap_test_stack(None, dir);
+        // Pause provisioning long enough to inspect the window.
+        let id = stack.ws.id.clone();
+        seed_expired_boot_window(&state, &id);
+        let _lock = state.inner.pg_lock.lock().await;
+        let mut restart = std::pin::pin!(state.respawn_requested(&mut stack));
+        assert!(futures::poll!(&mut restart).is_pending());
+        assert!(state.boot_elapsed(&id).unwrap() < BOOT_ESCAPE_BUDGET);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_respawn_preserves_the_boot_window_and_leaves_a_successor_alone() {
+        let (_tmp, dir) = reap_scratch_dir();
+        let state = GatewayState::for_tests_with_static_dir(Some(dir.clone()));
+        let mut successor = spawn_stand_in_engine_binary(&dir);
+        let _waiting = lucidos_owner_lock::OwnerLock::acquire(
+            &lucidos_owner_lock::engine::successor_lock_path(&dir),
+        )
+        .unwrap();
+        std::fs::write(
+            lucidos_owner_lock::engine::successor_pid_path(&dir),
+            successor.id().to_string(),
+        )
+        .unwrap();
+        let mut stack = reap_test_stack(None, dir);
+        let id = stack.ws.id.clone();
+        let since = seed_expired_boot_window(&state, &id);
+        let _lock = state.inner.pg_lock.lock().await;
+        let mut retry = std::pin::pin!(state.respawn_stack(&mut stack, RespawnWindow::Preserve));
+        assert!(futures::poll!(&mut retry).is_pending());
+
+        // Give a misdirected SIGUSR1 time to terminate the fixture.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let survived = matches!(successor.try_wait(), Ok(None));
+        if survived {
+            let _ = successor.kill();
+            let _ = successor.wait();
+        }
+        assert!(survived, "an automatic retry stopped a live successor");
+
+        let phases = state.inner.boot_phases.read().unwrap();
+        assert_eq!(phases[&id].since, since);
+        assert_eq!(phases[&id].phase, BootPhase::ProvisioningDatabase);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::engine::thread_events::{ProviderError, TurnEndFacts, TurnEndStatus};
-use crate::runtime::agent_runtime::AgentEvent;
+use crate::runtime::agent_runtime::{AgentEvent, ToolCallStatus};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum CodexLine {
@@ -215,12 +215,35 @@ pub(super) fn parse_codex_line(line: &str) -> CodexLine {
     }
 }
 
-fn tool_status(codex_status: &str) -> &'static str {
-    if codex_status == "failed" {
-        "error"
-    } else {
-        "success"
+pub(super) fn tool_status(status: &str) -> ToolCallStatus {
+    ToolCallStatus::from_is_error(matches!(status, "failed" | "declined"))
+}
+
+pub(super) fn command_result_output(
+    mut output: String,
+    exit_code: Option<i64>,
+    status: &str,
+) -> String {
+    if status == "declined" {
+        return if output.is_empty() {
+            "Permission refused".into()
+        } else {
+            format!("Permission refused\n\n{output}")
+        };
     }
+    // INVARIANT: A killed or abandoned command may not report an exit code.
+    // Never synthesize a successful exit for an unknown status.
+    if output.is_empty() {
+        return match exit_code {
+            Some(code) => format!("exit_code: {code}"),
+            None => "exit_code: unknown".into(),
+        };
+    }
+    if let Some(code) = exit_code.filter(|&code| code != 0 && status == "failed") {
+        use std::fmt::Write;
+        write!(output, "\n\nexit_code: {code}").expect("writing to String cannot fail");
+    }
+    output
 }
 
 #[derive(Debug, Default)]
@@ -272,7 +295,7 @@ impl TurnTracker {
             .into_iter()
             .map(|id| AgentEvent::ToolResult {
                 output: "(abandoned — turn ended before the tool finished)".to_string(),
-                status: "error".to_string(),
+                status: ToolCallStatus::Error,
                 id,
                 parent_tool_use_id: None,
             })
@@ -405,18 +428,8 @@ impl TurnTracker {
                 ItemPhase::Completed => {
                     self.open_tool_ids.retain(|open| open != &id);
                     vec![AgentEvent::ToolResult {
-                        output: if aggregated_output.is_empty() {
-                            // INVARIANT: A killed or abandoned command reports no code.
-                            // Never stand `0` in for that: the model reads this
-                            // line back and would take it as success.
-                            match exit_code {
-                                Some(code) => format!("exit_code: {}", code),
-                                None => "exit_code: unknown".to_string(),
-                            }
-                        } else {
-                            aggregated_output
-                        },
-                        status: tool_status(&status).to_string(),
+                        output: command_result_output(aggregated_output, exit_code, &status),
+                        status: tool_status(&status),
                         id,
                         parent_tool_use_id: None,
                     }]
@@ -436,7 +449,7 @@ impl TurnTracker {
                     },
                     AgentEvent::ToolResult {
                         output: status.clone(),
-                        status: tool_status(&status).to_string(),
+                        status: tool_status(&status),
                         id,
                         parent_tool_use_id: None,
                     },
@@ -467,7 +480,7 @@ impl TurnTracker {
                         self.open_tool_ids.retain(|open| open != &id);
                         vec![AgentEvent::ToolResult {
                             output: error.unwrap_or_else(|| result.to_string()),
-                            status: tool_status(&status).to_string(),
+                            status: tool_status(&status),
                             id,
                             parent_tool_use_id: None,
                         }]
@@ -488,7 +501,7 @@ impl TurnTracker {
                     },
                     AgentEvent::ToolResult {
                         output: String::new(),
-                        status: "success".to_string(),
+                        status: ToolCallStatus::Success,
                         id,
                         parent_tool_use_id: None,
                     },
@@ -509,7 +522,7 @@ impl TurnTracker {
                     },
                     AgentEvent::ToolResult {
                         output: String::new(),
-                        status: "success".to_string(),
+                        status: ToolCallStatus::Success,
                         id,
                         parent_tool_use_id: None,
                     },

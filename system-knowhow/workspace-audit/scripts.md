@@ -21,6 +21,11 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 
 ## Checks
 
+- **Ungranted credential lookups.** Compare script uses with `lucidos credentials raw-uses`; apply `cross-cutting`'s credentials check.
+  Reference `system-knowhow/lucidos-cli/subcommands-13.md` § `lucidos credentials raw-uses`; recommend proxy or mailbox broker migration; general scripts cannot obtain raw grants.
+
+- **A pipeline's output mistaken for success.** `run_bash` can return stdout with a failed status. Check the outcome before reporting a completed run. A background task needs its final exit status, not just its start receipt. See `system-knowhow/running-python/pick-the-right-tool.md`.
+
 - **A Pi spawn read as a started session.** The spawn's reply does not say whether pi started. Pi needs a Vertex provider and a usable pi binary in the destination workspace.
   Flag a script that reports success on the reply to `lucidos spawn-thread --coding-agent pi` alone as **stale**.
   The target thread's `SessionStarted` or `ResponseFailed` is the evidence. See `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`.
@@ -58,6 +63,7 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 
 - **Trigger scripts working around a grant card.** Check trigger writes against `system-knowhow/lucidos-cli/subcommands-5.md` § `lucidos ask-permission <action> --trigger <id> --reason <R>`.
   Flag scripts that pass relative or home-folder grant paths, or rerun a trigger before the owner answers, as **broken**.
+  Default grant cards save quietly; pass `--wake-on-grant-answer true` on create or update only when the calling thread must follow up after an answer.
 
 - **Raw host reads substituted for transfers.** Flag scripts bypassing the owner card or reading protected host captures as **broken**.
   Use `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-log prepare-host-transfer`; inherited confinement remains enforced.

@@ -5,6 +5,7 @@ import { CodingAgentIcon } from './ThreadTypeIcon';
 type CodingAgentPillProps = {
   agent: CodingAgent;
   label?: string;
+  tooltip?: string;
   class?: string;
   active?: boolean;
   disabled?: boolean;
@@ -16,6 +17,7 @@ type CodingAgentPillProps = {
 export function CodingAgentPill({
   agent,
   label = CODING_AGENT_NAME[agent],
+  tooltip,
   class: extraClass,
   active,
   disabled,
@@ -47,7 +49,14 @@ export function CodingAgentPill({
     );
   }
   return (
-    <span class={classes} data-coding-agent={agent} aria-hidden={ariaHidden || undefined}>
+    <span
+      class={classes}
+      data-coding-agent={agent}
+      role={ariaHidden ? undefined : 'img'}
+      aria-label={ariaHidden ? undefined : label}
+      aria-hidden={ariaHidden || undefined}
+      data-tooltip={ariaHidden ? undefined : tooltip}
+    >
       {body}
     </span>
   );

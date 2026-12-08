@@ -27,7 +27,7 @@ import type { Action, Holder, Lifetime, PermissionChoice, PermissionRequest } fr
 import type { QuestionOption } from '../../../store/thread-events';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const MENU_RS = readFileSync(resolve(here, '../../../../../lucidos-engine/src/engine/permission/menu.rs'), 'utf8');
+const MENU_RS = readFileSync(resolve(here, '../../../../../lucidos-core/src/engine/permission/menu.rs'), 'utf8');
 
 interface MenuRow { action: Action; thisThread: boolean; always: boolean }
 
@@ -175,6 +175,27 @@ describe('EnginePermissionBody', () => {
     const deny = buttonsByText().find(button => button.textContent?.includes('Deny'));
     expect(deny?.getAttribute('aria-pressed')).toBe('true');
     expect(buttonsByText().every(button => button.disabled)).toBe(true);
+  });
+
+  it.each<[Action, PermissionChoice, string, string]>([
+    ['grant-trigger-folders', { kind: 'grant', lifetime: 'standing', holder: { kind: 'workspace' } }, 'Always allow', 'Access saved for future runs of this trigger.'],
+    ['grant-trigger-programs', { kind: 'refuse_standing' }, 'Always deny', 'Denial saved for future runs of this trigger.'],
+    ['grant-trigger-folders', { kind: 'refuse' }, 'Cancel', 'Canceled. Trigger grants did not change.'],
+    ['apply', { kind: 'grant', lifetime: 'once', holder: asker }, 'Allow once', 'Choice recorded: Allow once.'],
+    ['apply', { kind: 'grant', lifetime: 'this_thread', holder: asker }, 'Allow for this thread', 'Choice recorded: Allow for this thread.'],
+    ['apply', { kind: 'grant', lifetime: 'standing', holder: { kind: 'workspace' } }, 'Always allow', 'Choice recorded: Always allow.'],
+    ['apply', { kind: 'refuse' }, 'Deny', 'Choice recorded: Deny.'],
+    ['apply', { kind: 'revoke' }, 'Revoke', 'Choice recorded: Revoke.'],
+    ['apply', { kind: 'unpause' }, 'Unpause', 'Choice recorded: Unpause.'],
+    ['use-raw-credential', { kind: 'grant_app_token', provider: 'example', app_id: 'example' }, 'Allow app', 'Choice recorded: Allow app.'],
+  ])('confirms a persisted %s choice but not a pending pick', (action, choice, label, expected) => {
+    const props = { options: [{ id: 'pick', label }], request: { action, choices: { pick: choice } } };
+    const pick = { kind: 'Selected', option_id: 'pick' } as const;
+    mount(props);
+    act(() => pendingAnswers.set('tu-1', pick));
+    expect(host.querySelector('.permission-resolution-note')).toBeNull();
+    mount({ ...props, resolved: pick });
+    expect(host.querySelector('.permission-resolution-note')?.textContent).toBe(expected);
   });
 
   it('shows a lone lasting choice as its own button, with no Remember menu', () => {

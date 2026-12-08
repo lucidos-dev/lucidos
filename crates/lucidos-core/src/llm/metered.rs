@@ -354,19 +354,53 @@ pub async fn generate<I: ImageProvider + ?Sized>(
     Ok(result)
 }
 
+tokio::task_local! {
+    static FAILED_SEARCH_COSTS: Arc<std::sync::Mutex<Vec<WebSearchResult>>>;
+}
+
+/// INVARIANT: Record billed usage from a search backend that answered with tokens
+/// but failed post-parse (incomplete or empty non-zero-token completion).
+/// `metered::search` drains these before returning so spend tracking never loses
+/// a paid call, whether the chain falls back or fails.
+pub fn record_failed_search_usage(result: WebSearchResult) {
+    let _ = FAILED_SEARCH_COSTS.try_with(|costs| {
+        costs.lock().unwrap_or_else(|p| p.into_inner()).push(result);
+    });
+}
+
 pub async fn search(
     sink: &dyn CostSink,
     chain: &WebSearchChain,
     query: &str,
     max_results: usize,
-) -> Result<String, BoxError> {
+) -> Result<WebSearchResult, BoxError> {
+    let request_chars = query.chars().count();
     let started = std::time::Instant::now();
-    let call = within(sink, chain.search(query, max_results, CallToken::mint()));
+    let failed_costs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let call = FAILED_SEARCH_COSTS.scope(
+        failed_costs.clone(),
+        within(sink, chain.search(query, max_results, CallToken::mint())),
+    );
     let (outcome, trace) = call_trace::scoped(call).await;
+    let recorded_failures =
+        std::mem::take(&mut *failed_costs.lock().unwrap_or_else(|p| p.into_inner()));
+    for failed in &recorded_failures {
+        sink.record(CallCost {
+            model: &failed.model,
+            request_chars,
+            reported: Reported::Search(failed),
+            reasoning_effort: None,
+            duration_ms: None,
+            ttft_ms: None,
+            request_id: None,
+            provider: failed.provider,
+        })
+        .await;
+    }
     let result = outcome?;
     sink.record(CallCost {
         model: &result.model,
-        request_chars: query.chars().count(),
+        request_chars,
         reported: Reported::Search(&result),
         reasoning_effort: None,
         duration_ms: Some(elapsed_ms(started)),
@@ -375,9 +409,137 @@ pub async fn search(
         provider: result.provider,
     })
     .await;
-    Ok(result.text)
+    Ok(result)
 }
 
 fn elapsed_ms(started: std::time::Instant) -> u64 {
     started.elapsed().as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::api_usage::ApiUsage;
+    use crate::llm::web_search::SearchAnswer;
+
+    struct RecordedSearch {
+        usage: Option<ApiUsage>,
+        provider: Option<BillingProvider>,
+    }
+
+    struct RecordingSink {
+        records: std::sync::Mutex<Vec<RecordedSearch>>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                records: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CostSink for RecordingSink {
+        async fn record(&self, cost: CallCost<'_>) {
+            let usage = match cost.reported {
+                Reported::Search(result) => result.usage,
+                _ => None,
+            };
+            self.records.lock().unwrap().push(RecordedSearch {
+                usage,
+                provider: cost.provider,
+            });
+        }
+    }
+
+    struct BilledFailureBackend;
+
+    #[async_trait]
+    impl WebSearchProvider for BilledFailureBackend {
+        async fn search(
+            &self,
+            _query: &str,
+            _max_results: usize,
+            _call: CallToken,
+        ) -> Result<WebSearchResult, BoxError> {
+            record_failed_search_usage(WebSearchResult {
+                answer: SearchAnswer::Empty,
+                recovery: None,
+                usage: Some(ApiUsage {
+                    input_tokens: 17_084,
+                    output_tokens: 487,
+                    ..Default::default()
+                }),
+                model: "gpt-6.2-sol".into(),
+                provider: Some(BillingProvider::Openai),
+            });
+            Err("empty non-zero-token completion".into())
+        }
+
+        fn id(&self) -> &'static str {
+            "openai-responses"
+        }
+    }
+
+    struct SucceedingFallbackBackend;
+
+    #[async_trait]
+    impl WebSearchProvider for SucceedingFallbackBackend {
+        async fn search(
+            &self,
+            _query: &str,
+            _max_results: usize,
+            _call: CallToken,
+        ) -> Result<WebSearchResult, BoxError> {
+            Ok(WebSearchResult {
+                answer: SearchAnswer::Data("Fallback answer".into()),
+                recovery: None,
+                usage: Some(ApiUsage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    ..Default::default()
+                }),
+                model: "gpt-6.2-sol".into(),
+                provider: Some(BillingProvider::ChatgptPlan),
+            })
+        }
+
+        fn id(&self) -> &'static str {
+            "chatgpt-plan-responses"
+        }
+    }
+
+    #[tokio::test]
+    async fn search_records_billed_usage_from_failed_backend_before_fallback() {
+        let sink = RecordingSink::new();
+        let chain = WebSearchChain::new(vec![
+            Arc::new(BilledFailureBackend),
+            Arc::new(SucceedingFallbackBackend),
+        ]);
+        let result = search(&sink, &chain, "test query", 2).await.unwrap();
+        assert_eq!(result.answer.as_str(), "Fallback answer");
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].provider, Some(BillingProvider::Openai));
+        assert_eq!(records[0].usage.unwrap().output_tokens, 487);
+        assert_eq!(records[1].provider, Some(BillingProvider::ChatgptPlan));
+        assert_eq!(records[1].usage.unwrap().output_tokens, 20);
+    }
+
+    #[tokio::test]
+    async fn search_records_billed_usage_even_when_chain_fails() {
+        let sink = RecordingSink::new();
+        let chain = WebSearchChain::new(vec![Arc::new(BilledFailureBackend)]);
+        let err = search(&sink, &chain, "test query", 2)
+            .await
+            .err()
+            .expect("single failing backend must error");
+        assert!(err.to_string().contains("openai-responses"), "{err}");
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].provider, Some(BillingProvider::Openai));
+        assert_eq!(records[0].usage.unwrap().input_tokens, 17_084);
+        assert_eq!(records[0].usage.unwrap().output_tokens, 487);
+    }
 }

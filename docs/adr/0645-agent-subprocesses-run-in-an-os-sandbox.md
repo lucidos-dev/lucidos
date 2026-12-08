@@ -11,6 +11,8 @@
 
 - **Preview amendment**: [ADR 0828](0828-frontend-preview-through-the-gateway.md) replaces the preview port, Vite authentication and certificate handoff with a private socket behind the gateway.
 
+- **Storage amendment**: [ADR 0874](0874-workspace-storage-outside-private-gateway-data.md) puts managed workspaces outside private gateway data. Only the active, verified legacy workspace can reopen inside a hidden gateway directory; `.lucidos/` keeps its write protections.
+
 ## Context
 
 Every subprocess Lucidos starts for an agent runs as the owner's OS user. That

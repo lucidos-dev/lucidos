@@ -87,6 +87,54 @@ fn build_resume_tool_blocks_emits_paired_tool_use_and_result_for_recent_tool() {
 }
 
 #[test]
+fn resume_preserves_the_outcome_of_a_persisted_tool_result() {
+    use crate::core::EventRow;
+    use crate::llm::{ContentBlock, MessageContent};
+
+    let call_id = uuid::Uuid::new_v4();
+    let now = chrono::Utc::now();
+    let events = [
+        EventRow {
+            id: call_id,
+            event_type: "ToolCalled".into(),
+            payload: json!({"name": "http_request", "args": {}}),
+            created: now,
+            thread_id: None,
+            sequence: Some(1),
+        },
+        EventRow {
+            id: uuid::Uuid::new_v4(),
+            event_type: "ToolResult".into(),
+            payload: json!({
+                "name": "http_request", "result": "response data", "success": true,
+                "tool_called_event_id": call_id, "outcome": "partial",
+                "summary": "Rate-limited (HTTP 429); retry succeeded"
+            }),
+            created: now,
+            thread_id: None,
+            sequence: Some(2),
+        },
+    ];
+    let (messages, _) = crate::core::store::build_resume_tool_blocks_with_skip_ids(
+        &events,
+        1,
+        &std::collections::HashSet::new(),
+    );
+    let MessageContent::Blocks(blocks) = &messages[1].content else {
+        panic!("expected a paired tool result");
+    };
+    let handle = crate::core::store::synthesize_tool_use_id(&call_id);
+    assert!(
+        matches!(
+            &blocks[0], ContentBlock::ToolResult { tool_use_id, content }
+            if tool_use_id == &handle
+                && content == &format!("[tool_outcome: partial] Rate-limited (HTTP 429); retry succeeded\nresponse data\n[{handle}]")
+        ),
+        "{blocks:?}"
+    );
+}
+
+#[test]
 fn a_retired_execute_intent_pair_still_replays_on_resume() {
     use crate::core::EventRow;
     use crate::llm::{ContentBlock, MessageContent};

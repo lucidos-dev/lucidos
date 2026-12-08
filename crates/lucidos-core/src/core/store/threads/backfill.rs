@@ -2,6 +2,17 @@ use super::*;
 use crate::core::{prefs, PreferenceStore};
 
 impl EventStore {
+    pub(in crate::core) async fn relocate_coding_agent_folders(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        relocation: &lucidos_home::workspace_relocation::WorkspaceRelocation,
+    ) -> sqlx::Result<()> {
+        crate::core::workspace_relocation::rebase_path_column(
+            tx, relocation,
+            "SELECT DISTINCT coding_agent_folder FROM thread_summaries WHERE coding_agent_folder IS NOT NULL",
+            "UPDATE thread_summaries SET coding_agent_folder = $1 WHERE coding_agent_folder = $2",
+        ).await
+    }
+
     /// INVARIANT: Recover `trigger_id`/`trigger_name` for trigger-source rows the
     /// `20260429214800_addtriggeridtothreadsummaries.sql` migration left NULL.
     ///

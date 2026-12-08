@@ -9,7 +9,7 @@ import { loadSpendCapHolds } from './actions/spendCapHolds';
 import { hasOwnWindowItem, pruneClosedWindows, readWindowItem } from '../utils/windowStorage';
 import { pruneSavedScrolls } from './savedScroll';
 import { installRestoreRuntime } from './restoreRuntime';
-import { checkConnection, handleResume, bounceToPickerIfStranded } from './actions/connection';
+import { checkConnection, handleResume, bounceToPickerIfStranded, startRestartProbe } from './actions/connection';
 import { loadArtifacts } from './actions/artifacts';
 import {
   loadUnreadNotifications,
@@ -21,6 +21,7 @@ import {
   refreshOtherWorkspacesUnread,
   startCrossWorkspaceBadgeEvents,
 } from './actions/app-badge';
+import { startRelocationCards } from './actions/workspace-relocation';
 import { loadApps } from './actions/apps';
 import { loadInstalledPlugins } from './actions/plugins';
 import { loadPluginCatalog } from './actions/plugin-marketplaces';
@@ -172,6 +173,7 @@ export function startClient(): () => void {
   void loadReaderDevices();
   void loadUsers();
   const stopBadgeEvents = startCrossWorkspaceBadgeEvents();
+  const stopRelocationCards = startRelocationCards();
   const filterBeforePreferences = notificationsFilter.value;
   if (activeMenuItem.value === 'notifications' && filterBeforePreferences === 'all') {
     void loadNotifications();
@@ -408,6 +410,7 @@ export function startClient(): () => void {
   const connectionInterval = setInterval(() => {
     checkConnection();
   }, CONNECTION_POLL_INTERVAL_MS);
+  const stopRestartProbe = startRestartProbe();
 
   const coldStartBounceTimer = window.setTimeout(() => {
     bounceToPickerIfStranded();
@@ -436,9 +439,11 @@ export function startClient(): () => void {
     stopDevWindowFollow();
     stopFrameCapabilityRenewal();
     clearInterval(connectionInterval);
+    stopRestartProbe();
     clearTimeout(coldStartBounceTimer);
     swProbe.stop();
     stopBadgeEvents();
+    stopRelocationCards();
     stopHeartbeat?.();
     backgroundChecks.stop();
     stopAppUpdateProgress();

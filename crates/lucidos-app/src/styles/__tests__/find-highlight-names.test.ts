@@ -10,7 +10,7 @@ import { ALL_HIGHLIGHT, CURRENT_HIGHLIGHT } from '@lucidos/find';
 const here: string = dirname(fileURLToPath(import.meta.url));
 const SHEETS = {
   host: resolve(here, '../global/host-components.css'),
-  'app frames': resolve(here, '../../../../lucidos-agents-api/src/api/sdk_iframe.css'),
+  'app frames': resolve(here, '../../../../lucidos-api/src/api/sdk_iframe.css'),
 };
 
 describe('the find highlights are styled under the names the matcher paints', () => {

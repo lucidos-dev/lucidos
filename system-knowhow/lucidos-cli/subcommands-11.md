@@ -52,7 +52,7 @@ lucidos planned mark --simple "rename a misspelled variable"
 # files, with a regression test. No approval step, and Apply refuses the branch if it
 # touched anything outside the list:
 lucidos planned mark --security-fix "unscoped local proxy key; proxy_tests::refuses_foreign_host" \
-  --files crates/lucidos-agents-api/src/api/proxy_builtin.rs,crates/lucidos-agents-api/src/api/proxy_tests.rs
+  --files crates/lucidos-api-proxy/src/api/proxy_builtin.rs,crates/lucidos-api-proxy/src/api/proxy_tests.rs
 
 # Inspect the current branch's marker:
 lucidos planned state

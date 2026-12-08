@@ -118,6 +118,10 @@ pub struct WorkspaceStatus {
     pub autostart: bool,
     pub origin: crate::registry::WorkspaceOrigin,
     pub machine_made: bool,
+    /// The workspace and thread that made it. Its agents are the owning
+    /// agent, for a machine-made workspace only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<crate::registry::CreatedBy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +132,12 @@ pub struct WorkspaceStatus {
     /// restores it, so the picker points there instead of offering a restart.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub delete_interrupted: bool,
+    /// Still in private gateway data, waiting to move (ADR 0874).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub relocation_pending: bool,
+    /// Why the last move attempt did not happen, until a move succeeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relocation_skipped: Option<String>,
 }
 
 impl WorkspaceStatus {
@@ -146,10 +156,13 @@ impl WorkspaceStatus {
             autostart: ws.autostart,
             origin: ws.cleanup.origin,
             machine_made: ws.cleanup.origin.is_machine_made(),
+            created_by: ws.cleanup.created_by.clone(),
             last_error,
             unread_count: None,
             last_successful_backup: None,
             delete_interrupted: false,
+            relocation_pending: crate::workspace_storage::legacy_relative_dir(ws).is_some(),
+            relocation_skipped: None,
         }
     }
 }
@@ -165,12 +178,15 @@ impl StackRuntime {
             autostart: self.ws.autostart,
             origin: self.ws.cleanup.origin,
             machine_made: self.ws.cleanup.origin.is_machine_made(),
+            created_by: self.ws.cleanup.created_by.clone(),
             last_error: self.last_error.clone(),
             unread_count: self.last_unread,
             last_successful_backup: self
                 .last_successful_backup
                 .map(|line| line.as_of(chrono::Utc::now())),
             delete_interrupted: false,
+            relocation_pending: crate::workspace_storage::legacy_relative_dir(&self.ws).is_some(),
+            relocation_skipped: None,
         }
     }
 }
@@ -187,7 +203,7 @@ fn engine_env_overrides(
         ("LUCIDOS_API_PORT", ws.port.to_string().into()),
         ("LUCIDOS_WORKSPACE_ID", ws.id.clone().into()),
         (
-            "LUCIDOS_WORKSPACE_ORIGIN",
+            lucidos_gateway_constants::WORKSPACE_ORIGIN_ENV,
             ws.cleanup.origin.as_str().into(),
         ),
         ("LUCIDOS_GATEWAY_PORT", gateway_port.to_string().into()),
@@ -206,6 +222,7 @@ pub struct EngineLaunch<'a> {
     pub disposable: bool,
     pub managed_database: bool,
     pub preview_key: Option<&'a str>,
+    pub restart_span: Option<&'a str>,
 }
 
 fn managed_database_handoff(cmd: &mut Command, managed: bool) {
@@ -236,6 +253,7 @@ pub fn spawn_engine(
         disposable,
         managed_database,
         preview_key,
+        restart_span,
     } = launch;
     let stamp_key = StampKey::generate()?;
     crate::diagnostic_log::secret(stamp_key.handover_line().trim().to_owned());
@@ -245,6 +263,13 @@ pub fn spawn_engine(
     crate::file_backup::exclude(&state_dir, "workspace state dir");
 
     let mut cmd = Command::new(engine_bin);
+    let span_env = lucidos_gateway_stamp::restart_span::ENGINE_RESTART_SPAN_ENV;
+    cmd.env_remove(span_env);
+    cmd.env_remove(crate::server::RELOAD_RESTART_SPANS_ENV);
+    cmd.env_remove(crate::server::RELOAD_METADATA_ENV);
+    if let Some(span) = restart_span {
+        cmd.env(span_env, span);
+    }
     managed_database_handoff(&mut cmd, managed_database);
     preview_key_handoff(&mut cmd, preview_key);
     cmd.current_dir(resolved_dir).envs(engine_env_overrides(
@@ -375,22 +400,36 @@ pub fn adopted_engine_alive(resolved_dir: &Path) -> bool {
 
 #[cfg(unix)]
 pub fn pid_is_live(pid: u32) -> bool {
-    if pid == 0 {
+    let Some(pid) = single_process_pid(pid) else {
         return false;
+    };
+    let stopping = STOPPING_ENGINES.lock().unwrap();
+    if stopping.contains(&pid) {
+        return process_exists(pid);
     }
+    probe_and_reap_process(pid)
+}
+
+#[cfg(unix)]
+fn probe_and_reap_process(pid: libc::pid_t) -> bool {
     let mut status: libc::c_int = 0;
     // SAFETY: `waitpid` with an explicit pid and `WNOHANG` never blocks, only
     // ever touches that one pid, and writes into a stack local we own.
-    let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
     if waited > 0 {
         return false;
     }
     if waited == 0 {
         return true;
     }
+    process_exists(pid)
+}
+
+#[cfg(unix)]
+fn process_exists(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 performs existence/permission checks without delivering
     // a signal; returns 0 iff the process exists.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 #[cfg(not(unix))]
@@ -398,58 +437,266 @@ pub fn pid_is_live(_pid: u32) -> bool {
     true
 }
 
-#[cfg(unix)]
-pub fn reap_forked_pid(pid: u32) {
-    if pid == 0 {
-        return;
+const ENGINE_RECLAIM_KILL_GRACE: Duration =
+    lucidos_owner_lock::engine::TEARDOWN_DEADLINE.saturating_add(Duration::from_secs(5));
+const ENGINE_STOP_POLL: Duration = Duration::from_millis(100);
+
+/// Wait until no engine holds `resolved_dir`. A stopping engine's reaper
+/// kills it within [`ENGINE_RECLAIM_KILL_GRACE`], so the wait ends by then.
+/// An unreadable lock ends the wait too: the move's own lock check reports it.
+pub async fn wait_for_engine_exit(resolved_dir: &Path) {
+    let deadline = Instant::now() + ENGINE_RECLAIM_KILL_GRACE + ENGINE_STOP_POLL;
+    while matches!(
+        crate::workspace_storage::workspace_in_use(resolved_dir),
+        Ok(true)
+    ) && Instant::now() < deadline
+    {
+        tokio::time::sleep(ENGINE_STOP_POLL).await;
     }
-    std::thread::spawn(move || {
-        let mut status: libc::c_int = 0;
-        loop {
-            // SAFETY: an explicit pid, and a stack local we own for the status.
-            // Blocks until that one pid exits, or returns ECHILD at once if it
-            // is not our child.
-            let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-            if waited >= 0 {
-                return;
-            }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return;
-            }
-        }
-    });
 }
 
-#[cfg(not(unix))]
-pub fn reap_forked_pid(_pid: u32) {}
+#[cfg(unix)]
+static STOPPING_ENGINES: std::sync::Mutex<std::collections::BTreeSet<libc::pid_t>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-pub fn reclaim_stale_engine(resolved_dir: &Path) {
+pub(crate) fn engine_drain_in_progress() -> bool {
     #[cfg(unix)]
-    if let Some(pid) = live_engine_pid(resolved_dir) {
-        let Some(signal_pid) = single_process_pid(pid) else {
-            crate::log_legacy!(
-                "[Gateway] ignoring pidfile in {} naming pid {pid}, which is no single process",
-                resolved_dir.display()
-            );
-            return;
-        };
-        if let Some(exe) = other_program_at_pid(signal_pid, ENGINE_EXECUTABLE_NAME) {
-            crate::log_legacy!(
-                "[Gateway] pidfile in {} names pid {pid}, now running {}; not signalling it",
-                resolved_dir.display(),
-                exe.display()
-            );
-            return;
-        }
-        // SAFETY: kill with a valid signal number on a positive pid that is
-        // not known to run anything but the engine. A dead pid returns ESRCH.
-        unsafe {
-            libc::kill(signal_pid, libc::SIGUSR1);
-        }
-        reap_forked_pid(pid);
+    {
+        !STOPPING_ENGINES.lock().unwrap().is_empty()
     }
     #[cfg(not(unix))]
-    let _ = resolved_dir;
+    {
+        false
+    }
+}
+
+/// A Stop followed by an Open can encounter the same engine during its drain.
+/// Keep one reaper per PID so pidfile reclamation cannot reap an owned Child.
+#[cfg(unix)]
+struct EngineStop(libc::pid_t);
+
+#[cfg(unix)]
+impl EngineStop {
+    fn claim(pid: u32) -> Option<Self> {
+        let pid = single_process_pid(pid)?;
+        if STOPPING_ENGINES.lock().unwrap().insert(pid) {
+            Some(Self(pid))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EngineStop {
+    fn drop(&mut self) {
+        STOPPING_ENGINES.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EngineDrain {
+    pids: Vec<DrainingEngine>,
+    pub sigusr1_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DrainingEngine {
+    pid: u32,
+    owned: bool,
+}
+
+impl EngineDrain {
+    #[cfg(unix)]
+    fn record(&mut self, pid: u32, owned: bool, signalled: bool) {
+        self.pids.push(DrainingEngine { pid, owned });
+        if signalled {
+            self.sigusr1_at_ms
+                .get_or_insert_with(crate::server::restart_timestamp_ms);
+        }
+    }
+
+    /// Exec discards the old image's reaper threads. Resume the remaining
+    /// grace period without sending SIGUSR1 again.
+    pub(crate) fn resume(&self, resolved_dir: &Path) {
+        #[cfg(unix)]
+        {
+            let elapsed_ms = self.sigusr1_at_ms.map_or(0, |started| {
+                crate::server::restart_timestamp_ms()
+                    .saturating_sub(started)
+                    .max(0) as u64
+            });
+            let grace = ENGINE_RECLAIM_KILL_GRACE.saturating_sub(Duration::from_millis(elapsed_ms));
+            for engine in &self.pids {
+                if let Some(stop) = EngineStop::claim(engine.pid) {
+                    let dir = resolved_dir.to_path_buf();
+                    let owned = engine.owned;
+                    std::thread::spawn(move || reap_or_kill_pid(stop, grace, Some((&dir, owned))));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = resolved_dir;
+    }
+}
+
+pub fn reclaim_stale_engine(resolved_dir: &Path) -> bool {
+    drain_pidfile_engines(resolved_dir).sigusr1_at_ms.is_some()
+}
+
+pub(crate) fn drain_pidfile_engines(resolved_dir: &Path) -> EngineDrain {
+    #[cfg(unix)]
+    {
+        let mut drain = EngineDrain::default();
+        for pid in workspace_engine_pids(resolved_dir).into_iter().flatten() {
+            let scope = Some(resolved_dir.to_path_buf());
+            if signal_pidfile_engine(pid, ENGINE_RECLAIM_KILL_GRACE, scope) {
+                drain.record(pid, false, true);
+            }
+        }
+        drain
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = resolved_dir;
+        EngineDrain::default()
+    }
+}
+
+#[cfg(unix)]
+fn workspace_engine_pids(resolved_dir: &Path) -> [Option<u32>; 2] {
+    // Read the waiting PID first in case it becomes primary during discovery.
+    let waiting = lucidos_owner_lock::engine::waiting_pid(resolved_dir);
+    let primary = live_engine_pid(resolved_dir).filter(|pid| Some(*pid) != waiting);
+    [waiting, primary]
+}
+
+pub(crate) fn drain_owned_engine(child: Child) -> EngineDrain {
+    #[cfg(unix)]
+    {
+        drain_child(child, ENGINE_RECLAIM_KILL_GRACE)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut child = child;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        EngineDrain::default()
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn stop_pidfile_engine(pid: u32, grace: Duration) -> bool {
+    signal_pidfile_engine(pid, grace, None)
+}
+
+#[cfg(unix)]
+fn signal_pidfile_engine(pid: u32, grace: Duration, scope: Option<PathBuf>) -> bool {
+    let Some(stop) = EngineStop::claim(pid) else {
+        return false;
+    };
+    if !probe_and_reap_process(stop.0)
+        || !pid_runs_engine(stop.0)
+        || !signal_process(stop.0, libc::SIGUSR1)
+    {
+        return false;
+    }
+    std::thread::spawn(move || {
+        reap_or_kill_pid(stop, grace, scope.as_deref().map(|dir| (dir, false)));
+    });
+    true
+}
+
+#[cfg(unix)]
+fn reap_or_kill_pid(stop: EngineStop, grace: Duration, scope: Option<(&Path, bool)>) {
+    let pid = stop.0;
+    if wait_until_deadline(grace, || !probe_and_reap_process(pid)) {
+        return;
+    }
+    let in_scope = scope.is_none_or(|(dir, owned)| {
+        if owned {
+            // SAFETY: A zero result proves this PID still names our child.
+            // A child cannot recycle its PID before the parent reaps it.
+            if unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0 {
+                return true;
+            }
+        }
+        workspace_engine_pids(dir).contains(&Some(pid as u32))
+    });
+    if in_scope && pid_runs_engine(pid) && signal_process(pid, libc::SIGKILL) {
+        // SAFETY: PID is positive and the status pointer can be null.
+        while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn stop_child(child: Child, grace: Duration) {
+    drain_child(child, grace);
+}
+
+#[cfg(unix)]
+fn drain_child(mut child: Child, grace: Duration) -> EngineDrain {
+    let mut drain = EngineDrain::default();
+    let Some(stop) = EngineStop::claim(child.id()) else {
+        return drain;
+    };
+    if matches!(child.try_wait(), Ok(None)) {
+        let sent = signal_process(stop.0, libc::SIGUSR1);
+        drain.record(child.id(), true, sent);
+        std::thread::spawn(move || wait_or_kill_child(stop, child, grace));
+    }
+    drain
+}
+
+#[cfg(unix)]
+fn wait_or_kill_child(_stop: EngineStop, mut child: Child, grace: Duration) {
+    if !wait_until_deadline(grace, || !matches!(child.try_wait(), Ok(None))) {
+        if let Err(error) = child.kill() {
+            crate::log_legacy!(
+                "[Gateway] SIGKILL of engine pid {} failed: {error}",
+                child.id()
+            );
+        }
+        let _ = child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn wait_until_deadline(grace: Duration, mut exited: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if exited() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(ENGINE_STOP_POLL));
+    }
+}
+
+#[cfg(unix)]
+fn pid_runs_engine(pid: libc::pid_t) -> bool {
+    pid_executable(pid).is_some_and(|exe| executable_is_named(&exe, ENGINE_EXECUTABLE_NAME))
+}
+
+#[cfg(unix)]
+fn signal_process(pid: libc::pid_t, signal: libc::c_int) -> bool {
+    // SAFETY: callers checked that the PID identifies one positive process.
+    if unsafe { libc::kill(pid, signal) } == 0 {
+        return true;
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ESRCH) {
+        crate::log_legacy!("[Gateway] signal {signal} to engine pid {pid} failed: {error}");
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -742,6 +989,39 @@ mod tests {
     use crate::engine_hop::test_engine;
     use crate::registry::Workspace;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn engine_exit_wait_ends_at_once_on_a_dead_pre_lock_pidfile() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".lucidos")).unwrap();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        exited.wait().unwrap();
+        std::fs::write(
+            lucidos_owner_lock::engine::pid_path(dir.path()),
+            exited.id().to_string(),
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), wait_for_engine_exit(dir.path()))
+            .await
+            .expect("a dead pidfile engine is not waited for");
+    }
+
+    #[tokio::test]
+    async fn engine_exit_wait_holds_while_a_successor_lock_has_no_pidfile() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".lucidos")).unwrap();
+        let _successor = lucidos_owner_lock::OwnerLock::acquire(
+            &lucidos_owner_lock::engine::successor_lock_path(dir.path()),
+        )
+        .unwrap();
+
+        let waited =
+            tokio::time::timeout(Duration::from_millis(300), wait_for_engine_exit(dir.path()))
+                .await;
+        assert!(waited.is_err(), "a held successor lock keeps the wait open");
+    }
+
     #[test]
     fn preview_identity_handoff_overrides_or_removes_inherited_values() {
         let name = lucidos_gateway_stamp::frontend_preview::ENV_PREVIEW_KEY;
@@ -927,6 +1207,20 @@ mod tests {
         assert!(exe.is_some(), "a live child's executable must be readable");
         assert_eq!(other, exe);
         assert_eq!(itself, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pidfile_escalation_rechecks_the_executable() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        reap_or_kill_pid(EngineStop::claim(child.id()).unwrap(), Duration::ZERO, None);
+        let result = child.try_wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            matches!(result, Ok(None)),
+            "unrelated process received SIGKILL"
+        );
     }
 
     #[cfg(unix)]
@@ -1641,6 +1935,7 @@ mod tests {
                 disposable: true,
                 managed_database: false,
                 preview_key: None,
+                restart_span: None,
             },
         )
         .unwrap();
@@ -1683,6 +1978,7 @@ mod tests {
                     disposable: true,
                     managed_database: managed,
                     preview_key: None,
+                    restart_span: None,
                 },
             )
             .unwrap();
@@ -1719,6 +2015,7 @@ mod tests {
                 disposable: false,
                 managed_database: false,
                 preview_key: None,
+                restart_span: None,
             },
         )
         .expect("stand-in engine spawns");
@@ -1768,6 +2065,7 @@ mod tests {
                 disposable: false,
                 managed_database: false,
                 preview_key: None,
+                restart_span: None,
             },
         )
         .expect("stand-in engine spawns");

@@ -1,6 +1,6 @@
 import { test, expect, type Page } from './fixtures';
 import {
-  navigateToApp, assertHealthy, composerToggleState, ensureMobileView, pressComposerControl,
+  navigateToApp, assertHealthy, ensureMobileView,
 } from './helpers';
 import { createIframeAppFixture, createAppCCThreadWithChange, cleanupCCThread, git } from './db-helpers';
 
@@ -8,14 +8,32 @@ function appFrameUrl(page: import('@playwright/test').Page): string {
   return page.frames().map((f) => f.url()).find((u) => u.includes('/app/')) ?? '';
 }
 
-const WIP_TOGGLE = '[data-role="wip-preview-toggle"]';
+const WIP_TOGGLE = '.thread-overflow-menu [data-role="wip-preview-toggle"]';
 
-async function expectWipToggle(page: Page, pressed?: boolean): Promise<void> {
+async function openThreadMenu(page: Page): Promise<void> {
+  await page.locator('.thread-title-menu:visible').first().click();
+  await expect(page.locator('.thread-overflow-menu')).toBeVisible({ timeout: 5_000 });
+}
+
+async function expectWipToggle(page: Page, checked?: boolean): Promise<void> {
   await expect(async () => {
-    const state = await composerToggleState(page, WIP_TOGGLE);
-    expect(state).not.toBeNull();
-    if (pressed !== undefined) expect(state).toBe(String(pressed));
+    await openThreadMenu(page);
+    try {
+      const item = page.locator(WIP_TOGGLE).first();
+      await expect(item).toBeVisible({ timeout: 1_000 });
+      if (checked !== undefined) {
+        await expect(item).toHaveAttribute('aria-checked', String(checked));
+      }
+    } finally {
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.thread-overflow-menu')).toHaveCount(0);
+    }
   }).toPass({ timeout: 10_000 });
+}
+
+async function toggleWipPreview(page: Page): Promise<void> {
+  await openThreadMenu(page);
+  await page.locator(WIP_TOGGLE).first().click();
 }
 
 test.describe('App coding-agent thread — WIP app preview toggle', () => {
@@ -65,11 +83,11 @@ test.describe('App coding-agent thread — WIP app preview toggle', () => {
 
       await expectWipToggle(page);
 
-      await pressComposerControl(page, WIP_TOGGLE);
+      await toggleWipPreview(page);
       await expect.poll(() => appFrameUrl(page), { timeout: 5_000 })
         .toContain(`thread_id=${seeded.threadId}`);
 
-      await pressComposerControl(page, WIP_TOGGLE);
+      await toggleWipPreview(page);
       await expect.poll(() => appFrameUrl(page), { timeout: 5_000 })
         .not.toContain('thread_id=');
     } finally {
@@ -109,13 +127,13 @@ test.describe('App coding-agent thread — WIP app preview toggle', () => {
 
       await expectWipToggle(page, false);
 
-      await pressComposerControl(page, WIP_TOGGLE);
+      await toggleWipPreview(page);
       await expect.poll(() => appFrameUrl(page), { timeout: 10_000 })
         .toContain(`thread_id=${seeded.threadId}`);
 
       await ensureMobileView(page, 'thread');
 
-      await pressComposerControl(page, WIP_TOGGLE);
+      await toggleWipPreview(page);
       await expect.poll(() => appFrameUrl(page), { timeout: 5_000 })
         .not.toContain('thread_id=');
     } finally {

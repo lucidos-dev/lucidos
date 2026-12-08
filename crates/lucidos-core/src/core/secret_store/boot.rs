@@ -218,9 +218,16 @@ pub(crate) async fn seal_plain_values(pool: &PgPool, key: &SecretKey) -> Result<
     Ok(sealed)
 }
 
-fn secret_tables() -> Vec<&'static str> {
+fn secret_tables() -> impl Iterator<Item = &'static str> {
+    boot_tables()
+        .into_iter()
+        .filter(|table| SECRET_COLUMNS.iter().any(|column| column.table == *table))
+}
+
+/// Tables whose rows can affect secret-store boot, including legacy columns.
+pub fn boot_tables() -> Vec<&'static str> {
     let mut tables = Vec::new();
-    for column in SECRET_COLUMNS {
+    for column in SECRET_COLUMNS.iter().chain(MOVED_SECRET_COLUMNS) {
         if !tables.contains(&column.table) {
             tables.push(column.table);
         }

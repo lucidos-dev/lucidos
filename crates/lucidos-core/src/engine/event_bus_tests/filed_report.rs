@@ -287,6 +287,56 @@ async fn an_integrated_hardening_hold_wakes_the_parent_without_a_branch() {
 }
 
 #[tokio::test]
+async fn an_ordinary_hardening_hold_prefixes_the_summary_without_forcing_a_wake() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, mut callback_rx) = EventBus::new(pool.clone());
+    use crate::engine::thread_events::{UnproposedReason, WakeMode};
+
+    let (parent, child) =
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::NoWake)).await;
+    emit(&bus, parent, reply("Started a child for it.")).await;
+    emit_cc_session_started(&bus, child).await;
+    let report = "Implemented the slice and committed it.";
+    emit(&bus, child, reply(report)).await;
+    emit(
+        &bus,
+        child,
+        ThreadEvent::ProposalWithheld {
+            branch_name: "claude-code/ordinary".into(),
+            files: vec!["README.md".into()],
+            reason: UnproposedReason::HardeningMissing,
+            agent_returns: false,
+        },
+    )
+    .await;
+    emit_cc_idled(&bus, child, true, None).await;
+
+    let (event_type, payload): (String, serde_json::Value) = sqlx::query_as(
+        "SELECT event_type, payload FROM events \
+         WHERE thread_id = $1 AND event_type IN ('ChildThreadCompleted', 'ChildReportFiled')",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event_type, "ChildReportFiled");
+    assert_eq!(payload["status"], "success");
+    let summary = payload["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("Work is held, unproposed, for missing hardening."),
+        "{summary}"
+    );
+    assert!(summary.contains("/harden"), "{summary}");
+    assert!(summary.contains("--integrated"), "{summary}");
+    assert!(summary.ends_with(report), "{summary}");
+    assert!(payload["integrated_branch"].is_null());
+    assert_eq!(drain_callbacks(&mut callback_rx), 0);
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
 async fn an_unchanged_integrated_report_files_without_waking_again() {
     use crate::engine::thread_events::{CodingAgent, UnproposedReason, WakeMode};
 

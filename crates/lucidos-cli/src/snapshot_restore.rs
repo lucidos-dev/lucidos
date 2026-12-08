@@ -51,15 +51,33 @@ pub(super) fn run(
     std::env::var("LUCIDOS_AGENT_ORIGIN_TOKEN")
         .map_err(|_| "snapshot_restore_caller_unverified")?;
     let client = crate::http::client()?;
-    let engine = crate::workspace::resolve_from_env()?.base_url();
-    let proof = caller_proof(&client, &engine)?;
+    let ws = crate::workspace::resolve_from_env()?;
+    let proof = caller_proof(&client, &ws.base_url())?;
     let source = verified_source(&proof, thread, target)?;
     let base = crate::gateway::the_gateway(
         &crate::gateway::client()?,
         port,
         "Pass --port to name the gateway that owns the target workspace.",
     )?;
-    let (mut code, mut result) = send_once(&client, &base, &path, target, source, reason)?;
+    let as_owner = crate::routing::ActRequest::SnapshotRestore {
+        handle: handle.to_owned(),
+        expected_workspace_id: expected.to_owned(),
+        reason: reason.map(str::to_owned),
+    };
+    let owner_act = if is_source_gateway(&base) {
+        crate::routing::act_as_owner(&ws, target, as_owner)?
+    } else {
+        crate::routing::OwnerAct::NotOwner(String::new())
+    };
+    let (mut code, mut result) = match owner_act {
+        crate::routing::OwnerAct::Done(reply) => (0, reply),
+        crate::routing::OwnerAct::Refused(detail) => {
+            return Err(format!("Routed act was refused: {detail}").into())
+        }
+        crate::routing::OwnerAct::NotOwner(_) => {
+            send_once(&client, &base, &path, target, source, reason)?
+        }
+    };
     if wait && code == 0 {
         let id = result["restore_id"]
             .as_str()
@@ -80,6 +98,15 @@ pub(super) fn run(
         println!("{}", serde_json::to_string_pretty(&result)?);
     }
     Ok(code)
+}
+
+/// An owning-agent act travels through the caller's own gateway, so it may
+/// stand in for the restore only when the caller selected that gateway.
+fn is_source_gateway(base: &str) -> bool {
+    std::env::var("LUCIDOS_GATEWAY_PORT")
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| lucidos_local_token::client::origin(port) == base)
 }
 
 fn caller_proof(client: &reqwest::blocking::Client, engine: &str) -> Result<Value, BoxError> {

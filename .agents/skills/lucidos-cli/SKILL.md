@@ -231,7 +231,9 @@ The CLI reads `$LUCIDOS_WORKSPACE`, `$LUCIDOS_THREAD_ID`, `$LUCIDOS_EVENT_ID`, a
 
 #### `--integrated`: fold a follow-up of your own work into your branch
 
-When you spawn a follow-up of your **own** Lucidos-source work, make it an *integrated sub-thread*: `--relation child --integrated` plus a coding-agent flag. The child runs the fast tier of `/harden` and proposes nothing. So the follow-ups land with your work as one change, not one Apply each. When its report arrives it names the child's branch: merge it with `git merge <branch>`, then run `/harden` once over the merged work. Your run reviews only what no child's run reviewed, and runs every suite. Leave a child independent when its work should land on its own, or when it is not Lucidos source.
+When you spawn a child whose Lucidos-source branch you will merge instead of landing as its own change, make it an *integrated sub-thread*: `--relation child --integrated` plus a coding-agent flag. The child runs the fast tier of `/harden` and proposes nothing. So the follow-ups land with your work as one change, not one Apply each. When its report arrives it names the child's branch: merge it with `git merge <branch>`, then run `/harden` once over the merged work. Your run reviews only what no child's run reviewed, and runs every suite.
+
+Leave a child independent when its work should land on its own, or when it is not Lucidos source. Never brief an independent child to skip `/harden`. Unhardened work stays unproposed and surfaces in Blocked until it runs `/harden`.
 
 An integrated sub-thread reports ordinary decisions and options to its parent.
 It runs `lucidos wake-parent yes` before ending the turn. If you receive one

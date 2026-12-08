@@ -133,6 +133,7 @@ impl RequestCard {
             batch: self.batch,
             lines: None,
             holds_a_turn: false,
+            wakes_thread: false,
         };
         (words, request)
     }
@@ -171,6 +172,7 @@ async fn raise(
         thread_id,
         event: ThreadEvent::UserQuestionAsked {
             tool_use_id: tool_use_id.clone(),
+            batch: None,
             cc_session_id: String::new(),
             question: words.question,
             options,

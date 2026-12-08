@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::agent_sandbox::{Sandbox, SandboxedCommand};
+use super::environment_variables::{startup_env_vars, subprocess_env_removals};
+use super::{inherited_secret_env, InheritedSecrets};
 
 const BASH_CANDIDATES: [&str; 2] = ["/bin/bash", "/usr/bin/bash"];
 
@@ -75,6 +79,136 @@ impl CommandShell {
 pub fn command_shell() -> &'static CommandShell {
     static SHELL: OnceLock<CommandShell> = OnceLock::new();
     SHELL.get_or_init(CommandShell::resolve)
+}
+
+/// What the guard can prove about `cd` and command lookup in a Bash tool launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BashDirectoryResolution {
+    Unproven,
+    ExplicitOnly,
+    CurrentDirectory,
+}
+
+/// INVARIANT: A chat Bash tool uses this same environment for its grant proof and
+/// its spawn. Never serialize it or format its values into a diagnostic.
+pub struct BashToolEnvironment {
+    parent: BTreeMap<OsString, OsString>,
+    overrides: BTreeMap<OsString, Option<OsString>>,
+    pairs: Vec<(String, String)>,
+}
+
+impl BashToolEnvironment {
+    pub fn capture(pairs: Vec<(String, String)>) -> Self {
+        Self::capture_from(
+            pairs,
+            std::env::vars_os(),
+            startup_env_vars(),
+            InheritedSecrets::Strip(inherited_secret_env()),
+        )
+    }
+
+    fn capture_from(
+        pairs: Vec<(String, String)>,
+        parent: impl IntoIterator<Item = (OsString, OsString)>,
+        startup: &[(String, String)],
+        inherited: InheritedSecrets<'_>,
+    ) -> Self {
+        let mut overrides: BTreeMap<_, _> = subprocess_env_removals(startup, inherited)
+            .map(|name| (OsString::from(name), None))
+            .collect();
+        overrides.extend(
+            pairs
+                .iter()
+                .map(|(name, value)| (OsString::from(name), Some(OsString::from(value)))),
+        );
+        let parent = parent
+            .into_iter()
+            .filter(|(key, _)| !overrides.contains_key(key))
+            .collect();
+        Self {
+            parent,
+            overrides,
+            pairs,
+        }
+    }
+
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.pairs
+    }
+
+    pub fn apply(&self, cmd: &mut SandboxedCommand) {
+        // Keep sandbox command overrides between the inherited and workspace layers.
+        let sandbox_env: Vec<_> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)))
+            .collect();
+        cmd.env_clear().envs(&self.parent);
+        for (key, value) in sandbox_env
+            .iter()
+            .map(|(key, value)| (key, value))
+            .chain(&self.overrides)
+        {
+            if let Some(value) = value {
+                cmd.env(key, value);
+            } else {
+                cmd.env_remove(key);
+            }
+        }
+    }
+
+    pub fn directory_resolution(&self) -> BashDirectoryResolution {
+        self.directory_resolution_for(command_shell())
+    }
+
+    fn directory_resolution_for(&self, shell: &CommandShell) -> BashDirectoryResolution {
+        use BashDirectoryResolution::*;
+        // The POSIX fallback can be any implementation. Only the known Bash
+        // invocation (non-interactive, not login) has a startup contract here.
+        if !shell.pipefail {
+            return Unproven;
+        }
+        let env = self.parent.iter().chain(
+            self.overrides
+                .iter()
+                .filter_map(|(key, value)| Some((key, value.as_ref()?))),
+        );
+        let mut resolution = CurrentDirectory;
+        let mut cwd_independent_path = false;
+        for (key, value) in env {
+            let key = key.as_encoded_bytes();
+            if matches!(
+                key,
+                b"BASH_ENV"
+                    | b"ENV"
+                    | b"SHELLOPTS"
+                    | b"BASHOPTS"
+                    | b"POSIXLY_CORRECT"
+                    | b"BASH_COMPAT"
+                    | b"SSH_CLIENT"
+                    | b"SSH2_CLIENT"
+                    | b"PS4"
+            ) || key.starts_with(b"BASH_FUNC_")
+                || key.starts_with(b"LD_")
+                || key.starts_with(b"DYLD_")
+                || value.as_encoded_bytes().starts_with(b"() {")
+            {
+                return Unproven;
+            }
+            if key == b"CDPATH" && !value.is_empty() {
+                resolution = ExplicitOnly;
+            }
+            if key == b"PATH" {
+                cwd_independent_path = std::env::split_paths(value).all(|dir| dir.is_absolute());
+            }
+        }
+        // An empty or relative PATH entry can change which program a bare head runs.
+        if cwd_independent_path {
+            resolution
+        } else {
+            Unproven
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +339,115 @@ fn truncate_output(s: &str, max: usize, dropped_total: Option<usize>) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bash_launch_evidence_uses_effective_environment() {
+        let shell = command_shell();
+        if !shell.has_pipefail() {
+            assert_eq!(
+                BashToolEnvironment::capture(Vec::new()).directory_resolution(),
+                BashDirectoryResolution::Unproven
+            );
+            return;
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("search/data")).unwrap();
+        let parent = || {
+            [
+                (
+                    OsString::from("CDPATH"),
+                    root.join("search").into_os_string(),
+                ),
+                (
+                    OsString::from("FIXTURE_API_KEY"),
+                    OsString::from("secret-canary"),
+                ),
+                (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            ]
+        };
+        let secrets = super::super::InheritedSecretEnv::capture([(
+            "FIXTURE_API_KEY".into(),
+            "secret-canary".into(),
+        )]);
+        let inherited = InheritedSecrets::Strip(&secrets);
+        let run = |environment: BashToolEnvironment| {
+            let mut cmd = shell
+                .command(
+                    &Sandbox::unsandboxed(),
+                    "cd data && pwd && printf '%s' \"$FIXTURE_API_KEY\"",
+                )
+                .unwrap();
+            cmd.current_dir(&root);
+            environment.apply(&mut cmd);
+            async move { String::from_utf8(cmd.output().await.unwrap().stdout).unwrap() }
+        };
+        let inherited_path =
+            BashToolEnvironment::capture_from(Vec::new(), parent(), &[], inherited);
+        assert_eq!(
+            inherited_path.directory_resolution(),
+            BashDirectoryResolution::ExplicitOnly
+        );
+        assert_eq!(
+            run(inherited_path).await,
+            format!("{0}\n{0}\n", root.join("search/data").display())
+        );
+
+        let overridden = BashToolEnvironment::capture_from(
+            vec![("CDPATH".into(), "".into())],
+            parent(),
+            &[],
+            inherited,
+        );
+        assert_eq!(
+            overridden.directory_resolution(),
+            BashDirectoryResolution::CurrentDirectory
+        );
+        assert_eq!(
+            run(overridden).await,
+            format!("{}\n", root.join("data").display())
+        );
+
+        let removed = BashToolEnvironment::capture_from(
+            Vec::new(),
+            parent(),
+            &[("CDPATH".into(), "startup".into())],
+            inherited,
+        );
+        assert_eq!(
+            removed.directory_resolution(),
+            BashDirectoryResolution::CurrentDirectory
+        );
+        assert_eq!(
+            run(removed).await,
+            format!("{}\n", root.join("data").display())
+        );
+
+        let startup_hook = BashToolEnvironment::capture_from(
+            vec![("BASH_ENV".into(), "fixture.sh".into())],
+            parent(),
+            &[],
+            inherited,
+        );
+        assert_eq!(
+            startup_hook.directory_resolution(),
+            BashDirectoryResolution::Unproven
+        );
+        for path in ["", "/usr/bin:", "/usr/bin:bin"] {
+            let environment = BashToolEnvironment::capture_from(
+                vec![("PATH".into(), path.into())],
+                parent(),
+                &[],
+                inherited,
+            );
+            assert_eq!(
+                environment.directory_resolution(),
+                BashDirectoryResolution::Unproven,
+                "{path:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_capped_stream_that_sanitizes_to_nothing_is_still_marked() {

@@ -1,6 +1,7 @@
 import { ThreadStatusIcon } from '../shared/ThreadStatusIcon';
 import { ThreadIcon } from '../shared/ThreadIcon';
 import { CodingAgentPill } from '../shared/CodingAgentPill';
+import { CODING_AGENT_NAME } from '../../utils/formatChannel';
 import type { VisualStatus } from '../shared/threadVisualStatus';
 import { PinThreadButton } from '../shared/PinThreadButton';
 import { threadIsPinnable } from '../../store/actions/threadActions';
@@ -21,24 +22,26 @@ export function ThreadHarnessBadge({ threadId, ariaHidden }: {
   if (!thread) return null;
   const agent = effectiveCodingAgentBackend(thread, resolveCodingAgent(threadId));
   if (!agent) return null;
-  return <CodingAgentPill agent={agent} class="thread-harness-badge" ariaHidden={ariaHidden} />;
+  return (
+    <CodingAgentPill
+      agent={agent}
+      tooltip={CODING_AGENT_NAME[agent]}
+      class="thread-harness-badge"
+      ariaHidden={ariaHidden}
+    />
+  );
 }
 
 export function ThreadTitlePin({ thread }: { thread: ThreadState }) {
   const { id, saved } = thread.meta;
   if (!threadIsPinnable(thread.meta)) return null;
-  return (
-    <span class="thread-view-header-actions">
-      <PinThreadButton threadId={id} saved={saved} />
-    </span>
-  );
+  return <PinThreadButton threadId={id} saved={saved} />;
 }
 
-export function ThreadTitleMenu({ thread, title, status, trailingSpacer }: {
+export function ThreadTitleMenu({ thread, title, status }: {
   thread: ThreadState;
   title: string;
   status: VisualStatus | null;
-  trailingSpacer?: boolean;
 }) {
   const { id, state, home } = thread.meta;
   const listed = state !== 'composing' && !home;
@@ -55,12 +58,6 @@ export function ThreadTitleMenu({ thread, title, status, trailingSpacer }: {
             <span class="thread-title-label">
               <ThreadIcon home={home === true} />
               {title}
-              {trailingSpacer && (
-                <>
-                  {' '}
-                  <span class="thread-title-trailing-spacer" aria-hidden="true" />
-                </>
-              )}
             </span>
           </span>
         ),

@@ -49,13 +49,17 @@ lint: lint-static
 	@$(MAKE) --no-print-directory lint-rust
 
 # Command-line overrides select components; exported settings retain all checks.
-LINT_STATIC_TARGETS = lint-shell lint-eval lint-knowhow
+LINT_STATIC_TARGETS = lint-shell lint-eval lint-knowhow lint-tool-outcomes
 lint-static:
 	@result=0; for target in $(LINT_STATIC_TARGETS); do \
 		echo "[lint-static] start $$target"; \
 		$(MAKE) --no-print-directory $$target || result=1; \
 		echo "[lint-static] end $$target"; \
 	done; exit $$result
+
+.PHONY: lint-tool-outcomes
+lint-tool-outcomes:
+	@./scripts/check-no-ok-errors.sh
 
 lint-knowhow:
 	@./scripts/check-knowhow-refs.sh & refs_pid=$$!; \

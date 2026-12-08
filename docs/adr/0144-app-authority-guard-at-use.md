@@ -194,6 +194,11 @@ rest run a script from the engine's own checkout, resolved through
 - **The packaged install needs no terminal for the common path.** The agent
   writes and the record follows. The CLI is for a hand edit.
 
+**Amended by ADR 0698.** An agent's file write no longer approves a handshake
+script, and the approve route passes an owner door. The rejected alternative
+below, approving every script explicitly, is now the rule. Its premise, that
+the agent already holds raw secrets through `run_python`, no longer holds.
+
 ## Alternatives considered
 
 - **Drop `scripts/` and `config/` from `MUTABLE_PREFIXES`.** Rejected, and the

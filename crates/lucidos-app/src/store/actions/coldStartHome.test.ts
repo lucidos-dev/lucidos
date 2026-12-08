@@ -136,16 +136,20 @@ describe('offerWithheldThread', () => {
   beforeEach(() => {
     vi.mocked(focusThread).mockClear();
     vi.mocked(focusThreadOrBootstrap).mockClear();
+    focusedThreadId.value = null;
     toasts.value = [];
     threadsLoaded.value = false;
     threadMap.value = new Map([
+      ['home', makeThreadState('home', { meta: { title: 'Home', home: true } })],
       ['t1', makeThreadState('t1', { meta: { title: 'Widget layout' } })],
+      ['t2', makeThreadState('t2', { meta: { title: 'Notification target' } })],
     ]);
   });
 
   afterEach(() => {
     stop?.();
     stop = null;
+    focusedThreadId.value = null;
     toasts.value = [];
     threadsLoaded.value = false;
     threadMap.value = new Map();
@@ -162,13 +166,57 @@ describe('offerWithheldThread', () => {
     expect(toasts.value).toHaveLength(1);
   });
 
-  it('opens the thread from an explicit button, not a tap on the card', () => {
+  it('opens the thread from an explicit button and dismisses the toast', () => {
     stop = offerWithheldThread('t1');
     threadsLoaded.value = true;
     expect(toastTap(toasts.value[0])).toBeNull();
     expect(toasts.value[0].action?.label).toBe('Open thread');
     toasts.value[0].action?.onClick();
     expect(focusThreadOrBootstrap).toHaveBeenCalledWith('t1');
+    expect(toasts.value).toHaveLength(0);
+  });
+
+  it('offers nothing when navigation already landed on another thread before threadsLoaded', () => {
+    focusedThreadId.value = 't2';
+    stop = offerWithheldThread('t1');
+    threadsLoaded.value = true;
+    expect(toasts.value).toHaveLength(0);
+  });
+
+  it('offers nothing when the withheld thread is already focused', () => {
+    focusedThreadId.value = 't1';
+    stop = offerWithheldThread('t1');
+    threadsLoaded.value = true;
+    expect(toasts.value).toHaveLength(0);
+  });
+
+  it('dismisses the toast once focus moves away from Home (e.g. a notification tap)', () => {
+    focusedThreadId.value = 'home';
+    stop = offerWithheldThread('t1');
+    threadsLoaded.value = true;
+    expect(toasts.value).toHaveLength(1);
+
+    focusedThreadId.value = 't2';
+    expect(toasts.value).toHaveLength(0);
+  });
+
+  it('dismisses the toast when leaving Home for the new-thread composer', () => {
+    focusedThreadId.value = 'home';
+    stop = offerWithheldThread('t1');
+    threadsLoaded.value = true;
+    expect(toasts.value).toHaveLength(1);
+
+    focusedThreadId.value = null;
+    expect(toasts.value).toHaveLength(0);
+  });
+
+  it('keeps the toast while focus stays on Home', () => {
+    stop = offerWithheldThread('t1');
+    threadsLoaded.value = true;
+    expect(toasts.value).toHaveLength(1);
+
+    focusedThreadId.value = 'home';
+    expect(toasts.value).toHaveLength(1);
   });
 
   it('offers nothing when the launch withheld nothing', () => {

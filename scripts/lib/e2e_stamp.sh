@@ -24,7 +24,7 @@ e2e_stamp_key_path() {
 
 # The workspace id an engine binds its key to: the gateway's slug when one
 # lists it, else the workspace directory's name. Mirrors
-# `stamped_workspace_id` in crates/lucidos-agents-api/src/api/gateway_stamp.rs.
+# `stamped_workspace_id` in crates/lucidos-api/src/api/gateway_stamp.rs.
 # Pure. $1 is LUCIDOS_WORKSPACE_ID (maybe empty), $2 the workspace path.
 e2e_stamp_workspace_id() {
     local slug="$1" workspace="${2%/}"

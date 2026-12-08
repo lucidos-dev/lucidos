@@ -31,10 +31,7 @@ impl WorkspaceOrigin {
     }
 
     pub fn is_machine_made(self) -> bool {
-        match self {
-            Self::Agent | Self::Demo | Self::Eval | Self::E2e => true,
-            Self::User | Self::Unknown => false,
-        }
+        lucidos_gateway_constants::is_machine_made_workspace_origin(self.as_str())
     }
 }
 
@@ -58,6 +55,8 @@ pub struct WorkspaceCleanup {
     pub last_opened_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<CreatedBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provisioning: Option<crate::workspace_storage::Provisioning>,
 }
 
 #[derive(Deserialize, Default)]
@@ -98,9 +97,16 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    #[cfg(test)]
     pub fn gateway_provisioned(id: String, name: String, port: u16) -> Self {
+        let mut ws = Self::new(id, name, port);
+        ws.dir = format!("workspaces/{}", ws.id);
+        ws
+    }
+
+    pub(crate) fn new(id: String, name: String, port: u16) -> Self {
         Self {
-            dir: format!("workspaces/{id}"),
+            dir: String::new(),
             id,
             name,
             port,
@@ -120,7 +126,7 @@ impl Workspace {
                 origin: WorkspaceOrigin::Agent,
                 ephemeral: true,
                 created_by: Some(created_by),
-                ..Default::default()
+                ..self.cleanup
             },
             ..self
         }
@@ -208,6 +214,15 @@ impl Registry {
             return Err(format!("workspace id '{}' already registered", ws.id).into());
         }
         self.workspaces.push(ws);
+        Ok(())
+    }
+
+    pub(crate) fn add_and_save(&mut self, ws: Workspace, path: &Path) -> Result<(), BoxError> {
+        self.add(ws)?;
+        if let Err(e) = self.save(path) {
+            self.workspaces.pop();
+            return Err(e);
+        }
         Ok(())
     }
 

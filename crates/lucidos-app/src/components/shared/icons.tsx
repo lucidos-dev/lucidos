@@ -351,11 +351,9 @@ export function FileIcon({ size = '1rem' }: { size?: string }) {
 export function DiffIcon() {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <line x1="5" y1="3" x2="5" y2="7" /><line x1="3" y1="5" x2="7" y2="5" />
-      <line x1="10" y1="5" x2="21" y2="5" />
-      <line x1="10" y1="12" x2="21" y2="12" />
-      <line x1="3" y1="19" x2="7" y2="19" />
-      <line x1="10" y1="19" x2="21" y2="19" />
+      <path d="M12 3v12" />
+      <path d="M6 9h12" />
+      <path d="M6 20h12" />
     </svg>
   );
 }
@@ -618,6 +616,13 @@ export function CheckIcon({ className, size }: { className?: string; size?: stri
 
 const STEP_OUTCOME_INK: Record<Exclude<StepOutcome, 'pending'>, preact.JSX.Element> = {
   success: <path d="M1 6.5 4.5 10.5 11 1.5" />,
+  empty: <path d="M2 6h8" />,
+  partial: (
+    <>
+      <circle cx="6" cy="6" r="5.25" />
+      <path d="M6 0.75a5.25 5.25 0 0 0 0 10.5Z" fill="currentColor" stroke="none" />
+    </>
+  ),
   error: (
     <>
       <circle cx="6" cy="6" r="5.25" />

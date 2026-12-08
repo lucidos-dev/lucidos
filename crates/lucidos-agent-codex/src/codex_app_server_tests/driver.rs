@@ -1,5 +1,6 @@
 use super::*;
 use crate::codex::CodexConfig;
+use crate::runtime::agent_runtime::ToolCallStatus;
 use crate::runtime::agent_runtime::{
     AgentEvent, AgentInput, AgentPermissionRequest, ControlRequest, InputWithdrawal,
     WithdrawRequest,
@@ -748,14 +749,14 @@ async fn a_sub_agents_turn_end_does_not_end_the_session_turn() {
     assert!(
         seen.iter().any(|e| matches!(
             e,
-            AgentEvent::ToolResult { id, status, .. } if id == "c1" && status == "success"
+            AgentEvent::ToolResult { id, status, .. } if id == "c1" && status == &ToolCallStatus::Success
         )),
         "the command must finish normally, not as abandoned: {seen:?}"
     );
     assert!(
         !seen.iter().any(|e| matches!(
             e,
-            AgentEvent::ToolResult { status, .. } if status == "error"
+            AgentEvent::ToolResult { status, .. } if status == &ToolCallStatus::Error
         )),
         "no abandoned tool result: {seen:?}"
     );
@@ -882,7 +883,7 @@ async fn approval_gated_item_started_does_not_emit_tool_use_until_acceptance() {
     ));
     assert!(matches!(
         next_event(&mut s.events_rx).await,
-        AgentEvent::ToolResult { status, id, .. } if status == "error" && id == "i7"
+        AgentEvent::ToolResult { status: ToolCallStatus::Error, id, .. } if id == "i7"
     ));
     assert!(matches!(
         next_event(&mut s.events_rx).await,
@@ -1024,7 +1025,10 @@ async fn interrupt_sends_turn_interrupt_and_turn_ends_canceled() {
 
     assert!(matches!(
         next_event(&mut s.events_rx).await,
-        AgentEvent::ToolResult { status, .. } if status == "error"
+        AgentEvent::ToolResult {
+            status: ToolCallStatus::Error,
+            ..
+        }
     ));
     assert!(matches!(
         next_event(&mut s.events_rx).await,
@@ -1066,7 +1070,10 @@ async fn child_death_mid_turn_synthesizes_failed_result() {
     ));
     assert!(matches!(
         next_event(&mut s.events_rx).await,
-        AgentEvent::ToolResult { status, .. } if status == "error"
+        AgentEvent::ToolResult {
+            status: ToolCallStatus::Error,
+            ..
+        }
     ));
     assert!(matches!(
         next_event(&mut s.events_rx).await,

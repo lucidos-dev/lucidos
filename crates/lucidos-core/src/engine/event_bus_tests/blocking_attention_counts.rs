@@ -228,6 +228,7 @@ async fn user_question_lifecycle_propagates_count() {
         thread_id: child_id,
         event: ThreadEvent::UserQuestionAsked {
             tool_use_id: "tu-1".into(),
+            batch: None,
             cc_session_id: "sess-1".into(),
             question: "Proceed?".into(),
             options: vec![],
@@ -334,6 +335,7 @@ async fn a_held_waiting_child_raises_no_attention_on_its_parent() {
 
     emit(ThreadEvent::UserQuestionAsked {
         tool_use_id: "tu-h".into(),
+        batch: None,
         cc_session_id: "sess-h".into(),
         question: "Proceed?".into(),
         options: vec![],
@@ -476,6 +478,7 @@ async fn cc_permission_lifecycle_propagates_attention_count() {
             tool_name: "Edit".into(),
             input: serde_json::json!({}),
             summary: "Edit file".into(),
+            auto_resolved: false,
             grant_offer: None,
         },
         meta: EventMeta::NONE,
@@ -591,6 +594,7 @@ async fn mixed_siblings_attention_counts_only_wfua_not_running() {
             tool_name: "Edit".into(),
             input: serde_json::json!({}),
             summary: "Edit file".into(),
+            auto_resolved: false,
             grant_offer: None,
         },
         meta: EventMeta::NONE,

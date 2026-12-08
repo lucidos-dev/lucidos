@@ -16,12 +16,11 @@
 # embedded Postgres the gateway spawned, removes the plist/unit, and then prints
 # exactly what it left on disk. It deletes data ONLY with --purge.
 #
-# --purge is IRREVERSIBLE and prompts for nothing. What it takes is not installer
-# scratch: the instance data dir holds the embedded PostgreSQL cluster (every
-# thread, message, memory and setting of every workspace this gateway serves) and,
-# for a picker-created workspace with no explicit path, the workspace directory
-# itself (<prefix>/<slug>/workspaces/<id>/). --all --purge does that for every
-# instance and drops the shared runtime as well.
+# --purge is IRREVERSIBLE and prompts for nothing. It removes the embedded
+# PostgreSQL cluster and the instance's verified managed workspace folders.
+# Adopted folders and peer installations are not purge targets. A compatible
+# installed gateway must verify ownership, even for legacy directories.
+# --all --purge drops the shared runtime only after every instance purges.
 #
 # Instances are SLUG-KEYED (see scripts/lib/service.sh): each is `<prefix>/<slug>/`
 # with a slug-suffixed service id; the runtime at `<prefix>/runtime` is SHARED. It
@@ -278,11 +277,14 @@ remove_instance() {
         removed=1
     fi
 
-    if [ "$removed" = "1" ] && [ "$service_stopped" = "1" ]; then
-        # Best-effort: gracefully stop the engines + embedded Postgres this instance
-        # spawned (the gateway is unregistered above, so it can't respawn them).
-        service_stop_embedded_runtime "$data" "$runtime_root"
-        ok "Stopped instance '$slug' embedded runtime"
+    if [ "$service_stopped" = "1" ] && { [ "$removed" = "1" ] || service_install_has_managed_workspaces "$data"; }; then
+        if service_stop_embedded_runtime "$data" "$runtime_root"; then
+            ok "Stopped instance '$slug' embedded runtime"
+        else
+            warn "Could not confirm that instance '$slug' stopped."
+            service_stopped=0
+            [ -z "$LUCIDOS_PURGE" ] || PURGE_FAILED=1
+        fi
     elif [ "$removed" = "1" ]; then
         # A service we could not stop is still registered, and it would respawn
         # anything we kill, so leave its processes alone. The removed plist/unit
@@ -301,24 +303,20 @@ remove_instance() {
     [ "$service_stopped" = "1" ] || LIVE_SERVICE_LEFT=1
     local purge="$LUCIDOS_PURGE"
     if [ -n "$purge" ] && [ "$service_stopped" != "1" ]; then
-        warn "NOT deleting the data for '$slug': its service is still running and would re-create it."
+        warn "NOT deleting the data for '$slug': its service has not been confirmed stopped."
         info "Stop it as described above, then re-run:  uninstall.sh --name $slug --purge"
         purge=""
     fi
     if [ -n "$purge" ]; then
-        local t
-        while IFS= read -r t; do
-            [ -n "$t" ] || continue
-            if [ -e "$t" ]; then
-                if rm -rf "$t"; then ok "Deleted $t"; else warn "Could not delete $t"; fi
-            fi
-        done <<EOF
-$(service_uninstall_purge_targets "$data")
-EOF
-    else
-        KEPT_DATA="$KEPT_DATA$data
-"
+        if service_purge_install_data "$data" "$runtime_root"; then
+            ok "Deleted the data for '$slug'"
+            return 0
+        fi
+        warn "Purge of '$slug' did not complete. Kept its runtime so you can retry."
+        PURGE_FAILED=1
     fi
+    KEPT_DATA="$KEPT_DATA$data
+"
 }
 
 # ── resolve which instances to act on ────────────────────────────────────────
@@ -358,6 +356,7 @@ EOF
 
 # ── the uninstall flow ───────────────────────────────────────────────────────
 KEPT_DATA=""
+PURGE_FAILED=""
 # Set by remove_instance when it could not stop a still-registered service. That
 # instance's gateway is alive, which makes two later steps unsafe or untrue: the
 # SHARED runtime must not be deleted out from under a running process, and the
@@ -392,15 +391,21 @@ run_uninstall() {
         # `:?` because --prefix accepts an empty argument, and this path is
         # rm -rf'd below.
         local runtime="${LUCIDOS_PREFIX:?}/runtime"
-        if [ -n "$LIVE_SERVICE_LEFT" ]; then
-            warn "NOT deleting the shared runtime $runtime: a gateway is still running out of it."
+        if [ -n "$LIVE_SERVICE_LEFT" ] || [ -n "$PURGE_FAILED" ]; then
+            warn "NOT deleting the shared runtime $runtime: some data could not be purged."
         elif [ -e "$runtime" ]; then
             forget_local_certificate "$runtime/current"
-            if rm -rf "$runtime"; then ok "Deleted the shared runtime $runtime"; else warn "Could not delete $runtime"; fi
+            if rm -rf "$runtime"; then
+                ok "Deleted the shared runtime $runtime"
+            else
+                warn "Could not delete $runtime"
+                PURGE_FAILED=1
+            fi
         fi
     fi
 
     print_summary
+    [ -z "$PURGE_FAILED" ]
 }
 
 # forget_local_certificate <runtime-root>: remove the loopback CA and its trust,
@@ -471,13 +476,10 @@ EOF
 }
 
 print_summary() {
-    # KEPT_DATA is non-empty under --purge only when the purge was REFUSED for a
-    # still-running instance, so report it either way. Claiming "purged" over
-    # data that is still on disk is the one thing this summary must never do.
     if [ -n "$KEPT_DATA" ]; then
         printf '\n'
         if [ -n "$LUCIDOS_PURGE" ]; then
-            info "Did NOT delete this data (its service is still running):"
+            info "Did NOT delete this data in full:"
         else
             info "Left your data in place (re-run with --purge to delete it):"
         fi
@@ -488,7 +490,7 @@ print_summary() {
     fi
     report_desktop_app
     printf '\n%s========================================%s\n' "$C_GREEN" "$C_RESET"
-    if [ -n "$LUCIDOS_PURGE" ] && [ -z "$KEPT_DATA" ]; then
+    if [ -n "$LUCIDOS_PURGE" ] && [ -z "$KEPT_DATA" ] && [ -z "$PURGE_FAILED" ]; then
         printf '%s  Lucidos uninstalled + purged ✓%s\n' "$C_BOLD" "$C_RESET"
     elif [ -n "$LUCIDOS_PURGE" ]; then
         printf '%s  Lucidos service removed; some data kept%s\n' "$C_BOLD" "$C_RESET"
@@ -526,14 +528,13 @@ Flags:
   --purge        also delete the instance data (with --all, also the shared runtime)
   -h, --help     this help
 
---purge is IRREVERSIBLE and asks for no confirmation. The instance data dir is
-not installer scratch: it holds the embedded PostgreSQL cluster (every thread,
-message, memory and setting of every workspace this gateway serves) and, for a
-workspace created through the picker without an explicit path, the workspace
-directory itself (<prefix>/<slug>/workspaces/<id>/ = your artifacts, apps,
-triggers, knowhow). A bare run is not a dry run either: it stops the gateway and
-removes its service, keeping only your data (and printing where it left it).
---list is the one command that changes nothing.
+--purge is IRREVERSIBLE and asks for no confirmation. It removes the instance's
+PostgreSQL cluster (threads, memory and settings) and its verified managed
+workspace folders. Managed folders usually live in ~/.lucidos/workspaces/;
+legacy folders may still live under the instance's data directory. Purge does
+not delete adopted folders or another install's workspace files. Upgrade the
+installed runtime first if it cannot verify ownership. A bare run still stops
+and removes the service but keeps your data. Use --list to inspect without changes.
 
 Environment variables:
   LUCIDOS_PREFIX         same as --prefix

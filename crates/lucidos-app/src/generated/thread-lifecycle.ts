@@ -47,6 +47,7 @@ export const EVENT_CLASSIFICATION: Readonly<Record<string, EventClass>> = {
   CodingAgentPromptSent: 'activity',
   CodingAgentInputRead: 'metadata',
   CodingAgentInputDiscarded: 'metadata',
+  ChildReportTakeOffered: 'metadata',
   ChildReportTaken: 'metadata',
   CodingAgentIdled: 'action_required',
   ContinuationRequested: 'start',

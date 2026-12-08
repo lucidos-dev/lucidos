@@ -81,6 +81,16 @@ it touches still gets its own `WorktreeCleaned` thread event.
 | `RecommendedCleanupCompleted` | The pass finished. Carries `removed_count` (finished worktrees removed), `cleaned_count` (worktrees whose build artifacts were cleared) and `freed_bytes`. | per-action (rare) | yes | yes |
 | `RecommendedCleanupFailed` | The pass stopped before it finished. Carries `error`. | per-action (rare) | yes | yes |
 
+### Managed coding agent updates report as system events
+
+The `coding_agent_update` aggregate reports machine-wide installs and removals.
+`CodingAgentInstallStarted`, `CodingAgentInstalled`, `CodingAgentInstallFailed`,
+and `CodingAgentRemoved` are persisted and available to triggers. Use the
+`agent` field to select a coding agent. Owner actions also carry the `actor`.
+
+`CodingAgentDownloadProgressed` and `CodingAgentUpdatesChanged` are transient.
+They refresh the header and Settings while a device is connected.
+
 ## Planning stages
 
 | Event | When it fires | Volume | Persisted | Triggerable |

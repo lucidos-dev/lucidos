@@ -45,7 +45,7 @@ So write the body as *content only*: `"• "` lines for a list, a bare sentence 
 
 **A body that names a Settings page links it as `settings:<view>`**, with the same view id as `navigate_ui settings_view`: `[Settings → System → Backup](settings:backup)`. Add `#<row>` to land on a row of the page, as `settings:providers#xai` does, matching `navigate_ui`'s `fragment`. The label is the breadcrumb route, so every plain-text surface still reads the route. The engine's backup and disk-space notifications build theirs from one `SettingsPage` value (`scheduler/notifications.rs`). That value also builds the tap, so the link and the tap open the same page.
 
-**The passive `tap: "none"` kind is RETIRED: every notification is openable.** It was a button-less variant that auto-marked-read on show and auto-dismissed after 5 s. It went so a notification never renders as a dead banner (see `docs/plans/2026-07-02-remove-notification-tap-none.md`). Readers can still meet old `none` data, handled like this:
+**The passive `tap: "none"` kind is RETIRED: every notification is openable.** It was a button-less variant that auto-marked-read on show and auto-dismissed after 5 s. It went so a notification never renders as a dead banner. Readers can still meet old `none` data, handled like this:
 - Nothing produces `none`. The `send_notification` tool schema and the SDK `Tap` type don't offer it, and the DB `notifications_tap_valid` CHECK rejects it for new writes.
 - A migration rewrote existing `{kind:none}` rows to `{kind:modal}`.
 - Historical `NotificationCreated` events keep `{kind:none}` forever (event-sourcing immutability). The engine's custom `Tap` deserialize coerces them to `Modal` on replay, so a projection rebuild never re-emits a `none` row.
@@ -114,5 +114,5 @@ Unlike `push_notifications` the switch is workspace-wide, so one write covers ev
 
 This is the **one platform where cross-device dismiss is both possible and deterministic**: the desktop app stays SSE-connected, and native notifications have no "must show something" rule. The **open web cannot** do it. Safari revokes a Web Push subscription after 3 silent pushes, and Chrome/Firefox show a default "site updated in background" banner on a silent push. So browser / PWA banners persist until swiped, while the in-app badge still syncs via `NotificationRead`.
 
-A **native iOS app** could dismiss via the same UN API. That is deferred and best-effort, since a backgrounded iOS app's SSE is suspended and would need a silent APNs push: see `docs/plans/2026-06-19-ios-native-apns-app.md`. The abandoned web-only approach (a visible "✓ Read on another device" tombstone) is in `docs/plans/2026-05-18-cross-device-notification-dismiss-design.md`.
+A **native iOS app** could dismiss via the same UN API. That is deferred and best-effort, since a backgrounded iOS app's SSE is suspended and would need a silent APNs push. The web-only tombstone approach (a visible "✓ Read on another device" banner) was abandoned.
 

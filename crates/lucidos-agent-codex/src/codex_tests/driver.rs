@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::agent_runtime::ToolCallStatus;
 use crate::runtime::stub_executable::write_stub_executable;
 
 struct StubSession {
@@ -379,7 +380,7 @@ async fn abandoned_tool_call_is_closed_at_synthesized_turn_end() {
     ));
     match next_event(&mut s.agent).await {
         AgentEvent::ToolResult { status, id, .. } => {
-            assert_eq!(status, "error");
+            assert_eq!(status, ToolCallStatus::Error);
             assert_eq!(id, "i0");
         }
         other => panic!("expected closing ToolResult, got {:?}", other),
@@ -474,7 +475,10 @@ async fn interrupt_kills_in_flight_turn_and_synthesizes_canceled_result() {
 
     assert!(matches!(
         recv(&mut events_rx).await,
-        AgentEvent::ToolResult { status, .. } if status == "error"
+        AgentEvent::ToolResult {
+            status: ToolCallStatus::Error,
+            ..
+        }
     ));
     assert!(matches!(
         recv(&mut events_rx).await,

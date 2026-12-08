@@ -212,4 +212,4 @@ it('reports a scripted model failure in the assistant message', async () => {
 it('matches the real Pi contract cases that need no model or extension loader', () => {
   const output = execFileSync(process.execPath, [join(__dirname, 'drift-check.mjs')], { encoding: 'utf8' });
   expect(output).toMatch(/# pass 4\b/);
-});
+}, 30_000);

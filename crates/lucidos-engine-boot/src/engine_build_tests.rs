@@ -18,6 +18,7 @@ async fn both_streams_are_captured_in_order_and_copied_to_the_log() {
         &log,
         Duration::from_secs(2),
         &AtomicU32::new(0),
+        &mut None,
     )
     .await
     .expect("the build must run");
@@ -46,6 +47,7 @@ async fn a_log_that_cannot_be_written_never_fails_the_build() {
         &log,
         Duration::from_secs(2),
         &AtomicU32::new(0),
+        &mut None,
     )
     .await
     .expect("the build must run");
@@ -65,6 +67,7 @@ async fn a_process_left_holding_the_pipe_does_not_hang_the_build() {
         &dir.join("engine.log"),
         Duration::from_millis(200),
         &AtomicU32::new(0),
+        &mut None,
     )
     .await
     .expect("the build must run");
@@ -210,14 +213,22 @@ async fn the_build_group_is_published_while_it_runs_and_cleared_once_reaped() {
     let published = AtomicU32::new(0);
     let mut cmd = shell("sleep 0.5");
     lucidos_engine::runtime::spawn_env::isolate_in_process_group(&mut cmd);
+    let mut started_at = None;
     let (result, seen) = tokio::join!(
-        run_capturing_output(cmd, &log, Duration::from_secs(2), &published),
+        run_capturing_output(
+            cmd,
+            &log,
+            Duration::from_secs(2),
+            &published,
+            &mut started_at
+        ),
         async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             published.load(Ordering::SeqCst)
         },
     );
     assert!(result.expect("the build must run").0.success());
+    assert!(started_at.is_some());
     assert_ne!(seen, 0, "a running build publishes its group");
     assert_eq!(
         published.load(Ordering::SeqCst),

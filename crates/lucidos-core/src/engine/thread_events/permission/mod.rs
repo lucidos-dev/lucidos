@@ -88,6 +88,10 @@ pub enum PermissionChoice {
     Refuse,
     RefuseStanding,
     Revoke,
+    GrantAppToken {
+        provider: String,
+        app_id: String,
+    },
 }
 
 impl PermissionChoice {
@@ -118,7 +122,10 @@ impl PermissionChoice {
                     && matches!(holder, Holder::Thread { .. })
             }
             Self::Refuse => true,
-            Self::RetiredUnpause | Self::RefuseStanding | Self::Revoke => false,
+            Self::RetiredUnpause
+            | Self::RefuseStanding
+            | Self::Revoke
+            | Self::GrantAppToken { .. } => false,
         }
     }
 }
@@ -166,13 +173,17 @@ pub struct PermissionRequest {
     pub lines: Option<GrantLines>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub holds_a_turn: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wakes_thread: bool,
 }
 
 impl PermissionRequest {
     /// INVARIANT: Whether the owner's words can answer this request, or only a tap can.
     /// `words::open_request_before` applies the same rule in SQL.
     pub fn words_answer(&self) -> bool {
-        self.prepared.is_none() && !self.choices.is_empty()
+        self.prepared.is_none()
+            && !self.choices.is_empty()
+            && self.action != Action::UseRawCredential
     }
 
     pub fn waits_for_turn_end(&self) -> bool {

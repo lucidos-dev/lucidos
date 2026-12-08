@@ -10,7 +10,7 @@ import { renderMarkdown, renderMarkdownInline } from '../../utils/renderMarkdown
 import { CHOICE_CARD_ROLE, handAnsweredCardFocusToPrompt, handleChoiceCardKeyDown, seedChoiceCardFocus } from './choiceCardNav';
 import { UserMessageBody } from './chat-exchange-parts';
 import { followAnsweredQuestion, followConfirmedCard } from './scrollState';
-import type { AnswerKind, QuestionOption, TypedAnswer } from '../../store/thread-events';
+import type { AnswerKind, QuestionBatch, QuestionOption, TypedAnswer } from '../../store/thread-events';
 import { discardUnsentAnswers, retryUnsentMessage } from '../../store/actions/chat';
 import { RetryIcon } from '../shared/icons';
 import { Disclosure } from '../shared/Disclosure';
@@ -27,6 +27,7 @@ export interface QuestionBodyProps {
   toolUseId: string;
   question: string;
   options: QuestionOption[];
+  batch?: QuestionBatch;
   multiSelect?: boolean;
   grantSelection?: boolean;
   resolved?: ResolvedAnswer;
@@ -112,17 +113,36 @@ function OptionSlot({ option, state, children }: {
   );
 }
 
-export function QuestionText({ question, threadId, eventId }: { question: string; threadId: string; eventId?: string }) {
-  const html = renderMarkdown(question);
-  if (hasWidgetEmbedSlot(html)) {
-    return <ReplyHtml html={html} final threadId={threadId} eventId={eventId} class="question-text markdown-content" />;
-  }
+function QuestionBatchStrip({ batch }: { batch: QuestionBatch }) {
+  const { index, headers } = batch;
   return (
-    <div
-      class="question-text markdown-content authored-html"
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
+    <div class="question-batch">
+      <span class="question-batch-count">Question {index + 1} of {headers.length}</span>
+      {headers.map((header, i) => (
+        <span
+          key={i}
+          class={i < index ? 'label label-success' : i > index ? 'label label-neutral' : 'label'}
+          aria-current={i === index ? 'step' : undefined}
+        >
+          {i < index && <span aria-hidden="true">✓ </span>}
+          {header ?? `Question ${i + 1}`}
+        </span>
+      ))}
+    </div>
   );
+}
+
+export function QuestionText({ question, threadId, eventId, batch }: {
+  question: string;
+  threadId: string;
+  eventId?: string;
+  batch?: QuestionBatch;
+}) {
+  const html = renderMarkdown(question);
+  const text = hasWidgetEmbedSlot(html)
+    ? <ReplyHtml html={html} final threadId={threadId} eventId={eventId} class="question-text markdown-content" />
+    : <div class="question-text markdown-content authored-html" dangerouslySetInnerHTML={{ __html: html }} />;
+  return <>{batch && <QuestionBatchStrip batch={batch} />}{text}</>;
 }
 
 export function useAnswerLifecycle(toolUseId: string, resolved: ResolvedAnswer | undefined, terminated: boolean | undefined): UnsentPick | undefined {
@@ -160,7 +180,7 @@ export async function pickAnswer(
   return outcome;
 }
 
-export function QuestionBody({ threadId, eventId, toolUseId, question, options, multiSelect, grantSelection, resolved, typedAnswer, terminated }: QuestionBodyProps) {
+export function QuestionBody({ threadId, eventId, toolUseId, question, options, batch, multiSelect, grantSelection, resolved, typedAnswer, terminated }: QuestionBodyProps) {
   const saveGate = useMemo(() => createTapGate(), []);
   const unsentPick = useAnswerLifecycle(toolUseId, resolved, terminated);
 
@@ -172,10 +192,10 @@ export function QuestionBody({ threadId, eventId, toolUseId, question, options, 
   const pickMark = usePickMark(!!resolved, !!pending);
   if (effective) {
     const mark = multiSelect ? 'mark' : pickMark;
-    return <AnsweredBody threadId={threadId} eventId={eventId} toolUseId={toolUseId} question={question} options={options} multiSelect={multiSelect} resolved={effective} mark={mark} />;
+    return <AnsweredBody threadId={threadId} eventId={eventId} toolUseId={toolUseId} question={question} options={options} batch={batch} multiSelect={multiSelect} resolved={effective} mark={mark} />;
   }
   if (terminated) {
-    return <TerminatedQuestionBody threadId={threadId} eventId={eventId} question={question} options={options} multiSelect={multiSelect} typedAnswer={typedAnswer} />;
+    return <TerminatedQuestionBody threadId={threadId} eventId={eventId} question={question} options={options} batch={batch} multiSelect={multiSelect} typedAnswer={typedAnswer} />;
   }
   const typedBlock = typedAnswer && typedAnswerBlock(typedAnswer);
 
@@ -194,7 +214,7 @@ export function QuestionBody({ threadId, eventId, toolUseId, question, options, 
     };
     return (
       <div class="question-body protected-surface" data-tool-use-id={toolUseId}>
-        <QuestionText question={question} threadId={threadId} eventId={eventId} />
+        <QuestionText question={question} threadId={threadId} eventId={eventId} batch={batch} />
         {options.length > 0 && (
           <LiveOptions
             toolUseId={toolUseId}
@@ -233,7 +253,7 @@ export function QuestionBody({ threadId, eventId, toolUseId, question, options, 
 
   return (
     <div class="question-body protected-surface" data-tool-use-id={toolUseId}>
-      <QuestionText question={question} threadId={threadId} eventId={eventId} />
+      <QuestionText question={question} threadId={threadId} eventId={eventId} batch={batch} />
       {options.length > 0 && (
         <LiveOptions toolUseId={toolUseId} options={options} unsent={unsentPick} onActivate={option_id => void onPick({ kind: 'Selected', option_id })} />
       )}
@@ -442,6 +462,7 @@ export function AnsweredBody({
   toolUseId,
   question,
   options,
+  batch,
   multiSelect,
   resolved,
   mark = 'mark',
@@ -451,6 +472,7 @@ export function AnsweredBody({
   toolUseId: string;
   question: string;
   options: QuestionBodyProps['options'];
+  batch?: QuestionBatch;
   multiSelect: boolean | undefined;
   resolved: ResolvedAnswer;
   mark?: PickMark;
@@ -463,7 +485,7 @@ export function AnsweredBody({
     resolved.kind === 'FreeText' || resolved.kind === 'MultiSelected' ? resolved.image_hashes ?? [] : [];
   return (
     <div class="question-body question-body-answered protected-surface" data-tool-use-id={toolUseId}>
-      <QuestionText question={question} threadId={threadId} eventId={eventId} />
+      <QuestionText question={question} threadId={threadId} eventId={eventId} batch={batch} />
       {options.length > 0 && (
         <div class="question-options">
           {options.map(opt => {
@@ -503,6 +525,7 @@ export function TerminatedQuestionBody({
   eventId,
   question,
   options,
+  batch,
   multiSelect,
   typedAnswer,
 }: {
@@ -510,12 +533,13 @@ export function TerminatedQuestionBody({
   eventId?: string;
   question: string;
   options: QuestionBodyProps['options'];
+  batch?: QuestionBatch;
   multiSelect: boolean | undefined;
   typedAnswer?: TypedAnswer;
 }) {
   return (
     <div class="question-body question-body-terminated protected-surface">
-      <QuestionText question={question} threadId={threadId} eventId={eventId} />
+      <QuestionText question={question} threadId={threadId} eventId={eventId} batch={batch} />
       {options.length > 0 && (
         <div class="question-options">
           {options.map(opt => (

@@ -377,7 +377,7 @@ async fn a_quiet_pick_stops_the_turn_and_wakes_nothing() {
                     "multiSelect": false,
                     "options": [
                         {"label": "Draft it"},
-                        {"label": "[quiet] Leave it as posted"}
+                        {"label": "[quiet: Left as posted.] Leave it as posted"}
                     ]
                 }]
             }))

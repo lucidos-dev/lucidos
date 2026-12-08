@@ -37,6 +37,15 @@ impl MainCheckSetting {
         }
     }
 
+    /// INVARIANT: A machine-made workspace never checks main or opens a repair thread,
+    /// whatever it stores. Every reader of the main-check setting goes here.
+    pub fn effective(machine_made: bool, stored: Option<&str>, available: bool) -> Self {
+        if machine_made {
+            return Self::AnotherHost;
+        }
+        Self::resolve(stored, available)
+    }
+
     pub fn idle_reason(self) -> Option<&'static str> {
         match self {
             Self::Here => None,

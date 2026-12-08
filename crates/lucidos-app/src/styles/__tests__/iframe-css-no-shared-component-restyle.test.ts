@@ -19,9 +19,9 @@ const SHARED_FILES = [
 ];
 
 const IFRAME_ONLY_FILES = [
-  resolve(REPO_ROOT, 'crates/lucidos-agents-api/src/api/sdk_iframe.css'),
-  resolve(REPO_ROOT, 'crates/lucidos-agents-api/src/api/sdk_iframe_shapes.css'),
-  resolve(REPO_ROOT, 'crates/lucidos-agents-api/src/api/sdk_iframe_control_theme_parts.css'),
+  resolve(REPO_ROOT, 'crates/lucidos-api/src/api/sdk_iframe.css'),
+  resolve(REPO_ROOT, 'crates/lucidos-api/src/api/sdk_iframe_shapes.css'),
+  resolve(REPO_ROOT, 'crates/lucidos-api/src/api/sdk_iframe_control_theme_parts.css'),
 ];
 
 const read = (path: string): string => readFileSync(path, 'utf8');

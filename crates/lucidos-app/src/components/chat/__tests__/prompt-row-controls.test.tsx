@@ -14,12 +14,10 @@ interface AnyVNode extends VNode<{ children?: ComponentChildren; [k: string]: un
 
 const spec = (key: string): HeaderActionSpec => ({ key, label: key, icon: () => null });
 
-const members = (codingAgent: boolean, hasText = true) => composerRowMembers({
+const members = (codingAgent: boolean) => composerRowMembers({
   codingAgentMenu: codingAgent ? codingAgentMenuAction('claude-code') : null,
   attachImage: spec('attach-image'),
   readouts: [spec('todo-indicator'), spec('waiting')],
-  wipPreview: spec('wip'),
-  clearDraft: hasText ? spec('prompt-clear') : null,
   toggles: [spec('call-toggle'), spec('side-question')],
   situational: [spec('thread-diff'), spec('standing-apply')],
   rung: spec(RUNG_FOLD_KEY),
@@ -36,7 +34,7 @@ describe('the composer row order', () => {
   it('runs from the toggles to the model picker, as arranged', () => {
     expect(order(true)).toEqual([
       'call-toggle', 'side-question', CODING_AGENT_MENU_FOLD_KEY,
-      'attach-image', 'todo-indicator', 'waiting', 'wip', 'prompt-clear',
+      'attach-image', 'todo-indicator', 'waiting',
       'thread-diff', 'standing-apply', RUNG_FOLD_KEY,
     ]);
   });
@@ -45,7 +43,7 @@ describe('the composer row order', () => {
     expect(foldOrder(true)).toEqual([
       'todo-indicator', 'waiting',
       'call-toggle', 'side-question', CODING_AGENT_MENU_FOLD_KEY,
-      'attach-image', 'wip', 'prompt-clear',
+      'attach-image',
       'thread-diff', 'standing-apply', RUNG_FOLD_KEY,
     ]);
   });
@@ -72,17 +70,6 @@ describe('the composer row order', () => {
     expect(keys.indexOf('attach-image')).toBeLessThan(keys.indexOf(RUNG_FOLD_KEY));
   });
 
-  it('keeps the other icons in their slots when clear draft appears or disappears', () => {
-    for (const codingAgent of [false, true]) {
-      const empty = members(codingAgent, false);
-      const typed = members(codingAgent, true);
-      expect(typed.row.map((a) => a.key)).toEqual([
-        ...empty.row.map((a) => a.key), 'prompt-clear',
-      ]);
-      expect(typed.cluster.map((a) => a.key)).toEqual(empty.cluster.map((a) => a.key));
-    }
-  });
-
   it('renders the situational members and the model picker in the right-hand cluster', () => {
     expect(members(true).cluster.map((a) => a.key)).toEqual(['thread-diff', 'standing-apply', RUNG_FOLD_KEY]);
   });
@@ -100,27 +87,6 @@ describe('the composer row order', () => {
     expect(codingAgentMenuAction('claude-code')).not.toBeNull();
     expect(codingAgentMenuAction('codex')).not.toBeNull();
     expect(codingAgentMenuAction('pi')).not.toBeNull();
-  });
-});
-
-describe('the Diff and apply merge point', () => {
-  it('is the leading toggle while one stands', () => {
-    expect(members(true).mergeAt).toBe('call-toggle');
-  });
-
-  it('falls to the next member when the row has no toggles', () => {
-    const at = (codingAgent: boolean) => composerRowMembers({
-      codingAgentMenu: codingAgent ? codingAgentMenuAction('claude-code') : null,
-      attachImage: spec('attach-image'),
-      readouts: [spec('todo-indicator')],
-      wipPreview: null,
-      clearDraft: null,
-      toggles: [],
-      situational: [spec('thread-diff'), spec('standing-apply')],
-      rung: spec(RUNG_FOLD_KEY),
-    }).mergeAt;
-    expect(at(true)).toBe(CODING_AGENT_MENU_FOLD_KEY);
-    expect(at(false)).toBe('attach-image');
   });
 });
 

@@ -72,3 +72,22 @@ pub fn switch_abort_unsuperseded_sql(id_expr: &str, seq_expr: &str) -> String {
         id = id_expr,
     )
 }
+
+pub fn switch_abort_candidates_cte_sql(thread_filter: &str) -> String {
+    // INVARIANT: Filter threads and the fingerprint before probing their history or the restore floor.
+    format!(
+        "WITH filtered_switch_aborts AS MATERIALIZED (
+             SELECT t.thread_id, e.aggregate_id, e.sequence, e.payload
+             FROM events e
+             JOIN thread_summaries t ON t.thread_id = e.aggregate_id::uuid
+             WHERE e.aggregate = 'thread'
+               AND ({thread_filter})
+               AND {SWITCH_TEARDOWN_ABORT_SQL}
+         ), switch_abort_candidates AS (
+             SELECT e.*
+             FROM filtered_switch_aborts e
+             WHERE {unsuperseded}
+         )",
+        unsuperseded = switch_abort_unsuperseded_sql("e.aggregate_id", "e.sequence"),
+    )
+}

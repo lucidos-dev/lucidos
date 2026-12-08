@@ -415,16 +415,50 @@ struct SignalledEngine {
     pid: i32,
 }
 
+fn discover_workspaces(app_data: &Path) -> Vec<(String, PathBuf)> {
+    #[derive(serde::Deserialize)]
+    struct WorkspaceLocation {
+        id: String,
+        dir: PathBuf,
+    }
+
+    #[derive(serde::Deserialize, Default)]
+    struct WorkspaceLocations {
+        #[serde(default)]
+        workspaces: Vec<WorkspaceLocation>,
+    }
+
+    let registry = std::fs::read_to_string(app_data.join("config/workspaces.json"))
+        .ok()
+        .and_then(|data| serde_json::from_str::<WorkspaceLocations>(&data).ok())
+        .unwrap_or_default();
+    let registered = registry
+        .workspaces
+        .into_iter()
+        .map(|ws| (ws.id, app_data.join(ws.dir)));
+    let on_disk = std::fs::read_dir(app_data.join("workspaces"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let id = entry.file_name().into_string().ok()?;
+            path.is_dir().then_some((id, path))
+        });
+    let mut seen = std::collections::HashSet::new();
+    registered
+        .chain(on_disk)
+        .filter(|(_, path)| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())))
+        .collect()
+}
+
 fn stop_workspace_engines(app_data: &Path) -> Vec<SignalledEngine> {
-    let workspaces = app_data.join("workspaces");
-    let Ok(entries) = std::fs::read_dir(&workspaces) else {
-        return Vec::new();
-    };
     let mut stopped = Vec::new();
-    for entry in entries.flatten() {
-        let waiting = lucidos_owner_lock::engine::waiting_pid(&entry.path())
-            .and_then(|pid| i32::try_from(pid).ok());
-        for pid in read_engine_pid(&entry.path()).into_iter().chain(waiting) {
+    for (id, dir) in discover_workspaces(app_data) {
+        let waiting =
+            lucidos_owner_lock::engine::waiting_pid(&dir).and_then(|pid| i32::try_from(pid).ok());
+        let primary = read_engine_pid(&dir).filter(|pid| Some(*pid) != waiting);
+        for pid in waiting.into_iter().chain(primary) {
             // SAFETY: signal 0 checks for the process's existence without
             // delivering anything. Both reads have already refused the pids
             // that would broadcast.
@@ -434,12 +468,10 @@ fn stop_workspace_engines(app_data: &Path) -> Vec<SignalledEngine> {
                 unsafe {
                     libc::kill(pid, libc::SIGUSR1);
                 }
-                if let Some(id) = entry.file_name().to_str() {
-                    stopped.push(SignalledEngine {
-                        id: id.to_string(),
-                        pid,
-                    });
-                }
+                stopped.push(SignalledEngine {
+                    id: id.clone(),
+                    pid,
+                });
             }
         }
     }
@@ -593,18 +625,12 @@ fn engine_pid_is_live(workspace_dir: &Path) -> bool {
 
 fn restart_intent_targets(app_data: &Path) -> Vec<RestartIntentTarget> {
     let devices = crate::device_id_store::device_ids_by_workspace(app_data);
-    let Ok(entries) = std::fs::read_dir(app_data.join("workspaces")) else {
-        return Vec::new();
-    };
     let mut targets = Vec::new();
-    for entry in entries.flatten() {
-        let Some(slug) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if !engine_pid_is_live(&entry.path()) {
+    for (slug, dir) in discover_workspaces(app_data) {
+        if !engine_pid_is_live(&dir) {
             continue;
         }
-        let ports = std::fs::read_to_string(entry.path().join(".lucidos/ports")).ok();
+        let ports = std::fs::read_to_string(dir.join(".lucidos/ports")).ok();
         let device_id = devices.get(&slug).map(String::as_str);
         match restart_intent_target(&slug, ports.as_deref(), device_id) {
             Ok(target) => targets.push(target),
@@ -814,6 +840,10 @@ fn first_navigation(url: &str, port: u16, handoff_done: bool) -> String {
     }
 }
 
+fn should_dismiss_main_at_launch(plan: &LaunchPlan, handoff_done: bool) -> bool {
+    plan.dismiss_main && handoff_done
+}
+
 pub(crate) fn handoff_capability(origin: &str) -> tauri::ipc::CapabilityBuilder {
     tauri::ipc::CapabilityBuilder::new("outbox-handoff")
         .local(false)
@@ -944,10 +974,14 @@ pub fn launch(app: &AppHandle, nudge_rx: std::sync::mpsc::Receiver<()>) {
         }
         announce_install_conflict(&handle, &app_data, port);
         if !plan.extra.is_empty() {
+            let dismiss_main = should_dismiss_main_at_launch(&plan, handoff_done);
             let extra = plan.extra;
             let windows = handle.clone();
             if let Err(e) = handle.run_on_main_thread(move || {
                 crate::app_window::restore_extra_windows(&windows, &extra);
+                if dismiss_main {
+                    crate::app_window::dismiss_unwanted_main(&windows);
+                }
             }) {
                 eprintln!("[desktop] could not restore the other windows: {e}");
             }
@@ -1023,6 +1057,7 @@ fn planned_window(origin: &str, window: crate::window_session::RestoredWindow) -
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LaunchPlan {
     pub main: String,
+    pub dismiss_main: bool,
     pub extra: Vec<PlannedWindow>,
 }
 
@@ -1042,7 +1077,7 @@ pub(crate) fn launch_plan(
         .filter(|(index, _)| Some(*index) != skipped)
         .collect();
 
-    let main = match tap {
+    let (main, dismiss_main) = match tap {
         Some(url) => {
             if let Some((0, window)) = wanted
                 .first_mut()
@@ -1050,19 +1085,23 @@ pub(crate) fn launch_plan(
             {
                 window.frame = None;
             }
-            url
+            (url, false)
         }
         None if wanted
             .first()
             .is_some_and(|(_, window)| window.main_may_take()) =>
         {
             let (_, window) = wanted.remove(0);
-            crate::window_target::workspace_url(origin, &window.workspace)
+            (
+                crate::window_target::workspace_url(origin, &window.workspace),
+                false,
+            )
         }
-        None => crate::window_target::picker_url(origin),
+        None => (crate::window_target::picker_url(origin), !wanted.is_empty()),
     };
     LaunchPlan {
         main,
+        dismiss_main,
         extra: wanted
             .into_iter()
             .map(|(_, window)| planned_window(origin, window))
@@ -1086,6 +1125,7 @@ pub(crate) struct ReopenPlan {
     pub navigate_main: Option<PlannedWindow>,
     pub build: Vec<PlannedWindow>,
     pub front: Option<String>,
+    pub dismiss_main: bool,
 }
 
 pub(crate) fn retained_picker<'a>(live: &'a [LiveWindow], origin: &str) -> Option<&'a str> {
@@ -1110,12 +1150,6 @@ pub(crate) fn reopen_plan(
         crate::app_window::window_order_key(&a.label)
             .cmp(&crate::app_window::window_order_key(&b.label))
     });
-
-    let show: Vec<String> = ordered
-        .iter()
-        .filter(|w| !w.visible && !w.dismissed)
-        .map(|w| w.label.clone())
-        .collect();
 
     let main = ordered
         .iter()
@@ -1157,15 +1191,30 @@ pub(crate) fn reopen_plan(
             frame: window.frame,
         });
 
+    let dismiss_main = adrift
+        && !booting
+        && main.is_some_and(|w| !w.visible)
+        && navigate_main.is_none()
+        && !owed.is_empty();
+    let is_dismissed = |w: &LiveWindow| {
+        w.dismissed || (dismiss_main && w.label == crate::app_window::MAIN_WINDOW_LABEL)
+    };
+
+    let show: Vec<String> = ordered
+        .iter()
+        .filter(|w| !w.visible && !is_dismissed(w))
+        .map(|w| w.label.clone())
+        .collect();
+
     ReopenPlan {
         front: main
-            .filter(|w| !w.dismissed)
+            .filter(|w| !is_dismissed(w))
             .map(|w| w.label.clone())
             .or_else(|| show.first().cloned())
             .or_else(|| {
                 ordered
                     .iter()
-                    .find(|w| !w.dismissed)
+                    .find(|w| !is_dismissed(w))
                     .map(|w| w.label.clone())
             }),
         show,
@@ -1174,6 +1223,7 @@ pub(crate) fn reopen_plan(
             .into_iter()
             .map(|window| planned_window(origin, window))
             .collect(),
+        dismiss_main,
     }
 }
 
@@ -2152,6 +2202,21 @@ pub fn uninstall(app_data: &Path, delete_data: bool) -> Result<(), String> {
     }
     eprintln!("[service] uninstall: the stack is stopped; deleting");
 
+    if delete_data {
+        let resources = resource_dir_from_exe().map_err(|e| format!("resolve resources: {e}"))?;
+        let output = Command::new(resources.join(GATEWAY_RESOURCE_NAME))
+            .arg("--purge-install-data")
+            .arg(app_data)
+            .output()
+            .map_err(|e| format!("could not start the data purge: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "data purge failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+
     for resolved in [service_plist_path(), login_plist_path()] {
         match resolved {
             Ok(plist) => match delete_path(&plist) {
@@ -2174,7 +2239,7 @@ pub fn uninstall(app_data: &Path, delete_data: bool) -> Result<(), String> {
     let mut data_ok = true;
     match std::env::var_os("HOME") {
         Some(home) => {
-            for path in support_data_paths(Path::new(&home), app_data, delete_data) {
+            for path in support_data_paths(Path::new(&home), delete_data) {
                 match delete_path(&path) {
                     Ok(()) => eprintln!("[service] uninstall: removed {}", path.display()),
                     Err(e) => {
@@ -2252,11 +2317,10 @@ pub fn uninstall(_app_data: &Path, _delete_data: bool) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn support_data_paths(home: &Path, app_data: &Path, delete_data: bool) -> Vec<PathBuf> {
+fn support_data_paths(home: &Path, delete_data: bool) -> Vec<PathBuf> {
     let library = home.join("Library");
     let mut paths = Vec::new();
     if delete_data {
-        paths.push(app_data.to_path_buf());
         paths.push(library.join("WebKit").join(BUNDLE_IDENTIFIER));
         paths.push(library.join("WebKit").join("lucidos-app"));
         paths.push(library.join("HTTPStorages").join(BUNDLE_IDENTIFIER));
@@ -2673,6 +2737,7 @@ mod tests {
     fn an_empty_session_keeps_main_on_the_picker_without_auto_opening() {
         let plan = launch_plan(None, &[], ORIGIN);
         assert_eq!(plan.main, "http://localhost:3210/~/?pick");
+        assert!(!plan.dismiss_main);
         assert!(plan.extra.is_empty());
     }
 
@@ -2873,8 +2938,61 @@ mod tests {
     fn main_never_takes_a_labelled_window_at_launch() {
         let plan = launch_plan(None, &[labelled(WINDOW_A, "dev", None)], ORIGIN);
         assert_eq!(plan.main, "http://localhost:3210/~/?pick");
+        assert!(plan.dismiss_main);
         assert_eq!(plan.extra.len(), 1);
         assert_eq!(plan.extra[0].label.as_deref(), Some(WINDOW_A));
+    }
+
+    #[test]
+    fn a_session_with_only_labelled_windows_dismisses_main_at_launch() {
+        let plan = launch_plan(
+            None,
+            &[
+                labelled(WINDOW_A, "dev", None),
+                labelled(WINDOW_B, "other", None),
+            ],
+            ORIGIN,
+        );
+        assert_eq!(plan.main, "http://localhost:3210/~/?pick");
+        assert!(plan.dismiss_main);
+        assert_eq!(plan.extra.len(), 2);
+        assert_eq!(plan.extra[0].label.as_deref(), Some(WINDOW_A));
+        assert_eq!(plan.extra[1].label.as_deref(), Some(WINDOW_B));
+    }
+
+    #[test]
+    fn a_tap_keeps_main_visible_even_when_session_has_only_labelled_windows() {
+        let plan = launch_plan(
+            Some("http://localhost:3210/tapped/".to_string()),
+            &[labelled(WINDOW_A, "dev", None)],
+            ORIGIN,
+        );
+        assert_eq!(plan.main, "http://localhost:3210/tapped/");
+        assert!(!plan.dismiss_main);
+        assert_eq!(plan.extra.len(), 1);
+    }
+
+    #[test]
+    fn a_session_with_main_keeps_main_visible_at_launch() {
+        let plan = launch_plan(
+            None,
+            &[
+                labelled("main", "dev", None),
+                labelled(WINDOW_A, "other", None),
+            ],
+            ORIGIN,
+        );
+        assert_eq!(plan.main, "http://localhost:3210/dev/");
+        assert!(!plan.dismiss_main);
+        assert_eq!(plan.extra.len(), 1);
+    }
+
+    #[test]
+    fn launch_spares_main_while_outbox_handoff_is_pending() {
+        let plan = launch_plan(None, &[labelled(WINDOW_A, "dev", None)], ORIGIN);
+        assert!(plan.dismiss_main);
+        assert!(!should_dismiss_main_at_launch(&plan, false));
+        assert!(should_dismiss_main_at_launch(&plan, true));
     }
 
     fn live(label: &str, url: &str, visible: bool) -> LiveWindow {
@@ -3139,8 +3257,38 @@ mod tests {
             ORIGIN,
         );
         assert_eq!(plan.navigate_main, None);
+        assert!(!plan.dismiss_main);
         assert_eq!(plan.build.len(), 1);
         assert_eq!(plan.build[0].label.as_deref(), Some(WINDOW_A));
+    }
+
+    #[test]
+    fn a_hidden_adrift_main_is_dismissed_when_reopen_rebuilds_labelled_windows() {
+        let plan = reopen_plan(
+            &[live("main", "http://localhost:3210/~/?pick", false)],
+            &labelled_session(&[(WINDOW_A, "dev"), (WINDOW_B, "other")]),
+            ORIGIN,
+        );
+        assert_eq!(plan.navigate_main, None);
+        assert!(plan.dismiss_main);
+        assert!(plan.show.is_empty());
+        assert_eq!(plan.front, None);
+        assert_eq!(plan.build.len(), 2);
+        assert_eq!(plan.build[0].label.as_deref(), Some(WINDOW_A));
+        assert_eq!(plan.build[1].label.as_deref(), Some(WINDOW_B));
+    }
+
+    #[test]
+    fn a_hidden_adrift_main_is_shown_when_reopen_has_nothing_to_rebuild() {
+        let plan = reopen_plan(
+            &[live("main", "http://localhost:3210/~/?pick", false)],
+            &crate::window_session::WindowSession::default(),
+            ORIGIN,
+        );
+        assert!(!plan.dismiss_main);
+        assert_eq!(plan.show, vec!["main"]);
+        assert_eq!(plan.front.as_deref(), Some("main"));
+        assert!(plan.build.is_empty());
     }
 
     #[test]
@@ -3935,12 +4083,10 @@ mod tests {
     #[test]
     fn support_data_paths_full_wipe_targets_the_bundled_install_only() {
         let home = Path::new("/fake/home");
-        let app_data = Path::new("/fake/home/Library/Application Support/com.lucidos.app");
-        let paths = support_data_paths(home, app_data, true);
+        let paths = support_data_paths(home, true);
         assert_eq!(
             paths,
             vec![
-                PathBuf::from("/fake/home/Library/Application Support/com.lucidos.app"),
                 PathBuf::from("/fake/home/Library/WebKit/com.lucidos.app"),
                 PathBuf::from("/fake/home/Library/WebKit/lucidos-app"),
                 PathBuf::from("/fake/home/Library/HTTPStorages/com.lucidos.app"),
@@ -3964,11 +4110,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn support_data_paths_keep_data_preserves_the_app_support_dir() {
+    fn support_data_paths_keep_data_preserves_webview_storage() {
         let home = Path::new("/fake/home");
-        let app_data = Path::new("/fake/home/Library/Application Support/com.lucidos.app");
-        let paths = support_data_paths(home, app_data, false);
-        assert!(!paths.contains(&app_data.to_path_buf()));
+        let paths = support_data_paths(home, false);
         for p in &paths {
             let s = p.to_string_lossy();
             assert!(!s.contains("/WebKit/"), "{s}");
@@ -4388,6 +4532,88 @@ mod tests {
             std::fs::create_dir_all(&dir).expect("create the config dir");
             std::fs::write(dir.join("device-ids.json"), json).expect("write the device map");
         }
+
+        fn write_registry(&self, json: &str) {
+            let dir = self.path().join("config");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("workspaces.json"), json).unwrap();
+        }
+    }
+
+    #[test]
+    fn registered_relative_path_takes_precedence_over_its_directory_name() {
+        let tmp = TempAppData::new();
+        let dir = tmp.path().join("workspaces/workspace-directory");
+        let fallback = tmp.path().join("workspaces/unregistered");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+        tmp.write_registry(
+            r#"{"workspaces":[{"id":"registered","dir":"workspaces/workspace-directory"}]}"#,
+        );
+        assert_eq!(
+            discover_workspaces(tmp.path()),
+            vec![
+                ("registered".into(), dir),
+                ("unregistered".into(), fallback)
+            ],
+        );
+    }
+
+    #[test]
+    fn missing_or_corrupt_registry_keeps_default_workspace_discovery() {
+        let tmp = TempAppData::new();
+        let dir = tmp.path().join("workspaces/default");
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected = vec![("default".into(), dir)];
+        assert_eq!(discover_workspaces(tmp.path()), expected);
+        tmp.write_registry("{");
+        assert_eq!(discover_workspaces(tmp.path()), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_workspace_receives_restart_intent_and_stop_once() {
+        let tmp = TempAppData::new();
+        let custom = tempfile::tempdir().unwrap();
+        let mut child = spawn_stand_in_engine();
+        let owner = tmp.own_as_engine("old-directory", child.id());
+        tmp.write_ports("old-directory", PACKAGED_PORTS);
+        let ws = custom.path().join("custom-directory");
+        std::fs::rename(tmp.path().join("workspaces/old-directory"), &ws).unwrap();
+        let waiting = lucidos_owner_lock::OwnerLock::acquire(
+            &lucidos_owner_lock::engine::successor_lock_path(&ws),
+        )
+        .unwrap();
+        std::fs::write(
+            lucidos_owner_lock::engine::successor_pid_path(&ws),
+            child.id().to_string(),
+        )
+        .unwrap();
+        tmp.write_registry(
+            &serde_json::json!({"workspaces": [{"id": "custom-ws", "dir": ws}]}).to_string(),
+        );
+        tmp.write_device_ids(r#"{"custom-ws":"device-7"}"#);
+
+        let targets = restart_intent_targets(tmp.path());
+        let stopped = stop_workspace_engines(tmp.path());
+        let _ = child.kill();
+        let _ = child.wait();
+        drop((owner, waiting));
+
+        assert_eq!(
+            targets,
+            vec![RestartIntentTarget {
+                slug: "custom-ws".to_string(),
+                ..target(49213, "device-7")
+            }],
+        );
+        assert_eq!(
+            stopped,
+            vec![SignalledEngine {
+                id: "custom-ws".to_string(),
+                pid: child.id() as i32
+            }],
+        );
     }
 
     #[test]

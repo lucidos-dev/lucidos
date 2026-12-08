@@ -39,9 +39,9 @@ export function installRow(install?: InstallRecord, sk = false, contended = fals
   return (
     <div class="list-row">
       <div class="list-row-info">
-        <SkText class="list-row-name" w="55%">
+        <SkText class="list-row-name install-row-name" as="div" w="55%">
           <span class="title">{install?.name}</span>
-          {install?.running_here && <span class="install-live"> serving this workspace</span>}
+          {install?.running_here && <span class="install-live">Serving this workspace</span>}
         </SkText>
         <SkText class="list-row-details" as="div" w="40%">
           <span class="list-row-type">

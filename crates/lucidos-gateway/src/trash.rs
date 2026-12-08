@@ -214,6 +214,15 @@ pub struct Recovery {
     pub abandoned_staging: Vec<String>,
     folder: (u64, u64),
     snapshots: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) destination: Option<RecoveryDestination>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RecoveryDestination {
+    pub(crate) source: PathBuf,
+    pub(crate) target: PathBuf,
+    pub(crate) provisioning: crate::workspace_storage::Provisioning,
 }
 
 pub(crate) fn rename_exclusive(source: &Path, target: &Path) -> Result<(), BoxError> {
@@ -238,12 +247,23 @@ pub(crate) fn rename_exclusive(source: &Path, target: &Path) -> Result<(), BoxEr
     Ok(())
 }
 
-fn preflight_folder_move(source: &Path, trash: &Path) -> Result<(), BoxError> {
+pub(crate) fn require_same_mount(source: &Path, destination_parent: &Path) -> Result<(), BoxError> {
     let parent = source.parent().ok_or("workspace has no parent")?;
     let mount = cleanup_mount_identity(source)?;
-    if mount != cleanup_mount_identity(parent)? || mount != cleanup_mount_identity(trash)? {
-        return Err("Workspace cleanup cannot move a mounted volume or cross filesystems; no resources changed".into());
+    if mount != cleanup_mount_identity(parent)?
+        || mount != cleanup_mount_identity(destination_parent)?
+    {
+        return Err(
+            "Cannot move a mounted workspace or move it across filesystems; no resources changed"
+                .into(),
+        );
     }
+    Ok(())
+}
+
+fn preflight_folder_move(source: &Path, trash: &Path) -> Result<(), BoxError> {
+    require_same_mount(source, trash)?;
+    let parent = source.parent().ok_or("workspace has no parent")?;
     let probe = tempfile::Builder::new()
         .prefix(".lucidos-move-probe-")
         .tempdir_in(parent)?;
@@ -288,7 +308,7 @@ fn mount_identity_from_fdinfo(info: &str) -> Result<u64, BoxError> {
     Ok(id)
 }
 
-fn folder_identity(path: &Path) -> Result<(u64, u64), BoxError> {
+pub(crate) fn folder_identity(path: &Path) -> Result<(u64, u64), BoxError> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_dir() {
@@ -438,6 +458,14 @@ impl Entry {
     }
 
     pub fn begin_recovery(&mut self, root: &Path) -> Result<(), BoxError> {
+        self.begin_recovery_at(root, None)
+    }
+
+    pub(crate) fn begin_recovery_at(
+        &mut self,
+        root: &Path,
+        destination: Option<RecoveryDestination>,
+    ) -> Result<(), BoxError> {
         if !self.source_repositories.is_empty() {
             let output = cleanup_git_command()?
                 .arg("--version")
@@ -473,10 +501,18 @@ impl Entry {
         let mut token = [0u8; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
         let token = token.iter().map(|b| format!("{b:02x}")).collect();
+        let folder = folder_identity(&root.join("workspace"))?;
+        if self
+            .source_identity
+            .is_some_and(|identity| folder != identity)
+        {
+            return Err("Trash source directory changed".into());
+        }
         self.recovery = Some(Recovery {
             operation: token,
             abandoned_staging: Vec::new(),
-            folder: folder_identity(&root.join("workspace"))?,
+            folder,
+            destination,
             snapshots: if root.join("snapshots").try_exists()? {
                 Some(folder_identity(&root.join("snapshots"))?)
             } else {
@@ -510,22 +546,93 @@ impl Entry {
     pub fn recover_folder(&self, root: &Path) -> Result<(), BoxError> {
         let recovery = self.recovery.as_ref().ok_or("missing recovery identity")?;
         let source = root.join("workspace");
+        let target = self.recovery_folder();
         if source.try_exists()? {
             if folder_identity(&source)? != recovery.folder {
                 return Err("Trash folder identity changed".into());
             }
-            rename_exclusive(&source, &self.original_dir)?;
-        } else if folder_identity(&self.original_dir)? != recovery.folder {
+            rename_exclusive(&source, target)?;
+        } else if folder_identity(target)? != recovery.folder {
             return Err("workspace destination is occupied".into());
         }
         std::fs::File::open(root)?.sync_all()?;
-        std::fs::File::open(
-            self.original_dir
+        std::fs::File::open(target.parent().ok_or("workspace parent missing")?)?.sync_all()?;
+        self.restore_worktrees(root)?;
+        if let Some(destination) = &recovery.destination {
+            crate::workspace_git_links::repair(&self.original_dir, &destination.source, target)?;
+            crate::server::workspace_relocation::record_move(
+                target,
+                &self.original_dir,
+                &destination.source,
+                recovery.folder,
+                &[],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The database proof comes after the recovery token is written. A native
+    /// blocker may select the original path only before folder publication.
+    pub(crate) fn retain_original_recovery(&mut self, root: &Path) -> Result<(), BoxError> {
+        let staged = root.join("workspace");
+        if self.phase != Phase::Restoring || self.recovery_location(root)? != staged {
+            return Err("published Trash relocation still needs Claude Code verification".into());
+        }
+        let recovery = self.recovery.as_mut().ok_or("missing recovery identity")?;
+        let destination = recovery
+            .destination
+            .as_ref()
+            .ok_or("missing relocation target")?;
+        let original_parent = self
+            .original_dir
+            .parent()
+            .ok_or("missing original parent")?;
+        if original_parent.canonicalize()?.as_path()
+            != destination
+                .source
                 .parent()
-                .ok_or("workspace parent missing")?,
-        )?
-        .sync_all()?;
-        self.restore_worktrees(root)
+                .ok_or("missing verified source parent")?
+            || self.original_dir.file_name() != destination.source.file_name()
+        {
+            return Err("original Trash workspace path changed during database restore".into());
+        }
+        for path in [&self.original_dir, &destination.target] {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("Trash recovery destination is occupied or unverifiable".into()),
+            }
+        }
+        recovery.destination = None;
+        self.save(root)
+    }
+
+    pub(crate) fn recovery_destination(&self) -> Option<&RecoveryDestination> {
+        self.recovery.as_ref()?.destination.as_ref()
+    }
+
+    fn recovery_folder(&self) -> &Path {
+        self.recovery_destination()
+            .map_or(&self.original_dir, |destination| &destination.target)
+    }
+
+    pub(crate) fn recovery_location(&self, root: &Path) -> Result<PathBuf, BoxError> {
+        let from = root.join("workspace");
+        let to = self.recovery_folder();
+        let identity = self
+            .recovery
+            .as_ref()
+            .map(|r| r.folder)
+            .or(self.source_identity)
+            .ok_or("Trash folder identity is missing")?;
+        let present = if crate::workspace_storage::physical_directory(&from)?.is_some() {
+            &from
+        } else {
+            to
+        };
+        if folder_identity(present)? != identity {
+            return Err("Trash folder identity changed".into());
+        }
+        Ok(present.to_owned())
     }
 
     pub fn save(&self, root: &Path) -> Result<(), BoxError> {
@@ -729,7 +836,7 @@ impl Entry {
             let repository = if repository.is_absolute() {
                 repository.clone()
             } else {
-                self.original_dir.join(repository)
+                self.recovery_folder().join(repository)
             };
             let directory = backup.join(index.to_string());
             let saved = match std::fs::read_dir(&directory) {
@@ -746,6 +853,9 @@ impl Entry {
                 let staging = tempfile::tempdir()?;
                 let staged = staging.path().join("record");
                 copy_git_record(&record.path(), &staged)?;
+                if let Some(recovery) = self.recovery_destination() {
+                    rebase_saved_gitdir(&staged, &self.original_dir, recovery)?;
+                }
                 let commit = std::fs::read(staged.join("lucidos-recovery-head"))
                     .map_err(|_| "missing saved worktree commit; manual recovery required")?;
                 let oid = commit.strip_suffix(b"\n").unwrap_or(&commit);
@@ -839,6 +949,26 @@ impl Entry {
         }
         Ok(())
     }
+}
+
+fn rebase_saved_gitdir(
+    staged: &Path,
+    original: &Path,
+    recovery: &RecoveryDestination,
+) -> Result<(), BoxError> {
+    use std::os::unix::ffi::OsStrExt;
+    let file = staged.join("gitdir");
+    let raw = std::fs::read(&file)?;
+    let gitdir = Path::new(std::ffi::OsStr::from_bytes(
+        raw.strip_suffix(b"\n").unwrap_or(&raw),
+    ));
+    let suffix = gitdir
+        .strip_prefix(&recovery.source)
+        .or_else(|_| gitdir.strip_prefix(original))?;
+    let path = recovery.target.join(suffix);
+    std::fs::write(&file, [path.as_os_str().as_bytes(), b"\n"].concat())?;
+    std::fs::File::open(file)?.sync_all()?;
+    Ok(())
 }
 
 fn backup_index_objects(record: &Path, destination: &Path) -> Result<(), BoxError> {
@@ -1134,6 +1264,27 @@ struct BlockedIndex {
 }
 
 static BLOCKED_RESOURCES: std::sync::Mutex<Option<BlockedIndex>> = std::sync::Mutex::new(None);
+
+pub(crate) fn require_no_unfinished_workspace_restore(app_data: &Path) -> Result<(), BoxError> {
+    let Some(parent) = crate::workspace_storage::physical_directory(&app_data.join("deleted"))?
+    else {
+        return Ok(());
+    };
+    for item in std::fs::read_dir(&parent)? {
+        let name = item?.file_name();
+        let Some(id) = name.to_str().filter(|name| name.starts_with("workspace-")) else {
+            continue;
+        };
+        if legacy_folder(&parent, id)? {
+            continue;
+        }
+        let (entry, _) = Entry::load(&parent, id)?;
+        if entry.workspace.is_some() && entry.phase == Phase::Restoring {
+            return Err("A workspace restore from Trash is unfinished. Recover it in the gateway before purging this install.".into());
+        }
+    }
+    Ok(())
+}
 
 pub fn blocks(parent: &Path, id: &str) -> Result<bool, BoxError> {
     use std::os::unix::fs::MetadataExt;

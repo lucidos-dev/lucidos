@@ -442,6 +442,14 @@ const TRIGGER_FOLDER_GRANTS_ARG: Arg = Arg {
     loc: ArgIn::Body,
     description: "Absolute folder paths to request on a permission card in this thread.",
 };
+const TRIGGER_WAKE_ON_GRANT_ANSWER_ARG: Arg = Arg {
+    name: "wake_on_grant_answer",
+    ty: ArgType::Bool,
+    enum_values: &[],
+    required: false,
+    loc: ArgIn::Body,
+    description: "Start a new turn when the owner answers the grant card. Default false.",
+};
 const TRIGGER_REVOKE_PROGRAM_GRANTS_ARG: Arg = Arg {
     name: "revoke_program_grants",
     ty: ArgType::Json,
@@ -538,6 +546,7 @@ pub const TRIGGER_CREATE_LLM_SCHEMA: &str = r#"{
   "group_id": {"anyOf":[{"type":"null"},{"type":"string"}],"description":"Trigger-group id, organizational only. Null for ungrouped."},
   "program_grants": {"type":"array","items":{"type":"string"},"description":"Programs to ask the owner for, on one card."},
   "folder_grants": {"type":"array","items":{"type":"string"},"description":"Absolute folders to ask the owner for, on one card."},
+  "wake_on_grant_answer": {"type":"boolean","description":"Start a new turn on the owner's grant card answer. Default false."},
   "mcp_servers": {"anyOf":[{"type":"null"},{"type":"array","items":{"type":"string"}}],"description":"MCP server ids its fires call; any other is refused."},
   "continue_key": {"anyOf":[{"type":"null"},{"type":"array","items":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]}}],"description":"Intent triggers: payload paths naming one thread; a part may list alternatives. A fire with the same values continues its open thread. Null clears."},
   "actor": {"anyOf":[{"type":"null"},{"type":"string"}],"description":"Intent triggers: payload path of the email of the person behind a fire. The thread credits that operator. Null clears."},
@@ -568,6 +577,7 @@ const TRIGGERS_OPS: &[Operation] = &[
             TRIGGER_MCP_SERVERS_ARG,
             TRIGGER_PROGRAM_GRANTS_ARG,
             TRIGGER_FOLDER_GRANTS_ARG,
+            TRIGGER_WAKE_ON_GRANT_ANSWER_ARG,
             TRIGGER_CONTINUE_KEY_ARG,
             TRIGGER_ACTOR_ARG,
             TRIGGER_SLUG_ARG,
@@ -621,6 +631,7 @@ const TRIGGERS_OPS: &[Operation] = &[
             TRIGGER_MCP_SERVERS_ARG,
             TRIGGER_PROGRAM_GRANTS_ARG,
             TRIGGER_FOLDER_GRANTS_ARG,
+            TRIGGER_WAKE_ON_GRANT_ANSWER_ARG,
             TRIGGER_CONTINUE_KEY_ARG,
             TRIGGER_ACTOR_ARG,
             TRIGGER_SLUG_ARG,
@@ -3385,7 +3396,155 @@ const TERMINAL_DOMAIN: Domain = Domain {
     llm_execution: LlmExecution::Route,
 };
 
+const MAIL_OPS: &[Operation] = &[
+    Operation {
+        action: "folders", summary: "List configured-account folders.", method: Method::Post,
+        path: "/email/mail/folders",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+        ], cli_name: "folders", sdk_name: "folders", mutating: false,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "folder", summary: "Read folder status.", method: Method::Post,
+        path: "/email/mail/folder",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+        ], cli_name: "folder", sdk_name: "folder", mutating: false,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "sync", summary: "List one bounded page of message summaries.", method: Method::Post,
+        path: "/email/mail/sync",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+            Arg { name: "limit", ty: ArgType::Int, enum_values: &[], required: false, loc: ArgIn::Body, description: "Page size, 1..100 (default 20)." },
+            Arg { name: "before_uid", ty: ArgType::Int, enum_values: &[], required: false, loc: ArgIn::Body, description: "Cursor returned by the previous page." },
+            Arg { name: "uid_validity", ty: ArgType::Int, enum_values: &[], required: false, loc: ArgIn::Body, description: "Folder epoch from the previous page." },
+            Arg { name: "search", ty: ArgType::Str, enum_values: &[], required: false, loc: ArgIn::Body, description: "IMAP search criteria; no control characters." },
+        ], cli_name: "sync", sdk_name: "sync", mutating: false,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "find", summary: "Search one folder, with bounded pagination.", method: Method::Post,
+        path: "/email/mail/find",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+            Arg { name: "search", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "IMAP search criteria; no control characters." },
+            Arg { name: "limit", ty: ArgType::Int, enum_values: &[], required: false, loc: ArgIn::Body, description: "Page size, 1..100 (default 20)." },
+            Arg { name: "before_uid", ty: ArgType::Int, enum_values: &[], required: false, loc: ArgIn::Body, description: "Cursor returned by the previous page." },
+            Arg { name: "uid_validity", ty: ArgType::Int, enum_values: &[], required: false, loc: ArgIn::Body, description: "Folder epoch from the previous page." },
+        ], cli_name: "find", sdk_name: "find", mutating: false,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "read", summary: "Read a message without changing flags.", method: Method::Post,
+        path: "/email/mail/read",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+            Arg { name: "message", ty: ArgType::Json, enum_values: &[], required: true, loc: ArgIn::Body, description: "JSON identity: {\"kind\":\"message-id\",\"message_id\":\"...\"} or {\"kind\":\"uid\",\"uid\":42,\"uid_validity\":7}." },
+        ], cli_name: "read", sdk_name: "read", mutating: false,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "unread", summary: "Mark a message unread.", method: Method::Post,
+        path: "/email/mail/unread",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+            Arg { name: "message", ty: ArgType::Json, enum_values: &[], required: true, loc: ArgIn::Body, description: "JSON identity: {\"kind\":\"message-id\",\"message_id\":\"...\"} or {\"kind\":\"uid\",\"uid\":42,\"uid_validity\":7}." },
+        ], cli_name: "unread", sdk_name: "unread", mutating: true,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "seen", summary: "Mark a message read.", method: Method::Post,
+        path: "/email/mail/seen",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+            Arg { name: "message", ty: ArgType::Json, enum_values: &[], required: true, loc: ArgIn::Body, description: "JSON identity: {\"kind\":\"message-id\",\"message_id\":\"...\"} or {\"kind\":\"uid\",\"uid\":42,\"uid_validity\":7}." },
+        ], cli_name: "seen", sdk_name: "seen", mutating: true,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "archive", summary: "Move a message to Archive.", method: Method::Post,
+        path: "/email/mail/archive",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+            Arg { name: "message", ty: ArgType::Json, enum_values: &[], required: true, loc: ArgIn::Body, description: "JSON identity: {\"kind\":\"message-id\",\"message_id\":\"...\"} or {\"kind\":\"uid\",\"uid\":42,\"uid_validity\":7}." },
+            Arg { name: "destination", ty: ArgType::Str, enum_values: &[], required: false, loc: ArgIn::Body, description: "Explicit destination folder when special-use metadata is missing or ambiguous." },
+        ], cli_name: "archive", sdk_name: "archive", mutating: true,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "trash", summary: "Move a message to Trash.", method: Method::Post,
+        path: "/email/mail/trash",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+            Arg { name: "message", ty: ArgType::Json, enum_values: &[], required: true, loc: ArgIn::Body, description: "JSON identity: {\"kind\":\"message-id\",\"message_id\":\"...\"} or {\"kind\":\"uid\",\"uid\":42,\"uid_validity\":7}." },
+            Arg { name: "destination", ty: ArgType::Str, enum_values: &[], required: false, loc: ArgIn::Body, description: "Explicit destination folder when special-use metadata is missing or ambiguous." },
+        ], cli_name: "trash", sdk_name: "trash", mutating: true,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "restore", summary: "Move a message to INBOX.", method: Method::Post,
+        path: "/email/mail/restore",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+            Arg { name: "message", ty: ArgType::Json, enum_values: &[], required: true, loc: ArgIn::Body, description: "JSON identity: {\"kind\":\"message-id\",\"message_id\":\"...\"} or {\"kind\":\"uid\",\"uid\":42,\"uid_validity\":7}." },
+        ], cli_name: "restore", sdk_name: "restore", mutating: true,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "attachment", summary: "Fetch one attachment as base64.", method: Method::Post,
+        path: "/email/mail/attachment",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "folder", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Explicit source folder, as returned by folders." },
+            Arg { name: "message", ty: ArgType::Json, enum_values: &[], required: true, loc: ArgIn::Body, description: "JSON identity: {\"kind\":\"message-id\",\"message_id\":\"...\"} or {\"kind\":\"uid\",\"uid\":42,\"uid_validity\":7}." },
+            Arg { name: "index", ty: ArgType::Int, enum_values: &[], required: true, loc: ArgIn::Body, description: "Zero-based attachment index from read." },
+        ], cli_name: "attachment", sdk_name: "attachment", mutating: false,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+    Operation {
+        action: "send", summary: "Open the existing send confirmation form in the calling thread.", method: Method::Post,
+        path: "/email/mail/send",
+        args: &[
+            Arg { name: "account", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Configured email account name; credentials stay inside the engine." },
+            Arg { name: "to", ty: ArgType::Json, enum_values: &[], required: true, loc: ArgIn::Body, description: "JSON array of recipient addresses." },
+            Arg { name: "subject", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Subject line." },
+            Arg { name: "body", ty: ArgType::Str, enum_values: &[], required: true, loc: ArgIn::Body, description: "Plain text body." },
+            Arg { name: "cc", ty: ArgType::Json, enum_values: &[], required: false, loc: ArgIn::Body, description: "JSON array of CC addresses." },
+            Arg { name: "bcc", ty: ArgType::Json, enum_values: &[], required: false, loc: ArgIn::Body, description: "JSON array of BCC addresses." },
+            Arg { name: "reply_to_message_id", ty: ArgType::Str, enum_values: &[], required: false, loc: ArgIn::Body, description: "Message-ID being replied to." },
+            Arg { name: "attachments", ty: ArgType::Json, enum_values: &[], required: false, loc: ArgIn::Body, description: "JSON array of paths under workspace data/." },
+        ], cli_name: "send", sdk_name: "send", mutating: true,
+        llm_alias: None, llm_schema: None, llm: None, cli: None, sdk: None,
+    },
+];
+
+const MAIL_DOMAIN: Domain = Domain {
+    name: "mail",
+    tool_name: "mail",
+    tool_summary: "Credential-free mailbox operations on configured email accounts.",
+    llm: false,
+    cli: true,
+    sdk: false,
+    operations: MAIL_OPS,
+    llm_aliases: &[],
+    llm_gate: Gate::EmailAccount,
+    llm_execution: LlmExecution::Route,
+};
+
 const DOMAINS: &[Domain] = &[
+    MAIL_DOMAIN,
     Domain {
         name: "notifications",
         tool_name: "notifications",

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { enginePackaged, preferences, RETIRED_SETTINGS_ANCHOR_IDS, settingsLinkView } from '../../store/store';
+import { EMPTY_LANDING_LANE, enginePackaged, landingLane, preferences, RETIRED_SETTINGS_ANCHOR_IDS, settingsLinkView } from '../../store/store';
 import { getSettingsSearchResults, findSettingsEntry, settingsLinkAnchor, settingsSearchEntryIds } from './searchIndex';
 import { SYSTEM_ONE_PROVIDERS } from '../settings/judgmentBackend';
 
@@ -33,6 +33,25 @@ describe('settings search: Thread Queue', () => {
     expect(findSettingsEntry('thread-queue')).toMatchObject({
       subview: 'thread-queue', path: 'Settings → System', label: 'Thread Queue',
     });
+  });
+});
+
+describe('settings search: the lander rows', () => {
+  afterEach(() => {
+    landingLane.value = EMPTY_LANDING_LANE;
+  });
+
+  const ids = (query: string) => getSettingsSearchResults(query, 50).map((r) => r.id);
+
+  it('finds Land changes and Main check where this workspace can land', () => {
+    landingLane.value = { ...EMPTY_LANDING_LANE, lander_eligible: true };
+    expect(ids('land changes')).toContain('coding-agents:landing');
+    expect(ids('main check')).toContain('coding-agents:main-check');
+  });
+
+  it('hides both where the engine says this workspace never lands', () => {
+    expect(ids('land changes')).not.toContain('coding-agents:landing');
+    expect(ids('main check')).not.toContain('coding-agents:main-check');
   });
 });
 

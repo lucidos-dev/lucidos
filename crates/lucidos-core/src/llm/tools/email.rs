@@ -107,7 +107,7 @@ pub(super) fn mailbox_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: tn::READ_EMAILS.to_string(),
-            description: "Fetch recent emails: sender, subject, date and preview. read_email with a UID gets the full body.".to_string(),
+            description: "List summaries with uid_validity and next_before_uid. Preserve the epoch with each UID.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -117,15 +117,17 @@ pub(super) fn mailbox_tools() -> Vec<ToolDefinition> {
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Max emails (default 10, max 50)."
+                        "description": "Page size (default 20, max 100)."
                     },
                     "search": {
                         "type": "string",
                         "description": "IMAP search query (e.g. 'UNSEEN')."
                     },
+                    "uid_validity": { "type": "integer", "description": "Required epoch for pagination." },
+                    "before_uid": { "type": "integer", "description": "next_before_uid from previous page." },
                     "since": {
                         "type": "string",
-                        "description": "Only emails since this date, IMAP format: '25-Feb-2026'."
+                        "description": "IMAP date, e.g. '25-Feb-2026'."
                     },
                     "account": {
                         "type": "string",
@@ -137,10 +139,11 @@ pub(super) fn mailbox_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: tn::READ_EMAIL.to_string(),
-            description: "Read one email in full by its UID, from read_emails results.".to_string(),
+            description: "Read an email without changing flags.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "uid_validity": { "type": "integer", "description": "Epoch from read_emails." },
                     "uid": {
                         "type": "integer",
                         "description": "Email UID from read_emails."
@@ -154,15 +157,16 @@ pub(super) fn mailbox_tools() -> Vec<ToolDefinition> {
                         "description": "Account name (default account if omitted)."
                     }
                 },
-                "required": ["uid"]
+                "required": ["uid", "uid_validity"]
             }),
         },
         ToolDefinition {
             name: tn::SAVE_EMAIL_ATTACHMENT.to_string(),
-            description: "Save an email attachment, landing in artifacts/imported/email/ by default, after read_email has listed them. A PDF is saved as a binary artifact with no text extraction.".to_string(),
+            description: "Save an attachment listed by read_email. PDFs stay binary, without text extraction.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "uid_validity": { "type": "integer", "description": "Epoch from read_email." },
                     "uid": {
                         "type": "integer",
                         "description": "Email UID from read_email."
@@ -184,7 +188,7 @@ pub(super) fn mailbox_tools() -> Vec<ToolDefinition> {
                         "description": "Account name (default account if omitted)."
                     }
                 },
-                "required": ["uid", "attachment_index"]
+                "required": ["uid", "uid_validity", "attachment_index"]
             }),
         },
     ]

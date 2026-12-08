@@ -162,6 +162,8 @@ async function eventsNewerThan(knownId) {
 
 Call backends configured in `data/config/apis.json` through the engine. The engine injects the configured auth header from the credential store. It strips `Cookie`/`Origin`/`Referer`/`Host` from the forwarded request, plus every `x-lucidos-*` header and the two `x-forwarded-*` ones the gateway owns. So **the credential never enters the iframe**, and no Lucidos credential reaches the upstream.
 
+A URL with no `apis.json` entry is reachable through `lucidos.request('/proxy-url?url=' + encodeURIComponent(url), init)`, when a stored credential or connected OAuth account covers it. The engine adds that credential, by the same rules as `lucidos proxy --url` (`lucidos-cli.md`). When two connected accounts on one provider could both send a token, the call answers 400 and lists them: append `'&oauth_provider=' + encodeURIComponent(name)` to choose one.
+
 This is the preferred way for app UIs to call external HTTP APIs. Direct `fetch` from the iframe hits two walls:
 
 - **Mixed content:** apps load over HTTPS, so the browser blocks `fetch('http://localhost:5005/...')`.

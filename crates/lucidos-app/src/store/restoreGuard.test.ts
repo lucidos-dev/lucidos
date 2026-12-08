@@ -57,8 +57,29 @@ describe('readGuardedFocus', () => {
     expect(readGuardedFocus(FOCUS_KEY)).toBeNull();
     expect(readWindowItem(FOCUS_KEY)).toBeNull();
     expect(markerThread()).toBeNull();
+    expect(localStorage.getItem(RESTORE_GUARD_KEY)).toBeNull();
     expect(takeWithheldThread()).toEqual({ threadId: 't1', armedBy: '' });
     expect(takeWithheldThread()).toBeNull();
+  });
+
+  it('clears the shared seed marker when the same window reloads after a crash', () => {
+    writeWindowItem(FOCUS_KEY, 't1');
+    armRestoreGuard('t1');
+    const own = windowId();
+    expect(readGuardedFocus(FOCUS_KEY)).toBeNull();
+    expect(localStorage.getItem(RESTORE_GUARD_KEY)).toBeNull();
+    expect(takeWithheldThread()).toEqual({ threadId: 't1', armedBy: own });
+  });
+
+  it("preserves another window's newer seed marker when the original window reloads", () => {
+    writeWindowItem(FOCUS_KEY, 't1');
+    armRestoreGuard('t1');
+    const own = windowId();
+    localStorage.setItem(RESTORE_GUARD_KEY, 't2 other-window');
+    expect(readGuardedFocus(FOCUS_KEY)).toBeNull();
+    expect(localStorage.getItem(RESTORE_GUARD_KEY)).toBe('t2 other-window');
+    expect(markerThread()).toBeNull();
+    expect(takeWithheldThread()).toEqual({ threadId: 't1', armedBy: own });
   });
 
   it('names the window that armed the marker, so a live one can release it', () => {
@@ -67,6 +88,7 @@ describe('readGuardedFocus', () => {
     const armedBy = windowId();
     becomeAnotherWindow();
     expect(readGuardedFocus(FOCUS_KEY)).toBeNull();
+    expect(localStorage.getItem(RESTORE_GUARD_KEY)).toBe(`t1 ${armedBy}`);
     expect(takeWithheldThread()).toEqual({ threadId: 't1', armedBy });
   });
 

@@ -1,5 +1,5 @@
 import { test, expect, type Page, type Locator } from './fixtures';
-import { navigateToApp, sendMessage, waitForResponse, uniqueMessage, assertHealthy, newThread, openThreadDrawer, showGrouping, showOngoingGroup, waitForVisibleInput, ensureOnThreadPane, clickVisibleElement, clickThreadRow, threadRowFor, isMobileViewport, composerControl, closeComposerFold } from './helpers';
+import { navigateToApp, sendMessage, waitForResponse, uniqueMessage, assertHealthy, newThread, openThreadDrawer, showGrouping, showOngoingGroup, waitForVisibleInput, ensureOnThreadPane, clickVisibleElement, clickThreadRow, threadRowFor, isMobileViewport } from './helpers';
 import { clearAllThreads, psql } from './db-helpers';
 import { KEEPS_THE_SERVICE_WORKER } from './harnessStamp';
 
@@ -41,12 +41,8 @@ async function clickThreadNav(page: Page, ariaLabel: 'Previous thread' | 'Next t
 }
 
 async function clearDraft(page: Page): Promise<void> {
-  await (await composerControl(page, 'button.prompt-clear')).click();
-}
-
-async function expectClearDraftOffered(page: Page): Promise<void> {
-  await expect(await composerControl(page, 'button.prompt-clear')).toBeVisible();
-  await closeComposerFold(page);
+  const input = await waitForVisibleInput(page);
+  await input.fill('');
 }
 
 test.describe('Per-thread drafts', () => {
@@ -321,8 +317,6 @@ test.describe('Per-thread drafts', () => {
     const input = await waitForVisibleInput(page);
     await input.fill('thread follow-up to discard');
 
-    await expectClearDraftOffered(page);
-
     await clearDraft(page);
 
     const cleared = await waitForVisibleInput(page);
@@ -400,7 +394,6 @@ test.describe('Per-thread drafts', () => {
     const reloadedInput = await waitForVisibleInput(page);
     await reloadedInput.focus();
     await expect(reloadedInput).toHaveValue('persists with focus', { timeout: 10_000 });
-    await expectClearDraftOffered(page);
   });
 
   test('compose draft survives page reload — same thread id, not a new one', async ({ page }) => {

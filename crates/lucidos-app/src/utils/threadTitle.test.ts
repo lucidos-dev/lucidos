@@ -63,15 +63,14 @@ describe('composingTitle', () => {
     });
 
     it('does not append an ellipsis when the compose text fits', () => {
-        const typical = 'Fix the three failing tests in demo-todo. Show me the plan first.';
+        const typical = 'Fix the failing tests in demo-todo';
         expect(composingTitle(typical)).toBe(typical);
         expect(composingTitle(typical).endsWith('…')).toBe(false);
     });
 
     it('breaks on a word boundary instead of slicing mid-word', () => {
-        const prefix = 'Fix the three failing tests in demo-todo and verify the full suite passes cleanly before every';
-        const full = `${prefix} release-candidate build`;
-        expect(composingTitle(full)).toBe(`${prefix}…`);
+        const full = 'Add a live cost counter to the meeting page. Show me the plan first.';
+        expect(composingTitle(full)).toBe('Add a live cost counter to the meeting…');
     });
 
     it('keeps a complete word that ends right before the cap', () => {

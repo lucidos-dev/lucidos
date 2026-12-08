@@ -57,6 +57,12 @@ Question cards, permission cards, *Apply* and *hardening* work as for Claude Cod
 The copy of pi that Lucidos downloads, verifies and keeps at the version Lucidos was tested against.
 It runs with a Lucidos-managed profile and leaves the user's own `~/.pi` untouched.
 
+### Verified version
+
+A Claude Code or Codex release that passed Lucidos compatibility checks for
+the engine you run. Managed updates use verified versions. If a release
+needs a newer Lucidos or loses verification, Settings shows why.
+
 ### Coding agent
 Role: a subprocess driving a *thread* to make code changes inside an isolated git *worktree* (dev). Lucidos integrates three: *Claude Code* (default), *Codex* and *Pi*. Modeled in code as `CodingAgent` (enum). The thread it drives is a *coding-agent thread*. Its backend stays fixed within a session; a successor session can choose another.
 
@@ -165,5 +171,5 @@ The composer state where the round Ask button asks the box as a *side question* 
 A "Side question" pill above the box shows the mode. The pill's ×, Escape, a second ⌥↵, a second tap on the toggle, or asking turns it off. It wins over a waiting card, so the × is the way back to answering. It is kept with the draft, so it survives a reload and shows on every device.
 
 ### External-repo coding-agent thread
-A *coding-agent thread* running against a user-registered external git *repository*, not the Lucidos workspace. It has no Apply / Discard surface: the user reviews diffs in the external-repo diff viewer. Its worktree creation and system prompt differ from the Lucidos-internal variant, as `docs/plans/2026-03-17-external-repos-plan.md` documents.
+A *coding-agent thread* running against a user-registered external git *repository*, not the Lucidos workspace. It has no Apply / Discard surface: the user reviews diffs in the external-repo diff viewer. Its worktree creation and system prompt differ from the Lucidos-internal variant.
 

@@ -157,6 +157,7 @@ pub fn router() -> Router<GatewayState> {
         )
         .route("/workspaces/:id/rename", post(rename))
         .route("/workspaces/:id/restart", post(restart))
+        .route("/workspaces/:id/relocation", post(retry_relocation))
         .route("/workspaces/:id/autostart", post(set_autostart))
         // A booting engine reports its current phase here (best-effort) so the
         // boot splash can narrate the wait. Called by the engine during its own
@@ -187,13 +188,22 @@ fn cleanup_device(
     device: Option<Extension<auth::AuthenticatedDevice>>,
     headers: &HeaderMap,
 ) -> Result<auth::AuthenticatedDevice, ApiError> {
-    if device.is_none() || headers.contains_key(auth::HEADER_AGENT_ORIGIN_TOKEN) {
-        return Err(ApiError::forbidden("cleanup requires a paired device"));
-    }
-    device
-        .map(|Extension(device)| device)
-        .ok_or_else(|| ApiError::forbidden("cleanup requires a paired device"))
+    paired_owner_device(device, headers, "cleanup requires a paired device")
 }
+
+fn paired_owner_device(
+    device: Option<Extension<auth::AuthenticatedDevice>>,
+    headers: &HeaderMap,
+    why: &'static str,
+) -> Result<auth::AuthenticatedDevice, ApiError> {
+    match device {
+        Some(Extension(device)) if !headers.contains_key(auth::HEADER_AGENT_ORIGIN_TOKEN) => {
+            Ok(device)
+        }
+        _ => Err(ApiError::forbidden(why)),
+    }
+}
+
 async fn freeze_cleanup(
     State(state): State<GatewayState>,
     device: Option<Extension<auth::AuthenticatedDevice>>,
@@ -1251,11 +1261,27 @@ async fn restart(
     device: Option<Extension<auth::AuthenticatedDevice>>,
 ) -> Result<StatusCode, ApiError> {
     reject_invalid_id(&id)?;
+    let received_at_ms = chrono::Utc::now().timestamp_millis();
     state
         .restart_workspace(&id, requesting_device(device.as_deref(), None))
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let accepted_at_ms = chrono::Utc::now().timestamp_millis();
+    state.note_restart_accepted(&id, accepted_at_ms);
+    crate::log_legacy!(
+        "[Gateway] restart of '{id}' returning 202 (request {received_at_ms}, accepted {accepted_at_ms})"
+    );
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Run a stopped legacy workspace's move again, for the app's "Retry move".
+async fn retry_relocation(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    reject_invalid_id(&id)?;
+    state.retry_workspace_relocation(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Start a registered workspace that is not running. The window of a stopped
@@ -1296,13 +1322,8 @@ async fn stop(
     Ok(StatusCode::ACCEPTED)
 }
 
-/// Record the booting engine's current phase for the boot splash. Best-effort
-/// telemetry: an unknown phase string is accepted and ignored (a newer engine
-/// may report a phase this gateway doesn't render), and an unknown/healthy
-/// workspace is a harmless no-op (the splash only renders for a stopped slug;
-/// the next healthy probe clears the phase). 204 on success (400 only for a
-/// malformed id, which the engine never sends); either way the engine's
-/// fire-and-forget caller ignores the response, so a report can't fail the boot.
+/// Accept best-effort boot telemetry for an open boot window. An unrecognized
+/// phase or a report that arrives outside a boot window is a no-op.
 async fn set_boot_phase(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
@@ -1310,7 +1331,7 @@ async fn set_boot_phase(
 ) -> Result<StatusCode, ApiError> {
     reject_invalid_id(&id)?;
     if let Some(phase) = crate::boot_phase::BootPhase::from_wire(&body.phase) {
-        state.set_boot_phase(&id, phase);
+        state.update_boot_phase(&id, phase);
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -7,7 +7,7 @@ import { FONT_CATALOG } from '../../../../../packages/lucidos-sdk/src/generated/
 import { block, cssRules, decl, REPO_ROOT } from './css-rule-helpers';
 
 const base = readFileSync(resolve(REPO_ROOT, 'crates/lucidos-app/src/styles/global/base.css'), 'utf8');
-const iframe = readFileSync(resolve(REPO_ROOT, 'crates/lucidos-agents-api/src/api/sdk_iframe.css'), 'utf8');
+const iframe = readFileSync(resolve(REPO_ROOT, 'crates/lucidos-api/src/api/sdk_iframe.css'), 'utf8');
 
 describe('native monospace font stack', () => {
   it('keeps protected, bootstrap and theme defaults aligned with the catalog', () => {

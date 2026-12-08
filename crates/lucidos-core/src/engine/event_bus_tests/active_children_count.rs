@@ -565,6 +565,7 @@ async fn emit_question_asked(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         event: ThreadEvent::UserQuestionAsked {
             tool_use_id: Uuid::new_v4().to_string(),
+            batch: None,
             cc_session_id: "test-session".into(),
             question: "which way?".into(),
             options: vec![],

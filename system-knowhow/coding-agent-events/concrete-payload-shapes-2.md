@@ -127,9 +127,9 @@ A run whose cause is a webhook, a system event or an agent with no parent never 
 
 A refused run ends with a `ResponseFailed`, and a refused trigger run also notifies "<trigger name> failed".
 
-**A catastrophic deny emits the ordinary `CodingAgentPermissionRequest` + `CodingAgentPermissionResolved` pair**, back to back, with the command redacted as on a card. So the timeline says what the engine refused and why. The pair renders as an already-answered card, which never parks the thread. Under its buttons the card shows the first sentence of the engine's reason, as for every resolution a human did not click. So an engine deny never reads as the user's Deny.
+**An automatic denial emits the ordinary `CodingAgentPermissionRequest` and `CodingAgentPermissionResolved` together.** The request carries `auto_resolved: true` and redacts the command. The timeline shows an answered card and the engine's reason. The thread never waits for an answer.
 
-**A trigger subscribed to `CodingAgentPermissionRequest` therefore fires for these too**, on a request the engine already answered. Pair it with the resolution, which lands in the same turn, to tell an engine-answered deny from a card a human still owes.
+Live cards and older events omit `auto_resolved`. To notify only for requests that need a human, subscribe with `condition: { "auto_resolved": { "$ne": true } }`. A subscription without that filter still receives automatic denials.
 
 Older threads may also show cards the engine answered for an unattended trigger run. That lane is gone: such a session now takes the gates above.
 

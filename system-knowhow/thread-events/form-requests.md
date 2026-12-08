@@ -21,6 +21,11 @@ Only the source named in a row opens its form. A `run_bash`, MCP or fetched resu
 | `AgentSignInRequested` | Retired (ADR 0820). A recorded one is a sign-in the old CLI helper opened. Sign-in is now a terminal suggestion. See the [coding-agent sign-in payloads](../coding-agent-events/concrete-payload-shapes.md#coding-agent-sign-in). | per-action | yes | yes |
 | `FormRequestResolved` | A form request closed. Carries `request_id` and `outcome`: `completed` (saved, confirmed, sent, authorized), `canceled` (the user declined, or the provider refused), `superseded` (a newer request for the same credential or plugin in the thread, or a new user message), `expired` (plugin staging or the OAuth listener is gone: TTL, timeout, restart). Emitted once per request. | per-action | yes | yes |
 
+An app token card uses `permission_request.action: "use-raw-credential"`.
+Its granting choice is `{ kind: "grant_app_token", provider, app_id }`.
+Only the owner's choice records an app/provider grant; asking creates none.
+General scripts and commands have no raw credential card.
+
 The `QUESTION_OVERTAKEN_EVENT_TYPES` constant lists the events that mean a `UserQuestionAsked` is no longer the thread's latest interactive point. Once one lands after a question, the next typed text starts a fresh follow-up, not a `FreeText` answer. Two categories:
 
 - **Terminal**: `ResponseAborted`, `ResponseCanceled`, `ResponseFailed`, `CodingAgentIdled`.

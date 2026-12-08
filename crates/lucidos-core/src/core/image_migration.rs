@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 use crate::core::blobs::{write_blob, BlobError};
+use crate::core::{prefs, PreferenceStore};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PayloadMigration {
@@ -71,6 +72,34 @@ pub fn migrate_image_payload(
 /// INVARIANT: Async orchestrator: walk every legacy event + draft row, migrate each in
 /// place. Returns `(events_migrated, drafts_migrated)`.
 ///
+/// Startup entry point for [`migrate_legacy_image_payloads`]. Skips the scan
+/// once a complete pass has observed zero legacy rows and recorded
+/// `IMAGE_MIGRATION_LEGACY_PAYLOADS_DONE`.
+pub async fn migrate_legacy_image_payloads_if_needed(
+    pool: &sqlx::PgPool,
+    workspace: &Path,
+) -> Result<(usize, usize), Box<dyn std::error::Error + Send + Sync>> {
+    if prefs::IMAGE_MIGRATION_LEGACY_PAYLOADS_DONE
+        .try_stored(pool)
+        .await?
+        .is_some()
+    {
+        return Ok((0, 0));
+    }
+
+    let (events_migrated, drafts_migrated) = migrate_legacy_image_payloads(pool, workspace).await?;
+
+    // INVARIANT: Record the done-marker only after a complete pass that found
+    // zero rows to migrate. No current code path writes legacy base64 payloads,
+    // so once a full scan observes zero rows, subsequent boots skip the scan.
+    if events_migrated == 0 && drafts_migrated == 0 {
+        PreferenceStore::set_silent(pool, prefs::IMAGE_MIGRATION_LEGACY_PAYLOADS_DONE.key(), "1")
+            .await?;
+    }
+
+    Ok((events_migrated, drafts_migrated))
+}
+
 /// Per-row, no big transaction: a crash mid-migration loses no data because
 /// (a) blob writes are idempotent (content-addressed), (b) payload rewrites
 /// are idempotent (the gate query stops matching once the legacy field is
@@ -354,5 +383,110 @@ mod tests {
                 .unwrap();
         assert_eq!(result.hashes.len(), 2);
         assert_eq!(result.hashes[0], result.hashes[1], "same bytes = same hash");
+    }
+
+    #[tokio::test]
+    async fn done_marker_set_after_zero_row_pass_and_skips_subsequent_scan() {
+        let (pool, db_name) = crate::test_support::setup_test_db().await;
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            migrate_legacy_image_payloads_if_needed(&pool, dir.path())
+                .await
+                .unwrap(),
+            (0, 0)
+        );
+        assert!(
+            prefs::IMAGE_MIGRATION_LEGACY_PAYLOADS_DONE
+                .try_stored(&pool)
+                .await
+                .unwrap()
+                .is_some(),
+            "marker must be set after a complete zero-row pass"
+        );
+
+        // Insert a synthetic legacy row after the marker is set to prove the
+        // second boot short-circuits before scanning `events`.
+        let thread_id = uuid::Uuid::new_v4();
+        let payload = json!({
+            "text": "late legacy",
+            "user_images": [{ "base64": b64(&png_bytes()), "mime_type": "image/png" }]
+        });
+        sqlx::query(
+            "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, thread_id) \
+             VALUES ($1, 'thread', $2::text, 'MessageReceived', $3, $4)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(thread_id)
+        .bind(&payload)
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            migrate_legacy_image_payloads_if_needed(&pool, dir.path())
+                .await
+                .unwrap(),
+            (0, 0),
+            "second boot must skip scan once done-marker is set"
+        );
+
+        drop(pool);
+        crate::test_support::teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn done_marker_left_unset_when_pass_migrated_rows() {
+        let (pool, db_name) = crate::test_support::setup_test_db().await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let thread_id = uuid::Uuid::new_v4();
+        let payload = json!({
+            "text": "legacy",
+            "user_images": [{ "base64": b64(&png_bytes()), "mime_type": "image/png" }]
+        });
+        sqlx::query(
+            "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, thread_id) \
+             VALUES ($1, 'thread', $2::text, 'MessageReceived', $3, $4)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(thread_id)
+        .bind(&payload)
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            migrate_legacy_image_payloads_if_needed(&pool, dir.path())
+                .await
+                .unwrap(),
+            (1, 0)
+        );
+        assert!(
+            prefs::IMAGE_MIGRATION_LEGACY_PAYLOADS_DONE
+                .try_stored(&pool)
+                .await
+                .unwrap()
+                .is_none(),
+            "marker must stay unset after a pass that migrated rows"
+        );
+
+        // Next boot finds 0 rows and records the marker.
+        assert_eq!(
+            migrate_legacy_image_payloads_if_needed(&pool, dir.path())
+                .await
+                .unwrap(),
+            (0, 0)
+        );
+        assert!(prefs::IMAGE_MIGRATION_LEGACY_PAYLOADS_DONE
+            .try_stored(&pool)
+            .await
+            .unwrap()
+            .is_some());
+
+        drop(pool);
+        crate::test_support::teardown_test_db(&db_name).await;
     }
 }

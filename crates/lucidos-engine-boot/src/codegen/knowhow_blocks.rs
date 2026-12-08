@@ -63,7 +63,7 @@ pub(super) fn render(root: &Path) -> String {
     block!(SessionContinuity; First, Resumed,
         Fresh { reason: events::FreshSessionReason::ChangeApplied },
         Handoff { checkpoint: None, progress: None, crossing: None, opening: events::HandoffOpening::Narrative, message: String::new() });
-    block!(FreshSessionReason; ChangeApplied, ChangeDiscarded, SessionEnded, BranchGone, ResumeFailed, NoResumableSession, ProviderBlocked);
+    block!(FreshSessionReason; ChangeApplied, ChangeDiscarded, SessionEnded, BranchGone, ResumeFailed, NoResumableSession, ProviderBlocked, WorkspaceRelocated);
     block!(HandoffOpening; Narrative, Brief);
     block!(HandoffCause; Checkpoint, User, ContextCeiling);
     block!(SessionStart; Now, AfterThisTurn, OnNextInput);

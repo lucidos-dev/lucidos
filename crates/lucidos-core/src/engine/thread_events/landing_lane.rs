@@ -43,12 +43,29 @@ impl LandingSetting {
             _ => Self::Here,
         }
     }
+
+    /// INVARIANT: A machine-made workspace never lands, whatever it stores and even
+    /// when the store is unreadable. Every reader of the landing setting goes here.
+    pub fn effective<S: AsRef<str>, E>(
+        machine_made: bool,
+        stored: Result<S, E>,
+    ) -> Result<Self, E> {
+        if machine_made {
+            return Ok(Self::AnotherHost);
+        }
+        stored.map(|value| Self::resolve(value.as_ref()))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneSnapshot {
     #[serde(default)]
     pub setting: LandingSetting,
+    /// INVARIANT: Whether this workspace can be its host's lander: it runs from a
+    /// Lucidos source checkout and no machine made it. Settings shows the landing and
+    /// main-check rows only then.
+    #[serde(default)]
+    pub lander_eligible: bool,
     pub open_batch: Option<OpenBatchSnapshot>,
     pub waiting: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -117,4 +134,33 @@ pub async fn lane_batch_ended<'e>(
     Ok(lane_batch_of_thread(pool, thread_id)
         .await?
         .is_some_and(|(batch, _, ended)| ended && Uuid::parse_str(&batch).is_ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machine_made_workspace_never_lands_whatever_it_stores() {
+        for stored in [Ok("here"), Ok(""), Err("unreadable")] {
+            assert_eq!(
+                LandingSetting::effective(true, stored),
+                Ok(LandingSetting::AnotherHost)
+            );
+        }
+    }
+
+    #[test]
+    fn a_person_made_workspace_keeps_its_stored_setting() {
+        for value in LandingSetting::VALUES {
+            assert_eq!(
+                LandingSetting::effective::<_, ()>(false, Ok(value)),
+                Ok(LandingSetting::resolve(value))
+            );
+        }
+        assert_eq!(
+            LandingSetting::effective::<&str, _>(false, Err("unreadable")),
+            Err("unreadable")
+        );
+    }
 }

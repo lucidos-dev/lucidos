@@ -2,6 +2,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::thread_events::permission::Action;
 
+/// Position of a question in a tool call with multiple questions.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuestionBatch {
+    /// Zero-based position in `headers`.
+    pub index: usize,
+    /// One slot per question, in order, with `None` for an absent header.
+    pub headers: Vec<Option<String>>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct QuestionOption {
     pub id: String,

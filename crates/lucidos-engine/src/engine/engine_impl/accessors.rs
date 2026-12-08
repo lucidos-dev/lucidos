@@ -38,7 +38,146 @@ impl LucidosEngine {
         self.agent_host.as_ref()
     }
 
-    pub(crate) fn remembers_cc_system_prompt(&self, thread_id: Uuid) -> bool {
+    pub fn register_scheduler_service(
+        &self,
+        service: Arc<dyn lucidos_core::ports::scheduler::SchedulerService>,
+    ) {
+        if self.scheduler_service.set(service).is_err() {
+            log_legacy!("[Engine] register_scheduler_service called twice: keeping the first");
+        }
+    }
+
+    pub fn scheduler_service(
+        &self,
+    ) -> Option<&Arc<dyn lucidos_core::ports::scheduler::SchedulerService>> {
+        self.scheduler_service.get()
+    }
+
+    pub fn register_guard_service(
+        &self,
+        service: Arc<dyn lucidos_core::ports::guard::GuardService>,
+    ) {
+        if self.guard_service.set(service).is_err() {
+            log_legacy!("[Engine] register_guard_service called twice: keeping the first");
+        }
+    }
+
+    pub fn guard_service(&self) -> Option<&Arc<dyn lucidos_core::ports::guard::GuardService>> {
+        self.guard_service.get()
+    }
+
+    pub fn mcp_manager(&self) -> Arc<dyn lucidos_core::ports::guard::McpManagerHandle> {
+        self.guard_service()
+            .map(|service| service.mcp_manager())
+            .unwrap_or_else(|| Arc::new(lucidos_core::ports::guard::NoopMcpManager))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn command_guard_decision(
+        &self,
+        ctx: &mut crate::engine::command_permission::CommandGuardCtx<'_>,
+        tool_name: &str,
+        input: &serde_json::Value,
+        thread_id: Uuid,
+        tool_use_id: &str,
+        meta: &crate::engine::thread_events::EventMeta,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        sandbox: Option<&crate::core::agent_sandbox::Sandbox>,
+    ) -> crate::engine::command_guard::GuardDecision {
+        let Some(service) = self.guard_service() else {
+            return crate::engine::command_guard::GuardDecision::Refuse(
+                "Guard service is not registered".into(),
+            );
+        };
+        service
+            .command_guard_decision(
+                ctx,
+                tool_name,
+                input,
+                thread_id,
+                tool_use_id,
+                meta,
+                cancel_token,
+                sandbox,
+            )
+            .await
+    }
+
+    pub async fn finalize_command_checkpoint(
+        &self,
+        pending: crate::engine::command_guard::PendingCheckpoint,
+        thread_id: Uuid,
+        meta: &crate::engine::thread_events::EventMeta,
+    ) {
+        if let Some(service) = self.guard_service() {
+            service
+                .finalize_command_checkpoint(pending, thread_id, meta)
+                .await;
+        }
+    }
+
+    pub async fn undo_command_checkpoint(
+        &self,
+        checkpoint_id: &str,
+        origin: crate::engine::command_permission::CommandCheckpointOrigin,
+        actor: Option<crate::engine::thread_events::MessageOrigin>,
+    ) -> Result<(), String> {
+        let Some(service) = self.guard_service() else {
+            return Err("Guard service is not registered".into());
+        };
+        service
+            .undo_command_checkpoint(checkpoint_id, origin, actor)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ask_mcp_permission(
+        &self,
+        server_id: &str,
+        server_name: &str,
+        tool: &str,
+        namespaced_tool: &str,
+        args: &serde_json::Value,
+        arguments_summary: &str,
+        thread_id: Uuid,
+        tool_use_id: &str,
+        meta: &crate::engine::thread_events::EventMeta,
+        cancel_token: &tokio_util::sync::CancellationToken,
+    ) -> crate::engine::mcp_permission::McpAsk {
+        let Some(service) = self.guard_service() else {
+            return crate::engine::mcp_permission::McpAsk::Refuse(
+                "Error: Guard service is not registered.".into(),
+            );
+        };
+        service
+            .ask_mcp_permission(
+                server_id,
+                server_name,
+                tool,
+                namespaced_tool,
+                args,
+                arguments_summary,
+                thread_id,
+                tool_use_id,
+                meta,
+                cancel_token,
+            )
+            .await
+    }
+
+    pub fn trigger_write_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.trigger_write_lock
+    }
+
+    pub fn trigger_write_lock_arc(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.trigger_write_lock.clone()
+    }
+
+    pub fn trigger_group_write_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.trigger_group_write_lock
+    }
+
+    pub fn remembers_cc_system_prompt(&self, thread_id: Uuid) -> bool {
         self.cc_system_prompts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -142,10 +281,6 @@ impl LucidosEngine {
         if self.self_arc.set(Arc::downgrade(arc)).is_err() {
             log_legacy!("[Engine] set_self_arc called twice: keeping the first Arc");
         }
-        // INVARIANT: The Thread Queue executes admitted entries through the engine —
-        // wire it the moment the Arc exists so no submission can race a
-        // missing executor.
-        self.thread_queue.attach_engine(arc);
     }
 
     pub fn clone_arc(&self) -> Arc<LucidosEngine> {
@@ -293,8 +428,48 @@ impl LucidosEngine {
         self.app_manager.clone()
     }
 
-    pub fn summary_tree(&self) -> &crate::engine::summary_tree::Runtime {
-        &self.summary_tree
+    pub fn register_memory_index(&self, index: Arc<dyn MemoryIndexHandle>) {
+        let _ = self.memory_index.set(index);
+    }
+
+    pub fn register_memory_service(&self, service: Arc<dyn MemoryService>) {
+        let _ = self.memory_service.set(service);
+    }
+
+    pub fn memory_service(&self) -> Option<&Arc<dyn MemoryService>> {
+        self.memory_service.get()
+    }
+
+    pub fn register_context_service(&self, service: Arc<dyn ContextService>) {
+        let _ = self.context_service.set(service);
+    }
+
+    pub fn context_service(&self) -> Option<&Arc<dyn ContextService>> {
+        self.context_service.get()
+    }
+
+    pub fn register_summary_tree_service(&self, service: Arc<dyn SummaryTreeService>) {
+        let _ = self.summary_tree_service.set(service);
+    }
+
+    pub fn summary_tree_service(&self) -> Option<&Arc<dyn SummaryTreeService>> {
+        self.summary_tree_service.get()
+    }
+
+    pub fn rebuilding_memory_flag(&self) -> &Arc<AtomicBool> {
+        &self.rebuilding_memory
+    }
+
+    pub fn cancel_rebuild_flag(&self) -> &Arc<AtomicBool> {
+        &self.cancel_rebuild
+    }
+
+    pub fn shutting_down_flag(&self) -> &Arc<AtomicBool> {
+        &self.shutting_down
+    }
+
+    pub async fn user_language(&self) -> String {
+        self.user_language.read().await.clone()
     }
 
     pub fn pool(&self) -> &sqlx::PgPool {
@@ -372,7 +547,7 @@ impl LucidosEngine {
         crate::engine::git_ops::plan_marker_snapshot(&self.pool, repo_root, branch_name).await
     }
 
-    pub(crate) async fn plan_marker_files(
+    pub async fn plan_marker_files(
         &self,
         repo_root: &std::path::Path,
         branch_name: &str,
@@ -918,7 +1093,7 @@ impl LucidosEngine {
             .and_then(|s| s.change_claim)
     }
 
-    pub(crate) async fn clear_change_claim(
+    pub async fn clear_change_claim(
         &self,
         thread_id: Uuid,
         claimant: &tokio::sync::mpsc::UnboundedSender<AgentUserInput>,
@@ -928,6 +1103,14 @@ impl LucidosEngine {
             thread_id,
             claimant,
         );
+    }
+
+    pub fn apply_claims(&self) -> &Arc<crate::engine::change_ops::apply_claim::ApplyClaims> {
+        &self.apply_claims
+    }
+
+    pub fn follow_main_nudge(&self) -> &tokio::sync::Notify {
+        &self.follow_main_nudge
     }
 
     pub fn coding_agent_runtime(

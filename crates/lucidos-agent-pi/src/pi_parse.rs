@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::agent_runtime::{
     forwards_verbatim, AgentEvent, AgentInput, InputWithdrawal, SessionContextBlock,
-    SessionContextDue, WithdrawRequest,
+    SessionContextDue, ToolCallStatus, WithdrawRequest,
 };
 use super::pi_gate::PROOF_KEY;
 use crate::engine::thread_events::{TurnEndFacts, TurnEndStatus};
@@ -661,7 +661,7 @@ impl PiTracker {
                 }
                 out.push(Step::Emit(AgentEvent::ToolResult {
                     output: content_text(record.get("result").and_then(|r| r.get("content"))),
-                    status: if failed { "error" } else { "completed" }.to_string(),
+                    status: ToolCallStatus::from_is_error(failed),
                     id,
                     parent_tool_use_id: None,
                 }));
@@ -807,7 +807,7 @@ impl PiTracker {
         for id in std::mem::take(&mut self.open_tools) {
             out.push(Step::Emit(AgentEvent::ToolResult {
                 output: ABANDONED_TOOL_OUTPUT.to_string(),
-                status: "error".to_string(),
+                status: ToolCallStatus::Error,
                 id,
                 parent_tool_use_id: None,
             }));

@@ -1,5 +1,6 @@
 use super::*;
 use crate::codex_parse::{parse_codex_line, CodexLine, ItemKind, ItemPhase};
+use crate::runtime::agent_runtime::ToolCallStatus;
 
 const REAL_THREAD_STARTED: &str =
     r#"{"type":"thread.started","thread_id":"019ebbf1-e752-7fb2-ab6b-d03f5dc7686d"}"#;
@@ -195,7 +196,7 @@ fn full_real_turn_maps_to_canonical_events() {
             output, status, id, ..
         } => {
             assert_eq!(output, "run1.jsonl\nsample.txt\n");
-            assert_eq!(status, "success");
+            assert_eq!(status, &ToolCallStatus::Success);
             assert_eq!(id, "item_0", "result must pair with its call");
         }
         other => panic!("expected ToolResult third, got {:?}", other),
@@ -293,23 +294,25 @@ fn file_change_synthesizes_balanced_tool_pair() {
         matches!(&events[0], AgentEvent::ToolUse { name, id, .. } if name == "file_change" && id == "item_4")
     );
     assert!(
-        matches!(&events[1], AgentEvent::ToolResult { status, id, .. } if status == "success" && id == "item_4")
+        matches!(&events[1], AgentEvent::ToolResult { status, id, .. } if status == &ToolCallStatus::Success && id == "item_4")
     );
 }
 
 #[test]
 fn failed_command_maps_to_error_status() {
-    let line = r#"{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"false","aggregated_output":"","exit_code":1,"status":"failed"}}"#;
-    let (events, _) = track(&[line]);
-    match &events[0] {
-        AgentEvent::ToolResult { output, status, .. } => {
-            assert_eq!(status, "error");
-            assert_eq!(
-                output, "exit_code: 1",
-                "empty output falls back to the exit code"
-            );
-        }
-        other => panic!("expected ToolResult, got {:?}", other),
+    for (aggregated_output, expected) in [
+        ("", "exit_code: 1"),
+        ("no match", "no match\n\nexit_code: 1"),
+    ] {
+        let line = serde_json::json!({"type":"item.completed","item":{
+            "id":"item_2", "type":"command_execution", "command":"false",
+            "aggregated_output": aggregated_output, "exit_code":1,"status":"failed"
+        }})
+        .to_string();
+        let (events, _) = track(&[&line]);
+        assert!(
+            matches!(&events[..], [AgentEvent::ToolResult { output, status: ToolCallStatus::Error, .. }] if output == expected)
+        );
     }
 }
 

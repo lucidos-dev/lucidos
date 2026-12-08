@@ -217,6 +217,21 @@ describe('promptPlaceholder', () => {
     expect(promptPlaceholder(true, true, false)).toBe(PLACEHOLDER_ANSWERING);
   });
 
+  it.each([
+    ['Profile', 'Type an answer to Profile (question 2 of 3)…'],
+    [null, 'Type an answer to question 2 of 3…'],
+  ])('names the pending batch question in the composer (%s)', (header, expected) => {
+    const batch = { index: 1, headers: ['Scope', header, 'Timing'] };
+    const thread = buildThreadState([
+      { type: 'UserQuestionAsked', tool_use_id: 'q1', cc_session_id: 'sess', question: 'Scope?' } as ThreadEvent,
+      { type: 'UserQuestionAnswered', tool_use_id: 'q1', answer: { kind: 'FreeText', text: 'Local' } } as ThreadEvent,
+      { type: 'UserQuestionAsked', tool_use_id: 'q2', cc_session_id: 'sess', question: 'Profile?', batch } as ThreadEvent,
+    ]);
+    const pending = findLatestPendingQuestion(thread);
+    expect(pending?.toolUseId).toBe('q2');
+    expect(promptPlaceholder(true, !!pending, false, false, pending?.batch)).toBe(expected);
+  });
+
   it('names the typing escape, since nothing on the card does', () => {
     expect(PLACEHOLDER_ANSWERING).toBe('Type custom answer here…');
   });

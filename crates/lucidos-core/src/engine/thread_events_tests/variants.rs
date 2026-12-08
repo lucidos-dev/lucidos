@@ -453,26 +453,35 @@ fn every_purpose_survives_a_round_trip() {
 #[test]
 fn tool_result_serializes_success_field() {
     let evt = ThreadEvent::ToolResult {
+        outcome: None,
+        failure_kind: None,
+        summary: None,
         name: "x".into(),
         result: "ok".into(),
         images: vec![],
         success: true,
         tool_called_event_id: None,
+        retry_of_tool_called_event_id: None,
     };
     let json = serde_json::to_value(&evt).unwrap();
     assert_eq!(json["type"], "ToolResult");
     assert_eq!(json["success"], serde_json::json!(true));
     assert!(json.get("tool_called_event_id").is_none());
+    assert!(json.get("retry_of_tool_called_event_id").is_none());
 }
 
 #[test]
 fn tool_result_round_trips_success_false() {
     let evt = ThreadEvent::ToolResult {
+        outcome: None,
+        failure_kind: None,
+        summary: None,
         name: "x".into(),
         result: "Error: nope".into(),
         images: vec![],
         success: false,
         tool_called_event_id: None,
+        retry_of_tool_called_event_id: None,
     };
     let round: ThreadEvent = serde_json::from_value(serde_json::to_value(&evt).unwrap()).unwrap();
     match round {
@@ -649,6 +658,27 @@ fn image_described_to_payload_strips_type_tag() {
 }
 
 #[test]
+fn legacy_coding_agent_permission_request_round_trips_without_auto_resolved() {
+    let legacy = serde_json::json!({
+        "type": "CodingAgentPermissionRequest",
+        "request_id": "request-1",
+        "tool_use_id": "tool-1",
+        "tool_name": "Bash",
+        "input": {"command": "git status"},
+        "summary": "Bash git status"
+    });
+    let event: ThreadEvent = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(
+        event,
+        ThreadEvent::CodingAgentPermissionRequest {
+            auto_resolved: false,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(event).unwrap(), legacy);
+}
+
+#[test]
 fn is_per_token_streaming_blocks_text_chunk_variants() {
     assert!(ThreadEvent::TextStreamed {
         text: String::new(),
@@ -671,6 +701,7 @@ fn is_per_token_streaming_blocks_text_chunk_variants() {
 fn is_per_token_streaming_allows_per_action_lifecycle_and_blocking_request_variants() {
     assert!(!ThreadEvent::UserQuestionAsked {
         tool_use_id: String::new(),
+        batch: None,
         cc_session_id: String::new(),
         question: String::new(),
         options: Vec::new(),
@@ -687,6 +718,7 @@ fn is_per_token_streaming_allows_per_action_lifecycle_and_blocking_request_varia
         tool_name: String::new(),
         input: serde_json::Value::Null,
         summary: String::new(),
+        auto_resolved: false,
         grant_offer: None,
     }
     .is_per_token_streaming());

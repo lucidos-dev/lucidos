@@ -81,6 +81,26 @@ function movedAwaitingScroll(el: HTMLElement, waitMs = READER_SCROLL_EVENT_WAIT_
   entry.scrollTopWhenOwed = el.scrollTop;
 }
 
+const DOM_DELTA_PIXEL = 0;
+
+const SCROLLING_OVERFLOW = new Set(['auto', 'scroll', 'overlay']);
+
+function innerScrollerTakesWheelUp(target: EventTarget | null, el: HTMLElement): boolean {
+  for (let node = target as HTMLElement | null; node && node !== el; node = node.parentElement) {
+    if (node.scrollHeight <= node.clientHeight) continue;
+    const style = getComputedStyle(node);
+    if (!SCROLLING_OVERFLOW.has(style.overflowY)) continue;
+    if (node.scrollTop > 0 || style.overscrollBehaviorY !== 'auto') return true;
+  }
+  return false;
+}
+
+export function wheelLeavesTheLiveEdge(e: WheelEvent, el: HTMLElement): boolean {
+  if (e.ctrlKey || !(e.deltaY < 0) || el.scrollTop <= RESTING_SLACK_PX) return false;
+  if (e.deltaMode === DOM_DELTA_PIXEL && -e.deltaY <= RESTING_SLACK_PX) return false;
+  return !innerScrollerTakesWheelUp(e.target, el);
+}
+
 export function readerScrollOwed(el: HTMLElement): number {
   const entry = _entries.get(el);
   if (!entry) return 0;

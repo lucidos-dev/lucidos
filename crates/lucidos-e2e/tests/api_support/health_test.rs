@@ -1,4 +1,50 @@
-use crate::support::{base_url, http_client};
+use crate::support::{base_url, db_url, http_client};
+
+#[tokio::test]
+async fn boot_records_the_recovery_stage_timings_before_serving() {
+    http_client()
+        .get(format!("{}/api/v1/health", base_url()))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let pool = sqlx::PgPool::connect(&db_url()).await.unwrap();
+    let boot: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload->'data' FROM events WHERE event_type = 'EngineBootCompleted' \
+         AND sequence > (SELECT MAX(sequence) FROM events \
+                         WHERE event_type = 'EngineVersionActivated') \
+         ORDER BY sequence DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the running engine persisted a boot report before serving");
+
+    let stages = boot["stages"].as_array().expect("ordered stage list");
+    let names: Vec<_> = stages
+        .iter()
+        .map(|stage| stage["name"].as_str().unwrap())
+        .collect();
+    for name in [
+        "worktree recovery",
+        "switch resumes",
+        "scheduler preparation",
+    ] {
+        let index = names.iter().position(|stage| *stage == name).unwrap();
+        assert!(
+            !stages[index]["substages"].as_array().unwrap().is_empty(),
+            "{name}"
+        );
+    }
+    assert_eq!(names.last(), Some(&"router"));
+    let sum: u64 = stages
+        .iter()
+        .map(|stage| stage["duration_ms"].as_u64().unwrap())
+        .sum();
+    let total = boot["total_ms"].as_u64().unwrap();
+    assert!((sum..sum + stages.len() as u64).contains(&total), "{boot}");
+    assert!(total < 30_000, "seeded engine boot exceeded 30 s: {boot}");
+}
 
 #[tokio::test]
 async fn health_returns_ok() {

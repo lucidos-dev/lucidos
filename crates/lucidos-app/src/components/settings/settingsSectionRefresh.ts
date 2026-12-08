@@ -3,6 +3,7 @@ import type { PanelRefreshAction } from '../../store/panelRefresh';
 import { loadPreferences } from '../../store/actions/preferences';
 import { loadChatModels } from '../../store/actions/models';
 import { loadCredentials } from '../../store/actions/credentials';
+import { loadRawCredentialGrants } from '../../store/actions/rawCredentialGrants';
 import { loadResponseStyles } from '../../store/actions/responseStyles';
 import { loadThemeGallery } from '../../store/actions/themes';
 import { loadDevices } from '../../store/actions/devices';
@@ -36,6 +37,7 @@ export const SETTINGS_SECTION_REFRESH: Partial<Record<SettingsSubview, PanelRefr
   accounts: () => Promise.all([
     loadOAuthAccounts(),
     loadCredentials(),
+    loadRawCredentialGrants(),
   ]),
   'coding-agents': () => Promise.all([
     loadPreferences(),

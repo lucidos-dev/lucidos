@@ -7,6 +7,7 @@ import { CLIENT_BUILD_ID } from 'virtual:build-id';
 
 export type LazyComponent<P> = ComponentType<P> & {
   preload(): Promise<boolean>;
+  prefetch(): Promise<boolean>;
   isLoaded(): boolean;
 };
 
@@ -33,29 +34,66 @@ export async function probeFailedChunk(file: string): Promise<void> {
   }
 }
 
-function chunkLoader<T>(load: () => Promise<T>, keep: (value: T) => void, kept: () => boolean): () => Promise<boolean> {
+interface ChunkLoader {
+  preload(): Promise<boolean>;
+  prefetch(): Promise<boolean>;
+}
+
+function isCssPreloadError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.includes('Unable to preload CSS');
+}
+
+function chunkLoader<T>(load: () => Promise<T>, keep: (value: T) => void, kept: () => boolean): ChunkLoader {
   let loading: Promise<boolean> | null = null;
-  return () => {
+  let demanded = false;
+  let cssPreloadFailed: unknown = null;
+  const reportOnDemandFailure = (err: unknown): false => {
+    const importedChunk = importedChunkOf(load);
+    console.error('[lazyComponent] load failed', err);
+    postClientLog('chunk', 'load_failed', { message: String(err).slice(0, 300), importedChunk });
+    if (!reloadForStaleChunk()) {
+      showToast('Failed to load. Refresh the page to try again.', 'error');
+      if (importedChunk) void probeFailedChunk(importedChunk);
+    }
+    return false;
+  };
+  const run = (onDemand: boolean): Promise<boolean> => {
     if (kept()) return Promise.resolve(true);
+    if (cssPreloadFailed !== null) {
+      const failed = cssPreloadFailed;
+      return onDemand
+        ? Promise.resolve().then(() => reportOnDemandFailure(failed))
+        : Promise.resolve(false);
+    }
+    if (onDemand) demanded = true;
     if (loading) return loading;
     loading = load().then(
       (value) => {
+        loading = null;
+        demanded = false;
         keep(value);
         return true;
       },
       (err) => {
+        const reportFailure = demanded;
         loading = null;
-        console.error('[lazyComponent] load failed', err);
-        const importedChunk = importedChunkOf(load);
-        postClientLog('chunk', 'load_failed', { message: String(err).slice(0, 300), importedChunk });
-        if (!reloadForStaleChunk()) {
-          showToast('Failed to load. Refresh the page to try again.', 'error');
-          if (importedChunk) void probeFailedChunk(importedChunk);
+        demanded = false;
+        if (isCssPreloadError(err)) cssPreloadFailed = err;
+        if (!reportFailure) {
+          const importedChunk = importedChunkOf(load);
+          console.warn('[lazyComponent] speculative prefetch failed', err);
+          postClientLog('chunk', 'prefetch_failed', { message: String(err).slice(0, 300), importedChunk });
+          return false;
         }
-        return false;
+        return reportOnDemandFailure(err);
       },
     );
     return loading;
+  };
+  return {
+    preload: () => run(true),
+    prefetch: () => run(false),
   };
 }
 
@@ -64,7 +102,7 @@ export function lazyComponent<P>(
   placeholder?: ComponentType<P>,
 ): LazyComponent<P> {
   const cached = signal<ComponentType<P> | null>(null);
-  const start = chunkLoader(
+  const { preload, prefetch } = chunkLoader(
     loader,
     (mod) => {
       cached.value = (typeof mod === 'object' && mod !== null && 'default' in mod
@@ -76,25 +114,28 @@ export function lazyComponent<P>(
 
   function Lazy(props: P) {
     if (!cached.value) {
-      void start();
+      void preload();
       return placeholder ? h(placeholder, props as never) : null;
     }
     return h(cached.value, props as never);
   }
   Lazy.displayName = 'Lazy';
-  Lazy.preload = start;
+  Lazy.preload = preload;
+  Lazy.prefetch = prefetch;
   Lazy.isLoaded = () => cached.peek() !== null;
   return Lazy as LazyComponent<P>;
 }
 
-export type LazyModule<M> = Pick<LazyComponent<never>, 'preload' | 'isLoaded'> & {
+export type LazyModule<M> = Pick<LazyComponent<never>, 'preload' | 'prefetch' | 'isLoaded'> & {
   get(): M;
 };
 
 export function lazyModule<M>(loader: () => Promise<M>): LazyModule<M> {
   let loaded: M | null = null;
+  const { preload, prefetch } = chunkLoader(loader, (mod) => { loaded = mod; }, () => loaded !== null);
   return {
-    preload: chunkLoader(loader, (mod) => { loaded = mod; }, () => loaded !== null),
+    preload,
+    prefetch,
     isLoaded: () => loaded !== null,
     get() {
       if (loaded === null) throw new Error('A lazy module was read before it loaded');
@@ -103,12 +144,18 @@ export function lazyModule<M>(loader: () => Promise<M>): LazyModule<M> {
   };
 }
 
-export type ChunkGate = Pick<LazyComponent<never>, 'preload' | 'isLoaded'>;
+export type ChunkGate = Pick<LazyComponent<never>, 'preload' | 'isLoaded'> & {
+  prefetch?(): Promise<boolean>;
+};
 
 export function chunkGroup(first: ChunkGate, ...rest: ChunkGate[]): ChunkGate {
+  const loadAll = async (mode: 'preload' | 'prefetch') => {
+    const run = (part: ChunkGate) => (mode === 'prefetch' && part.prefetch ? part.prefetch() : part.preload());
+    return (await run(first)) && (await Promise.all(rest.map(run))).every(Boolean);
+  };
   return {
-    preload: async () => (await first.preload())
-      && (await Promise.all(rest.map((part) => part.preload()))).every(Boolean),
+    preload: () => loadAll('preload'),
+    prefetch: () => loadAll('prefetch'),
     isLoaded: () => first.isLoaded() && rest.every((part) => part.isLoaded()),
   };
 }

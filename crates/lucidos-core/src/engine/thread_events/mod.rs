@@ -41,6 +41,7 @@ pub mod queue;
 mod session;
 mod todo;
 mod tool_grant;
+mod tool_summary;
 mod triage;
 mod turn_end_facts;
 mod turn_origin;
@@ -74,7 +75,8 @@ pub use channel::{EventChannel, FireRetry, RetryOf, RetrySkipReason, TriggerInvo
 pub use dashboard::{ArrangedTile, Dashboard, LegacyArrangedTile, WidgetParams};
 pub use event::{
     AgentDraft, AgentSignInTarget, BackgroundWaitTiming, CodingAgentCommand,
-    CodingAgentMcpServerStatus, RecoveredCompose, TerminalExitCause, ThreadEvent,
+    CodingAgentMcpServerStatus, RecoveredCompose, TerminalExitCause, ThreadEvent, ToolFailureKind,
+    ToolResultOutcome,
 };
 pub use event_impl::{
     not_an_engine_turn_idle_sql, CEILING_REENTRY_IDLE_REASON, KEEP_ALIVE_ENDING_EVENT_TYPES,
@@ -95,13 +97,17 @@ pub use plan::{ChangeContent, PlanApprovalKind, PlanKind, PlanScope};
 pub use provider_error::{ProviderError, ProviderErrorCode};
 pub use question::composer_submission;
 pub use question::with_image_note;
-pub use question::{AnswerKind, OwnerApproval, QuestionOption, WidgetEmbed};
+pub use question::{AnswerKind, OwnerApproval, QuestionBatch, QuestionOption, WidgetEmbed};
 pub use session::{
     ChildCompletionStatus, FreshSessionReason, HandoffCause, HandoffConsent, HandoffOpening,
     IntegratedBranch, ReviewRange, SandboxMode, SessionContinuity, SessionEndReason, SessionStart,
     SubThreadPendingChange, VoiceSessionEndReason, WakeMode,
 };
 pub use todo::{TodoItem, TodoStatus};
+pub use tool_summary::{
+    annotate_tool_result, classify_command_failure, classify_tool_failure, http_tool_failure,
+    sanitize_tool_summary, tool_failure_summary, TOOL_EVIDENCE_GAP_INSTRUCTION,
+};
 pub use triage::TriageProposalEntry;
 pub use turn_end_facts::{TurnEndFacts, TurnEndStatus};
 pub use {actor::agent_thread_actor, actor::agent_tool_actor, actor::device_actor};

@@ -6,6 +6,7 @@ import { showToast } from '../../store/store';
 import { errorDetail } from '../../utils/errorDetail';
 import { copyToClipboard } from '../../utils/clipboard';
 import { credentialAnchor } from './credentialAnchor';
+import { RawAccessList } from './RawAccessList';
 
 interface Props {
   credential: CredentialInfo;
@@ -103,6 +104,7 @@ export function CredentialItem({ credential }: Props) {
           {credential.secret_reference && <span class="list-row-type">1Password reference</span>}
         </div>
         {note && <div class="list-row-details list-row-details-prose">{note}</div>}
+        <RawAccessList target={{ kind: 'credential', credential_id: credential.id }} label={credential.service_name} />
         <div class="list-row-date">Added {dateStr}</div>
       </div>
       <div class="list-row-actions">

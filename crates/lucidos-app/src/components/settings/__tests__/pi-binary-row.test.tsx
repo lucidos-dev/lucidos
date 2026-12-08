@@ -2,8 +2,10 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
+import { AGENT_CATALOG } from '@lucidos/agent-catalog';
 import { lucidos } from '@lucidos/sdk';
 import { AgentBinaryPath } from '../AgentBinaryPath';
+import { ManagedAgentBinaryRow } from '../ManagedAgentBinaryRow';
 import { PiBinaryRow } from '../PiBinaryRow';
 import { PI_STATUS_POLL_MS } from '../../../hooks/usePiInstallStatus';
 import { handleGlobalEvent } from '../../../store/actions/thread-sync';
@@ -62,7 +64,7 @@ async function mount() {
 
 it.each([
   ['not-installed', 'Not installed · v1.7.0 · 59 MB · github.com'],
-  ['installing', 'Downloading…'],
+  ['installing', 'Downloading'],
   ['installed', 'v1.7.0Managed by Lucidos'],
   ['provider-missing', 'Pi needs a configured provider'],
   ['unavailable-on-this-platform', 'Unavailable on this platform'],
@@ -87,7 +89,9 @@ it('shows progress and reloads after a failed download', async () => {
     handleGlobalEvent('PiInstallStarted', { version: '1.7.0', updating: false });
     handleGlobalEvent('PiDownloadProgressed', { downloaded_bytes: 21_000_000, total_bytes: 59_000_000 });
   });
-  expect(host.textContent).toContain('Downloading 21 of 59 MB');
+  expect(host.textContent).toContain('Downloading');
+  expect(host.textContent).toContain('36%');
+  expect(host.querySelector('.progress-bar-fill')?.getAttribute('style')).toContain('36%');
   await act(async () => {
     status.last_error = 'The archive did not match the expected SHA-256.';
     handleGlobalEvent('PiInstallFailed', { error: status.last_error });
@@ -135,10 +139,10 @@ it('keeps reading the status while a different workspace installs the shared pi'
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   status.state = 'installing';
   await mount();
-  expect(host.textContent).toContain('Downloading…');
+  expect(host.textContent).toContain('Downloading');
 
   await act(async () => { await vi.advanceTimersByTimeAsync(PI_STATUS_POLL_MS); });
-  expect(host.textContent).toContain('Downloading…');
+  expect(host.textContent).toContain('Downloading');
 
   Object.assign(status, { state: 'installed', installed_version: '1.7.0' });
   await act(async () => { await vi.advanceTimersByTimeAsync(PI_STATUS_POLL_MS); });
@@ -272,4 +276,46 @@ it('follows the stored path again once a saved edit matches it', async () => {
   await act(async () => draw(''));
   expect(host.querySelector('input')?.value).toBe('');
   expect(buttonNamed('Save')?.disabled).toBe(true);
+});
+
+it('places row actions in the top header beside title and details, above the disclosure', async () => {
+  status.state = 'installed';
+  status.installed_version = '1.7.0';
+  await mount();
+  const piHead = host.querySelector('.pi-binary-head');
+  expect(piHead).not.toBeNull();
+  expect(piHead?.querySelector('.title')?.textContent).toBe('Pi');
+  expect(piHead?.querySelector('.list-row-details')?.textContent).toContain('Managed by Lucidos');
+  expect(piHead?.querySelector('.pi-binary-actions button')?.textContent).toBe('Remove');
+  expect(piHead?.querySelector('.pi-binary-disclosure')).toBeNull();
+  expect(host.querySelector('.pi-binary-disclosure')).not.toBeNull();
+
+  const claude = AGENT_CATALOG.find((a) => a.id === 'claude-code')!;
+  await act(async () => render(
+    <ManagedAgentBinaryRow
+      agent={claude}
+      status={{
+        agent: 'claude-code',
+        state: 'installed',
+        source: 'managed',
+        path: '/opt/claude',
+        installed_version: '2.1.337',
+        latest_version: '2.1.337',
+        archive_size_bytes: null,
+        source_host: 'storage.googleapis.com',
+        update_pending: false,
+        skipped: false,
+        last_error: null,
+        check_error: null,
+      }}
+    />,
+    host,
+  ));
+  const managedHead = host.querySelector('.pi-binary-head');
+  expect(managedHead).not.toBeNull();
+  expect(managedHead?.querySelector('.title')?.textContent).toBe('Claude Code');
+  expect(managedHead?.querySelector('.list-row-details')?.textContent).toContain('Managed by Lucidos');
+  expect(managedHead?.querySelector('.pi-binary-actions button')?.textContent).toBe('Remove');
+  expect(managedHead?.querySelector('.pi-binary-disclosure')).toBeNull();
+  expect(host.querySelector('.pi-binary-disclosure')).not.toBeNull();
 });

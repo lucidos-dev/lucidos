@@ -14,10 +14,9 @@ const HEADER: &str = "\
 # Handshake scripts this workspace will run, one per line:
 #   <sha256>  <base_url>  <injects>  <path>
 # Lines starting with '#' are ignored. The path is relative to the workspace root.
-# The engine records a script the Lucidos Agent's file tools wrote, and one
-# `lucidos handshake approve <path>` names. Editing a script any other way
-# changes its hash, and the next proxy call refuses it until it is approved
-# again. Deleting a line revokes it.
+# The engine records a script `lucidos handshake approve <path>` names (ADR 0698).
+# Editing a script changes its hash, and the next proxy call refuses it until
+# it is approved again. Deleting a line revokes it.
 #
 # base_url is the ONE upstream this script's token may be sent to. '-' means it
 # is not bound yet, and the next proxy call binds it to whatever apis.json then
@@ -32,10 +31,10 @@ const HEADER: &str = "\
 
 /// INVARIANT: Serializes read-modify-write on the record.
 ///
-/// Every writer is in the engine process: the file tools, the startup seed,
-/// and the approve route the CLI calls. Two at once would each read the same
-/// map and write back their own. One approval would then vanish with no error
-/// anywhere, and a script would silently stop running.
+/// Every writer is in the engine process: the file-forget hooks, the startup
+/// seed, and the approve route the CLI calls. Two at once would each read the
+/// same map and write back their own. One approval would then vanish with no
+/// error anywhere, and a script would silently stop running.
 ///
 /// A process lock is the whole answer because nothing outside this process
 /// writes the file through these functions. A user editing it by hand is not
@@ -53,6 +52,8 @@ pub fn approvals_path(workspace_path: &Path) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalSource {
+    /// INVARIANT: Only historical events recorded before ADR 0698 carry this
+    /// variant; agent writes no longer approve handshake scripts.
     Authored,
     Approved,
     Seeded,
@@ -174,7 +175,7 @@ pub fn config_path_key(script_rel_path: &str) -> String {
 /// file still comes from there and nowhere else. `data/.env` reduces to `.env`,
 /// which is still refused.
 ///
-/// The HTTP script runner defines `script_path_rejection` in `lucidos-agents-api`.
+/// The HTTP script runner defines `script_path_rejection` in `lucidos-api-proxy`.
 pub fn config_path_under_data(script_rel_path: &str) -> &str {
     let rel = script_rel_path.trim_start_matches('/');
     rel.strip_prefix("data/").unwrap_or(rel)

@@ -7,7 +7,7 @@ One part of `system-knowhow/remote-access`, which lists every part.
 
 ## Settings → Access (continued)
 
-### Pair a gateway
+### Paired gateways
 
 A *gateway pairing* lets one gateway open another gateway's workspaces, for
 every device paired with it (ADR 0590). Two sections on **Settings → Access**
@@ -15,7 +15,7 @@ carry it, right under **Pair a device**:
 
 | Section | On which gateway | What it does |
 |---|---|---|
-| **Pair a gateway** | B, the one being opened | Mints a *gateway pairing secret* and shows the `https` address to use with it. Lists the gateways that may open this one, each with its *remote start setting* and **Unpair**. |
+| **Paired gateways** | B, the one being opened | Lists the gateways that may open this one. Each card shows its permissions and **Unpair**. **Add gateway** opens a card to create a *gateway pairing secret* and copy its HTTPS address. |
 | **Remote gateways** | A, the one opening | Lists the remote gateways, each folded under its name. Open a gateway's fold for its settings and **Remove**. **Add a remote gateway** opens the form: a short name, the pasted secret, optional extra request headers, then B's address, with **Pair** last. A row says **Access revoked** or **Not reachable** when B's own check says so. |
 
 `lucidos pair --gateway` on B mints the same secret from a terminal. The
@@ -59,7 +59,7 @@ These rules hold, whatever the network:
 forget the pairing. When B does not answer, A says so, and you unpair on B.
 
 After **Unpair** on B, A's row says **Access revoked** and offers **Re-pair**.
-Mint a new secret under **Pair a gateway** on B and paste it into that row.
+On B, choose **Add gateway** under **Paired gateways**. Paste the new secret into that row.
 Re-pair keeps the short name, the address and the extra headers. Agent return
 access comes back only when it was on and a device paired with A taps
 **Re-pair**. Otherwise the switch stays off and the row says why.
@@ -70,21 +70,21 @@ Neither state polls: the section asks each gateway when it opens and on refresh.
 #### Remote start setting
 
 Each incoming pairing on B has a *remote start setting*: may agents on A
-start threads on B? **Pair a gateway** shows it as a select on the pairing's
-row (ADR 0725).
+start threads on B? **Thread starts** on the pairing's card shows the setting
+(ADR 0725).
 
 | Setting | A routed spawn from A |
 |---|---|
-| **Starts allowed** | Starts and runs at once. |
-| **Starts ask me** | Starts parked on a **Remote start** card in the new thread. No model call runs, not even a title, until B's owner answers. |
-| **Starts refused** | Is refused before any thread exists. The refusal names this setting. |
+| **Allowed** | Starts and runs at once. |
+| **Ask me** | Starts parked on a **Remote start** card in the new thread. No model call runs, not even a title, until B's owner answers. |
+| **Refused** | B refuses the spawn before any thread exists. |
 
-Every pairing starts at **Starts refused**, existing ones included. Reads
-through the pairing are not affected.
+A secret minted on B, either in Settings or with `lucidos pair --gateway`, defaults to **Ask me**.
+A secret minted through the Admin hop starts at **Refused**.
+Existing pairings keep their setting. Reads do not depend on it.
 
 A workspace call that A relays to B (a spawn without a route) has no card to
-park on. B lets it through only under **Starts allowed**, and refuses it under
-the other two. The refusal under **Starts ask me** names the routed spawn,
+park on. B lets it through only under **Allowed**. The refusal under **Ask me** names the routed spawn,
 `lucidos spawn-thread --to <workspace>@<remote>`.
 
 The **Remote start** card offers **Allow once** and **Deny**, and under
@@ -156,8 +156,7 @@ would).
   Devices** and **Settings → Users** show B's lists first, under "On <name>".
   Below them come the devices that use this workspace and A's own users.
   A refused grant says how to turn it on, and a B too old for the hop hides
-  the section. On B, the switch sits on each row under Settings → Access →
-  Pair a gateway.
+  the section. On B, turn on **Users & devices** for A under Settings → Access → Paired gateways.
 
 #### Control a remote gateway's workspaces
 
@@ -165,9 +164,7 @@ The *control grant* lets devices on A create, start, stop and restore B's
 workspaces (ADR 0811). It is a separate switch from the manage grant: one
 reaches B's people, the other B's disk and memory.
 
-- **Off by default**, for every pairing, old and new. A re-pair starts it off
-  again. B's user turns it on for one paired gateway, with the second switch on
-  its row under Settings → Access → Pair a gateway.
+- **Off by default.** On B, turn on **Workspaces** for A under Settings → Access → Paired gateways.
   `lucidos pair --gateway --control` mints a secret whose pairing starts with
   it on.
 - **In the app**, the *gateway switcher* above A's Workspaces list picks the
@@ -206,12 +203,10 @@ reaches B's people, the other B's disk and memory.
 The *admin grant* lets devices on A use B's Settings **Gateway** group as a
 device paired with B would. It includes the manage and control grants.
 
-- **Off by default**, for every pairing, old and new. Only a device paired
-  with B turns it on, with the third switch on its row under Pair a gateway.
+- **Off by default.** Only a device paired directly with B can turn on **Admin** for A under **Paired gateways**.
   While it is on, the other two switches show on and locked.
-- **Pair a gateway ticks grants up front.** Three switches above **Create a
-  gateway secret** choose the grants the new pairing starts with.
-  `lucidos pair --gateway --admin` does the same.
+- **Choose permissions before minting.** On B, open **Add gateway**, set the grants and **Thread starts**, then choose **Create secret**.
+  `lucidos pair --gateway --admin` also starts a pairing with Admin on.
 - **A calls** `/~/api/v1/remote-gateways/<name>/admin/<call>`, where `<call>`
   is the path under B's own `/~/api/v1/`: `control/gateway/status`,
   `control/gateway/reload`, `control/gateway/check-updates`,
@@ -220,12 +215,11 @@ device paired with B would. It includes the manage and control grants.
   `control/external-address`, `control/tls`, `control/tailnet-status`,
   `auth/devices`, `auth/users`, `auth/gateway-pairing-code`, `auth/gateways`
   (list) and `auth/gateways/<id>` (unpair).
-- **No grant is reachable from A.** The grant switches stay off the hop, and a
-  secret minted through it cannot start with any grant. Such a secret
-  needs no Allow on B, and B's log names the device and gateway that minted it.
+- **Permissions are read-only from A.** A secret minted through the hop starts with no grants and **Thread starts** set to **Refused**.
+  Such a secret needs no Allow on B. B's log names the device and gateway that minted it.
 - **Refusals** are `admin-not-granted` (403), plus the manage hop's others.
-- **Both gateways need protocol 7.** Settings does not yet open B's Access and
-  Updates & Installs pages through the hop.
+- **Both gateways need protocol 7.** Select B in **Settings → Access** to read its connection settings, save its external address, or mint and unpair gateway pairings.
+  Device pairing and the **Remote gateways** list stay on B. Open **Updates & Installs** on B itself.
 
 **A remote behind an access proxy.** Prefer a tailnet address when both
 machines have one. Otherwise enter the remote's HTTPS address and add its
@@ -251,7 +245,7 @@ allows recovery after restarts and lost responses.
 
 B accepts the old key for
 up to ten minutes, ending the overlap when the candidate is first used.
-**Pair a gateway** also shows when each paired gateway last used its grant.
+**Paired gateways** also shows when each pairing was last used.
 Unpair remains immediate revocation; device credentials are unchanged.
 
 Paired gateways relay voice and thread terminal connections. Both gateways
@@ -264,7 +258,8 @@ landing*). Unpaired engines land local changes locally and push after.
 
 For source checkouts sharing an origin, choose one *lander* in Settings →
 Coding Agents. The *landing setting* hands off queued snapshots through
-origin in either pairing direction.
+origin in either pairing direction. A machine-made workspace never lands and
+shows no landing row, and only one engine per host takes origin's queue.
 
 When A pushes a change to `main` on `origin`, it nudges each remote gateway.
 B's engines then check for the new `main` at once, instead of at the next

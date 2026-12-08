@@ -209,8 +209,14 @@ describe('the Text tab', () => {
     openTextTab();
     type(QUERY);
     await settle();
+    const initialRows = rows();
+    expect(initialRows).toHaveLength(TEXT_TAB_WINDOW);
+    const lastVisible = initialRows[TEXT_TAB_WINDOW - 1];
+    act(() => { lastVisible.dispatchEvent(new MouseEvent('mouseenter')); });
+    expect(lastVisible.classList.contains('selected')).toBe(true);
     expect(rows()).toHaveLength(TEXT_TAB_WINDOW);
-    for (let i = 0; i <= TEXT_TAB_WINDOW; i++) press('ArrowDown');
+
+    press('ArrowDown');
     expect(rows()).toHaveLength(TEXT_TAB_WINDOW * 2);
     expect(rows()[TEXT_TAB_WINDOW].classList.contains('selected')).toBe(true);
   });

@@ -60,6 +60,10 @@ pub fn proxy_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Full URL to request"
                     },
+                    "oauth_provider": {
+                        "type": "string",
+                        "description": "Connected account whose token to send, when several on one provider could (e.g. 'google' or a dedicated 'gyoutube'). Omit otherwise; the call lists the choices when it needs one."
+                    },
                     "headers": {
                         "type": "object",
                         "description": "Optional headers as key-value pairs.",

@@ -1,5 +1,5 @@
+import { CodingAgentUpdatesButton } from './CodingAgentUpdatesButton';
 import type { ComponentChildren, ComponentType } from 'preact';
-import { useEffect, useRef } from 'preact/hooks';
 import { scrolledFromTop } from '../chat/scrollState';
 import { SearchIcon } from '../shared/icons';
 import { SearchField } from '../shared/SearchField';
@@ -64,6 +64,7 @@ function MobileThreadsHeader() {
         <div class="pane-header-spacer" />
         <div class="header-nav-cluster header-mark-end-cluster">
           <BrandMenuButton placement="row" />
+          <CodingAgentUpdatesButton />
         </div>
         <button
           class="icon-btn header-icon"
@@ -92,6 +93,7 @@ function MobileThreadHeader() {
           </span>
           <ThreadForwardButton />
         </div>
+        <CodingAgentUpdatesButton />
         <HamburgerButton />
       </div>
     </div>
@@ -111,6 +113,7 @@ function MobileContentHeader() {
           <ContentForwardButton />
         </div>
         <ContentHeaderActions layout="mobile" />
+        <CodingAgentUpdatesButton />
       </div>
     </div>
   );
@@ -153,62 +156,14 @@ function MobileThreadTitleBarContent({ threadId, thread, threadTitle, status }: 
   threadTitle: string;
   status: VisualStatus;
 }) {
-  const barRef = useRef<HTMLDivElement>(null);
-  const trailingRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const bar = barRef.current;
-    const trailing = trailingRef.current;
-    if (!bar || !trailing) return;
-    const label = bar.querySelector<HTMLElement>('.thread-title-label');
-    const spacer = bar.querySelector<HTMLElement>('.thread-title-trailing-spacer');
-    if (!label || !spacer) return;
-
-    const update = () => {
-      if (trailing.childElementCount === 0) {
-        bar.style.removeProperty('--trailing-width');
-        bar.style.removeProperty('--trailing-height');
-        bar.removeAttribute('data-pill-below');
-        return;
-      }
-      const tRect = trailing.getBoundingClientRect();
-      bar.style.setProperty('--trailing-width', `${tRect.width}px`);
-      bar.style.setProperty('--trailing-height', `${tRect.height}px`);
-
-      const lh = parseFloat(getComputedStyle(label).lineHeight);
-      if (!Number.isFinite(lh) || lh <= 0) return;
-      const extraTop = parseFloat(getComputedStyle(spacer).paddingTop) || 0;
-      const spacerContentH = Math.max(0, spacer.getBoundingClientRect().height - extraTop);
-      const extraSpacerH = Math.max(0, spacerContentH - lh);
-      const wrapped = label.getBoundingClientRect().height - extraTop - extraSpacerH > lh * 1.45;
-      if (wrapped) {
-        bar.setAttribute('data-pill-below', 'true');
-      } else {
-        bar.removeAttribute('data-pill-below');
-      }
-    };
-
-    update();
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
-    ro?.observe(label);
-    ro?.observe(trailing);
-    const mo = typeof MutationObserver !== 'undefined' ? new MutationObserver(update) : null;
-    mo?.observe(trailing, { childList: true, subtree: true });
-    return () => {
-      ro?.disconnect();
-      mo?.disconnect();
-    };
-  }, [threadId, threadTitle]);
-
   return (
-    <div class="mobile-thread-title-bar" ref={barRef}>
+    <div class="mobile-thread-title-bar">
       <ThreadTitleMenu
         thread={thread}
         title={threadTitle}
         status={status}
-        trailingSpacer
       />
-      <div class="mobile-thread-title-trailing" ref={trailingRef}>
+      <div class="mobile-thread-title-trailing">
         <ThreadHarnessBadge threadId={threadId} />
         <ThreadUsersButton threadId={threadId} />
       </div>

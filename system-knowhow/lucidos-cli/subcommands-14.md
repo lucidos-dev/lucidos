@@ -127,7 +127,8 @@ address it says what to set up: `tailscale serve`, or an external address.
 users and devices (ADR 0656). `--control` starts it with the *control grant*
 on, so they may create, start, stop and restore this gateway's workspaces (ADR
 0811). `--admin` starts it with the *admin grant* on, which includes both.
-Without a flag its grant is off, and the Paired gateways row turns it on later.
+Without a flag its grant is off. Change grants under **Paired gateways**.
+**Thread starts** defaults to **Ask me** for a secret minted on this gateway.
 
 **With two gateways running it refuses rather than guessing.** A device pairs to
 a gateway, so a code only works on the one that minted it (ADR 0132). This

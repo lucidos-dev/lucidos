@@ -17,6 +17,9 @@ so it adds no row to the receipts.
 
 ## Checks
 
+- **Raw credentials saved as evidence.** Check generated reports against `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
+  An app/provider token approval never permits publishing the token in an artifact. Report a stored value as **broken**.
+
 Verify routed exports in the target workspace. Version-build status describes
 the source version. Use the artifact checks below to verify delivery.
 See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <change-id>` for the separate Apply outcome.
@@ -73,6 +76,9 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
   Check marker scope and lifecycle events before treating an applied plan artifact as implemented code.
   Reused approval grants permission to implement. Use a code landing as evidence of implementation.
   For an integrated sub-thread's plan, the original approval can be on its parent.
+
+- **A waking trigger grant card treated as a completed trigger run.** Setting `wake_on_grant_answer: true` only wakes the calling thread with the owner's choice.
+  Check `TriggerStarted` and artifact writes before reporting a trigger run.
 
 - For scripts generating artifacts from the workspace database, apply `system-knowhow/workspace-audit/scripts`' table-policy check without enumerating exported content.
 

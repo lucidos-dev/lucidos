@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { connectionStatus, engineStartedAt } from '../store';
+import { connectionStatus, engineRestarting, engineStartedAt } from '../store';
 
 const mockCheckHealth = vi.fn();
 vi.mock('../../api/client', () => ({
@@ -32,7 +32,7 @@ const postClientLog = vi.fn();
 vi.mock('../../utils/clientLog', () => ({ postClientLog: (...a: unknown[]) => postClientLog(...a) }));
 
 const { checkConnection, noteWorkspaceStartAccepted, START_SETTLE_MS, START_BOOT_MS } = await import('./connection');
-const { connectThreadEvents } = await import('./thread-stream');
+const { connectThreadEvents, reviveThreadEvents } = await import('./thread-stream');
 
 const STARTED_AT = '2026-06-09T06:00:00Z';
 const loaded = {
@@ -60,6 +60,7 @@ async function succeedOnce(): Promise<void> {
 beforeEach(() => {
   vi.clearAllMocks();
   connectionStatus.value = 'connected';
+  engineRestarting.value = false;
   engineStartedAt.value = null;
 });
 
@@ -154,6 +155,30 @@ describe('a stopped workspace obeys the same debounce as a failed probe', () => 
     expect(connectionStatus.value).toBe('stopped');
   });
 
+});
+
+describe('the event stream during an engine switch', () => {
+  it('opens the normal stream before resume sync on the first probe of the new engine', async () => {
+    await settleConnected();
+    vi.clearAllMocks();
+    engineRestarting.value = true;
+
+    await succeedOnce();
+    expect(engineRestarting.value).toBe(true);
+    expect(connectThreadEvents).not.toHaveBeenCalled();
+    expect(reviveThreadEvents).not.toHaveBeenCalled();
+
+    mockCheckHealth.mockResolvedValueOnce({
+      ...loaded,
+      data: { ...loaded.data, started_at: '2026-06-09T07:00:00Z' },
+    });
+    await checkConnection();
+
+    expect(engineRestarting.value).toBe(false);
+    expect(connectThreadEvents).toHaveBeenCalledTimes(1);
+    expect(reviveThreadEvents).toHaveBeenCalledTimes(1);
+    expect(connectThreadEvents).toHaveBeenCalledBefore(vi.mocked(reviveThreadEvents));
+  });
 });
 
 describe('an accepted Start reads as starting until the engine answers', () => {

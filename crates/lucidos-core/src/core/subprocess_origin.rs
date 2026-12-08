@@ -195,7 +195,7 @@ pub fn event_hook_origin_env_vars(chain_depth: u32, slug: &str) -> Vec<(&'static
 }
 
 pub fn host_protection_env_vars() -> Vec<(&'static str, String)> {
-    let mut vars: Vec<(&'static str, String)> = Vec::with_capacity(4);
+    let mut vars: Vec<(&'static str, String)> = Vec::with_capacity(5);
     vars.push(("LUCIDOS_HOST_PID", std::process::id().to_string()));
     if let Some(pid) = std::env::var_os("LUCIDOS_STATIC_DIR")
         .and_then(|dir| build_watch_pid(std::path::Path::new(&dir)))
@@ -211,10 +211,9 @@ pub fn host_protection_env_vars() -> Vec<(&'static str, String)> {
                 .is_ok_and(|v| crate::core::prefs::env_switch_is_on(&v));
             if behind_gateway {
                 let scheme = crate::net_config::tls_scheme();
-                vars.push((
-                    "LUCIDOS_API_BASE_URL",
-                    format!("{scheme}://127.0.0.1:{api_port}"),
-                ));
+                let base = format!("{scheme}://127.0.0.1:{api_port}");
+                vars.push(("LUCIDOS_PROXY_URL", format!("{base}/api/v1/proxy")));
+                vars.push(("LUCIDOS_API_BASE_URL", base));
             }
             vars.push(("LUCIDOS_API_PORT", api_port));
         }

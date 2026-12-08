@@ -12,7 +12,7 @@ const REPO_ROOT = resolve(here, '../../../../..');
 
 const SHARED_CSS = 'crates/lucidos-app/src/styles/global/shared-components.css';
 const HOST_CSS = 'crates/lucidos-app/src/styles/global/base.css';
-const IFRAME_CSS = 'crates/lucidos-agents-api/src/api/sdk_iframe.css';
+const IFRAME_CSS = 'crates/lucidos-api/src/api/sdk_iframe.css';
 const HOOK_TS = 'crates/lucidos-app/src/hooks/useTooltip.ts';
 const APP_SRC = 'crates/lucidos-app/src';
 

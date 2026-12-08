@@ -91,7 +91,7 @@ const AGENT_ORIGIN_SHIM_PY: &str = r#"# Lucidos venv bootstrap — auto-attribut
 # "Lucidos Agent".
 #
 # Inert (no patch installed) if LUCIDOS_AGENT_ORIGIN_TOKEN or
-# LUCIDOS_API_PORT is missing. See crates/lucidos-agents-api/src/api/actor.rs
+# LUCIDOS_API_PORT is missing. See crates/lucidos-engine/src/api_shared/actor.rs
 # for the engine-side token resolution and crates/lucidos-cli/src/http.rs
 # for the parallel CLI implementation.
 import os as _os

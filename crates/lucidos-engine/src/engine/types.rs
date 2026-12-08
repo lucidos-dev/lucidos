@@ -250,11 +250,7 @@ impl StopReason {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChangeClaim {
-    Apply,
-    Discard,
-}
+pub use lucidos_core::ports::git::ChangeClaim;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictBinding {
@@ -662,10 +658,7 @@ fn applied_message(restart_required: bool) -> String {
 }
 
 impl ApplyResult {
-    pub(crate) fn with_version_build(
-        mut self,
-        request: super::build_deferral::BuildRequest,
-    ) -> Self {
+    pub fn with_version_build(mut self, request: super::build_deferral::BuildRequest) -> Self {
         use super::build_deferral::BuildRequest;
         match request {
             BuildRequest::None => {}

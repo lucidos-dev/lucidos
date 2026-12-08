@@ -94,6 +94,8 @@ enum Command {
     },
     /// Operations on the parent workspace's `data/` directory.
     Data {
+        #[command(flatten)]
+        routing: routing::Selection,
         #[command(subcommand)]
         action: DataCmd,
     },
@@ -617,9 +619,8 @@ enum Command {
     Proxy(ProxyCliArgs),
     /// Approve an auth handshake script, or list which ones may run.
     ///
-    /// The engine runs a `script_handshake` script only when it recorded who
-    /// wrote it (ADR 0144). Its own file tools record as they write, so this is
-    /// for a script edited outside Lucidos.
+    /// The engine runs a `script_handshake` script only when the owner
+    /// approved its current bytes (ADR 0698), whoever wrote it.
     Handshake(HandshakeCliArgs),
     /// Read and set the base URLs a stored credential covers, its *credential
     /// scope*.
@@ -675,17 +676,26 @@ enum Command {
         #[command(subcommand)]
         action: ThreadsCmd,
     },
-    /// Operations on pending / applied changes: `list` and `apply`. `apply`
-    /// wraps `POST /api/v1/changes/<id>/apply`, forwarding the subprocess-origin
-    /// headers via `client()` so the engine stamps the resulting
-    /// `ChangeApplied` as `Api { mode: Agent }` instead of `Api { mode: Human }`
-    /// (which the UI renders as "You"). Hand-rolled urllib / curl from inside
-    /// a `run_python` / `run_bash` tool loses those headers — use this
-    /// subcommand instead. `list` GETs `/api/v1/changes` so a script can find
-    /// the pending change id without guessing a command or scanning events.
+    /// Operations on pending and applied changes. Each verb forwards the
+    /// subprocess-origin headers via `client()`, so the engine stamps the
+    /// resulting event as `Api { mode: Agent }`, not as the user. Hand-rolled
+    /// urllib or curl loses those headers, so use this subcommand instead.
+    /// `list` GETs `/api/v1/changes` so a script finds the pending change id
+    /// without scanning events.
     Changes {
+        #[command(flatten)]
+        routing: routing::Selection,
         #[command(subcommand)]
         action: ChangesCmd,
+    },
+    /// Run SQL in a machine-made workspace this one created, as that
+    /// workspace's agent role. In your own workspace use
+    /// `psql "$LUCIDOS_DATABASE_URL"` instead.
+    Db {
+        #[command(flatten)]
+        routing: routing::Selection,
+        #[command(subcommand)]
+        action: DbCmd,
     },
     /// Read which host lands changes for the repository.
     Landing {
@@ -725,6 +735,8 @@ enum Command {
     /// gateway-safe HTTP client. Mirrors the chat agent's grouped `preferences`
     /// tool and the SDK `lucidos.preferences` namespace.
     Preferences {
+        #[command(flatten)]
+        routing: routing::Selection,
         #[command(subcommand)]
         action: generated::PreferencesCmd,
     },
@@ -852,14 +864,21 @@ enum Command {
         #[command(subcommand)]
         action: generated::WebhooksCmd,
     },
+    /// Operate on configured mail accounts; send opens a confirmation form.
+    Mail {
+        #[command(subcommand)]
+        action: generated::MailCmd,
+    },
     /// List or revoke *permissions*: `list [--all]` or `revoke --permission-id
     /// <uuid>`. `batch --items '<json>'` raises a *batch* for the owner to
     /// confirm. Only the owner's pick on a permission request grants, so
     /// nothing here grants (ADR 0664). Generated from the capability parity
     /// manifest. No LLM tool, since a tool schema bills every turn.
     Permissions {
+        #[command(flatten)]
+        routing: routing::Selection,
         #[command(subcommand)]
-        action: generated::PermissionsCmd,
+        action: PermissionsAction,
     },
     /// `list` prints every *event hook* under `data/hooks/` with its arming.
     /// `arm`, `disarm` and `remove` are the owner's: an agent's call prints
@@ -1091,6 +1110,82 @@ enum ChangesCmd {
         /// `changes` table.
         change_id: String,
     },
+    /// Discard a pending change: its work is thrown away.
+    Discard { change_id: String },
+    /// Set a pending change aside, out of the pending list, keeping its work.
+    SetAside { change_id: String },
+    /// Bring a set-aside change back to the pending list.
+    BringBack { change_id: String },
+    /// Revert an applied change with a new commit that undoes it.
+    Revert { change_id: String },
+    /// Apply every pending change whose thread has settled.
+    ApplyAll,
+    /// Discard every pending change.
+    DiscardAll,
+}
+
+impl ChangesCmd {
+    /// The closed act this verb names. `list` with a sub-thread filter has
+    /// none: the routed list returns every change.
+    fn act(&self) -> Option<routing::ActRequest> {
+        use routing::ActRequest as Act;
+        Some(match self {
+            Self::List {
+                sub_threads_of: None,
+                my_sub_threads: false,
+            } => Act::ChangeList,
+            Self::List { .. } => return None,
+            Self::Apply { change_id } => Act::ChangeApply {
+                change_id: change_id.clone(),
+            },
+            Self::Discard { change_id } => Act::ChangeDiscard {
+                change_id: change_id.clone(),
+            },
+            Self::SetAside { change_id } => Act::ChangeSetAside {
+                change_id: change_id.clone(),
+            },
+            Self::BringBack { change_id } => Act::ChangeBringBack {
+                change_id: change_id.clone(),
+            },
+            Self::Revert { change_id } => Act::ChangeRevert {
+                change_id: change_id.clone(),
+            },
+            Self::ApplyAll => Act::ChangeApplyAll,
+            Self::DiscardAll => Act::ChangeDiscardAll,
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum DbCmd {
+    /// Run one statement read-only. Prints `{"rows": [...], "truncated": bool}`,
+    /// at most 1000 rows, with a 15 second timeout.
+    Query {
+        /// One SQL statement.
+        #[arg(long, allow_hyphen_values = true)]
+        sql: String,
+    },
+    /// Run one statement in a read-write transaction and commit it. Prints
+    /// `{"rows_affected": n}`. The target records it as `OwningAgentSqlExecuted`.
+    Exec {
+        /// One SQL statement.
+        #[arg(long, allow_hyphen_values = true)]
+        sql: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PermissionsAction {
+    #[command(flatten)]
+    Generated(generated::PermissionsCmd),
+    /// Add a standing coding-agent tool grant, such as `Bash(python3:*)`.
+    /// Only the owner grants in their own workspace. An owning agent grants
+    /// in the machine-made workspace it created, with `--workspace`.
+    Grant {
+        /// One grant rule, in the form Settings lists them.
+        #[arg(long)]
+        pattern: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1229,7 +1324,8 @@ enum ThreadsCmd {
     /// You can only address your own DIRECT children. There is no flag for
     /// saying who you are: the engine reads the calling thread from the
     /// origin token this subprocess was spawned with, and looks the
-    /// relationship up itself.
+    /// relationship up itself. With `--workspace`, you address any thread in
+    /// a workspace yours created, and `--event-id` is not sent.
     FollowUp {
         /// The child's uuid. Find it with `threads list --my-children`, or in
         /// the result of `spawn-thread`.
@@ -1385,6 +1481,44 @@ enum ThreadsCmd {
         /// `current` or a thread UUID.
         #[arg(long)]
         thread: String,
+    },
+    /// Stop a thread's running turn. Nothing it finished is lost.
+    Cancel {
+        /// The thread's uuid.
+        #[arg(long)]
+        thread: String,
+    },
+    /// Continue a thread whose turn stopped, as its Continue button does.
+    Continue {
+        /// The thread's uuid.
+        #[arg(long)]
+        thread: String,
+    },
+    /// Answer an open question card: pick one option, or type the answer.
+    /// Find the card's `tool_use_id` in `threads messages`. A permission
+    /// card stays the owner's to approve.
+    Answer {
+        /// The thread's uuid.
+        #[arg(long)]
+        thread: String,
+        /// The card's `tool_use_id`.
+        #[arg(long)]
+        tool_use_id: String,
+        /// The id of the option to pick.
+        #[arg(long, required_unless_present = "text", conflicts_with = "text")]
+        option: Option<String>,
+        /// A typed answer instead of an option.
+        #[arg(long, allow_hyphen_values = true)]
+        text: Option<String>,
+    },
+    /// Dismiss an open card, question or permission, without answering it.
+    Dismiss {
+        /// The thread's uuid.
+        #[arg(long)]
+        thread: String,
+        /// The card's `tool_use_id`.
+        #[arg(long)]
+        tool_use_id: String,
     },
     /// Read the reports your child threads filed that you have not read yet,
     /// as JSON, oldest first. Each report is handed over once: it is not
@@ -1837,6 +1971,13 @@ pub(crate) enum CredentialsAction {
         #[arg(long = "url")]
         urls: Vec<String>,
     },
+    /// Every workspace script that reads a credential's plain value.
+    #[command(name = "raw-uses")]
+    RawUses {
+        /// Print the engine's JSON array instead of one line per use.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -1859,10 +2000,24 @@ pub(crate) enum HandshakeAction {
 #[derive(Args)]
 pub(crate) struct ProxyCliArgs {
     /// Name of the proxy entry in `data/config/apis.json`.
-    pub(crate) name: String,
+    #[arg(required_unless_present = "url")]
+    pub(crate) name: Option<String>,
     /// Request path (e.g. `/living-room/play`). Empty / missing = root.
     #[arg(default_value = "")]
     pub(crate) path: String,
+    /// Call this absolute URL instead of a named entry. The engine adds the
+    /// stored credential or OAuth token that covers it.
+    #[arg(long = "url", value_name = "URL", conflicts_with = "name")]
+    pub(crate) url: Option<String>,
+    /// With `--url`: the connected account whose token to send, when several
+    /// on one provider could (e.g. `gyoutube` beside `google`).
+    #[arg(
+        long = "oauth-provider",
+        value_name = "NAME",
+        requires = "url",
+        conflicts_with = "name"
+    )]
+    pub(crate) oauth_provider: Option<String>,
     /// HTTP method (GET, POST, PUT, DELETE, PATCH, …).
     #[arg(short = 'X', long = "request", default_value = "GET")]
     pub(crate) method: String,
@@ -2278,6 +2433,22 @@ enum DataCmd {
     /// Prints a clickable chat link (bare store path, no scheme) on stdout and
     /// the absolute path on stderr. A picture's link is an inline image.
     Write(WriteArgs),
+    /// Print a file's bytes to stdout.
+    Read {
+        /// Relative path inside the workspace's `data/` directory.
+        relative: String,
+    },
+    /// List the files under `data/` as JSON.
+    List {
+        /// A glob over `data/`-relative paths, such as `artifacts/**/*.md`.
+        #[arg(long)]
+        pattern: Option<String>,
+    },
+    /// Delete a file under `data/`.
+    Delete {
+        /// Relative path inside the workspace's `data/` directory.
+        relative: String,
+    },
 }
 
 #[derive(Args)]
@@ -2438,17 +2609,39 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
     match cli.command {
         Command::Workspaces { action } => run_workspaces(action),
-        Command::Data { action } => {
+        Command::Data { routing, action } => {
             let ws = resolve_from_env()?;
             match action {
+                DataCmd::Path { .. } if routing.active() => {
+                    return Err(
+                        "`data path` names a file on this machine. Use `data read` or \
+                         `data write` with --workspace instead."
+                            .into(),
+                    )
+                }
                 DataCmd::Path { relative, mkdir } => data::cmd_path(&ws, &relative, mkdir)?,
                 DataCmd::Write(args) => {
                     let source = match args.from.as_deref() {
                         None | Some("-") => WriteSource::Stdin,
                         Some(p) => WriteSource::File(PathBuf::from(p)),
                     };
-                    data::cmd_write(&ws, &args.relative, source)?;
+                    if routing.active() {
+                        data::cmd_write_routed(&ws, &routing, &args.relative, source)?;
+                    } else {
+                        data::cmd_write(&ws, &args.relative, source)?;
+                    }
                 }
+                DataCmd::Read { relative } => data::cmd_read(&ws, &routing, &relative)?,
+                DataCmd::List { pattern } => {
+                    routing::print_act(&ws, &routing, routing::ActRequest::DataList { pattern })?
+                }
+                DataCmd::Delete { relative } => routing::print_act(
+                    &ws,
+                    &routing,
+                    routing::ActRequest::DataDelete {
+                        path: data::normalize_data_path(&relative)?,
+                    },
+                )?,
             }
             Ok(0)
         }
@@ -2738,11 +2931,21 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             } else {
                 proxy::BodySource::None
             };
+            let target = match (args.url, args.name) {
+                (Some(url), _) => proxy::ProxyTarget::Url {
+                    url,
+                    oauth_provider: args.oauth_provider,
+                },
+                (None, Some(name)) => proxy::ProxyTarget::Named {
+                    name,
+                    path: args.path,
+                },
+                (None, None) => return Err("name a proxy entry or pass --url".into()),
+            };
             proxy::run(
                 &ws,
                 proxy::ProxyArgs {
-                    name: args.name,
-                    path: args.path,
+                    target,
                     method: args.method,
                     headers: args.headers,
                     body,
@@ -2812,6 +3015,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                     auth_type,
                     urls,
                 } => credentials::cmd_set_base_urls(&ws, &name, auth_type.as_deref(), &urls)?,
+                CredentialsAction::RawUses { json } => credentials::cmd_raw_uses(&ws, json)?,
             }
             Ok(0)
         }
@@ -3135,6 +3339,14 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                 ThreadsCmd::Detach { thread } => threads::cmd_detach(&ws, &thread)?,
                 ThreadsCmd::ChildReports => threads::cmd_child_reports(&ws)?,
                 ThreadsCmd::Archive { thread } => threads::cmd_archive(&ws, &thread)?,
+                action @ (ThreadsCmd::Cancel { .. }
+                | ThreadsCmd::Continue { .. }
+                | ThreadsCmd::Answer { .. }
+                | ThreadsCmd::Dismiss { .. }) => routing::print_act(
+                    &ws,
+                    &routing,
+                    routing::thread_act(&action).expect("a thread act"),
+                )?,
                 ThreadsCmd::ContextCeiling { ceiling, thread } => {
                     threads::cmd_context_ceiling(&ws, &ceiling, thread.as_deref())?
                 }
@@ -3183,8 +3395,30 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             }
             Ok(0)
         }
-        Command::Changes { action } => {
+        Command::Db { routing, action } => {
+            if routing.to.is_none() {
+                return Err(
+                    "`db` runs in a workspace you created: select it with --workspace <name>. \
+                     In your own workspace use psql \"$LUCIDOS_DATABASE_URL\"."
+                        .into(),
+                );
+            }
+            let request = match action {
+                DbCmd::Query { sql } => routing::ActRequest::DbQuery { sql },
+                DbCmd::Exec { sql } => routing::ActRequest::DbExec { sql },
+            };
+            routing::print_act(&resolve_from_env()?, &routing, request)?;
+            Ok(0)
+        }
+        Command::Changes { routing, action } => {
             let ws = resolve_from_env()?;
+            if routing.active() {
+                let request = action.act().ok_or(
+                    "A routed `changes list` takes no sub-thread filter: it lists every change.",
+                )?;
+                routing::print_act(&ws, &routing, request)?;
+                return Ok(0);
+            }
             match action {
                 ChangesCmd::List {
                     sub_threads_of,
@@ -3199,6 +3433,11 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                     .as_deref(),
                 )?,
                 ChangesCmd::Apply { change_id } => changes::cmd_apply(&ws, &change_id)?,
+                action => routing::print_act(
+                    &ws,
+                    &routing,
+                    action.act().expect("every other change verb is an act"),
+                )?,
             }
             Ok(0)
         }
@@ -3229,7 +3468,12 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             let ws = resolve_from_env()?;
             generated::dispatch_notifications(&ws, action)
         }
-        Command::Preferences { action } => {
+        Command::Preferences { routing, action } if routing.active() => {
+            let ws = resolve_from_env()?;
+            routing::print_act(&ws, &routing, routing::preference_act(action)?)?;
+            Ok(0)
+        }
+        Command::Preferences { action, .. } => {
             let ws = resolve_from_env()?;
             generated::dispatch_preferences(&ws, action)
         }
@@ -3296,6 +3540,10 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             let ws = resolve_from_env()?;
             generated::dispatch_webhooks(&ws, action)
         }
+        Command::Mail { action } => {
+            let ws = resolve_from_env()?;
+            generated::dispatch_mail(&ws, action)
+        }
         Command::Hooks { action } => {
             use generated::HooksCmd;
             let ws = resolve_from_env()?;
@@ -3339,16 +3587,26 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             let ws = resolve_from_env()?;
             generated::dispatch_terminal(&ws, action)
         }
-        Command::Permissions { action } => {
+        Command::Permissions { routing, action } => {
             let ws = resolve_from_env()?;
             match action {
-                generated::PermissionsCmd::Batch { items } => {
+                PermissionsAction::Grant { pattern } => {
+                    routing::grant_standing(&ws, &routing, &pattern)?;
+                    Ok(0)
+                }
+                PermissionsAction::Generated(action) if routing.active() => {
+                    routing::print_act(&ws, &routing, routing::permission_act(action)?)?;
+                    Ok(0)
+                }
+                PermissionsAction::Generated(generated::PermissionsCmd::Batch { items }) => {
                     let items = serde_json::from_str(&items)
                         .map_err(|e| format!("--items must be valid JSON: {e}"))?;
                     permission_request::cmd_batch(&ws, items)?;
                     Ok(0)
                 }
-                action => generated::dispatch_permissions(&ws, action),
+                PermissionsAction::Generated(action) => {
+                    generated::dispatch_permissions(&ws, action)
+                }
             }
         }
         Command::WorkspacePromptFootprint { action } => {
@@ -3491,6 +3749,30 @@ mod tests {
             assert_eq!(args.message, message);
             assert_eq!(args.title, "--weird");
         }
+    }
+
+    #[test]
+    fn proxy_oauth_provider_names_an_account_only_with_url() {
+        let cli = Cli::try_parse_from([
+            "lucidos",
+            "proxy",
+            "--url",
+            "https://www.googleapis.com/x",
+            "--oauth-provider",
+            "gyoutube",
+        ])
+        .unwrap();
+        let Command::Proxy(args) = cli.command else {
+            panic!("expected proxy");
+        };
+        assert_eq!(args.oauth_provider.as_deref(), Some("gyoutube"));
+
+        let Err(error) =
+            Cli::try_parse_from(["lucidos", "proxy", "gyoutube", "--oauth-provider", "x"])
+        else {
+            panic!("--oauth-provider without --url must be refused");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -4141,6 +4423,39 @@ mod tests {
                 !flags.iter().any(|f| f == forbidden),
                 "{forbidden} must not exist on detach: the caller is authenticated, not stated"
             );
+        }
+    }
+
+    #[test]
+    fn mail_exposes_scoped_operations_without_auth_overrides() {
+        for verb in [
+            "sync",
+            "folders",
+            "folder",
+            "find",
+            "read",
+            "unread",
+            "seen",
+            "archive",
+            "trash",
+            "restore",
+            "attachment",
+            "send",
+        ] {
+            let flags = subcommand_flags(&["mail", verb]);
+            assert!(flags.contains(&"--account".to_string()));
+            for forbidden in [
+                "--host",
+                "--password",
+                "--token",
+                "--credential",
+                "--thread",
+            ] {
+                assert!(
+                    !flags.contains(&forbidden.to_string()),
+                    "{verb}: {forbidden}"
+                );
+            }
         }
     }
 

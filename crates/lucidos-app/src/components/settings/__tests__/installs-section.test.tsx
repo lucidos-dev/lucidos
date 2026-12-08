@@ -54,10 +54,10 @@ describe('installRow', () => {
   });
 
   it('marks the one serving this workspace', () => {
-    expect(vnodeToText(installRow(record({ running_here: true })))).toContain(
-      'serving this workspace',
-    );
-    expect(vnodeToText(installRow(record()))).not.toContain('serving this workspace');
+    const live = vnodeToText(installRow(record({ running_here: true })));
+    expect(live).toContain('<span class="install-live">Serving this workspace</span>');
+    expect(live).toContain('class="list-row-name install-row-name"');
+    expect(vnodeToText(installRow(record()))).not.toContain('Serving this workspace');
   });
 
   it('names each job that can start the install on its own', () => {

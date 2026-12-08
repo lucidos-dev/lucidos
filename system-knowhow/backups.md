@@ -48,13 +48,14 @@ Included:
 
 Excluded:
 
-- **`.lucidos/`**: ephemeral runtime/cache, rebuildable.
+- **The workspace's `.lucidos/`**: runtime files, worktrees and protected
+  workspace records. Restore provisions a workspace without copying these records.
 - **`data/postgres/`** and any `data/postgres.*` siblings: `pg_dump` captures
   the live PGDATA instead.
-- **`~/.lucidos/`** (the user-level shared dir). It holds machine-global state
-  (the gateway registry, deleted-workspace stashes, caches) that restore would
-  discard anyway. So a workspace backup does not protect user-level integration
-  data under `~/.lucidos`.
+- **User-level data outside this workspace**, such as gateway registries,
+  Trash, caches and shared integration data under `~/.lucidos/`. A backup
+  still includes this workspace's eligible files if it lives under
+  `~/.lucidos/workspaces/`.
 - Anything matched by the workspace's optional **`data/.backupignore`**
   (gitignore-style, workspace-relative paths).
 - **Symlinks**: the backup does not follow them, so their targets are not

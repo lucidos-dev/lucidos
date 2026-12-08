@@ -240,8 +240,17 @@ fn cc_tool_called_result_tool_use_id_round_trip() {
         serde_json::from_str(r#"{"type":"CodingAgentToolResult","name":"","result":"ok"}"#)
             .unwrap();
     match legacy {
-        ThreadEvent::CodingAgentToolResult { tool_use_id, .. } => {
+        ThreadEvent::CodingAgentToolResult {
+            tool_use_id,
+            success,
+            outcome,
+            summary,
+            ..
+        } => {
             assert!(tool_use_id.is_empty());
+            assert!(success);
+            assert_eq!(outcome, None);
+            assert_eq!(summary, None);
         }
         _ => panic!("wrong variant"),
     }

@@ -34,6 +34,206 @@ fn team() -> UserSnapshot {
     }
 }
 
+struct TestMcpStoreHandle {
+    pool: sqlx::PgPool,
+    bus: EventBus,
+}
+
+#[async_trait::async_trait]
+impl crate::mcp::McpManagerHandle for TestMcpStoreHandle {
+    fn tool_surface_generation(&self) -> u64 {
+        0
+    }
+
+    async fn setup_server(
+        &self,
+        _thread_id: Uuid,
+        _id: &str,
+        _name: &str,
+        _command: &str,
+        _args: &[String],
+        _env: &HashMap<String, crate::core::McpEnvValue>,
+    ) -> Result<String, BoxError> {
+        Err("unused in test".into())
+    }
+
+    async fn enable_for_thread(
+        &self,
+        _thread_id: Uuid,
+        _id: &str,
+        _by: crate::engine::thread_events::McpEnablementSource,
+        _meta: crate::engine::thread_events::EventMeta,
+    ) -> Result<crate::mcp::McpStartOutcome, BoxError> {
+        Err("unused in test".into())
+    }
+
+    async fn disable_for_thread(
+        &self,
+        _thread_id: Uuid,
+        _id: &str,
+        _by: crate::engine::thread_events::McpEnablementSource,
+        _meta: crate::engine::thread_events::EventMeta,
+    ) -> Result<bool, BoxError> {
+        Ok(false)
+    }
+
+    async fn enable_listed(
+        &self,
+        _thread_id: Uuid,
+        _server_ids: &[String],
+    ) -> Vec<crate::mcp::McpStartFailure> {
+        Vec::new()
+    }
+
+    async fn start_enabled_servers(&self, _thread_id: Uuid) -> Vec<crate::mcp::McpStartFailure> {
+        Vec::new()
+    }
+
+    async fn stop_everywhere(
+        &self,
+        _id: &str,
+        _actor: Option<MessageOrigin>,
+    ) -> Result<Option<crate::mcp::McpStopOutcome>, BoxError> {
+        Ok(None)
+    }
+
+    async fn start_server(&self, _id: &str) -> Result<crate::mcp::McpStartOutcome, BoxError> {
+        Err("unused in test".into())
+    }
+
+    async fn start_loaded(
+        &self,
+        _server: &crate::core::McpServer,
+    ) -> Result<crate::mcp::McpStartOutcome, BoxError> {
+        Err("unused in test".into())
+    }
+
+    fn launch_fingerprint(&self, _server: &crate::core::McpServer) -> Result<String, BoxError> {
+        Err("unused in test".into())
+    }
+
+    async fn approve_launch(
+        &self,
+        _server: &crate::core::McpServer,
+        _actor: Option<MessageOrigin>,
+    ) -> Result<(), BoxError> {
+        Err("unused in test".into())
+    }
+
+    async fn is_launch_approved(
+        &self,
+        _server: &crate::core::McpServer,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(false)
+    }
+
+    async fn stop_server(&self, _id: &str) -> Result<crate::mcp::McpStopOutcome, BoxError> {
+        Ok(crate::mcp::McpStopOutcome::WasNotRunning)
+    }
+
+    async fn remove_server(
+        &self,
+        id: &str,
+        actor: Option<MessageOrigin>,
+    ) -> Result<bool, BoxError> {
+        Ok(crate::core::McpServerStore::unregister(&self.pool, &self.bus, id, actor).await?)
+    }
+
+    async fn set_tool_disabled(
+        &self,
+        id: &str,
+        wire_name: &str,
+        disabled: bool,
+        actor: Option<MessageOrigin>,
+    ) -> Result<Option<Vec<String>>, BoxError> {
+        Ok(crate::core::McpServerStore::set_tool_disabled(
+            &self.pool, &self.bus, id, wire_name, disabled, actor,
+        )
+        .await?)
+    }
+
+    async fn list_servers(&self) -> Result<Vec<crate::mcp::McpServerStatus>, BoxError> {
+        Ok(Vec::new())
+    }
+
+    async fn set_auto_approve(
+        &self,
+        id: &str,
+        auto_approve: bool,
+        actor: Option<MessageOrigin>,
+    ) -> Result<String, BoxError> {
+        crate::core::McpServerStore::set_auto_approve(
+            &self.pool,
+            &self.bus,
+            id,
+            auto_approve,
+            actor,
+        )
+        .await?;
+        Ok(id.to_string())
+    }
+
+    async fn not_enabled_refusal(
+        &self,
+        _thread_id: Uuid,
+        _server_id: &str,
+        _wire_name: &str,
+    ) -> Option<String> {
+        None
+    }
+
+    async fn call_tool(
+        &self,
+        _thread_id: Uuid,
+        _server_id: &str,
+        _tool_name: &str,
+        _arguments: serde_json::Value,
+    ) -> Result<(String, String, bool), BoxError> {
+        Err("unused in test".into())
+    }
+
+    async fn tool_surface(
+        &self,
+        _thread_id: Uuid,
+        _char_ceiling: usize,
+    ) -> crate::mcp::McpToolSurface {
+        crate::mcp::McpToolSurface {
+            tools: Vec::new(),
+            generation: 0,
+            dropped: Vec::new(),
+            servers: Default::default(),
+        }
+    }
+
+    async fn budget(
+        &self,
+        model: &str,
+        context_window: usize,
+    ) -> Result<crate::mcp::McpBudget, BoxError> {
+        Ok(crate::mcp::McpBudget::new(
+            model,
+            context_window,
+            &[],
+            Vec::new(),
+        ))
+    }
+
+    async fn server_lines(
+        &self,
+        _enabled: &std::collections::BTreeSet<String>,
+        _failures: &[crate::mcp::McpStartFailure],
+        _trigger_listing: Option<&[String]>,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
+    async fn enabled_servers(&self, _thread_id: Uuid) -> std::collections::BTreeSet<String> {
+        Default::default()
+    }
+
+    async fn inherit_enabled(&self, _parent: Uuid, _child: Uuid) {}
+}
+
 struct Bench {
     pool: sqlx::PgPool,
     db: String,
@@ -41,7 +241,7 @@ struct Bench {
     configs: RwLock<HashMap<String, TriggerConfig>>,
     write_lock: tokio::sync::Mutex<()>,
     workspace: tempfile::TempDir,
-    mcp: crate::mcp::McpManager,
+    mcp: std::sync::Arc<dyn crate::mcp::McpManagerHandle>,
 }
 
 impl Bench {
@@ -49,7 +249,11 @@ impl Bench {
         let (pool, db) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
         let workspace = tempfile::tempdir().unwrap();
-        let mcp = crate::mcp::McpManager::new(pool.clone(), bus.clone(), workspace.path().into());
+        let mcp: std::sync::Arc<dyn crate::mcp::McpManagerHandle> =
+            std::sync::Arc::new(TestMcpStoreHandle {
+                pool: pool.clone(),
+                bus: bus.clone(),
+            });
         Self {
             pool,
             db,
@@ -71,7 +275,7 @@ impl Bench {
                 workspace_path: self.workspace.path(),
                 write_lock: &self.write_lock,
             },
-            mcp: &self.mcp,
+            mcp: self.mcp.clone(),
         }
     }
 

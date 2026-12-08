@@ -79,14 +79,25 @@ fn disposable_scope_requires_a_new_root() {
 fn disposable_scope_rejects_symlinked_storage_and_external_workspaces() {
     let parent = tempfile::tempdir().unwrap();
     let scope = Scope::create(&parent.path().join("run")).unwrap();
-    let workspace = scope.app_data().join("workspaces/smoke");
+    let workspaces = scope.workspaces();
+    assert_eq!(workspaces.parent(), Some(scope.root()));
+    assert!(workspaces.is_dir());
+    let workspace = workspaces.join("smoke");
     assert!(scope.validate_workspace(&workspace).is_ok());
     std::fs::create_dir_all(&workspace).unwrap();
     assert!(scope.validate_workspace(&workspace).is_ok());
     assert!(scope.validate_workspace(parent.path()).is_err());
-    std::os::unix::fs::symlink(parent.path(), scope.app_data().join("workspaces/escape")).unwrap();
     assert!(scope
-        .validate_workspace(&scope.app_data().join("workspaces/escape"))
+        .validate_workspace(
+            &scope
+                .app_data()
+                .join(crate::WORKSPACES_DIR_NAME)
+                .join("smoke")
+        )
+        .is_err());
+    std::os::unix::fs::symlink(parent.path(), workspaces.join("escape")).unwrap();
+    assert!(scope
+        .validate_workspace(&workspaces.join("escape"))
         .is_err());
     std::fs::remove_dir(scope.private_dir()).unwrap();
     std::os::unix::fs::symlink(parent.path(), scope.private_dir()).unwrap();
@@ -94,11 +105,14 @@ fn disposable_scope_rejects_symlinked_storage_and_external_workspaces() {
 }
 
 #[test]
-fn disposable_scope_never_reuses_an_existing_gateway() {
+fn disposable_scope_never_reuses_existing_storage() {
     let parent = tempfile::tempdir().unwrap();
     let scope = Scope::create(&parent.path().join("run")).unwrap();
     scope.claim_supervisor().unwrap();
-    std::fs::create_dir_all(scope.app_data().join("config")).unwrap();
-    std::fs::write(scope.app_data().join("config/workspaces.json"), "{}").unwrap();
+    let workspace = scope.workspaces().join("smoke");
+    std::fs::create_dir(&workspace).unwrap();
+    assert!(scope.claim_gateway().is_err());
+    std::fs::remove_dir(workspace).unwrap();
+    std::fs::write(scope.app_data().join("workspaces.json"), "{}").unwrap();
     assert!(scope.claim_gateway().is_err());
 }

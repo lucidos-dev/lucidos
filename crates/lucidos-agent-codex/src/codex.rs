@@ -153,7 +153,7 @@ impl AgentRuntime for CodexRuntime {
             )?;
         }
         let config = CodexConfig {
-            codex_bin: resolve_codex_binary(home.as_deref(), args.binary_override.map(Path::new)),
+            codex_bin: resolve_codex_binary(home.as_deref(), args.binary_override.map(Path::new))?,
             worktree_path: args.worktree_path.to_path_buf(),
             system_prompt: args.system_prompt.map(str::to_string),
             session_context: args.session_context.cloned(),

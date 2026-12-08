@@ -154,7 +154,7 @@ async fn set_aside_pending(
 
 pub const SET_ASIDE_HOLD_REASON: &str = "This thread's change is set aside until you resume it.";
 
-pub(crate) async fn hold_for_set_aside(
+pub async fn hold_for_set_aside(
     bus: &EventBus,
     thread_id: Uuid,
     actor: Option<MessageOrigin>,

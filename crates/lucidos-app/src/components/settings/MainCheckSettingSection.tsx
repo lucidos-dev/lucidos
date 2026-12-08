@@ -6,6 +6,7 @@ import { Dropdown, DropdownSkeleton, type DropdownOption } from '../shared/Dropd
 import { Explainer } from '../shared/Explainer';
 import { LoadableError } from '../shared/LoadableError';
 import { LoadingFade } from '../shared/LoadingFade';
+import { shownSetting } from './shownSetting';
 
 export function mainCheckSettingOptions(): DropdownOption[] {
   return [
@@ -15,18 +16,11 @@ export function mainCheckSettingOptions(): DropdownOption[] {
   ];
 }
 
-export function shownMainCheckSetting(
-  stored: MainCheckSetting | null,
-  resolved: MainCheckSetting | undefined,
-): MainCheckSetting | null {
-  return stored ?? resolved ?? null;
-}
-
 export function MainCheckSettingSection() {
   const prefs = preferences.value;
   const setting =
     prefs.status === 'loaded'
-      ? shownMainCheckSetting(currentMainCheckSetting(), mainCheck.value.setting)
+      ? shownSetting(currentMainCheckSetting(), mainCheck.value.setting)
       : null;
   const showSkeleton = useDelayedFlag(setting === null && prefs.status !== 'failed');
 

@@ -64,7 +64,6 @@ paths:
   - "scripts/check-em-dashes.sh"
   - "scripts/check-prose.sh"
   - "scripts/check-comments.sh"
-  - "scripts/lib/em_dash_scan*.sh"
   - "scripts/lib/prose_scan*.sh"
   - "scripts/check-adrs.sh"
   - "scripts/check-context-budget.sh"
@@ -76,6 +75,8 @@ paths:
   - "scripts/lib/check_retired_terms_test.sh"
   - "scripts/check-default-flows.sh"
   - "scripts/lib/check_default_flows_test.sh"
+  - "scripts/check-no-ok-errors.sh"
+  - "scripts/lib/tool_outcome_guard*.py"
   - "scripts/check-non-rust-guards.sh"
   - "scripts/lib/check_non_rust_guards_test.sh"
   - "scripts/check-plan-sections.sh"
@@ -193,7 +194,7 @@ Packaged uses 5252.
 
 **The gateway is the only network door, in dev as well as packaged.**
 
-- **Every engine binds loopback**, directly launched ones too, and nothing widens it (ADR 0826). The gateway proxies over the engine's Unix socket (ADR 0445). A network-bound engine port would walk past pairing (ADR 0094).
+- **Every engine binds loopback**, even directly launched, and nothing widens it (ADR 0826). Gateway proxies over its Unix socket (ADR 0445); a network port bypasses pairing (ADR 0094).
 - **The engine admits only a loopback Host** (`api::local_auth`), and `api::browser_origin` refuses a cross-origin browser request. `LUCIDOS_PERMISSIVE_CORS` lifts only the second.
 - **Register a directory by POSTing `/~/api/v1/control/workspaces/adopt`**, never by writing `workspaces.json` (ADR 0438). Contract: `docs/dev-runtime.md`.
 - **The shared Postgres password is minted, never `lucidos`.** `~/.lucidos/private/pg-shared-password` (0600; older homes keep it outside `private/`) holds it, never argv.

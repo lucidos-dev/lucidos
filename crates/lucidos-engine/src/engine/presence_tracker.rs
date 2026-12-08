@@ -301,4 +301,89 @@ mod tests {
         );
         assert!(g.pending.contains_key(&fresh_nid));
     }
+
+    #[test]
+    fn s2_step_a_no_candidates_means_push_allowed() {
+        assert!(decide_push_allowed(&[]));
+    }
+
+    #[test]
+    fn s2_step_a_a_handled_pong_means_push_not_allowed() {
+        use PresenceOutcome::{AutoRead, Shown, Silenced};
+        for outcome in [Shown, AutoRead, Silenced] {
+            assert!(
+                !decide_push_allowed(&[PresencePong {
+                    device_id: "dev-1".into(),
+                    outcome,
+                }]),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn s2_step_a_only_not_shown_pongs_means_push_allowed() {
+        use PresenceOutcome::NotShown;
+        let pongs = [
+            PresencePong {
+                device_id: "dev-1".into(),
+                outcome: NotShown,
+            },
+            PresencePong {
+                device_id: "dev-2".into(),
+                outcome: NotShown,
+            },
+        ];
+        assert!(decide_push_allowed(&pongs));
+    }
+
+    #[test]
+    fn s2_multi_tab_one_shown_one_hidden_suppresses_push() {
+        use PresenceOutcome::{NotShown, Shown};
+        let pongs = [
+            PresencePong {
+                device_id: "dev-1".into(),
+                outcome: NotShown,
+            },
+            PresencePong {
+                device_id: "dev-1".into(),
+                outcome: Shown,
+            },
+        ];
+        assert!(!decide_push_allowed(&pongs));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn s3_deadline_long_enough_for_realistic_ios_cellular_pong() {
+        use lucidos_core::ports::notifications::DEADLINE_MS;
+        use std::time::Duration;
+
+        const SIMULATED_RTT_MS: u64 = 1500;
+
+        let tracker = PresenceTracker::new();
+        let nid = Uuid::new_v4();
+        let notify = tracker.expect(nid, 1);
+
+        let tracker_clone = tracker.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(SIMULATED_RTT_MS)).await;
+            tracker_clone.record(PresencePongRequest {
+                notification_id: nid,
+                device_id: "ios-cellular".into(),
+                outcome: PresenceOutcome::Shown,
+            });
+        });
+
+        let _ = tokio::time::timeout(Duration::from_millis(DEADLINE_MS as u64), notify.notified())
+            .await;
+
+        assert!(
+            !tracker.decide(nid),
+            "DEADLINE_MS={} is too short for a {} ms iOS-cellular pong — \
+             engine times out before the page can answer, so push fires \
+             on top of the in-app toast",
+            DEADLINE_MS,
+            SIMULATED_RTT_MS,
+        );
+    }
 }

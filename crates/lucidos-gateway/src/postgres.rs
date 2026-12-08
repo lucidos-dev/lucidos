@@ -203,18 +203,51 @@ mod provenance_tests {
     }
 }
 
-pub async fn ensure(
+#[derive(Clone, Copy)]
+pub(crate) enum DatabaseStartup<'a> {
+    Open { legacy_url: Option<&'a str> },
+    Restore,
+}
+
+impl DatabaseStartup<'_> {
+    fn admit_existing(self, database: &str) -> Result<(), ProvisionError> {
+        match self {
+            Self::Open { .. } => Ok(()),
+            Self::Restore => Err(ProvisionError::terminal(format!(
+                "database '{database}' already exists; restore under a different name"
+            ))),
+        }
+    }
+}
+
+pub(crate) async fn ensure(
     backend: &PgBackend,
     ws_id: &str,
     app_data: &Path,
-    legacy_url: Option<&str>,
+    startup: DatabaseStartup<'_>,
 ) -> Result<Provisioned, ProvisionError> {
     let database = database_name(ws_id).map_err(|e| ProvisionError::terminal(e.to_string()))?;
     match backend {
-        PgBackend::Docker => ensure_docker(&database, legacy_url).await,
+        PgBackend::Docker => ensure_docker(&database, startup).await,
         PgBackend::Embedded { bin, lib } => {
-            ensure_embedded(bin, lib, app_data, &database, legacy_url).await
+            ensure_embedded(bin, lib, app_data, &database, startup).await
         }
+    }
+}
+
+/// Start the managed cluster without creating or opening any database.
+/// Callers hold the gateway's Postgres lock, as for [`ensure`].
+pub(crate) async fn ensure_cluster(
+    backend: &PgBackend,
+    app_data: &Path,
+) -> Result<(), ProvisionError> {
+    match backend {
+        PgBackend::Docker => {
+            ensure_docker_cluster(&docker_container_name(), &shared_pg_password()?)
+                .await
+                .map(drop)
+        }
+        PgBackend::Embedded { bin, lib } => start_embedded_cluster(bin, lib, app_data).map(drop),
     }
 }
 
@@ -751,7 +784,7 @@ pub const MAX_NEW_WORKSPACE_ID_BYTES: usize = PG_MAX_IDENTIFIER_BYTES - DATABASE
 
 async fn ensure_docker(
     database: &str,
-    legacy_url: Option<&str>,
+    startup: DatabaseStartup<'_>,
 ) -> Result<Provisioned, ProvisionError> {
     let container = docker_container_name();
     let password = shared_pg_password()?;
@@ -759,8 +792,12 @@ async fn ensure_docker(
     let url = docker_database_url(host_port, database, &password);
 
     if database_exists_docker(&container, database)? {
+        startup.admit_existing(database)?;
         verify_database_docker(&container, database)?;
-    } else if let Some(source) = legacy_url {
+    } else if let DatabaseStartup::Open {
+        legacy_url: Some(source),
+    } = startup
+    {
         migrate_legacy_url_to_target(
             source,
             &url,
@@ -1111,23 +1148,37 @@ fn verify_database_docker(container: &str, database: &str) -> Result<(), BoxErro
     }
 }
 
-async fn ensure_embedded(
+/// Start the embedded cluster under `app_data` and return its socket directory.
+fn start_embedded_cluster(
     bin: &Path,
     lib: &Path,
     app_data: &Path,
-    database: &str,
-    legacy_url: Option<&str>,
-) -> Result<Provisioned, ProvisionError> {
+) -> Result<PathBuf, ProvisionError> {
     let data = embedded_data_dir(app_data);
     std::fs::create_dir_all(&data)
         .map_err(|e| ProvisionError::transient(format!("cannot create {}: {e}", data.display())))?;
     let socket_dir = embedded_socket_dir(&data)?;
     ensure_embedded_cluster(bin, lib, &data, &socket_dir)?;
+    Ok(socket_dir)
+}
+
+async fn ensure_embedded(
+    bin: &Path,
+    lib: &Path,
+    app_data: &Path,
+    database: &str,
+    startup: DatabaseStartup<'_>,
+) -> Result<Provisioned, ProvisionError> {
+    let socket_dir = start_embedded_cluster(bin, lib, app_data)?;
     let url = embedded_database_url(&socket_dir, database, &embedded_passfile(&socket_dir)?);
 
     if database_exists_embedded(bin, lib, &socket_dir, database)? {
+        startup.admit_existing(database)?;
         verify_database_embedded(bin, lib, &socket_dir, database)?;
-    } else if let Some(source) = legacy_url {
+    } else if let DatabaseStartup::Open {
+        legacy_url: Some(source),
+    } = startup
+    {
         migrate_legacy_url_to_target(
             source,
             &url,
@@ -2395,9 +2446,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn archive_restore_never_reuses_a_database() {
+        let db = "lucidos_example";
+        assert!(DatabaseStartup::Open { legacy_url: None }
+            .admit_existing(db)
+            .is_ok());
+        let refusal = DatabaseStartup::Restore.admit_existing(db).unwrap_err();
+        assert_eq!(refusal.kind, ProvisionErrorKind::Terminal);
+        assert!(refusal.to_string().contains(db));
+    }
+
     #[tokio::test]
     async fn invalid_workspace_id_is_terminal() {
-        let Err(err) = ensure(&PgBackend::Docker, "../bad", Path::new("/tmp"), None).await else {
+        let Err(err) = ensure(
+            &PgBackend::Docker,
+            "../bad",
+            Path::new("/tmp"),
+            DatabaseStartup::Restore,
+        )
+        .await
+        else {
             panic!("an invalid workspace id must fail");
         };
         assert_eq!(err.kind, ProvisionErrorKind::Terminal);

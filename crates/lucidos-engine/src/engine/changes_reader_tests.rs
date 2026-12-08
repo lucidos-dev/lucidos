@@ -3,15 +3,15 @@ fn every_pending_reader_goes_through_the_loader() {
     let readers = [
         (
             "api/changes.rs",
-            include_str!("../../../lucidos-agents-api/src/api/changes.rs"),
+            include_str!("../../../lucidos-api-threads/src/api/changes.rs"),
         ),
         (
             "engine/change_ops_emitters.rs",
-            include_str!("change_ops_emitters.rs"),
+            include_str!("../../../lucidos-landing/src/engine/change_ops_emitters.rs"),
         ),
         (
             "engine/tools/mod.rs",
-            include_str!("../../../lucidos-agents-api/src/engine/tools/mod.rs"),
+            include_str!("../../../lucidos-tools/src/engine/tools/mod.rs"),
         ),
     ];
     for (path, source) in readers {

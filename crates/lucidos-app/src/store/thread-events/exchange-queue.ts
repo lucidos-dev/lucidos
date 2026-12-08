@@ -1,7 +1,7 @@
 import { exchangeUserImageHashes, exchangeUserMessage } from './exchange';
-import { TERMINAL_EVENT_TYPES, exchangeHoldsNoTurn, isLiveCallRow, isUnsentExchange, isUningestedMessage, isWaitingTypedMessage, latestRunSteps } from './exchange-grouping';
+import { TERMINAL_EVENT_TYPES, exchangeHoldsNoTurn, isLiveCallRow, isQueuedEventWaitWake, isUnsentExchange, isUningestedMessage, isWaitingTypedMessage, latestRunSteps } from './exchange-grouping';
 import type { Exchange } from './exchange';
-import { isTurnlessBoundary } from './thread-event-types';
+import { isTurnlessBoundary, wakesNoAgent } from './thread-event-types';
 
 function exchangeHasTerminalStep(exchange: Exchange): boolean {
   return latestRunSteps(exchange).some(({ event }) =>
@@ -9,8 +9,31 @@ function exchangeHasTerminalStep(exchange: Exchange): boolean {
   );
 }
 
+function isParkedOnEventWait(exchange: Exchange): boolean {
+  let parked = false;
+  for (const { event } of latestRunSteps(exchange)) {
+    switch (event.type) {
+      case 'EventWaitStarted': parked = true; break;
+      case 'ToolCalled':
+      case 'ToolResult':
+      case 'TextStreamed':
+      case 'ThoughtStreamed':
+      case 'CodingAgentToolCalled':
+      case 'CodingAgentTextStreamed':
+      case 'CodingAgentPromptSent':
+      case 'CodingAgentToolResult':
+      case 'EventWaitDelivered':
+      case 'EventWaitExpired':
+        parked = false; break;
+    }
+  }
+  return parked;
+}
+
 function canQueueBehind(exchange: Exchange): boolean {
-  if (exchangeHasTerminalStep(exchange)) return false;
+  if (exchange.continuationMoved) return false;
+  if (exchange.userEvent.type === 'UserQuestionAsked' && wakesNoAgent(exchange.userEvent)) return false;
+  if (exchangeHasTerminalStep(exchange) || isParkedOnEventWait(exchange)) return false;
   if (exchange.tookTheTurn) return true;
   if (exchange.continuationFragment) return true;
   switch (exchange.userEvent.type) {
@@ -53,8 +76,13 @@ function codingAgentQueue(exchanges: Exchange[]): QueuedFollowupRun {
   const queuedOrder: number[] = [];
   let activeIndex = -1;
   for (let i = 0; i < exchanges.length; i++) {
-    if (exchanges[i].awaitingRead) queuedOrder.push(i);
-    else if (bearsTurn(exchanges[i])) activeIndex = i;
+    if (exchanges[i].awaitingRead) {
+      queuedOrder.push(i);
+    } else if (isQueuedEventWaitWake(exchanges[i]) && activeIndex !== -1 && canQueueBehind(exchanges[activeIndex])) {
+      continue;
+    } else if (bearsTurn(exchanges[i])) {
+      activeIndex = i;
+    }
   }
   if (activeIndex === -1) activeIndex = lastTurnBearingIndex(exchanges);
   return { activeIndex, queuedOrder, queuedIndices: new Set(queuedOrder) };
@@ -84,12 +112,18 @@ export function queuedFollowupRun(
   }
 
   let activeIndex = -1;
+  let pendingWake = -1;
   for (let i = exchanges.length - 1; i >= 0; i--) {
     if (isUningestedMessage(exchanges[i])) continue;
     if (exchangeHoldsNoTurn(exchanges[i]) || isUnsentExchange(exchanges[i]) || isTurnlessBoundary(exchanges[i].userEvent)) continue;
+    if (isQueuedEventWaitWake(exchanges[i])) {
+      pendingWake = i;
+      continue;
+    }
     if (canQueueBehind(exchanges[i])) activeIndex = i;
     break;
   }
+  if (activeIndex === -1 && pendingWake !== -1) activeIndex = pendingWake;
   if (activeIndex === -1) {
     activeIndex = awaiting.find(i => !held(exchanges[i]))
       ?? (awaiting.length === 0 ? lastTurnBearingIndex(exchanges) : -1);

@@ -12,15 +12,19 @@ Codex parent spawned a review child, then began a long `/harden` turn. The
 child finished, the user saw its card, and the parent worked blind for the
 rest of the turn. It started a second review of the same diff.
 
-Plan: `docs/plans/2026-10-23-child-report-reaches-a-mid-turn-agent.md`.
+Plan: `docs/plans/2026-10-23-child-report-reaches-a-mid-turn-agent.md`,
+`docs/plans/2026-12-05-child-report-take-acknowledged.md`.
 
 ## Decision
 
 The agent pulls the report through its own `lucidos` calls. Most calls note a
 waiting report on stderr, `lucidos background-task wait` returns early with
-it, and `lucidos threads child-reports` reads it. Taking a report withdraws
-its queued copy from the driver and records `ChildReportTaken`, so the agent
-reads each report once. The engine never interrupts a turn for one.
+it, and `lucidos threads child-reports` reads it. After withdrawing the queued
+copy, the engine persists `ChildReportTakeOffered` before sending the HTTP
+reply. If persisting the offer fails, the engine omits that card from the reply
+and retries it through normal admission. The CLI acknowledges each card after
+printing it, and only then does the engine record `ChildReportTaken`. The
+engine never interrupts a turn for a report.
 
 ## Rationale
 
@@ -32,18 +36,30 @@ reads each report once. The engine never interrupts a turn for one.
   background task, and each poll is a natural point to hand over news. The
   call is the agent's own tool boundary, so the report lands where the agent
   can act on it.
-- **Exactly once needs a withdraw, not a flag.** The queued copy is in the
-  driver, or in Claude Code's own input queue. Only taking it back there
-  guarantees the turn-end delivery never repeats what the agent read. A
-  report the driver already handed over answers `AlreadyRead` and is not
-  taken, so nothing reads twice in either direction.
+- **A take needs a withdraw.** The queued copy is in the driver or in Claude
+  Code's own input queue. If the driver already delivered it, the withdraw
+  answers `AlreadyRead` and the CLI does not get a copy.
+- **HTTP hand-off does not prove delivery.** The connection can drop before
+  the CLI prints the report. Persisting `ChildReportTakeOffered` before
+  replying makes the withdrawn card durable across crashes, holds, and open
+  cards. Settlement (`ChildReportTaken`, `CodingAgentInputRead`, or
+  `QueuedMessageRemoved`) closes the offer; until then, the engine keeps the
+  card owed.
 
 ## Consequences
 
 - Both Codex drivers now answer a withdraw: an input still in the driver's
   queue is dropped. One Codex already took stays unwithdrawable.
-- `ChildReportTaken` follows the card on the parent, so the boot refire
-  treats the card as handled.
+- `ChildReportTakeOffered` marks every withdrawn take before the HTTP reply
+  leaves the engine. A card settles once `ChildReportTaken`,
+  `CodingAgentInputRead`, or `QueuedMessageRemoved` names it.
+- Unsettled offers never vanish across session death, holds, or open cards.
+  The live session retries through normal input admission after 30 seconds.
+  The next session delivers still-owed offers on startup, and lifting a hold or
+  closing a card delivers them too. At boot, the engine wakes cleanly idle
+  threads with unsettled offers after the restore boundary. Crash-interrupted,
+  held, stopped, archived, discarded, or recovering threads stay untouched at
+  boot.
 - A coalesced write is not taken: the ledger cannot withdraw part of it, so
   that report still arrives at turn end.
 - An agent that makes no `lucidos` call during its turn still reads the report

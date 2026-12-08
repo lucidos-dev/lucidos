@@ -33,6 +33,15 @@ pub struct Repository {
 
 pub struct RepositoryStore;
 
+fn repository_added(repo: &Repository, path: &str, actor: Option<MessageOrigin>) -> SystemEvent {
+    SystemEvent::RepositoryAdded {
+        repo_id: repo.id.to_string(),
+        name: repo.name.clone(),
+        root_path: path.to_owned(),
+        actor,
+    }
+}
+
 struct UpsertOutcome {
     repo: Repository,
     changed: bool,
@@ -68,7 +77,7 @@ impl RepositoryStore {
     /// registrations of the same path, so the collapse is atomic even when two
     /// callers derive different ids for one path (see the lock comment below).
     ///
-    /// Result: exactly one row, keyed by the deterministic id, at the current path.
+    /// A verified workspace relocation preserves the row's id at its new path.
     ///
     /// The returned flag is true when the row was created or when a
     /// user-visible field (name / path / description) moved. It is false for a
@@ -83,7 +92,6 @@ impl RepositoryStore {
         description: Option<&str>,
         root_commit_sha: Option<&str>,
     ) -> Result<UpsertOutcome, sqlx::Error> {
-        let id = deterministic_id(root_commit_sha, path);
         let mut tx = pool.begin().await?;
         // INVARIANT: Serialize concurrent registrations of the SAME path. The collapse
         // below is keyed on the deterministic `id`, but `path` carries its own
@@ -99,6 +107,15 @@ impl RepositoryStore {
             .bind(path)
             .execute(&mut *tx)
             .await?;
+        let relocated_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM repositories WHERE path = $1 AND path_relocated \
+             AND (root_commit_sha IS NULL OR $2::text IS NULL OR root_commit_sha = $2)",
+        )
+        .bind(path)
+        .bind(root_commit_sha)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let id = relocated_id.unwrap_or_else(|| deterministic_id(root_commit_sha, path));
         let prior: Option<(String, String, Option<String>)> =
             sqlx::query_as("SELECT name, path, description FROM repositories WHERE id = $1")
                 .bind(id)
@@ -118,7 +135,8 @@ impl RepositoryStore {
                  name = EXCLUDED.name, \
                  path = EXCLUDED.path, \
                  description = COALESCE(EXCLUDED.description, repositories.description), \
-                 root_commit_sha = EXCLUDED.root_commit_sha \
+                 root_commit_sha = CASE WHEN $6 THEN COALESCE(EXCLUDED.root_commit_sha, repositories.root_commit_sha) ELSE EXCLUDED.root_commit_sha END, \
+                 path_relocated = $6 \
              RETURNING id, name, path, description, root_commit_sha, created_at",
         )
         .bind(id)
@@ -126,6 +144,7 @@ impl RepositoryStore {
         .bind(path)
         .bind(description)
         .bind(root_commit_sha)
+        .bind(relocated_id.is_some())
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -147,9 +166,8 @@ impl RepositoryStore {
         })
     }
 
-    /// INVARIANT: Register (or re-register) a repository under its deterministic id, and
-    /// announce it. The ONLY way to add a repository: see the type-level doc
-    /// for why the emit is not the caller's choice.
+    /// INVARIANT: Register or re-register a repository and announce it.
+    /// A relocated row keeps its id when its path and repository history still match.
     ///
     /// `RepositoryAdded` fires when the row was created or a user-visible field
     /// moved, never for a no-op re-registration (see [`Self::upsert_row`]).
@@ -193,17 +211,37 @@ impl RepositoryStore {
         if changed {
             event_bus
                 .emit_or_log(
-                    BusEvent::System(SystemEvent::RepositoryAdded {
-                        repo_id: repo.id.to_string(),
-                        name: repo.name.clone(),
-                        root_path: repo.path.clone(),
-                        actor,
-                    }),
+                    BusEvent::System(repository_added(&repo, &repo.path, actor)),
                     "[Repositories] RepositoryAdded",
                 )
                 .await;
         }
         Ok(repo)
+    }
+
+    pub(super) async fn relocate_workspace_paths(
+        bus: &EventBus,
+        relocation: &lucidos_home::workspace_relocation::WorkspaceRelocation,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for repo in Self::list(bus.pool()).await? {
+            let Some(path) = relocation.rebase(std::path::Path::new(&repo.path))? else {
+                continue;
+            };
+            let path = path
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "relocated repository path is not UTF-8")?;
+            let event = repository_added(&repo, &path, None);
+            bus.emit_system_with_mutation(event, move |conn| Box::pin(async move {
+                let result = sqlx::query("UPDATE repositories SET path = $1, path_relocated = TRUE WHERE id = $2 AND path = $3")
+                    .bind(path).bind(repo.id).bind(repo.path).execute(conn).await?;
+                if result.rows_affected() != 1 {
+                    return Err(sqlx::Error::RowNotFound);
+                }
+                Ok(())
+            })).await?;
+        }
+        Ok(())
     }
 
     pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Repository>, sqlx::Error> {

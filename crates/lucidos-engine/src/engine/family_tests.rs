@@ -105,40 +105,56 @@ async fn spawn_idle_parent(bus: &EventBus) -> Uuid {
 }
 
 async fn settle_after_child_completion(bus: &EventBus, pool: &PgPool, parent_id: Uuid) {
-    let is_cc: bool =
-        sqlx::query_scalar("SELECT is_coding_agent FROM thread_summaries WHERE thread_id = $1")
-            .bind(parent_id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    let event = if is_cc {
-        ThreadEvent::CodingAgentIdled {
-            has_changes: false,
-            is_external_repo: false,
-            requires_restart: false,
-            cc_session_id: Some(format!("test-session-{}", parent_id)),
-            coding_agent: crate::runtime::CodingAgent::ClaudeCode,
-            reason: None,
-            worktree_path: None,
-            worktree_head_sha: None,
-            bg_bash_pending: false,
-            turn_end: None,
-        }
-    } else {
-        ThreadEvent::ResponseGenerated {
-            text: "reacted to the child".into(),
-            images: vec![],
-            model: None,
-            reasoning_effort: None,
-        }
-    };
-    bus.emit(BusEvent::Thread {
-        thread_id: parent_id,
-        event,
-        meta: EventMeta::NONE,
-    })
-    .await
-    .unwrap();
+    let mut woken = Some(parent_id);
+    while let Some(thread_id) = woken {
+        let (is_cc, grandparent): (bool, Option<Uuid>) = sqlx::query_as(
+            "SELECT is_coding_agent, parent_thread_id FROM thread_summaries WHERE thread_id = $1",
+        )
+        .bind(thread_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let event = if is_cc {
+            ThreadEvent::CodingAgentIdled {
+                has_changes: false,
+                is_external_repo: false,
+                requires_restart: false,
+                cc_session_id: Some(format!("test-session-{}", thread_id)),
+                coding_agent: crate::runtime::CodingAgent::ClaudeCode,
+                reason: None,
+                worktree_path: None,
+                worktree_head_sha: None,
+                bg_bash_pending: false,
+                turn_end: None,
+            }
+        } else {
+            ThreadEvent::ResponseGenerated {
+                text: "reacted to the child".into(),
+                images: vec![],
+                model: None,
+                reasoning_effort: None,
+            }
+        };
+        bus.emit(BusEvent::Thread {
+            thread_id,
+            event,
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap();
+        woken = match grandparent {
+            Some(grandparent_id) => {
+                let status: String =
+                    sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                        .bind(grandparent_id)
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                (status == "running").then_some(grandparent_id)
+            }
+            None => None,
+        };
+    }
 }
 
 async fn spawn_child(bus: &EventBus, pool: &PgPool, parent_id: Uuid, bring_to_idle: bool) -> Uuid {
@@ -764,6 +780,7 @@ async fn orphaned_question_does_not_block_cascade_and_is_lookup_visible() {
         thread_id: child_id,
         event: ThreadEvent::UserQuestionAsked {
             tool_use_id: orphan_tool_use_id.into(),
+            batch: None,
             cc_session_id: "sid-orphan".into(),
             question: "What now?".into(),
             options: vec![QuestionOption {

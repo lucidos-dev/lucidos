@@ -1206,6 +1206,86 @@ describe('notification read source generation', () => {
       expect(markNotificationRead).not.toHaveBeenCalled();
     } finally { observeSourceGeneration(null); }
   });
+
+  it('waits for restore admission before checking generation on a cold boot', async () => {
+    const { observeSourceGeneration } = await import('../../utils/restoreSourceGeneration');
+    const { installRestoreAdmission } = await import('../../utils/restoreAdmission');
+    const generation = '11111111-1111-4111-8111-111111111111';
+    let admitted = false;
+    const gate = deferred<void>();
+    installRestoreAdmission({
+      wait: () => gate.promise,
+      ready: () => admitted,
+      phase: () => (admitted ? 'admitted' : 'awaiting-hello'),
+    });
+    try {
+      markReadOptimistic('cold-match', generation);
+      markReadOptimistic('cold-stale', 'none');
+      markReadOptimistic('cold-unknown', 'unknown');
+      expect(markNotificationRead).not.toHaveBeenCalled();
+
+      observeSourceGeneration(generation);
+      admitted = true;
+      gate.resolve();
+      await vi.waitFor(() => expect(markNotificationRead).toHaveBeenCalledWith('cold-match'));
+      expect(markNotificationRead).toHaveBeenCalledTimes(1);
+    } finally {
+      installRestoreAdmission({ wait: () => Promise.resolve(), ready: () => true, phase: () => 'admitted' });
+      observeSourceGeneration(null);
+    }
+  });
+
+  it('keeps page-local reads immediate during reconnect and binds pre-reconnect generation', async () => {
+    const { observeSourceGeneration } = await import('../../utils/restoreSourceGeneration');
+    const { installRestoreAdmission } = await import('../../utils/restoreAdmission');
+    const restored = '11111111-1111-4111-8111-111111111111';
+    const row = makeNotification('local-1', false);
+    seedUnread([row]);
+    installRestoreAdmission({
+      wait: () => new Promise(() => {}),
+      ready: () => false,
+      phase: () => 'awaiting-hello',
+    });
+    let reject!: (err: unknown) => void;
+    (markNotificationRead as Mock).mockReturnValueOnce(new Promise<void>((_, r) => { reject = r; }));
+    try {
+      markReadOptimistic('local-1');
+      expect(unreadNotifications.value).toEqual({ status: 'loaded', data: [] });
+      expect(markNotificationRead).toHaveBeenCalledWith('local-1');
+
+      observeSourceGeneration(restored);
+      reject(new TypeError('Failed to fetch'));
+      await vi.waitFor(() => {
+        expect(unreadNotifications.value).toEqual({
+          status: 'loaded',
+          data: [row],
+        });
+      });
+      expect(markNotificationRead).toHaveBeenCalledTimes(1);
+    } finally {
+      installRestoreAdmission({ wait: () => Promise.resolve(), ready: () => true, phase: () => 'admitted' });
+      observeSourceGeneration(null);
+    }
+  });
+
+  it('marks a locally opened inbox detail read immediately during reconnect', async () => {
+    const { installRestoreAdmission } = await import('../../utils/restoreAdmission');
+    const row = makeNotification('local-detail', false);
+    servedNotifications.value = { status: 'loaded', data: [row] };
+    seedUnread([row]);
+    installRestoreAdmission({
+      wait: () => new Promise(() => {}),
+      ready: () => false,
+      phase: () => 'awaiting-hello',
+    });
+    try {
+      await viewNotification('local-detail');
+      expect(unreadNotifications.value).toEqual({ status: 'loaded', data: [] });
+      expect(markNotificationRead).toHaveBeenCalledWith('local-detail');
+    } finally {
+      installRestoreAdmission({ wait: () => Promise.resolve(), ready: () => true, phase: () => 'admitted' });
+    }
+  });
 });
 
 describe('a list load that lands late never overwrites a newer one', () => {

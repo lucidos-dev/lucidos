@@ -43,9 +43,10 @@ async fn status_at(state: &AgentRouteContext, root: &std::path::Path) -> Result<
         managed::settings_provider_available(root, &state.engine.model_routes()).await,
         managed::spec().archive.is_some(),
     );
-    if let Some(path) = path {
-        let binary = crate::driver::detect_binary(Some(&path)).await;
-        status.installed_version = binary.version;
+    if path.is_some() {
+        if let Some(binary) = &status.path {
+            status.installed_version = state.engine.probe_coding_agent_version("Pi", binary).await;
+        }
     }
     Ok(status)
 }

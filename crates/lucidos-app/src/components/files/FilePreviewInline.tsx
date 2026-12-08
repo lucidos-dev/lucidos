@@ -184,8 +184,8 @@ function HandshakeApprovalNotice({ path }: { path: string }) {
   return (
     <div class="file-preview-notice" role="status">
       <strong>This handshake script will not run.</strong> Its content is not
-      approved, so the proxy refuses it. Ask the Lucidos Agent to make the
-      change, or run <code>lucidos handshake approve {unapproved}</code>.
+      approved, so the proxy refuses it. Run{' '}
+      <code>lucidos handshake approve {unapproved}</code> in a terminal.
     </div>
   );
 }

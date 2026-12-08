@@ -3,13 +3,21 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+pub mod claude_transcript;
 pub mod disposable;
 pub mod private;
+pub mod workspace_relocation;
 
 #[cfg(test)]
 mod disposable_tests;
 
 pub const HOME_DIR_NAME: &str = ".lucidos";
+pub const WORKTREES_SUBPATH: &str = ".lucidos/worktrees";
+pub const SHORT_THREAD_ID_LEN: usize = 8;
+
+pub fn thread_worktree_name(short_thread_id: &str) -> String {
+    format!("thread-{short_thread_id}")
+}
 
 pub const E2E_ROOT_DIR_NAME: &str = "e2e-root";
 
@@ -18,6 +26,16 @@ pub const STORAGE_ROOT_MODE: u32 = 0o700;
 pub const GATEWAY_DATA_ENV: &str = "LUCIDOS_GATEWAY_DATA";
 
 pub const GATEWAY_DIR_NAME: &str = "gateway";
+
+pub const WORKSPACES_DIR_NAME: &str = "workspaces";
+
+pub fn workspaces_dir() -> Option<PathBuf> {
+    path().as_deref().map(workspaces_dir_in)
+}
+
+pub fn workspaces_dir_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join(WORKSPACES_DIR_NAME)
+}
 
 pub fn path() -> Option<PathBuf> {
     path_from(std::env::var_os("HOME"))
@@ -35,6 +53,28 @@ fn path_from(home: Option<OsString>) -> Option<PathBuf> {
 /// Shared engine-managed executable tree; readable but never writable by agents.
 pub fn managed_pi_dir_in(lucidos_home: &Path) -> PathBuf {
     lucidos_home.join("pi")
+}
+
+pub fn managed_claude_code_dir_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join("claude-code")
+}
+
+pub fn managed_codex_dir_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join("codex")
+}
+
+pub fn managed_agent_dirs_in(lucidos_home: &Path) -> [PathBuf; 3] {
+    [
+        managed_pi_dir_in(lucidos_home),
+        managed_claude_code_dir_in(lucidos_home),
+        managed_codex_dir_in(lucidos_home),
+    ]
+}
+
+pub const CODING_AGENT_UPDATES_LOCK: &str = ".coding-agent-updates.lock";
+
+pub fn coding_agent_updates_cache_path_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join("coding-agent-updates.json")
 }
 
 /// The folder in a managed pi tree that holds one profile per pi process.

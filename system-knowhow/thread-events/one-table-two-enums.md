@@ -46,7 +46,7 @@ The queue restores it for the first-message event hook ask.
 The scheduler forwards EventBus events to the trigger matcher. Each enum has
 its own gate. The `BusEvent::Thread` branch calls
 `core::event_subscription::is_subscribable` from
-`crates/lucidos-engine/src/scheduler/mod.rs`. It drops three groups:
+`crates/lucidos-scheduler/src/scheduler/mod.rs`. It drops three groups:
 
 - **Per-token streaming** (`ThreadEvent::is_per_token_streaming`): `TextStreamed`, `ThoughtStreamed`, `CodingAgentTextStreamed`, `CodingAgentThoughtStreamed`. Each fires once per text chunk, so a trigger never belongs on one.
 - **Side questions** (`ThreadEvent::is_side_question_event`): `SideQuestionAsked`, `SideQuestionAnswered`, `SideQuestionFailed`, `SideQuestionDismissed`. They record a card no agent may see, so a subscription on one is refused (ADR 0320).
@@ -68,7 +68,7 @@ High-cardinality per-action variants (`ToolCalled`, `ToolResult`, `CodingAgentTo
 What works today (each line is one entry in a trigger's `on` list; full shape in `system-knowhow/triggers.md`):
 
 - `event_type: UserQuestionAsked`: works. Typical use: "push me when a question is raised so I can answer from my phone." Pair `send_notification` with `tap: { kind: 'navigate', to: { target: 'thread', id: '<thread_id>', event_id: '<source_event_id>' } }` to deep-link to the question (worked example in `triggers.md`).
-- `event_type: CodingAgentPermissionRequest` / `CommandPermissionRequested` / `McpPermissionRequested`: **work**. The other blocking requests that should wake the user. `CommandPermissionRequested` is the chat command-guard card (ADR 0002); `McpPermissionRequested` is the chat MCP-tool card.
+- `event_type: CodingAgentPermissionRequest` / `CommandPermissionRequested` / `McpPermissionRequested`: **work**. `CommandPermissionRequested` is the chat command-guard card (ADR 0002); `McpPermissionRequested` is the chat MCP-tool card. To wake the user for a coding-agent permission, filter out [automatic denials](../coding-agent-events/concrete-payload-shapes-2.md#codingagentpermissionrequest--codingagentpermissionresolved).
 - `event_type: CredentialRequested` / `PluginInstallRequested` / `PluginUninstallRequested` / `EmailConfirmRequested` / `OAuthAuthorizationRequested` / `AgentSignInRequested`: **work**. These are *form requests*. Pair one with `FormRequestResolved` (same `request_id`) to learn how it ended. See § Form requests.
 - `event_type: ResponseGenerated` / `ResponseFailed` / `CodingAgentIdled` / `ChangeApplied` / `ChangeHardened` / `TriggerCompleted` / `BackgroundBashCompleted` / every `Change*` / every `Thread*` lifecycle event: **work**.
 - `event_type: ToolCalled` / `CodingAgentToolCalled` / `ContextCaptured` / `ImageDescribed` etc.: **work**, scoped with a `condition:`.
@@ -88,6 +88,9 @@ Second, the recursion cap bounds a chain ACROSS triggers. An event a fire emits 
 A new per-token streaming variant goes into `ThreadEvent::is_per_token_streaming` in the same change. Other `ThreadEvent` variants need no scheduler change. Neither does a new `engine::event_bus::SystemEvent`: being persisted is what makes it subscribable.
 
 The `Triggerable` column in every table below answers "would a trigger fire on this today?" **Triggerable does not mean "good idea to subscribe without a condition"**: scope any per-action variant with `condition:`.
+
+During boot, the scheduler reconstructs trigger definitions before settling
+fires interrupted by the previous shutdown. It starts jobs once the API serves.
 
 ### Triggerable is not the same question as awaitable
 

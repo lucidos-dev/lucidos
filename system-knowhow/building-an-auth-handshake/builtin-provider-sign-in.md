@@ -20,10 +20,11 @@ Without unambiguous auth, usage records `unknown`. The engine never records the 
 ## Decision tree
 
 1. **Single header or query param that doesn't rotate** (Bearer token, API key, basic auth) → `static_credential`. Done.
-2. **Login script returns a session token** (Comfort Cloud, OAuth password grant, anything POSTing username+password to `/login`) → `script_handshake`.
-3. **HMAC signature appended to the query string** in the simple Binance shape (sha256 over `<existing>&timestamp=<ms>`, append `signature=<hex>`) → built-in `hmac_signed`. No code to write.
-4. **Anything else per-request** → `wasm_signer`: another signed payload, HMAC over headers + body, ECDSA / EdDSA, AWS SigV4, a per-call JWT, a binary auth blob. You write a `no_std` Rust module under `signers/<name>/`.
-5. **Multi-step auth** (e.g. session token from a login script AND a per-request signature) → compose: `[script_handshake, wasm_signer]`. Earlier layers' outputs flow into the signer via `prior_layer_outputs`.
+2. **A connected OAuth account's token** (GitHub, Google, Microsoft, Dropbox, Spotify) → `oauth`. No script. For a one-off call, `lucidos proxy --url` needs no entry at all (`lucidos-cli.md`).
+3. **Login script returns a session token** (Comfort Cloud, OAuth password grant, anything POSTing username+password to `/login`) → `script_handshake`.
+4. **HMAC signature appended to the query string** in the simple Binance shape (sha256 over `<existing>&timestamp=<ms>`, append `signature=<hex>`) → built-in `hmac_signed`. No code to write.
+5. **Anything else per-request** → `wasm_signer`: another signed payload, HMAC over headers + body, ECDSA / EdDSA, AWS SigV4, a per-call JWT, a binary auth blob. You write a `no_std` Rust module under `signers/<name>/`.
+6. **Multi-step auth** (e.g. session token from a login script AND a per-request signature) → compose: `[script_handshake, wasm_signer]`. Earlier layers' outputs flow into the signer via `prior_layer_outputs`.
 
 ## On-disk schema
 
@@ -139,6 +140,23 @@ Fix a rejected entry by editing `data/config/apis.json` and restarting the works
 
 Use the LLM `request_credential` tool (or the credentials UI) to register the credential, then add a one-line entry to `apis.json`. No code. See `system-knowhow/lucidos-cli.md` for the call syntax.
 
+## Layer 1b: `oauth`
+
+Sends the connected account's access token for `provider` as `Authorization: Bearer <token>`. The engine refreshes it when it nears expiry, and force-refreshes it once after a 401.
+
+```json
+{
+  "github-api": {
+    "base_url": "https://api.github.com",
+    "auth": { "pipeline": [ { "type": "oauth", "provider": "github" } ] }
+  }
+}
+```
+
+`provider` names the connected account, so a *derived provider* works the same way. A dedicated YouTube connection named `gyoutube` on Google's endpoints takes `{"type": "oauth", "provider": "gyoutube"}` with `"base_url": "https://www.googleapis.com"`.
+
+The token goes only to the https hosts of the provider that issued it: Google, Microsoft, GitHub, Dropbox or Spotify. The issuer is read from the token endpoint (`token_url`) of the account's OAuth client, never from its name. So a connection named `google` whose client points elsewhere sends nothing. An entry whose `base_url` is any other host answers 502 and the token is never sent, so rewriting `base_url` cannot redirect it. A connection on any other token endpoint cannot use this layer. With no account connected, a call answers 502 and says to connect one.
+
 ## Layer 2: `script_handshake`
 
 For login dances. The engine shares one in-memory cache across the workspace's proxy pipelines. Each handshake entry has its own expiry, capped at 365 days. Concurrent requests for the same uncached entry share one `python3` run. An upstream 401 on a cache hit invalidates that entry and retries once. Restarting the workspace clears the cache.
@@ -147,22 +165,22 @@ For login dances. The engine shares one in-memory cache across the workspace's p
 
 - **Where the file lives.** `script` resolves under `data/scripts/` and nowhere else: `data/scripts/auth/foo.py` is `"script": "scripts/auth/foo.py"`. A path outside `scripts/` is refused when `apis.json` loads, naming the provider and the value. This matches the approve route, and stops `"script": ".env"` naming the gitignored config.
 - **Two spellings, one file.** Write `"scripts/auth/foo.py"`. An older config's `"data/scripts/auth/foo.py"` still resolves, because the redundant `data/` comes off once. Only once: `"data/data/scripts/x.py"` is refused, and `"data/.env"` reduces to `".env"` and is refused too.
-- **A script runs only if Lucidos recorded who wrote it** (ADR 0144).
-  `data/scripts/` is writable over the API, and an app UI reaches that API with
-  your authority. So the engine records a script only when its OWN file tools
-  write it. That happens when you ask the Lucidos Agent to write or edit it. A
-  save from the Files panel, an editor, or a plugin install leaves the script
-  unapproved.
+- **A script runs only once the owner approved its current bytes** (ADR 0698).
+  The script receives raw secrets, so no agent write, Files panel save, editor
+  or plugin install approves it. That includes a script the Lucidos Agent wrote
+  for you.
 
   An unapproved script answers 502 with
-  `auth handshake script '<path>' is not approved, so it will not run`. Two ways
-  back: ask the agent to make the change, or run
-  `lucidos handshake approve scripts/auth/<name>.py`. `lucidos handshake list`
-  shows the state of every script `apis.json` names. The Files panel shows the
-  same warning when you open one.
+  `auth handshake script '<path>' is not approved, so it will not run`. The
+  owner approves it by running `lucidos handshake approve scripts/auth/<name>.py`
+  in their own terminal. An agent or bare unattested caller is refused (ADR 0753).
+  `lucidos handshake list` shows the state of every script `apis.json` names.
+  The Files panel shows the same warning when you open one.
 
   Approval is per content hash, not per path. Overwriting an approved script
-  does not inherit its standing.
+  does not inherit its standing. The approve API requires `sha256`, which the
+  CLI computes before calling. A rewrite before approval lands invalidates the
+  digest; read the changed file and approve again.
 - **A script's token goes to one host, and `apis.json` cannot move it.** No
   stored credential's scope covers a minted token. So the record carries a
   `base_url` column beside the hash (ADR 0144 decision 4). It fills the first
@@ -185,7 +203,7 @@ For login dances. The engine shares one in-memory cache across the workspace's p
   approved to receive. To change it on purpose, edit that column.
 - **The path must be relative, with no `..` anywhere in it.** Any `..` substring is refused, not just a `..` segment. A rejected value takes out that one entry, naming the provider and the value, and a call to it answers 502. See "A bad entry is rejected, never fatal" above.
 - **`credential` is optional.** When set, the engine injects it as env vars (table below) before the script runs. When omitted, this layer injects no `CRED_*` var, and the script sources its secret itself (OS keychain, OAuth-only exchange, etc.).
-- Env var shape depends on the credential's type. It is the same convention `run_python` / `run_bash` use, so a script works under either. A handshake gets its configured credential without naming it. `run_python` / `run_bash` set one only when the text names it (`system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses):
+- Env var shape depends on the credential's type. These mappings belong only to the approved engine-run handshake. General `run_python` and `run_bash` commands receive no stored credentials. The owner approves the handshake's bytes and credential mapping before it runs:
 
   | Credential type | Env vars injected |
   |---|---|
@@ -198,7 +216,7 @@ For login dances. The engine shares one in-memory cache across the workspace's p
   Transform for `<NAME>`: uppercase the credential's `service_name`, then replace every character outside `A-Z 0-9 _` with `_`. So `comfort-cloud` (password) → `CRED_COMFORT_CLOUD_USERNAME` + `CRED_COMFORT_CLOUD_PASSWORD`; `firebase-web-api-key` (api_key) → `CRED_FIREBASE_WEB_API_KEY`; `email:work` → `CRED_EMAIL_WORK`. The result is always a legal shell identifier. Any credential type works: pick the one that honestly describes the secret.
 - **Optional OAuth env vars.** For each provider in `oauth_providers: ["<name>", ...]`, the engine looks up the connected OAuth account and refreshes an expired access token. It injects `OAUTH_<UPPER>_ACCESS_TOKEN` (always) and `OAUTH_<UPPER>_EMAIL` (when known), with the same name transform. So `["google"]` exposes `OAUTH_GOOGLE_ACCESS_TOKEN`. If the provider is not connected, the layer fails with a 502 naming it, the script never runs, and the message points at `connect_oauth_account`.
 - **The script's whole environment is those credentials plus a fixed runtime allowlist.** It inherits nothing else, so a handshake cannot read the database password or another provider's key. The allowlist is `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and `LUCIDOS_WORKSPACE` (`RUNTIME_ENV_ALLOWLIST` in `api/proxy_script_runner.rs`). So there is no other `LUCIDOS_*` setting, no `DATABASE_URL`, and no provider key. A script needing another value takes it as a credential.
-- **A handshake script gets only `CRED_*` and `OAUTH_*` names, never a credential's custom env var name.** A custom name such as `GITHUB_TOKEN` reaches a `run_bash` or `run_python` call that names it, but the engine drops it here and logs the drop. It passes only `CRED_` or `OAUTH_` followed by `A-Z`, `0-9` and `_`. So no name can set a loader hook (`PYTHONPATH`), a proxy (`HTTPS_PROXY`) or a runtime name (`PATH`). Read the canonical `CRED_<NAME>`, which always arrives.
+- **A handshake script gets only `CRED_*` and `OAUTH_*` names, never a credential's custom env var name.** The engine drops custom aliases here and logs the drop. General `run_bash` and `run_python` commands receive no stored value under aliases either. The handshake passes only `CRED_` or `OAUTH_` followed by `A-Z`, `0-9` and `_`. So no name can set a loader hook (`PYTHONPATH`), a proxy (`HTTPS_PROXY`) or a runtime name (`PATH`). Read the canonical `CRED_<NAME>`, which always arrives.
 - **The script is self-contained.** It may import the standard library and
   anything installed for `python3`, but not a module beside it. Its directory is
   writable over the API, so a module there is unapproved code. A file named

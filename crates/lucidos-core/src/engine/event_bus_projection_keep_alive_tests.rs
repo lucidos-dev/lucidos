@@ -135,6 +135,7 @@ async fn a_card_ends_the_keep_alive_turn() {
         thread_id,
         ThreadEvent::UserQuestionAsked {
             tool_use_id: "toolu_q".into(),
+            batch: None,
             cc_session_id: "s".into(),
             question: "which one?".into(),
             options: vec![],

@@ -133,6 +133,21 @@ describe('thread find passages', () => {
     }
   });
 
+  it('reads the displayed permission choice, not the raw option label', () => {
+    const passages = transcriptPassages(threadState([
+      {
+        type: 'UserQuestionAsked', tool_use_id: 'apply-card', cc_session_id: '', question: 'Apply the change?',
+        multi_select: false, options: [{ id: 'no', label: 'Refuse' }],
+        permission_request: { action: 'apply', choices: { no: { kind: 'refuse' } } },
+      },
+      { type: 'UserQuestionAnswered', tool_use_id: 'apply-card', answer: { kind: 'Selected', option_id: 'no' }, quiet: true },
+    ]), freshText);
+    drawThread([]);
+    const note = passages.find(passage => passage.text === 'Choice recorded: Deny.');
+    expect(note).toBeDefined();
+    expect(drawnText(note!)).toBe(note!.text);
+  });
+
   it('count the turn-limit card, as drawn', () => {
     const passages = transcriptPassages(threadState([
       { type: 'MessageReceived', text: 'Go on' } as ThreadEvent,

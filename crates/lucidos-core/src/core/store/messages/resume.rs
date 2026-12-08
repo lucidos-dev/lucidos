@@ -1,5 +1,7 @@
 use super::collect_dismissed_event_ids;
 use crate::core::EventRow;
+use crate::engine::thread_events::{annotate_tool_result, ToolResultOutcome};
+use serde::Deserialize;
 
 pub const RESUME_VERBATIM_TOOL_TAIL: usize = 3;
 
@@ -42,7 +44,16 @@ pub struct ResumeToolPair {
     pub tool_name: String,
     pub args: serde_json::Value,
     pub result: Option<String>,
-    pub succeeded: bool,
+    outcome: Option<ToolResultOutcome>,
+    summary: Option<String>,
+    legacy_success: bool,
+}
+
+impl ResumeToolPair {
+    pub fn succeeded(&self) -> bool {
+        self.outcome
+            .map_or(self.legacy_success, ToolResultOutcome::is_success)
+    }
 }
 
 pub(crate) use crate::llm::validate::ORPHAN_TOOL_RESULT_STUB;
@@ -77,7 +88,9 @@ pub fn collect_tool_pairs_chronological(events: &[EventRow]) -> Vec<ResumeToolPa
                     tool_name: tool_name.clone(),
                     args,
                     result: None,
-                    succeeded: false,
+                    outcome: None,
+                    summary: None,
+                    legacy_success: false,
                 });
                 pending.push((slot_idx, tool_name));
             }
@@ -109,11 +122,12 @@ pub fn collect_tool_pairs_chronological(events: &[EventRow]) -> Vec<ResumeToolPa
                         .to_string();
                     if let Some(slot) = slots.get_mut(slot_idx) {
                         slot.result = Some(result);
-                        slot.succeeded = event
+                        slot.outcome = event
                             .payload
-                            .get("success")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true);
+                            .get("outcome")
+                            .and_then(|value| ToolResultOutcome::deserialize(value).ok());
+                        slot.summary = event.payload["summary"].as_str().map(str::to_string);
+                        slot.legacy_success = event.payload["success"].as_bool().unwrap_or(true);
                     }
                 }
             }
@@ -174,7 +188,12 @@ pub fn build_resume_tool_blocks_with_skip_ids(
         let content = match &p.result {
             None => ORPHAN_TOOL_RESULT_STUB.to_string(),
             Some(result) => {
-                knowhow_body_stub(p, result, loaded_knowhow_ids).unwrap_or_else(|| result.clone())
+                let body = knowhow_body_stub(p, result, loaded_knowhow_ids);
+                annotate_tool_result(
+                    p.outcome.unwrap_or(ToolResultOutcome::Success),
+                    p.summary.as_deref(),
+                    body.as_deref().unwrap_or(result),
+                )
             }
         };
         messages.push(crate::llm::Message {
@@ -200,7 +219,7 @@ fn knowhow_body_stub(
     loaded_knowhow_ids: &std::collections::HashSet<String>,
 ) -> Option<String> {
     if pair.tool_name != crate::llm::tool_names::LOAD_KNOWHOW
-        || !pair.succeeded
+        || !pair.succeeded()
         || crate::core::knowhow::is_not_found_body(result)
     {
         return None;

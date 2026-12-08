@@ -1,13 +1,144 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { buildScoreboard, crateGraph, laneWaitBreakdown, summarize, suiteTimings, TOO_FEW_BELOW } from './unit-costs.mjs';
+import { readFileSync, readdirSync } from 'node:fs';
+import { buildScoreboard, crateGraph, ENGINE_BUILD_LABEL, FRESH_ENGINE_BUILD_LABEL, isEngineBuildLeaseLabel, laneWaitBreakdown, readyToLandBreakdown, summarize, suiteTimings, TOO_FEW_BELOW } from './unit-costs.mjs';
 
 const MIN = 60_000;
 
 function load(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), 'utf8'));
 }
+
+test('the worked example keeps its rollout and lead time', () => {
+  const { events, observed_at } = load('worked-example');
+  const { lead_time, stages, coverage, changes } = buildScoreboard(events, { observedAt: observed_at, days: 7 });
+  const golden = JSON.parse(readFileSync(new URL('./worked-example-rollout.golden.json', import.meta.url), 'utf8'));
+  assert.deepEqual({ lead_time, stages, coverage, changes }, golden);
+});
+
+function fixtureBoard(name, selectEvents = (events) => events) {
+  const { events, observed_at } = load(name);
+  return buildScoreboard(selectEvents(events), { observedAt: observed_at, days: 7 });
+}
+
+test('the existing stage, lead time, wait and change rows stay stable', () => {
+  const golden = JSON.parse(readFileSync(new URL('./ready-to-land-baseline.golden.json', import.meta.url), 'utf8'));
+  for (const [name, expected] of Object.entries(golden)) {
+    const { stages, lead_time, waits, changes } = fixtureBoard(name);
+    assert.deepEqual({ stages, lead_time, waits, changes }, expected, name);
+  }
+});
+
+test('ready-to-land coverage matches the stage table and closed parts sum on every fixture', () => {
+  for (const file of readdirSync(new URL('./fixtures/', import.meta.url))) {
+    const { stages, unit_costs } = fixtureBoard(file.replace(/\.json$/, ''));
+    const { coverage, parts, records } = unit_costs.ready_to_land_breakdown;
+    const stage = stages['ready-to-land'];
+    assert.equal(coverage.closed, stage?.visits.n ?? 0, file);
+    assert.equal(coverage.open, stage?.open ?? 0, file);
+    assert.equal(coverage.unknown, stage?.unknown ?? 0, file);
+    const missing = Object.values(coverage.missing).reduce((sum, n) => sum + n, 0);
+    assert.equal(coverage.visits, coverage.closed + coverage.open + coverage.unknown + missing, file);
+    assert.equal(records.length, coverage.visits, file);
+    for (const key of ['visit', 'apply_wait', 'rest']) assert.equal(parts[key].n, coverage.closed, file);
+    assert.equal(parts.apply_wait_when_recorded.n, coverage.with_apply_wait, file);
+    for (const record of records.filter((r) => r.state === 'closed')) {
+      assert.ok(record.apply_wait_ms >= 0 && record.rest_ms >= 0, file);
+      assert.equal(record.apply_wait_ms + record.rest_ms, record.visit_ms, file);
+    }
+  }
+});
+
+test('standing Apply at entry is recorded without inventing a wait', () => {
+  const { coverage, records: [visit] } = fixtureBoard('overlapping-waits').unit_costs.ready_to_land_breakdown;
+  assert.equal(coverage.standing_apply_at_entry, 1);
+  assert.equal(coverage.no_apply_wait_other, 0);
+  assert.equal(visit.standing_apply_at_entry, true);
+  assert.equal(visit.apply_wait_ms, 0);
+});
+
+test('standing Apply at entry does not hide the wait after it is dropped', () => {
+  const board = fixtureBoard('apply-failed-return', ([proposal, ...rest]) => [
+    { seq: 0, at: '2026-11-02T09:59:00Z', type: 'StandingApplyArmed', thread: proposal.thread, data: {} },
+    proposal,
+    { seq: 1.5, at: '2026-11-02T10:04:00Z', type: 'StandingApplyDropped', thread: proposal.thread, data: {} },
+    ...rest,
+  ]);
+  const { coverage, records: [visit] } = board.unit_costs.ready_to_land_breakdown;
+  assert.equal(coverage.standing_apply_at_entry, 1);
+  assert.equal(coverage.with_apply_wait, 2);
+  assert.equal(visit.standing_apply_at_entry, true);
+  assert.equal(visit.apply_wait_ms, 6 * MIN);
+});
+
+test('a same-timestamp Apply without standing Apply is a closed visit with no elapsed wait', () => {
+  const { coverage } = fixtureBoard('overlapping-waits', (events) => events.filter((e) => e.type !== 'StandingApplyArmed')).unit_costs.ready_to_land_breakdown;
+  assert.equal(coverage.closed, 1);
+  assert.equal(coverage.standing_apply_at_entry, 0);
+  assert.equal(coverage.no_apply_wait_other, 1);
+});
+
+test('rework and failed Apply keep each ready-to-land visit separate', () => {
+  for (const name of ['rework-after-proposal', 'apply-failed-return']) {
+    const { coverage, records } = fixtureBoard(name).unit_costs.ready_to_land_breakdown;
+    assert.equal(coverage.changes, 1, name);
+    assert.equal(coverage.repeat_visits, 1, name);
+    assert.equal(coverage.changes_with_repeats, 1, name);
+    assert.deepEqual(records.map((v) => v.index), [0, 1], name);
+    assert.deepEqual(records.map((v) => v.apply_wait_ms / MIN), [10, 5], name);
+    assert.deepEqual(records.map((v) => v.rest_ms / MIN), name === 'apply-failed-return' ? [0, 5] : [80, 0], name);
+  }
+});
+
+test('open, discarded and superseded visits stay out of the percentiles', () => {
+  const board = fixtureBoard('discarded-ready-to-land', ([proposal, discarded]) => [
+    { ...proposal, seq: 0, data: { ...proposal.data, change_id: 'superseded' } },
+    proposal,
+    discarded,
+    { ...proposal, seq: 3, thread: 'thread-b' },
+  ]);
+  const { coverage, parts, records } = board.unit_costs.ready_to_land_breakdown;
+  assert.equal(coverage.visits, 3);
+  assert.equal(coverage.open, 1);
+  assert.deepEqual(coverage.missing, { discarded: 1, superseded: 1 });
+  assert.equal(parts.visit.n, 0);
+  assert.deepEqual(records.map((v) => v.state), ['missing', 'missing', 'open']);
+  assert.deepEqual(records.map((v) => v.visit_ms), [null, null, null]);
+});
+
+test('Apply intervals are clipped to the visit and overlaps count once', () => {
+  const { coverage, records: [closed, unknown] } = readyToLandBreakdown([{ change: {
+    thread: 'thread-a',
+    changeId: 'change-a',
+    visits: [
+      { stage: 'ready-to-land', start: 10, end: 30 },
+      { stage: 'ready-to-land', start: 40, end: null, endUnknown: true },
+    ],
+    conditions: [
+      { kind: 'apply', start: 5, end: 17 },
+      { kind: 'apply', start: 15, end: 20 },
+      { kind: 'apply', start: 25, end: 35 },
+      { kind: 'apply', start: 1, end: 2 },
+      { kind: 'question', start: 10, end: 30 },
+    ],
+  } }]);
+  assert.equal(coverage.clipped, 2);
+  assert.equal(coverage.unknown, 1);
+  assert.equal(coverage.closed, 1);
+  assert.equal(closed.apply_wait_ms, 15);
+  assert.equal(closed.rest_ms, 5);
+  assert.equal(unknown.state, 'unknown');
+});
+
+test('engine build labels match the shell emitter', () => {
+  const shell = readFileSync(new URL('../lib/workspace.sh', import.meta.url), 'utf8');
+  const lease = shell.match(/^\s*label="([^"]+\(\$profile\))"$/m)?.[1];
+  assert.equal(lease, `${ENGINE_BUILD_LABEL} ($profile)`);
+  assert.ok(isEngineBuildLeaseLabel(lease.replace('$profile', 'local-release')));
+  assert.ok(shell.includes(`cargo_build_in_slot "${ENGINE_BUILD_LABEL}"`));
+  assert.ok(shell.includes('cargo_in_slot "$label ($profile)" build'));
+  assert.ok(shell.includes(`cargo_in_slot "${FRESH_ENGINE_BUILD_LABEL}"`));
+});
 
 const METADATA = {
   workspace_root: '/work/example-repo',

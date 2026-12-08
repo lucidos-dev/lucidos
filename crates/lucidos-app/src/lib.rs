@@ -800,6 +800,13 @@ impl StartupShow {
             .store(wanted, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Stand both startup-show racers down when restored extra windows take
+    /// over and `main` was not part of the session.
+    fn cancel(&self) {
+        self.wanted
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn claim(&self, menu_bar_only: bool) -> bool {
         self.wanted.load(std::sync::atomic::Ordering::SeqCst)
             && !menu_bar_only
@@ -808,6 +815,10 @@ impl StartupShow {
 }
 
 static STARTUP_SHOW: StartupShow = StartupShow::new();
+
+pub(crate) fn cancel_startup_show() {
+    STARTUP_SHOW.cancel();
+}
 
 /// What the startup show does to `main`, in the order it must go out.
 ///
@@ -880,6 +891,9 @@ fn show_startup_window(app: &tauri::AppHandle) -> bool {
 /// The steps above, run on the main thread. One block, so nothing can land
 /// between them.
 fn startup_clamp_and_show(app: &tauri::AppHandle) {
+    if window_screen::is_dismissed(app_window::MAIN_WINDOW_LABEL) {
+        return;
+    }
     for step in STARTUP_SHOW_STEPS {
         match step {
             // A remembered frame is the client choosing, and is judged before
@@ -1854,6 +1868,15 @@ mod tests {
                 .count()
         });
         assert_eq!(winners, 1, "exactly one racer may show the window");
+    }
+
+    #[test]
+    fn cancelling_the_startup_show_stands_both_racers_down() {
+        let gate = StartupShow::new();
+        gate.arm(true);
+        gate.cancel();
+        assert!(!gate.claim(false));
+        assert!(!gate.claim(false));
     }
 
     #[test]

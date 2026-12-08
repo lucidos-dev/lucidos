@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use lucidos_engine::engine::command_guard_corpus::GuardCorpus as LabelledSet;
+use lucidos_guard::engine::command_guard_corpus::GuardCorpus as LabelledSet;
 use serde::Serialize;
 
 use crate::candidate::{candidate, percentile, pinned_provider, provider_for};
@@ -45,7 +45,7 @@ pub async fn run(set: &Path, candidates: &[String], out: &Path) -> Fallible<()> 
         for item in set.command.iter().filter(|item| item.model) {
             let (command, outside) = item.judge_command(Path::new("/workspace"));
             let started = Instant::now();
-            let answer = lucidos_engine::engine::classify_command_for_eval(
+            let answer = lucidos_guard::engine::classify_command_for_eval(
                 provider.clone(),
                 candidate.effort.map(str::to_string),
                 item.python,

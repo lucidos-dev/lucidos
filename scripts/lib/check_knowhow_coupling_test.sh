@@ -287,7 +287,8 @@ class CouplingTests(unittest.TestCase):
         owners = subprocess.check_output(['git', '-C', str(repo), 'grep', '-l', '-F',
                                          'pub(crate) fn chat_tools(', '--',
                                          'crates/lucidos-engine/src/*.rs',
-                                         'crates/lucidos-agents-api/src/*.rs']).decode().splitlines()
+                                         'crates/lucidos-chat/src/*.rs',
+                                         'crates/lucidos-api/src/*.rs']).decode().splitlines()
         self.assertEqual(len(owners), 1, owners)
         owner = owners[0]
         self.assertIn('CONTENT TAXONOMY', (repo / owner).read_text())

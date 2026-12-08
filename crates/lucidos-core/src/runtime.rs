@@ -3,6 +3,9 @@
 
 pub mod capabilities;
 pub mod notes_visibility;
+pub mod process_group;
+#[cfg(any(test, feature = "test-support"))]
+pub mod stub_executable;
 
 pub use crate::core::coding_agent::AgentId;
 pub use crate::engine::thread_events::CodingAgent;
@@ -36,6 +39,22 @@ pub struct AgentUsageSnapshot {
     pub output_tokens: u32,
     pub cache_read_tokens: u32,
     pub cache_creation_tokens: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCallStatus {
+    Success,
+    Error,
+}
+
+impl ToolCallStatus {
+    pub fn from_is_error(is_error: bool) -> Self {
+        if is_error {
+            Self::Error
+        } else {
+            Self::Success
+        }
+    }
 }
 
 /// Canonical event emitted by a coding agent. Implementors translate their
@@ -117,7 +136,7 @@ pub enum AgentEvent {
     /// boundaries. Empty when the underlying CLI omits the id.
     ToolResult {
         output: String,
-        status: String,
+        status: ToolCallStatus,
         id: String,
         /// The sub-agent call this came from. `None` for the session's own work.
         parent_tool_use_id: Option<String>,

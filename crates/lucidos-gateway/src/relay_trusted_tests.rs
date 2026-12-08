@@ -84,6 +84,35 @@ async fn trusted_pairing_serves_bs_own_client_stamped_for_as_origin() {
 }
 
 #[tokio::test]
+async fn a_slow_peer_shell_finishes_the_same_navigation_after_a_fast_probe() {
+    let p = trusted(false).await;
+    let held = hold_document(&p, "/");
+    let url = "/dev@cloud/?notification=example%3A42";
+    let splash = opening_splash(&p, url).await;
+    assert!(splash.contains("Opening notification"));
+    assert!(!splash.contains("data-peer-client"));
+    assert_eq!(held.probes.load(Ordering::SeqCst), 1);
+
+    held.release.close();
+    assert_eq!(
+        p.device_get(url, SPLASH_WAIT).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let shell = p.device_get(url, DOCUMENT).await;
+    assert_eq!(shell.status(), StatusCode::OK);
+    assert!(String::from_utf8(body_bytes(shell).await)
+        .unwrap()
+        .contains("data-peer-client"));
+    assert_eq!(held.probes.load(Ordering::SeqCst), 1);
+    let seen = p.seen.lock().unwrap();
+    let documents: Vec<_> = seen
+        .iter()
+        .filter(|path| !path.starts_with("/api/"))
+        .collect();
+    assert_eq!(documents, &["/?notification=example%3A42"]);
+}
+
+#[tokio::test]
 async fn trusted_pairing_never_runs_a_b_worker() {
     let p = trusted(false).await;
     let response = p.device_get("/dev@cloud/sw.js", &[]).await;

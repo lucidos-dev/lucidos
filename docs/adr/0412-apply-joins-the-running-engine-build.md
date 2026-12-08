@@ -45,6 +45,9 @@ they are tested over a stub build without cargo.
 
 ## Consequences
 
+[ADR 0871](0871-apply-coalesces-engine-builds.md) adds a quiet window before
+the first build started by Apply or self-heal.
+
 - A build in flight runs to completion, even when an Apply lands mid-build.
 - `build_state` stays `Building` across a follow-up, and the elapsed counter
   keeps counting from the first start.

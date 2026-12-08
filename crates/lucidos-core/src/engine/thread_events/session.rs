@@ -144,6 +144,8 @@ pub enum FreshSessionReason {
     ResumeFailed,
     /// No resumable session was recorded for the thread's account.
     NoResumableSession,
+    /// The workspace moved, and this Claude Code session could not be resumed there.
+    WorkspaceRelocated,
     /// The provider's safety systems blocked the previous session's last turn.
     /// Resuming would replay the history that tripped the block.
     ProviderBlocked,

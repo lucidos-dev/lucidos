@@ -273,6 +273,8 @@ With `create` or `update`, use `--folder-grants '["/opt/example"]'` and
 `--program-grants '["example"]'` to request grants as part of the write.
 Lucidos puts the additions on one permission card in the calling thread.
 The owner approves the listed access before it joins the trigger's settings.
+By default, an answer records the choice without waking the calling thread.
+Pass `--wake-on-grant-answer true` if you need a new turn to follow up.
 
 On `--model`, `--reasoning-effort` and `--provider`, the value `null` clears
 that pin. A pin flag left out keeps the pin as it is. Other flags store `null`

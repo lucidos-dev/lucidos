@@ -43,10 +43,19 @@ pub(crate) struct FrozenMember {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum FrozenResource {
-    Registered { workspace: Workspace },
+    Registered { workspace: Box<Workspace> },
     Folder { directory: PathBuf },
     Database { database: String },
 }
+
+impl FrozenResource {
+    pub(crate) fn registered(workspace: Workspace) -> Self {
+        Self::Registered {
+            workspace: Box::new(workspace),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Batch {
     pub id: String,
@@ -187,7 +196,23 @@ where
     entry.phase = crate::trash::Phase::Completed;
     entry.save(&root)
 }
-pub(super) struct ResourcePublicationLock(std::fs::File);
+pub(crate) struct ResourcePublicationLock(std::fs::File);
+impl ResourcePublicationLock {
+    pub(crate) fn acquire(root: &Path) -> Result<Self, BoxError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(root)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(root.join("workspace-resources.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+}
+
 impl Drop for ResourcePublicationLock {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(&self.0);
@@ -284,21 +309,7 @@ impl GatewayState {
     }
 
     pub(super) fn resource_publication_lock(&self) -> Result<ResourcePublicationLock, ApiError> {
-        let acquire = || -> Result<ResourcePublicationLock, BoxError> {
-            use std::os::unix::fs::OpenOptionsExt;
-            let root = &self.inner.snapshot_home;
-            std::fs::create_dir_all(root)?;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(root.join("workspace-resources.lock"))?;
-            fs2::FileExt::try_lock_exclusive(&file)?;
-            Ok(ResourcePublicationLock(file))
-        };
-        acquire().map_err(|e| {
+        ResourcePublicationLock::acquire(&self.inner.snapshot_home).map_err(|e| {
             ApiError::conflict(format!(
                 "workspace resources are busy or unavailable; retry: {e}"
             ))
@@ -643,9 +654,7 @@ impl GatewayState {
                     let current = registry
                         .get(&workspace.id)
                         .ok_or_else(|| ApiError::conflict("workspace was removed"))?;
-                    FrozenResource::Registered {
-                        workspace: current.clone(),
-                    }
+                    FrozenResource::registered(current.clone())
                 } else if row.state == "database-only" {
                     FrozenResource::Database {
                         database: row
@@ -733,7 +742,7 @@ impl GatewayState {
             members.push(FrozenMember {
                 id: workspace.id.clone(),
                 fingerprint,
-                resource: FrozenResource::Registered { workspace },
+                resource: FrozenResource::registered(workspace),
                 retained_branches,
             });
         }
@@ -1252,9 +1261,7 @@ mod tests {
                         registry.workspaces.push(workspace.clone());
                         registry.save(&state.inner.registry_path).unwrap();
                     }
-                    FrozenResource::Registered {
-                        workspace: workspace.clone(),
-                    }
+                    FrozenResource::registered(workspace.clone())
                 } else {
                     FrozenResource::Folder {
                         directory: source.clone(),
@@ -1784,9 +1791,14 @@ mod tests {
             if id == "unselected" {
                 continue;
             }
-            postgres::ensure(&backend, id, state.app_data(), None)
-                .await
-                .unwrap();
+            postgres::ensure(
+                &backend,
+                id,
+                state.app_data(),
+                postgres::DatabaseStartup::Restore,
+            )
+            .await
+            .unwrap();
             postgres::cleanup_query_database(
                 &backend,
                 state.app_data(),
@@ -2010,7 +2022,7 @@ mod tests {
             let member = FrozenMember {
                 id: workspace.id.clone(),
                 fingerprint: "observed".into(),
-                resource: FrozenResource::Registered { workspace },
+                resource: FrozenResource::registered(workspace),
                 retained_branches: vec!["saved".into()],
             };
             let mut members = vec![member];
@@ -2023,7 +2035,7 @@ mod tests {
             members.push(FrozenMember {
                 id: other.id.clone(),
                 fingerprint: "observed".into(),
-                resource: FrozenResource::Registered { workspace: other },
+                resource: FrozenResource::registered(other),
                 retained_branches: vec![],
             });
             assert_eq!(
@@ -2054,13 +2066,11 @@ mod tests {
             members: vec![FrozenMember {
                 id: "sample".into(),
                 fingerprint: "observed".into(),
-                resource: FrozenResource::Registered {
-                    workspace: Workspace::gateway_provisioned(
-                        "sample".into(),
-                        "Protected".into(),
-                        9100,
-                    ),
-                },
+                resource: FrozenResource::registered(Workspace::gateway_provisioned(
+                    "sample".into(),
+                    "Protected".into(),
+                    9100,
+                )),
                 retained_branches: vec![],
             }],
             results: vec![],
@@ -2120,13 +2130,11 @@ mod tests {
                 members: vec![FrozenMember {
                     id: "scratch".into(),
                     fingerprint: "old".into(),
-                    resource: FrozenResource::Registered {
-                        workspace: Workspace::gateway_provisioned(
-                            "scratch".into(),
-                            "Scratch".into(),
-                            9100,
-                        ),
-                    },
+                    resource: FrozenResource::registered(Workspace::gateway_provisioned(
+                        "scratch".into(),
+                        "Scratch".into(),
+                        9100,
+                    )),
                     retained_branches: vec![],
                 }],
                 results: vec![],
@@ -2219,9 +2227,7 @@ mod tests {
             members: vec![FrozenMember {
                 id: ws.id.clone(),
                 fingerprint: "old".into(),
-                resource: FrozenResource::Registered {
-                    workspace: ws.clone(),
-                },
+                resource: FrozenResource::registered(ws.clone()),
                 retained_branches: vec![],
             }],
             results: vec![],

@@ -63,6 +63,10 @@ card appears inline there, so never open another thread just to host it.
 A folder path must name an existing directory. Lucidos refuses relative paths,
 paths with `..`, the filesystem root and the home directory itself.
 
+The answer records the choice without starting a new turn by default. Set
+`wake_on_grant_answer: true` on create or update if you need to follow up in
+that thread after the owner answers. This does not run the trigger by itself.
+
 For an existing trigger, you can also ask in advance with
 `lucidos ask-permission grant-trigger-folders --trigger <id> --folder <path> --reason "<why>"`
 or `grant-trigger-programs` with `--program <name>`. Repeat a flag to include

@@ -1,7 +1,7 @@
 use crate::support::{unique_marker, workspace_path};
 use std::process::Command;
 
-fn lucidos_bin() -> std::path::PathBuf {
+pub(crate) fn lucidos_bin() -> std::path::PathBuf {
     let test_exe = std::env::current_exe().expect("current_exe");
     let target_profile_dir = test_exe
         .parent()
@@ -490,7 +490,7 @@ fn captured_headers(request: &str) -> axum::http::HeaderMap {
 
 #[test]
 fn the_cli_carries_the_origin_token_the_engine_minted() {
-    use lucidos_agents_api::api::actor::build_message_origin;
+    use lucidos_engine::api_shared::actor::build_message_origin;
     use lucidos_engine::core::subprocess_origin::{
         init_agent_origin_secret, mint_agent_origin_token, ENV_AGENT_ORIGIN_TOKEN,
         HEADER_AGENT_ORIGIN_TOKEN,

@@ -11,8 +11,8 @@ use super::{
     AbortCause, ActorMode, AnswerKind, ApplyNowOutcome, CacheKeepAliveStatus, CancelCause,
     CaptureFormat, ChildCompletionStatus, CodingAgentExit, Dashboard, EventWaitCancelCause,
     FireRetry, FormRequestOutcome, HandoffConsent, LegacyArrangedTile, McpEnablementSource,
-    MessageOrigin, OwnerApproval, ProviderError, QuestionOption, RecalledMemory, RetryOf,
-    SessionEndReason, TodoItem, TriggerInvocation, UnproposedReason, UnqueueReason,
+    MessageOrigin, OwnerApproval, ProviderError, QuestionBatch, QuestionOption, RecalledMemory,
+    RetryOf, SessionEndReason, TodoItem, TriggerInvocation, UnproposedReason, UnqueueReason,
     VoiceSessionEndReason, WakeBucket, WakeMode, WakeSource,
 };
 
@@ -126,6 +126,28 @@ fn default_true() -> bool {
 
 fn default_inject_mode() -> ActorMode {
     ActorMode::Human
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolResultOutcome {
+    Success,
+    Empty,
+    Partial,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolFailureKind {
+    Actionable,
+    Routine,
+}
+
+impl ToolResultOutcome {
+    pub fn is_success(self) -> bool {
+        self != Self::Error
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -331,7 +353,16 @@ pub enum ThreadEvent {
         #[serde(default = "default_true")]
         success: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ToolResultOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_kind: Option<ToolFailureKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_called_event_id: Option<uuid::Uuid>,
+        /// Prior failed call if this result recovered the same sequential lookup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_of_tool_called_event_id: Option<uuid::Uuid>,
     },
     TodoListWritten {
         items: Vec<TodoItem>,
@@ -602,6 +633,14 @@ pub enum ThreadEvent {
     CodingAgentToolResult {
         name: String,
         result: String,
+        #[serde(default = "default_true")]
+        success: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ToolResultOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_kind: Option<ToolFailureKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
         #[serde(default = "default_coding_agent_claude_code", alias = "agent")]
         coding_agent: CodingAgent,
         #[serde(default, skip_serializing_if = "is_empty_str")]
@@ -637,16 +676,23 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "is_false")]
         verbatim: bool,
     },
-    /// INVARIANT: The coding agent took a child's report mid-turn, through its own
-    /// `lucidos` call, before its driver delivered the queued copy. The engine
-    /// withdrew that copy, so the report reaches the agent once. Follows the
-    /// card, so the boot refire treats the card as handled.
+    /// INVARIANT: The engine withdrew a child report from the agent's queue and
+    /// offered it to the CLI for a mid-turn take. The card stays owed until a
+    /// later `ChildReportTaken`, `CodingAgentInputRead`, or `QueuedMessageRemoved`
+    /// settles it.
+    ChildReportTakeOffered {
+        input_event_id: uuid::Uuid,
+    },
+    /// INVARIANT: The CLI acknowledged a child report after printing it. The engine
+    /// withdrew the queued copy before the take, persisted `ChildReportTakeOffered`,
+    /// and retries delivery if the CLI does not acknowledge it. This event settles
+    /// the card so boot refire and later redeliveries skip it.
     ChildReportTaken {
         input_event_id: uuid::Uuid,
     },
     /// INVARIANT: An effort restart interrupted the turn before the coding agent read
     /// the input that opened it, so the agent never will. The input stays
-    /// owed until a later `CodingAgentInputRead` names it, and the next
+    /// owed until a later `CodingAgentInputRead` or `ChildReportTaken` names it, and the next
     /// session to start delivers it (`agent_session::stranded_follow_ups`).
     CodingAgentInputDiscarded {
         input_event_id: uuid::Uuid,
@@ -1331,6 +1377,8 @@ pub enum ThreadEvent {
         tool_use_id: String,
         cc_session_id: String,
         question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch: Option<QuestionBatch>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<QuestionOption>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1353,6 +1401,8 @@ pub enum ThreadEvent {
         tool_use_id: String,
         cc_session_id: String,
         question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch: Option<QuestionBatch>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<QuestionOption>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1408,6 +1458,9 @@ pub enum ThreadEvent {
         tool_name: String,
         input: Value,
         summary: String,
+        /// INVARIANT: The engine emitted the resolution atomically with this request.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_resolved: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grant_offer: Option<crate::engine::thread_events::GrantOffer>,
     },

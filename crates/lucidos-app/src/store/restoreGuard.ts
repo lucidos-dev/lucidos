@@ -36,7 +36,12 @@ export function readGuardedFocus(focusKey: string): string | null {
   const { focus, withheld } = restoredFocus(readWindowItem(focusKey), marker?.threadId ?? null);
   if (withheld !== null) {
     removeWindowItem(focusKey);
-    clearOwnWindowItem(RESTORE_GUARD_KEY);
+    const seed = readSeedItem(RESTORE_GUARD_KEY);
+    const seedOwnedByUs = seed !== null && (
+      seed.endsWith(` ${windowId()}`) || (!marker?.armedBy && seed === withheld)
+    );
+    if (seedOwnedByUs) removeWindowItem(RESTORE_GUARD_KEY);
+    else clearOwnWindowItem(RESTORE_GUARD_KEY);
     withheldThread = { threadId: withheld, armedBy: marker?.armedBy ?? '' };
   }
   return focus;

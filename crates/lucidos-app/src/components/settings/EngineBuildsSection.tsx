@@ -48,7 +48,7 @@ export function workspaceBuildRow(row?: WorkspaceBuild, newest: string | null = 
   return (
     <div class="list-row">
       <div class="list-row-info">
-        <SkText class="list-row-name" w="45%">
+        <SkText class="list-row-name" as="div" w="45%">
           <span class="title">{row?.name}</span>
         </SkText>
         <SkText class="list-row-details" as="div" w="55%">

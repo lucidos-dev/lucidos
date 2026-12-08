@@ -863,6 +863,13 @@ mod tests {
             "API_KEY".to_string(),
             McpEnvValue::Plain("sk-live-2".to_string()),
         );
+        let mut other_credential = spec_env();
+        other_credential.insert(
+            "TOKEN".to_string(),
+            McpEnvValue::Credential {
+                credential: "stripe".to_string(),
+            },
+        );
         let base = LaunchSpec {
             command: "node",
             args: &args,
@@ -884,6 +891,11 @@ mod tests {
             .fingerprint(root, root),
             LaunchSpec {
                 env: &other_env,
+                ..base
+            }
+            .fingerprint(root, root),
+            LaunchSpec {
+                env: &other_credential,
                 ..base
             }
             .fingerprint(root, root),

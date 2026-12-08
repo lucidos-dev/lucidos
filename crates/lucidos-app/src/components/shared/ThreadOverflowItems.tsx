@@ -4,7 +4,9 @@ import { Disclosure } from './Disclosure';
 import type { ComponentChildren } from 'preact';
 import type { OverflowMenuContext } from './OverflowMenu';
 import { FolderPinItems } from './FolderPinItems';
-import { ChevronRightIcon, FolderIcon, CopyIcon, DownloadIcon, ArchiveIcon, CheckIcon, EditIcon, CurrentIcon, LocateIcon, MoveToTopIcon, PinIcon, SearchIcon, HoldIcon, StandingApplyIcon, TerminalIcon, TrashIcon } from './icons';
+import { ChevronRightIcon, FolderIcon, CopyIcon, DownloadIcon, ArchiveIcon, CheckIcon, EditIcon, EyeIcon, CurrentIcon, LocateIcon, MoveToTopIcon, PinIcon, SearchIcon, HoldIcon, StandingApplyIcon, TerminalIcon, TrashIcon } from './icons';
+import { openAppById } from '../../store/actions/apps';
+import { pushNavState } from '../../store/actions/navigation';
 import { openThreadTerminal } from '../../store/actions/terminal';
 import { canRenameThread, promptRenameThread } from '../../store/actions/threadRename';
 import { copyThreadRef, copyThreadTitle } from '../../utils/threadRef';
@@ -17,11 +19,38 @@ import { canMoveToTopLevel, handleDetachThread } from '../../store/actions/threa
 import { exitItems } from '../../store/actions/threadBlockers';
 import { canHoldThread, HOLD_TOOLTIP, promptAndHoldThread } from '../../store/actions/threadHold';
 import { SUB_THREAD_STATE, moreSubThreads } from '../../store/actions/blockerCopy';
-import { threadMap, standingApplyThreadIds } from '../../store/store';
+import { currentApp, focusedThreadId, threadMap, standingApplyThreadIds, wipPreviewThreadId } from '../../store/store';
+import type { ThreadState } from '../../store/thread-events';
 import { isFamilyRoot } from '../drawer/family-graph';
 import { threadDisplayTitle } from '../../utils/threadTitle';
 
 export const LISTED_SUB_THREADS = 3;
+
+function wipPreviewAppId(thread: ThreadState | undefined): string | null {
+  if (!thread || thread.meta.codingAgentKind !== 'app') return null;
+  if (thread.meta.codingAgentChangeState.kind === 'none') return null;
+  const folder = thread.meta.codingAgentFolder;
+  return folder ? folder.split('/').filter(Boolean).pop() ?? null : null;
+}
+
+function toggleWipPreview(threadId: string, appId: string): void {
+  if (wipPreviewThreadId.value === threadId) {
+    wipPreviewThreadId.value = null;
+    pushNavState();
+    return;
+  }
+  if (focusedThreadId.value !== threadId) {
+    focusThread(threadId);
+  }
+  void (async () => {
+    if (currentApp.value?.id !== appId) {
+      await openAppById(appId);
+      if (currentApp.value?.id !== appId) return;
+    }
+    wipPreviewThreadId.value = threadId;
+    pushNavState();
+  })();
+}
 
 const CHANGE_ACTION_ICON: Partial<Record<ThreadAction, (armed: boolean) => ComponentChildren>> = {
   apply: () => <CheckIcon />,
@@ -42,6 +71,8 @@ export function ThreadOverflowItems({ threadId, title, run, onShowInFolders, onF
   const pinnable = !!liveThread && threadIsPinnable(liveThread.meta);
   const renamable = canRenameThread(liveThread);
   const changeActions = resolveChangeMenuActions(threadId);
+  const wipAppId = wipPreviewAppId(liveThread);
+  const wipOn = wipAppId !== null && wipPreviewThreadId.value === threadId;
   const holdAlone = canHoldThread(liveThread) && !changeActions.some((a) => a.kind === 'hold');
   const standingApplyArmed = standingApplyThreadIds.value.has(threadId);
   const movable = canMoveToTopLevel(threadId);
@@ -113,7 +144,22 @@ export function ThreadOverflowItems({ threadId, title, run, onShowInFolders, onF
           </button>
         </>
       )}
-      {changeActions.length > 0 && <div class="thread-overflow-divider" role="separator" />}
+      {(wipAppId !== null || changeActions.length > 0) && <div class="thread-overflow-divider" role="separator" />}
+      {wipAppId !== null && (
+        <button type="button" class="thread-overflow-item" role="menuitemcheckbox"
+          aria-checked={wipOn}
+          data-role="wip-preview-toggle"
+          data-tooltip={wipOn
+            ? 'Showing the WIP app preview from this thread’s worktree. Click to return to the live app.'
+            : 'Preview the in-flight changes from this app coding-agent thread in the panel.'}
+          onClick={run(() => { toggleWipPreview(threadId, wipAppId); })}>
+          <EyeIcon />
+          {wipOn ? 'Stop WIP app preview' : 'Show WIP app preview'}
+          {wipOn && (
+            <span class="thread-overflow-check thread-overflow-check-end" aria-hidden="true">✓</span>
+          )}
+        </button>
+      )}
       {changeActions.map((action) => {
         const toggle = action.kind === 'apply_when_settled';
         return (
