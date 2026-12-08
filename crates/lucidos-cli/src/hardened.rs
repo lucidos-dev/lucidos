@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn every_state_spells_an_engine_label() {
-        const ENGINE: &str = include_str!("../../lucidos-agents-api/src/api/internal.rs");
+        const ENGINE: &str = include_str!("../../lucidos-api/src/api/internal.rs");
         let handler = ENGINE
             .split("async fn query_hardened(")
             .nth(1)
@@ -324,8 +324,7 @@ mod tests {
 
     #[test]
     fn the_tier_flag_spells_the_engine_wire_names() {
-        const ENGINE: &str =
-            include_str!("../../lucidos-engine/src/engine/git_ops/harden_marker.rs");
+        const ENGINE: &str = include_str!("../../lucidos-core/src/engine/git_ops/harden_marker.rs");
         for tier in [Tier::Fast, Tier::Full] {
             let name = format!("{tier:?}");
             let arm = format!("Self::{name} => \"{}\"", tier.as_wire());

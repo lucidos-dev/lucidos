@@ -32,7 +32,7 @@ pub struct SessionCopy {
 }
 
 impl SessionCopy {
-    pub(crate) fn shares_the_prefix(&self) -> bool {
+    pub fn shares_the_prefix(&self) -> bool {
         self.system_prompt.is_some()
     }
 
@@ -77,7 +77,7 @@ impl SessionCopy {
             .unwrap_or_else(|| "unknown".to_string())
     }
 
-    pub(crate) fn effort(&self) -> Option<&str> {
+    pub fn effort(&self) -> Option<&str> {
         self.effort.as_deref()
     }
 }

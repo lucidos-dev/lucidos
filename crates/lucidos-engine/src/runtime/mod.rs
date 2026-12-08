@@ -20,8 +20,7 @@ pub mod pty;
 pub mod review_roster;
 pub mod spawn_env;
 #[cfg(any(test, feature = "test-support"))]
-pub mod stub_executable;
-pub(crate) use crate::core::temp_dirs;
+pub use lucidos_core::runtime::stub_executable;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use agent_backend::StubAgentBackend;
@@ -37,10 +36,7 @@ pub use agent_runtime::{
     CC_NATIVE_ASK_USER_QUESTION_TOOL, CC_PERMISSION_PROMPT_TOOL, MCP_ASK_USER_QUESTION_TOOL,
     UNREQUESTED_INTERRUPT_ERROR, USER_ANSWER_WAIT_SECS,
 };
-pub use binary_probe::{
-    detect_cli_binary, detect_cli_binary_with_version, probe_agent_version,
-    probe_agent_version_command,
-};
+pub use binary_probe::{detect_cli_binary, probe_agent_version_command, probe_agent_version_in};
 pub use browser_state::{BrowserLogins, HeadlessBlocklist};
 pub use lucidos_core::runtime::GROUP_TEARDOWN_GRACE;
 pub use lucidos_core::runtime::{

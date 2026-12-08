@@ -286,6 +286,36 @@ pub fn waiting_queued_card_sql(alias: &str) -> String {
     )
 }
 
+/// Include overtaken cards: their tool callers can still be waiting for an answer.
+/// Retire queued cards first so closing a posted card cannot release them.
+pub(crate) async fn retirable_agent_cards(
+    conn: &mut sqlx::PgConnection,
+    thread_id: Uuid,
+) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT tool_use_id, channel FROM ( \
+               SELECT DISTINCT ON (q.payload->>'tool_use_id') \
+                 q.payload->>'tool_use_id' AS tool_use_id, q.payload->>'channel' AS channel, \
+                 q.event_type = 'UserQuestionAsked' AS posted, q.sequence \
+               FROM events q WHERE q.aggregate_id = $1 AND q.event_type IN ({CARD_EVENT_TYPES_SQL}) \
+                 AND NOT {engine_raised} AND NULLIF(q.payload->>'tool_use_id', '') IS NOT NULL \
+                 AND ({queued} OR (q.event_type = 'UserQuestionAsked' AND NOT EXISTS ( \
+                   SELECT 1 FROM events a WHERE a.aggregate_id = q.aggregate_id \
+                     AND a.event_type = 'UserQuestionAnswered' \
+                     AND a.payload->>'tool_use_id' = q.payload->>'tool_use_id'))) \
+               ORDER BY q.payload->>'tool_use_id', q.sequence DESC \
+             ) pending ORDER BY posted, sequence",
+            engine_raised = engine_raised_card_sql("q"),
+            queued = waiting_queued_card_sql("q"),
+        )
+    });
+    sqlx::query_as(&SQL)
+        .bind(thread_id.to_string())
+        .fetch_all(conn)
+        .await
+}
+
 /// INVARIANT: Whether an event of this type ends the thread's question park whatever
 /// question is open. A `CodingAgentToolResult` is absent: it ends the park only
 /// when it pairs with the question's own `tool_use_id`. For a consumer that

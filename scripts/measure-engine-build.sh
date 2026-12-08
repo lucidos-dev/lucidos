@@ -154,7 +154,7 @@ if [ -z "$PACKAGES" ]; then
         if [ -f crates/crate-tiers.tsv ]; then
             PACKAGES="$(awk '$3 == "engine" || $3 == "leaf" {print $1}' crates/crate-tiers.tsv)" || exit 1
         else
-            PACKAGES="lucidos-core lucidos-engine lucidos-agents-api lucidos-engine-bin"
+            PACKAGES="lucidos-core lucidos-engine lucidos-api lucidos-engine-bin"
         fi
     else
         PACKAGES="lucidos-engine"
@@ -501,7 +501,8 @@ if { [ -n "$ONLY" ] && {
         fi
         if [ "$PROBE_SET" != stack ] && [ -n "$ONLY" ] && selected local_release_chat; then
             chat_file="$(git ls-files 'crates/lucidos-engine/src/engine/chat/mod.rs' \
-                'crates/lucidos-agents-api/src/engine/chat/mod.rs')" || exit 1
+                'crates/lucidos-chat/src/engine/chat/mod.rs' \
+                'crates/lucidos-api/src/engine/chat/mod.rs')" || exit 1
             [ -f "$chat_file" ] || { echo "expected one tracked chat module" >&2; exit 2; }
             printf '\n// Benchmark: change the chat module.\n' >> "$chat_file"
             local_release local_release_chat
@@ -509,7 +510,7 @@ if { [ -n "$ONLY" ] && {
             git restore -- "$chat_file" || exit 1
         fi
         if selected local_release_comment; then
-            test_file=crates/lucidos-engine/src/engine/change_ops_tests.rs
+            test_file=crates/lucidos-landing/src/engine/change_ops_tests.rs
             printf '\n// Benchmark: change a test-only comment.\n' >> "$test_file"
             local_release local_release_comment
             check_build_id local_release_comment "$commit" dirty || exit 1

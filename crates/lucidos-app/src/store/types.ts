@@ -416,6 +416,19 @@ export interface CredentialInfo {
   secret_reference: boolean;
 }
 
+export type RawGrantTarget =
+  | { kind: 'credential'; credential_id: string }
+  | { kind: 'oauth'; provider: string };
+
+export interface RawCredentialGrant {
+  id: string;
+  target: RawGrantTarget;
+  label: string;
+  subject: { kind: 'app'; app_id: string };
+  app_name?: string;
+  granted_at: string;
+}
+
 export interface EmailAccountInfo {
   id: string;
   name: string;

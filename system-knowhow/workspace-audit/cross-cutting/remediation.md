@@ -31,6 +31,9 @@ Verify by re-running the `retired-tools` scan. It should fall to zero.
 
 User-only message delivery intents and transport receipts are internal bookkeeping. Thread deletion removes intents and cascades receipts with notifications, serialized with recovery.
 
+Thread deletion also rebuilds the affected turn state and open tool call
+projections from surviving events in the same transaction.
+
 ## Diagnostic evidence
 
 Run `lucidos diagnostic-log query` for runtime evidence and check the reported status of each requested source.

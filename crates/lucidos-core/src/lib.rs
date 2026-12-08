@@ -117,7 +117,15 @@ pub mod internal_faults;
 pub mod llm;
 pub mod net_config;
 pub mod paths;
+pub mod ports;
 pub mod runtime;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use axum;
+pub use libc;
+pub use lucidos_gateway_constants;
+pub use lucidos_local_token;
+pub use lucidos_tailscale;

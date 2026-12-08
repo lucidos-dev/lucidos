@@ -1,0 +1,35 @@
+[package]
+name = "lucidos-git"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = ["lucidos-core/test-support"]
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+fs2 = "0.4"
+futures = "0.3"
+git2 = { version = "0.20", features = ["vendored-openssl"] }
+glob = "0.3"
+libc = "0.2"
+lucidos-core = { path = "../lucidos-core" }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-file-backup-exclusion = { path = "../lucidos-file-backup-exclusion" }
+lucidos-home = { path = "../lucidos-home" }
+regex = "1"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }

@@ -38,7 +38,7 @@ it. Such a fix may be committed with no prior plan decision:
 
 ```bash
 lucidos planned mark --security-fix "<the finding, and the test that proves the fix>" \
-  --files crates/lucidos-agents-api/src/api/proxy.rs,crates/lucidos-agents-api/src/api/proxy_tests.rs
+  --files crates/lucidos-api-proxy/src/api/proxy.rs,crates/lucidos-api-proxy/src/api/proxy_tests.rs
 ```
 
 That records `bounded_security_fix`, which satisfies the gate at once. It is a

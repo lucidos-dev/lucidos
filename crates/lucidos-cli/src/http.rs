@@ -1,6 +1,7 @@
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use crate::workspace::BoxError;
+use crate::workspace::{BoxError, Workspace};
 
 pub(crate) const HEADER_AGENT_ORIGIN_TOKEN: &str = "x-lucidos-agent-origin-token";
 const ENV_AGENT_ORIGIN_TOKEN: &str = "LUCIDOS_AGENT_ORIGIN_TOKEN";
@@ -96,13 +97,30 @@ pub(crate) fn permission_prompt_client() -> Result<reqwest::blocking::Client, Bo
 }
 
 const DEFAULT_CONNECT_WAIT: Duration = Duration::from_secs(30);
+const DEFAULT_BOOT_WAIT: Duration = Duration::from_secs(600);
 
-fn connect_wait() -> Duration {
-    std::env::var("LUCIDOS_CLI_CONNECT_WAIT_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_CONNECT_WAIT)
+struct RetryWait {
+    connect: Duration,
+    boot: Duration,
+}
+
+impl RetryWait {
+    fn uniform(wait: Duration) -> Self {
+        Self {
+            connect: wait,
+            boot: wait,
+        }
+    }
+
+    fn from_override(value: Option<&str>) -> Self {
+        match value.and_then(|value| value.parse::<u64>().ok()) {
+            Some(seconds) => Self::uniform(Duration::from_secs(seconds)),
+            None => Self {
+                connect: DEFAULT_CONNECT_WAIT,
+                boot: DEFAULT_BOOT_WAIT,
+            },
+        }
+    }
 }
 
 fn retryable_connect_error(err: &reqwest::Error) -> bool {
@@ -165,12 +183,7 @@ fn buffer_boot_rejection(
 }
 
 pub(crate) trait ConnectRetry {
-    fn send_with_connect_retry(self) -> Result<reqwest::blocking::Response, reqwest::Error>
-    where
-        Self: Sized,
-    {
-        self.send_with_connect_retry_within(connect_wait())
-    }
+    fn send_with_connect_retry(self) -> Result<reqwest::blocking::Response, reqwest::Error>;
 
     fn send_with_connect_retry_within(
         self,
@@ -179,44 +192,61 @@ pub(crate) trait ConnectRetry {
 }
 
 impl ConnectRetry for reqwest::blocking::RequestBuilder {
+    fn send_with_connect_retry(self) -> Result<reqwest::blocking::Response, reqwest::Error> {
+        let value = std::env::var("LUCIDOS_CLI_CONNECT_WAIT_SECS").ok();
+        send_with_retry_wait(self, RetryWait::from_override(value.as_deref()))
+    }
+
     fn send_with_connect_retry_within(
         self,
         wait: Duration,
     ) -> Result<reqwest::blocking::Response, reqwest::Error> {
-        let start = Instant::now();
-        let mut delay = Duration::from_millis(100);
-        let mut request = self;
-        let mut first_boot_rejection = None;
-        loop {
-            let next = request.try_clone();
-            let result = request.send();
-            let boot_rejection = result
-                .as_ref()
-                .is_ok_and(|response| is_boot_rejection(response.status(), response.headers()));
-            if !boot_rejection && !result.as_ref().is_err_and(retryable_connect_error) {
-                return result;
-            }
-            // INVARIANT: Read the first rejection before its request deadline can
-            // expire while we wait for a later attempt.
-            let result = if boot_rejection && first_boot_rejection.is_none() {
-                result.and_then(buffer_boot_rejection)
-            } else {
-                result
-            };
-            let remaining = wait.saturating_sub(start.elapsed());
-            let Some(next) = next.filter(|_| !remaining.is_zero()) else {
-                return first_boot_rejection.unwrap_or(result);
-            };
-            std::thread::sleep(delay.min(remaining));
-            if start.elapsed() >= wait {
-                return first_boot_rejection.unwrap_or(result);
-            }
-            if boot_rejection && first_boot_rejection.is_none() {
-                first_boot_rejection = Some(result);
-            }
-            delay = (delay * 2).min(Duration::from_secs(1));
-            request = next;
+        send_with_retry_wait(self, RetryWait::uniform(wait))
+    }
+}
+
+fn send_with_retry_wait(
+    mut request: reqwest::blocking::RequestBuilder,
+    wait: RetryWait,
+) -> Result<reqwest::blocking::Response, reqwest::Error> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(100);
+    let mut first_boot_rejection = None;
+    loop {
+        let next = request.try_clone();
+        let result = request.send();
+        let boot_rejection = result
+            .as_ref()
+            .is_ok_and(|response| is_boot_rejection(response.status(), response.headers()));
+        // INVARIANT: A marked rejection proves a live engine is still booting.
+        // A refused connection does not. Neither budget resets on another attempt.
+        let budget = if boot_rejection {
+            wait.boot
+        } else if result.as_ref().is_err_and(retryable_connect_error) {
+            wait.connect
+        } else {
+            return result;
+        };
+        // INVARIANT: Read the first rejection before its request deadline can
+        // expire while we wait for a later attempt.
+        let result = if boot_rejection && first_boot_rejection.is_none() {
+            result.and_then(buffer_boot_rejection)
+        } else {
+            result
+        };
+        let remaining = budget.saturating_sub(start.elapsed());
+        let Some(next) = next.filter(|_| !remaining.is_zero()) else {
+            return first_boot_rejection.unwrap_or(result);
+        };
+        std::thread::sleep(delay.min(remaining));
+        if start.elapsed() >= budget {
+            return first_boot_rejection.unwrap_or(result);
         }
+        if boot_rejection && first_boot_rejection.is_none() {
+            first_boot_rejection = Some(result);
+        }
+        delay = (delay * 2).min(Duration::from_secs(1));
+        request = next;
     }
 }
 
@@ -374,6 +404,65 @@ pub(crate) fn send_and_print(
     Ok(())
 }
 
+pub(crate) fn child_reports_url(ws: &Workspace, thread_id: &str) -> String {
+    format!("{}/api/v1/threads/{thread_id}/child-reports", ws.base_url())
+}
+
+pub(crate) fn send_and_print_acking_child_reports(
+    method: &str,
+    url: &str,
+    req: reqwest::blocking::RequestBuilder,
+    ws: &Workspace,
+    thread_id: &str,
+) -> Result<(), BoxError> {
+    let text = send_expect_success(method, url, req)?;
+    {
+        // INVARIANT: Never acknowledge a report we could not print.
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{text}")?;
+        stdout.flush()?;
+    }
+    let card_ids = child_report_card_ids(&text);
+    if card_ids.is_empty() {
+        return Ok(());
+    }
+    if let Err(e) = ack_child_reports(ws, thread_id, &card_ids) {
+        eprintln!("lucidos: Could not acknowledge child reports. They may arrive again: {e}");
+    }
+    Ok(())
+}
+
+fn child_report_card_ids(body: &str) -> Vec<uuid::Uuid> {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(reports) = body
+        .get("child_reports")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    reports
+        .iter()
+        .filter_map(|report| uuid::Uuid::parse_str(report.get("card_id")?.as_str()?).ok())
+        .collect()
+}
+
+fn ack_child_reports(
+    ws: &Workspace,
+    thread_id: &str,
+    card_ids: &[uuid::Uuid],
+) -> Result<(), BoxError> {
+    let url = format!("{}/ack", child_reports_url(ws, thread_id));
+    let card_ids: Vec<_> = card_ids.iter().map(ToString::to_string).collect();
+    client_with_timeout(Duration::from_secs(5))?
+        .post(url)
+        .json(&serde_json::json!({"card_ids": card_ids}))
+        .send()?
+        .error_for_status()?;
+    Ok(())
+}
+
 pub(crate) fn send_and_print_with_timeout_note(
     method: &str,
     url: &str,
@@ -390,6 +479,24 @@ pub(crate) fn send_and_print_with_timeout_note(
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
+
+    #[test]
+    fn child_report_ack_extracts_only_card_ids_from_the_report_array() {
+        let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let body = serde_json::json!({
+            "child_reports": [
+                {"card_id": first.to_string()}, {"card_id": "invalid"}, {"card_id": second.to_string()},
+            ],
+            "card_id": uuid::Uuid::new_v4().to_string(),
+        });
+        assert_eq!(
+            child_report_card_ids(&body.to_string()),
+            vec![first, second]
+        );
+        for body in ["not JSON", "{}", r#"{"child_reports":[]}"#] {
+            assert!(child_report_card_ids(body).is_empty(), "{body}");
+        }
+    }
 
     fn waiting(value: &str) -> reqwest::header::HeaderMap {
         let mut h = reqwest::header::HeaderMap::new();
@@ -553,7 +660,7 @@ mod tests {
     const BOOT_RESPONSE: &str = "503 Service Unavailable\r\nX-Lucidos-Engine-Booting: 1";
 
     #[test]
-    fn a_boot_rejection_retries_a_clonable_post() {
+    fn a_boot_rejection_retries_a_clonable_post_past_the_connect_budget() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
@@ -580,14 +687,56 @@ mod tests {
                 .unwrap();
             }
         });
-        let response = client_with_timeout(Duration::from_secs(2))
+        let request = client_with_timeout(Duration::from_secs(2))
             .unwrap()
             .post(url)
-            .body("mutation")
-            .send_with_connect_retry_within(Duration::from_secs(2))
-            .unwrap();
+            .body("mutation");
+        let response = send_with_retry_wait(
+            request,
+            RetryWait {
+                connect: Duration::ZERO,
+                boot: Duration::from_secs(2),
+            },
+        )
+        .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn retry_wait_defaults_split_and_an_override_replaces_both_budgets() {
+        for input in [None, Some("not-a-number"), Some("-1")] {
+            let wait = RetryWait::from_override(input);
+            assert_eq!(wait.connect, Duration::from_secs(30));
+            assert_eq!(wait.boot, Duration::from_secs(600));
+        }
+        for seconds in ["0", "90"] {
+            let wait = RetryWait::from_override(Some(seconds));
+            let expected = Duration::from_secs(seconds.parse().unwrap());
+            assert_eq!(wait.connect, expected);
+            assert_eq!(wait.boot, expected);
+        }
+    }
+
+    #[test]
+    fn boot_retry_stops_at_the_boot_ceiling_with_the_first_rejection() {
+        let url = format!("http://127.0.0.1:{}/x", spawn_status_server(BOOT_RESPONSE));
+        let request = client_with_timeout(Duration::from_secs(2))
+            .unwrap()
+            .get(url);
+        let start = Instant::now();
+        let boot = Duration::from_millis(75);
+        let response = send_with_retry_wait(
+            request,
+            RetryWait {
+                connect: Duration::ZERO,
+                boot,
+            },
+        )
+        .unwrap();
+        assert!((boot..Duration::from_secs(3)).contains(&start.elapsed()));
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.text().unwrap(), "{}");
     }
 
     #[test]

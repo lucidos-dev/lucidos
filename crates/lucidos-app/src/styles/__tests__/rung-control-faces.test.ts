@@ -80,6 +80,12 @@ describe('the rung control keeps one face per face set', () => {
     expect(phone).not.toContain('.rung-intelligence');
   });
 
+  it('takes the skeleton out of flow while it waits out its minimum, so it never sizes the picker', () => {
+    const held = rule(css, '.rung-label-fade.loading-fade-held > .loading-fade-skeleton');
+    expect(held).toContain('position: absolute;');
+    expect(held).toContain('inset: 0;');
+  });
+
   it('draws one capsule, with a divider each side of the trigger', () => {
     expect(rule(css, '.rung-pill')).toContain('border: 1px solid var(--border-color);');
     expect(rule(css, '.rung-pill button')).toContain('border: 0;');

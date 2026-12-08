@@ -52,6 +52,8 @@ import { viewportIsMobile } from '../../utils/viewport';
 
 const ThreadUsersPanel = lazyComponent(() => import('./ThreadUsers').then((m) => m.ThreadUsersPanel));
 import { ThreadTerminalButton } from './ThreadTerminalButton';
+import { threadIsPinnable } from '../../store/actions/threadActions';
+import { terminalEntryShown } from '../../store/actions/terminal';
 const ThreadUsersButton = lazyComponent(() => import('./ThreadUsers').then((m) => m.ThreadUsersButton));
 
 const PERF_GROUP_THRESHOLD_MS = 20;
@@ -1052,11 +1054,17 @@ export function DesktopThreadTitleBar({ threadId }: { threadId: string }) {
     const thread = threadMap.value.get(threadId);
     if (!thread) return null;
     const title = threadDisplayTitle(thread);
+    const showPin = threadIsPinnable(thread.meta);
+    const showTerminal = terminalEntryShown(threadId);
     return (
         <div class={`thread-view-header${scrolledFromTop.value ? ' scrolled' : ''}`}>
             <ThreadTitleMenu thread={thread} title={title} status={threadVisualStatus(thread)} />
-            <ThreadTitlePin thread={thread} />
-            <ThreadTerminalButton threadId={threadId} />
+            {(showPin || showTerminal) && (
+                <span class="thread-view-header-actions">
+                    {showPin && <ThreadTitlePin thread={thread} />}
+                    {showTerminal && <ThreadTerminalButton threadId={threadId} />}
+                </span>
+            )}
             <ThreadHarnessBadge threadId={threadId} />
             <ThreadUsersButton threadId={threadId} />
         </div>

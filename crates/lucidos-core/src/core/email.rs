@@ -457,22 +457,141 @@ fn build_imap_query(search: Option<&str>, since: Option<&str>) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SanitizedExpr {
+    query: Option<String>,
+    exact: bool,
+}
+
 fn sanitize_search_query(query: &str) -> String {
-    let mut result = String::with_capacity(query.len());
-    let mut in_quotes = false;
-    for ch in query.chars() {
-        if ch == '"' {
-            in_quotes = !in_quotes;
-            result.push(ch);
-        } else if in_quotes {
-            if ch.is_ascii() {
-                result.push(ch);
-            }
-        } else {
-            result.push(ch);
+    if query.is_ascii() {
+        return query.to_string();
+    }
+    let tokens = tokenize_imap_query(query);
+    let mut pos = 0;
+    let mut kept = Vec::new();
+    while pos < tokens.len() {
+        if let Some(expr) = sanitize_search_expr(&tokens, &mut pos).query {
+            kept.push(expr);
         }
     }
-    result
+    kept.join(" ")
+}
+
+fn sanitize_search_expr(tokens: &[String], pos: &mut usize) -> SanitizedExpr {
+    if *pos >= tokens.len() {
+        return SanitizedExpr {
+            query: None,
+            exact: false,
+        };
+    }
+    let token = &tokens[*pos];
+    if token == "(" {
+        *pos += 1;
+        let mut parts = Vec::new();
+        let mut all_exact = true;
+        while *pos < tokens.len() && tokens[*pos] != ")" {
+            let child = sanitize_search_expr(tokens, pos);
+            if let Some(part) = child.query {
+                parts.push(part);
+                all_exact &= child.exact;
+            } else {
+                all_exact = false;
+            }
+        }
+        if *pos < tokens.len() && tokens[*pos] == ")" {
+            *pos += 1;
+        }
+        let query = match parts.len() {
+            0 => None,
+            1 => parts.into_iter().next(),
+            _ => Some(format!("({})", parts.join(" "))),
+        };
+        return SanitizedExpr {
+            exact: query.is_some() && all_exact,
+            query,
+        };
+    }
+    if token == ")" {
+        *pos += 1;
+        return SanitizedExpr {
+            query: None,
+            exact: false,
+        };
+    }
+    let upper = token.to_ascii_uppercase();
+    match upper.as_str() {
+        "OR" => {
+            *pos += 1;
+            let a = sanitize_search_expr(tokens, pos);
+            let b = sanitize_search_expr(tokens, pos);
+            match (a.query, b.query) {
+                (Some(qa), Some(qb)) => SanitizedExpr {
+                    query: Some(format!("OR {qa} {qb}")),
+                    exact: a.exact && b.exact,
+                },
+                _ => SanitizedExpr {
+                    query: None,
+                    exact: false,
+                },
+            }
+        }
+        "NOT" => {
+            *pos += 1;
+            let inner = sanitize_search_expr(tokens, pos);
+            if inner.exact {
+                if let Some(q) = inner.query {
+                    return SanitizedExpr {
+                        query: Some(format!("NOT {q}")),
+                        exact: true,
+                    };
+                }
+            }
+            SanitizedExpr {
+                query: None,
+                exact: false,
+            }
+        }
+        "CHARSET" => {
+            *pos = (*pos + 2).min(tokens.len());
+            SanitizedExpr {
+                query: None,
+                exact: false,
+            }
+        }
+        "HEADER" => {
+            let start = *pos;
+            *pos = (*pos + 3).min(tokens.len());
+            let slice = &tokens[start..*pos];
+            let query =
+                (slice.len() == 3 && slice.iter().all(|t| t.is_ascii())).then(|| slice.join(" "));
+            SanitizedExpr {
+                exact: query.is_some(),
+                query,
+            }
+        }
+        "FROM" | "SUBJECT" | "TO" | "CC" | "BCC" | "TEXT" | "BODY" | "SINCE" | "BEFORE" | "ON"
+        | "SENTBEFORE" | "SENTSINCE" | "SENTON" | "LARGER" | "SMALLER" | "UID" | "KEYWORD"
+        | "UNKEYWORD" => {
+            let start = *pos;
+            *pos = (*pos + 2).min(tokens.len());
+            let slice = &tokens[start..*pos];
+            let query =
+                (slice.len() == 2 && slice.iter().all(|t| t.is_ascii())).then(|| slice.join(" "));
+            SanitizedExpr {
+                exact: query.is_some(),
+                query,
+            }
+        }
+        _ => {
+            *pos += 1;
+            let query = token.is_ascii().then(|| token.clone());
+            SanitizedExpr {
+                exact: query.is_some(),
+                query,
+            }
+        }
+    }
 }
 
 fn matches_search_filter(email: &EmailSummary, search: &str) -> bool {
@@ -497,6 +616,8 @@ fn matches_single(email: &EmailSummary, criterion: &SearchCriterion) -> bool {
                 || email.preview.to_lowercase().contains(&term_lower)
         }
         SearchCriterion::Or(a, b) => matches_single(email, a) || matches_single(email, b),
+        SearchCriterion::Not(inner) => !matches_single(email, inner),
+        SearchCriterion::All(items) => items.iter().all(|c| matches_single(email, c)),
         SearchCriterion::ServerOnly => true,
     }
 }
@@ -508,7 +629,21 @@ enum SearchCriterion {
     To,
     Text(String),
     Or(Box<SearchCriterion>, Box<SearchCriterion>),
+    Not(Box<SearchCriterion>),
+    All(Vec<SearchCriterion>),
     ServerOnly,
+}
+
+impl SearchCriterion {
+    fn is_locally_evaluable(&self) -> bool {
+        match self {
+            Self::From(_) | Self::Subject(_) => true,
+            Self::Or(a, b) => a.is_locally_evaluable() && b.is_locally_evaluable(),
+            Self::Not(inner) => inner.is_locally_evaluable(),
+            Self::All(items) => !items.is_empty() && items.iter().all(Self::is_locally_evaluable),
+            Self::To | Self::Text(_) | Self::ServerOnly => false,
+        }
+    }
 }
 
 fn parse_search_criteria(query: &str) -> Vec<SearchCriterion> {
@@ -516,19 +651,7 @@ fn parse_search_criteria(query: &str) -> Vec<SearchCriterion> {
     let tokens = tokenize_imap_query(query);
     let mut i = 0;
     while i < tokens.len() {
-        let token_upper = tokens[i].to_uppercase();
-        match token_upper.as_str() {
-            "OR" => {
-                let mut j = i + 1;
-                let a = parse_single_criterion(&tokens, &mut j);
-                let b = parse_single_criterion(&tokens, &mut j);
-                criteria.push(SearchCriterion::Or(Box::new(a), Box::new(b)));
-                i = j;
-            }
-            _ => {
-                criteria.push(parse_single_criterion(&tokens, &mut i));
-            }
-        }
+        criteria.push(parse_single_criterion(&tokens, &mut i));
     }
     criteria
 }
@@ -537,8 +660,38 @@ fn parse_single_criterion(tokens: &[String], pos: &mut usize) -> SearchCriterion
     if *pos >= tokens.len() {
         return SearchCriterion::ServerOnly;
     }
+    if tokens[*pos] == "(" {
+        *pos += 1;
+        let mut items = Vec::new();
+        while *pos < tokens.len() && tokens[*pos] != ")" {
+            items.push(parse_single_criterion(tokens, pos));
+        }
+        if *pos < tokens.len() && tokens[*pos] == ")" {
+            *pos += 1;
+        }
+        return SearchCriterion::All(items);
+    }
     let token_upper = tokens[*pos].to_uppercase();
     match token_upper.as_str() {
+        "OR" => {
+            *pos += 1;
+            let a = parse_single_criterion(tokens, pos);
+            let b = parse_single_criterion(tokens, pos);
+            SearchCriterion::Or(Box::new(a), Box::new(b))
+        }
+        "NOT" => {
+            *pos += 1;
+            let inner = parse_single_criterion(tokens, pos);
+            if inner.is_locally_evaluable() {
+                SearchCriterion::Not(Box::new(inner))
+            } else {
+                SearchCriterion::ServerOnly
+            }
+        }
+        "HEADER" => {
+            *pos = (*pos + 3).min(tokens.len());
+            SearchCriterion::ServerOnly
+        }
         "FROM" | "SUBJECT" | "TO" | "CC" | "BCC" | "TEXT" | "BODY" => {
             *pos += 1;
             if *pos < tokens.len() {
@@ -554,8 +707,9 @@ fn parse_single_criterion(tokens: &[String], pos: &mut usize) -> SearchCriterion
                 SearchCriterion::ServerOnly
             }
         }
-        "SINCE" | "BEFORE" | "ON" | "SENTBEFORE" | "SENTSINCE" | "SENTON" => {
-            *pos += 2;
+        "SINCE" | "BEFORE" | "ON" | "SENTBEFORE" | "SENTSINCE" | "SENTON" | "LARGER"
+        | "SMALLER" | "UID" | "KEYWORD" | "UNKEYWORD" | "CHARSET" => {
+            *pos = (*pos + 2).min(tokens.len());
             SearchCriterion::ServerOnly
         }
         _ => {
@@ -569,11 +723,26 @@ fn tokenize_imap_query(query: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let mut escaped = false;
     for ch in query.chars() {
-        if ch == '"' {
-            in_quotes = !in_quotes;
+        if in_quotes {
             current.push(ch);
-        } else if ch.is_whitespace() && !in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+            current.push(ch);
+        } else if ch == '(' || ch == ')' {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            tokens.push(ch.to_string());
+        } else if ch.is_whitespace() {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
@@ -588,10 +757,25 @@ fn tokenize_imap_query(query: &str) -> Vec<String> {
 }
 
 fn unquote(s: &str) -> String {
-    s.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(s)
-        .to_string()
+    let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    if escaped {
+        out.push('\\');
+    }
+    out
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -821,6 +1005,10 @@ async fn imap_connect_unbounded(
 
 #[path = "email_client.rs"]
 mod email_client;
+
+pub mod destination;
+pub mod mail_command;
+pub mod mailbox;
 
 #[cfg(test)]
 #[path = "email_tests.rs"]

@@ -14,7 +14,7 @@ const REPO_ROOT: string = resolve(here, '../../../../..');
 const STYLES_DIR: string = resolve(here, '..');
 const SHARED_CSS: string = resolve(STYLES_DIR, 'global/shared-components.css');
 const HOST_TOKENS_CSS: string = resolve(STYLES_DIR, 'global/base.css');
-const IFRAME_CSS: string = resolve(REPO_ROOT, 'crates/lucidos-agents-api/src/api/sdk_iframe.css');
+const IFRAME_CSS: string = resolve(REPO_ROOT, 'crates/lucidos-api/src/api/sdk_iframe.css');
 
 const EXPORTED: string[] = [
   'toggle-switch',

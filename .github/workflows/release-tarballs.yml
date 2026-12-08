@@ -17,15 +17,16 @@
 # THE RC ARM RUNS THE SAME BUILD AN HOUR EARLIER, and attaches nothing. A push
 # to rc/** produces the four workflow artifacts and stops there; Phase B
 # downloads them and attaches them itself, pinning this run by
-# head_sha == RC_COMMIT. The tag-push arm below is unchanged and is the
-# fallback whenever that pin cannot be proven, so the release never depends on
-# the head start having worked. See docs/plans/2026-08-25-release-wall-clock.md.
+# head_sha == RC_COMMIT. The tag-push build remains the fallback whenever
+# that pin cannot be proven. See docs/plans/2026-08-25-release-wall-clock.md.
 #
-# THE TAG PUSH IS WHAT ATTACHES (2026-08-04). release-to-lucidos.sh pushes the
-# v<version> tag, creates the Release as a DRAFT, and then WAITS for the assets
-# this run produces before flipping it public, so a release is COMPLETE at the
-# moment it becomes visible. Two ways into the attach step: the v* tag push (the
-# real one), and workflow_dispatch with attach_to_release=true (the backfill).
+# TAG PUSH FALLBACK. Phase B tries to attach completed RC tarballs before the
+# tag push. Direct releases push the tag first. If all eight assets are already
+# attached, the tag pre-check skips the build and attach steps. A missing asset
+# or an inconclusive lookup keeps the build path. Skipped jobs do not turn the
+# tag commit red. This avoids the v0.64.1 failure, when no hosted runner took
+# the redundant macOS arm64 build. See docs/adr/0865-rc-tarballs-before-release-tag.md.
+# Manual dispatch with attach_to_release=true still builds and attaches.
 #
 # There used to be a THIRD way in, `release: types: [published]`, and removing
 # it is half of the fix. It built the same four tarballs a second time from a
@@ -72,9 +73,8 @@ on:
         description: 'Release tag to attach to (e.g. v0.15.0). Empty = use the dispatched ref, which must then BE a tag. Set it to backfill a release whose own run failed or attached nothing.'
         type: string
         default: ''
-  # THE ATTACHING TRIGGER. A v* tag push builds all four tarballs and attaches
-  # them to the Release carrying that tag, which at that point is still a DRAFT:
-  # that is what lets release-to-lucidos.sh publish a release already complete.
+  # THE ATTACHING TRIGGER. A v* tag push builds and attaches all four tarballs
+  # when the pre-check cannot confirm they are already on the Release.
   #
   # Workflows run from the version of the file at the PUSHED REF, so the tag's
   # own tree decides what this does. That is why the attaching behaviour takes
@@ -105,14 +105,9 @@ on:
     branches: ['rc/**']
 
 permissions:
-  # `contents: write` is needed ONLY by the gated attach-to-release step below;
-  # nothing writes to the repo/releases unless that opt-in step runs.
-  #
-  # It is load-bearing for READING too, which is easy to miss: GitHub lists
-  # DRAFT releases only to a token with push access, and the release this step
-  # attaches to is a draft. A `contents: read` token would see an empty listing
-  # and the step would report "no release carries this tag". That is the same
-  # trap ADR 0036 documents for dmg-verify and the rc draft.
+  # Both the pre-check and attach step need to see draft releases. GitHub lists
+  # drafts only to a token with push access (see ADR 0036). The attach step is
+  # the only step that writes to the release.
   contents: write
 
 jobs:
@@ -136,8 +131,42 @@ jobs:
             exit 1
           }
 
-  tarball:
+  attached-tarballs:
     needs: release-gate
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    outputs:
+      complete: ${{ steps.assets.outputs.complete }}
+    steps:
+      - name: Check attached tarballs
+        id: assets
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The releases listing includes drafts with the contents: write token.
+          # The workflow fixture checks these names against the publish waiter.
+          complete=false
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq --exit-status --slurp --arg tag "$GITHUB_REF_NAME" '
+              . as $pages
+              | ($tag | ltrimstr("v")) as $version
+              | ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+                 "aarch64-apple-darwin", "x86_64-apple-darwin"]
+              | map("lucidos-\($version)-\(.).tar.gz" | ., . + ".sha256") as $expected
+              | any($pages[][] | select(.tag_name == $tag);
+                  [.assets[] | select(.state == null or .state == "uploaded") | .name] as $ready
+                  | all($expected[]; . as $name | $ready | index($name) != null))
+            ' > /dev/null; then
+            complete=true
+          fi
+          echo "complete=$complete" >> "$GITHUB_OUTPUT"
+
+  tarball:
+    needs: [release-gate, attached-tarballs]
     name: ${{ matrix.triple }}
     # Public mirror ONLY: the same guard install-smoke.yml puts on every job.
     #
@@ -153,7 +182,12 @@ jobs:
     # 2026-08-04. Public repos get unlimited free minutes on every runner, so the
     # mirror's copy (the one that actually attaches assets to the Release) is the
     # only one that needs to exist.
-    if: github.repository == 'lucidos-dev/lucidos'
+    # The optional pre-check is skipped on RC pushes and manual dispatch.
+    if: >-
+      !cancelled()
+      && github.repository == 'lucidos-dev/lucidos'
+      && needs.release-gate.result == 'success'
+      && needs.attached-tarballs.outputs.complete != 'true'
     strategy:
       fail-fast: false
       matrix:

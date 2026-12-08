@@ -730,7 +730,7 @@ fn resolve_claude_binary_prefers_native_installer_path() {
     let claude_path = local_bin.join("claude");
     std::fs::write(&claude_path, b"#!/bin/sh\necho fake\n").expect("write fake claude");
 
-    let resolved = resolve_claude_binary(Some(tmp.path()), None);
+    let resolved = resolve_claude_binary(Some(tmp.path()), None).unwrap();
     assert_eq!(
         resolved,
         claude_path.as_os_str(),
@@ -746,7 +746,7 @@ fn resolve_claude_binary_override_wins_over_probes() {
     std::fs::write(local_bin.join("claude"), b"#!/bin/sh\n").expect("write fake claude");
     let override_path = tmp.path().join("custom-claude");
 
-    let resolved = resolve_claude_binary(Some(tmp.path()), Some(&override_path));
+    let resolved = resolve_claude_binary(Some(tmp.path()), Some(&override_path)).unwrap();
     assert_eq!(
         resolved,
         override_path.as_os_str(),
@@ -762,7 +762,7 @@ fn resolve_claude_binary_probes_claude_local_install() {
     let claude_path = local_install.join("claude");
     std::fs::write(&claude_path, b"#!/bin/sh\n").expect("write fake claude");
 
-    let resolved = resolve_claude_binary(Some(tmp.path()), None);
+    let resolved = resolve_claude_binary(Some(tmp.path()), None).unwrap();
     assert_eq!(
         resolved,
         claude_path.as_os_str(),
@@ -806,7 +806,7 @@ fn resolve_binary_override_rejects_non_executable_file() {
 fn resolve_claude_binary_falls_back_to_bare_name_when_native_missing() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
 
-    let resolved = resolve_claude_binary(Some(tmp.path()), None);
+    let resolved = resolve_claude_binary(Some(tmp.path()), None).unwrap();
     assert!(!resolved.is_empty());
     assert!(
         !resolved
@@ -818,7 +818,7 @@ fn resolve_claude_binary_falls_back_to_bare_name_when_native_missing() {
 
 #[test]
 fn resolve_claude_binary_falls_back_when_no_home() {
-    let resolved = resolve_claude_binary(None, None);
+    let resolved = resolve_claude_binary(None, None).unwrap();
     assert!(!resolved.is_empty());
 }
 
@@ -1610,6 +1610,16 @@ impl StartupWorkspace {
         args
     }
 
+    async fn args_with_version<'a>(&'a self, bin: &'a str) -> SpawnArgs<'a> {
+        let args = self.args(bin);
+        warm_claude_version(&args).await;
+        assert_eq!(
+            claude_version(std::ffi::OsStr::new(bin)).as_deref(),
+            Some("7.7.7 (Claude Code)")
+        );
+        args
+    }
+
     fn mirror(&self) -> crate::startup_instructions::StartupInstructions {
         crate::startup_instructions::StartupInstructions::mirror(
             self.worktree.path(),
@@ -1635,11 +1645,11 @@ fn flag_value(argv: &[String], flag: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-#[test]
-fn an_unverified_key_runs_exactly_as_today() {
+#[tokio::test]
+async fn an_unverified_key_runs_exactly_as_today() {
     let ws = StartupWorkspace::new();
     let bin = ws.bin();
-    let command = build_command(&ws.args(&bin), None).unwrap();
+    let command = build_command(&ws.args_with_version(&bin).await, None).unwrap();
     let argv = collect_args(&command.cmd);
     let base = crate::cc_settings::cc_settings_path_for_workspace(ws.workspace.path());
     assert_eq!(
@@ -1656,12 +1666,12 @@ fn an_unverified_key_runs_exactly_as_today() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_failed_key_runs_exactly_as_today_and_asks_for_no_check() {
+#[tokio::test]
+async fn a_failed_key_runs_exactly_as_today_and_asks_for_no_check() {
     let ws = StartupWorkspace::new();
     ws.mark(crate::startup_instructions::Verdict::Failed);
     let bin = ws.bin();
-    let command = build_command(&ws.args(&bin), None).unwrap();
+    let command = build_command(&ws.args_with_version(&bin).await, None).unwrap();
     let argv = collect_args(&command.cmd);
     let prompt = flag_value(&argv, "--append-system-prompt-file").unwrap();
     assert_eq!(std::fs::read_to_string(prompt).unwrap(), LUCIDOS_PROMPT);
@@ -1670,12 +1680,12 @@ fn a_failed_key_runs_exactly_as_today_and_asks_for_no_check() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_verified_key_appends_the_block_after_the_prompt_and_excludes_the_files() {
+#[tokio::test]
+async fn a_verified_key_appends_the_block_after_the_prompt_and_excludes_the_files() {
     let ws = StartupWorkspace::new();
     ws.mark(crate::startup_instructions::Verdict::Verified);
     let bin = ws.bin();
-    let command = build_command(&ws.args(&bin), None).unwrap();
+    let command = build_command(&ws.args_with_version(&bin).await, None).unwrap();
     let argv = collect_args(&command.cmd);
 
     let prompt =
@@ -1729,31 +1739,31 @@ fn a_verified_key_appends_the_block_after_the_prompt_and_excludes_the_files() {
 }
 
 #[cfg(unix)]
-#[test]
-fn two_worktrees_with_the_same_files_append_the_same_bytes() {
+#[tokio::test]
+async fn two_worktrees_with_the_same_files_append_the_same_bytes() {
     let (a, b) = (StartupWorkspace::new(), StartupWorkspace::new());
     for ws in [&a, &b] {
         ws.mark(crate::startup_instructions::Verdict::Verified);
     }
-    let appended = |ws: &StartupWorkspace| {
+    let appended = async |ws: &StartupWorkspace| {
         let bin = ws.bin();
-        let command = build_command(&ws.args(&bin), None).unwrap();
+        let command = build_command(&ws.args_with_version(&bin).await, None).unwrap();
         let argv = collect_args(&command.cmd);
         std::fs::read_to_string(flag_value(&argv, "--append-system-prompt-file").unwrap()).unwrap()
     };
     assert_ne!(a.worktree.path(), b.worktree.path());
-    assert_eq!(appended(&a), appended(&b));
+    assert_eq!(appended(&a).await, appended(&b).await);
 }
 
 #[cfg(unix)]
-#[test]
-fn a_move_that_cannot_set_up_its_settings_keeps_claude_codes_loading() {
+#[tokio::test]
+async fn a_move_that_cannot_set_up_its_settings_keeps_claude_codes_loading() {
     let ws = StartupWorkspace::new();
     ws.mark(crate::startup_instructions::Verdict::Verified);
     let base = crate::cc_settings::cc_settings_path_for_workspace(ws.workspace.path());
     std::fs::write(&base, "not json").unwrap();
     let bin = ws.bin();
-    let command = build_command(&ws.args(&bin), None).unwrap();
+    let command = build_command(&ws.args_with_version(&bin).await, None).unwrap();
     let argv = collect_args(&command.cmd);
     assert_eq!(
         flag_value(&argv, "--settings").unwrap(),
@@ -1855,14 +1865,14 @@ fn a_resumed_session_that_started_moved_moves_again() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_worktree_path_with_glob_syntax_never_moves() {
+#[tokio::test]
+async fn a_worktree_path_with_glob_syntax_never_moves() {
     let ws = StartupWorkspace::new();
     let odd = ws.worktree.path().join("old (copy)");
     std::fs::create_dir_all(&odd).unwrap();
     std::fs::write(odd.join("CLAUDE.md"), "# Rules\n").unwrap();
     let bin = ws.bin();
-    let mut args = ws.args(&bin);
+    let mut args = ws.args_with_version(&bin).await;
     args.worktree_path = &odd;
     let mirror =
         crate::startup_instructions::StartupInstructions::mirror(&odd, ws.config.path(), None);

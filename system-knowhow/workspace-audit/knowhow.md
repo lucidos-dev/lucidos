@@ -17,6 +17,9 @@ so it adds no row to the receipts.
 
 ## Checks
 
+- **Raw credential instructions.** Apply `cross-cutting`'s credentials check to examples that read `CRED_*` or `OAUTH_*`.
+  Reference `system-knowhow/best-practices/workspace-layout.md` and recommend the proxy; a header comment creates no raw credential grant.
+
 Resolve app-scoped knowhow IDs through the engine loader. A matching file alone
 does not prove that its ID resolves from the intended scope.
 
@@ -28,6 +31,9 @@ does not prove that its ID resolves from the intended scope.
   See `system-knowhow/best-practices/environment-variables.md` § Environment variables.
 
 For each finding, capture: **location**, **what's wrong**, **which reference owns the rule** (link, don't quote), **suggested fix**.
+
+Check paths relative to the actual workspace root. The workspace address does
+not identify its folder. See [Workspace address](../glossary/core-terms-14.md#workspace-address).
 
 Per `docs/taxonomy.md` (frontmatter shape) and `system-knowhow/best-practices.md` (file placement):
 

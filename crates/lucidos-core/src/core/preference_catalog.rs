@@ -1291,7 +1291,7 @@ pub const LANDING_SETTING: Pref<Text> = Pref::text(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Enum(&crate::engine::thread_events::landing_lane::LandingSetting::VALUES),
     default: PrefDefault::Value("here"),
-    description: "Which workspace lands changes for the repository. 'here' runs the landing lane locally. 'another-host' hands its changes to the lander through origin.",
+    description: "Which workspace lands changes for the repository. 'here' runs the landing lane locally. 'another-host' hands its changes to the lander through origin. A machine-made workspace always acts as 'another-host', and only one 'here' engine per host takes origin's queue (ADR 0868).",
     side_effect: PrefSideEffect::None,
 });
 
@@ -1306,7 +1306,7 @@ pub const MAIN_CHECK: Pref<Optional> = Pref::optional(PrefSpec {
     default: PrefDefault::Unset(
         "'here' where this checkout can run the main check, else 'off'",
     ),
-    description: "Which workspace runs the main check after main moves (ADR 0694). 'here' checks every new main, from a landing or a followed origin, and repairs a red one. 'another-host' starts nothing here, because another workspace checks main. 'off' means no main check covers this workspace. Under 'here' and 'another-host', /harden leaves the slow suites to the main check. Under 'off' it runs them all. Two workspaces set to 'here' both check and both repair.",
+    description: "Which workspace runs the main check after main moves (ADR 0694). 'here' checks every new main, from a landing or a followed origin, and repairs a red one. 'another-host' starts nothing here, because another workspace checks main. 'off' means no main check covers this workspace. Under 'here' and 'another-host', /harden leaves the slow suites to the main check. Under 'off' it runs them all. Two workspaces set to 'here' both check and both repair. A machine-made workspace always acts as 'another-host' (ADR 0868).",
     side_effect: PrefSideEffect::None,
 });
 
@@ -1572,6 +1572,19 @@ pub const COMMAND_GUARD_JUDGE: Pref<Flag> = Pref::flag(PrefSpec {
     value: PrefValue::Bool,
     default: PrefDefault::Value("true"),
     description: "Whether the LLM judge classifies the commands the command guard's static lists do not settle. 'false' falls back to the static dangerous list for the ask lane. Read only while command_guard is on.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const CODING_AGENT_AUTO_UPDATE: Pref<Flag> = Pref::flag(PrefSpec {
+    key: "coding_agent_auto_update",
+    label: "Auto-update managed coding agents",
+    access: PrefAccess::Human {
+        hint: "the owner controls automatic downloads in Settings → Coding agents",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Bool,
+    default: PrefDefault::Value("false"),
+    description: "Install newer releases of coding agents already managed by Lucidos when checking for updates.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -2058,6 +2071,19 @@ pub const SYSTEM_ONE_OPENROUTER_MODEL: Pref<Optional> = Pref::optional(PrefSpec 
 
 // ---- Engine bookkeeping: refused to the agent, written silently ----
 
+pub const CODING_AGENT_SKIPPED_UPDATES: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "coding_agent_skipped_updates",
+    label: "Skipped coding agent updates",
+    access: PrefAccess::Engine {
+        hint: "internal state for the versions the owner skipped from the Updates popover",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Unset("nothing has been skipped"),
+    description: "The last skipped target version for each coding agent in this workspace.",
+    side_effect: PrefSideEffect::None,
+});
+
 pub const BACKUP_LAST_RUN: Pref<Optional> = Pref::optional(PrefSpec {
     key: "backup_last_run",
     label: "Last backup",
@@ -2081,6 +2107,32 @@ pub const RELEASE_NOTICE_CURSOR: Pref<Optional> = Pref::optional(PrefSpec {
     value: PrefValue::Text,
     default: PrefDefault::Unset("not written yet"),
     description: "internal UI state: the id of the last release notice this workspace answered, which is what makes that sequence ordered and one-time. The user answers a notice in its own modal, and clearing this by hand re-shows every notice they have already read",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const BACKFILL_TURN_STATE_DONE: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "backfill_turn_state_done",
+    label: "Turn state backfill done",
+    access: PrefAccess::Engine {
+        hint: "the turn state backfill has processed all historical event keys",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Unset("not written yet"),
+    description: "the turn state backfill has processed all historical event keys",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const BACKFILL_TURN_STATE_CURSOR: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "backfill_turn_state_cursor",
+    label: "Turn state backfill cursor",
+    access: PrefAccess::Engine {
+        hint: "the last event key processed by the turn state backfill",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Unset("not written yet"),
+    description: "the last event key processed by the turn state backfill",
     side_effect: PrefSideEffect::None,
 });
 
@@ -2133,6 +2185,46 @@ pub const BACKFILL_CC_REPO_ID_TO_DETERMINISTIC_DONE: Pref<Optional> = Pref::opti
     value: PrefValue::Text,
     default: PrefDefault::Unset("not written yet"),
     description: "a one-shot migration marker, so a completed backfill is not re-run",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const IMAGE_MIGRATION_LEGACY_PAYLOADS_DONE: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "image_migration_legacy_payloads_done",
+    label: "Backfill marker",
+    access: PrefAccess::Engine {
+        hint: "a one-shot migration marker, so a completed legacy image payload migration is not re-run",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Unset("not written yet"),
+    description: "a one-shot migration marker, so a completed legacy image payload migration is not re-run",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const BACKFILL_IMAGE_DESCRIBED_DONE: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "backfill_image_described_done",
+    label: "Backfill marker",
+    access: PrefAccess::Engine {
+        hint: "a one-shot migration marker, so a completed ImageDescribed backfill is not re-run",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Unset("not written yet"),
+    description:
+        "a one-shot migration marker, so a completed ImageDescribed backfill is not re-run",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const RETIRE_LEGACY_REVIEWS_DONE: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "retire_legacy_reviews_done",
+    label: "Backfill marker",
+    access: PrefAccess::Engine {
+        hint: "a one-shot migration marker, so a completed legacy grant review retirement is not re-run",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Unset("not written yet"),
+    description: "a one-shot migration marker, so a completed legacy grant review retirement is not re-run",
     side_effect: PrefSideEffect::None,
 });
 
@@ -2235,6 +2327,7 @@ pub const CATALOG: &[&PrefSpec] = &[
     &TERMINAL_ENABLED.spec,
     &COMMAND_GUARD_JUDGE.spec,
     &CODING_AGENT_AUTO_ANSWER.spec,
+    &CODING_AGENT_AUTO_UPDATE.spec,
     &AGENTS_UNSANDBOXED.spec,
     &MODEL_COMMAND_JUDGE.spec,
     &REASONING_COMMAND_JUDGE.spec,
@@ -2271,11 +2364,17 @@ pub const CATALOG: &[&PrefSpec] = &[
     &SYSTEM_ONE_CUSTOM_MODEL.spec,
     &SYSTEM_ONE_OPENROUTER_MODEL.spec,
     &BACKUP_LAST_RUN.spec,
+    &CODING_AGENT_SKIPPED_UPDATES.spec,
     &RELEASE_NOTICE_CURSOR.spec,
+    &BACKFILL_TURN_STATE_CURSOR.spec,
+    &BACKFILL_TURN_STATE_DONE.spec,
     &BACKFILL_TRIGGER_ID_FROM_EVENTS_DONE.spec,
     &BACKFILL_TRIGGER_ID_V5_TO_CONFIG_ID_DONE.spec,
     &BACKFILL_REPO_NAMES_FROM_CHANGES_DONE.spec,
     &BACKFILL_CC_REPO_ID_TO_DETERMINISTIC_DONE.spec,
+    &IMAGE_MIGRATION_LEGACY_PAYLOADS_DONE.spec,
+    &BACKFILL_IMAGE_DESCRIBED_DONE.spec,
+    &RETIRE_LEGACY_REVIEWS_DONE.spec,
 ];
 
 /// The spec for any catalogued key, whoever may write it.

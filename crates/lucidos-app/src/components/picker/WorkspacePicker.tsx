@@ -3,6 +3,7 @@ import type { ComponentChildren } from 'preact';
 import { useSignal } from '@preact/signals';
 import { TrashSection, useTrashInventory } from './TrashSection';
 import { deleteWorkspaces } from './workspaceDeletion';
+import { reviewWorkspaceMove } from './workspaceRelocation';
 import { ConfirmDialog } from '../shared/ConfirmDialog';
 import { showWorkspaceClientMismatch } from '../shared/WorkspaceClientMismatchDialog';
 import { mismatchFromPickerQuery } from '../../utils/workspaceClientMismatch';
@@ -1415,6 +1416,23 @@ export function WorkspacePicker() {
                                 <ClockIcon />
                                 <span>{w.autostart ? 'Runs in the background' : 'Only runs while open'}</span>
                               </button>
+                              {!running && w.relocation_pending && !w.delete_interrupted && (
+                                <button
+                                  class="ws-picker-menu-item"
+                                  role="menuitem"
+                                  disabled={busy.value || w.health === 'restoring'}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    menuOpenId.value = null;
+                                    void withBusy(async () => {
+                                      if (await reviewWorkspaceMove(w.id)) await refresh();
+                                    });
+                                  }}
+                                >
+                                  <RetryIcon />
+                                  <span>Review workspace move</span>
+                                </button>
+                              )}
                               <button
                                 class="ws-picker-menu-item"
                                 role="menuitem"

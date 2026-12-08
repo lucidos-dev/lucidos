@@ -59,5 +59,5 @@ test('a remote gateway without the grant says how to turn it on', async ({ page 
   await page.route(`${MANAGE}/**`, (route) => route.fulfill({ status: 403, json: refusal }));
   await navigateToApp(page);
   await openDevices(page);
-  await expect(page.locator('[data-role="manage-not-granted"]')).toContainText('Pair a gateway');
+  await expect(page.locator('[data-role="manage-not-granted"]')).toContainText('Under Paired gateways, turn on Users & devices');
 });

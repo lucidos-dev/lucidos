@@ -3,6 +3,8 @@
 - **Status**: Accepted
 - **Date**: 2026-10-18
 - **Amends**: ADR 0509 (its "Not protected against" list)
+- **Amended by**: [0698: General scripts use credential brokers](0698-agent-credentials-go-through-the-proxy-by-default.md).
+  General scripts receive no stored credentials or OAuth tokens, regardless of mentions or retired grants.
 
 ## Context
 

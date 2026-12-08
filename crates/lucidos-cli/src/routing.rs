@@ -3,8 +3,10 @@ use crate::workspace::{BoxError, Workspace};
 use crate::{EventsCmd, ThreadsCmd};
 use clap::Args;
 use lucidos_gateway_stamp::is_plain_target;
+pub(crate) use lucidos_gateway_stamp::workspace_operation::ActRequest;
 use lucidos_gateway_stamp::workspace_operation::{
-    ReadKind, ReadRequest, RoutingRequest, WorkspaceOperation, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    ActBody, ActMethod, ReadKind, ReadRequest, RoutingRequest, WorkspaceOperation, PROTOCOL_HEADER,
+    PROTOCOL_VERSION,
 };
 use serde_json::Value;
 
@@ -22,8 +24,9 @@ pub(crate) struct Selection {
     /// Routing gateway from `workspaces targets`; defaults to the source gateway.
     #[arg(long, global = true)]
     pub via: Option<String>,
-    /// Target workspace, optionally qualified as workspace@remote.
-    #[arg(long, global = true)]
+    /// Target workspace, optionally qualified as workspace@remote. A
+    /// mutating verb reaches only a machine-made workspace this one created.
+    #[arg(long, global = true, visible_alias = "workspace")]
     pub to: Option<String>,
 }
 
@@ -82,6 +85,24 @@ pub(crate) fn operation(
     route: &Selection,
     operation: WorkspaceOperation,
 ) -> Result<Value, BoxError> {
+    let (status, text) = send_operation(ws, route, operation)?;
+    if !status.is_success() {
+        let outcome = if status.is_client_error() {
+            "was refused"
+        } else {
+            "failed and its outcome may be uncertain"
+        };
+        return Err(format!("Routed operation {outcome}: HTTP {status}: {text}").into());
+    }
+    serde_json::from_str(&text).map_err(|_| "The selected workspace returned invalid JSON.".into())
+}
+
+/// The status and body of one routed operation, refusals included.
+fn send_operation(
+    ws: &Workspace,
+    route: &Selection,
+    operation: WorkspaceOperation,
+) -> Result<(reqwest::StatusCode, String), BoxError> {
     if !crate::http::has_origin_token() {
         return Err("Routed operations require a Lucidos-spawned thread's origin token. Keep the caller's source-engine environment; --via never replaces it.".into());
     }
@@ -112,15 +133,193 @@ pub(crate) fn operation(
             "Upgrade the caller's source workspace engine to use routed operations.".into(),
         );
     }
-    if !status.is_success() {
-        let outcome = if status.is_client_error() {
-            "was refused"
-        } else {
-            "failed and its outcome may be uncertain"
-        };
-        return Err(format!("Routed operation {outcome}: HTTP {status}: {text}").into());
+    Ok((status, text))
+}
+
+const ACT_TARGET: &str = "An act reaches only a machine-made workspace this one created, on this gateway. Select it with --workspace <name>, with no @remote and no --via.";
+
+/// The routed act's reply, or the refusal that stopped it before it ran.
+/// `NotOwner` means this workspace did not create the target. `Refused` is
+/// any other client error, such as a gateway that does not serve the target.
+/// Each refusal holds `HTTP <status>: <body>`.
+pub(crate) enum OwnerAct {
+    Done(Value),
+    NotOwner(String),
+    Refused(String),
+}
+
+/// Run one act in `workspace` as its owning agent.
+pub(crate) fn act_as_owner(
+    ws: &Workspace,
+    workspace: &str,
+    request: ActRequest,
+) -> Result<OwnerAct, BoxError> {
+    if !is_plain_target(workspace) {
+        return Err(ACT_TARGET.into());
     }
-    serde_json::from_str(&text).map_err(|_| "The selected workspace returned invalid JSON.".into())
+    request.resolve()?;
+    let route = Selection {
+        via: None,
+        to: Some(workspace.to_owned()),
+    };
+    let (status, text) = send_operation(ws, &route, WorkspaceOperation::Act { request })?;
+    let reply = serde_json::from_str::<Value>(&text).ok();
+    if status.is_client_error() {
+        let detail = format!("HTTP {status}: {text}");
+        let not_owner = status == reqwest::StatusCode::FORBIDDEN
+            && reply.as_ref().is_some_and(|body| {
+                body["reason"] == lucidos_gateway_stamp::workspace_operation::NOT_OWNING_AGENT
+            });
+        return Ok(if not_owner {
+            OwnerAct::NotOwner(detail)
+        } else {
+            OwnerAct::Refused(detail)
+        });
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "Routed act failed and its outcome may be uncertain: HTTP {status}: {text}"
+        )
+        .into());
+    }
+    let reply = reply.ok_or("The selected workspace returned invalid JSON.")?;
+    if reply["success"] == Value::Bool(false) {
+        return Ok(OwnerAct::Refused(format!("HTTP {status}: {text}")));
+    }
+    Ok(OwnerAct::Done(reply))
+}
+
+/// Run one closed act. With a selected workspace it travels as a routed
+/// operation, which the target runs as its owning agent. Without one it calls
+/// this workspace's own handler for the same action.
+pub(crate) fn act(
+    ws: &Workspace,
+    route: &Selection,
+    request: ActRequest,
+) -> Result<Value, BoxError> {
+    let resolved = request.resolve()?;
+    if route.active() {
+        let Some(workspace) = route.to.as_deref().filter(|_| route.via.is_none()) else {
+            return Err(ACT_TARGET.into());
+        };
+        return match act_as_owner(ws, workspace, request)? {
+            OwnerAct::Done(reply) => Ok(reply),
+            OwnerAct::NotOwner(detail) | OwnerAct::Refused(detail) => {
+                Err(format!("Routed act was refused: {detail}").into())
+            }
+        };
+    }
+    let mut url = reqwest::Url::parse(&ws.base_url())?;
+    url.set_path(&resolved.path);
+    if !resolved.query.is_empty() {
+        url.query_pairs_mut().extend_pairs(&resolved.query);
+    }
+    let client = crate::http::client()?;
+    let (method, builder) = match resolved.method {
+        ActMethod::Get => ("GET", client.get(url.clone())),
+        ActMethod::Post => ("POST", client.post(url.clone())),
+        ActMethod::Put => ("PUT", client.put(url.clone())),
+        ActMethod::Delete => ("DELETE", client.delete(url.clone())),
+    };
+    let builder = match resolved.body {
+        ActBody::Empty => builder,
+        ActBody::Json(body) => builder.json(&body),
+        ActBody::Bytes(bytes) => builder
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes),
+    };
+    let text = crate::http::send_expect_success(method, url.as_str(), builder)?;
+    Ok(if text.trim().is_empty() {
+        serde_json::json!({ "ok": true })
+    } else {
+        serde_json::from_str(&text).unwrap_or(Value::String(text))
+    })
+}
+
+pub(crate) fn print_act(
+    ws: &Workspace,
+    route: &Selection,
+    request: ActRequest,
+) -> Result<(), BoxError> {
+    println!("{}", serde_json::to_string(&act(ws, route, request)?)?);
+    Ok(())
+}
+
+/// The act a `preferences` verb names in another workspace. A per-device
+/// value belongs to the owner's devices, so it stays out of reach.
+pub(crate) fn preference_act(
+    action: crate::generated::PreferencesCmd,
+) -> Result<ActRequest, BoxError> {
+    use crate::generated::PreferencesCmd;
+    Ok(match action {
+        PreferencesCmd::Get { device_id: None } => ActRequest::PreferencesGet,
+        PreferencesCmd::Set {
+            key,
+            value,
+            device_id: None,
+        } => ActRequest::PreferenceSet { key, value },
+        PreferencesCmd::Reset { key } => ActRequest::PreferenceReset { key },
+        PreferencesCmd::Get { .. } | PreferencesCmd::Set { .. } => {
+            return Err(
+                "A per-device preference stays on the owner's devices: drop --device-id.".into(),
+            )
+        }
+    })
+}
+
+/// The act a generated `permissions` verb names in another workspace.
+pub(crate) fn permission_act(
+    action: crate::generated::PermissionsCmd,
+) -> Result<ActRequest, BoxError> {
+    use crate::generated::PermissionsCmd;
+    Ok(match action {
+        PermissionsCmd::List { all } => ActRequest::PermissionsList {
+            all: all.unwrap_or(false),
+        },
+        PermissionsCmd::Revoke { permission_id } => ActRequest::PermissionRevoke { permission_id },
+        PermissionsCmd::Batch { .. } => {
+            return Err("A batch goes to your own owner. Answer cards in --workspace with `threads answer` or `threads dismiss`.".into())
+        }
+    })
+}
+
+/// Add one standing coding-agent grant, keeping every rule already there.
+pub(crate) fn grant_standing(
+    ws: &Workspace,
+    route: &Selection,
+    pattern: &str,
+) -> Result<(), BoxError> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() || pattern.contains('\n') {
+        return Err("--pattern takes one grant rule, such as Bash(python3:*).".into());
+    }
+    let current = act(ws, route, ActRequest::StandingGrantsGet)?;
+    let contents = current["contents"]
+        .as_str()
+        .ok_or("The workspace returned no standing grants.")?;
+    if contents.lines().any(|line| line.trim() == pattern) {
+        println!(
+            "{}",
+            serde_json::json!({ "granted": pattern, "already": true })
+        );
+        return Ok(());
+    }
+    let mut updated = contents.trim_end().to_owned();
+    if !updated.is_empty() {
+        updated.push('\n');
+    }
+    updated.push_str(pattern);
+    updated.push('\n');
+    act(
+        ws,
+        route,
+        ActRequest::StandingGrantsSet { contents: updated },
+    )?;
+    println!(
+        "{}",
+        serde_json::json!({ "granted": pattern, "already": false })
+    );
+    Ok(())
 }
 
 pub(crate) fn read_value(
@@ -212,9 +411,51 @@ pub(crate) fn threads(
                 has_draft: *has_draft, change_state: change_state.clone(),
             }))
         }
-        _ => return Err("Routing supports thread get, messages, liveness, list and count. Other thread operations stay on the source workspace.".into()),
+        ThreadsCmd::Archive { thread } if thread == "current" => {
+            return Err("--thread current names this thread, not one in --workspace. Pass the target thread's uuid.".into());
+        }
+        ThreadsCmd::Archive { thread } => return print_act(ws, route, ActRequest::ThreadArchive { thread_id: thread.clone() }),
+        ThreadsCmd::FollowUp { thread, message, urgent, .. } => return print_act(ws, route, ActRequest::ThreadFollowUp {
+            thread_id: thread.clone(), message: message.clone(), urgent: *urgent,
+        }),
+        ThreadsCmd::Cancel { .. } | ThreadsCmd::Continue { .. } | ThreadsCmd::Answer { .. } | ThreadsCmd::Dismiss { .. } => {
+            return print_act(ws, route, thread_act(action).expect("a thread act"));
+        }
+        _ => return Err("A routed thread verb is get, messages, liveness, list, count, archive, cancel, continue, follow-up, answer or dismiss. Other thread verbs stay on the source workspace.".into()),
     };
     print_read(ws, route, read)
+}
+
+/// The closed act a thread verb names, for the verbs that are acts in every
+/// workspace.
+pub(crate) fn thread_act(action: &ThreadsCmd) -> Option<ActRequest> {
+    Some(match action {
+        ThreadsCmd::Cancel { thread } => ActRequest::ThreadCancel {
+            thread_id: thread.clone(),
+        },
+        ThreadsCmd::Continue { thread } => ActRequest::ThreadContinue {
+            thread_id: thread.clone(),
+        },
+        ThreadsCmd::Answer {
+            thread,
+            tool_use_id,
+            option,
+            text,
+        } => ActRequest::CardAnswer {
+            thread_id: thread.clone(),
+            tool_use_id: tool_use_id.clone(),
+            option_id: option.clone(),
+            text: text.clone(),
+        },
+        ThreadsCmd::Dismiss {
+            thread,
+            tool_use_id,
+        } => ActRequest::CardDismiss {
+            thread_id: thread.clone(),
+            tool_use_id: tool_use_id.clone(),
+        },
+        _ => return None,
+    })
 }
 
 pub(crate) fn events(

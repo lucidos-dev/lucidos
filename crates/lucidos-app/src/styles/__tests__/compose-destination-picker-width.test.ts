@@ -41,6 +41,12 @@ describe('the compose destination picker on desktop', () => {
     expect(row['width']).toBeUndefined();
     expect(row['align-self']).toBeUndefined();
     expect(row['flex-wrap']).toBe('wrap-reverse');
+
+    const stacked = declarationsOf(`${ROW}[data-stacked="true"]`, 'any');
+    expect(stacked['flex-direction']).toBe('column');
+    expect(stacked['flex-wrap']).toBe('nowrap');
+    expect(stacked['align-items']).toBe('flex-start');
+    expect(declarationsOf(`${ROW}[data-stacked="true"] .compose-destination-picker`, 'any')['max-width']).toBe('100%');
   });
 
   it('does not grow the picker or its trigger', () => {
@@ -58,6 +64,7 @@ describe('the compose destination picker on a phone', () => {
 
   it('grows the picker to fill the row instead of its label width', () => {
     expect(declarationsOf(PICKER, 'phone')['flex']).toBe('1 1 auto');
+    expect(declarationsOf(`${ROW}[data-stacked="true"] .compose-destination-picker`, 'phone')['width']).toBe('100%');
   });
 
   it('stretches the trigger button to fill the picker', () => {

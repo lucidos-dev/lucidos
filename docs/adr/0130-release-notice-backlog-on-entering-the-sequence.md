@@ -60,8 +60,8 @@ notice invisible to exactly the installs that already took it.
 - A stored cursor this build cannot place is no longer rewritten on a used
   workspace. It reads as nothing answered, which owes the backlog again. The
   value is left alone rather than replaced with a position nobody reached.
-- Authoring guidance is unchanged: write `since` as the release in hand, and an
-  older one only to reach workspaces already past it.
+- The release script requires the release in hand as the floor for each new
+  notice ID. Existing notices can retain their historical floors.
 
 ## Alternatives considered
 

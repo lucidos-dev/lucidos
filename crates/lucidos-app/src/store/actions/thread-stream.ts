@@ -89,12 +89,13 @@ const drain = () => {
   } finally { draining = false; }
 };
 
-const preload = async () => {
+const loadSink = async (onDemand: boolean) => {
   const epoch = dispatchEpoch;
-  if (!await eventSink.preload()) {
+  const loaded = onDemand ? await eventSink.preload() : await eventSink.prefetch();
+  if (!loaded) {
     if (epoch !== dispatchEpoch) return;
     showToast('Live update code could not load. Your updates are waiting.', 'error', {
-      key: 'event-dispatch-error', action: { label: 'Retry', onClick: () => { void preload(); } },
+      key: 'event-dispatch-error', action: { label: 'Retry', onClick: () => { void loadSink(true); } },
     });
     return;
   }
@@ -114,7 +115,7 @@ export function connectThreadEvents(): void {
   const gen = ++sseGeneration;
   sinkReady ||= eventSink.isLoaded();
   const epoch = dispatchEpoch;
-  prefetchWhenIdle({ preload: () => epoch === dispatchEpoch ? preload() : Promise.resolve() });
+  prefetchWhenIdle({ preload: () => epoch === dispatchEpoch ? loadSink(false) : Promise.resolve() });
   let restoreEpoch = 0;
   let admitted = true;
   const beginEpoch = () => {

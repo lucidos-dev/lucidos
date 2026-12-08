@@ -3,6 +3,9 @@
 
 pub mod capabilities;
 pub mod notes_visibility;
+pub mod process_group;
+#[cfg(any(test, feature = "test-support"))]
+pub mod stub_executable;
 
 pub use crate::core::coding_agent::AgentId;
 pub use crate::engine::thread_events::CodingAgent;

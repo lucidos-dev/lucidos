@@ -1,11 +1,11 @@
 #!/bin/bash
-# Run the real-embedder integration tests in lucidos-engine.
+# Run the real-embedder integration tests in lucidos-memory.
 #
 # Usage:
 #   ./scripts/e2e-embedder.sh                              # on GitHub's runners when it can, ADR 0386
 #   ./scripts/e2e-embedder.sh --local [-- cargo test args]   # on this host
 #
-# Compiles lucidos-engine with `--features real-embedder-tests` and runs only
+# Compiles lucidos-memory with `--features real-embedder-tests` and runs only
 # the tests gated behind that feature. They exercise properties of the real
 # fastembed model (MultilingualE5Small): single + batch embedding, semantic
 # similarity, Norwegian synonyms, cross-language thread search. They download
@@ -42,11 +42,11 @@ GATED_TESTS=(
 EXPECTED=$(rg --multiline -P --no-filename \
         '#\[cfg\(feature = "real-embedder-tests"\)\]\s*\n\s*#\[(tokio::)?test\]\s*\n\s*(async )?fn (\w+)' \
         -or '$3' \
-        crates/lucidos-engine/src/ \
+        crates/lucidos-memory/src/ \
     | sort -u)
 ACTUAL=$(printf '%s\n' "${GATED_TESTS[@]}" | sort -u)
 if ! diff <(echo "$EXPECTED") <(echo "$ACTUAL") >/dev/null; then
-    echo "ERROR: GATED_TESTS in $0 is out of sync with #[cfg(feature = \"real-embedder-tests\")] tests in crates/lucidos-engine/src/" >&2
+    echo "ERROR: GATED_TESTS in $0 is out of sync with #[cfg(feature = \"real-embedder-tests\")] tests in crates/lucidos-memory/src/" >&2
     echo "Expected (from source):" >&2
     # shellcheck disable=SC2001 # per-line indent of a multi-line block; ${//} cannot anchor to ^
     echo "$EXPECTED" | sed 's/^/  /' >&2
@@ -71,7 +71,7 @@ done
 # cache makes hf-hub's `ApiRepo::get` short-circuit before any network call, so
 # seeded runs are fully offline and deterministic. fastembed reads this var via
 # `get_cache_dir()`. (If the cache is cold AND huggingface.co is unreachable, the
-# tests skip rather than fail — see `shared_embedder()` in lucidos-engine.)
+# tests skip rather than fail — see `shared_embedder()` in lucidos-memory.)
 #
 # This is the same path a dev engine now defaults to (ADR 0061), so an e2e run
 # and the dev workspaces warm one copy between them. Kept explicit here because
@@ -86,5 +86,5 @@ echo "Running real-embedder tests (downloads ~465 MB on first run)..."
 # `--nocapture` surfaces the SKIP line `shared_embedder()` prints when the model
 # can't be fetched, so an HF outage reads as an explicit skip rather than a
 # silent pass.
-cargo test --locked -p lucidos-engine --features real-embedder-tests --lib \
+cargo test --locked -p lucidos-memory --features real-embedder-tests --lib \
     -- "${GATED_TESTS[@]}" --nocapture "${CARGO_ARGS[@]}"

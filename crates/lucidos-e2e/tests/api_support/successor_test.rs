@@ -3,14 +3,22 @@ use crate::support::{
     local_process_client, seed_cc_thread_summary, seed_chat_thread_summary, unique_marker,
     user_client, workspace_path,
 };
-use lucidos_agents_api::engine::successor::HANDOFF_OFFER_TOKENS;
 use lucidos_engine::core::prefs;
+use lucidos_engine::engine::handoff_state::HANDOFF_OFFER_TOKENS;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 
 static KEEP_ALIVE_MODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// INVARIANT: Hold across every fixture `git worktree` add and remove. Two at
+/// once can read each other's half-written admin folder and fail.
+static WORKTREE_ADMIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn worktree_admin() -> std::sync::MutexGuard<'static, ()> {
+    WORKTREE_ADMIN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 async fn set_keep_alive_mode(client: &reqwest::Client, mode: Option<&str>) {
     let url = format!(
@@ -183,14 +191,17 @@ impl WorktreeThread {
         let branch = format!("claude-code/{}", unique_marker(label));
         let tmp = tempfile::tempdir().expect("tempdir");
         let worktree = tmp.path().join("wt");
-        git(&[
-            "worktree",
-            "add",
-            worktree.to_str().unwrap(),
-            "-b",
-            &branch,
-            "main",
-        ]);
+        {
+            let _admin = worktree_admin();
+            git(&[
+                "worktree",
+                "add",
+                worktree.to_str().unwrap(),
+                "-b",
+                &branch,
+                "main",
+            ]);
+        }
         std::fs::write(worktree.join("successor-e2e.txt"), "carried work\n").unwrap();
         git_in(&worktree, &["add", "successor-e2e.txt"]);
         git_in(&worktree, &["commit", "-q", "-m", "e2e: work to carry"]);
@@ -218,11 +229,80 @@ impl WorktreeThread {
             _tmp: tmp,
         }
     }
+
+    /// INVARIANT: Call before the fixture drops. A session still starting
+    /// would build the removed worktree again, from the engine's own checkout.
+    async fn finish(&self, client: &reqwest::Client, pool: &sqlx::PgPool) {
+        settle_sessions(client, pool, self.thread_id).await;
+        client
+            .post(format!("{}/api/v1/threads/archive", base_url()))
+            .json(&json!({ "thread_id": self.thread_id.to_string() }))
+            .send()
+            .await
+            .ok();
+    }
+}
+
+/// Settled: every message has a turn end after it, and every handoff has the
+/// successor's message after it. The old turn can end after the handoff.
+///
+/// A real agent may park on a permission card, so a started turn is stopped.
+/// Only a started one: its worktree setup is over.
+async fn settle_sessions(client: &reqwest::Client, pool: &sqlx::PgPool, thread_id: Uuid) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let unsettled: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events input \
+              WHERE input.thread_id = $1 \
+                AND input.event_type IN ('MessageReceived', 'SessionHandedOff') \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM events later \
+                     WHERE later.thread_id = $1 AND later.sequence > input.sequence \
+                       AND CASE input.event_type \
+                           WHEN 'SessionHandedOff' THEN later.event_type = 'MessageReceived' \
+                           ELSE later.event_type IN ('CodingAgentIdled', 'ResponseFailed', \
+                               'ResponseAborted', 'ResponseCanceled') \
+                           END)",
+        )
+        .bind(thread_id)
+        .fetch_one(pool)
+        .await
+        .expect("count unsettled session inputs");
+        if unsettled == 0 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "thread {thread_id} still has a session starting or running"
+        );
+        let started: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events \
+              WHERE thread_id = $1 AND event_type = 'SessionStarted' \
+                AND sequence > (SELECT MAX(sequence) FROM events \
+                    WHERE thread_id = $1 AND event_type = 'MessageReceived'))",
+        )
+        .bind(thread_id)
+        .fetch_one(pool)
+        .await
+        .expect("read whether the turn started");
+        if started {
+            client
+                .post(format!(
+                    "{}/api/v1/claude-code/stop?thread_id={thread_id}",
+                    base_url()
+                ))
+                .send()
+                .await
+                .expect("stop request failed");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 impl Drop for WorktreeThread {
     fn drop(&mut self) {
         let ws = workspace_path();
+        let _admin = worktree_admin();
         std::process::Command::new("git")
             .args(["worktree", "remove", "--force"])
             .arg(&self.worktree)
@@ -581,7 +661,7 @@ async fn a_cold_continue_starts_a_successor_session_in_the_same_thread() {
     let spawned = count_events_of_type(&pool, old.thread_id, "SuccessorThreadSpawned").await;
     let threads = successor_threads_of(&pool, old.thread_id).await;
     let head_after = head_of(&old.worktree);
-    archive(&client, old.thread_id).await;
+    old.finish(&client, &pool).await;
 
     assert_eq!(status, 200, "the handoff must succeed: {body}");
     assert_eq!(body["path"], "brief", "an unwritten cache is cold: {body}");
@@ -628,14 +708,14 @@ async fn successor_runs_on_the_implementer_it_was_handed() {
         }),
     )
     .await;
+    let handoff = handoff_payload(&pool, old.thread_id).await;
+    old.finish(&client, &pool).await;
     assert_eq!(status, 200, "the handoff must succeed: {body}");
     assert_eq!(
         body["implementer"],
         json!({"coding_agent": "claude-code", "model": "sonnet", "reasoning_effort": "medium"}),
         "the reply names what the successor runs on: {body}"
     );
-    let handoff = handoff_payload(&pool, old.thread_id).await;
-    archive(&client, old.thread_id).await;
     let handoff = handoff.expect("the handoff is recorded before the reply");
     assert_eq!(handoff["coding_agent"], "claude-code", "{handoff}");
     assert_eq!(handoff["coding_agent_model"], "sonnet", "{handoff}");
@@ -659,16 +739,16 @@ async fn successor_keeps_the_context_variant_of_its_model() {
         }),
     )
     .await;
+    let handoff_model = handoff_payload(&pool, old.thread_id)
+        .await
+        .and_then(|handoff| handoff["coding_agent_model"].as_str().map(str::to_string));
+    old.finish(&client, &pool).await;
     assert_eq!(status, 200, "the handoff must succeed: {body}");
     assert_eq!(
         body["implementer"],
         json!({"coding_agent": "claude-code", "model": "claude-opus-5-5[1m]", "reasoning_effort": "medium"}),
         "the successor keeps the old model's exact id: {body}"
     );
-    let handoff_model = handoff_payload(&pool, old.thread_id)
-        .await
-        .and_then(|handoff| handoff["coding_agent_model"].as_str().map(str::to_string));
-    archive(&client, old.thread_id).await;
     assert_eq!(handoff_model.as_deref(), Some("claude-opus-5-5[1m]"));
 }
 
@@ -685,6 +765,7 @@ async fn successor_refuses_an_implementer_the_backend_lacks() {
     )
     .await;
     let handed_off = count_events_of_type(&pool, old.thread_id, "SessionHandedOff").await;
+    old.finish(&client, &pool).await;
     delete_thread_rows(&pool, old.thread_id).await;
 
     assert_eq!(status, 400, "an unoffered model must refuse: {body}");
@@ -726,6 +807,7 @@ async fn a_warm_continue_refuses_an_unoffered_implementer_before_the_narrative_t
     .await;
     let requested = count_events_of_type(&pool, old.thread_id, "SuccessorRequested").await;
     let messages = count_events_of_type(&pool, old.thread_id, "MessageReceived").await;
+    old.finish(&client, &pool).await;
     delete_thread_rows(&pool, old.thread_id).await;
 
     assert_eq!(status, 400, "an unoffered model must refuse: {body}");
@@ -768,7 +850,7 @@ async fn a_warm_continue_asks_the_old_agent_for_its_narrative() {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
-    archive(&client, old.thread_id).await;
+    old.finish(&client, &pool).await;
     delete_thread_rows(&pool, old.thread_id).await;
 
     assert_eq!(status, 200, "a warm Continue must succeed: {body}");
@@ -822,7 +904,7 @@ async fn a_blocked_thread_continues_from_a_brief_even_with_a_warm_cache() {
         post_continue(&client, old.thread_id, json!({"message": "carry on"})).await;
     let requested = count_events_of_type(&pool, old.thread_id, "SuccessorRequested").await;
     let handoff = handoff_payload(&pool, old.thread_id).await;
-    archive(&client, old.thread_id).await;
+    old.finish(&client, &pool).await;
     delete_thread_rows(&pool, old.thread_id).await;
 
     assert_eq!(status, 200, "Continue must succeed: {body}");
@@ -1011,7 +1093,7 @@ async fn a_dirty_worktree_hands_off_with_its_work() {
     let (status, body) =
         post_successor(&client, old.thread_id, json!({"narrative": NARRATIVE})).await;
     let handed_off = count_events_of_type(&pool, old.thread_id, "SessionHandedOff").await;
-    archive(&client, old.thread_id).await;
+    old.finish(&client, &pool).await;
 
     assert_eq!(status, 200, "a dirty worktree hands off: {body}");
     assert_eq!(handed_off, 1);
@@ -1028,6 +1110,7 @@ async fn composer_successor_refuses_a_working_thread() {
     let (status, body) =
         post_continue(&client, old.thread_id, json!({"message": "carry on"})).await;
     let handed_off = count_events_of_type(&pool, old.thread_id, "SessionHandedOff").await;
+    old.finish(&client, &pool).await;
     delete_thread_rows(&pool, old.thread_id).await;
 
     assert_eq!(status, 409, "a working thread must refuse: {body}");
@@ -1072,7 +1155,7 @@ async fn the_narrative_handoff_carries_the_request_recorded_at_the_card() {
     let (status, body) =
         post_successor(&client, old.thread_id, json!({"narrative": NARRATIVE})).await;
     let handoff = handoff_payload(&pool, old.thread_id).await;
-    archive(&client, old.thread_id).await;
+    old.finish(&client, &pool).await;
 
     assert_eq!(status, 200, "the handoff must succeed: {body}");
     assert_eq!(body["implementer"]["model"], "sonnet", "{body}");
@@ -1264,15 +1347,6 @@ async fn control_records_a_pending_pick_while_a_turn_runs() {
 const NARRATIVE: &str = "# Outcomes\nPlan approved.\n# Decisions\nNone.\n# Gotchas\nNone.\n\
     # State\nPlan committed.\n# Next step\nSay exactly: \"successor-ok\"\n# Files\nNone.\n";
 
-async fn archive(client: &reqwest::Client, thread_id: Uuid) {
-    client
-        .post(format!("{}/api/v1/threads/archive", base_url()))
-        .json(&json!({ "thread_id": thread_id.to_string() }))
-        .send()
-        .await
-        .ok();
-}
-
 #[tokio::test]
 async fn a_child_handoff_keeps_its_parent_and_asks_nobody() {
     for client in [user_client().await, local_process_client()] {
@@ -1304,7 +1378,14 @@ async fn a_child_handoff_keeps_its_parent_and_asks_nobody() {
         let requests =
             count_events_of_type(&pool, child.thread_id, "PermissionRequestPrepared").await;
         let spawned = count_events_of_type(&pool, child.thread_id, "SuccessorThreadSpawned").await;
-        archive(&user_client().await, child.thread_id).await;
+        // INVARIANT: Detach before the child's turn ends, or the parent wakes
+        // and starts a session on a worktree in the engine's own checkout.
+        sqlx::query("UPDATE thread_summaries SET parent_thread_id = NULL WHERE thread_id = $1")
+            .bind(child.thread_id)
+            .execute(&pool)
+            .await
+            .expect("detach the child");
+        child.finish(&user_client().await, &pool).await;
         delete_thread_rows(&pool, parent).await;
 
         assert_eq!(status, 200, "the handoff must succeed: {body}");

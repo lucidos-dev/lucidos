@@ -51,10 +51,13 @@ describe('notReadyReason', () => {
     expect(notReadyReason(codingAgentThread({ kind: 'none' }))).toBeNull();
   });
 
-  it('waits while the thread runs or watches an event', () => {
+  it('waits while the thread runs, watches an event, or awaits sub-threads', () => {
     const withheld: CodingAgentChangeState = { kind: 'unproposed', reason: 'plan_missing' };
     expect(notReadyReason(codingAgentThread(withheld, { status: 'running' }))).toBeNull();
     expect(notReadyReason(codingAgentThread(withheld, { liveEventWaitCount: 1 }))).toBeNull();
+    expect(notReadyReason(codingAgentThread(withheld, { awaitedChildrenCount: 1 }))).toBeNull();
+    const unhardened: CodingAgentChangeState = { kind: 'unproposed', reason: 'hardening_missing' };
+    expect(notReadyReason(codingAgentThread(unhardened, { awaitedChildrenCount: 2 }))).toBeNull();
   });
 
   describe('while the agent holds a message it has not read', () => {

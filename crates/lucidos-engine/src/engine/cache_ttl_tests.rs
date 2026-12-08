@@ -288,3 +288,50 @@ async fn the_repo_ttl_comes_from_its_latest_session_write() {
     pool.close().await;
     teardown_test_db(&db_name).await;
 }
+
+#[test]
+fn the_usage_carries_the_write_split_and_requested_ttl() {
+    use crate::engine::model_call::usage_from_response;
+    use crate::llm::provider::LlmResponse;
+    let base = ApiUsage {
+        input_tokens: 16_500,
+        output_tokens: 9,
+        cache_creation_tokens: 16_000,
+        ..ApiUsage::default()
+    };
+    let usage_of = |usage: ApiUsage| {
+        usage_from_response(&LlmResponse {
+            usage: Some(usage),
+            ..LlmResponse::default()
+        })
+        .expect("usage")
+    };
+    let thirty = usage_of(ApiUsage {
+        cache_creation_30m_tokens: Some(1_000),
+        cache_creation_12h_tokens: Some(15_000),
+        ..base
+    });
+    assert_eq!(thirty.cache_creation_30m_tokens, Some(1_000));
+    assert_eq!(thirty.cache_creation_12h_tokens, Some(15_000));
+    assert_eq!(
+        CacheTtl::of_write(&thirty),
+        CacheTtl::Reported(CacheLifetime::ThirtyMinutes)
+    );
+    let twelve = usage_of(ApiUsage {
+        cache_creation_12h_tokens: Some(16_000),
+        ..base
+    });
+    assert_eq!(
+        CacheTtl::of_write(&twelve),
+        CacheTtl::Reported(CacheLifetime::TwelveHours)
+    );
+    let requested = usage_of(ApiUsage {
+        cache_creation_requested_ttl: Some(CacheLifetime::FiveMinutes),
+        ..base
+    });
+    assert_eq!(
+        CacheTtl::of_write(&requested),
+        CacheTtl::Requested(CacheLifetime::FiveMinutes)
+    );
+    assert_eq!(CacheTtl::of_write(&usage_of(base)), CacheTtl::Unknown);
+}

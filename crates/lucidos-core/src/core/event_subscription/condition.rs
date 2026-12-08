@@ -98,6 +98,46 @@ pub fn field_paths(condition: &Value) -> Vec<String> {
     paths
 }
 
+pub fn path_accepts_absent(condition: &Value, path: &str) -> bool {
+    let mut found = false;
+    let all_accept = collect_path_accepts_absent(condition, path, 0, &mut found);
+    found && all_accept
+}
+
+fn collect_path_accepts_absent(
+    condition: &Value,
+    path: &str,
+    depth: usize,
+    found: &mut bool,
+) -> bool {
+    let Some(fields) = condition.as_object() else {
+        return true;
+    };
+    for (key, op) in fields {
+        if key == OR {
+            if depth >= MAX_OR_DEPTH {
+                continue;
+            }
+            for branch in op.as_array().into_iter().flatten() {
+                if !collect_path_accepts_absent(branch, path, depth + 1, found) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if key.starts_with('$') {
+            continue;
+        }
+        if key == path {
+            *found = true;
+            if !evaluate_op(op, &ABSENT) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn collect_field_paths(condition: &Value, depth: usize, out: &mut Vec<String>) {
     let Some(fields) = condition.as_object() else {
         return;
@@ -863,5 +903,45 @@ mod tests {
             payload = json!({"down": payload});
         }
         assert!(same_leaf_paths(&payload, "id").is_empty());
+    }
+
+    #[test]
+    fn path_accepts_absent_distinguishes_omission_safe_predicates() {
+        assert!(path_accepts_absent(
+            &json!({"auto_resolved": {"$ne": true}}),
+            "auto_resolved"
+        ));
+        assert!(path_accepts_absent(
+            &json!({"auto_resolved": {"$nin": [true]}}),
+            "auto_resolved"
+        ));
+        assert!(path_accepts_absent(
+            &json!({"auto_resolved": null}),
+            "auto_resolved"
+        ));
+        assert!(!path_accepts_absent(
+            &json!({"auto_resolved": false}),
+            "auto_resolved"
+        ));
+        assert!(!path_accepts_absent(
+            &json!({"auto_resolved": {"$eq": false}}),
+            "auto_resolved"
+        ));
+        assert!(!path_accepts_absent(
+            &json!({"auto_resolved": true}),
+            "auto_resolved"
+        ));
+        assert!(path_accepts_absent(
+            &json!({"$or": [{"auto_resolved": {"$ne": true}}, {"tool_name": "Bash"}]}),
+            "auto_resolved"
+        ));
+        assert!(!path_accepts_absent(
+            &json!({"$or": [{"auto_resolved": {"$ne": true}}, {"auto_resolved": false}]}),
+            "auto_resolved"
+        ));
+        assert!(!path_accepts_absent(
+            &json!({"tool_name": "Bash"}),
+            "auto_resolved"
+        ));
     }
 }

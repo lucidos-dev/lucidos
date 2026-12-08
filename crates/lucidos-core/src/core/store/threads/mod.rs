@@ -48,7 +48,7 @@ pub struct EventWaitSummary {
     pub background_timing: Option<crate::engine::thread_events::BackgroundWaitTiming>,
 }
 
-pub const FALLBACK_TITLE_MAX_CHARS: usize = 100;
+pub const FALLBACK_TITLE_MAX_CHARS: usize = 40;
 const FALLBACK_TITLE_MIN_WORD_BREAK: usize = FALLBACK_TITLE_MAX_CHARS / 2;
 
 fn truncate_fallback_title(text: &str) -> String {
@@ -782,6 +782,21 @@ pub fn still_working_sql(alias: &str, statuses_param: &str) -> String {
     format!("({alias}.status = ANY({statuses_param}) OR {alias}.live_event_wait_count > 0)")
 }
 
+/// INVARIANT: A thread awaits sub-threads while any awaited child is projected on
+/// `thread_summaries` or still queued in `thread_queue` ahead of its summary row.
+/// A `no-wake` child never wakes the parent and is excluded.
+pub fn awaits_children_sql(alias: &str, thread_id_expr: &str, no_wake_param: &str) -> String {
+    format!(
+        "(COALESCE({alias}.awaited_children_count > 0, FALSE) \
+         OR EXISTS (SELECT 1 FROM thread_queue q \
+                    WHERE q.request->>'parent_thread_id' = ({thread_id_expr})::text \
+                      AND q.request->>'wake_mode' IS DISTINCT FROM {no_wake_param} \
+                      AND (q.thread_id IS NULL \
+                           OR NOT EXISTS (SELECT 1 FROM thread_summaries s2 \
+                                          WHERE s2.thread_id = q.thread_id))))"
+    )
+}
+
 pub fn parse_status_filter_values<S: AsRef<str>>(raw: &[S]) -> Result<Vec<ThreadStatus>, String> {
     let mut out = Vec::with_capacity(raw.len());
     for value in raw {
@@ -913,8 +928,8 @@ mod format_display_title_tests {
     }
 
     #[test]
-    fn keeps_typical_first_message_without_truncation() {
-        let msg = "Fix the three failing tests in demo-todo. Show me the plan first.";
+    fn keeps_short_first_message_without_truncation() {
+        let msg = "Fix the failing tests in demo-todo";
         assert_eq!(format_display_title(None, Some(msg.into())), msg);
     }
 
@@ -930,11 +945,10 @@ mod format_display_title_tests {
 
     #[test]
     fn breaks_on_word_boundary_with_unicode_ellipsis() {
-        let prefix = "Fix the three failing tests in demo-todo and verify the full suite passes cleanly before every";
-        let full = format!("{prefix} release-candidate build");
+        let full = "Add a live cost counter to the meeting page. Show me the plan first.";
         assert!(full.chars().count() > FALLBACK_TITLE_MAX_CHARS);
-        let out = format_display_title(None, Some(full));
-        assert_eq!(out, format!("{prefix}…"));
+        let out = format_display_title(None, Some(full.into()));
+        assert_eq!(out, "Add a live cost counter to the meeting…");
         assert!(out.chars().count() <= FALLBACK_TITLE_MAX_CHARS);
         assert!(!out.ends_with("..."));
     }

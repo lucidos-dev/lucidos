@@ -476,7 +476,7 @@ async fn a_window_skips_rows_written_without_a_broadcast() {
         .replay_historical_event(HistoricalReplay {
             event_id: uuid::Uuid::new_v4(),
             aggregate: "test",
-            aggregate_id: "backfill",
+            aggregate_id: Some("backfill"),
             event_type: "BuildObserved",
             payload: &payload,
             thread_id: None,

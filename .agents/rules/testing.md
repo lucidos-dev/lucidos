@@ -4,7 +4,7 @@ paths:
   - "crates/lucidos-app/src/**/*.rs"
   - "crates/lucidos-app/src/**/*.test.ts"
   - "crates/lucidos-engine/tests/**"
-  - "crates/lucidos-agents-api/tests/**"
+  - "crates/lucidos-api*/tests/**"
   - "crates/lucidos-engine-bin/tests/**"
   - "crates/lucidos-e2e/tests/**"
   - "crates/lucidos-app/src/generated/**"

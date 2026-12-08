@@ -9,7 +9,9 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 
 ### `lucidos proxy <name> [path] [-X METHOD] [-H "Hdr: val"] [-d body | --data-stdin] [-i] [--fail]`
 
-Call a backend through the engine: an entry in `data/config/apis.json`, or a builtin provider proxy (below). The engine resolves the credential from the workspace's credential store and injects the configured auth header. It strips `Cookie`/`Origin`/`Referer`/`Host` from the forwarded request. It strips every `x-lucidos-*` header and the two `x-forwarded-*` ones the gateway owns with them, so no Lucidos credential reaches the upstream. **The credential value never reaches the script**: not in `argv`, env vars, the request line, nor any log.
+Also `lucidos proxy --url <absolute-url> [--oauth-provider <name>]` with the same flags.
+
+Call a backend through the engine: an entry in `data/config/apis.json`, a builtin provider proxy (below), or any URL a stored credential or OAuth account covers (`--url`, below). The engine resolves the credential from the workspace's credential store and injects the configured auth header. It strips `Cookie`/`Origin`/`Referer`/`Host` from the forwarded request. It strips every `x-lucidos-*` header and the two `x-forwarded-*` ones the gateway owns with them, so no Lucidos credential reaches the upstream. **The credential value never reaches the script**: not in `argv`, env vars, the request line, nor any log.
 
 The response comes back with an allowlisted set of upstream headers, the same for every caller. `Set-Cookie` and the other headers a browser acts on never arrive, so `--include` cannot read a login cookie. A cookie login belongs in a `script_handshake`, which makes its own requests. The full list is in `system-knowhow/js-sdk/lucidos-media.md` § `lucidos.proxy`.
 
@@ -51,6 +53,8 @@ The response comes back with an allowlisted set of upstream headers, the same fo
   `oauth_providers`. The script returns cached headers and an expiry.
 - `wasm_signer`: takes `module` and optional `credential_handles`, each mapping
   a logical `name` to a stored `credential`.
+- `oauth`: takes `provider`. Sends the connected account's token as a Bearer
+  header, only when `base_url` is that provider's own host.
 
 Credential references name `service_name`s in the engine credential store.
 Omit `auth` for an unauthenticated backend. The legacy `auth.type` shape is
@@ -136,12 +140,49 @@ A value outside 1 to 600 is refused. For the preference, the write fails and nam
 
 A `script_handshake` proxy looks the same to the caller (`lucidos proxy comfort-cloud /devices/list`). The engine runs the login script and attaches the resulting headers. See `system-knowhow/building-an-auth-handshake.md` for authoring the script.
 
+#### Any covered URL: `--url`, no `apis.json` entry
+
+`lucidos proxy --url <absolute-url>` sends what `http_request` would send to that URL, picked by the same rule:
+
+- the stored credential whose scope covers the URL, the narrowest when several do;
+- the connected OAuth account whose token that host accepts, which outranks a stored credential sent in the same header. A host accepts tokens only from its own provider (GitHub, Google, Microsoft, Dropbox, Spotify). An account's provider is read from its OAuth client's `token_url`, never from its name.
+
+**Two accounts on one provider are never picked between silently.** With `google` and a dedicated `gyoutube` both on Google's endpoints, a Google URL answers 400 and lists both. Name one with `--oauth-provider <name>`. A named account must be connected and its provider must own the URL's host, or the call answers 400 saying why.
+
+```bash
+lucidos proxy --url https://api.github.com/user
+lucidos proxy --url 'https://api.example.test/v2/items?page=2' -X POST -d '{"a":1}'
+lucidos proxy --url 'https://www.googleapis.com/youtube/v3/channels?part=id&mine=true' --oauth-provider gyoutube
+```
+
+It calls `ANY /api/v1/proxy-url?url=<absolute-url>` with the target URL-encoded, plus `&oauth_provider=<name>` when you name an account. The `http_request` tool takes the same `oauth_provider` argument. Scope checks, same-origin redirects, timeouts and masking are the named proxy's own. It refuses, with the reason:
+
+- a URL no credential or connected account covers (404). Call a public URL directly;
+- plain `http://` to a host off this machine, or a URL with a user name or password (400);
+- two or more connected accounts that could send a token to the URL, with none named, or a named account that cannot (400);
+- a redirect to another origin (502).
+
+**From Python or another language**, use the two variables the engine hands every agent-steered subprocess under the workspace gateway. Neither holds a secret:
+
+```python
+import os, requests
+proxy = os.environ["LUCIDOS_PROXY_URL"]          # <engine>/api/v1/proxy
+requests.get(f"{proxy}/github/user")             # a named entry or builtin
+base = os.environ["LUCIDOS_API_BASE_URL"]
+requests.get(f"{base}/api/v1/proxy-url", params={"url": "https://api.github.com/user"})
+```
+
+A standalone dev engine, started outside the gateway, sets neither variable. Use `lucidos proxy` there, which finds the engine itself.
+
+The engine reads a proxied reply whole so it can mask it, and refuses one over 100 MiB with a 502 that names the cap.
+
 #### When to use which
 
 | Want to … | Use |
 |---|---|
 | Call a backend the workspace will reuse | `lucidos proxy` (configure once in `apis.json`, then no auth in script) |
 | Call a model provider (OpenAI, Anthropic, Claude gateway, OpenRouter, xAI, Vertex, local, TypeSafe) | `lucidos proxy <builtin> <path>`, no `apis.json` entry and no credential request |
+| Call a URL a stored credential or connected account already covers, once | `lucidos proxy --url <absolute-url>`, no `apis.json` entry |
 | One-off `curl` to a service the workspace will never reuse | Plain `curl` (no proxy entry needed) |
 | Emit a domain event, or query the event store (domain AND engine events) | `lucidos events …` |
 | Write a file under `data/` | `lucidos data write …` |
@@ -153,13 +194,15 @@ A script doing `curl -H "Authorization: Bearer $CRED_..."` against an API the wo
 
 ### `lucidos handshake list` / `lucidos handshake approve <path>`
 
-The engine runs a `script_handshake` script only when it recorded who wrote it
-(ADR 0144). `data/scripts/` is writable over the API, and an app UI reaches that
-API with the user's authority, so the file existing is not enough.
+The engine runs a `script_handshake` script only when the owner approved its
+current bytes (ADR 0698). The script receives raw secrets, so the file existing
+is not enough, whoever wrote it. A script the Lucidos Agent wrote needs approval
+too.
 
-The Lucidos Agent's file tools record as they write, so a script the agent
-wrote or edited needs nothing more. This command is for a script that arrived
-another way: the Files panel, an editor, or a plugin install.
+Only the owner approves. An agent or bare unattested caller running `approve` is
+refused (ADR 0753). The owner runs `lucidos handshake approve` in their own
+terminal. The command sends the hash of the bytes it read, so a file rewritten
+before approval lands is refused.
 
 ```bash
 lucidos handshake list
@@ -200,21 +243,27 @@ with the same HMAC pair, and Helius issues one key for two hosts. Each host is
 named exactly. There is no wildcard, and nothing is inferred from a host's
 spelling (ADR 0161).
 
-**`list` also shows the variable names a command can use.** A `run_bash` or
-`run_python` call gets a credential only when its text names one. So look the
-names up here (`system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses). An
-`oauth_client` has none, because no subprocess ever gets it. Names only, never
-values.
+**`list` shows the proxy route for each credential it can send** (`proxy:`), and
+the connected OAuth accounts with theirs. Prefer that route: the secret then
+never enters the command.
+
+**`list` also shows legacy variable names for migration.** General scripts and commands cannot receive these variables; use the proxy or an engine broker.
 
 ```bash
 lucidos credentials list
 # binance-key              api_key          https://api.binance.com
+#     proxy: lucidos proxy --url https://api.binance.com/...
 #     names: CRED_BINANCE_KEY
 # github                   bearer           https://api.github.com
+#     proxy: lucidos proxy --url https://api.github.com/...
 #     names: GITHUB_TOKEN CRED_GITHUB
 # google                   oauth_client     https://oauth2.googleapis.com
 # webhook-secret           secret           (no base URL, so it is sent nowhere)
 #     names: CRED_WEBHOOK_SECRET
+#
+# OAuth accounts:
+# spotify                  user@example.com
+#     proxy: lucidos proxy --url https://api.spotify.com/...
 
 lucidos credentials set-base-urls --name binance-key \
   --url https://api.binance.com --url https://fapi.binance.com
@@ -225,11 +274,23 @@ lucidos credentials set-base-urls --name binance-key \
 should reach. To widen one, run `list`, then `set-base-urls` with the old hosts
 plus the new one.
 
+**Only the owner changes a scope** (ADR 0698, ADR 0753). Otherwise an agent
+could point a credential at its own host and proxy it there. An agent or bare
+unattested caller is refused; ask the user to update it instead.
+
+**`raw:` lines are app/provider token approvals.** Only the owner grants these on the app permission card or revokes them in Settings → Accounts. File and command grants are retired (ADR 0698).
+
 `--json` prints the engine's own array, for a script that wants to read the set:
 
 ```bash
 lucidos credentials list --name binance-key --json | jq -r '.[0].base_urls[]'
 ```
+
+### `lucidos credentials raw-uses [--json]`
+
+Lists unsupported raw credential lookups under `data/scripts/`, `data/triggers/`, `data/apps/` and `data/knowhow/`, including plugin-installed scripts. Only a lookup counts, such as `$CRED_X`, `os.environ["CRED_X"]` or a custom alias; a name in prose does not. An approved `script_handshake` reading a secret its approval injects is not listed: the engine hands it that secret (`building-an-auth-handshake/builtin-provider-sign-in.md` § Script contract). Edit the script and the cover lapses until the owner approves it again.
+
+Every row is unsupported. Move HTTP calls to `lucidos proxy --url` and mailbox operations to the engine broker. No permission card enables general raw access. `--json` retains `granted: false` for audit clients.
 
 `--auth-type` picks a row when an OAuth client registration shares a name with
 an API key. Omit it unless the command asks; a name is otherwise unique.

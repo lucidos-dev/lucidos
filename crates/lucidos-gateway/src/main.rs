@@ -69,6 +69,7 @@ mod preference_test_keys;
 mod proxy;
 mod registry;
 mod relay;
+mod relay_navigation;
 mod relay_probe_cache;
 mod relay_timing;
 mod release_check;
@@ -92,8 +93,10 @@ mod users_api;
 #[cfg(test)]
 mod value_pins_tests;
 mod workspace_calls;
+mod workspace_git_links;
 mod workspace_operations;
 mod workspace_order;
+mod workspace_storage;
 
 pub const LUCIDOS_RELEASE: &str = {
     let raw = include_str!("../../../RELEASE").as_bytes();
@@ -131,10 +134,27 @@ fn main() -> std::process::ExitCode {
 }
 
 fn boot() -> Result<server::RunOutcome, BoxError> {
-    if std::env::args()
-        .skip(1)
-        .any(|a| a == "--version" || a == "-V")
-    {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [query, capability] if query == "--build-id" && capability == "--workspace-storage" => {
+            diagnostic_log::probe(format_args!("workspace-storage"));
+            return Ok(server::RunOutcome::Stopped);
+        }
+        [command, rest @ ..]
+            if command == "--purge-install-data" || command == "--stop-managed-engines" =>
+        {
+            let [data] = rest else {
+                return Err("expected a single gateway data directory".into());
+            };
+            workspace_storage::install_maintenance(
+                std::path::Path::new(data),
+                command == "--purge-install-data",
+            )?;
+            return Ok(server::RunOutcome::Stopped);
+        }
+        _ => {}
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
         diagnostic_log::probe(format_args!(
             "Lucidos {} (lucidos-gateway {})",
             LUCIDOS_RELEASE,
@@ -143,12 +163,12 @@ fn boot() -> Result<server::RunOutcome, BoxError> {
         return Ok(server::RunOutcome::Stopped);
     }
 
-    if std::env::args().skip(1).any(|a| a == "--build-id") {
+    if args.iter().any(|a| a == "--build-id") {
         diagnostic_log::probe(format_args!("{}", server::GATEWAY_BUILD_ID));
         return Ok(server::RunOutcome::Stopped);
     }
 
-    let disposable = disposable::from_args(std::env::args_os().skip(1).collect())?;
+    let disposable = disposable::from_args(args)?;
     let inherited_lock_fd = server::take_inherited_lock_fd();
     let inherited_stamp_keys = stamp_handover::take_inherited();
     if disposable.is_none() {

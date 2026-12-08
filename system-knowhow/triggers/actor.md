@@ -134,7 +134,7 @@ vendor is a change nobody would notice.
 Three independent fields control the notification:
 
 - **`app_id`**: *which* app the notification is about. It drives the inbox modal's "Open <app>" button. Set it whenever the notification relates to a specific app, even when the tap routing is `{ kind: 'modal' }`.
-- **`tap`**: *what happens on tap*. A discriminated union of `{ kind: 'modal' }` and `{ kind: 'navigate', to: NavigateUi }`. The default, `modal`, opens the inbox detail showing the body, and suits informational pushes too, since every notification is openable. `navigate` delegates to the same router `navigate_ui` uses, and `to` is its arg shape. Both mark the source notification read on tap. The passive `{ kind: 'none' }` was retired (`docs/plans/2026-07-02-remove-notification-tap-none.md`).
+- **`tap`**: *what happens on tap*. A discriminated union of `{ kind: 'modal' }` and `{ kind: 'navigate', to: NavigateUi }`. The default, `modal`, opens the inbox detail showing the body, and suits informational pushes too, since every notification is openable. `navigate` delegates to the same router `navigate_ui` uses, and `to` is its arg shape. Both mark the source notification read on tap. The passive `{ kind: 'none' }` was retired.
 - **`event_id`**: *which event inside the linked thread* raised the notification. Optional UUID. The §4 in-app matrix uses it to mark the notification read silently when the user is already looking at the source event. It is distinct from `tap.to.event_id`, the scroll-and-pulse target when the tap opens a thread, though the two usually hold the same value.
 
 Write the **`message` as content only, and never restate the `title` in it.** The in-app toast, the inbox detail and the OS push each show the title in their own right. So a body that opens by repeating the title shows it twice. Use a bare sentence for a single item and `"• "`-prefixed lines for a list. The toast shows each line as written, under the bold title. See `system-knowhow/notifications/3-the-presencecheck-protocol.md` §4.
@@ -177,7 +177,7 @@ run:
   intent: "Notify me when the agent has a question waiting for me. The push should deep-link straight to the question: tapping it takes me to the originating thread and pulses the question card on land."
 ```
 
-The same shape works for `event_type: CodingAgentPermissionRequest` (read the message from the `tool_name`/`summary` fields). Lucidos does not seed this trigger: workspaces opt in by creating it.
+To notify for a `CodingAgentPermissionRequest`, add `condition: { "auto_resolved": { "$ne": true } }` so requests the engine already answered do not send a push. Read the message from `tool_name` or `summary`. Lucidos does not seed this trigger: workspaces opt in by creating it.
 
 ## Script triggers: when an LLM call is overkill
 
@@ -220,7 +220,7 @@ When the engine fires a script trigger that subscribes to a domain event, it set
 
 The trigger's own thread is `LUCIDOS_THREAD_ID`, the same env var every spawned subprocess gets. `TRIGGER_EVENT_THREAD_ID` is the *source* event's thread, a different one. Mix them up and the push deep-links into the trigger's own thread instead of where the user needs to act.
 
-**A script trigger gets a credential only when its script file names it.** Write `os.environ["CRED_GITHUB"]` literally, or declare a name built at run time with a header comment, `# lucidos-credentials: CRED_A CRED_B`. Run `lucidos credentials list` for the names. See `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
+**A script trigger reaches a credential through the proxy.** Call `lucidos proxy` or `$LUCIDOS_PROXY_URL/<name>/<path>`. Mail uses the engine mailbox broker. Raw credential lookups fail; no file grant or card can enable them. See `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
 
 ### Worked example: push when any subscribed event fires
 
@@ -271,7 +271,7 @@ The trigger config picks the events:
   "name": "When agent needs me",
   "on": [
     { "event_type": "UserQuestionAsked" },
-    { "event_type": "CodingAgentPermissionRequest" },
+    { "event_type": "CodingAgentPermissionRequest", "condition": { "auto_resolved": { "$ne": true } } },
     { "event_type": "CredentialRequested" },
     { "event_type": "McpConsentRequested" }
   ],

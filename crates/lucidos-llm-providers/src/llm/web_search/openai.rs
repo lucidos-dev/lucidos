@@ -26,19 +26,15 @@ fn build_request(model: &str, query: &str) -> serde_json::Value {
     })
 }
 
-pub(crate) fn parse_response(
-    body: &serde_json::Value,
+pub(crate) fn extract_output_items(
+    items: &[serde_json::Value],
     max_results: usize,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(message) = body["error"]["message"].as_str() {
-        return Err(format!("OpenAI search failed: {message}").into());
-    }
-
+) -> (String, Vec<(String, String)>) {
     let mut answer = String::new();
     let mut sources: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    for item in body["output"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+    for item in items {
         if item["type"].as_str() != Some("message") {
             continue;
         }
@@ -67,23 +63,115 @@ pub(crate) fn parse_response(
         }
     }
 
+    (answer, sources)
+}
+
+/// Safe structural summary of a Responses payload for diagnostics and errors.
+/// Never includes query text, response text, URLs, titles, or credentials.
+pub(crate) fn describe_response_shape(body: &serde_json::Value) -> String {
+    let status = body["status"].as_str().unwrap_or("missing");
+    let items: Vec<String> = body["output"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|item| {
+                    let kind = item["type"].as_str().unwrap_or("unknown");
+                    if kind == "message" {
+                        let parts: Vec<&str> = item["content"]
+                            .as_array()
+                            .map(|c| {
+                                c.iter()
+                                    .map(|p| p["type"].as_str().unwrap_or("unknown"))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if parts.is_empty() {
+                            "message(empty)".to_string()
+                        } else {
+                            format!("message({})", parts.join(","))
+                        }
+                    } else {
+                        kind.to_string()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let output_desc = if body.get("output").is_none() {
+        "missing".to_string()
+    } else if items.is_empty() {
+        "[]".to_string()
+    } else {
+        format!("[{}]", items.join(", "))
+    };
+    let output_tokens = body["usage"]["output_tokens"].as_u64();
+    let reasoning_tokens = body["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64();
+    let mut summary = format!("status={status}, output={output_desc}");
+    if let Some(reason) = body["incomplete_details"]["reason"].as_str() {
+        summary.push_str(&format!(", incomplete_reason={reason}"));
+    }
+    if let Some(out) = output_tokens {
+        summary.push_str(&format!(", output_tokens={out}"));
+    }
+    if let Some(reasoning) = reasoning_tokens {
+        summary.push_str(&format!(", reasoning_tokens={reasoning}"));
+    }
+    summary
+}
+
+pub(crate) fn parse_response(
+    body: &serde_json::Value,
+    max_results: usize,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(message) = body["error"]["message"].as_str() {
+        return Err(format!("OpenAI search failed: {message}").into());
+    }
+
+    let items = body["output"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let (mut answer, sources) = extract_output_items(items, max_results);
+    if answer.trim().is_empty() && sources.is_empty() {
+        if let Some(top_text) = body["output_text"].as_str() {
+            answer.push_str(top_text);
+        }
+    }
+
     // INVARIANT: An `incomplete` response that produced nothing usable is a FAILURE, not
     // an empty search. Rendering the "no results" line would be `Ok`, which the
     // chain treats as terminal — so a run merely cut short by the output cap
     // would stop the chain and tell the user nothing was found. Reasoning
     // models spend `max_output_tokens` on reasoning too, which makes this the
     // likely truncation path rather than a rare one. Partial results are kept.
-    if body["status"].as_str() == Some("incomplete")
-        && answer.trim().is_empty()
-        && sources.is_empty()
-    {
-        let reason = body["incomplete_details"]["reason"]
-            .as_str()
-            .unwrap_or("unknown");
-        return Err(format!(
-            "OpenAI search response was incomplete ({reason}) before returning any result"
-        )
-        .into());
+    if answer.trim().is_empty() && sources.is_empty() {
+        if body["status"].as_str() == Some("incomplete") {
+            let reason = body["incomplete_details"]["reason"]
+                .as_str()
+                .unwrap_or("unknown");
+            crate::log_legacy!(
+                "[Search] OpenAI search incomplete with no usable output ({})",
+                describe_response_shape(body)
+            );
+            return Err(format!(
+                "OpenAI search response was incomplete ({reason}) before returning any result"
+            )
+            .into());
+        }
+
+        // INVARIANT: A completed response that billed output tokens yet yielded
+        // neither answer text nor citations is NOT a genuine empty search.
+        // Turning it into "No search results found." hides either a wire-shape
+        // mismatch (e.g. streamed output omitted from the terminal payload) or
+        // a reasoning-only completion that emitted no assistant message.
+        let output_tokens = body["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        if output_tokens > 0 {
+            let shape = describe_response_shape(body);
+            crate::log_legacy!(
+                "[Search] OpenAI search produced {output_tokens} output tokens but no usable answer or citations ({shape})"
+            );
+            return Err(format!(
+                "OpenAI search completed with {output_tokens} output tokens but produced no answer text or citations ({shape})"
+            )
+            .into());
+        }
     }
 
     Ok(format_search_result(&answer, &sources))
@@ -165,9 +253,24 @@ impl WebSearchProvider for OpenAiResponsesSearch {
 
         let parsed: serde_json::Value = serde_json::from_str(&body)
             .map_err(|e| format!("Failed to parse OpenAI search response: {e}"))?;
+        let usage = crate::llm::usage_wire::from_json(&parsed);
+        let text = match parse_response(&parsed, max_results) {
+            Ok(text) => text,
+            Err(error) => {
+                if usage.is_some() {
+                    crate::llm::metered::record_failed_search_usage(WebSearchResult {
+                        text: String::new(),
+                        usage,
+                        model: self.model.clone(),
+                        provider: self.billing_provider,
+                    });
+                }
+                return Err(error);
+            }
+        };
         Ok(WebSearchResult {
-            text: parse_response(&parsed, max_results)?,
-            usage: crate::llm::usage_wire::from_json(&parsed),
+            text,
+            usage,
             model: self.model.clone(),
             provider: self.billing_provider,
         })
@@ -324,5 +427,35 @@ mod tests {
         let body = serde_json::json!({"output": []});
         let out = parse_response(&body, 5).expect("an empty result is a success");
         assert!(out.contains("No search results found"), "{out}");
+
+        let zero_tokens = serde_json::json!({
+            "status": "completed",
+            "output": [],
+            "usage": {"input_tokens": 20, "output_tokens": 0}
+        });
+        let out = parse_response(&zero_tokens, 5).expect("zero-token empty result is a success");
+        assert!(out.contains("No search results found"), "{out}");
+    }
+
+    #[test]
+    fn completed_with_output_tokens_but_no_extractable_result_is_an_error() {
+        let body = serde_json::json!({
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "summary": []},
+                {"type": "web_search_call", "status": "completed"}
+            ],
+            "usage": {
+                "input_tokens": 17084,
+                "output_tokens": 487,
+                "output_tokens_details": {"reasoning_tokens": 487}
+            }
+        });
+        let err = parse_response(&body, 2)
+            .expect_err("non-zero output_tokens with no text/sources must not claim no results");
+        let msg = err.to_string();
+        assert!(msg.contains("487 output tokens"), "{msg}");
+        assert!(msg.contains("reasoning, web_search_call"), "{msg}");
+        assert!(msg.contains("reasoning_tokens=487"), "{msg}");
     }
 }

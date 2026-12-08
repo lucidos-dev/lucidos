@@ -79,7 +79,7 @@ async fn a_skipped_backfill_ends_its_ticket() {
     let replay = || HistoricalReplay {
         event_id: Uuid::nil(),
         aggregate: "test",
-        aggregate_id: "backfill",
+        aggregate_id: Some("backfill"),
         event_type: "BuildObserved",
         payload: &payload,
         thread_id: None,

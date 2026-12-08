@@ -301,7 +301,7 @@ Check both capability entries when diagnosing this failure.
 
 ## 401 retry
 
-After every forwarded request, the pipeline asks each layer two things: did your `apply` come from a cache, and do you want a retry on 401? If upstream returns 401 AND any cache-hit layer opted into `InvalidateAndRetry`, the engine invalidates those caches and runs the pipeline once more. `script_handshake` opts in (cached headers might have rotated). `wasm_signer`, `hmac_signed`, and `static_credential` are stateless: a fresh signature that still fails is a real auth failure, surfaced as-is (`proxy_pipeline.rs`).
+After every forwarded request, the pipeline asks each layer two things: did your `apply` come from a cache, and do you want a retry on 401? If upstream returns 401 AND any cache-hit layer opted into `InvalidateAndRetry`, the engine invalidates those caches and runs the pipeline once more. `script_handshake` opts in (cached headers might have rotated), and so does `oauth`, which force-refreshes the token before the retry. `wasm_signer`, `hmac_signed`, and `static_credential` are stateless: a fresh signature that still fails is a real auth failure, surfaced as-is (`proxy_pipeline.rs`).
 
 ## Pitfalls
 
@@ -331,7 +331,8 @@ After every forwarded request, the pipeline asks each layer two things: did your
   ```
 
   `set-base-urls` REPLACES the set, so pass every host. `lucidos credentials
-  list` prints what each credential covers today.
+  list` prints what each credential covers today. Only the owner changes a
+  scope (ADR 0698, ADR 0753): an agent or bare unattested caller is refused.
 - **Pointing an entry at a Lucidos engine or gateway.** Every proxied request
   carries the `x-lucidos-proxied` header, and every engine answers it with
   403. An app reaches the engine through the SDK, never through the proxy.

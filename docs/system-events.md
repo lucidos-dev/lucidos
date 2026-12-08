@@ -35,6 +35,10 @@ Replay applies projections without running these live callbacks, so historical
 approval never restores consumed edit permission. System event dispatch remains
 unchanged.
 
+EventBus updates thread turn state and open tool calls in the event append
+transaction. Historical replay uses the same projection. Boot recovery reads
+event history until the background fill commits its completion marker.
+
 ## Thread status and permissions
 
 - **Input release wakes the Thread Queue directly.** Routing and recording barriers share one logical input identity.
@@ -56,6 +60,7 @@ unchanged.
 - **No card for MCP calls in a non-interactive trigger thread**, or when the server's `auto_approve` flag is set.
 - **Message events exist on chat and coding-agent threads.** `MessageReceived` is the user typing, whichever agent answers. To filter chat threads only, join `thread_summaries` on `source = 'chat' AND is_coding_agent = false`. Use `source IN ('chat','trigger')` to include triggers.
 - **A thread holds one open card** (ADR 0755). Under the append lock, Validate records a `UserQuestionAsked` on a thread with an open card as `UserQuestionQueued`. It refuses an agent permission prompt there with the typed `CardSlotTaken`, and the prompt's site waits and emits again. `engine/card_queue.rs` posts the oldest queued card once the slot frees.
+- **Prompts and watchdog continuations retire unanswered agent questions in one transaction.** Run-loop follow-ups and both watchdogs call `EventBus::emit_retiring_agent_questions` under the append lock. It prepends `UserQuestionAnswered` (`Superseded` for `CodingAgentPromptSent`, `Canceled` for watchdog `ContinuationRequested`), queued before posted, while leaving engine-raised cards open. Waiters are notified only after commit. Plain `EventBus::emit` retires nothing.
 - **A seeded `ThreadStarted` lands once.** A start carrying `recovered_compose` or `agent_draft` creates its thread under the append lock. When the thread already exists, the append drops the start, so a retry writes no event. A start carrying both seeds is refused.
 - **Sub-thread card openings use the `sub_thread_card` aggregate** (ADR 0817).
   The aggregate ID is the recipient ancestor. The relay commits with the original card.
@@ -63,6 +68,7 @@ unchanged.
 - **A background wait can update its timing in place.** `EventWaitTimingUpdated` preserves the original subscription, watermark, and wait ID.
 - **An unchanged integrated report files on the parent.** The fan-in compares the latest child report with the current payload and confirms the reply came from this turn. A match can emit `ChildReportFiled` instead of `ChildThreadCompleted` (ADR 0742). It owes no parent turn. A held parent files every report this way and raises no card.
 - **An integrated hardening hold reports a failed handoff.** The parent's report includes retry instructions and carries no branch. It wakes the parent in every wake mode and files if the parent is held.
+- **An ordinary hardening hold prefixes the parent's report.** A non-integrated child resting on `hardening_missing` keeps its `success` status and normal wake-mode delivery, with a note that its work waits on `/harden`.
 - **`ChildThreadDetached` is the only parent-and-child event that writes the child's row.** It cuts the edge (ADR 0278). The other three land on the parent only.
 - **Serde aliases.** `ThoughtStreamed` also reads `Thinking`, and the `CodingAgent*` variants also read the old `ClaudeCode*` names. Write new code against the current names.
 
@@ -247,6 +253,15 @@ Persisted, and carrying `actor` unless noted. The payload shapes are defined by 
 - **Device events.** `DeviceHandedOver` is one event for a whole-row move across `devices`, `preferences`, `pinned_apps`, `device_presence` and `push_subscriptions`. The per-row writes stay silent. The daily device sweep emits `DevicePushChanged` and `DeviceDeleted` with no actor.
   - `DeviceRenamed` follows a rename on the gateway (ADR 0825). A rename through this engine carries its actor. A rename the gateway signals from elsewhere carries none, and its `name` is the gateway's typed name, `null` once cleared.
   - A label change is no rename. A gateway that answers its first list only after the engine began serving announces each named device once.
+- **`OwningAgentActed`** is written in a machine-made workspace before an owning agent's act runs there.
+  - `action` is the closed `ActRequest` wire name, and `arguments_digest` binds its arguments.
+  - `actor` is `MessageOrigin::OwningAgent`, naming the creator workspace and its thread.
+  - The receive-act route emits it for every mutating act, and refuses the act when it cannot. A read records nothing.
+  - The act's own events carry the same actor.
+- **`OwningAgentSqlExecuted`** follows an owning agent's `db exec` that committed, after its `OwningAgentActed`.
+  - `statement_digest` is the SHA-256 of the statement. The statement itself stays out of the log.
+  - `rows_affected` is the count Postgres reported. A failed or rolled-back statement records nothing here.
+  - The write ran as the workspace's agent role, so it announces nothing else. Open pages show it after a reload.
 
 ## Batches and standing applies
 
@@ -290,8 +305,14 @@ These domain events grant no coverage and start no repair.
 These events are persisted with aggregate `engine` and aggregate ID `global`.
 Their stored payload uses the standard system event envelope, with fields under `data`.
 
-- **`EngineBuildCompleted`** records one source rebuild attempt after delivery verification, including internal retries. Its payload has `outcome` (`succeeded`, `failed`, or `skipped-locked`), `duration_ms`, and `built_head`. The head is the checkout commit targeted by the final attempt or delivery check and can differ from the executable stamp. A lock skip has a null head. An aborted attempt that never reached completion has no record.
+- **`EngineBuildCompleted`** records a source rebuild after delivery verification, including internal retries. Its `outcome` is `succeeded`, `failed`, or `skipped-locked`. The `duration_ms` measures elapsed time through verification, including any quiet window and retries.
+
+  The `builds` field counts scripts launched. The `last_build_ms` field measures the final script launch through its verification. Both fields default to zero when reading older events.
+
+  A lock skip has a null `built_head`. Otherwise, `built_head` names the checkout commit targeted by the final attempt or delivery check and can differ from the executable stamp. An aborted attempt that never reached completion has no record.
 - **`EngineVersionActivated`** records the running executable once per boot on packaged and source installs. It carries `build_id`, `engine_version`, `release`, `release_dirty`, and `frontend_source_commit`. The frontend commit is null when the engine serves no frontend or its initial snapshot has no valid stamp. The build ID is the executable's embedded identity, including a dirty-diff suffix when present.
+- **`EngineBootCompleted`** records one successful startup's recovery timings, after the engine socket binds and before the live router serves. `total_ms` covers the wait for the workspace's owner lock through router setup, excluding this event's write and scheduler activation. `stages` lists `{name, duration_ms, substages?}` in boot order, starting with `owner lock`, the time spent waiting for the previous engine to exit. Each substage is included in its parent's duration; durations are elapsed wall time rounded down to milliseconds. Failed boots that do not reach router setup have no record.
+- **`EngineBootCompleted.previous_teardown`**, when present, holds the previous engine's shutdown: `total_ms`, `steps` in the same shape as `stages`, and `recorded_at`. A teardown cut off by its deadline lists only the steps that finished.
 - **`ServedFrontendCommitChanged`** records a runtime snapshot swap to a different known `source_commit`. It carries the `previous_source_commit`, which is null if the old snapshot's commit was unknown. It covers both the applying workspace and peer sync on source installs. Unstamped and same-commit swaps still send the transient frontend signal.
 
 Source build tools also emit these domain events:
@@ -302,7 +323,9 @@ Source build tools also emit these domain events:
 ## Other engine and security events
 
 - **`EngineSupervisorRespawned`** has aggregate `engine`, `aggregate_id` the `supervisor_pid`, and no `actor`. The bash supervisor (`scripts/lib/engine_supervisor.sh`) writes `<workspace>/.lucidos/engine.last-death.json` when its child dies with an exit code other than 0, 130 or 138. The next engine emits it and deletes the sidecar at startup (`engine::supervisor_respawn_sidecar::emit_if_present`).
+- **`EmailMailboxChanged`** records brokered flag or folder changes, with aggregate `email` and `aggregate_id` the account name. It carries only operation metadata, never mail content or credentials.
 - **`EmailSent` carries only envelope metadata.** The body stays out on purpose, because it is user data that would fan out over SSE to every connected client.
+- **`RawCredentialAccessGranted` and `RawCredentialAccessRevoked`** record app-level raw OAuth token grants (ADR 0698), with aggregate `raw_credential_grant` and `aggregate_id` the grant UUID. They carry names and identifiers, never secret values.
 - **Handshake events** use aggregate `handshake_script`, `aggregate_id` the workspace-relative path (ADR 0144). `HandshakeScriptApproved.source` is `authored`, `approved` or `seeded`. `HandshakeScriptScopeBound` fires on the first proxy call for a script whose `base_url` column is still `-`, and the proxy refuses any other host after it. `HandshakeScriptInjectsBound` records the sorted `injects` set (`c:<credential>`, `o:<provider>`) on the first proxy call that would inject one. `credential_base_url_matches` cannot judge a handshake script, because it presents the credential to the provider's token endpoint. This record does instead (ADR 0157 amendment).
 - **`CredentialScopeInferred` is written once per credential at startup**, when a row with an empty `base_urls` gets the scope its own `apis.json` entry uses. A row that already has a scope is never rewritten. The inference never appends to one, because `apis.json` is the file the gate defends against (ADR 0161).
 - **`ProxyModulesReloaded`** fires from `POST /api/v1/proxy-modules/reload` after the WASM map swap succeeds.
@@ -357,3 +380,17 @@ Settings reads `GET /api/v1/coding-agents/pi/status`; the owner's controls call
 Status comes from disk and OS locks, rather than replaying progress. After an
 interrupted install releases its lock, status offers a retry. Remove preserves
 the lock files so concurrent engines continue locking the same inodes.
+
+### Managed coding agent updates
+
+The `coding_agent_update` aggregate covers managed operations from the Updates
+popover and Coding agents settings. Its durable events are
+`CodingAgentInstallStarted`, `CodingAgentInstalled`,
+`CodingAgentInstallFailed`, and `CodingAgentRemoved`. Each carries the agent
+id and the actor when the owner initiated the operation. The install events
+carry the target version, resulting version, or error.
+
+`CodingAgentDownloadProgressed` is transient and carries the agent id and byte
+counts. `CodingAgentUpdatesChanged` tells clients to reread
+`GET /api/v1/coding-agents/updates` for disk and preference state. Pi also
+uses its original events for its existing routes and turn-time pin update.

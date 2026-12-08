@@ -18,6 +18,15 @@ pub struct ListedWorkspace {
     pub(crate) origin: String,
     #[serde(default)]
     pub machine_made: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<WorkspaceCreator>,
+}
+
+/// The workspace and thread that made a workspace, from the gateway registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCreator {
+    pub workspace_id: String,
+    pub thread_id: String,
 }
 
 fn unknown_origin() -> String {

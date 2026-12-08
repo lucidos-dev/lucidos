@@ -1,63 +1,6 @@
 use crate::runtime::agent_sandbox::Sandbox;
 use lucidos_agent_sandbox::Policy;
 
-#[cfg(unix)]
-#[tokio::test]
-#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
-async fn workspace_carve_out_cannot_follow_links_before_or_after_a_grant() {
-    use crate::engine::command_guard::{self, CommandSite, TrustedHeads};
-    let scratch = tempfile::tempdir().unwrap();
-    let gateway = scratch.path().join("gateway");
-    let workspace = gateway.join("workspaces/demo");
-    let private = scratch.path().join("private");
-    for dir in [&workspace, &gateway.join("config"), &private] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    std::fs::write(gateway.join("config/key"), "hidden").unwrap();
-    std::fs::write(private.join("key"), "hidden").unwrap();
-    let policy = Policy {
-        hidden: vec![gateway.clone(), private.clone()],
-        open_within_hidden: vec![gateway.join("workspaces")],
-        ..Default::default()
-    };
-    let sandbox = Sandbox::enforced_for_test(policy);
-    let paths = command_guard::SecretPaths::for_sandbox(&sandbox, &workspace);
-    for granted in [false, true] {
-        for (name, target) in [
-            ("gateway-link", gateway.join("config")),
-            ("private-link", private.clone()),
-        ] {
-            let link = workspace.join(format!("{name}-{granted}"));
-            std::os::unix::fs::symlink(target, &link).unwrap();
-            let file = link.join("key");
-            let command = format!("cat '{}'", file.display());
-            assert_eq!(
-                command_guard::grant_covers_command_with_paths(
-                    "Bash",
-                    &command,
-                    CommandSite::TextOnly { root: None },
-                    &TrustedHeads::NONE,
-                    &paths,
-                    |_| granted
-                ),
-                granted
-            );
-            let output = sandbox
-                .command("/bin/cat")
-                .unwrap()
-                .arg(&file)
-                .output()
-                .await
-                .unwrap();
-            assert!(
-                !output.status.success(),
-                "a link escaped the executing sandbox"
-            );
-            assert!(output.stdout.is_empty());
-        }
-    }
-}
-
 mod guard_tests {
     #[test]
     fn the_confinement_route_is_the_only_bare_spawn() {

@@ -1,13 +1,30 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { buildScoreboard, crateGraph, laneWaitBreakdown, summarize, suiteTimings, TOO_FEW_BELOW } from './unit-costs.mjs';
+import { buildScoreboard, crateGraph, ENGINE_BUILD_LABEL, FRESH_ENGINE_BUILD_LABEL, isEngineBuildLeaseLabel, laneWaitBreakdown, summarize, suiteTimings, TOO_FEW_BELOW } from './unit-costs.mjs';
 
 const MIN = 60_000;
 
 function load(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), 'utf8'));
 }
+
+test('the worked example keeps its rollout and lead time', () => {
+  const { events, observed_at } = load('worked-example');
+  const { lead_time, stages, coverage, changes } = buildScoreboard(events, { observedAt: observed_at, days: 7 });
+  const golden = JSON.parse(readFileSync(new URL('./worked-example-rollout.golden.json', import.meta.url), 'utf8'));
+  assert.deepEqual({ lead_time, stages, coverage, changes }, golden);
+});
+
+test('engine build labels match the shell emitter', () => {
+  const shell = readFileSync(new URL('../lib/workspace.sh', import.meta.url), 'utf8');
+  const lease = shell.match(/^\s*label="([^"]+\(\$profile\))"$/m)?.[1];
+  assert.equal(lease, `${ENGINE_BUILD_LABEL} ($profile)`);
+  assert.ok(isEngineBuildLeaseLabel(lease.replace('$profile', 'local-release')));
+  assert.ok(shell.includes(`cargo_build_in_slot "${ENGINE_BUILD_LABEL}"`));
+  assert.ok(shell.includes('cargo_in_slot "$label ($profile)" build'));
+  assert.ok(shell.includes(`cargo_in_slot "${FRESH_ENGINE_BUILD_LABEL}"`));
+});
 
 const METADATA = {
   workspace_root: '/work/example-repo',

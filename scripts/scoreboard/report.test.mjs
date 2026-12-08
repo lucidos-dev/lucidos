@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { cell, fetchAll, formatText, githubBuilds, pageSql, parseArgs, pgEnv } from './report.mjs';
-import { buildScoreboard, SCOREBOARD_EVIDENCE, suiteTimings } from './unit-costs.mjs';
+import { buildScoreboard, ENGINE_BUILD_LABEL, SCOREBOARD_EVIDENCE, suiteTimings } from './unit-costs.mjs';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/two-changes.json', import.meta.url), 'utf8'));
 
@@ -81,6 +81,44 @@ test('the text report shows the count behind every aggregate', () => {
   assert.doesNotMatch(text, /p50 \S+ p90/, 'two changes never yield a median');
   assert.equal(cell({ n: 6, p50: 120_000, p90: 300_000 }), 'n=6 p50 2.0 p90 5.0');
 });
+
+test('the report separates build completions from engine changes and shows missing joins', () => {
+  const { events, observed_at } = JSON.parse(readFileSync(new URL('./fixtures/worked-example.json', import.meta.url), 'utf8'));
+  const request_id = 'example-lease';
+  events.push(
+    { seq: 9.1, at: '2026-11-02T11:34:00Z', type: 'BuildSlotStepCompleted', data: { label: ENGINE_BUILD_LABEL, request_id, duration_ms: 180_000 } },
+    { seq: 9.2, at: '2026-11-02T11:37:00Z', type: 'BuildSlotReleased', data: { label: `${ENGINE_BUILD_LABEL} (debug)`, request_id, wait_ms: 1000, hold_ms: 360_000 } },
+    { seq: 12, at: '2026-11-02T11:58:00Z', type: 'EngineBuildCompleted', data: { outcome: 'failed', duration_ms: 5000 } },
+  );
+  const report = buildScoreboard(events, { observedAt: observed_at, days: 7 });
+  const { builds, changes } = report.unit_costs.engine_build_breakdown;
+  assert.equal(builds.by_outcome.succeeded.parts.compile.n, 1);
+  assert.equal(changes.records[0].build_seq, 10);
+  const text = formatBuildReport(report);
+  assert.match(text, /Engine build breakdown: per build completion \(minutes\)/);
+  assert.match(text, /succeeded: joined 1\/1 builds; missing: none; attempts: 1=1/);
+  assert.match(text, /failed: joined 0\/1 builds; missing: no-lease 1/);
+  assert.match(text, /succeeded\s+compile\s+1\s+-\s+-/);
+  assert.match(text, /Engine build breakdown: per engine change \(minutes\)/);
+  assert.match(text, /covered 1\/1 engine changes; missing: none; sole 1, shared 0/);
+  assert.match(text, /start delay\s+1\s+-\s+-/);
+});
+
+test('the report says when neither build nor change evidence is on record', () => {
+  const report = buildScoreboard([], { observedAt: fixture.observed_at, days: 7 });
+  const text = formatBuildReport(report);
+  assert.match(text, /per build completion \(minutes\)\nNo build completions on record/);
+  assert.match(text, /per engine change \(minutes\)\ncovered 0\/0 engine changes; missing: none/);
+  assert.doesNotMatch(text, /(?:compile|start delay)\s+0\s+-/);
+});
+
+function formatBuildReport(report) {
+  return formatText({
+    ...report,
+    harden_suites: { shapes: {}, suites: {} }, main_check_seconds: {}, lane_batches: {},
+    github_build_seconds: {}, perf_samples: { rollup: [], notes: [] },
+  });
+}
 
 test('GitHub build jobs read this host timings log within the window', () => {
   const lines = [

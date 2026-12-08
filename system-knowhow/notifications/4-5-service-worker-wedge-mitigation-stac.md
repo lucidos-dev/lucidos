@@ -41,7 +41,7 @@ Every push payload the engine emits conforms to the [W3C Push API "Declarative W
 }
 ```
 
-Built by `build_push_payload` in `crates/lucidos-engine/src/scheduler/push.rs`. `actions` and `unwatch_thread_id` appear only for a user-only message's push group, which `PushGroup::apply` stamps on inside the size fitting. The thread's driver gets the tag without the action, since a driver cannot unwatch. The SW passes `actions` to `showNotification`. A tap on Unwatch POSTs `/api/v1/threads/:thread_id/users/unwatch` and marks the notification read, and opens nothing.
+Built by `build_push_payload` in `crates/lucidos-scheduler/src/scheduler/push.rs`. `actions` and `unwatch_thread_id` appear only for a user-only message's push group, which `PushGroup::apply` stamps on inside the size fitting. The thread's driver gets the tag without the action, since a driver cannot unwatch. The SW passes `actions` to `showNotification`. A tap on Unwatch POSTs `/api/v1/threads/:thread_id/users/unwatch` and marks the notification read, and opens nothing.
 
 The top-level `web_push: 8030` is the Push API spec's opt-in for declarative parsing (homage to RFC 8030). Safari 18.5+ recognizes the declarative fields. On iOS the SW `push` handler still fires and must still call `showNotification()` for a visible banner (see Net behaviour). On tap, the only reliable field before page JS runs is `notification.navigate`. `notificationclick` is not a reliable channel for installed iOS PWAs.
 
@@ -52,7 +52,7 @@ The top-level **`app_badge`** is the Declarative Web Push app-icon-badge field (
 
 **The pushed body is size-capped; the notification row is not.** The web-push transport refuses a payload over **3052 bytes** of serialized JSON. `web-push` 0.11 checks `content.len() > 3052` on the plaintext handed to `set_payload`, *before* encryption. Its error text says "maximum payload size of 3070 characters exceeded", the wrong number and unit, so budgeting against 3070 still overflows. An unguarded long body dies inside `build()` and reaches **zero** devices, while the row and the bell badge still count it.
 
-`fit_payload_body` in `crates/lucidos-engine/src/scheduler/push.rs` guarantees the fit before the transport sees it.
+`fit_payload_body` in `crates/lucidos-scheduler/src/scheduler/push.rs` guarantees the fit before the transport sees it.
 - It renders the envelope with an **empty** body and subtracts that length from the ceiling, less a small margin for JSON escaping. It truncates the body to what remains, re-measures, and shrinks again if escaping grew it.
 - Nothing is hardcoded, because the overhead varies. The absolute iOS `navigate` URL comes from **this subscription's** `scope_url`, so two devices on one notification get different budgets. The Layer-3 wake adds a `wake: true` sibling, which makes it strictly tighter.
 - The cut lands on a UTF-8 char boundary (real bodies carry emoji), snaps back to nearby whitespace when there is some, and appends `…`.

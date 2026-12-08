@@ -10,7 +10,7 @@ import { focusRingWidthRem, styleSheetPaths } from './css-rule-helpers';
 
 const here: string = dirname(fileURLToPath(import.meta.url));
 const stylesDir: string = resolve(here, '..');
-const iframeCssPath: string = resolve(stylesDir, '../../../lucidos-agents-api/src/api/sdk_iframe.css');
+const iframeCssPath: string = resolve(stylesDir, '../../../lucidos-api/src/api/sdk_iframe.css');
 const read = (path: string): string => readFileSync(path, 'utf-8');
 
 const width = focusRingWidthRem(read(resolve(stylesDir, 'global/base.css')));

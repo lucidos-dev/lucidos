@@ -28,13 +28,15 @@ the manage and control grants at B's check.
   and tailnet status. Last come devices, users, gateway pairing secrets, the
   paired-gateway list and unpair.
 - No grant switch is on any hop. A secret minted through the hop cannot
-  start with any grant: admin, manage or control.
+  start with any grant: admin, manage or control. It also cannot choose a
+  remote start setting, and starts at Refused.
 - A secret minted through the hop records `Minter::RemoteDevice`, so it
   redeems without an Allow on B. B logs the device and the gateway it came
   through.
 - `GATEWAY_PROTOCOL` rises to 7. An older B answers `remote-gateway-too-old`.
-- **Pair a gateway** ticks the three grants before minting, and
-  `lucidos pair --gateway --admin` starts a pairing with admin on.
+- **Paired gateways** lets a directly paired device choose the grants and
+  **Thread starts** before minting. Thread starts defaults to **Ask me** for
+  those secrets. `lucidos pair --gateway --admin` starts a pairing with admin on.
 
 ## Rationale
 
@@ -60,8 +62,10 @@ grant. Requiring an Allow on B would make the parity a fiction.
 - Pairing-request answers, device pairing codes and B's own remote-gateway
   list stay off the hop. Their handlers need a device paired with B, and
   remote device onboarding is a separate decision.
-- The Gateway group's Access and Updates & Installs pages do not call the hop
-  yet. They still say to open them on B itself.
+- Access uses the hop when the gateway switcher selects B. It shows B's
+  connection settings and incoming pairings, supports editing B's external
+  address, and can mint or unpair. Permission controls are read-only.
+  Updates & Installs still opens on B itself.
 
 ## Alternatives considered
 

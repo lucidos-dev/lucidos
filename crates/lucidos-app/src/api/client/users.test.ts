@@ -1,4 +1,4 @@
-import router from '../../../../lucidos-agents-api/src/api/users.rs?raw';
+import router from '../../../../lucidos-api/src/api/users.rs?raw';
 import { expect, it, vi } from 'vitest';
 import { listUsers } from './users';
 

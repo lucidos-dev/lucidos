@@ -15,7 +15,7 @@ use super::*;
 /// of a generic client-side "request timed out".
 const SMTP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(80);
 
-const IMAP_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub(super) const IMAP_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn imap_op_timed_out(account: &EmailAccount, op: &str) -> BoxError {
     format!(

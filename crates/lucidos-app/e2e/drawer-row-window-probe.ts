@@ -3,6 +3,7 @@ import { expect, type Page } from '@playwright/test';
 import { randomUUID } from 'crypto';
 import { psql, seedThreadRow } from './db-helpers';
 import { navigateToApp, openThreadDrawer } from './helpers';
+import { CDP_ANSWER_MS, readStalledStack, within, type StallCdp } from './stalled-page-stack';
 
 export const CURRENT_ROWS = 400;
 
@@ -184,8 +185,35 @@ export async function mountedRows(page: Page): Promise<number> {
     return page.evaluate(() => (window as unknown as { __rowWindowProbe: Probe }).__rowWindowProbe.mountedRows());
 }
 
-export async function sweepList(page: Page, stepFraction = 0.5): Promise<SweepReport> {
-    return page.evaluate((f) => (window as unknown as { __rowWindowProbe: Probe }).__rowWindowProbe.sweep(f), stepFraction);
+export const SWEEP_STALL_MS = 45_000;
+const stallDebuggers = new WeakMap<Page, Promise<StallCdp | null>>();
+
+async function armStallDebugger(page: Page): Promise<void> {
+    if (page.context().browser()?.browserType().name() !== 'chromium') return;
+    const armed = (async () => {
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send('Debugger.enable');
+        await cdp.send('Debugger.setAsyncCallStackDepth', { maxDepth: 32 });
+        return cdp;
+    })().catch(() => null);
+    stallDebuggers.set(page, armed);
+    await armed;
+}
+
+async function pausedStack(page: Page): Promise<string> {
+    const armed = stallDebuggers.get(page);
+    if (!armed) return 'no stack: only Chromium offers CDP';
+    const read = armed.then(cdp => cdp ? readStalledStack(cdp) : 'no stack: the debugger was not armed');
+    const answered = await within(CDP_ANSWER_MS * 2, read);
+    return answered.timedOut ? `no stack: the page did not answer CDP in ${CDP_ANSWER_MS * 2 / 1000} s` : answered.value;
+}
+
+export async function sweepList(page: Page, stepFraction = 0.5, stallMs = SWEEP_STALL_MS): Promise<SweepReport> {
+    const sweep = page.evaluate((f) => (window as unknown as { __rowWindowProbe: Probe }).__rowWindowProbe.sweep(f), stepFraction);
+    const finished = await within(stallMs, sweep);
+    if (!finished.timedOut) return finished.value;
+    sweep.catch(() => undefined);
+    throw new Error(`sweep: the page answered nothing for ${stallMs / 1000} s, so its main thread is wedged. Stack:\n${await pausedStack(page)}`);
 }
 
 export async function openSeededList(page: Page, seeded: SeededCurrent): Promise<void> {
@@ -193,6 +221,7 @@ export async function openSeededList(page: Page, seeded: SeededCurrent): Promise
     await openThreadDrawer(page);
     await expect(page.locator('.thread-drawer-list .thread-row', { hasText: seeded.titles[0] }).first()).toBeVisible();
     await installRowWindowProbe(page);
+    await armStallDebugger(page);
 }
 
 export async function parkListAt(page: Page, fraction: number): Promise<void> {

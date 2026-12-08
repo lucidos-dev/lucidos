@@ -390,6 +390,7 @@ const FRESH_SESSION_WHY: Record<FreshSessionReason, string> = {
   'branch-gone': 'The branch was renamed or deleted.',
   'resume-failed': 'The previous session could not be resumed.',
   'no-resumable-session': 'No earlier session was recorded to resume.',
+  'workspace-relocated': 'The owner moved the workspace without resuming this Claude Code session.',
   'provider-blocked': 'The provider blocked the previous session, so it was not resumed.',
 };
 

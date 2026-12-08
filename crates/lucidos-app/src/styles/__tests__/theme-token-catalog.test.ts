@@ -14,7 +14,7 @@ const read = (path: string): string => readFileSync(resolve(repo, path), 'utf-8'
 
 const baseCss = read('crates/lucidos-app/src/styles/global/base.css');
 const shellCss = read('crates/lucidos-app/src/styles/panels/shell.css');
-const iframeCss = read('crates/lucidos-agents-api/src/api/sdk_iframe.css');
+const iframeCss = read('crates/lucidos-api/src/api/sdk_iframe.css');
 
 interface CatalogToken {
   name: string;

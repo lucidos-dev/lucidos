@@ -228,18 +228,18 @@ crates/lucidos-app/src/components/plugins/__tests__/plugin-detail-page.test.tsx 
 crates/lucidos-app/src/styles/__tests__/iframe-css-no-shared-component-restyle.test.ts 1
 crates/lucidos-core/src/core/changes.rs 1
 crates/lucidos-core/src/core/git/mod.rs 1
-crates/lucidos-agents-api/src/engine/agent_session/lifecycle_tests/propose.rs 1
-crates/lucidos-agents-api/src/engine/agent_session/prompts.rs 6
-crates/lucidos-engine/src/engine/change_ops_emitters.rs 4
-crates/lucidos-engine/src/engine/change_ops_withheld_work_tests.rs 4
+crates/lucidos-agent-session/src/engine/agent_session/lifecycle_tests/propose.rs 1
+crates/lucidos-agent-session/src/engine/agent_session/prompts.rs 6
+crates/lucidos-landing/src/engine/change_ops_emitters.rs 4
+crates/lucidos-landing/src/engine/change_ops_withheld_work_tests.rs 4
 crates/lucidos-engine/src/engine/event_bus_engine_tests/proposed_apply_cycle.rs 1
 crates/lucidos-engine/src/engine/frontend_refresh.rs 1
-crates/lucidos-engine/src/engine/git_ops/plan_marker.rs 1
+crates/lucidos-core/src/engine/git_ops/plan_marker.rs 1
 crates/lucidos-engine/src/engine/git_ops_tests/plan_approval.rs 5
 crates/lucidos-engine/src/engine/handoff_state.rs 1
 crates/lucidos-engine/src/engine/plan_lifecycle.rs 17
-crates/lucidos-agents-api/src/engine/successor.rs 1
-crates/lucidos-agents-api/src/engine/successor_tests.rs 7
+crates/lucidos-chat/src/engine/successor.rs 1
+crates/lucidos-chat/src/engine/successor_tests.rs 7
 crates/lucidos-wire-codegen/src/tests.rs 1
 crates/lucidos-core/src/engine/thread_lifecycle_tests/invariants.rs 1
 crates/lucidos-engine/src/engine/approved_plan_tests.rs 3
@@ -475,16 +475,55 @@ HS_SOURCE_READERS='crates/lucidos-core/src crates/lucidos-wire-codegen
 crates/lucidos-core/src crates/lucidos-engine-boot
 crates/lucidos-llm-providers/src crates/lucidos-core
 crates/lucidos-llm-providers/src crates/lucidos-engine
-crates/lucidos-llm-providers/src crates/lucidos-agents-api
+crates/lucidos-llm-providers/src crates/lucidos-api
 crates/lucidos-runtime/src crates/lucidos-core
 crates/lucidos-runtime/src crates/lucidos-engine
-crates/lucidos-runtime/src crates/lucidos-agents-api
+crates/lucidos-runtime/src crates/lucidos-api
 crates/lucidos-agent-claude-code/src crates/lucidos-core
 crates/lucidos-agent-claude-code/src crates/lucidos-engine
-crates/lucidos-agent-claude-code/src crates/lucidos-agents-api
+crates/lucidos-agent-claude-code/src crates/lucidos-api
 crates/lucidos-agent-codex/src crates/lucidos-core
 crates/lucidos-agent-codex/src crates/lucidos-engine
-crates/lucidos-agent-codex/src crates/lucidos-agents-api'
+crates/lucidos-agent-codex/src crates/lucidos-api
+crates/lucidos-voice/src crates/lucidos-core
+crates/lucidos-voice/src crates/lucidos-engine
+crates/lucidos-voice/src crates/lucidos-api
+crates/lucidos-memory/src crates/lucidos-core
+crates/lucidos-memory/src crates/lucidos-engine
+crates/lucidos-memory/src crates/lucidos-api
+crates/lucidos-scheduler/src crates/lucidos-core
+crates/lucidos-scheduler/src crates/lucidos-engine
+crates/lucidos-scheduler/src crates/lucidos-api
+crates/lucidos-git/src crates/lucidos-core
+crates/lucidos-git/src crates/lucidos-engine
+crates/lucidos-git/src crates/lucidos-api
+crates/lucidos-guard/src crates/lucidos-core
+crates/lucidos-guard/src crates/lucidos-engine
+crates/lucidos-guard/src crates/lucidos-api
+crates/lucidos-landing/src crates/lucidos-core
+crates/lucidos-landing/src crates/lucidos-engine
+crates/lucidos-landing/src crates/lucidos-api
+crates/lucidos-event-wait/src crates/lucidos-core
+crates/lucidos-event-wait/src crates/lucidos-engine
+crates/lucidos-event-wait/src crates/lucidos-api
+crates/lucidos-api-proxy/src crates/lucidos-core
+crates/lucidos-api-proxy/src crates/lucidos-engine
+crates/lucidos-api-proxy/src crates/lucidos-api
+crates/lucidos-tools/src crates/lucidos-core
+crates/lucidos-tools/src crates/lucidos-engine
+crates/lucidos-tools/src crates/lucidos-api
+crates/lucidos-chat/src crates/lucidos-core
+crates/lucidos-chat/src crates/lucidos-engine
+crates/lucidos-chat/src crates/lucidos-api
+crates/lucidos-agent-session/src crates/lucidos-core
+crates/lucidos-agent-session/src crates/lucidos-engine
+crates/lucidos-agent-session/src crates/lucidos-api
+crates/lucidos-agent-loop/src crates/lucidos-core
+crates/lucidos-agent-loop/src crates/lucidos-engine
+crates/lucidos-agent-loop/src crates/lucidos-api
+crates/lucidos-api-threads/src crates/lucidos-core
+crates/lucidos-api-threads/src crates/lucidos-engine
+crates/lucidos-api-threads/src crates/lucidos-api'
 
 # Print "<path><TAB><crate dir>" for each path that a member's build compiles
 # in from outside its own directory. A dep-info file belongs to the members
@@ -729,7 +768,7 @@ hs_engine_libraries() {
 hs_extra_engine_libraries() { # <reach>
     local name
     for name in $(hs_engine_libraries); do
-        case "$name" in lucidos-core | lucidos-engine | lucidos-agents-api) continue ;; esac
+        case "$name" in lucidos-core | lucidos-engine | lucidos-api) continue ;; esac
         if hs_reach_has "$1" "$name"; then
             printf '%s\n' "$name"
         fi
@@ -922,8 +961,11 @@ hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest
         esac
     done
     # A changed path selects Vitest when it, or a directory above it, is named.
+    # Drain stdin instead of calling exit early, so pipefail never turns a
+    # large-diff SIGPIPE into a false negative.
     printf '%s' "$paths" | awk 'NR == FNR { want[$0] = 1; next }
-        { p = $0; while (p != "") { if (p in want) { hit = 1; exit } if (!sub(/\/[^\/]*$/, "", p)) break } }
+        hit { next }
+        { p = $0; while (p != "") { if (p in want) { hit = 1; break } if (!sub(/\/[^\/]*$/, "", p)) break } }
         END { exit !hit }' "$vitest_inputs" - 2>/dev/null && vitest=1
     [ -s "$drift" ] && ts=1
     reach="$(printf '%s' "$paths" | hs_reached_crates "$inputs" "$test_inputs" "$graph" "$owners")"
@@ -953,7 +995,7 @@ hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest
         elif [ -n "$(printf '%s' "$paths" | hs_engine_filters "$test_inputs")" ]; then
             echo engine-filtered
         fi
-        if hs_reach_has "$reach" lucidos-agents-api || [ -n "$(hs_extra_engine_libraries "$reach")" ]; then
+        if hs_reach_has "$reach" lucidos-api || [ -n "$(hs_extra_engine_libraries "$reach")" ]; then
             echo agents
         fi
     fi
@@ -1372,7 +1414,9 @@ hs_failed_tests() { # <suite> <log>
     if hs_names_engine_tests "$1"; then
         # A failure belongs to the test binary named by the last "Running" line.
         # test-engine.sh reruns all engine libraries' tests.
-        if awk '/^ *Running /{ engine = ($0 ~ /unittests src\/lib\.rs/ && $0 ~ /\/lucidos_(core|engine|agents_api)-[0-9a-f]+\)/) }
+        local libs_re
+        libs_re="$(hs_engine_libraries | tr '-' '_' | paste -sd '|' -)"
+        if awk -v libs_re="$libs_re" '/^ *Running /{ engine = ($0 ~ /unittests src\/lib\.rs/ && $0 ~ ("/(" libs_re ")-[0-9a-f]+\\)")) }
             /^test .* \.\.\. FAILED$/ && !engine { found = 1 }
             END { exit !found }' "$2" 2>/dev/null; then
             echo "?"

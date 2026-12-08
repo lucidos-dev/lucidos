@@ -90,6 +90,7 @@ async fn emit_permission_request(bus: &EventBus, thread_id: Uuid) {
             tool_name: "Bash".into(),
             input: serde_json::json!({"command": "rm -rf build"}),
             summary: "rm -rf build".into(),
+            auto_resolved: false,
             grant_offer: None,
         },
         meta: codex_meta(),

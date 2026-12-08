@@ -5,6 +5,7 @@ import {
   effectiveThreadStatus, successorCardThreadId, successorCardPick,
 } from '../../store/store';
 import { getComposeSelectionOverride } from '../../store/composeSelections';
+import { isActiveTurnStatus } from '../../store/threadModelSelections';
 import { updateComposeSelection } from '../../store/actions/compose';
 import { sendCodingAgentControl } from '../../store/actions/chat-claude-code';
 import {
@@ -160,8 +161,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
   const effectiveModel = ((draftModelMatchesAgent ? rawDraftModel : null) ?? cardPick?.model ?? currentModel) as CodingAgentModelValue | null;
   const effectiveEffort = ((draftEffortMatchesAgent ? rawDraftEffort : null) ?? (cardPick ? cardPick.effort : currentEffort)) as CodingAgentReasoningEffort | null;
   const thread = threadId ? threadMap.value.get(threadId) : undefined;
-  const running = !inCompose && !!thread
-    && ['running', 'waiting_for_user_answer', 'paused'].includes(effectiveThreadStatus(thread));
+  const running = !inCompose && !!thread && isActiveTurnStatus(effectiveThreadStatus(thread));
   const hasPending = running && (pendingModel !== null || pendingEffort !== null);
 
   useEffect(() => {
@@ -355,8 +355,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     const request = { subtype: cmd.subtype, [cmd.params[0].key]: pair.model, ...(effort ? { effort } : {}) };
     if (!await sendCodingAgentControl(startedThreadId, request)) return false;
     const liveThread = threadMap.value.get(startedThreadId);
-    const liveRunning = !inCompose && !!liveThread
-      && ['running', 'waiting_for_user_answer', 'paused'].includes(effectiveThreadStatus(liveThread));
+    const liveRunning = !inCompose && !!liveThread && isActiveTurnStatus(effectiveThreadStatus(liveThread));
     if (liveRunning) {
       const sameModel = pair.model === currentModel || runModelOf(pair.model) === currentModel;
       const sameEffort = (effort ?? null) === (currentEffort ?? null);

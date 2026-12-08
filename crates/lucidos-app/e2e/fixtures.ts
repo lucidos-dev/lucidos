@@ -154,6 +154,10 @@ export const test = base.extend({
       } catch {  }
     }, [TAB_WINDOW_ID_KEY, KEEP_WINDOW_ONCE_KEY]);
     await coverageRecorders.get(context)?.started(page);
-    await use(page);
+    try {
+      await use(page);
+    } finally {
+      if (!page.isClosed()) await page.unrouteAll({ behavior: 'ignoreErrors' });
+    }
   },
 });

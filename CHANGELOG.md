@@ -1,5 +1,54 @@
 # Changelog
 
+## v0.65.1 — 2026-12-08
+
+### Added
+
+- **Workspaces outside private gateway storage.** New workspaces are created outside the gateway's private data directory, and stopped legacy workspaces relocate automatically with durable recovery, preserved path bindings, and native Claude Code session resume (with owner-confirmed recovery if a resume blocker is found).
+- **Proxy-first credentials and brokered mail.** Scripts and chat commands reach external APIs through the URL proxy (`lucidos proxy --url`) and read or send email through the engine mail broker (`lucidos mail`), keeping stored secrets out of subprocess environments. Apps that need a raw OAuth access token request an explicit per-app grant on a permission card, managed under Settings > Accounts, and `lucidos credentials raw-uses` audits raw access.
+- **Managed coding-agent installs and updates.** Install, check, and update managed Claude Code, Codex, and Pi binaries from Settings > Coding agents and the Updates popover. Releases are checked against signed compatibility verdicts and per-platform SHA-256 digests before installation.
+- **Paired gateway thread-start policy.** Choose the initial thread-start policy when pairing a gateway. Paired gateway permission cards are unified under Settings > Access.
+- **Owning-agent control for machine-made workspaces.** An agent that creates a machine-made workspace can manage its threads, data, settings, snapshots, cards, and SQL through the CLI and gateway while human-only gates stay on the owner's device.
+
+### Changed
+
+- **This device** moves to the top of the Settings home list.
+- Spinners across the host app and app iframes turn in step on a shared clock, including on mobile panes.
+- Engine startup and version switches overlap teardown and git discovery, end process-group waits early, compact trigger replay, bound recovery scans, and probe health every 500 ms for faster restarts on large workspaces.
+- Rapid Apply bursts coalesce into a single engine build while keeping explicit Build now requests immediate.
+- The composer drops the duplicate overflow menu and clear-draft icon, and moves WIP preview into the thread menu.
+- Narrow and mobile thread headers hide the coding-agent name and pin the trailing icon to the top right on multiline titles.
+- URL proxy calls with multiple OAuth accounts on the same provider require naming the account explicitly, and OAuth tokens bind to their issuer.
+- Fallback thread titles cap at 40 characters.
+- The Diff icon uses a plus-minus glyph.
+- Light mode uses a lighter selection tint for picked protected items.
+
+### Fixed
+
+- Restarting the desktop app no longer leaves an extra workspace picker window open when restoring labelled windows.
+- Gateway teardown covers all registered workspaces and enforces bounded stale-engine reclamation.
+- Opening a remote workspace shows progress and checks gateway compatibility first, and the unreachable banner waits for a settled disconnected state.
+- Picking a model rung reuses its remembered provider, stops forwarding removed routes, and no longer snaps back to the previous turn's model on send.
+- Tapping a native push notification marks it read and preserves its deep link, and locally opened notification details stay immediate during reconnect.
+- Expected request cancellations on iOS no longer show an "Interactive request delivery failed" toast, retrying dismisses the toast, and speculative chunk or CSS prefetches no longer trigger false error or reload alerts.
+- The "Started on Home" toast dismisses when navigating away and stays silent when you are not on Home.
+- Trigger permission cards recognize in-workspace directory changes for Bash grants and show the covering program.
+- Phones apply the configured UI scale at boot without shrinking a step, keep the header fade off file preview scrollbars, and keep single-digit badges round.
+- Expanding or collapsing long sub-thread lists slides sibling rows smoothly, scrolling an inner container keeps auto-follow active, and scrolling up on WebKit disarms follow reliably.
+- Pin and terminal buttons in the desktop thread header align in one actions group, and coding-agent title icons keep consistent spacing.
+- Controls with visually hidden labels keep their tooltips.
+- Action buttons on coding-agent binary rows stay top-aligned and wrap cleanly on narrow viewports.
+- Acknowledged child reports are not redelivered, threads awaiting sub-threads stay out of Blocked, overtaken question cards retire cleanly, and held messages release when engine cards are answered.
+- Codex commentary and reply ordering normalizes reliably.
+- Command-head resolution detects shell builtin shadowing in the Bash parser.
+- Compose destination row tab order matches wrapped visual layout, with clean stacked alignment and resize behavior.
+- Trigger spawn checks wait for the trigger registry to finish loading at startup so valid triggers are not falsely refused as deleted.
+- Hot database lookups for event history, session captures, webhook status, and archivable thread counts are indexed and bounded.
+- Same-workspace spawn acknowledgments omit the redundant workspace name.
+- Queued messages on Pi threads can be edited and removed again, with touch-safe controls on phones.
+- Managed coding-agent updates keep progress bars smooth, show a checkmark and green bar when complete, and do not mark failed installs of uninstalled agents as pending updates.
+- Claude Code token accounting records final output tokens for native subagents.
+- ChatGPT plan web search accumulates streamed output reliably, preserves citations and usage across parse errors, and fails cleanly instead of returning empty results.
 ## v0.64.1 — 2026-12-04
 
 ### Changed

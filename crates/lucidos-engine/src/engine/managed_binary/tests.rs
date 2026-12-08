@@ -1,6 +1,7 @@
 use super::*;
 
 const LAYOUT: BinaryLayout = BinaryLayout {
+    format: ArtifactFormat::PackageTree,
     archive_root: "pi",
     executable: "pi",
 };
@@ -601,6 +602,7 @@ async fn a_managed_binary_can_use_its_own_archive_layout() {
     let hash = digest(&bytes);
     let server = serve(bytes, None, 0).await;
     let layout = BinaryLayout {
+        format: ArtifactFormat::PackageTree,
         archive_root: "example",
         executable: "tool",
     };
@@ -620,4 +622,168 @@ async fn a_managed_binary_can_use_its_own_archive_layout() {
         .unwrap();
     assert!(installed.binary.ends_with("example/tool"));
     assert_eq!(layout.installed(root.path()).unwrap(), Some(installed));
+}
+
+const RAW: BinaryLayout = BinaryLayout {
+    format: ArtifactFormat::RawBinary,
+    archive_root: "claude",
+    executable: "claude",
+};
+
+const FLAT_PACKAGE: BinaryLayout = BinaryLayout {
+    format: ArtifactFormat::FlatPackage {
+        manifest: "codex-package.json",
+        required_executables: &["bin/codex-code-mode-host"],
+    },
+    archive_root: "codex",
+    executable: "bin/codex",
+};
+
+fn release(
+    version: u64,
+    base: &str,
+    sha256: &str,
+    size: u64,
+) -> Result<ResolvedRelease, InstallError> {
+    ResolvedRelease::new(
+        semver::Version::new(version, 0, 0),
+        &format!("{base}/artifact"),
+        sha256,
+        size,
+    )
+}
+
+#[test]
+fn a_resolved_release_requires_https_digest_and_bounded_nonzero_size() {
+    let hash = digest(b"payload");
+    let https = "https://example.com";
+    assert!(matches!(
+        release(1, "http://example.com", &hash, 7),
+        Err(InstallError::InvalidUrl)
+    ));
+    for sha in ["", "not a digest", &"x".repeat(64)] {
+        assert!(release(1, https, sha, 7).is_err());
+    }
+    assert!(release(1, https, &hash, 0).is_err());
+    assert!(matches!(
+        release(1, https, &hash, MAX_DOWNLOAD_BYTES + 1),
+        Err(InstallError::TooLarge { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_raw_update_keeps_the_previous_executable_and_reuses_a_published_release() {
+    const OLD: &[u8] = b"#!/bin/sh\necho old\n";
+    const NEW: &[u8] = b"#!/bin/sh\necho new\n";
+    let root = tempfile::tempdir().unwrap();
+    let server = serve(OLD.to_vec(), None, 0).await;
+    let first = release(1, &server.base, &digest(OLD), OLD.len() as u64).unwrap();
+    let old = RAW
+        .install_resolved(root.path(), &first, |_| {})
+        .await
+        .unwrap();
+    drop(server);
+    assert!(!old.binary.starts_with(root.path().join("current")));
+    assert_eq!(
+        RAW.install_resolved(root.path(), &first, |_| panic!("redownloaded"))
+            .await
+            .unwrap(),
+        old
+    );
+    let server = serve(NEW.to_vec(), None, 0).await;
+    let replacement = release(2, &server.base, &digest(NEW), NEW.len() as u64).unwrap();
+    let new = RAW
+        .install_resolved(root.path(), &replacement, |_| {})
+        .await
+        .unwrap();
+    assert_ne!(old.binary, new.binary);
+    assert_eq!(fs::read(old.binary).unwrap(), OLD);
+    assert_eq!(fs::read(&new.binary).unwrap(), NEW);
+    assert_eq!(RAW.installed(root.path()).unwrap(), Some(new));
+}
+
+#[tokio::test]
+async fn raw_download_requires_the_exact_size_and_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let server = serve(b"payload".to_vec(), None, 0).await;
+    for (hash, size) in [(digest(b"payload"), 8), (digest(b"wrong"), 7)] {
+        let artifact = release(1, &server.base, &hash, size).unwrap();
+        let result = RAW.install_resolved(root.path(), &artifact, |_| {}).await;
+        if size == 8 {
+            assert!(matches!(result, Err(InstallError::SizeMismatch { .. })));
+        } else {
+            assert!(matches!(result, Err(InstallError::HashMismatch { .. })));
+        }
+        assert_empty(root.path());
+    }
+}
+
+#[tokio::test]
+async fn a_flat_package_preserves_companions_and_refuses_traversal_and_links() {
+    const SCRIPT: &[u8] = b"#!/bin/sh\necho codex\n";
+    let root = tempfile::tempdir().unwrap();
+    let files = [
+        Entry::File("bin/codex", SCRIPT),
+        Entry::File("bin/codex-code-mode-host", SCRIPT),
+        Entry::File("codex-package.json", br#"{"version":"1.0.0"}"#),
+    ];
+    for extra in [
+        Entry::File("../escape", SCRIPT),
+        Entry::Symlink("bin/escape", "outside"),
+        Entry::File("bin/codex", SCRIPT),
+    ] {
+        let mut entries = files.to_vec();
+        entries.push(extra);
+        let bytes = archive(&entries).await;
+        let (hash, size) = (digest(&bytes), bytes.len() as u64);
+        let server = serve(bytes, None, 0).await;
+        let release = release(1, &server.base, &hash, size).unwrap();
+        assert!(matches!(
+            FLAT_PACKAGE
+                .install_resolved(root.path(), &release, |_| {})
+                .await,
+            Err(InstallError::UnsafeArchive(_))
+        ));
+        assert_empty(root.path());
+    }
+
+    let bytes = archive(&files).await;
+    let (hash, size) = (digest(&bytes), bytes.len() as u64);
+    let server = serve(bytes, None, 0).await;
+    let release = release(1, &server.base, &hash, size).unwrap();
+    let binary = FLAT_PACKAGE
+        .install_resolved(root.path(), &release, |_| {})
+        .await
+        .unwrap();
+    assert!(binary.binary.ends_with("codex/bin/codex"));
+    let companion = binary.binary.with_file_name("codex-code-mode-host");
+    assert_eq!(fs::read(companion).unwrap(), SCRIPT);
+    assert_eq!(FLAT_PACKAGE.installed(root.path()).unwrap(), Some(binary));
+}
+
+#[test]
+fn resolved_release_refuses_a_mismatched_or_malformed_signed_digest() {
+    let expected = "a".repeat(64);
+    let other = "b".repeat(64);
+    let release = ResolvedRelease::new(
+        semver::Version::new(1, 2, 3),
+        "https://example.com/release.tar.gz",
+        &expected,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(release.sha256(), expected);
+    assert_eq!(release.url().as_str(), "https://example.com/release.tar.gz");
+    assert!(release.require_sha256(&expected).is_ok());
+    assert!(release
+        .require_sha256(&expected.to_ascii_uppercase())
+        .is_ok());
+    assert!(matches!(
+        release.require_sha256(&other),
+        Err(InstallError::InvalidInstall(_))
+    ));
+    assert!(matches!(
+        release.require_sha256("not-a-digest"),
+        Err(InstallError::InvalidInstall(_))
+    ));
 }

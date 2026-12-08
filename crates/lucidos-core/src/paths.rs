@@ -5,10 +5,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const REPO_MARKER: &str = "scripts/web-dev.sh";
 
-/// INVARIANT: Where a workspace keeps its coding-agent worktrees, relative to its root.
-/// The gateway's `stack::path_is_in_cc_worktree` and `scripts/lib/workspace.sh`
-/// spell the same two components and cannot import this.
-pub const WORKTREES_SUBPATH: &str = ".lucidos/worktrees";
+pub use lucidos_home::WORKTREES_SUBPATH;
 
 /// Where a thread's pi sessions and scratch files live, inside the workspace.
 pub const PI_SESSIONS_SUBPATH: &str = ".lucidos/pi-sessions";
@@ -71,21 +68,84 @@ pub fn gateway_data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn registered_workspace_dirs(data_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+    workspace_roots(data_dirs, None).0
+}
+
+pub(crate) fn workspace_roots(
+    data_dirs: &[PathBuf],
+    active: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut roots = active
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut legacy = Vec::new();
+    let active = active.and_then(|path| path.canonicalize().ok());
     for data in data_dirs {
-        let Ok(bytes) = std::fs::read(data.join("config/workspaces.json")) else {
+        let config = data.join("config");
+        let path = config.join("workspaces.json");
+        let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
         let Ok(registry) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             continue;
         };
         for entry in registry["workspaces"].as_array().into_iter().flatten() {
-            if let Some(dir) = entry["dir"].as_str() {
-                roots.push(data.join(dir));
+            let Some(dir) = entry["dir"].as_str() else {
+                continue;
+            };
+            let root = data.join(dir);
+            if active.as_deref().is_some_and(|active| {
+                verified_legacy_root(data, &config, &path, entry, dir, &root, active)
+            }) {
+                lucidos_agent_sandbox::push_unique(&mut legacy, root.clone());
             }
+            roots.push(root);
         }
     }
-    roots
+    (roots, legacy)
+}
+
+fn verified_legacy_root(
+    data: &Path,
+    config: &Path,
+    registry: &Path,
+    entry: &serde_json::Value,
+    dir: &str,
+    root: &Path,
+    active: &Path,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    // INVARIANT: A private parent stays hidden. A relative managed registration
+    // plus physical directory identity is proof for the active workspace only.
+    let Some(id) = entry["id"].as_str().filter(|id| {
+        lucidos_gateway_constants::is_valid_workspace_id(id) && entry["provisioning"].is_null()
+    }) else {
+        return false;
+    };
+    let workspaces = Path::new(lucidos_home::WORKSPACES_DIR_NAME);
+    if Path::new(dir) != workspaces.join(id) || !active.ends_with(workspaces.join(id)) {
+        return false;
+    }
+    let Ok(data_real) = data.canonicalize() else {
+        return false;
+    };
+    if data_real.join(dir) != active || root.canonicalize().as_deref().ok() != Some(active) {
+        return false;
+    }
+    let owner = unsafe { libc::geteuid() };
+    let owned = |path: &Path, dir| {
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            m.uid() == owner && m.mode() & 0o022 == 0 && if dir { m.is_dir() } else { m.is_file() }
+        })
+    };
+    owned(data, true)
+        && owned(config, true)
+        && owned(registry, false)
+        && owned(&data.join(workspaces), true)
+        && owned(root, true)
+        && owned(&root.join(lucidos_home::HOME_DIR_NAME), true)
 }
 
 pub fn repo_root() -> Result<PathBuf, BoxError> {

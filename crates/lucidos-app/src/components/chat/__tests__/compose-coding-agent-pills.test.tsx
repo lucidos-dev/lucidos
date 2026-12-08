@@ -197,4 +197,171 @@ describe('ComposeDestinationRow coding-agent pills', () => {
       expect(down.defaultPrevented).toBe(true);
     }
   });
+
+  it('orders coding-agent pills before the destination picker in DOM and tab order when wrapped onto two rows, and restores order when wide', async () => {
+    const callbacks = new Set<() => void>();
+    const origRO = globalThis.ResizeObserver;
+    class MockResizeObserver {
+      private cb: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe() { callbacks.add(this.cb); }
+      unobserve() {}
+      disconnect() { callbacks.delete(this.cb); }
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    let availWidth = 320;
+    Object.defineProperty(host, 'clientWidth', { configurable: true, get: () => availWidth });
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const row = this.closest('.compose-destination-row');
+      const isStacked = row?.getAttribute('data-stacked') === 'true';
+      if (this.classList.contains('compose-destination-picker')) {
+        const top = isStacked || availWidth < 400 ? 40 : 10;
+        return new DOMRect(0, top, 160, 26);
+      }
+      if (this.classList.contains('segmented-control')) {
+        const top = isStacked || availWidth < 400 ? 10 : 10;
+        return new DOMRect(isStacked || availWidth < 400 ? 0 : 166, top, 220, 24);
+      }
+      return origRect.call(this);
+    });
+
+    try {
+      await act(() => {
+        render(<ComposeDestinationRow threadId={THREAD} toggleMode="claude_code" fading={false} />, host);
+      });
+
+      const destRow = host.querySelector('.compose-destination-row')!;
+      const pillsWrap = destRow.querySelector('.compose-coding-agent-pills')!;
+      const picker = destRow.querySelector('.compose-destination-picker')!;
+
+      expect(destRow.getAttribute('data-stacked')).toBe('true');
+      expect(pillsWrap.nextElementSibling).toBe(picker);
+
+      const focusables = [...destRow.querySelectorAll<HTMLButtonElement>('button')];
+      expect(focusables.map(b => b.classList.contains('coding-agent-pill'))).toEqual([true, true, true, false]);
+      expect(focusables[focusables.length - 1].classList.contains('dropdown-trigger')).toBe(true);
+
+      focusables[3].focus();
+      expect(document.activeElement).toBe(focusables[3]);
+
+      availWidth = 600;
+      await act(() => {
+        for (const cb of [...callbacks]) cb();
+      });
+
+      expect(destRow.getAttribute('data-stacked')).toBeNull();
+      expect(picker.nextElementSibling).toBe(pillsWrap);
+      expect(document.activeElement).toBe(focusables[3]);
+
+      const wideFocusables = [...destRow.querySelectorAll<HTMLButtonElement>('button')];
+      expect(wideFocusables[0].classList.contains('dropdown-trigger')).toBe(true);
+      expect(wideFocusables.slice(1).every(b => b.classList.contains('coding-agent-pill'))).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      globalThis.ResizeObserver = origRO;
+    }
+  });
+
+  it('does not oscillate at a fractional-pixel wrap boundary', async () => {
+    const availWidth = 400;
+    Object.defineProperty(host, 'clientWidth', { configurable: true, get: () => availWidth });
+
+    let rectCalls = 0;
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('compose-destination-picker')) {
+        rectCalls += 1;
+        return new DOMRect(0, 40, 180.25, 26);
+      }
+      if (this.classList.contains('segmented-control')) {
+        return new DOMRect(0, 10, 220, 24);
+      }
+      return origRect.call(this);
+    });
+
+    try {
+      await act(() => {
+        render(<ComposeDestinationRow threadId={THREAD} toggleMode="claude_code" fading={false} />, host);
+      });
+
+      const destRow = host.querySelector('.compose-destination-row')!;
+      expect(destRow.getAttribute('data-stacked')).toBe('true');
+      expect(rectCalls).toBeLessThan(10);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('unstacks a stretched phone picker during 1px-step widening and when pills shrink at the same width', async () => {
+    const callbacks = new Set<() => void>();
+    const origRO = globalThis.ResizeObserver;
+    class MockResizeObserver {
+      private cb: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe() { callbacks.add(this.cb); }
+      unobserve() {}
+      disconnect() { callbacks.delete(this.cb); }
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    let availWidth = 396;
+    let pillsWidth = 220;
+    const naturalPickerWidth = 180;
+    Object.defineProperty(host, 'clientWidth', { configurable: true, get: () => availWidth });
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const row = this.closest('.compose-destination-row');
+      const isStacked = row?.getAttribute('data-stacked') === 'true';
+      const wraps = naturalPickerWidth + pillsWidth > availWidth;
+      if (this.classList.contains('compose-destination-picker')) {
+        const width = isStacked ? availWidth : naturalPickerWidth;
+        const top = isStacked || wraps ? 40 : 10;
+        return new DOMRect(0, top, width, 26);
+      }
+      if (this.classList.contains('segmented-control')) {
+        return new DOMRect(isStacked || wraps ? 0 : naturalPickerWidth, 10, pillsWidth, 24);
+      }
+      return origRect.call(this);
+    });
+
+    try {
+      await act(() => {
+        render(<ComposeDestinationRow threadId={THREAD} toggleMode="claude_code" fading={false} />, host);
+      });
+
+      const destRow = host.querySelector('.compose-destination-row')!;
+      expect(destRow.getAttribute('data-stacked')).toBe('true');
+
+      for (let w = 397; w <= 402; w += 1) {
+        availWidth = w;
+        await act(() => {
+          for (const cb of [...callbacks]) cb();
+        });
+      }
+      expect(destRow.getAttribute('data-stacked')).toBeNull();
+
+      availWidth = 390;
+      await act(() => {
+        for (const cb of [...callbacks]) cb();
+      });
+      expect(destRow.getAttribute('data-stacked')).toBe('true');
+
+      pillsWidth = 190;
+      await act(() => {
+        for (const cb of [...callbacks]) cb();
+      });
+      expect(destRow.getAttribute('data-stacked')).toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+      globalThis.ResizeObserver = origRO;
+    }
+  });
 });

@@ -125,6 +125,12 @@ async function open(page: Page, { slow = true, grouping }: { slow?: boolean; gro
   await navigateToApp(page);
   await openThreadDrawer(page);
   await page.mouse.move(1, 700);
+  await page.waitForFunction(async () => {
+    const hovered = document.querySelectorAll(':hover');
+    if (hovered[hovered.length - 1] !== document.elementFromPoint(1, 700)) return false;
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return true;
+  });
 }
 
 const mid = (v: number) => v > 0.05 && v < 0.95;
@@ -458,14 +464,27 @@ test.describe('Threads Filter fades', () => {
       const header = fx.button().closest('.threads-header, .mobile-threads-header') as HTMLElement;
       const drawer = fx.cover().parentElement as HTMLElement;
       const scope = [header, drawer];
-      const collect = async () => {
+      const toggleAndCollect = async () => {
+        const running = new Set(document.getAnimations());
+        const label = (a: Animation) => `${a instanceof CSSAnimation ? a.animationName : (a as CSSTransition).transitionProperty}@${((a.effect as KeyframeEffect).target as HTMLElement | null)?.className}`;
+        const newOnes = () => document.getAnimations().filter(a => !running.has(a));
+        const state = () => `open=${fx.cover()?.hasAttribute('data-open')} veil=${!!fx.veil()} new=[${newOnes().map(label).join(' | ')}]`;
+        const trail = [`already running=[${[...running].map(label).join(' | ')}]`];
+        fx.toggle();
         await new Promise(r => requestAnimationFrame(r));
-        const anims = document.getAnimations().filter((a) => {
+        const anims = newOnes().filter((a) => {
           const target = (a.effect as KeyframeEffect).target as Node;
           if (!scope.some(s => s.contains(target))) return false;
           if (a instanceof CSSAnimation) return a.animationName === 'nav-cover-dip';
           return a instanceof CSSTransition && a.transitionProperty === 'opacity';
         });
+        trail.push(`frame 1: ${state()}`);
+        for (let frame = 2; frame <= 6 && !anims.some(a => a instanceof CSSAnimation); frame++) {
+          await new Promise(r => requestAnimationFrame(r));
+          trail.push(`frame ${frame}: ${state()}`);
+        }
+        const w = window as unknown as { __trails?: string[] };
+        (w.__trails ??= []).push(trail.join('\n'));
         await Promise.all(anims.map(a => a.ready));
         return anims.map(a => {
           const target = (a.effect as KeyframeEffect).target as HTMLElement;
@@ -475,21 +494,20 @@ test.describe('Threads Filter fades', () => {
           };
         });
       };
-      fx.toggle();
-      const opening = await collect();
+      const opening = await toggleAndCollect();
       await fx.until((f: Frame) => f.veil === -1);
-      fx.toggle();
-      const closing = await collect();
+      const closing = await toggleAndCollect();
       return { opening, closing };
     });
 
+    const trails = await page.evaluate(() => (window as unknown as { __trails: string[] }).__trails.join('\n--\n'));
     const coverMayTrailMs = browserName === 'webkit' ? WEBKIT_FRESH_ELEMENT_LATE_START_MS : 1;
     for (const [phase, list] of Object.entries(starts)) {
       const names = list.map(a => a.what).join(' | ');
       expect(names, `${phase}: the title animated`).not.toContain('title');
       const cover = list.filter(a => a.what === 'nav-cover-dip');
       const button = list.filter(a => a.what !== 'nav-cover-dip').map(a => a.start);
-      expect(cover.length, `${phase}: the view did not dip (${names})`).toBe(1);
+      expect(cover.length, `${phase}: the view did not dip (${names})\n${trails}`).toBe(1);
       expect(button.length, `${phase}: the button did not fade (${names})`).toBeGreaterThan(0);
       expect(Math.max(...button) - Math.min(...button), `${phase}: the button's fades started apart (${names})`)
         .toBeLessThan(1);

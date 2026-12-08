@@ -20,14 +20,14 @@ pub(crate) use threads::compose_report_cols;
 pub(crate) use threads::pin_legacy_compose_agents;
 pub(crate) use threads::restore_compose_slot;
 pub use threads::{
-    active_thread_statuses, attach_reader_fields, char_length, consume_compose_slot,
-    fetch_thread_aggregate, has_draft, parse_status_filter_csv, parse_status_filter_values,
-    status_value_list, still_working_sql, text_preview, thread_link, ComposeReport,
-    ComposeReportRow, ComposeRestoration, DraftSummary, EventWaitSummary, FilterFacet,
-    FilterFacets, LegacyInitiator, MessageMatch, StatusFilter, ThreadAggregate, ThreadSearchResult,
-    ThreadSummary, ThreadSummaryFilters, COMPOSE_REPORT_COLS, FALLBACK_TITLE_MAX_CHARS,
-    HAS_DRAFT_SQL, MAX_COMPOSE_IMAGES, MAX_COMPOSE_SELECTION_BYTES, MAX_COMPOSE_TEXT_BYTES,
-    PREVIEW_CHARS, UNTITLED_THREAD,
+    active_thread_statuses, attach_reader_fields, awaits_children_sql, char_length,
+    consume_compose_slot, fetch_thread_aggregate, has_draft, parse_status_filter_csv,
+    parse_status_filter_values, status_value_list, still_working_sql, text_preview, thread_link,
+    ComposeReport, ComposeReportRow, ComposeRestoration, DraftSummary, EventWaitSummary,
+    FilterFacet, FilterFacets, LegacyInitiator, MessageMatch, StatusFilter, ThreadAggregate,
+    ThreadSearchResult, ThreadSummary, ThreadSummaryFilters, COMPOSE_REPORT_COLS,
+    FALLBACK_TITLE_MAX_CHARS, HAS_DRAFT_SQL, MAX_COMPOSE_IMAGES, MAX_COMPOSE_SELECTION_BYTES,
+    MAX_COMPOSE_TEXT_BYTES, PREVIEW_CHARS, UNTITLED_THREAD,
 };
 pub use types::*;
 use uuid::Uuid;

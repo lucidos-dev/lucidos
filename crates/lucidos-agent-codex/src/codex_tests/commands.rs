@@ -621,7 +621,7 @@ fn resolve_codex_binary_prefers_local_bin() {
     std::fs::create_dir_all(&local_bin).expect("create .local/bin");
     let codex_path = local_bin.join("codex");
     std::fs::write(&codex_path, b"#!/bin/sh\n").expect("write stub");
-    let resolved = resolve_codex_binary(Some(tmp.path()), None);
+    let resolved = resolve_codex_binary(Some(tmp.path()), None).unwrap();
     assert_eq!(resolved, codex_path.as_os_str());
 }
 
@@ -633,7 +633,7 @@ fn resolve_codex_binary_override_wins_over_probes() {
     std::fs::write(local_bin.join("codex"), b"#!/bin/sh\n").expect("write stub");
     let override_path = tmp.path().join("custom-codex");
 
-    let resolved = resolve_codex_binary(Some(tmp.path()), Some(&override_path));
+    let resolved = resolve_codex_binary(Some(tmp.path()), Some(&override_path)).unwrap();
     assert_eq!(
         resolved,
         override_path.as_os_str(),
@@ -644,7 +644,7 @@ fn resolve_codex_binary_override_wins_over_probes() {
 #[test]
 fn resolve_codex_binary_falls_back_to_bare_name() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
-    let resolved = resolve_codex_binary(Some(tmp.path()), None);
+    let resolved = resolve_codex_binary(Some(tmp.path()), None).unwrap();
     assert!(!resolved.is_empty());
     assert!(!resolved
         .to_string_lossy()

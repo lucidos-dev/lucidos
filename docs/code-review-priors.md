@@ -1,5 +1,29 @@
 # Code-review priors — verified non-bugs
 
+- **Dropping `SpawnClaim` hands off queued follow-ups automatically.**
+  Its `Drop` implementation closes `msg_rx`, drains every queued input, and
+  re-submits orphans via `resubmit_orphans_of_failed_turn`.
+  Early returns after claiming a slot do not silently lose human or
+  `ReentryFromEngine` follow-ups.
+  Re-flag only if `SpawnClaim::drop` stops draining or a queued variant is
+  dropped by `lost_followups_to_orphans`.
+  (`crates/lucidos-engine/src/engine/session_claim.rs`.)
+
+- **Managed Claude Code uses `DISABLE_UPDATES=1`.**
+  Anthropic documents this switch for managed distributions.
+  It blocks the background updater and the manual install and update commands.
+  Re-flag a managed invocation that omits it.
+  (`crates/lucidos-agent-claude-code/src/managed.rs`,
+  [Claude Code environment variables](https://code.claude.com/docs/en/env-vars).)
+
+- **Managed coding agent updates retain published release trees.**
+  Running sessions resolve an immutable release path.
+  Explicit removal clears the retained trees, as specified in
+  [ADR 0861](adr/0861-managed-coding-agent-installs-and-updates.md).
+  Re-flag duplicate publication of the same verified release or an update
+  that removes a path an existing session uses.
+  (`engine/managed_binary/mod.rs`.)
+
 - **A conservative workspace floor match offers Allow once and Deny.**
   ADR 0804 limits the request to this invocation.
   Chat carries the floor verdict into the card so it can withhold every standing rule.
@@ -189,7 +213,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   Remembering one needs a recorded chain path, and that record pinned stale
   targets for good (UA-2327). Re-flag only if Lucidos stops owning the
   worktree's `config.worktree`. (`repo_hooks_path` in
-  `crates/lucidos-engine/src/engine/git_ops/worktree.rs`.)
+  `crates/lucidos-core/src/engine/git_ops/worktree.rs`.)
 
 - **An agent turn sends through a spend cap hold, a trigger's turn included.**
   A reviewer reports that scheduled trigger turns bypass the hold, since every
@@ -795,7 +819,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   as a change to `core::redact_postgres_secrets` itself, applied at every
   surface at once.
   (`crates/lucidos-core/src/core/mod.rs`,
-  `crates/lucidos-engine/src/engine/command_permission.rs`.)
+  `crates/lucidos-guard/src/engine/command_permission.rs`.)
 
 - **The legacy `tailscale serve` form omits `--bg` deliberately, and the
   asymmetry with the current form is the point.** In `serve_arg_forms`
@@ -916,8 +940,8 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   right there. It is read-only, the response names the branch it resolved, and
   several candidates already refuse rather than guess. Re-flag only if this
   starts feeding a write (an apply, a branch delete, a change row).
-  (`crates/lucidos-engine/src/engine/git_ops/commits.rs`,
-  `crates/lucidos-agents-api/src/api/repositories.rs`.)
+  (`crates/lucidos-core/src/engine/git_ops/commits.rs`,
+  `crates/lucidos-api/src/api/repositories.rs`.)
 
 - **`in_flight_request_event_id` locks the `active_threads` `std::sync::Mutex`
   in a function that then `.await`s.** Reviews read that as a guard held across
@@ -1112,7 +1136,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
   Re-flag if the `Drop` impl is removed, or if a field is added that must be
   torn down in an order `Drop` does not give.
-  (`crates/lucidos-engine/src/mcp/client.rs`.)
+  (`crates/lucidos-guard/src/mcp/client.rs`.)
 
 - **The rename shipped no alias, no doc line and no migration, and that is the
   decision.** `WorkingUnderstandingWritten` and `ContextKeptOpen` replaced
@@ -1142,7 +1166,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   Re-flag if the mode ships on by default, or if a workspace is found holding
   either row: a reader would then be back-compat rather than dead code. The
   same reasoning covers `ContextKeptOpen` and the retired keys.
-  (`crates/lucidos-agents-api/src/engine/chat/process/working_understanding.rs`,
+  (`crates/lucidos-chat/src/engine/chat/process/working_understanding.rs`,
   `crates/lucidos-core/src/core/preferences.rs`,
   `system-knowhow/thread-events.md`,
   `docs/plans/2026-08-24-self-curated-context-mode-engine-half.md`.)
@@ -1170,8 +1194,8 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   Re-flag with evidence that a model asserts one unprompted, or if the render
   ever stops echoing the engine's word: the round-trip is the whole reason the
   parse accepts it.
-  (`crates/lucidos-agents-api/src/engine/chat/process/working_understanding.rs`,
-  `crates/lucidos-agents-api/src/engine/tools/todo.rs`,
+  (`crates/lucidos-chat/src/engine/chat/process/working_understanding.rs`,
+  `crates/lucidos-tools/src/engine/tools/todo.rs`,
   `docs/plans/2026-08-24-self-curated-context-mode-engine-half.md`.)
 
 - **`segment_heads` and `segment_heads_as_written` resolve the same token two
@@ -1196,7 +1220,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   Re-flag only with evidence that the matching side can basename safely.
   Pinned by `matching_reads_the_head_as_written_while_derivation_basenames_it`
   and `a_stored_grant_never_covers_a_path_qualified_head`.
-  (`crates/lucidos-engine/src/engine/command_guard.rs`.)
+  (`crates/lucidos-guard/src/engine/command_guard.rs`.)
 
 - **The Python import proof checks a module's name, not where it resolves.**
   A workspace file named like an allowlisted module (`json.py`) shadows the
@@ -1206,7 +1230,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   shadowing module is one.
 
   Re-flag only with evidence that ordinary workspaces hold such files.
-  (`PY_COMPUTE_IMPORTS` in `crates/lucidos-engine/src/engine/command_guard.rs`.)
+  (`PY_COMPUTE_IMPORTS` in `crates/lucidos-guard/src/engine/command_guard.rs`.)
 
 - **`reset_worktree_and_idle` resetting to a literal `main` is deliberate, not
   a missed default-branch resolution.** A reviewer sees `default_local_branch`
@@ -1227,7 +1251,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   `settle_discarded_branch`'s `git branch -f`, and the merge helpers. That is
   tracked as `harden-hardcoded-main-branch-in-change-ops`. Re-flag only as part
   of migrating all of them, never one site.
-  (`crates/lucidos-agents-api/src/engine/agent_session/apply_now.rs`.)
+  (`crates/lucidos-agent-session/src/engine/agent_session/apply_now.rs`.)
 
 - **`git_failure_reason` sitting beside `git_ran_ok` is not duplication to
   collapse.** The two match the same three arms and differ only in keeping
@@ -1239,8 +1263,8 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   design, because a mutating call's caller wants the error and nothing else.
   Merging them hands every `git_ran_ok` caller a message with git's chatter in
   it. Re-flag only if the "nothing to commit" discrimination moves elsewhere.
-  (`crates/lucidos-engine/src/engine/git_ops/commits.rs`,
-  `crates/lucidos-engine/src/engine/git_ops/mod.rs`.)
+  (`crates/lucidos-core/src/engine/git_ops/commits.rs`,
+  `crates/lucidos-core/src/engine/git_ops/mod.rs`.)
 
 - **An unauthenticated caller writing `last_refused_at` is the point of the
   column, not an unguarded write.** `POST /webhooks/:id/deliver` is public by
@@ -1262,7 +1286,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   read and an HMAC verify. The stamp adds one UPDATE to a request that already
   hit the database. Re-flag only if the reason string starts carrying
   sender-supplied text, or if the stamp becomes an insert.
-  (`crates/lucidos-agents-api/src/api/webhooks.rs`,
+  (`crates/lucidos-api/src/api/webhooks.rs`,
   `crates/lucidos-core/src/core/webhooks.rs`, ADR 0143.)
 
 - **The refusal stamp deliberately emits no event, so a live page does not learn
@@ -1280,7 +1304,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   own declaration, which no caller can provoke. Re-flag only if the stamp moves
   behind authentication, or if a live refusal counter becomes a stated
   requirement. (`crates/lucidos-app/src/store/actions/entityReferences.ts`,
-  `crates/lucidos-agents-api/src/api/webhooks.rs`, ADR 0143.)
+  `crates/lucidos-api/src/api/webhooks.rs`, ADR 0143.)
 
 - **`AuthType::Secret` stays in the `CRED_*` fan-out, unlike `oauth_client`.** A
   reviewer reads the one exclusion in `named_credential_env_vars` and proposes a
@@ -2835,7 +2859,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   workspace, right after the user's own OAuth action, and never creates or
   unhides a window. Re-flag only if the navigate payload gains a per-window
   identity to key on. (`store/actions/oauth.ts`,
-  `crates/lucidos-agents-api/src/engine/tools/credentials.rs`.)
+  `crates/lucidos-tools/src/engine/tools/credentials.rs`.)
 
 - **There is no hidden duplicate transcript, so no "the hidden mount steals the
   shared scroll state" bug.** `App.tsx` mounts ONE layout tree, `SplitLayout`
@@ -3959,7 +3983,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
 - **`base.css` is NOT served to app iframes — host-only theme tokens belong in its
   theme blocks.** `/api/v1/sdk-iframe.css` is exactly two `include_str!` pieces
-  (`crates/lucidos-agents-api/src/api/sdk.rs`): the engine's own `sdk_iframe.css`
+  (`crates/lucidos-api/src/api/sdk.rs`): the engine's own `sdk_iframe.css`
   (which carries its OWN "keep in sync with base.css" token mirror) plus
   `shared-components.css`. A reviewer may flag a new host-chrome token in
   `base.css`'s `html`/`html[data-theme-mode]` blocks (e.g. `--focus-pill-*`) as
@@ -3970,7 +3994,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   host-chrome-token precedent). The js-sdk.md "Theme variables" drift rule applies
   only to tokens added to `sdk_iframe.css`/`shared-components.css` themselves.
   Re-flag only if the token is added to one of those two served files without the
-  doc row. (`styles/global/base.css`, `crates/lucidos-agents-api/src/api/sdk.rs`.)
+  doc row. (`styles/global/base.css`, `crates/lucidos-api/src/api/sdk.rs`.)
 
 - **BOTH bodies carry an explicit `font-size` now, and so do form controls.
   Deleting either one to "let it inherit" is a bug that has shipped three
@@ -4019,7 +4043,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   `styles/__tests__/text-defaults-guard.test.ts`, and the rendered
   `e2e/type-scale-all.spec.ts`. Re-flag if any of the three defaults goes missing,
   or if a `font` shorthand appears on the control rule.
-  (`crates/lucidos-agents-api/src/api/sdk_iframe.css`, `styles/global/base.css`.)
+  (`crates/lucidos-api/src/api/sdk_iframe.css`, `styles/global/base.css`.)
 
 - **`openScaleModal` deliberately does NOT blur the UI-scale trigger button, and
   the trigger uses plain `.settings-option`.** A reviewer (Codex did) may flag
@@ -4049,7 +4073,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   claim (`agent_session/spawn_claim.rs`, ADR 0442): the second actuation finds the
   first run's entry and spawns nothing. Never two live `--resume` subprocesses.
   Re-flag only if the claim is removed or the default flips.
-  (`crates/lucidos-agents-api/src/engine/agent_session/spawn_dispatcher.rs`,
+  (`crates/lucidos-agent-session/src/engine/agent_session/spawn_dispatcher.rs`,
   `crates/lucidos-engine/src/engine/engine_version.rs`.)
 
 - **The Notifications "Unread" tab has no inline `failed`-state error surface —
@@ -4124,8 +4148,8 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   it read as unguarded. (Codex flagged exactly this on 2026-07-29; the *prompt*
   wording was genuinely over-broad and was scoped, but the code was correct.)
   Re-flag only if the cross-workspace early return moves below the guard.
-  (`crates/lucidos-agents-api/src/engine/agentic_loop_special_tool.rs`,
-  `crates/lucidos-agents-api/src/engine/agent_session/run_session/run.rs`.)
+  (`crates/lucidos-agent-loop/src/engine/agentic_loop_special_tool.rs`,
+  `crates/lucidos-agent-session/src/engine/agent_session/run_session/run.rs`.)
 
 - **A blank `client_secret` on an `oauth_client` credential is a deliberate
   choice, not a missing validation.** Reviewers see `prepare_oauth_flow` and
@@ -4204,7 +4228,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   keeps reading `last_run` as "did this work happen"). Re-flag only alongside
   a decision to make manual runs distinguishable, which is a payload addition
   to `TriggerExecuted`, not a change to this handler.
-  (`crates/lucidos-agents-api/src/api/triggers.rs`,
+  (`crates/lucidos-api/src/api/triggers.rs`,
   `crates/lucidos-engine/src/engine/engine_impl/trigger_runs.rs`,
   `docs/plans/2026-08-02-trigger-run-action.md`.)
 
@@ -4220,7 +4244,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   already active, so the cron fire coalesces and comes back as
   `already-running`. Re-flag only with a way to propagate trigger context
   across the HTTP boundary.
-  (`crates/lucidos-agents-api/src/engine/tools/scheduler.rs`,
+  (`crates/lucidos-tools/src/engine/tools/scheduler.rs`,
   `crates/lucidos-engine/src/engine/engine_impl/trigger_runs.rs`.)
 
 - **`upload_staged_assets` still `--clobber`s its artifacts while the previous
@@ -4297,7 +4321,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   the whole local API, not a property of these three routes: re-flag only with
   that decision made, or if an agent path is found that reaches them without a
   token.
-  (`crates/lucidos-agents-api/src/api/threads/actions.rs`, ADR 0052.)
+  (`crates/lucidos-api-threads/src/api/threads/actions.rs`, ADR 0052.)
 
 - **The *plugin catalog cache* clones its rows on the way out, and that is the
   cheap side of the trade.** `merge_with_registry` clones every cached plugin
@@ -4565,7 +4589,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
   Re-flag only if `Superseded` stops implying a live continuing session, or if
   a third answer-less kind appears and needs sorting into the two groups.
-  (`crates/lucidos-engine/src/engine/agent_question.rs`, ADR 0082.)
+  (`crates/lucidos-event-wait/src/engine/agent_question.rs`, ADR 0082.)
 
 - **`lucidos-eval` passes its database URL as a `psql` argument** (2026-08-18).
   Looks like the `DATABASE_URL`-in-argv leak `.claude/rules/rust.md` bans, and
@@ -4622,7 +4646,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   Re-flag if the residual case is raised against `short_thread_id` itself, with
   the spawn and cleanup consumers in scope. A read-side-only guard is the fix
   this entry rejects.
-  (`crates/lucidos-agents-api/src/api/repositories.rs`.)
+  (`crates/lucidos-api/src/api/repositories.rs`.)
 
 - **The classifier pin reaches an arm through the harness's own `boot_engine`
   and not through the gateway's `spawn_engine`.** That is the harness topology,
@@ -4693,7 +4717,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   while the gateway names the new one. Taking the label there would name two
   rows alike, on the Devices page and in the agent context. Re-flag if register
   stops taking the device id from the body.
-  (`crates/lucidos-agents-api/src/api/actor.rs`.)
+  (`crates/lucidos-engine/src/api_shared/actor.rs`.)
 
 - **The three underline affordances are not one class waiting to be extracted,
   and the audience split is why.** `.accent-link`
@@ -4964,7 +4988,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   a compound command needs every segment allowed. Splitting the entry into
   exact `yes` and `no` commands buys nothing. Re-flag only with a Claude Code
   release that matches a prefix across an operator.
-  (`crates/lucidos-agents-api/src/engine/claude_code/mod.rs`.)
+  (`crates/lucidos-agent-claude-code/src/mod.rs`.)
 
 - **A paused provider's reason belongs in `SETTING_CANNOT_APPLY`.** A reviewer
   reads `pings_paused` there as hiding a setting that still applies once the
@@ -5067,7 +5091,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   requires access to the owning workspace's log.
 
   Re-flag if the inventory is missing there or exposes keys or values.
-  (`crates/lucidos-agents-api/src/api/internal.rs`.)
+  (`crates/lucidos-api/src/api/internal.rs`.)
 
 - **A device-id adoption that finishes after its boot deadline is meant to.**
   A reviewer notes that `withDeadline` stops waiting but does not cancel
@@ -5203,3 +5227,11 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
   Re-flag only with a route into `serve_peer_client` that skips that guard.
   (`crates/lucidos-gateway/src/relay.rs`, `relay_trusted_tests.rs`.)
+
+- **The mailbox broker accepts partial IMAP FETCH responses.**
+  async-imap 0.10.4's `Fetch::body` matches a body section without a section
+  selector and ignores its origin field. `BODY[]<0>` therefore works with the
+  broker's bounded `BODY.PEEK[]<0.N>` requests. The fake mailbox returns that
+  origin form in the broker tests. Re-flag with a failing parsed response or
+  a dependency change that narrows the accessor's match.
+  (`core/email/mailbox.rs`, `core/email/mailbox_tests.rs`.)

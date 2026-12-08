@@ -31,6 +31,16 @@
     max-width: 100%;
 }
 
+.compose-destination-row[data-stacked="true"] {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: flex-start;
+}
+
+.compose-destination-row[data-stacked="true"] .compose-destination-picker {
+    max-width: 100%;
+}
+
 .compose-destination-row .compose-destination-picker {
     margin-bottom: 0;
     flex-shrink: 1;
@@ -49,6 +59,10 @@
 
     .compose-destination-row .compose-destination-picker {
         flex: 1 1 auto;
+    }
+
+    .compose-destination-row[data-stacked="true"] .compose-destination-picker {
+        width: 100%;
     }
 
     .compose-destination-row .compose-destination-picker .dropdown-trigger {

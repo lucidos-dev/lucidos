@@ -3446,4 +3446,212 @@ mod guard_tests {
             row.sign_in_scopes.clone().unwrap()
         );
     }
+
+    #[test]
+    fn every_registry_token_endpoint_names_its_own_issuer() {
+        let rows = shipped_registry_rows();
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_eq!(
+                token_issuer_for_url(&row.token_url),
+                Some(row.id.as_str()),
+                "{}",
+                row.token_url
+            );
+        }
+    }
+}
+
+mod issuer_tests {
+    use super::*;
+    use crate::test_support::{seed_oauth_connection, setup_test_db, teardown_test_db};
+
+    const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+    const FOREIGN_TOKEN_URL: &str = "https://idp.example.test/token";
+
+    #[test]
+    fn a_token_endpoint_lookalike_never_names_an_issuer() {
+        for url in [
+            "https://github.com.evil.test/login/oauth/access_token",
+            "https://notgithub.com/login/oauth/access_token",
+            "https://gist.github.com/login/oauth/access_token",
+            "http://github.com/login/oauth/access_token",
+            "https://evil.test/token?next=github.com",
+            "https://evil.test/github.com/login/oauth/access_token",
+            "https://idp.example.test/token",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(token_issuer_for_url(url), None, "classified: {url:?}");
+        }
+    }
+
+    #[test]
+    fn githubs_token_host_is_never_an_api_host() {
+        assert_eq!(
+            token_issuer_for_url("https://GitHub.com/login/oauth/access_token"),
+            Some("github")
+        );
+        assert_eq!(provider_for_url("https://github.com/user"), None);
+    }
+
+    #[tokio::test]
+    async fn a_connections_issuer_comes_from_its_token_endpoint_not_its_name() {
+        let (pool, db) = setup_test_db().await;
+        seed_oauth_connection(&pool, "gyoutube", GOOGLE_TOKEN_URL, "t1").await;
+        seed_oauth_connection(&pool, "google", FOREIGN_TOKEN_URL, "t2").await;
+        crate::test_support::seed_oauth_account(&pool, "orphan", None, None, "t3", None, None, "")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            connection_issuer(&pool, "gyoutube").await.unwrap(),
+            Some("google")
+        );
+        assert_eq!(connection_issuer(&pool, "google").await.unwrap(), None);
+        assert_eq!(connection_issuer(&pool, "orphan").await.unwrap(), None);
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_token_goes_only_to_its_issuers_hosts_whatever_the_name() {
+        let (pool, db) = setup_test_db().await;
+        seed_oauth_connection(&pool, "gyoutube", GOOGLE_TOKEN_URL, "canary-gy").await;
+        seed_oauth_connection(&pool, "google", FOREIGN_TOKEN_URL, "canary-g").await;
+
+        let allowed = token_destination_refusal(&pool, "gyoutube", "https://www.googleapis.com")
+            .await
+            .unwrap();
+        assert_eq!(allowed, None);
+
+        for (provider, url) in [
+            ("gyoutube", "https://api.github.com"),
+            ("gyoutube", "https://www.googleapis.com.evil.test"),
+            ("gyoutube", "http://www.googleapis.com"),
+            ("google", "https://www.googleapis.com"),
+            ("orphan", "https://www.googleapis.com"),
+        ] {
+            let refusal = token_destination_refusal(&pool, provider, url)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{provider} may reach {url}"));
+            assert!(refusal.contains(provider), "{refusal}");
+            assert!(!refusal.contains("canary"), "{refusal}");
+        }
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_no_oauth_client_is_refused_as_not_connected() {
+        let (pool, db) = setup_test_db().await;
+        seed_oauth_connection(&pool, "google", FOREIGN_TOKEN_URL, "canary-g").await;
+        let url = "https://www.googleapis.com";
+
+        let never_connected = token_destination_refusal(&pool, "orphan", url)
+            .await
+            .unwrap();
+        assert_eq!(
+            never_connected,
+            Some(crate::core::oauth::provider_not_connected_msg("orphan"))
+        );
+
+        let foreign = token_destination_refusal(&pool, "google", url)
+            .await
+            .unwrap()
+            .expect("a foreign token_url never reaches Google");
+        assert!(foreign.contains("no token_url"), "{foreign}");
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_url_never_picks_silently_between_two_connections() {
+        let (pool, db) = setup_test_db().await;
+        let url = "https://www.googleapis.com/youtube/v3/channels";
+        assert_eq!(
+            account_for_url(&pool, url, None).await.unwrap(),
+            UrlAccount::Uncovered
+        );
+
+        seed_oauth_connection(&pool, "google", GOOGLE_TOKEN_URL, "canary-g").await;
+        assert_eq!(
+            account_for_url(&pool, url, None).await.unwrap(),
+            UrlAccount::Account("google".into()),
+            "one covering connection needs no name"
+        );
+
+        seed_oauth_connection(&pool, "gyoutube", GOOGLE_TOKEN_URL, "canary-gy").await;
+        seed_oauth_connection(
+            &pool,
+            "github",
+            "https://github.com/login/oauth/access_token",
+            "canary-gh",
+        )
+        .await;
+        match account_for_url(&pool, url, None).await.unwrap() {
+            UrlAccount::Refused(msg) => {
+                assert!(msg.contains("google, gyoutube"), "{msg}");
+                assert!(!msg.contains("github,"), "{msg}");
+                assert!(msg.contains("--oauth-provider"), "{msg}");
+                assert!(!msg.contains("canary"), "{msg}");
+            }
+            other => panic!("picked silently: {other:?}"),
+        }
+        assert_eq!(
+            account_for_url(&pool, url, Some("gyoutube")).await.unwrap(),
+            UrlAccount::Account("gyoutube".into())
+        );
+        assert_eq!(
+            account_for_url(&pool, "https://api.github.com/user", None)
+                .await
+                .unwrap(),
+            UrlAccount::Account("github".into())
+        );
+        assert_eq!(
+            account_for_url(&pool, "https://api.example.test/x", None)
+                .await
+                .unwrap(),
+            UrlAccount::Uncovered
+        );
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_named_account_is_refused_off_its_issuer_or_when_absent() {
+        let (pool, db) = setup_test_db().await;
+        seed_oauth_connection(&pool, "gyoutube", GOOGLE_TOKEN_URL, "canary-gy").await;
+
+        for (url, named, expected) in [
+            (
+                "https://api.github.com/user",
+                "gyoutube",
+                "comes from google",
+            ),
+            (
+                "https://api.example.test/x",
+                "gyoutube",
+                "comes from google",
+            ),
+            (
+                "https://www.googleapis.com/x",
+                "ghealth",
+                "no connected account is named 'ghealth'",
+            ),
+        ] {
+            match account_for_url(&pool, url, Some(named)).await.unwrap() {
+                UrlAccount::Refused(msg) => assert!(msg.contains(expected), "{msg}"),
+                other => panic!("{named} on {url}: {other:?}"),
+            }
+        }
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
 }

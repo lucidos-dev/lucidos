@@ -20,6 +20,7 @@
 //! never observe a mixed shape (some pre-backfill, some post) across the new
 //! event-based path and the legacy field.
 
+use crate::core::{prefs, PreferenceStore};
 use crate::engine::event_bus::{EventBus, HistoricalReplay};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -50,6 +51,15 @@ async fn backfill_with_batch_size(
     event_bus: &EventBus,
     batch_size: i64,
 ) -> Result<usize, sqlx::Error> {
+    if prefs::BACKFILL_IMAGE_DESCRIBED_DONE
+        .try_stored(pool)
+        .await
+        .unwrap_or(None)
+        .is_some()
+    {
+        return Ok(0);
+    }
+
     let mut total_inserted = 0usize;
     // INVARIANT: Keyset cursor over the monotonic `events.sequence` column. Skipped rows
     // (empty description, NULL thread_id, no surviving hashes) never gain an
@@ -131,7 +141,7 @@ async fn backfill_with_batch_size(
                     .replay_historical_event(HistoricalReplay {
                         event_id,
                         aggregate: "thread",
-                        aggregate_id: &thread_id.to_string(),
+                        aggregate_id: Some(&thread_id.to_string()),
                         event_type: "ImageDescribed",
                         payload: &event_payload,
                         thread_id: Some(thread_id),
@@ -150,6 +160,13 @@ async fn backfill_with_batch_size(
             "[ImageDescribedBackfill] backfilled {} ImageDescribed event(s) from legacy MessageReceived.image_description rows",
             total_inserted
         );
+    } else {
+        // INVARIANT: Record the done-marker only after a complete pass that
+        // inserted zero rows. No current code path writes
+        // `MessageReceived.image_description`, so once a full scan finds
+        // nothing left to backfill, subsequent boots skip the scan.
+        let _ = PreferenceStore::set_silent(pool, prefs::BACKFILL_IMAGE_DESCRIBED_DONE.key(), "1")
+            .await;
     }
     Ok(total_inserted)
 }
@@ -550,5 +567,102 @@ mod tests {
         assert_eq!(id1, id2);
         let other = derive_backfill_id(source, "xyz");
         assert_ne!(id1, other, "different hashes must produce different ids");
+    }
+
+    #[tokio::test]
+    async fn done_marker_set_after_zero_row_pass_and_skips_subsequent_scan() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+
+        let first = backfill_image_described_from_legacy_payload(&pool, &bus)
+            .await
+            .unwrap();
+        assert_eq!(first, 0);
+        assert!(
+            prefs::BACKFILL_IMAGE_DESCRIBED_DONE
+                .try_stored(&pool)
+                .await
+                .unwrap()
+                .is_some(),
+            "marker must be set after a complete zero-row pass"
+        );
+
+        // Insert a synthetic legacy row after the marker is set to prove the
+        // second boot short-circuits before scanning `events`.
+        let source = Uuid::new_v4();
+        let thread = Uuid::new_v4();
+        insert_message_received(
+            &pool,
+            source,
+            thread,
+            json!({
+                "text": "late legacy",
+                "user_image_hashes": ["hash-late"],
+                "image_description": "Should be skipped because marker is set"
+            }),
+        )
+        .await
+        .unwrap();
+
+        let second = backfill_image_described_from_legacy_payload(&pool, &bus)
+            .await
+            .unwrap();
+        assert_eq!(
+            second, 0,
+            "second boot must skip scan once done-marker is set"
+        );
+        assert_eq!(count_image_described(&pool, source).await, 0);
+
+        drop(pool);
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn done_marker_left_unset_when_pass_backfilled_rows() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let source = Uuid::new_v4();
+        let thread = Uuid::new_v4();
+        insert_message_received(
+            &pool,
+            source,
+            thread,
+            json!({
+                "text": "legacy",
+                "user_image_hashes": ["hash-1"],
+                "image_description": "A red car"
+            }),
+        )
+        .await
+        .unwrap();
+
+        let first = backfill_image_described_from_legacy_payload(&pool, &bus)
+            .await
+            .unwrap();
+        assert_eq!(first, 1);
+        assert!(
+            prefs::BACKFILL_IMAGE_DESCRIBED_DONE
+                .try_stored(&pool)
+                .await
+                .unwrap()
+                .is_none(),
+            "marker must stay unset after a pass that inserted rows"
+        );
+
+        let second = backfill_image_described_from_legacy_payload(&pool, &bus)
+            .await
+            .unwrap();
+        assert_eq!(second, 0);
+        assert!(
+            prefs::BACKFILL_IMAGE_DESCRIBED_DONE
+                .try_stored(&pool)
+                .await
+                .unwrap()
+                .is_some(),
+            "marker must be set after the follow-up zero-row verification pass"
+        );
+
+        drop(pool);
+        teardown_test_db(&db_name).await;
     }
 }

@@ -19,10 +19,11 @@ use crate::error::ApiError;
 use crate::gateway_protocol::{
     AuthenticatedGateway, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL, OPERATIONS_PROTOCOL,
 };
+use crate::registry::Workspace;
 use crate::remote_gateways::RemoteGateway;
 use crate::server::GatewayState;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = lucidos_gateway_stamp::workspace_operation::ENGINE_HOP_TIMEOUT;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 enum RoutingAuthority {
@@ -85,7 +86,7 @@ pub(crate) fn remote_start_denied(
     let label = pairing.map_or("this pairing", |p| p.label.as_str());
     ApiError::forbidden(format!(
         "Gateway {} does not let agents on \"{label}\" start threads. \
-         Its owner can change that under Settings → Access → Pair a gateway.",
+         Its owner can change Thread starts under Settings → Access → Paired gateways.",
         state.gateway_id()
     ))
 }
@@ -93,7 +94,9 @@ pub(crate) fn remote_start_denied(
 pub(crate) fn router() -> Router<GatewayState> {
     Router::new()
         .route("/", post(forward))
-        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(DefaultBodyLimit::max(
+            lucidos_gateway_stamp::workspace_operation::MAX_OPERATION_BODY_BYTES,
+        ))
         .layer(axum::middleware::map_response(
             |mut response: Response| async move {
                 response.headers_mut().insert(
@@ -485,6 +488,15 @@ async fn dispatch(
         .to
         .clone()
         .ok_or_else(|| ApiError::bad_request("Select a target workspace."))?;
+    let kind = envelope.request.operation.kind();
+    if kind == OperationKind::Act
+        && (!matches!(authority, RoutingAuthority::Local) || target.contains('@'))
+    {
+        return Err(ApiError::forbidden(
+            "An owning agent acts only in a workspace on its own gateway. \
+             A pairing never carries an act.",
+        ));
+    }
     if let Some((workspace, name)) = target.split_once('@') {
         if !may_route {
             return Err(ApiError::forbidden(
@@ -508,6 +520,9 @@ async fn dispatch(
         return send_peer(state, remote, envelope, authority).await;
     }
     let workspace = state.workspace_call_target_record(&target).ok_or_else(|| ApiError::not_found("This gateway does not serve that workspace. Select workspace@remote for an outgoing pairing."))?;
+    if kind == OperationKind::Act {
+        admit_owning_agent(&workspace, &envelope.caller_workspace)?;
+    }
     let workspace_dir = workspace.resolve_dir(state.app_data());
     let id = workspace.id;
     let key = state
@@ -520,7 +535,6 @@ async fn dispatch(
     let digest = envelope.digest().map_err(ApiError::bad_request)?;
     let stamp = key.sign_now(Claim::WorkspaceOperation(envelope.claim(&digest)));
     let start = authority.recheck(state)?;
-    let kind = envelope.request.operation.kind();
     let mut request = Request::post(format!("/api/v1{}", receive_route(kind)))
         .header(header::CONTENT_TYPE, "application/json");
     // The engine's HTTP guard compares against its directory basename.
@@ -578,12 +592,35 @@ async fn dispatch(
                  retry. Nothing was started.",
                 state.gateway_id()
             ),
-            OperationKind::Read => {
+            OperationKind::Read | OperationKind::Act => {
                 "Upgrade the target workspace's engine to use routed workspace operations.".into()
             }
         }));
     }
     Ok(response.map(Body::new))
+}
+
+/// The registry is the proof of ownership: an owning agent acts only in a
+/// machine-made workspace whose `created_by` names the caller's workspace.
+pub(crate) fn admit_owning_agent(
+    target: &Workspace,
+    caller_workspace: &str,
+) -> Result<(), ApiError> {
+    let created_by_caller = target
+        .cleanup
+        .created_by
+        .as_ref()
+        .is_some_and(|creator| creator.workspace_id == caller_workspace);
+    if target.cleanup.origin.is_machine_made() && created_by_caller && target.id != caller_workspace
+    {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(format!(
+        "Workspace `{}` was not created by workspace `{caller_workspace}`, so an agent there \
+         is not its owning agent. Ask the owner with `lucidos ask-permission` instead.",
+        target.id
+    ))
+    .with_reason(lucidos_gateway_stamp::workspace_operation::NOT_OWNING_AGENT))
 }
 
 async fn send_peer(

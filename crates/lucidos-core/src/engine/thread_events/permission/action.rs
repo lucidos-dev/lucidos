@@ -53,6 +53,9 @@ pub enum Action {
     /// pairing's remote start setting is Ask. The engine raises it, so no
     /// agent proposes it.
     StartRemoteThread,
+    /// INVARIANT: Letting an app read one OAuth provider's access token (ADR 0698).
+    /// Its card records a raw credential grant, never a permission row.
+    UseRawCredential,
     CreateTopThread,
     DetachChild,
     /// INVARIANT: Retired: a handoff starts a *successor session* in its own thread, an act
@@ -110,6 +113,7 @@ impl Action {
             Self::GrantTriggerPrograms => "grant programs to the trigger",
             Self::GrantTriggerFolders => "grant folders to the trigger",
             Self::StartRemoteThread => "start a thread from a paired gateway on",
+            Self::UseRawCredential => "read a credential's plain value on",
         }
     }
 
@@ -161,6 +165,7 @@ impl Action {
             Self::GrantTriggerPrograms => "granting programs to a trigger",
             Self::GrantTriggerFolders => "granting folders to a trigger",
             Self::StartRemoteThread => "starting a thread from a paired gateway",
+            Self::UseRawCredential => "reading a credential's plain value",
         }
     }
 
@@ -181,6 +186,7 @@ impl Action {
                 | Self::DisarmEventHook
                 | Self::RemoveEventHook
                 | Self::StartRemoteThread
+                | Self::UseRawCredential
         ) && !self.is_engine_step()
     }
 
@@ -197,6 +203,7 @@ impl Action {
                 | Self::GrantTriggerPrograms
                 | Self::GrantTriggerFolders
                 | Self::StartRemoteThread
+                | Self::UseRawCredential
         )
     }
 

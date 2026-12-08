@@ -11,6 +11,7 @@ use sha2::Sha256;
 
 pub mod frontend_preview;
 pub mod remote_start;
+pub mod restart_span;
 pub mod row_stream;
 pub mod workspace_client;
 pub mod workspace_operation;

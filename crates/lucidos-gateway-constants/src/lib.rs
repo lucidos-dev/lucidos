@@ -105,6 +105,15 @@ pub fn workspace_database_name(
     Ok(format!("{WORKSPACE_DATABASE_PREFIX}{id}"))
 }
 
+/// The gateway hands each spawned engine its workspace's registered origin here.
+pub const WORKSPACE_ORIGIN_ENV: &str = "LUCIDOS_WORKSPACE_ORIGIN";
+
+/// INVARIANT: The one list of origins a machine made rather than a person. The
+/// gateway's cleanup and the engine's agent role and lander rules all read it.
+pub fn is_machine_made_workspace_origin(origin: &str) -> bool {
+    matches!(origin, "agent" | "demo" | "eval" | "e2e")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

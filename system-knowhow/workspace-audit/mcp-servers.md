@@ -1,7 +1,7 @@
 ---
 name: Workspace audit: MCP servers
 description: The MCP servers audit section. Registered servers whose launch line the user never approved, or whose start command the command guard's static check does not call safe.
-sources: ["system-knowhow/running-python.md", "system-knowhow/running-python/*.md", "crates/lucidos-agents-api/src/engine/tools/mcp.rs", "crates/lucidos-core/src/core/mcp_servers.rs", "crates/lucidos-engine/src/engine/command_permission.rs"]
+sources: ["system-knowhow/running-python.md", "system-knowhow/running-python/*.md", "crates/lucidos-tools/src/engine/tools/mcp.rs", "crates/lucidos-core/src/core/mcp_servers.rs", "crates/lucidos-guard/src/engine/command_permission.rs"]
 ---
 
 # Workspace audit section: mcp-servers
@@ -19,6 +19,7 @@ Command permission decisions carry a trace of their deciding layer and evidence.
 The trace does not change this audit: inspect the registered launch line.
 For a trigger, check the launch command against its effective program grants. Category records confer no authority. Folder grants cover sandboxed trigger writes. MCP tool access and launch approval have separate checks.
 A launch permission card waits while its thread shows another card, so a missing card is not a missing check.
+The guard does not infer Bash tool launch evidence from a rendered MCP launch line.
 
 ## Scan
 
@@ -36,12 +37,16 @@ a value. A server whose line reads `Launch: unknown` could not be checked.
 
 ## Checks
 
+- **Changed credential mappings.** Check mapped environment variables against `system-knowhow/running-python/pick-the-right-tool.md` § The command guard.
+  A launch approval covers its credential mapping; flag claims that a script raw credential grant replaces it as **stale**.
+
 - **Standing denies mistaken for MCP tool rules.** They apply to command
   tools. Flag recipes using them to revoke an MCP tool grant as **broken**.
 
 Secret-read classification follows the executing sandbox policy; see
-`system-knowhow/agent-sandbox.md`. A launch approval cannot grant access to
-hidden private storage. Keep launch approval distinct from that boundary.
+`system-knowhow/agent-sandbox.md`. For a legacy workspace, check the exact
+reopened path, not its containing gateway directory. A launch approval cannot
+grant access to hidden private storage.
 
 Artifact attribution in `system-knowhow/running-python.md` describes writes after execution.
 It grants no MCP launch permission and changes none of the launch checks below.

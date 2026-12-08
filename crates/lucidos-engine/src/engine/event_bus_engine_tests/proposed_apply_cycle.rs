@@ -614,7 +614,7 @@ async fn propose_time_reconcile_keeps_single_pending_and_proposed_flag() {
 
 #[test]
 fn propose_change_reconciles_stale_branches_before_change_proposed_emit() {
-    let src = include_str!("../change_ops/propose.rs");
+    let src = include_str!("../../../../lucidos-landing/src/engine/change_ops/propose.rs");
     let discard_pos = src
         .find("discard_open_changes_for_thread_except")
         .expect("propose_change must reconcile stale other-branch pending changes");
@@ -631,7 +631,7 @@ fn propose_change_reconciles_stale_branches_before_change_proposed_emit() {
 
 #[test]
 fn apply_time_reconcile_lives_in_apply_change_gated_not_in_handler_or_emitter() {
-    let apply = include_str!("../change_ops/apply.rs");
+    let apply = include_str!("../../../../lucidos-landing/src/engine/change_ops/apply.rs");
     assert!(
         apply.contains("discard_orphaned_pending_siblings"),
         "apply_change must reconcile orphaned sibling pending changes on a successful apply"
@@ -642,17 +642,17 @@ fn apply_time_reconcile_lives_in_apply_change_gated_not_in_handler_or_emitter() 
          Noop/Hardening/Conflict discards newer sibling work (data loss)"
     );
     let apply_now =
-        include_str!("../../../../lucidos-agents-api/src/engine/agent_session/apply_now.rs");
+        include_str!("../../../../lucidos-agent-session/src/engine/agent_session/apply_now.rs");
     assert!(
         apply_now.contains("discard_orphaned_pending_siblings"),
         "apply_now_success (live in-place merge) must reconcile orphaned siblings — it bypasses apply_change"
     );
-    let http = include_str!("../../../../lucidos-agents-api/src/api/changes.rs");
+    let http = include_str!("../../../../lucidos-api-threads/src/api/changes.rs");
     assert!(
         !http.contains("discard_orphaned_pending_siblings"),
         "the HTTP apply_change handler must NOT reconcile directly — apply_change does it, gated on Applied"
     );
-    let emitters = include_str!("../change_ops_emitters.rs");
+    let emitters = include_str!("../../../../lucidos-landing/src/engine/change_ops_emitters.rs");
     assert!(
         !emitters.contains("discard_orphaned_pending_siblings"),
         "emit_change_applied must NOT reconcile siblings — it is shared with the external-repo \
@@ -662,7 +662,7 @@ fn apply_time_reconcile_lives_in_apply_change_gated_not_in_handler_or_emitter() 
 
 #[test]
 fn apply_time_dev_refresh_lives_only_on_the_shared_change_applied_emit() {
-    let emitters = include_str!("../change_ops_emitters.rs");
+    let emitters = include_str!("../../../../lucidos-landing/src/engine/change_ops_emitters.rs");
     assert!(
         emitters.contains("post_apply_dev_refresh"),
         "emit_change_applied must drive the post-apply dev refresh — it is the one emit \
@@ -671,21 +671,21 @@ fn apply_time_dev_refresh_lives_only_on_the_shared_change_applied_emit() {
     for (label, src) in [
         (
             "change_ops/apply.rs",
-            include_str!("../change_ops/apply.rs"),
+            include_str!("../../../../lucidos-landing/src/engine/change_ops/apply.rs"),
         ),
         (
             "agent_session/apply_now.rs",
-            include_str!("../../../../lucidos-agents-api/src/engine/agent_session/apply_now.rs"),
+            include_str!("../../../../lucidos-agent-session/src/engine/agent_session/apply_now.rs"),
         ),
         (
             "agent_session/run_session/completion.rs",
             include_str!(
-                "../../../../lucidos-agents-api/src/engine/agent_session/run_session/completion.rs"
+                "../../../../lucidos-agent-session/src/engine/agent_session/run_session/completion.rs"
             ),
         ),
         (
             "api/changes.rs",
-            include_str!("../../../../lucidos-agents-api/src/api/changes.rs"),
+            include_str!("../../../../lucidos-api-threads/src/api/changes.rs"),
         ),
     ] {
         assert!(
@@ -700,7 +700,7 @@ fn apply_time_dev_refresh_lives_only_on_the_shared_change_applied_emit() {
 
 #[test]
 fn post_apply_refresh_runs_only_for_the_accepted_change_applied() {
-    let emitters = include_str!("../change_ops_emitters.rs");
+    let emitters = include_str!("../../../../lucidos-landing/src/engine/change_ops_emitters.rs");
     let emit_pos = emitters
         .find("ThreadEvent::ChangeApplied {")
         .expect("emit_change_applied must emit ChangeApplied");
@@ -724,7 +724,7 @@ fn post_apply_refresh_runs_only_for_the_accepted_change_applied() {
 
 #[test]
 fn every_apply_clears_the_branch_gate_markers_from_the_shared_emit() {
-    let emitters = include_str!("../change_ops_emitters.rs");
+    let emitters = include_str!("../../../../lucidos-landing/src/engine/change_ops_emitters.rs");
     let emit_pos = emitters
         .find("ThreadEvent::ChangeApplied {")
         .expect("emit_change_applied must emit ChangeApplied");
@@ -745,11 +745,11 @@ fn every_apply_clears_the_branch_gate_markers_from_the_shared_emit() {
     for (label, src) in [
         (
             "change_ops/apply.rs",
-            include_str!("../change_ops/apply.rs"),
+            include_str!("../../../../lucidos-landing/src/engine/change_ops/apply.rs"),
         ),
         (
             "agent_session/apply_now.rs",
-            include_str!("../../../../lucidos-agents-api/src/engine/agent_session/apply_now.rs"),
+            include_str!("../../../../lucidos-agent-session/src/engine/agent_session/apply_now.rs"),
         ),
     ] {
         assert!(
@@ -761,7 +761,7 @@ fn every_apply_clears_the_branch_gate_markers_from_the_shared_emit() {
 
 #[test]
 fn discard_change_notifies_apply_all_driver_so_batch_advances() {
-    let discard = include_str!("../change_ops/discard.rs");
+    let discard = include_str!("../../../../lucidos-landing/src/engine/change_ops/discard.rs");
     assert!(
         discard.contains("notify_apply_all") && discard.contains("WITHDRAWN_MEMBER_REASON"),
         "discard_change must notify the Apply-All driver (Failed / WITHDRAWN_MEMBER_REASON) so a \

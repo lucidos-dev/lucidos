@@ -28,6 +28,7 @@ const aliases = {
   '@lucidos/link-press-guard': 'linkPressGuard.ts',
   '@lucidos/one-sound': 'oneSound.ts',
   '@lucidos/pull-to-refresh': 'pullToRefresh.ts',
+  '@lucidos/spinner-sync': 'spinnerSync.ts',
   '@lucidos/text-entry': 'textEntry.ts',
   '@lucidos/tooltip': 'tooltip.ts',
 } as const;

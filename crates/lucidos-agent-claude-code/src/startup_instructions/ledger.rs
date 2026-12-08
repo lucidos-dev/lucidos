@@ -149,7 +149,7 @@ impl StartupCheck {
     ) -> Self {
         let transcript_dir = config_dir
             .join("projects")
-            .join(transcript_dir_name(expected.cwd()));
+            .join(lucidos_home::claude_transcript::project_key(expected.cwd()));
         Self {
             workspace: workspace.to_path_buf(),
             key,
@@ -202,13 +202,6 @@ impl StartupCheck {
     }
 }
 
-fn transcript_dir_name(cwd: &Path) -> String {
-    cwd.to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
-
 fn last_recorded_instructions(path: &Path) -> std::io::Result<Option<Vec<RecordedFile>>> {
     let file = std::fs::File::open(path)?;
     let mut last = None;
@@ -249,57 +242,46 @@ type VersionKey = (PathBuf, Option<SystemTime>);
 
 static VERSIONS: Mutex<Option<HashMap<VersionKey, Option<String>>>> = Mutex::new(None);
 
-pub(crate) fn claude_version(binary: &OsStr) -> Option<String> {
+fn version_key(binary: &OsStr) -> Option<VersionKey> {
     let path = crate::runtime::spawn_env::find_on_path(binary, std::env::var_os("PATH").as_deref())
         .or_else(|| Path::new(binary).is_file().then(|| PathBuf::from(binary)))?;
     let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    let key = (path.clone(), modified);
-    let cached = VERSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|cache| cache.get(&key).cloned());
-    if let Some(version) = cached {
-        return version;
-    }
-    // INVARIANT: The probe runs unlocked, so a slow binary never stalls other spawns. Two
-    // first spawns may both probe, and the answers agree.
-    let version = probe_version(&path);
+    Some((path, modified))
+}
+
+fn cached_version(key: &VersionKey) -> Option<Option<String>> {
     VERSIONS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .and_then(|cache| cache.get(key).cloned())
+}
+
+pub(crate) fn claude_version(binary: &OsStr) -> Option<String> {
+    cached_version(&version_key(binary)?)?
+}
+
+pub(crate) async fn probe_claude_version(
+    binary: &OsStr,
+    sandbox: &crate::runtime::agent_sandbox::Sandbox,
+) -> Option<String> {
+    let key = version_key(binary)?;
+    if let Some(version) = cached_version(&key) {
+        return version;
+    }
+    // Keep the ledger's historical banner key so existing decisions remain usable.
+    let version = crate::runtime::probe_agent_version_in(
+        "Claude Code",
+        &key.0,
+        VERSION_PROBE_TIMEOUT,
+        sandbox,
+    )
+    .await
+    .map(|version| format!("{version} (Claude Code)"));
+    VERSIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
         .get_or_insert_with(HashMap::new)
         .insert(key, version.clone());
     version
-}
-
-fn probe_version(binary: &Path) -> Option<String> {
-    let mut child = std::process::Command::new(binary)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + VERSION_PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait().ok()? {
-            Some(status) => break status,
-            None if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                crate::log_legacy!(
-                    "[StartupInstructions] {} --version did not answer in {}s",
-                    binary.display(),
-                    VERSION_PROBE_TIMEOUT.as_secs()
-                );
-                return None;
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    let mut out = String::new();
-    std::io::Read::read_to_string(&mut child.stdout?, &mut out).ok()?;
-    let version = out.trim().to_string();
-    (status.success() && !version.is_empty()).then_some(version)
 }

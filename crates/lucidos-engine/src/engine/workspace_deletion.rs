@@ -3,7 +3,7 @@ use super::permission::batch::BatchItemOutcome;
 use super::workspace_classification::MISSING_GATEWAY;
 use crate::core::base_path::{gateway_port, workspace_id};
 
-pub(super) async fn delete(workspaces: &[String], raiser: uuid::Uuid) -> BatchItemOutcome {
+pub async fn delete(workspaces: &[String], raiser: uuid::Uuid) -> BatchItemOutcome {
     let (Some(port), Some(own)) = (gateway_port(), workspace_id()) else {
         return BatchItemOutcome::Skipped {
             reason: MISSING_GATEWAY.into(),

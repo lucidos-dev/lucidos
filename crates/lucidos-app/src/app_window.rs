@@ -534,6 +534,33 @@ pub(crate) fn restore_extra_windows(app: &tauri::AppHandle, windows: &[desktop::
     }
 }
 
+fn main_url_may_be_dismissed(url: &str) -> bool {
+    window_target::window_workspace(url).is_none()
+}
+
+/// Hide and dismiss `main` when the session restored only labelled extra
+/// windows, so `main` does not linger on the gateway picker. Returns `false`
+/// if no other app window is visible or if `main` has already navigated to a
+/// workspace, leaving `main` visible.
+pub(crate) fn dismiss_unwanted_main(app: &tauri::AppHandle) -> bool {
+    if visible_app_windows(app, Some(MAIN_WINDOW_LABEL)) == 0 {
+        return false;
+    }
+    if app
+        .get_webview(MAIN_WINDOW_LABEL)
+        .and_then(|w| w.url().ok())
+        .is_some_and(|url| !main_url_may_be_dismissed(url.as_str()))
+    {
+        return false;
+    }
+    crate::cancel_startup_show();
+    if let Some(window) = app.get_window(MAIN_WINDOW_LABEL) {
+        hide_app_window(&window);
+    }
+    window_screen::note_dismissed(MAIN_WINDOW_LABEL);
+    true
+}
+
 pub(crate) fn hide_all_windows(app: &tauri::AppHandle) {
     for (label, window) in app.windows() {
         if window.hide().is_ok() {
@@ -667,6 +694,10 @@ pub(crate) fn reopen_client(app: &tauri::AppHandle) {
         }
     }
     restore_extra_windows(app, &plan.build);
+    if plan.dismiss_main && !dismiss_unwanted_main(app) {
+        front_window(app, MAIN_WINDOW_LABEL);
+        return;
+    }
     match &plan.front {
         Some(label) => front_window(app, label),
         None if !plan.build.is_empty() => activation::activate_app_frontmost(),
@@ -1004,5 +1035,15 @@ mod tests {
         assert!(fullscreen_changed(&mut reported, "main", true));
         assert!(fullscreen_changed(&mut reported, "window-1", true));
         assert!(!fullscreen_changed(&mut reported, "main", true));
+    }
+
+    #[test]
+    fn main_url_may_be_dismissed_spares_workspace_urls() {
+        assert!(main_url_may_be_dismissed("tauri://localhost/"));
+        assert!(main_url_may_be_dismissed("https://127.0.0.1:8787/~/?pick"));
+        assert!(!main_url_may_be_dismissed("https://127.0.0.1:8787/dev/"));
+        assert!(!main_url_may_be_dismissed(
+            "https://127.0.0.1:8787/dev/t/abc"
+        ));
     }
 }

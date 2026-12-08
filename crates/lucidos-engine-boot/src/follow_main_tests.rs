@@ -1,6 +1,6 @@
 use super::{follow_round, wait_for_next_round, Follower};
+use lucidos_core::engine::git_ops::{FollowOutcome, LandingOrder};
 use lucidos_engine::engine::follow_main::{async_trait, FollowHost};
-use lucidos_engine::engine::git_ops::{FollowOutcome, LandingOrder};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

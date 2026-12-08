@@ -181,7 +181,7 @@ pub async fn post_permission_prompt(
 /// INVARIANT: Whether a persisted event of this type can close the thread's open card,
 /// so a queued card may now post. A `UserQuestionQueued` counts too: the
 /// card it queued behind may have closed before this consumer saw it.
-pub(crate) fn may_close_a_card(event: &ThreadEvent) -> bool {
+pub fn may_close_a_card(event: &ThreadEvent) -> bool {
     let event_type = event.event_type();
     matches!(
         event_type,
@@ -241,7 +241,3 @@ async fn watch(engine: &Arc<LucidosEngine>, rx: broadcast::Receiver<EmittedEvent
         }
     }
 }
-
-#[cfg(test)]
-#[path = "card_queue_tests.rs"]
-mod tests;

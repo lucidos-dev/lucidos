@@ -145,21 +145,23 @@ Fixes, in order of preference:
 1. **Inline the env var on the same line as the command**: `GWS_CONFIG_DIR=/Users/me/.config/gws-work gws calendar list`. For `cd`, chain in one call: `cd /some/dir && ./run.sh`.
 2. **Same value across all calls in the workspace?** Define an **environment variable** (next section), so every subprocess inherits it.
 
-Exception: the engine sets `LUCIDOS_WORKSPACE` and `LUCIDOS_DATABASE_URL` in every subprocess, so each fresh call has them. Credentials are set per call, by name (next section).
+Exception: the engine sets `LUCIDOS_WORKSPACE` and `LUCIDOS_DATABASE_URL` in every subprocess, so each fresh call has them. Credentials never ride along: reach them through the proxy (next section).
 
-## Credentials in subprocesses: name what you use
+## Credentials in subprocesses: the proxy
 
-`run_bash`, `run_bash_background`, `run_python`, `run_python_background` and scheduled scripts get a credential's variable **only when their own text names it**. That is a *secret mention*: the variable as a whole word, in the command or code, or in a workspace `.py` / `.sh` file the command runs.
+`run_bash`, `run_bash_background`, `run_python`, `run_python_background` and scheduled scripts reach a stored credential **through the engine proxy**. The proxy adds the auth on the way out, so the value never enters the subprocess, its output or the transcript (ADR 0698).
 
-- **A script that reads `os.environ["CRED_GITHUB"]` works as is.** `python data/triggers/watch/fetch.py` gets what `fetch.py` names, with no edit to the command. The `.py` / `.sh` files beside it count too, so a `run.sh` calling `python3 fetch.py` works. A module imported from another directory does not: name its variables in the header comment below.
-- **One mention sets the whole credential.** Naming `CRED_MAIL_USERNAME` also sets `CRED_MAIL_PASSWORD`.
-- **A custom alias needs naming too.** A tool that reads `GITHUB_TOKEN` by itself, like `gh`, gets it from `gh pr list  # GITHUB_TOKEN`.
-- **A name built at run time** needs a header comment: `# lucidos-credentials: CRED_A CRED_B`, or `//` in JavaScript. Its names inject like any other mention.
-- **`OAUTH_<PROVIDER>_ACCESS_TOKEN`** follows the same rule. Only a named account is refreshed.
-- **To see the names**, run `lucidos credentials list`. `env | grep CRED_` finds nothing, because a bare `CRED_` names no credential. The result carries a note listing the names instead.
-- **An unknown name still runs.** When the text looks it up, the result carries the same note, with names only, never values. A lookup is a header comment, `$CRED_X`, `process.env.CRED_X`, `printenv CRED_X`, or `"CRED_X"` in quotes. A header comment counts only when the line starts with it. A name in prose, a header quoted in prose, or a prefix that builds a name (`CRED_<NAME>`, `f"OAUTH_{p}"`) gets no note. A scheduled script's note goes to the engine log, not to its notification.
+- **From a shell:** `lucidos proxy <name> <path>` for an `apis.json` entry, or `lucidos proxy --url <https-url>` for any URL a credential's scope covers. OAuth accounts work the same way.
+- **From code:** `requests.get(os.environ["LUCIDOS_PROXY_URL"] + "/<name>/<path>")` for an `apis.json` entry. No key in the code. A standalone dev engine sets no `LUCIDOS_PROXY_URL`, so use `lucidos proxy` there.
+- **To see each route**, run `lucidos credentials list`. It shows every credential and OAuth account with its proxy route.
 
-Every subprocess output is masked: an injected value, a token in the engine's own environment, and well-known token shapes such as `ghp_…` come back as `[REDACTED]`. Output read back later, through `bash_output`, `events(action="query")` or `lucidos events query`, is masked again against the credentials stored now. A token in the shell that started the engine never reaches a chat tool's environment. To use one there, store it as a credential.
+General scripts and chat commands never receive stored `CRED_*`, `OAUTH_*` or custom credential aliases. There is no file or command-once grant.
+Reserved `CRED_*` and `OAUTH_*` lookups fail with broker guidance. Legacy aliases receive no injected value; ordinary code may still use those words.
+Other protocols need an engine broker; a header comment cannot enable raw access.
+
+App/provider token permission cards and approved engine proxy handshakes are separate boundaries. Neither permits general script injection.
+
+Every subprocess output is masked: a stored value, a token in the engine's own environment, and well-known token shapes such as `ghp_…` come back as `[REDACTED]`. Output read back later, through `bash_output`, `events(action="query")` or `lucidos events query`, is masked again against the credentials stored now. A token in the shell that started the engine never reaches a chat tool's environment. To use one there, store it as a credential.
 
 ## Listing this machine's workspaces
 
@@ -199,8 +201,8 @@ conn = psycopg.connect(os.environ["LUCIDOS_DATABASE_URL"])
   | Any other table | Its own `lucidos` command or API route | that route's event |
 
   `summary_tree_nodes` and `summary_tree_scopes` have no command. The engine rebuilds both from events, so an edit never lasted.
-- **A machine-made workspace is the exception.** A workspace an agent, a demo, an eval or an e2e run created may write most tables inside `BEGIN READ WRITE; …; COMMIT;`. Secret-bearing tables, `_sqlx_migrations`, `backup_recipient`, `diagnostic_bundles`, `email_accounts` and `snapshot_restore_boundary` stay read-only there too. The gateway's registered origin decides this at boot, and an absent or unknown origin writes nothing. Such a write still emits no event.
-- **It cannot read stored secrets.** It signs in as an agent role with no access to secret columns, such as `credentials.auth_value` or OAuth tokens. A query naming one fails with `permission denied`. Reach a secret through its `CRED_*` variable or the proxy instead. Every other column reads as usual. How secrets are stored: `system-knowhow/stored-secrets`.
+- **A machine-made workspace is the exception.** A workspace an agent, a demo, an eval or an e2e run created may write most tables inside `BEGIN READ WRITE; …; COMMIT;`. Secret-bearing tables, `_sqlx_migrations`, `backup_recipient`, `diagnostic_bundles`, `email_accounts` and `snapshot_restore_boundary` stay read-only there too. The gateway's registered origin decides this at boot, and an absent or unknown origin writes nothing. Such a write still emits no event. The creating workspace's agents run SQL there with the same rights, through `lucidos db query` and `lucidos db exec` (`system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created).
+- **It cannot read stored secrets.** It signs in as an agent role with no access to secret columns, such as `credentials.auth_value` or OAuth tokens. A query naming one fails with `permission denied`. Reach a secret through the proxy instead. Every other column reads as usual. How secrets are stored: `system-knowhow/stored-secrets`.
 - **Never put the URL or a password on the command line.** The command is recorded in the tool call. Naming the variable keeps the password out, and tool output masks the URL's value.
 - **Bare `psql` reaches nothing.** The engine sets no `PGHOST` / `PGUSER` / `PGDATABASE` defaults and passes on no `DATABASE_URL` of its own. So an unset variable, as in `psql "$STAGING_URL"`, fails instead of landing on the workspace database.
 - **A project's own database is yours to configure.** Set its `DATABASE_URL` or `PG*` names as environment variables (next section); the engine no longer reserves them.

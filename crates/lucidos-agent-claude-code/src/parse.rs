@@ -2,7 +2,7 @@ use crate::claude_code::{BILLING_INITIALIZE_REQUEST_ID, BILLING_STATUS_REQUEST_I
 use crate::engine::ApiUsage;
 use crate::log_legacy;
 use crate::runtime::agent_runtime::AgentEvent;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// INVARIANT: The little parse state that spans lines of ONE Claude Code stdout stream.
 /// The driver task owns an instance per spawned process and passes it to every
@@ -24,10 +24,18 @@ pub struct CcStreamState {
     pending_promotion: bool,
     streaming_model: Option<String>,
     open_call: Option<OpenCall>,
-    /// INVARIANT: A sub-agent call's `Usage`, by message id, claimed on a frame that drew
-    /// nothing (a `thinking` block). It is released after the same message's
-    /// next frame, so the capture follows the step it belongs to.
-    held_sub_agent_usage: Vec<(String, AgentEvent)>,
+    /// INVARIANT: Sub-agent API calls stay buffered by `message.id` until
+    /// `task_notification` or stdout EOF. Stdout sub-agent `assistant` frames
+    /// carry early placeholder `output_tokens` and receive no `message_delta`.
+    /// Buffering lets later frames and the `task_notification` transcript
+    /// upgrade each observed call before emitting `AgentEvent::Usage` once.
+    pending_sub_agent_calls: Vec<PendingSubAgentCall>,
+    /// INVARIANT: Completed sub-agent call batches waiting for off-thread
+    /// `output_file` transcript reads before emitting `AgentEvent::Usage`.
+    pending_transcript_flushes: Vec<PendingTranscriptFlush>,
+    /// INVARIANT: Sub-agent `message.id`s already emitted in this process.
+    /// Prevents a duplicate `assistant` frame or replay from emitting twice.
+    sub_agent_reported_ids: HashSet<String>,
     turn_ending_api_error: Option<String>,
 }
 
@@ -64,6 +72,100 @@ struct OpenCall {
     model: Option<String>,
     usage: ApiUsage,
     opened_at: std::time::Instant,
+}
+
+#[derive(Debug)]
+struct PendingSubAgentCall {
+    message_id: String,
+    parent_tool_use_id: String,
+    model: Option<String>,
+    usage: ApiUsage,
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingTranscriptFlush {
+    pub(crate) output_file: String,
+    calls: Vec<PendingSubAgentCall>,
+}
+
+impl PendingTranscriptFlush {
+    pub(crate) fn message_ids(&self) -> HashSet<String> {
+        self.calls
+            .iter()
+            .map(|call| call.message_id.clone())
+            .collect()
+    }
+}
+
+/// Read final sub-agent usage from a `task_notification` transcript file.
+/// Only upgrades `message.id`s in `wanted_message_ids` so non-sub-agent files
+/// and historical turns from `--resume` transcripts can never fabricate or
+/// double-count usage.
+pub(crate) fn read_sub_agent_transcript_usage(
+    path: &str,
+    wanted_message_ids: &HashSet<String>,
+) -> HashMap<String, (Option<String>, ApiUsage)> {
+    let mut upgrades: HashMap<String, (Option<String>, ApiUsage)> = HashMap::new();
+    if wanted_message_ids.is_empty() {
+        return upgrades;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return upgrades;
+    };
+    let reader = std::io::BufReader::new(file);
+    for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+        if !line.contains("\"assistant\"") {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let is_error_banner = val
+            .get("is_api_error_message")
+            .or_else(|| val.get("isApiErrorMessage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_error_banner {
+            continue;
+        }
+        let Some(message) = val.get("message") else {
+            continue;
+        };
+        let model = message.get("model").and_then(|v| v.as_str());
+        if model == Some("<synthetic>") {
+            continue;
+        }
+        let Some(message_id) = message.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !wanted_message_ids.contains(message_id) {
+            continue;
+        }
+        let Some(usage_val) = message.get("usage") else {
+            continue;
+        };
+        let usage = call_usage(usage_val);
+        if !is_from_a_real_call(&usage) {
+            continue;
+        }
+        upgrades
+            .entry(message_id.to_string())
+            .and_modify(|(existing_model, existing_usage)| {
+                *existing_usage = crate::llm::usage_wire::merge(*existing_usage, usage);
+                if existing_model.is_none() {
+                    *existing_model = model.map(String::from);
+                }
+            })
+            .or_insert_with(|| (model.map(String::from), usage));
+    }
+    upgrades
 }
 
 impl OpenCall {
@@ -152,26 +254,114 @@ impl CcStreamState {
                 .is_some_and(|open| open.message_id.as_deref() == message_id)
     }
 
-    fn hold_usage(&mut self, message_id: &str, usage: AgentEvent) {
-        self.held_sub_agent_usage
-            .push((message_id.to_string(), usage));
+    fn record_sub_agent_usage(
+        &mut self,
+        message_id: &str,
+        parent_tool_use_id: &str,
+        model: Option<&str>,
+        usage: ApiUsage,
+    ) {
+        if !is_from_a_real_call(&usage) {
+            return;
+        }
+        if let Some(existing) = self
+            .pending_sub_agent_calls
+            .iter_mut()
+            .find(|call| call.message_id == message_id)
+        {
+            existing.usage = crate::llm::usage_wire::merge(existing.usage, usage);
+            if existing.model.is_none() {
+                existing.model = model.map(String::from);
+            }
+            return;
+        }
+        if self.sub_agent_reported_ids.contains(message_id)
+            || self.usage_reported_message_ids.contains(message_id)
+        {
+            return;
+        }
+        self.pending_sub_agent_calls.push(PendingSubAgentCall {
+            message_id: message_id.to_string(),
+            parent_tool_use_id: parent_tool_use_id.to_string(),
+            model: model.map(String::from),
+            usage,
+        });
     }
 
-    fn take_held_usage(&mut self, message_id: &str) -> Vec<AgentEvent> {
-        let (taken, kept) = std::mem::take(&mut self.held_sub_agent_usage)
-            .into_iter()
-            .partition(|(id, _)| id == message_id);
-        self.held_sub_agent_usage = kept;
-        taken.into_iter().map(|(_, usage)| usage).collect()
+    fn report_sub_agent_call(&mut self, call: PendingSubAgentCall) -> Option<AgentEvent> {
+        if !self.sub_agent_reported_ids.insert(call.message_id.clone()) {
+            return None;
+        }
+        self.report(
+            Some(&call.message_id),
+            call.model,
+            call.usage,
+            Some(call.parent_tool_use_id),
+            None,
+        )
     }
 
-    /// INVARIANT: Every held `Usage`, for a turn or a stream that ended before the
-    /// messages drew anything. The provider billed them either way.
-    pub fn release_held_usage(&mut self) -> Vec<AgentEvent> {
-        std::mem::take(&mut self.held_sub_agent_usage)
+    fn take_sub_agent_calls_for_parent(
+        &mut self,
+        parent_tool_use_id: &str,
+    ) -> Vec<PendingSubAgentCall> {
+        let (flushed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_sub_agent_calls)
             .into_iter()
-            .map(|(_, usage)| usage)
+            .partition(|call| call.parent_tool_use_id == parent_tool_use_id);
+        self.pending_sub_agent_calls = kept;
+        flushed
+    }
+
+    pub(crate) fn take_pending_transcript_flushes(&mut self) -> Vec<PendingTranscriptFlush> {
+        std::mem::take(&mut self.pending_transcript_flushes)
+    }
+
+    pub(crate) fn complete_sub_agent_flush(
+        &mut self,
+        flush: PendingTranscriptFlush,
+        upgrades: &HashMap<String, (Option<String>, ApiUsage)>,
+    ) -> Vec<AgentEvent> {
+        flush
+            .calls
+            .into_iter()
+            .filter_map(|mut call| {
+                if let Some((model, usage)) = upgrades.get(&call.message_id) {
+                    call.usage = crate::llm::usage_wire::merge(call.usage, *usage);
+                    if call.model.is_none() {
+                        call.model = model.clone();
+                    }
+                }
+                self.report_sub_agent_call(call)
+            })
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_pending_transcript_flushes(&mut self) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        for flush in self.take_pending_transcript_flushes() {
+            let wanted = flush.message_ids();
+            let upgrades = read_sub_agent_transcript_usage(&flush.output_file, &wanted);
+            events.extend(self.complete_sub_agent_flush(flush, &upgrades));
+        }
+        events
+    }
+
+    /// INVARIANT: Flush every pending sub-agent `Usage` that did not already
+    /// flush on `task_notification`. Uses the best observed counts when the
+    /// stream ends. The provider billed them either way.
+    pub fn release_held_usage(&mut self) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        let empty = HashMap::new();
+        for flush in self.take_pending_transcript_flushes() {
+            events.extend(self.complete_sub_agent_flush(flush, &empty));
+        }
+        events.extend(
+            std::mem::take(&mut self.pending_sub_agent_calls)
+                .into_iter()
+                .filter_map(|call| self.report_sub_agent_call(call)),
+        );
+        events
     }
 
     /// INVARIANT: Report the open call with the counts its `message_start` gave. This
@@ -349,6 +539,32 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
                     pre_tokens: tokens("pre_tokens"),
                     post_tokens: tokens("post_tokens"),
                 }]
+            } else if subtype == "task_notification" {
+                let Some(parent_id) = val.get("tool_use_id").and_then(|v| v.as_str()) else {
+                    return Vec::new();
+                };
+                let calls = state.take_sub_agent_calls_for_parent(parent_id);
+                if calls.is_empty() {
+                    return Vec::new();
+                }
+                if let Some(path) = val
+                    .get("output_file")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    state
+                        .pending_transcript_flushes
+                        .push(PendingTranscriptFlush {
+                            output_file: path.to_string(),
+                            calls,
+                        });
+                    Vec::new()
+                } else {
+                    calls
+                        .into_iter()
+                        .filter_map(|call| state.report_sub_agent_call(call))
+                        .collect()
+                }
             } else {
                 Vec::new()
             }
@@ -463,35 +679,33 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
             // usage `message_start` gave, whose output count is a placeholder.
             //
             // So the parent's calls report at their `message_delta`, which
-            // carries the final counts (the `stream_event` arm). A frame reports
-            // only a message no `message_start` announced, which is how a
-            // sub-agent's calls arrive. The message id dedups those: an id is
-            // unique per API response, so a second sighting is a re-report.
-            // Only the `Usage` is suppressed; the frame's content emits above.
-            //
-            // A sub-agent message that opens with a `thinking` block claims on
-            // that frame, which draws nothing. Its `Usage` waits for the
-            // message's next frame, so it lands after the step it measured.
-            let frame_drew_nothing = events.is_empty();
-            let held_by = message_id.filter(|_| parent_tool_use_id.is_some());
-            if let (Some(id), false) = (held_by, frame_drew_nothing) {
-                events.extend(state.take_held_usage(id));
-            }
+            // carries the final counts (the `stream_event` arm). Sub-agent calls
+            // never receive `stream_event` deltas on stdout: we buffer them by
+            // `message.id` so later frames and `task_notification`'s `output_file`
+            // transcript can upgrade each call to its final counts before emitting
+            // `AgentEvent::Usage` once.
             if let Some(usage) = message.and_then(|m| m.get("usage")) {
-                if !state.reports_at_message_delta(message_id) {
-                    let report = state.report(
+                if let Some(parent_id) = parent_tool_use_id {
+                    match message_id {
+                        Some(id) => {
+                            state.record_sub_agent_usage(id, &parent_id, model, call_usage(usage))
+                        }
+                        None => events.extend(state.report(
+                            None,
+                            model.map(String::from),
+                            call_usage(usage),
+                            Some(parent_id),
+                            None,
+                        )),
+                    }
+                } else if !state.reports_at_message_delta(message_id) {
+                    events.extend(state.report(
                         message_id,
                         model.map(String::from),
                         call_usage(usage),
-                        parent_tool_use_id,
                         None,
-                    );
-                    match (report, held_by) {
-                        (Some(report), Some(id)) if frame_drew_nothing => {
-                            state.hold_usage(id, report)
-                        }
-                        (report, _) => events.extend(report),
-                    }
+                        None,
+                    ));
                 }
             }
             events
@@ -629,7 +843,6 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
             };
             let text = structured_output.map_or_else(|| plain_text.to_owned(), ToString::to_string);
             let mut events: Vec<AgentEvent> = state.close_open_call().into_iter().collect();
-            events.extend(state.release_held_usage());
             state.end_turn();
             events.push(AgentEvent::Result {
                 text,

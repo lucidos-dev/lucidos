@@ -1,7 +1,7 @@
 
 import { loadPairedRemoteGateways, pairedRemoteGateways } from '../../store/actions/settingsGateway';
 import { headersFromDraft, type HeaderDraft, RemoteHeadersEditor } from './RemoteHeadersEditor';
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   GatewayError,
   listPairedGateways,
@@ -31,7 +31,7 @@ import { loadingIfFresh, toFailed, type Loadable } from '../../store/types';
 import { errorDetail } from '../../utils/errorDetail';
 import { Disclosure } from '../shared/Disclosure';
 import { DisclosureChevron } from '../shared/DisclosureChevron';
-import { Dropdown, type DropdownOption } from '../shared/Dropdown';
+import { Dropdown, DropdownSkeleton, type DropdownOption } from '../shared/Dropdown';
 import { Explainer } from '../shared/Explainer';
 import { LoadableError } from '../shared/LoadableError';
 import { LoadingFade } from '../shared/LoadingFade';
@@ -110,18 +110,20 @@ function GatewayList<T>({
   noun,
   empty,
   row,
+  skeletonRow = () => <GatewayRow />,
 }: {
   list: Loadable<T[]>;
   noun: string;
   empty?: string;
   row: (item: T) => preact.VNode;
+  skeletonRow?: () => preact.VNode;
 }) {
   const showLoading = useDelayedLoading(list);
   if (list.status === 'failed') return <LoadableError noun={noun} error={list.error} />;
   return (
     <LoadingFade
       showSkeleton={showLoading}
-      skeleton={<ListSkeletonOf row={() => <GatewayRow />} count={1} />}
+      skeleton={<ListSkeletonOf row={skeletonRow} count={1} />}
     >
       {list.status === 'loaded' && (
         list.data.length === 0
@@ -133,26 +135,16 @@ function GatewayList<T>({
 }
 
 export const REMOTE_START_OPTIONS: (DropdownOption & { value: RemoteStartSetting })[] = [
-  { value: 'allow', label: 'Starts allowed' },
-  { value: 'ask', label: 'Starts ask me' },
-  { value: 'deny', label: 'Starts refused' },
+  { value: 'allow', label: 'Allowed' },
+  { value: 'ask', label: 'Ask me' },
+  { value: 'deny', label: 'Refused' },
 ];
 
-export function remoteStartsDetail(setting: RemoteStartSetting): string {
-  switch (setting) {
-    case 'allow': return 'its agents may start threads here';
-    case 'ask': return 'its agents ask you before a thread starts here';
-    case 'deny': return 'its agents may not start threads here';
-  }
-}
-
-const HOP_GRANTS: readonly HopGrant[] = ['manage', 'control', 'admin'];
-
-const GRANT_SCOPES: Record<HopGrant, string> = {
-  manage: 'manage users and devices',
-  control: 'create, start, stop and restore workspaces',
-  admin: 'manage this gateway as a device paired here',
-};
+const GRANT_CONTROLS = [
+  { grant: 'manage', label: 'Users & devices', scope: 'Manage users and devices' },
+  { grant: 'control', label: 'Workspaces', scope: 'Create, start, stop and restore workspaces' },
+  { grant: 'admin', label: 'Admin', scope: 'Manage this gateway as a device paired here' },
+] as const;
 
 const GRANT_CONFIRMS: Record<HopGrant, (label: string) => { title: string; message: string }> = {
   manage: (label) => ({
@@ -176,87 +168,87 @@ const GRANT_CONFIRMS: Record<HopGrant, (label: string) => { title: string; messa
   }),
 };
 
-const GRANT_DETAILS: Record<HopGrant, string> = {
-  manage: 'may manage its users and devices',
-  control: 'may create and restore its workspaces',
-  admin: 'may manage it as a device paired here',
+type PermissionEditor = {
+  setGrant: (grant: HopGrant, on: boolean) => void;
+  setStarts: (setting: RemoteStartSetting) => void;
 };
 
-export function impliedByAdmin(grant: HopGrant, admin: boolean): boolean {
-  return admin && grant !== 'admin';
-}
+type PairingPermissions = {
+  grants: ReadonlySet<HopGrant>;
+  starts: RemoteStartSetting;
+  editor?: PermissionEditor;
+};
 
-export function grantsDetail(gateway: PairedGateway): string {
-  const shown = gateway.may_admin ? (['admin'] as const) : HOP_GRANTS;
-  const granted = shown.filter((grant) => gateway[`may_${grant}`]).map((grant) => GRANT_DETAILS[grant]);
-  return ["can open this gateway's workspaces", ...granted].join(' · ');
-}
-
-function GrantSwitch({ label, on, locked, onChange }: {
-  label: string;
-  on: boolean;
-  locked: boolean;
-  onChange: (on: boolean) => void;
-}) {
+function GatewayPairingPermissions({ title, value }: { title?: string; value?: PairingPermissions }) {
   return (
-    <label class="toggle-switch" data-tooltip={locked ? `${label} (included in admin)` : label}>
-      <input
-        type="checkbox"
-        aria-label={label}
-        checked={on || locked}
-        disabled={locked}
-        onChange={(e) => {
-          const input = e.currentTarget as HTMLInputElement;
-          const wanted = input.checked;
-          input.checked = on;
-          onChange(wanted);
-        }}
-      />
-      <span class="toggle-slider" />
-    </label>
+    <div class="gateway-pairing-permissions" role={title ? 'group' : undefined} aria-label={title}>
+      <SkText as="div" class="gateway-pairing-permissions-title" w="11rem">{title}</SkText>
+      <div class="gateway-pairing-controls">
+        {GRANT_CONTROLS.map(({ grant, label, scope }) => {
+          const implied = grant !== 'admin' && value?.grants.has('admin');
+          const checked = Boolean(implied || value?.grants.has(grant));
+          const disabled = implied || !value?.editor;
+          return value ? (
+            <label key={grant} class="gateway-pairing-control" data-tooltip={implied ? `${scope} (included in Admin)` : scope}>
+              {label}
+              <span class={`toggle-switch${disabled ? ' toggle-switch-disabled' : ''}`}>
+                <input
+                  type="checkbox"
+                  aria-label={label}
+                  checked={checked}
+                  disabled={disabled}
+                  onChange={(e) => {
+                    const wanted = e.currentTarget.checked;
+                    e.currentTarget.checked = checked;
+                    value.editor?.setGrant(grant, wanted);
+                  }}
+                />
+                <span class="toggle-slider" />
+              </span>
+            </label>
+          ) : (
+            <div class="gateway-pairing-control" key={grant}>
+              <SkText w="4rem" /><SkBlock w="2.25rem" h="1.25rem" round />
+            </div>
+          );
+        })}
+        <div class="gateway-pairing-control">
+          <SkText w="4.5rem">{value && 'Thread starts'}</SkText>
+          {value ? (
+            <Dropdown
+              ariaLabel="Thread starts"
+              options={REMOTE_START_OPTIONS}
+              value={value.starts}
+              disabled={!value.editor}
+              onChange={(setting) => value.editor?.setStarts(setting as RemoteStartSetting)}
+            />
+          ) : <DropdownSkeleton w="3rem" />}
+        </div>
+      </div>
+    </div>
   );
 }
 
-function GrantToggle({ gateway, grant, onChange }: {
-  gateway: PairedGateway;
-  grant: HopGrant;
-  onChange: (on: boolean) => void;
+function GatewayPairingCard({ title, subtitle, body, actions, titleRef }: {
+  title?: string;
+  subtitle?: string;
+  body?: preact.ComponentChildren;
+  actions?: preact.ComponentChildren;
+  titleRef?: preact.Ref<HTMLDivElement>;
 }) {
   return (
-    <GrantSwitch
-      label={`Let devices on ${gateway.label} ${GRANT_SCOPES[grant]}`}
-      on={gateway[`may_${grant}`]}
-      locked={impliedByAdmin(grant, gateway.may_admin)}
-      onChange={onChange}
-    />
-  );
-}
-
-function MintGrantTicks({ ticked, onChange }: {
-  ticked: ReadonlySet<HopGrant>;
-  onChange: (grant: HopGrant, on: boolean) => void;
-}) {
-  return (
-    <>
-      {HOP_GRANTS.map((grant) => {
-        const label = `Let devices on the other gateway ${GRANT_SCOPES[grant]}`;
-        return (
-          <div class="list-row" key={grant}>
-            <div class="list-row-info">
-              <div class="list-row-details list-row-details-prose">{label}</div>
-            </div>
-            <div class="list-row-actions">
-              <GrantSwitch
-                label={label}
-                on={ticked.has(grant)}
-                locked={impliedByAdmin(grant, ticked.has('admin'))}
-                onChange={(on) => onChange(grant, on)}
-              />
-            </div>
-          </div>
-        );
-      })}
-    </>
+    <div class="gateway-pairing-card">
+      <div>
+        <div ref={titleRef} tabIndex={titleRef ? -1 : undefined}>
+          <SkText as="div" class="gateway-pairing-title" w="9rem">{title}</SkText>
+        </div>
+        <SkText as="div" class="gateway-pairing-subtitle" w="14rem">{subtitle}</SkText>
+      </div>
+      {body === undefined ? <GatewayPairingPermissions /> : body}
+      <div class="gateway-pairing-actions">
+        {actions ?? <SkBlock w="4.5rem" h="2rem" round />}
+      </div>
+    </div>
   );
 }
 
@@ -265,26 +257,24 @@ interface MintedGatewayCode {
   expiresAt: number;
 }
 
-export function PairGatewaySection({
-  available,
-  target,
-}: {
-  available: boolean;
+function NewGatewayPairingCard({ gateway, target, close, titleRef }: {
+  gateway: string | null;
   target: PairTarget;
+  close: () => void;
+  titleRef: preact.Ref<HTMLDivElement>;
 }) {
   const [minted, setMinted] = useState<Loadable<MintedGatewayCode>>({ status: 'not-loaded' });
-  const [ticked, setTicked] = useState<ReadonlySet<HopGrant>>(new Set());
-  const [paired, reload] = useGatewayList<PairedGateway>(
-    available,
-    listPairedGateways,
-    'pair a gateway',
-  );
+  const [grants, setGrants] = useState<ReadonlySet<HopGrant>>(new Set());
+  const [starts, setStarts] = useState<RemoteStartSetting>('ask');
   const left = useCodeCountdown(minted.status === 'loaded' ? minted.data.expiresAt : null);
   const address = gatewayPairingAddress(target);
 
   const mint = () => {
     setMinted({ status: 'loading' });
-    mintGatewayPairingCode([...ticked]).then(
+    const request = gateway === null
+      ? mintGatewayPairingCode([...grants], null, starts)
+      : mintGatewayPairingCode([], gateway);
+    void request.then(
       (body) => setMinted({
         status: 'loaded',
         data: { code: body.code, expiresAt: Date.now() + body.expires_in_secs * 1000 },
@@ -292,27 +282,110 @@ export function PairGatewaySection({
       (e) => setMinted(toFailed(e)),
     );
   };
+  const setGrant = (grant: HopGrant, on: boolean) => setGrants((previous) => {
+    const next = new Set(previous);
+    if (on) next.add(grant);
+    else next.delete(grant);
+    return next;
+  });
 
-  const unpair = async (gateway: PairedGateway) => {
+  const busy = minted.status === 'loading';
+  const ready = minted.status === 'loaded';
+  return (
+    <GatewayPairingCard
+      title="New gateway pairing"
+      subtitle="Creates a one-time secret for another gateway to paste."
+      titleRef={titleRef}
+      body={ready ? (
+        <div class="add-device">
+          <div class="add-device-expiry">{expiryLabel(left)}</div>
+          {left > 0 && (
+            <div class="add-device-cards">
+              <div class="add-device-alts">
+                <PairCard
+                  kind="code"
+                  label="Paste this secret on the other gateway"
+                  action={<CopyButton text={minted.data.code} what="gateway pairing secret" />}
+                >
+                  <div class="add-device-code add-device-secret">{minted.data.code}</div>
+                </PairCard>
+                {address ? (
+                  <PairCard
+                    kind="url"
+                    label="With this address"
+                    action={<CopyButton text={address} what="gateway address" />}
+                  >
+                    <div class="add-device-url">{address}</div>
+                  </PairCard>
+                ) : <div class="add-device-note">{HTTPS_ONLY_NOTE}</div>}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          {gateway === null && (
+            <GatewayPairingPermissions title="Permissions" value={{
+              grants, starts, editor: busy ? undefined : { setGrant, setStarts },
+            }} />
+          )}
+          {minted.status === 'failed' && <LoadableError noun="a gateway pairing secret" error={minted.error} />}
+        </>
+      )}
+      actions={(
+        <>
+          <button class="action-btn action-btn-secondary" disabled={busy} onClick={close}>
+            {ready ? 'Close' : 'Cancel'}
+          </button>
+          <button class="action-btn action-btn-confirm" disabled={busy} onClick={mint}>
+            {busy ? 'Creating…' : ready ? (left <= 0 ? 'Create another' : 'New secret') : minted.status === 'failed' ? 'Try again' : 'Create secret'}
+          </button>
+        </>
+      )}
+    />
+  );
+}
+
+export function PairGatewaySection({
+  available,
+  gateway = null,
+  target,
+}: {
+  available: boolean;
+  gateway?: string | null;
+  target: PairTarget;
+}) {
+  const read = useCallback(() => {
+    return listPairedGateways(gateway);
+  }, [gateway]);
+  const [paired, reload] = useGatewayList(available, read, 'paired gateways');
+  const [adding, setAdding] = useState(false);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const draftTitle = useRef<HTMLDivElement>(null);
+  const moveFocus = useRef(false);
+  const toggleAdding = (open: boolean) => {
+    moveFocus.current = true;
+    setAdding(open);
+  };
+  useLayoutEffect(() => {
+    if (!moveFocus.current) return;
+    moveFocus.current = false;
+    (adding ? draftTitle.current : addButton.current)?.focus({ preventScroll: true });
+  }, [adding]);
+
+  const unpair = async (pairing: PairedGateway) => {
     const ok = await showConfirm(
-      `${gateway.label} will no longer open this gateway's workspaces. Pairing again takes a new gateway secret.`,
+      `${pairing.label} will no longer open workspaces on ${gateway ?? 'this gateway'}. Pairing again takes a new gateway secret.`,
       'Unpair',
       { variant: 'danger' },
     );
     if (!ok) return;
     try {
-      await unpairGateway(gateway.id);
+      await unpairGateway(pairing.id, gateway);
       await reload();
     } catch (e) {
-      showToast(`Couldn't unpair ${gateway.label}: ${errorDetail(e)}`, 'error');
+      showToast(`Couldn't unpair ${pairing.label}: ${errorDetail(e)}`, 'error');
     }
-  };
-
-  const tick = (grant: HopGrant, on: boolean) => {
-    const next = new Set(ticked);
-    if (on) next.add(grant);
-    else next.delete(grant);
-    setTicked(next);
   };
 
   const setGrant = async (gateway: PairedGateway, grant: HopGrant, on: boolean) => {
@@ -338,85 +411,11 @@ export function PairGatewaySection({
     await reload();
   };
 
-  function codeBody() {
-    if (minted.status === 'failed') {
-      return (
-        <div class="list-row">
-          <div class="list-row-info">
-            <LoadableError noun="a gateway pairing secret" error={minted.error} />
-          </div>
-          <div class="list-row-actions">
-            <button class="action-btn" onClick={mint}>Try again</button>
-          </div>
-        </div>
-      );
-    }
-    if (minted.status !== 'loaded') {
-      return (
-        <>
-        <MintGrantTicks ticked={ticked} onChange={tick} />
-        <div class="list-row">
-          <div class="list-row-info">
-            <div class="title">Let another gateway in</div>
-            <div class="list-row-details list-row-details-prose">
-              {paired.status === 'loaded' && paired.data.length === 0
-                ? "No other gateway can open this gateway's workspaces yet."
-                : 'Creates a one-time secret for the other gateway to paste.'}
-            </div>
-          </div>
-          <div class="list-row-actions">
-            <button
-              class="action-btn action-btn-confirm"
-              disabled={minted.status === 'loading'}
-              onClick={mint}
-            >
-              {minted.status === 'loading' ? 'Creating…' : 'Create a gateway secret'}
-            </button>
-          </div>
-        </div>
-        </>
-      );
-    }
-    const expired = left <= 0;
-    return (
-      <div class="add-device">
-        <div class="add-device-status">
-          <span class="add-device-expiry">{expiryLabel(left)}</span>
-          <button class="action-btn" onClick={mint}>{expired ? 'Create another' : 'New secret'}</button>
-        </div>
-        {!expired && (
-          <div class="add-device-cards">
-            <div class="add-device-alts">
-              <PairCard
-                kind="code"
-                label="Paste this secret on the other gateway"
-                action={<CopyButton text={minted.data.code} what="gateway pairing secret" />}
-              >
-                <div class="add-device-code add-device-secret">{minted.data.code}</div>
-              </PairCard>
-              {address ? (
-                <PairCard
-                  kind="url"
-                  label="With this address"
-                  action={<CopyButton text={address} what="gateway address" />}
-                >
-                  <div class="add-device-url">{address}</div>
-                </PairCard>
-              ) : (
-                <div class="add-device-note">{HTTPS_ONLY_NOTE}</div>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  }
-
   return (
     <div class="settings-section">
       <div class="settings-section-title" data-search-anchor="access:pair-gateway">
-        Pair a gateway
-        <Explainer title="Pair a gateway">
+        Paired gateways
+        <Explainer title="Paired gateways">
           <p>
             Lets another Lucidos gateway open this gateway's workspaces, for every device
             paired with it. The other gateway pastes the secret under Remote gateways, and
@@ -427,50 +426,63 @@ export function PairGatewaySection({
             the other gateway's next request.
           </p>
           <p>
-            The switches above the secret choose what devices on the other gateway may do
-            here. Admin includes the other two. Only a device paired with this gateway can
-            change them later.
+            Users &amp; devices lets the other gateway manage users and devices here.
+            Workspaces lets it create, start, stop and restore workspaces. Admin includes
+            both and gives it access to this gateway's Settings. Only a device paired
+            directly with this gateway can change these permissions.
           </p>
           <p>
-            Each pairing also sets whether its agents may start threads here. Ask parks
+            Thread starts sets whether its agents may start threads here. Ask me parks
             each new thread on a card until you allow it.
           </p>
         </Explainer>
       </div>
       {available ? (
-        <div class="list-rows">
-          {codeBody()}
+        <div class="gateway-pairing-list">
+          {gateway !== null && (
+            <p class="settings-section-desc">Only a device paired directly with {gateway} can change pairing permissions.</p>
+          )}
           <GatewayList
             list={paired}
             noun="paired gateways"
-            row={(gateway) => (
-              <GatewayRow
-                key={gateway.id}
-                title={gateway.label}
-                detail={`Paired ${timeAgo(gateway.paired_at, Date.now())} · ${gateway.last_used_at ? `last used ${timeAgo(gateway.last_used_at, Date.now())}` : 'not used yet'} · ${grantsDetail(gateway)} · ${remoteStartsDetail(gateway.remote_starts)}`}
-                action={
-                  <>
-                    <Dropdown
-                      options={REMOTE_START_OPTIONS}
-                      value={gateway.remote_starts}
-                      onChange={(value) => void setRemoteStarts(gateway, value as RemoteStartSetting)}
-                    />
-                    {HOP_GRANTS.map((grant) => (
-                      <GrantToggle
-                        key={grant}
-                        gateway={gateway}
-                        grant={grant}
-                        onChange={(on) => void setGrant(gateway, grant, on)}
-                      />
-                    ))}
-                    <button class="action-btn action-btn-danger" onClick={() => void unpair(gateway)}>
+            empty="No other gateway can open this gateway's workspaces yet."
+            skeletonRow={() => <GatewayPairingCard />}
+            row={(pairing) => {
+              const now = Date.now();
+              const lastUse = pairing.last_used_at ? `last used ${timeAgo(pairing.last_used_at, now)}` : 'not used yet';
+              const grants = new Set(GRANT_CONTROLS.map(({ grant }) => grant).filter((grant) => pairing[`may_${grant}`]));
+              const editor = gateway === null ? {
+                setGrant: (grant: HopGrant, on: boolean) => void setGrant(pairing, grant, on),
+                setStarts: (setting: RemoteStartSetting) => void setRemoteStarts(pairing, setting),
+              } : undefined;
+              return (
+                <GatewayPairingCard
+                  key={pairing.id}
+                  title={pairing.label}
+                  subtitle={`Paired ${timeAgo(pairing.paired_at, now)} · ${lastUse}`}
+                  body={<GatewayPairingPermissions title={`Permissions for ${pairing.label}`} value={{
+                    grants, starts: pairing.remote_starts, editor,
+                  }} />}
+                  actions={(
+                    <button class="action-btn action-btn-danger" onClick={() => void unpair(pairing)}>
                       Unpair
                     </button>
-                  </>
-                }
-              />
-            )}
+                  )}
+                />
+              );
+            }}
           />
+          <Disclosure open={!adding} bodyClass="gateway-pairing-add">
+            <button
+              ref={addButton}
+              class="action-btn"
+              aria-expanded={adding}
+              onClick={() => toggleAdding(true)}
+            >+ Add gateway</button>
+          </Disclosure>
+          <Disclosure open={adding} bodyClass="gateway-pairing-draft">
+            <NewGatewayPairingCard gateway={gateway} target={target} titleRef={draftTitle} close={() => toggleAdding(false)} />
+          </Disclosure>
         </div>
       ) : (
         <div class="settings-section-desc">
@@ -545,7 +557,7 @@ function RepairRemoteGateway({ gateway, reload }: { gateway: RemoteGateway; relo
     <div>
       <div class="settings-row-note" role="status">
         {gateway.name} unpaired this gateway, so its workspaces no longer open here. On {gateway.name},
-        open Settings → Access → Pair a gateway and paste the new secret here. The short name, headers
+        open Settings → Access → Paired gateways, choose Add gateway, and paste the new secret here. The short name, headers
         and agent return access stay.
       </div>
       <div class="settings-row update-address-row">
@@ -866,7 +878,7 @@ export function RemoteGatewaysSection({ available }: { available: boolean }) {
         <Explainer title="Remote gateways">
           <p>
             Opens another Lucidos gateway's workspaces from here, on every device paired
-            with this gateway. On the other gateway, use Pair a gateway to get a secret.
+            with this gateway. On the other gateway, use Paired gateways → Add gateway to get a secret.
           </p>
           <p>
             The other gateway needs an https address. The short name is how its

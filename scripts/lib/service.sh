@@ -551,14 +551,26 @@ WantedBy=default.target
 EOF
 }
 
-# ── uninstall (pure) ─────────────────────────────────────────────────────────
+# ── uninstall ────────────────────────────────────────────────────────────────
 
-# service_uninstall_purge_targets <data> — the path an uninstall --purge deletes
-# for ONE instance: its whole data dir (registry + embedded PG + fastembed +
-# logs). The SHARED runtime is deleted only by `uninstall --all --purge`, handled
-# separately. Without --purge the uninstall deletes nothing (prints "left behind").
-service_uninstall_purge_targets() {
-    printf '%s\n' "${1%/}"
+service_runtime_has_workspace_storage() {
+    [ -x "$1" ] && [ "$("$1" --build-id --workspace-storage 2>/dev/null)" = workspace-storage ]
+}
+
+service_install_has_managed_workspaces() {
+    local marker="${1%/}/managed-workspaces"
+    [ -e "$marker" ] || [ -L "$marker" ]
+}
+
+service_purge_install_data() {
+    local data="${1%/}" gateway
+    gateway="$(service_runtime_program "$2")"
+    if ! service_runtime_has_workspace_storage "$gateway"; then
+        printf 'Cannot verify workspace ownership: need a compatible gateway at %s\n' "$gateway" >&2
+        printf 'Upgrade this instance, then retry --purge. Uninstall without --purge keeps your data.\n' >&2
+        return 1
+    fi
+    "$gateway" --purge-install-data "$data"
 }
 
 # ── the OTHER install vehicle (pure) ─────────────────────────────────────────
@@ -973,8 +985,16 @@ _service_wait_engines_gone() {
 service_stop_embedded_runtime() {
     local data="${1%/}" root="${2%/}" exit_secs="${3:-$(service_engine_exit_timeout)}"
     local workspaces="$data/workspaces" pgdata="$data/pgdata"
-    local pidfile ws pid rc pg_bin pg_lib signalled=""
+    local pidfile ws pid rc pg_bin pg_lib gateway signalled=""
 
+    if service_install_has_managed_workspaces "$data"; then
+        gateway="$(service_runtime_program "$root")"
+        if ! service_runtime_has_workspace_storage "$gateway"; then
+            printf 'Cannot verify managed engines: need a compatible gateway at %s\n' "$gateway" >&2
+            return 1
+        fi
+        "$gateway" --stop-managed-engines "$data" || return 1
+    fi
     if [ -d "$workspaces" ]; then
         for pidfile in "$workspaces"/*/.lucidos/engine.pid; do
             [ -f "$pidfile" ] || continue

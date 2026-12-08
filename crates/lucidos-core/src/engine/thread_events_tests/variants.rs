@@ -649,6 +649,27 @@ fn image_described_to_payload_strips_type_tag() {
 }
 
 #[test]
+fn legacy_coding_agent_permission_request_round_trips_without_auto_resolved() {
+    let legacy = serde_json::json!({
+        "type": "CodingAgentPermissionRequest",
+        "request_id": "request-1",
+        "tool_use_id": "tool-1",
+        "tool_name": "Bash",
+        "input": {"command": "git status"},
+        "summary": "Bash git status"
+    });
+    let event: ThreadEvent = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(
+        event,
+        ThreadEvent::CodingAgentPermissionRequest {
+            auto_resolved: false,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(event).unwrap(), legacy);
+}
+
+#[test]
 fn is_per_token_streaming_blocks_text_chunk_variants() {
     assert!(ThreadEvent::TextStreamed {
         text: String::new(),
@@ -687,6 +708,7 @@ fn is_per_token_streaming_allows_per_action_lifecycle_and_blocking_request_varia
         tool_name: String::new(),
         input: serde_json::Value::Null,
         summary: String::new(),
+        auto_resolved: false,
         grant_offer: None,
     }
     .is_per_token_streaming());

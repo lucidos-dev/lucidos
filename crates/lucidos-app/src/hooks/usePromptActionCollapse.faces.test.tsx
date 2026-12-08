@@ -37,7 +37,7 @@ afterEach(() => {
 
 function Row({ compact }: { compact: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
-  const { folded } = usePromptActionCollapse(ref, KEYS, GROUPS, null, compact);
+  const folded = usePromptActionCollapse(ref, KEYS, GROUPS, compact);
   return (
     <div ref={ref} data-composer-compact={compact || undefined} data-folded={folded}>
       {KEYS.slice(folded).map((key) => <span key={key} data-row-item="fold" {...{ [FOLD_KEY_ATTR]: key }} />)}

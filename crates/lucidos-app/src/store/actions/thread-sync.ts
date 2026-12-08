@@ -1,3 +1,5 @@
+import { AGENT_CATALOG } from '@lucidos/agent-catalog';
+import { codingAgentUpdatesRevision, handleCodingAgentInstallEvent } from '../codingAgentUpdates';
 import { PREF_CODING_AGENT_PI_PATH } from '@lucidos/preference-catalog';
 import { piInstallProgress, piInstallRevision } from '../piInstall';
 import { submitInteractiveRequest } from '../interactiveDeliveryService';
@@ -445,6 +447,18 @@ function forgetStandingApply(threadId: string | undefined): void {
 
 export function handleGlobalEvent(type: string, data: Record<string, unknown>): void {
   switch (type) {
+    case 'CodingAgentInstallStarted':
+    case 'CodingAgentDownloadProgressed':
+    case 'CodingAgentInstalled':
+    case 'CodingAgentInstallFailed':
+    case 'CodingAgentRemoved':
+      handleCodingAgentInstallEvent(type, data);
+      break;
+
+    case 'CodingAgentUpdatesChanged':
+      codingAgentUpdatesRevision.value++;
+      break;
+
     case 'PiInstallStarted':
       piInstallProgress.value = { downloaded: 0, total: null, updating: data.updating === true };
       break;
@@ -464,6 +478,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
     case 'PiRemoved':
       piInstallProgress.value = null;
       piInstallRevision.value++;
+      codingAgentUpdatesRevision.value++;
       break;
 
     case 'NotificationCreated':
@@ -509,6 +524,9 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
     case 'PreferencesChanged':
       promptFootprintVersion.value++;
       if (data.key === PREF_CODING_AGENT_PI_PATH.key) piInstallRevision.value++;
+      if (AGENT_CATALOG.some((agent) => agent.prefs.binaryPath === data.key)) {
+        codingAgentUpdatesRevision.value++;
+      }
       void loadPreferences().then(() => {
         if (data.key === 'theme') void refreshActiveTheme();
         return syncClientUpdateFromBuild();

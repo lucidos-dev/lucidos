@@ -55,6 +55,7 @@ pub mod proxy_timeout_bounds;
 pub mod subprocess_origin;
 pub use preference_catalog as prefs;
 pub mod preferences;
+pub mod raw_credential_grants;
 pub mod repositories;
 pub mod repository_lock;
 pub mod response_style;
@@ -84,6 +85,8 @@ pub mod webhook_probe_token;
 pub mod webhook_refusal;
 pub mod webhooks;
 pub mod workspace_fonts;
+pub mod workspace_origin;
+pub mod workspace_relocation;
 
 use std::borrow::Cow;
 
@@ -351,8 +354,8 @@ pub use artifacts::{
     list_user_data_files, ArtifactManager, WriteAnnouncement, VENDORED_DIR_NAMES,
 };
 pub use credentials::{
-    credential_scope_covers, normalized_base_urls, AuthType, Credential, CredentialInfo,
-    CredentialStore,
+    auth_header_value, credential_for_url, credential_scope_covers, normalized_base_urls, AuthType,
+    Credential, CredentialInfo, CredentialStore, UrlCredential,
 };
 pub use data_prefixes::{is_known_data_prefix, known_data_prefixes_text};
 pub use devices::DeviceStore;

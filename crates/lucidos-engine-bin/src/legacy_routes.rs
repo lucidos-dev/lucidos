@@ -1,10 +1,10 @@
 use axum::routing::{get, post};
 use axum::Router;
-use lucidos_agents_api::api::coding_agent::{
+use lucidos_api::api::coding_agent::{
     coding_agent_apply_now, coding_agent_commands, coding_agent_control, coding_agent_discard,
     coding_agent_interrupt, coding_agent_stop,
 };
-use lucidos_agents_api::api::AppState;
+use lucidos_api::api::AppState;
 
 /// Mount legacy `/claude-code/*` aliases at the binary boundary.
 /// Older clients keep the same paths and JSON payloads.

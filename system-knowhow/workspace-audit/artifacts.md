@@ -17,6 +17,9 @@ so it adds no row to the receipts.
 
 ## Checks
 
+- **Raw credentials saved as evidence.** Check generated reports against `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
+  An app/provider token approval never permits publishing the token in an artifact. Report a stored value as **broken**.
+
 Verify routed exports in the target workspace. Version-build status describes
 the source version. Use the artifact checks below to verify delivery.
 See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <change-id>` for the separate Apply outcome.

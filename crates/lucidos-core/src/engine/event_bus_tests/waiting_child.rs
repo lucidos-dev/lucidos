@@ -387,3 +387,65 @@ async fn archiving_a_waiting_no_wake_child_files_its_card() {
     pool.close().await;
     teardown_test_db(&db_name).await;
 }
+
+#[tokio::test]
+async fn a_held_card_prefixes_an_ordinary_hardening_hold() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, mut callback_rx) = EventBus::new(pool.clone());
+
+    let (parent_id, child_id) =
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::NoWake)).await;
+    emit_cc_session_started(&bus, child_id).await;
+    let wait_id = emit_wait_started(&bus, child_id).await;
+    bus.emit(BusEvent::Thread {
+        thread_id: child_id,
+        event: ThreadEvent::ResponseGenerated {
+            text: "Committed the fix.".into(),
+            images: vec![],
+            model: None,
+            reasoning_effort: None,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    emit_cc_idled(&bus, child_id, true, None).await;
+
+    emit_wait_canceled(&bus, child_id, wait_id, EventWaitCancelCause::UserStop).await;
+    assert!(bus.held_card_awaits_proposal(child_id).await);
+
+    bus.emit(BusEvent::Thread {
+        thread_id: child_id,
+        event: ThreadEvent::ProposalWithheld {
+            branch_name: "claude-code/held-ordinary".into(),
+            files: vec!["README.md".into()],
+            reason: crate::engine::thread_events::UnproposedReason::HardeningMissing,
+            agent_returns: false,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    bus.send_held_card_after_proposal(child_id).await;
+
+    assert_eq!(count_completion_cards(&pool, parent_id).await, 0);
+    assert_eq!(count_filed_reports(&pool, parent_id).await, 1);
+    let (status, summary): (String, String) = sqlx::query_as(
+        "SELECT payload->>'status', payload->>'summary' FROM events \
+         WHERE aggregate_id = $1 AND event_type = 'ChildReportFiled'",
+    )
+    .bind(parent_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "success");
+    assert!(
+        summary.starts_with("Work is held, unproposed, for missing hardening."),
+        "expected hardening hold prefix, got: {summary:?}"
+    );
+    assert!(summary.ends_with("Committed the fix."));
+    assert_eq!(drain_callbacks(&mut callback_rx), 0);
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}

@@ -9,7 +9,7 @@ layer costs, and the gate that keeps it honest.
 
 | Layer | Canonical location | When it loads |
 |---|---|---|
-| Engine system prompt | `crates/lucidos-agents-api/src/engine/agent_session/prompts.rs` | Every Lucidos-managed session; absent in a manual launch. |
+| Engine system prompt | `crates/lucidos-agent-session/src/engine/agent_session/prompts.rs` | Every Lucidos-managed session; absent in a manual launch. |
 | Always-loaded instructions | `AGENTS.md` and unscoped `.agents/rules/*.md` | The agreement loads at startup. See below for which agents load the rules. |
 | Path-scoped rules | `.agents/rules/*.md` with `paths:` | On a matching file read or through rule lookup. |
 | Skills and commands | `.agents/skills/*/SKILL.md` and `.agents/commands/*.md` | Skill descriptions load at discovery. Read the body or command on invocation. |

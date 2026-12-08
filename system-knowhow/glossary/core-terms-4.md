@@ -91,7 +91,7 @@ The certificate that lets every browser on the gateway's own machine open `https
 See also: `system-knowhow/remote-access/the-three-routes.md` § The local certificate, `system-knowhow/lucidos-cli/subcommands-14.md` § `lucidos tls trust | forget`.
 
 ### Lucidos Agent
-The LLM driving a *thread* on the user's behalf: chat responses, trigger-thread runs, sub-thread callbacks, anything the LLM authored. UI actor-chip label: "Lucidos Agent". Returned by `mcp::client::mcp_client_name(ActorMode::Agent)` in `crates/lucidos-engine/src/mcp/client.rs`. Contrast with *Lucidos Engine*.
+The LLM driving a *thread* on the user's behalf: chat responses, trigger-thread runs, sub-thread callbacks, anything the LLM authored. UI actor-chip label: "Lucidos Agent". Returned by `mcp::client::mcp_client_name(ActorMode::Agent)` in `crates/lucidos-guard/src/mcp/client.rs`. Contrast with *Lucidos Engine*.
 
 ### Lucidos Engine
 The engine itself acting without LLM mediation: recovery sweeps, *hardening*, scheduler ticks, system-initiated cancellations. UI actor-chip label: "Lucidos Engine". Returned by `mcp::client::mcp_client_name(ActorMode::Engine)`.

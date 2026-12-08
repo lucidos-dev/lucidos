@@ -86,6 +86,9 @@ Core terms (continued).
 Core terms (continued).
 
 - Secret mention
+- Raw credential grant
+- URL proxy
+- Mail broker
 - Secret reference
 - Backup recipient
 - Backup key
@@ -416,6 +419,7 @@ Core terms (continued).
 - Workspace order
 - Workspace origin
 - Machine-made workspace
+- Owning agent
 - Workspace broker
 - Ephemeral workspace
 - Trash
@@ -518,6 +522,7 @@ Advanced (coding agents) (continued).
 - Codex
 - Pi
 - Managed pi
+- Verified version
 - Coding agent
 - Coding-agent branch
 - Coding-agent permission card

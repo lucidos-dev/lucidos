@@ -3,6 +3,8 @@
 - **Status**: Accepted
 - **Date**: 2026-09-15
 
+- **Related**: [ADR 0874](0874-workspace-storage-outside-private-gateway-data.md) defines separate workspace ownership in a shared directory. Sharing that directory changes neither gateway address nor uninstall scope.
+
 ## Context
 
 Three install vehicles can sit on one machine: the macOS `.app`, an `install.sh`

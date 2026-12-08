@@ -476,7 +476,7 @@ pub struct UndoTargets<'a> {
     pub pool: &'a sqlx::PgPool,
     pub bus: &'a crate::engine::event_bus::EventBus,
     pub triggers: crate::engine::trigger_writes::TriggerRegistryWriter<'a>,
-    pub mcp: &'a crate::mcp::McpManager,
+    pub mcp: std::sync::Arc<dyn crate::mcp::McpManagerHandle>,
 }
 
 impl LucidosEngine {
@@ -485,7 +485,7 @@ impl LucidosEngine {
             pool: self.pool(),
             bus: &self.event_bus,
             triggers: self.trigger_registry_writer(),
-            mcp: &self.mcp_manager,
+            mcp: self.mcp_manager(),
         }
     }
 }

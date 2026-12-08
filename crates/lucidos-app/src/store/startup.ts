@@ -9,7 +9,7 @@ import { loadSpendCapHolds } from './actions/spendCapHolds';
 import { hasOwnWindowItem, pruneClosedWindows, readWindowItem } from '../utils/windowStorage';
 import { pruneSavedScrolls } from './savedScroll';
 import { installRestoreRuntime } from './restoreRuntime';
-import { checkConnection, handleResume, bounceToPickerIfStranded } from './actions/connection';
+import { checkConnection, handleResume, bounceToPickerIfStranded, startRestartProbe } from './actions/connection';
 import { loadArtifacts } from './actions/artifacts';
 import {
   loadUnreadNotifications,
@@ -408,6 +408,7 @@ export function startClient(): () => void {
   const connectionInterval = setInterval(() => {
     checkConnection();
   }, CONNECTION_POLL_INTERVAL_MS);
+  const stopRestartProbe = startRestartProbe();
 
   const coldStartBounceTimer = window.setTimeout(() => {
     bounceToPickerIfStranded();
@@ -436,6 +437,7 @@ export function startClient(): () => void {
     stopDevWindowFollow();
     stopFrameCapabilityRenewal();
     clearInterval(connectionInterval);
+    stopRestartProbe();
     clearTimeout(coldStartBounceTimer);
     swProbe.stop();
     stopBadgeEvents();

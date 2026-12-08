@@ -87,10 +87,10 @@ The review is a Lucidos Agent thread that asks one trigger per card.
 Each card saves its grants without running the trigger.
 
 A blocked intent run's permission request offers Allow once or Always allow, and the run carries on. A blocked script run's request grants and reruns. Both also offer Always deny.
-A program or folder the trigger's run ended on with no card may be a *trigger deny* (`system-knowhow/triggers/grouping-triggers.md` § Trigger denies).
-Report it, and leave lifting the deny to the owner in the trigger's details.
-If the result says the guard could not rule out workspace deletion, cite
-`system-knowhow/running-python/pick-the-right-tool.md` § The command guard (dangerous commands are gated).
+A run that ended with no card may have hit a *trigger deny* (`system-knowhow/triggers/grouping-triggers.md` § Trigger denies).
+Report a confirmed deny and leave lifting it to the owner.
+If the guard says it could not offer a covering grant or rule out workspace deletion, report that refusal instead.
+See `system-knowhow/running-python/pick-the-right-tool.md` § The command guard.
 
 Recommend an owner-started coding agent where outside content steers the trigger.
 

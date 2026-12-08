@@ -50,7 +50,7 @@ One `pi --mode rpc` process runs per session.
 - **No prompt goes out before the proof.** The tracker fails the session when pi answers its first command without the gate's nonce.
 - **pi's arguments start with `LOCKDOWN_ARGS`.** A test pins them to `scripts/pi-contract/pi-rpc.mjs`. Change both, and prove the new switch with a contract case.
 - **The profile is written again on every spawn** (`pi_profile.rs`). It lives in the managed pi folder, which the agent sandbox keeps read-only.
-- **A sandboxed agent reads no profile but its own.** Each profile holds a live session key, so `guard_managed_pi` hides the profiles folder. A Pi spawn opens its own through `Sandbox::opening_read_only`.
+- **A sandboxed agent reads no profile but its own.** Each profile holds a live session key, so `guard_managed_agents` hides the profiles folder. A Pi spawn opens its own through `Sandbox::opening_read_only`.
 - **The engine never follows a link under `.lucidos/pi-sessions`.** The agent can write there, and the engine writes outside the sandbox.
 - **No Google variable reaches pi.** A credential or endpoint of its own would let pi skip the model route.
 - **Skills reach pi only through `--skill`**, which names the worktree's skills folder. Discovery stays off.

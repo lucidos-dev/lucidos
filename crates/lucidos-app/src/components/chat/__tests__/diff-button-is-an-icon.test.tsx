@@ -40,11 +40,9 @@ describe('the prompt row draws Diff as an icon', () => {
     expect(button().textContent).toBe('');
   });
 
-  it('draws three rows, not two', () => {
-    expect(
-      button().querySelectorAll('svg line[x1="10"]'),
-      'counted at the body column x=10; move the count with it if the glyph moves',
-    ).toHaveLength(3);
+  it('draws the plus-minus (±) glyph with three strokes', () => {
+    const svg = button().querySelector('svg');
+    expect(svg?.querySelectorAll('path')).toHaveLength(3);
   });
 
   it('takes the row marker from the composer rather than hardcoding it', () => {

@@ -9,12 +9,9 @@ const READ_ONLY_TABLES: &[&str] = &[
     "backup_recipient",
     "diagnostic_bundles",
     "email_accounts",
+    "raw_credential_grants",
     "snapshot_restore_boundary",
 ];
-
-fn is_machine_made(origin: Option<&str>) -> bool {
-    matches!(origin, Some("agent" | "demo" | "eval" | "e2e"))
-}
 
 fn ident(name: &str) -> Result<String, BoxError> {
     if name.is_empty() || name.len() > lucidos_pg_url::PG_MAX_IDENTIFIER_BYTES {
@@ -40,7 +37,7 @@ pub async fn provision_with_pref_specs(
     let mut url = lucidos_pg_url::PgUrl::parse(database_url)?;
     let role = lucidos_pg_url::agent_role(&url.database);
     let password = lucidos_local_token::mint_hex(32)?;
-    let machine_made = is_machine_made(origin);
+    let machine_made = crate::core::workspace_origin::is_machine_made(origin);
     let sequence_rights = if machine_made {
         "USAGE, SELECT"
     } else {

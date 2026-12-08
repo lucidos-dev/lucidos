@@ -16,6 +16,13 @@
     left: var(--badge-ink-shift, 0em);
 }
 
+.badge[data-badge-single],
+.section-count-badge[data-badge-single],
+.drawer-badge[data-badge-single],
+.ws-picker-badge[data-badge-single] {
+    padding-inline: 0;
+}
+
 .badge:not(:where(.brand-badge-dot, .system-attention-badge-corner, .badge-icon)),
 .section-count-badge,
 .drawer-badge,

@@ -4658,7 +4658,9 @@ dependencies = [
  "lucidos-core",
  "lucidos-diagnostic-log",
  "lucidos-engine",
+ "lucidos-home",
  "pulldown-cmark",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4681,6 +4683,7 @@ dependencies = [
  "lucidos-core",
  "lucidos-diagnostic-log",
  "lucidos-engine",
+ "lucidos-home",
  "semver",
  "serde",
  "serde_json",
@@ -4688,6 +4691,53 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "lucidos-agent-loop"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "easy-ext",
+ "futures",
+ "git2",
+ "glob",
+ "image",
+ "libc",
+ "lucidos-agent-sandbox",
+ "lucidos-build-slot",
+ "lucidos-capabilities",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-engine-socket",
+ "lucidos-gateway-constants",
+ "lucidos-gateway-stamp",
+ "lucidos-home",
+ "lucidos-local-token",
+ "lucidos-owner-lock",
+ "rand 0.8.7",
+ "regex",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml 0.8.23",
+ "tower",
+ "tower-http",
+ "urlencoding",
  "uuid",
 ]
 
@@ -4728,7 +4778,63 @@ dependencies = [
 ]
 
 [[package]]
-name = "lucidos-agents-api"
+name = "lucidos-agent-session"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "easy-ext",
+ "futures",
+ "git2",
+ "glob",
+ "libc",
+ "lucidos-agent-sandbox",
+ "lucidos-build-slot",
+ "lucidos-capabilities",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-engine-socket",
+ "lucidos-gateway-constants",
+ "lucidos-gateway-stamp",
+ "lucidos-home",
+ "lucidos-local-token",
+ "lucidos-owner-lock",
+ "rand 0.8.7",
+ "regex",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml 0.8.23",
+ "tower",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "lucidos-agent-verdicts"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "minisign-verify",
+ "semver",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lucidos-api"
 version = "0.1.0"
 dependencies = [
  "age",
@@ -4787,6 +4893,96 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucidos-api-proxy"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "easy-ext",
+ "futures",
+ "hmac",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-engine-socket",
+ "lucidos-frame-capability",
+ "lucidos-gateway-constants",
+ "lucidos-gateway-stamp",
+ "lucidos-home",
+ "lucidos-local-token",
+ "lucidos-owner-lock",
+ "lucidos-tailscale",
+ "rand 0.8.7",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tower-http",
+ "urlencoding",
+ "uuid",
+ "wasmtime",
+ "wat",
+]
+
+[[package]]
+name = "lucidos-api-threads"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "easy-ext",
+ "futures",
+ "git2",
+ "glob",
+ "hyper",
+ "hyper-util",
+ "image",
+ "lucidos-build-slot",
+ "lucidos-capabilities",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-engine-socket",
+ "lucidos-frame-capability",
+ "lucidos-gateway-constants",
+ "lucidos-gateway-stamp",
+ "lucidos-home",
+ "lucidos-local-token",
+ "lucidos-owner-lock",
+ "lucidos-tailscale",
+ "rand 0.8.7",
+ "regex",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml 0.8.23",
+ "tower",
+ "tower-http",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
 name = "lucidos-app"
 version = "0.1.0"
 dependencies = [
@@ -4836,6 +5032,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucidos-chat"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "easy-ext",
+ "futures",
+ "glob",
+ "image",
+ "lucidos-build-slot",
+ "lucidos-capabilities",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-gateway-constants",
+ "lucidos-gateway-stamp",
+ "lucidos-home",
+ "lucidos-local-token",
+ "lucidos-tailscale",
+ "rand 0.8.7",
+ "regex",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml 0.8.23",
+ "tower",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
 name = "lucidos-claude-code-managed"
 version = "0.1.0"
 
@@ -4867,6 +5105,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "unicode-normalization",
@@ -4886,6 +5125,7 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "cron",
  "dotenvy",
  "fs2",
  "futures",
@@ -4973,7 +5213,6 @@ dependencies = [
  "futures",
  "hmac",
  "image",
- "lucidos-agents-api",
  "lucidos-engine",
  "lucidos-gateway-stamp",
  "lucidos-local-token",
@@ -5089,24 +5328,40 @@ dependencies = [
  "dotenvy",
  "fastembed",
  "futures",
+ "hmac",
  "image",
  "lucidos-agent-claude-code",
  "lucidos-agent-codex",
+ "lucidos-agent-loop",
  "lucidos-agent-pi",
- "lucidos-agents-api",
+ "lucidos-agent-session",
+ "lucidos-agent-verdicts",
+ "lucidos-api",
+ "lucidos-api-proxy",
+ "lucidos-api-threads",
+ "lucidos-chat",
  "lucidos-engine",
  "lucidos-engine-boot",
  "lucidos-engine-socket",
  "lucidos-event-hooks",
+ "lucidos-event-wait",
+ "lucidos-git",
+ "lucidos-guard",
  "lucidos-home",
+ "lucidos-landing",
  "lucidos-llm-providers",
  "lucidos-local-token",
  "lucidos-loopback-listener",
+ "lucidos-memory",
  "lucidos-owner-lock",
  "lucidos-pg-url",
  "lucidos-runtime",
+ "lucidos-scheduler",
+ "lucidos-tools",
+ "lucidos-voice",
  "regex",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5166,6 +5421,32 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
+ "uuid",
+]
+
+[[package]]
+name = "lucidos-event-wait"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures",
+ "libc",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-home",
+ "rand 0.8.7",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
  "toml 0.8.23",
  "uuid",
 ]
@@ -5246,6 +5527,7 @@ version = "0.1.0"
 name = "lucidos-gateway-stamp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hmac",
  "lucidos-local-token",
  "serde",
@@ -5276,6 +5558,68 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucidos-git"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "fs2",
+ "futures",
+ "git2",
+ "glob",
+ "libc",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-file-backup-exclusion",
+ "lucidos-home",
+ "regex",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.23",
+ "uuid",
+]
+
+[[package]]
+name = "lucidos-guard"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "glob",
+ "lucidos-agent-sandbox",
+ "lucidos-capabilities",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-home",
+ "lucidos-secret-store",
+ "rand 0.8.7",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml 0.8.23",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "unicode-normalization",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
 name = "lucidos-home"
 version = "0.1.0"
 dependencies = [
@@ -5290,6 +5634,35 @@ dependencies = [
  "lucidos-home",
  "serde",
  "tempfile",
+]
+
+[[package]]
+name = "lucidos-landing"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "fs2",
+ "futures",
+ "git2",
+ "lucidos-build-slot",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-home",
+ "lucidos-local-token",
+ "regex",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.23",
+ "uuid",
 ]
 
 [[package]]
@@ -5355,6 +5728,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucidos-memory"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "fastembed",
+ "futures",
+ "hf-hub",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-home",
+ "rand 0.8.7",
+ "rayon",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "lucidos-owner-lock"
 version = "0.1.0"
 dependencies = [
@@ -5409,6 +5808,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucidos-scheduler"
+version = "0.1.0"
+dependencies = [
+ "age",
+ "async-compression",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "fs2",
+ "futures",
+ "lucidos-agent-sandbox",
+ "lucidos-capabilities",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-home",
+ "lucidos-installs",
+ "lucidos-secret-store",
+ "lucidos-update-channel",
+ "p256",
+ "rand 0.8.7",
+ "regex",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-cron-scheduler",
+ "tokio-util",
+ "toml 0.8.23",
+ "urlencoding",
+ "uuid",
+ "web-push",
+ "zstd",
+]
+
+[[package]]
 name = "lucidos-secret-store"
 version = "0.1.0"
 dependencies = [
@@ -5439,11 +5880,94 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucidos-tools"
+version = "0.1.0"
+dependencies = [
+ "age",
+ "async-compression",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "easy-ext",
+ "futures",
+ "git2",
+ "glob",
+ "image",
+ "libc",
+ "lucidos-agent-sandbox",
+ "lucidos-build-slot",
+ "lucidos-capabilities",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-engine-socket",
+ "lucidos-frame-capability",
+ "lucidos-gateway-constants",
+ "lucidos-gateway-stamp",
+ "lucidos-home",
+ "lucidos-local-token",
+ "lucidos-owner-lock",
+ "lucidos-tailscale",
+ "native-tls",
+ "rand 0.8.7",
+ "regex",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-native-tls",
+ "tokio-stream",
+ "tokio-util",
+ "toml 0.8.23",
+ "tower",
+ "tower-http",
+ "urlencoding",
+ "uuid",
+ "zip",
+ "zstd",
+]
+
+[[package]]
 name = "lucidos-update-channel"
 version = "0.1.0"
 dependencies = [
  "semver",
  "url",
+]
+
+[[package]]
+name = "lucidos-voice"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "urlencoding",
+ "uuid",
 ]
 
 [[package]]

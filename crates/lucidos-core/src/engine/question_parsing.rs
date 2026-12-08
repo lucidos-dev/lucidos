@@ -73,9 +73,10 @@ fn parse_one_question(q: &serde_json::Value) -> ParsedQuestion {
 
 /// INVARIANT: The label prefix that marks a *quiet option* when a native
 /// question tool refuses extra fields beyond label, description and preview.
-/// The mark rides in the label: `[quiet]`, or `[quiet: <reply>]` to add a
-/// *quiet reply*. Chat and MCP question tools take `quiet` and `quiet_reply`
-/// fields instead.
+/// The mark rides in the label as `[quiet: <reply>]`, carrying the required
+/// *quiet reply*. Bare `[quiet]` is still parsed as quiet with `reply: None`
+/// so `check_quiet_options` can refuse it cleanly. Chat and MCP question tools
+/// take `quiet` and `quiet_reply` fields instead.
 pub const QUIET_LABEL_PREFIX: &str = "[quiet]";
 
 const QUIET_REPLY_PREFIX: &str = "[quiet:";

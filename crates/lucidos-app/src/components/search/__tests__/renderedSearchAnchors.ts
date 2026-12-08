@@ -54,7 +54,7 @@ const DYNAMIC_ANCHORS: Record<string, DynamicAnchor> = {
     kind: 'expands',
     anchors: () => LADDER_SURFACES.map(({ surface }) => ladderAnchor(surface)),
   },
-  'settings/PiBinaryRow.tsx `coding-agents:${agent.id}`': {
+  'settings/ManagedAgentBinaryRow.tsx `coding-agents:${agent.id}`': {
     kind: 'expands',
     anchors: () => AGENT_CATALOG
       .filter((a) => a.capabilities.supports_managed_install)

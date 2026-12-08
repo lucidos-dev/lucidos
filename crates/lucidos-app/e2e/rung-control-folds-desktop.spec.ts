@@ -1,7 +1,7 @@
 import { test, expect, type Page } from './fixtures';
 import {
   assertHealthy, navigateToApp, ensureOnThreadPane, uniqueMessage, newThread, waitForVisibleInput,
-  COMPOSER_FOLD_TRIGGER, hideDashboardRail,
+  COMPOSER_FOLD_TRIGGER, hideDashboardRail, pickComposeDestination,
 } from './helpers';
 import { createCCThreadWithChange, cleanupCCThread } from './db-helpers';
 
@@ -53,7 +53,7 @@ test.describe('The rung pill folds into the ⋯ menu', () => {
     await hideDashboardRail(page);
     await navigateToApp(page);
     await newThread(page);
-    await ensureOnThreadPane(page);
+    await pickComposeDestination(page);
     const input = await waitForVisibleInput(page);
     await input.fill(uniqueMessage('rung-compose'));
     await expect(page.locator('.prompt-actions-row:visible .rung-pill:not([data-pending])')).toBeVisible();

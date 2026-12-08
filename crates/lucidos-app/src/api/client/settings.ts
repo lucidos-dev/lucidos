@@ -10,7 +10,7 @@ import type {
   Notification,
   OAuthAccountInfo,
 } from '../../store/types';
-import type { AgentBinariesResponse, ApiResult, CodingAgentLadder, CodingAgentLadderSurface, IntelligenceLadder, IntelligenceRung, LadderSurface, BackgroundModels, CredentialsListResponse, DeviceInfo, EmbeddingModelStatus, EnvVarsListResponse, RecallDateResponse, RecallZoomResponse, SummaryTreeThreadsResponse, SummaryTreeTop, TreeBackfill, TreeBackfillEstimate, MemoryEntriesResponse, MemorySourceResponse, MemoryStatsResponse, NotificationsResponse } from '../types';
+import type { AgentBinariesResponse, AgentBinaryStatus, ApiResult, CodingAgent, CodingAgentLadder, CodingAgentLadderSurface, IntelligenceLadder, IntelligenceRung, LadderSurface, BackgroundModels, CredentialsListResponse, DeviceInfo, EmbeddingModelStatus, EnvVarsListResponse, RecallDateResponse, RecallZoomResponse, SummaryTreeThreadsResponse, SummaryTreeTop, TreeBackfill, TreeBackfillEstimate, MemoryEntriesResponse, MemorySourceResponse, MemoryStatsResponse, NotificationsResponse } from '../types';
 
 export function getNotifications(params?: {
   limit?: number;
@@ -127,6 +127,62 @@ export function installPi(): Promise<PiInstallStatus> {
 
 export function removePi(): Promise<PiInstallStatus> {
   return json(`${PI_INSTALL_API}/remove`, { method: 'POST' });
+}
+
+export interface CodingAgentUpdateStatus {
+  agent: CodingAgent;
+  state: PiInstallStatus['state'];
+  source: AgentBinaryStatus['source'];
+  path: string | null;
+  installed_version: string | null;
+  latest_version: string | null;
+  archive_size_bytes: number | null;
+  source_host: string;
+  update_pending: boolean;
+  skipped: boolean;
+  last_error: string | null;
+  check_error: string | null;
+}
+
+export interface CodingAgentVersion {
+  agent: CodingAgent;
+  version: string;
+}
+
+const CODING_AGENT_API = `${API}/coding-agents`;
+
+export function getCodingAgentUpdates(): Promise<CodingAgentUpdateStatus[]> {
+  return json(`${CODING_AGENT_API}/updates`);
+}
+
+async function postAgentUpdate(path: string, body?: unknown, timeout?: number): Promise<void> {
+  await text(`${CODING_AGENT_API}/${path}`, {
+    method: 'POST',
+    ...(body === undefined ? {} : {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  }, timeout);
+}
+
+export function checkCodingAgentUpdates(): Promise<void> {
+  return postAgentUpdate('updates/check', undefined, 60_000);
+}
+
+export function skipCodingAgentUpdates(versions: CodingAgentVersion[]): Promise<void> {
+  return postAgentUpdate('updates/skip', versions);
+}
+
+export function installCodingAgentUpdates(versions: CodingAgentVersion[]): Promise<void> {
+  return postAgentUpdate('updates/install-all', versions, 600_000);
+}
+
+export function installCodingAgent(agent: CodingAgent, version?: string): Promise<void> {
+  return postAgentUpdate(`${agent}/install`, version ? { version } : undefined, 600_000);
+}
+
+export function removeCodingAgent(agent: CodingAgent): Promise<void> {
+  return postAgentUpdate(`${agent}/remove`);
 }
 
 export function getCodingAgentBinaries(): Promise<AgentBinariesResponse> {

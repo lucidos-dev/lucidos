@@ -163,7 +163,7 @@ pub const TABLES: &[TableRule] = &[
     },
     TableRule {
         table: "user_only_message_push_receipts",
-        owners: &["scheduler/push.rs"],
+        owners: &["ports/notifications/mod.rs"],
         announcement: Announcement::Silent { reason: "Internal transport receipts prevent replaying completed targets." },
     },
     TableRule {
@@ -175,7 +175,10 @@ pub const TABLES: &[TableRule] = &[
     },
     TableRule {
         table: "apply_all_batches",
-        owners: &["engine/apply_all_driver.rs"],
+        owners: &[
+            "engine/apply_all_driver.rs",
+            "engine/restore_boot_settlement.rs",
+        ],
         announcement: Announcement::Announced {
             events: &["ApplyAllBatchStarted", "ApplyAllBatchCompleted"],
             exempt: &[],
@@ -183,7 +186,11 @@ pub const TABLES: &[TableRule] = &[
     },
     TableRule {
         table: "standing_applies",
-        owners: &["api/threads/delete.rs", "engine/standing_apply.rs"],
+        owners: &[
+            "api/threads/delete.rs",
+            "engine/restore_boot_settlement.rs",
+            "engine/standing_apply.rs",
+        ],
         announcement: Announcement::Announced {
             events: &[
                 "StandingApplyArmed",
@@ -456,7 +463,7 @@ pub const TABLES: &[TableRule] = &[
     },
     TableRule {
         table: "notification_reads",
-        owners: &["scheduler/notifications.rs"],
+        owners: &["ports/notifications/store.rs"],
         announcement: Announcement::Announced {
             events: &["NotificationRead", "NotificationsAllRead"],
             exempt: &[],
@@ -467,7 +474,7 @@ pub const TABLES: &[TableRule] = &[
         owners: &[
             "api/threads/delete.rs",
             "engine/event_bus_projection_system.rs",
-            "scheduler/notifications.rs",
+            "ports/notifications/store.rs",
         ],
         announcement: Announcement::Announced {
             events: &[
@@ -636,6 +643,14 @@ pub const TABLES: &[TableRule] = &[
         },
     },
     TableRule {
+        table: "raw_credential_grants",
+        owners: &["core/raw_credential_grants.rs"],
+        announcement: Announcement::Announced {
+            events: &["RawCredentialAccessGranted", "RawCredentialAccessRevoked"],
+            exempt: &[],
+        },
+    },
+    TableRule {
         table: "push_log",
         owners: &["scheduler/push_test_log.rs"],
         announcement: Announcement::Silent {
@@ -645,7 +660,7 @@ pub const TABLES: &[TableRule] = &[
     },
     TableRule {
         table: "push_subscriptions",
-        owners: &["core/devices.rs", "scheduler/push.rs"],
+        owners: &["core/devices.rs", "ports/notifications/mod.rs"],
         announcement: Announcement::Silent {
             reason: "The browser-issued Web Push endpoint for a device. The \
                      user-visible half of that state is devices.push_enabled, \
@@ -683,7 +698,7 @@ pub const TABLES: &[TableRule] = &[
     },
     TableRule {
         table: "summary_tree_nodes",
-        owners: &["engine/summary_tree/store.rs"],
+        owners: &["engine/summary_tree/store.rs", "ports/memory.rs"],
         announcement: Announcement::Silent {
             reason: "Summary tree nodes, a derived index like memory_entries: \
                      every node is rebuilt from events that were themselves \
@@ -695,7 +710,7 @@ pub const TABLES: &[TableRule] = &[
     },
     TableRule {
         table: "summary_tree_scopes",
-        owners: &["engine/summary_tree/store.rs"],
+        owners: &["engine/summary_tree/store.rs", "ports/memory.rs"],
         announcement: Announcement::Silent {
             reason: "The compactor's durable progress: the newest event each \
                      summary tree reflects, and the workspace's ready flag. \
@@ -755,6 +770,26 @@ pub const TABLES: &[TableRule] = &[
         announcement: Announcement::Projection {
             of: "the ThreadQueued / ThreadQueueAdmitted / ThreadQueueDropped / \
                  ThreadQueueCompleted stream the queue emits as it decides",
+        },
+    },
+    TableRule {
+        table: "thread_turn_states",
+        owners: &[
+            "engine/event_bus/turn_state.rs",
+            "engine/event_bus/turn_state_backfill.rs",
+        ],
+        announcement: Announcement::Projection {
+            of: "thread events that mark turn activity, requests and completion",
+        },
+    },
+    TableRule {
+        table: "open_tool_calls",
+        owners: &[
+            "engine/event_bus/turn_state.rs",
+            "engine/event_bus/turn_state_backfill.rs",
+        ],
+        announcement: Announcement::Projection {
+            of: "ToolCalled and ToolResult events, paired within each thread",
         },
     },
     TableRule {
@@ -842,6 +877,13 @@ pub const TABLES: &[TableRule] = &[
                           than once per arrival.",
                 },
             ],
+        },
+    },
+    TableRule {
+        table: "workspace_path_relocations",
+        owners: &["core/workspace_relocation.rs"],
+        announcement: Announcement::Silent {
+            reason: "Records the historical event boundary once path rebasing commits.",
         },
     },
 ];

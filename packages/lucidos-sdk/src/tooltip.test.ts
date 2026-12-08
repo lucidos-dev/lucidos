@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   isRedundantTooltip,
+  visibleElementText,
   isTouchSwipe,
   reanchorToTarget,
   computeTooltipAnchor,
@@ -42,6 +43,13 @@ describe('isRedundantTooltip', () => {
 
   it('keeps tooltip when visibly truncated, even if text matches', () => {
     expect(isRedundantTooltip('very-long-file-name.tsx', 'very-long-file-name.tsx', true)).toBe(false);
+  });
+
+  it('prefers innerText over textContent so CSS-hidden labels do not suppress tooltips', () => {
+    const visible = visibleElementText({ innerText: '', textContent: 'Claude Code' });
+    expect(visible).toBe('');
+    expect(isRedundantTooltip(visible, 'Claude Code', false)).toBe(false);
+    expect(visibleElementText({ innerText: undefined as unknown as string, textContent: 'Pi' })).toBe('Pi');
   });
 });
 

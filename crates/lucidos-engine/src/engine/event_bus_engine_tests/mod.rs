@@ -12,7 +12,6 @@ use chrono::Utc;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-mod command_permission;
 mod late_tool_result_keeps_question;
 mod live_event_waits;
 mod pending_change_watch;

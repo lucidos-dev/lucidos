@@ -93,7 +93,7 @@ pub async fn combined_thread_search(
     let store = engine.event_store();
 
     let semantic_future = async {
-        let index = engine.memory_index.as_ref()?;
+        let index = engine.memory_index()?;
         let embedding = match engine.embedder.embed(q).await {
             Ok(e) => e,
             Err(e) => {

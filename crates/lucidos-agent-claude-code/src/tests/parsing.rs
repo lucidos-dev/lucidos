@@ -536,10 +536,11 @@ fn a_streamed_parent_call_reports_how_long_it_streamed() {
         "the call streamed for at least 20 ms, got {duration:?}"
     );
 
-    let sub = parse_line(
+    parse_line(
         &mut state,
         &streamed_frame("msg_s", TEXT_BLOCK, Some("toolu_agent")),
     );
+    let sub = parse_line(&mut state, &task_notification("toolu_agent", None));
     let sub_duration = sub.iter().find_map(|e| match e {
         AgentEvent::Usage { duration_ms, .. } => Some(*duration_ms),
         _ => None,
@@ -583,10 +584,11 @@ fn a_call_without_a_message_delta_reports_when_the_next_one_starts() {
 fn a_sub_agent_frame_still_reports_while_a_parent_message_is_open() {
     let mut state = CcStreamState::default();
     parse_line(&mut state, &message_start("msg_parent", 2, 0, 7_096));
-    let sub = parse_line(
+    parse_line(
         &mut state,
         &streamed_frame("msg_sub", TOOL_BLOCK, Some("toolu_parent")),
     );
+    let sub = parse_line(&mut state, &task_notification("toolu_parent", None));
     let parent_end = parse_line(&mut state, &message_delta(2, 0, 7_096, 168));
 
     assert_eq!(usages(&sub), vec![(2, 0, 26_845, 4)]);
@@ -607,11 +609,12 @@ fn usage_models(events: &[AgentEvent]) -> Vec<Option<&str>> {
 fn a_sub_agent_usage_names_its_own_model_not_the_parents() {
     let mut state = CcStreamState::default();
     parse_line(&mut state, &message_start("msg_parent", 2, 0, 7_096));
-    let sub = parse_line(
+    parse_line(
         &mut state,
         &streamed_frame("msg_sub", TOOL_BLOCK, Some("toolu_parent"))
             .replace("claude-sonnet-5", "claude-haiku-4-5-20251001"),
     );
+    let sub = parse_line(&mut state, &task_notification("toolu_parent", None));
     let parent_end = parse_line(&mut state, &message_delta(2, 0, 7_096, 168));
 
     assert_eq!(usage_models(&sub), vec![Some("claude-haiku-4-5-20251001")]);
@@ -639,10 +642,14 @@ fn parents(events: &[AgentEvent]) -> Vec<Option<&str>> {
 #[test]
 fn a_sub_agent_call_and_its_usage_name_the_spawning_agent_call() {
     let mut state = CcStreamState::default();
-    let sub = parse_line(
+    let mut sub = parse_line(
         &mut state,
         &streamed_frame("msg_sub", TOOL_BLOCK, Some("toolu_agent")),
     );
+    sub.extend(parse_line(
+        &mut state,
+        &task_notification("toolu_agent", None),
+    ));
 
     assert_eq!(
         parents(&sub),
@@ -665,18 +672,21 @@ fn api_call_ids(events: &[AgentEvent]) -> Vec<Option<&str>> {
 #[test]
 fn a_sub_agent_batch_and_its_usage_share_one_api_call_id() {
     let mut state = CcStreamState::default();
-    let first = parse_line(
+    let mut events = parse_line(
         &mut state,
         &streamed_frame("msg_sub", TOOL_BLOCK, Some("toolu_agent")),
     );
-    let second = parse_line(
+    events.extend(parse_line(
         &mut state,
         &streamed_frame("msg_sub", TOOL_BLOCK, Some("toolu_agent")),
-    );
+    ));
+    events.extend(parse_line(
+        &mut state,
+        &task_notification("toolu_agent", None),
+    ));
 
-    assert_eq!(kinds(&first), vec!["tool_use", "usage"]);
-    assert_eq!(api_call_ids(&first), vec![Some("msg_sub"), Some("msg_sub")]);
-    assert_eq!(api_call_ids(&second), vec![Some("msg_sub")]);
+    assert_eq!(kinds(&events), vec!["tool_use", "tool_use", "usage"]);
+    assert_eq!(api_call_ids(&events), vec![Some("msg_sub"); 3]);
 }
 
 #[test]
@@ -734,17 +744,21 @@ fn a_sub_agent_usage_claimed_on_a_thinking_frame_follows_its_call() {
         &mut state,
         &streamed_frame("msg_t", THINKING_BLOCK, Some("toolu_agent")),
     );
-    let call = parse_line(
+    let mut call = parse_line(
         &mut state,
         &streamed_frame("msg_t", TOOL_BLOCK, Some("toolu_agent")),
     );
+    call.extend(parse_line(
+        &mut state,
+        &task_notification("toolu_agent", None),
+    ));
 
     assert!(kinds(&thinking).is_empty(), "got {thinking:?}");
     assert_eq!(kinds(&call), vec!["tool_use", "usage"]);
 }
 
 #[test]
-fn a_held_sub_agent_usage_reports_when_the_turn_ends() {
+fn a_held_sub_agent_usage_reports_when_the_stream_ends() {
     let mut state = CcStreamState::default();
     parse_line(
         &mut state,
@@ -754,8 +768,10 @@ fn a_held_sub_agent_usage_reports_when_the_turn_ends() {
         &mut state,
         r#"{"type":"result","subtype":"success","result":"done","duration_ms":1}"#,
     );
+    let eof = state.release_held_usage();
 
-    assert_eq!(kinds(&end), vec!["usage", "result"]);
+    assert_eq!(kinds(&end), vec!["result"]);
+    assert_eq!(kinds(&eof), vec!["usage"]);
 }
 
 #[test]
@@ -1736,4 +1752,364 @@ fn parse_line_extracts_init_from_system_init_event() {
         }
         other => panic!("Expected Init, got {:?}", other),
     }
+}
+
+fn sub_agent_frame(
+    message_id: &str,
+    model: &str,
+    parent_tool_use_id: &str,
+    block: &str,
+    (input, cache_read, cache_creation, output): (u64, u64, u64, u64),
+) -> String {
+    format!(
+        r#"{{"type":"assistant","parent_tool_use_id":"{parent_tool_use_id}","message":{{"id":"{message_id}","role":"assistant","model":"{model}","content":[{block}],"usage":{{"input_tokens":{input},"cache_read_input_tokens":{cache_read},"cache_creation_input_tokens":{cache_creation},"output_tokens":{output}}}}}}}"#
+    )
+}
+
+fn task_notification(tool_use_id: &str, output_file: Option<&str>) -> String {
+    match output_file {
+        Some(path) => serde_json::json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "agent_task_1",
+            "tool_use_id": tool_use_id,
+            "status": "completed",
+            "output_file": path,
+        })
+        .to_string(),
+        None => serde_json::json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "agent_task_1",
+            "tool_use_id": tool_use_id,
+            "status": "completed",
+        })
+        .to_string(),
+    }
+}
+
+#[test]
+fn sub_agent_records_final_output_tokens_once_across_frames_not_early_or_summed() {
+    // Sanitized regression fixture: same subagent API call arrives with an early
+    // output count of 8 and a later frame with the final count of 1,464.
+    // Lucidos must record 1,464 once, not 8 or 1,472.
+    let mut state = CcStreamState::default();
+    let early = sub_agent_frame(
+        "msg_sub_regress",
+        "claude-haiku-4-5-20251001",
+        "toolu_agent_1",
+        TOOL_BLOCK,
+        (3, 12_000, 4_500, 8),
+    );
+    let final_frame = sub_agent_frame(
+        "msg_sub_regress",
+        "claude-haiku-4-5-20251001",
+        "toolu_agent_1",
+        TEXT_BLOCK,
+        (3, 12_000, 4_500, 1_464),
+    );
+    let done = r#"{"type":"result","subtype":"success","result":"done","duration_ms":50}"#;
+
+    let mut all = parse_line(&mut state, &early);
+    all.extend(parse_line(&mut state, &final_frame));
+    all.extend(parse_line(&mut state, done));
+    all.extend(state.release_held_usage());
+
+    assert_eq!(usages(&all), vec![(3, 12_000, 4_500, 1_464)]);
+    assert_eq!(usage_models(&all), vec![Some("claude-haiku-4-5-20251001")]);
+    let usage_event = all
+        .iter()
+        .find(|e| matches!(e, AgentEvent::Usage { .. }))
+        .expect("expected one Usage event");
+    match usage_event {
+        AgentEvent::Usage {
+            parent_tool_use_id,
+            api_call_id,
+            output_tokens,
+            ..
+        } => {
+            assert_eq!(parent_tool_use_id.as_deref(), Some("toolu_agent_1"));
+            assert_eq!(api_call_id.as_deref(), Some("msg_sub_regress"));
+            assert_eq!(*output_tokens, 1_464);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn sub_agent_upgrades_early_stdout_usage_from_task_notification_transcript() {
+    // Real Claude Code 2.1.x stream shape: stdout subagent assistant frames carry
+    // only the message_start placeholder output_tokens (e.g. 8), while the
+    // task_notification's output_file transcript holds the final usage (1,464).
+    let dir = tempfile::tempdir().unwrap();
+    let transcript_path = dir.path().join("agent-sub1.jsonl");
+    let transcript = [
+        r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"inspect"}}"#,
+        r#"{"type":"assistant","isSidechain":true,"message":{"id":"msg_sub_regress","model":"claude-haiku-4-5-20251001","stop_reason":"tool_use","content":[{"type":"thinking","thinking":""}],"usage":{"input_tokens":3,"cache_read_input_tokens":12000,"cache_creation_input_tokens":4500,"cache_creation":{"ephemeral_1h_input_tokens":4500,"ephemeral_5m_input_tokens":0},"output_tokens":1464}}}"#,
+        r#"{"type":"assistant","isSidechain":true,"message":{"id":"msg_sub_regress","model":"claude-haiku-4-5-20251001","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}],"usage":{"input_tokens":3,"cache_read_input_tokens":12000,"cache_creation_input_tokens":4500,"cache_creation":{"ephemeral_1h_input_tokens":4500,"ephemeral_5m_input_tokens":0},"output_tokens":1464}}}"#,
+        r#"{"type":"assistant","isSidechain":true,"message":{"id":"msg_sub_text_only","model":"claude-haiku-4-5-20251001","stop_reason":"end_turn","content":[{"type":"text","text":"summary"}],"usage":{"input_tokens":2,"cache_read_input_tokens":16500,"cache_creation_input_tokens":100,"output_tokens":312}}}"#,
+        r#"{"type":"assistant","isSidechain":true,"isApiErrorMessage":true,"message":{"id":"msg_err","model":"<synthetic>","content":[{"type":"text","text":"API Error"}],"usage":{"input_tokens":0,"output_tokens":0}}}"#,
+    ]
+    .join("\n");
+    std::fs::write(&transcript_path, transcript).unwrap();
+
+    let mut state = CcStreamState::default();
+    let early = sub_agent_frame(
+        "msg_sub_regress",
+        "claude-haiku-4-5-20251001",
+        "toolu_agent_1",
+        TOOL_BLOCK,
+        (3, 12_000, 4_500, 8),
+    );
+    let early_text_only = sub_agent_frame(
+        "msg_sub_text_only",
+        "claude-haiku-4-5-20251001",
+        "toolu_agent_1",
+        TEXT_BLOCK,
+        (2, 16_500, 100, 3),
+    );
+    let notify = task_notification("toolu_agent_1", Some(transcript_path.to_str().unwrap()));
+    let done = r#"{"type":"result","subtype":"success","result":"done","duration_ms":50}"#;
+
+    let mut all = parse_line(&mut state, &early);
+    all.extend(parse_line(&mut state, &early_text_only));
+    all.extend(parse_line(&mut state, &notify));
+    all.extend(state.resolve_pending_transcript_flushes());
+    all.extend(parse_line(&mut state, done));
+
+    assert_eq!(
+        usages(&all),
+        vec![(3, 12_000, 4_500, 1_464), (2, 16_500, 100, 312)]
+    );
+    assert_eq!(cache_creation_1h(&all), vec![Some(4_500), None]);
+    assert_eq!(
+        usage_models(&all),
+        vec![
+            Some("claude-haiku-4-5-20251001"),
+            Some("claude-haiku-4-5-20251001")
+        ]
+    );
+    let usage_calls: Vec<_> = all
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Usage {
+                parent_tool_use_id,
+                api_call_id,
+                ..
+            } => Some((parent_tool_use_id.as_deref(), api_call_id.as_deref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usage_calls,
+        vec![
+            (Some("toolu_agent_1"), Some("msg_sub_regress")),
+            (Some("toolu_agent_1"), Some("msg_sub_text_only")),
+        ]
+    );
+}
+
+#[test]
+fn interleaved_sub_agents_do_not_overwrite_each_other_or_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("agent-a.jsonl");
+    let path_b = dir.path().join("agent-b.jsonl");
+    std::fs::write(
+        &path_a,
+        r#"{"type":"assistant","message":{"id":"msg_a1","model":"claude-haiku-4-5-20251001","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}],"usage":{"input_tokens":1,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"output_tokens":500}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &path_b,
+        r#"{"type":"assistant","message":{"id":"msg_b1","model":"claude-sonnet-5","content":[{"type":"tool_use","id":"t2","name":"Grep","input":{}}],"usage":{"input_tokens":4,"cache_read_input_tokens":2000,"cache_creation_input_tokens":200,"output_tokens":900}}}"#,
+    )
+    .unwrap();
+
+    let mut state = CcStreamState::default();
+    parse_line(&mut state, &message_start("msg_parent", 2, 500, 1_000));
+    parse_line(
+        &mut state,
+        &sub_agent_frame(
+            "msg_a1",
+            "claude-haiku-4-5-20251001",
+            "toolu_a",
+            TOOL_BLOCK,
+            (1, 1_000, 100, 5),
+        ),
+    );
+    parse_line(
+        &mut state,
+        &sub_agent_frame(
+            "msg_b1",
+            "claude-sonnet-5",
+            "toolu_b",
+            TOOL_BLOCK,
+            (4, 2_000, 200, 7),
+        ),
+    );
+    let mut flushed_a = parse_line(
+        &mut state,
+        &task_notification("toolu_a", Some(path_a.to_str().unwrap())),
+    );
+    flushed_a.extend(state.resolve_pending_transcript_flushes());
+    let parent_end = parse_line(&mut state, &message_delta(2, 500, 1_000, 222));
+    let mut flushed_b = parse_line(
+        &mut state,
+        &task_notification("toolu_b", Some(path_b.to_str().unwrap())),
+    );
+    flushed_b.extend(state.resolve_pending_transcript_flushes());
+
+    assert_eq!(usages(&flushed_a), vec![(1, 1_000, 100, 500)]);
+    assert_eq!(
+        usage_models(&flushed_a),
+        vec![Some("claude-haiku-4-5-20251001")]
+    );
+    assert_eq!(usages(&parent_end), vec![(2, 500, 1_000, 222)]);
+    assert_eq!(usages(&flushed_b), vec![(4, 2_000, 200, 900)]);
+    assert_eq!(usage_models(&flushed_b), vec![Some("claude-sonnet-5")]);
+}
+
+#[test]
+fn sub_agent_retains_best_observed_usage_when_transcript_is_unavailable() {
+    let mut state = CcStreamState::default();
+    parse_line(
+        &mut state,
+        &sub_agent_frame(
+            "msg_sub_fallback",
+            "claude-haiku-4-5-20251001",
+            "toolu_agent_missing",
+            TOOL_BLOCK,
+            (2, 5_000, 300, 8),
+        ),
+    );
+    parse_line(
+        &mut state,
+        &sub_agent_frame(
+            "msg_sub_fallback",
+            "claude-haiku-4-5-20251001",
+            "toolu_agent_missing",
+            TEXT_BLOCK,
+            (2, 5_000, 300, 42),
+        ),
+    );
+    let mut flushed = parse_line(
+        &mut state,
+        &task_notification(
+            "toolu_agent_missing",
+            Some("/nonexistent/path/subagent.jsonl"),
+        ),
+    );
+    flushed.extend(state.resolve_pending_transcript_flushes());
+
+    assert_eq!(usages(&flushed), vec![(2, 5_000, 300, 42)]);
+}
+
+#[test]
+fn resumed_sub_agent_transcript_does_not_re_report_previous_turns_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let transcript_path = dir.path().join("agent-resumed.jsonl");
+    let turn1_line = r#"{"type":"assistant","message":{"id":"msg_turn1","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"part 1"}],"usage":{"input_tokens":2,"cache_read_input_tokens":1000,"cache_creation_input_tokens":500,"output_tokens":250}}}"#;
+    std::fs::write(&transcript_path, format!("{turn1_line}\n")).unwrap();
+
+    // Process 1 runs turn 1 of the sub-agent.
+    let mut proc1 = CcStreamState::default();
+    parse_line(
+        &mut proc1,
+        &sub_agent_frame(
+            "msg_turn1",
+            "claude-haiku-4-5-20251001",
+            "toolu_a",
+            TEXT_BLOCK,
+            (2, 1_000, 500, 3),
+        ),
+    );
+    let mut t1 = parse_line(
+        &mut proc1,
+        &task_notification("toolu_a", Some(transcript_path.to_str().unwrap())),
+    );
+    t1.extend(proc1.resolve_pending_transcript_flushes());
+
+    // Process 2 restarts with `--resume` (fresh CcStreamState) and resumes
+    // the same sub-agent; the transcript still holds turn 1 plus turn 2.
+    let turn2_line = r#"{"type":"assistant","message":{"id":"msg_turn2","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"part 2"}],"usage":{"input_tokens":3,"cache_read_input_tokens":1500,"cache_creation_input_tokens":100,"output_tokens":400}}}"#;
+    std::fs::write(&transcript_path, format!("{turn1_line}\n{turn2_line}\n")).unwrap();
+
+    let mut proc2 = CcStreamState::default();
+    parse_line(
+        &mut proc2,
+        &sub_agent_frame(
+            "msg_turn2",
+            "claude-haiku-4-5-20251001",
+            "toolu_a_resume",
+            TEXT_BLOCK,
+            (3, 1_500, 100, 4),
+        ),
+    );
+    let mut t2 = parse_line(
+        &mut proc2,
+        &task_notification("toolu_a_resume", Some(transcript_path.to_str().unwrap())),
+    );
+    t2.extend(proc2.resolve_pending_transcript_flushes());
+
+    assert_eq!(usages(&t1), vec![(2, 1_000, 500, 250)]);
+    assert_eq!(usages(&t2), vec![(3, 1_500, 100, 400)]);
+}
+
+#[test]
+fn non_sub_agent_task_notification_ignores_output_file() {
+    // A background Bash task emits `task_notification` with its raw stdout
+    // log in `output_file`. Even if that log contains JSON shaped like an
+    // assistant message, no Usage event may be fabricated.
+    let dir = tempfile::tempdir().unwrap();
+    let bash_log = dir.path().join("bash-task.output");
+    std::fs::write(
+        &bash_log,
+        r#"{"type":"assistant","message":{"id":"msg_fake_from_bash","model":"claude-sonnet-5","content":[{"type":"text","text":"printed by test"}],"usage":{"input_tokens":500,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":999}}}"#,
+    )
+    .unwrap();
+
+    let mut state = CcStreamState::default();
+    let mut events = parse_line(
+        &mut state,
+        &task_notification("toolu_bash_bg", Some(bash_log.to_str().unwrap())),
+    );
+    events.extend(state.resolve_pending_transcript_flushes());
+
+    assert!(usages(&events).is_empty());
+}
+
+#[test]
+fn tool_result_and_turn_result_before_task_notification_keep_transcript_upgrade() {
+    // Both a parent `tool_result` (foreground or background launch) and a
+    // turn `result` (background agent finishing in a later turn) can arrive
+    // before `task_notification`. Neither may lock in placeholder tokens.
+    let dir = tempfile::tempdir().unwrap();
+    let transcript_path = dir.path().join("agent-late.jsonl");
+    std::fs::write(
+        &transcript_path,
+        r#"{"type":"assistant","message":{"id":"msg_late","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":3,"cache_read_input_tokens":12000,"cache_creation_input_tokens":4500,"output_tokens":1464}}}"#,
+    )
+    .unwrap();
+
+    let mut state = CcStreamState::default();
+    let early = sub_agent_frame(
+        "msg_late",
+        "claude-haiku-4-5-20251001",
+        "toolu_bg_agent",
+        TOOL_BLOCK,
+        (3, 12_000, 4_500, 8),
+    );
+    let parent_tool_result = r#"{"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bg_agent","content":"Async agent launched"}]}}"#;
+    let turn_result =
+        r#"{"type":"result","subtype":"success","result":"waiting","duration_ms":20}"#;
+    let notify = task_notification("toolu_bg_agent", Some(transcript_path.to_str().unwrap()));
+
+    let mut before_notify = parse_line(&mut state, &early);
+    before_notify.extend(parse_line(&mut state, parent_tool_result));
+    before_notify.extend(parse_line(&mut state, turn_result));
+    assert!(usages(&before_notify).is_empty());
+
+    let mut at_notify = parse_line(&mut state, &notify);
+    at_notify.extend(state.resolve_pending_transcript_flushes());
+    assert_eq!(usages(&at_notify), vec![(3, 12_000, 4_500, 1_464)]);
 }

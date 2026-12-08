@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { applyAppearanceBoot, type BootOptions } from './appearanceBoot';
 import { configure } from '../_fetch';
+import { PREF_UI_SCALE } from '../generated/preference-catalog';
 
 const SHELL: BootOptions = {
   styleReset: true,
@@ -151,7 +152,13 @@ describe('a device with nothing stored', () => {
     expect(rec.props['--font-ui']).toContain("'Fira Code'");
     expect(rec.props['--font-features-text']).toBe('"liga" 0, "calt" 0');
     expect(rec.props['--font-features-code']).toBe('"liga" 1, "calt" 1');
-    expect(rec.props['--user-ui-scale']).toBeUndefined();
+  });
+
+  it('paints the catalog scale default, so the loaded fallback does not change it', () => {
+    setEnv({});
+    applyAppearanceBoot(SHELL);
+
+    expect(rec.props['--user-ui-scale']).toBe(`${PREF_UI_SCALE.fallback}%`);
   });
 
   it('resolves the same default to dark on a dark OS', () => {

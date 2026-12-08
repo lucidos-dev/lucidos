@@ -67,6 +67,96 @@ async fn read_through(pool: &PgPool, thread_id: Uuid, before: i64) -> Result<i64
     .await
 }
 
+/// INVARIANT: SQL for "input `m` on thread `$1` was neither read by the coding agent nor removed".
+pub const UNSETTLED_INPUT_SQL: &str = "NOT EXISTS (SELECT 1 FROM events r WHERE r.thread_id = $1 \
+     AND r.event_type = 'CodingAgentInputRead' AND r.payload->>'input_event_id' = m.id::text) \
+     AND NOT EXISTS (SELECT 1 FROM events t WHERE t.thread_id = $1 \
+     AND t.event_type = 'QueuedMessageRemoved' AND t.payload->>'removed_message_id' = m.id::text)";
+
+/// INVARIANT: SQL for "the engine withdrew child report `m` on thread `$1` for a mid-turn take".
+pub const CHILD_REPORT_OFFERED_SQL: &str = "EXISTS (SELECT 1 FROM events o WHERE o.thread_id = $1 \
+     AND o.event_type = 'ChildReportTakeOffered' AND o.payload->>'input_event_id' = m.id::text)";
+
+/// INVARIANT: SQL for "the agent never acknowledged a take of input `m` on thread `$1`".
+pub const NOT_TAKEN_SQL: &str = "NOT EXISTS (SELECT 1 FROM events k WHERE k.thread_id = $1 \
+     AND k.event_type = 'ChildReportTaken' AND k.payload->>'input_event_id' = m.id::text)";
+
+pub async fn child_report_was_taken(pool: &PgPool, thread_id: Uuid, card_id: Uuid) -> bool {
+    let taken = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM events m WHERE m.thread_id = $1 AND m.id = $2 \
+           AND m.event_type = 'ChildThreadCompleted' AND NOT ({NOT_TAKEN_SQL}))"
+    ))
+    .bind(thread_id)
+    .bind(card_id)
+    .fetch_one(pool)
+    .await;
+    match taken {
+        Ok(taken) => taken,
+        Err(e) => {
+            crate::log_legacy!("[ChildReports] Take of card {card_id} unreadable: {e}");
+            false
+        }
+    }
+}
+
+pub async fn child_report_is_settled(pool: &PgPool, thread_id: Uuid, card_id: Uuid) -> bool {
+    let settled = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM events m WHERE m.thread_id = $1 AND m.id = $2 \
+           AND m.event_type = 'ChildThreadCompleted' \
+           AND NOT ({UNSETTLED_INPUT_SQL} AND {NOT_TAKEN_SQL}))"
+    ))
+    .bind(thread_id)
+    .bind(card_id)
+    .fetch_one(pool)
+    .await;
+    match settled {
+        Ok(settled) => settled,
+        Err(e) => {
+            crate::log_legacy!("[ChildReports] Settlement of card {card_id} unreadable: {e}");
+            false
+        }
+    }
+}
+
+pub async fn owed_offered_child_reports(
+    pool: &PgPool,
+    thread_id: Uuid,
+) -> Result<Vec<crate::engine::AgentUserInput>, sqlx::Error> {
+    owed_offered_child_reports_since(pool, thread_id, 0).await
+}
+
+pub async fn owed_offered_child_reports_since(
+    pool: &PgPool,
+    thread_id: Uuid,
+    since_sequence: i64,
+) -> Result<Vec<crate::engine::AgentUserInput>, sqlx::Error> {
+    use crate::engine::{AgentInputKind, AgentUserInput};
+    let rows: Vec<crate::core::EventRow> = sqlx::query_as(&format!(
+        "SELECT id, event_type, payload, created, thread_id, sequence FROM events m \
+         WHERE m.thread_id = $1 AND m.event_type = 'ChildThreadCompleted' \
+           AND m.sequence > $2 \
+           AND {CHILD_REPORT_OFFERED_SQL} \
+           AND {UNSETTLED_INPUT_SQL} \
+           AND {NOT_TAKEN_SQL} \
+         ORDER BY m.sequence ASC"
+    ))
+    .bind(thread_id)
+    .bind(since_sequence)
+    .fetch_all(pool)
+    .await?;
+    Ok(crate::engine::replay_inputs::rebuilt_inputs(pool, rows)
+        .await
+        .into_iter()
+        .map(|input| AgentUserInput {
+            text: input.text,
+            images: None,
+            origin_event_id: Some(input.row.id),
+            kind: AgentInputKind::ReentryFromEngine,
+            completion: None,
+        })
+        .collect())
+}
+
 pub async fn held_inputs(
     pool: &PgPool,
     thread_id: Uuid,
@@ -79,14 +169,18 @@ pub async fn held_inputs(
     let Some(since) = held_boundary(pool, thread_id).await? else {
         return Ok(vec![]);
     };
-    let rows: Vec<crate::core::EventRow> = sqlx::query_as(
+    let rows: Vec<crate::core::EventRow> = sqlx::query_as(&format!(
         "SELECT id, event_type, payload, created, thread_id, sequence FROM events m \
          WHERE thread_id = $1 AND event_type = 'ChildThreadCompleted' \
            AND sequence > $2 \
-           AND NOT EXISTS (SELECT 1 FROM events r WHERE r.thread_id = $1 \
-             AND r.event_type = 'CodingAgentInputRead' AND r.payload->>'input_event_id' = m.id::text) \
-         ORDER BY sequence",
-    ).bind(thread_id).bind(since).fetch_all(pool).await?;
+           AND {UNSETTLED_INPUT_SQL} \
+           AND {NOT_TAKEN_SQL} \
+         ORDER BY sequence"
+    ))
+    .bind(thread_id)
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
     let mut inputs: Vec<_> = crate::engine::replay_inputs::rebuilt_inputs(pool, rows)
         .await
         .into_iter()

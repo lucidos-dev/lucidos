@@ -33,7 +33,7 @@ pub fn gate_command_value(lucidos_cli: &Path) -> String {
 mod tests {
     use super::*;
     use lucidos_pi_tools::{
-        permission_ask, PiTool, QUESTION_TOOL, READ_ONLY_REVIEW_ENV, SUBMIT_REVIEW_VERDICT_TOOL,
+        PiTool, QUESTION_TOOL, READ_ONLY_REVIEW_ENV, SUBMIT_REVIEW_VERDICT_TOOL,
     };
 
     #[test]
@@ -92,84 +92,6 @@ mod tests {
             )),
             "the CLI has no hidden `{GATE_SUBCOMMAND}` subcommand"
         );
-    }
-
-    #[test]
-    fn a_pi_bash_call_asks_under_the_name_a_stored_bash_line_covers() {
-        use lucidos_engine::engine::coding_command_grants::derive_allow_pattern_with_registry;
-        use lucidos_engine::engine::command_guard::TrustedHeads;
-        use lucidos_engine::engine::thread_events::AllowScope;
-        use lucidos_engine::runtime::AgentRegistry;
-
-        let registry = AgentRegistry::new(
-            vec![std::sync::Arc::new(crate::PiDriver::new())],
-            lucidos_core::runtime::CodingAgent::Pi.agent_id(),
-        )
-        .unwrap();
-        let ask = permission_ask(
-            PiTool::Bash,
-            &serde_json::json!({ "command": "git push origin main" }),
-            std::path::Path::new("/home/user/worktree"),
-        )
-        .expect("a readable bash call")
-        .expect("bash needs permission");
-        assert_eq!(ask.tool_name, "command_execution");
-        for (scope, stored) in [
-            (AllowScope::Narrow, "Bash(git:*)"),
-            (AllowScope::Broad, "Bash"),
-        ] {
-            assert_eq!(
-                derive_allow_pattern_with_registry(
-                    &registry,
-                    ask.tool_name,
-                    &ask.input,
-                    scope,
-                    &TrustedHeads::NONE,
-                )
-                .as_deref(),
-                Some(stored)
-            );
-        }
-    }
-
-    #[test]
-    fn every_pi_file_tool_asks_under_a_name_the_worktree_fast_path_reads() {
-        use lucidos_engine::engine::agent_permission::worktree_write_auto_allowed;
-
-        let root = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(root.path()).unwrap();
-        for (tool, input) in [
-            (
-                PiTool::Write,
-                serde_json::json!({ "path": "src/a.rs", "content": "x" }),
-            ),
-            (
-                PiTool::Edit,
-                serde_json::json!({ "path": "a.rs", "edits": [{ "oldText": "a", "newText": "b" }] }),
-            ),
-            (
-                PiTool::Edit,
-                serde_json::json!({ "path": "a.rs", "edits": [
-                    { "oldText": "a", "newText": "b" },
-                    { "oldText": "c", "newText": "d" },
-                ] }),
-            ),
-        ] {
-            let inside = permission_ask(tool, &input, &root).unwrap().unwrap();
-            assert!(
-                worktree_write_auto_allowed(inside.tool_name, &inside.input, Some(&root)),
-                "{} inside the worktree needs no card",
-                inside.tool_name
-            );
-            let mut escaping = input.clone();
-            escaping["path"] = serde_json::Value::from("../outside/a.rs");
-            let outside = permission_ask(tool, &escaping, &root).unwrap().unwrap();
-            assert!(
-                !worktree_write_auto_allowed(outside.tool_name, &outside.input, Some(&root)),
-                "{} outside the worktree must reach the card",
-                outside.tool_name
-            );
-        }
     }
 
     #[test]

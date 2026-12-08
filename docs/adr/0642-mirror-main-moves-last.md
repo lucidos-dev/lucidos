@@ -26,6 +26,8 @@ commit object, and `release-tarballs.yml` checks out the tag.
 
 ## Decision
 
+[ADR 0865](0865-rc-tarballs-before-release-tag.md) amends draft preparation for Phase B.
+
 The publish order is: push the tag by SHA, create the DRAFT Release, upload,
 wait for the tarballs, publish, and only then lease-push `main`. While that is in
 flight, the `v<version>` tag may name a direct child of the mirror's `main`.

@@ -188,6 +188,14 @@ impl Sandbox {
         resolve_under(pool, NOTICE_BUS.get(), &machine().await, workspace).await
     }
 
+    /// A passive binary probe uses the workspace policy without publishing a
+    /// refusal notice. It needs no workspace writes.
+    pub async fn resolve_for_probe(pool: &PgPool, workspace: &Path) -> Result<Sandbox, BoxError> {
+        Ok(resolve_under(pool, None, &machine().await, workspace)
+            .await?
+            .writes_only_under(&[]))
+    }
+
     /// No sandbox, for the confinement tests, which apply their own. Only a live
     /// `run-confinement-tests` permission builds it, and only the confinement
     /// route asks: it is the one bare spawn the engine makes for an agent.
@@ -796,12 +804,9 @@ fn prepare_workspace(workspace: &Path) {
 
 /// What the sandbox protects on this machine, for an agent of `workspace`.
 pub fn policy_for(workspace: &Path) -> Policy {
-    let data_dirs = crate::paths::gateway_data_dirs();
-    let mut workspaces = crate::paths::registered_workspace_dirs(&data_dirs);
-    workspaces.push(workspace.to_path_buf());
-    let mut policy = Policy::for_topology(&data_dirs, &workspaces, &AGENT_WRITABLE_SUBPATHS);
+    let mut policy = topology_policy(&crate::paths::gateway_data_dirs(), workspace);
     if let Some(home) = lucidos_home::path() {
-        guard_managed_pi(&mut policy, &home);
+        guard_managed_agents(&mut policy, &home);
     }
     match lucidos_home::private::effective_paths(workspace) {
         Ok(paths) => {
@@ -816,27 +821,68 @@ pub fn policy_for(workspace: &Path) -> Policy {
     policy
 }
 
-/// INVARIANT: The managed pi is read-only, and its profiles are hidden. Each profile
-/// holds a live session key, so only [`Sandbox::opening_read_only`] shows one.
-fn guard_managed_pi(policy: &mut Policy, lucidos_home: &Path) {
+fn topology_policy(data_dirs: &[PathBuf], workspace: &Path) -> Policy {
+    let (workspaces, legacy) = crate::paths::workspace_roots(data_dirs, Some(workspace));
+    let mut policy = Policy::for_topology(data_dirs, &workspaces, &AGENT_WRITABLE_SUBPATHS);
+    policy.open_within_hidden = legacy;
+    policy
+}
+
+/// INVARIANT: Managed executables are read-only to agents. Each pi profile holds
+/// a live session key, so only [`Sandbox::opening_read_only`] shows one.
+fn guard_managed_agents(policy: &mut Policy, lucidos_home: &Path) {
     policy
         .read_only
-        .push(lucidos_home::managed_pi_dir_in(lucidos_home));
+        .extend(lucidos_home::managed_agent_dirs_in(lucidos_home));
+    policy.read_only.extend([
+        lucidos_home::coding_agent_updates_cache_path_in(lucidos_home),
+        lucidos_home.join(lucidos_home::CODING_AGENT_UPDATES_LOCK),
+    ]);
     policy
         .hidden
         .push(lucidos_home::managed_pi_profiles_dir_in(lucidos_home));
 }
 
-/// The same protected paths apply when the engine opens a file for an agent.
-pub fn private_file_check(workspace: &Path) -> impl Fn(&Path) -> Result<(), String> + use<> {
-    let policy = policy_for(workspace).resolved();
-    move |path| {
-        if policy.hides_resolved(path) {
+/// Resolved sandbox policy for in-process file reads and writes.
+pub struct FileAccessCheck {
+    policy: Policy,
+}
+
+impl FileAccessCheck {
+    pub fn for_workspace(workspace: &Path) -> Self {
+        Self {
+            policy: policy_for(workspace).resolved(),
+        }
+    }
+
+    pub fn check_read(&self, path: &Path) -> Result<(), String> {
+        if self.policy.hides_resolved(path) {
             Err("Access to a private path is blocked.".into())
         } else {
             Ok(())
         }
     }
+
+    pub fn check_write(&self, path: &Path) -> Result<(), String> {
+        self.check_read(path)?;
+        if self.policy.forbids_write_resolved(path) {
+            Err("Writing to a protected path is blocked.".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The engine's file tools use the workspace policy, not a process-specific exception.
+pub fn private_file_check(workspace: &Path) -> impl Fn(&Path) -> Result<(), String> + use<> {
+    let access = FileAccessCheck::for_workspace(workspace);
+    move |path| access.check_read(path)
+}
+
+/// In-process file writes also enforce the workspace policy's read-only rules.
+pub fn private_file_write_check(workspace: &Path) -> impl Fn(&Path) -> Result<(), String> + use<> {
+    let access = FileAccessCheck::for_workspace(workspace);
+    move |path| access.check_write(path)
 }
 
 /// What an agent writes inside a workspace's `.lucidos/`: its worktrees, pi's
@@ -906,8 +952,8 @@ pub struct PolicyInputs {
 ///
 /// - **Hidden:** the private subtree, each private entry an older home keeps
 ///   at its old path, every gateway data dir, and the managed pi's profiles.
-/// - **Open inside a data dir:** its `workspaces/`, where workspaces live.
-/// - **Read-only:** the machine-wide managed pi and each workspace's `.lucidos/`,
+/// - **No compatibility exception:** this policy has no verified active workspace.
+/// - **Read-only:** the machine-wide managed agents and each workspace's `.lucidos/`,
 ///   which holds its grant files,
 ///   except [`AGENT_WRITABLE_SUBPATHS`].
 pub fn policy_from(inputs: &PolicyInputs) -> Policy {
@@ -917,7 +963,7 @@ pub fn policy_from(inputs: &PolicyInputs) -> Policy {
         &AGENT_WRITABLE_SUBPATHS,
     );
     if let Some(home) = &inputs.lucidos_home {
-        guard_managed_pi(&mut policy, home);
+        guard_managed_agents(&mut policy, home);
     }
     policy.hidden.extend(lucidos_home::private::built_in_paths(
         inputs.lucidos_home.as_deref(),

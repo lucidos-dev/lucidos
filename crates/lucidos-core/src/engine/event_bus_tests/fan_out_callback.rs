@@ -715,16 +715,8 @@ async fn test_cc_child_no_duplicate_callback_after_idle_then_session_ended() {
     teardown_test_db(&db_name).await;
 }
 
-#[tokio::test]
-async fn refire_reinjects_unprocessed_child_completion_after_restart() {
-    let (pool, db_name) = setup_test_db().await;
-
-    let (bus1, mut rx1) = EventBus::new(pool.clone());
-    let parent_id = Uuid::new_v4();
-    let child_id = Uuid::new_v4();
-
-    start_cc_session(&bus1, parent_id, "claude-code/parent", None).await;
-    bus1.emit(BusEvent::Thread {
+async fn idle_cc_child(bus: &EventBus, parent_id: Uuid, child_id: Uuid) {
+    bus.emit(BusEvent::Thread {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
@@ -748,9 +740,8 @@ async fn refire_reinjects_unprocessed_child_completion_after_restart() {
     })
     .await
     .unwrap();
-    emit_cc_session_started(&bus1, child_id).await;
-
-    bus1.emit(BusEvent::Thread {
+    emit_cc_session_started(bus, child_id).await;
+    bus.emit(BusEvent::Thread {
         thread_id: child_id,
         event: ThreadEvent::CodingAgentIdled {
             has_changes: true,
@@ -768,6 +759,18 @@ async fn refire_reinjects_unprocessed_child_completion_after_restart() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn refire_reinjects_unprocessed_child_completion_after_restart() {
+    let (pool, db_name) = setup_test_db().await;
+
+    let (bus1, mut rx1) = EventBus::new(pool.clone());
+    let parent_id = Uuid::new_v4();
+    let child_id = Uuid::new_v4();
+
+    start_cc_session(&bus1, parent_id, "claude-code/parent", None).await;
+    idle_cc_child(&bus1, parent_id, child_id).await;
 
     let mut live = vec![];
     while let Ok(cb) = rx1.try_recv() {
@@ -823,49 +826,7 @@ async fn refire_skips_parent_that_already_resumed() {
     let child_id = Uuid::new_v4();
 
     start_cc_session(&bus1, parent_id, "claude-code/parent-resumed", None).await;
-    bus1.emit(BusEvent::Thread {
-        thread_id: child_id,
-        event: ThreadEvent::MessageReceived {
-            provider: None,
-            voice_session_id: None,
-            wake_mode: None,
-            text: "do subtask".into(),
-            user_image_hashes: vec![],
-            device_id: None,
-            image_description: None,
-            parent_thread_id: Some(parent_id),
-            spawning_event_id: None,
-            mode: ActorMode::Agent,
-            model: None,
-            reasoning_effort: None,
-            origin: None,
-        },
-        meta: EventMeta {
-            channel: Some(EventChannel::CodingAgent),
-            ..EventMeta::NONE
-        },
-    })
-    .await
-    .unwrap();
-    emit_cc_session_started(&bus1, child_id).await;
-    bus1.emit(BusEvent::Thread {
-        thread_id: child_id,
-        event: ThreadEvent::CodingAgentIdled {
-            has_changes: true,
-            is_external_repo: false,
-            requires_restart: false,
-            cc_session_id: None,
-            coding_agent: crate::engine::thread_events::CodingAgent::ClaudeCode,
-            reason: None,
-            worktree_path: None,
-            worktree_head_sha: None,
-            bg_bash_pending: false,
-            turn_end: None,
-        },
-        meta: EventMeta::NONE,
-    })
-    .await
-    .unwrap();
+    idle_cc_child(&bus1, parent_id, child_id).await;
 
     bus1.emit(BusEvent::Thread {
         thread_id: parent_id,
@@ -899,6 +860,38 @@ async fn refire_skips_parent_that_already_resumed() {
         rx2.try_recv().is_err(),
         "no wake should land on the channel for an already-resumed parent"
     );
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn refire_takes_only_the_newest_of_back_to_back_completions() {
+    let (pool, db_name) = setup_test_db().await;
+
+    let (bus1, mut rx1) = EventBus::new(pool.clone());
+    let parent_id = Uuid::new_v4();
+    let (first_child, second_child) = (Uuid::new_v4(), Uuid::new_v4());
+    start_cc_session(&bus1, parent_id, "claude-code/parent-two-children", None).await;
+    idle_cc_child(&bus1, parent_id, first_child).await;
+    idle_cc_child(&bus1, parent_id, second_child).await;
+    let mut live = vec![];
+    while let Ok(cb) = rx1.try_recv() {
+        live.push(cb);
+    }
+    let newest_card = live
+        .iter()
+        .find(|cb| cb.child_thread_id == second_child)
+        .expect("the second child woke its parent live")
+        .child_completed_event_id;
+    drop(rx1);
+    drop(bus1);
+
+    let (bus2, mut rx2) = EventBus::new(pool.clone());
+    assert_eq!(bus2.refire_unprocessed_child_completions().await, 1);
+    let cb = rx2.try_recv().expect("one wake re-fired");
+    assert_eq!(cb.child_thread_id, second_child);
+    assert_eq!(cb.child_completed_event_id, newest_card);
 
     pool.close().await;
     teardown_test_db(&db_name).await;

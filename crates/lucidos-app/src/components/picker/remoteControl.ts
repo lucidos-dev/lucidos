@@ -16,7 +16,7 @@ export function hopRefusalReason(err: unknown, gateway: string): string | null {
   switch (refusal?.reasonKind) {
     case 'control-not-granted':
       return `${gateway} has not allowed this gateway to control its workspaces. On ${gateway}, turn on `
-        + 'the second switch on this gateway’s row under Settings → Access → Pair a gateway.';
+        + 'Workspaces for this gateway under Settings → Access → Paired gateways.';
     case 'remote-gateway-too-old':
       return `${gateway} needs an update before this gateway can control its workspaces.`;
     case 'remote-refused':

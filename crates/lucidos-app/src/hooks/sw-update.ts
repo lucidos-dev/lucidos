@@ -167,8 +167,13 @@ let staleChunkReloadStarted = false;
 export const NAVIGATION_CANCEL_WINDOW_MS = 2000;
 let leavingAt: number | null = null;
 if (typeof window !== 'undefined') {
-  window.addEventListener('beforeunload', () => {
+  const markLeaving = () => {
     leavingAt = Date.now();
+  };
+  window.addEventListener('beforeunload', markLeaving);
+  window.addEventListener('pagehide', markLeaving);
+  window.addEventListener('pageshow', () => {
+    leavingAt = null;
   });
 }
 

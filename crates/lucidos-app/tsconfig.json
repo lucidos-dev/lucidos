@@ -40,6 +40,7 @@
       "@lucidos/web-link": ["../../packages/lucidos-sdk/src/webLink.ts"],
       "@lucidos/pull-to-refresh": ["../../packages/lucidos-sdk/src/pullToRefresh.ts"],
       "@lucidos/segmented-control": ["../../packages/lucidos-sdk/src/segmentedControl.ts"],
+      "@lucidos/spinner-sync": ["../../packages/lucidos-sdk/src/spinnerSync.ts"],
       "@lucidos/text-entry": ["../../packages/lucidos-sdk/src/textEntry.ts"],
       "@lucidos/tooltip": ["../../packages/lucidos-sdk/src/tooltip.ts"],
       "@lucidos/widget-frame": ["../../packages/lucidos-sdk/src/widgetFrame.ts"]

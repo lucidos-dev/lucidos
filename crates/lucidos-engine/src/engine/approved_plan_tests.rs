@@ -90,7 +90,7 @@ fn only_a_known_diff_without_source_files_leaves_the_plan_unstarted() {
 #[test]
 fn the_runner_reads_the_approval_before_the_idle() {
     let run =
-        include_str!("../../../lucidos-agents-api/src/engine/agent_session/run_session/run.rs");
+        include_str!("../../../lucidos-agent-session/src/engine/agent_session/run_session/run.rs");
     let read = run
         .find("approved_plan::approved_this_turn_and_idle(")
         .expect("the runner reads the approval");

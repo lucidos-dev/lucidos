@@ -1,7 +1,8 @@
 use chrono::{Duration, Utc};
+use lucidos_engine::engine::event_bus::{EventBus, HistoricalReplay};
 use lucidos_engine::log_legacy;
-use lucidos_engine::memory::{EmbeddingProvider, FastEmbedProvider, MemorySource, PgVectorIndex};
 use lucidos_engine::scheduler::NotificationStore;
+use lucidos_memory::memory::{EmbeddingProvider, FastEmbedProvider, MemorySource, PgVectorIndex};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use std::path::PathBuf;
@@ -745,11 +746,6 @@ impl BackdatedEvent {
     }
 }
 
-const INSERT_EVENT_SQL: &str = r#"
-    INSERT INTO events (id, event_type, payload, created, thread_id, aggregate_id)
-    VALUES ($1, $2, $3, $4, $5, $6)
-"#;
-
 fn planned_event_total(
     working_days: i64,
     conversations_per_day: i64,
@@ -758,20 +754,19 @@ fn planned_event_total(
     working_days * (conversations_per_day * 2 + artifacts_per_day + 1)
 }
 
-async fn append_backdated_event(
-    pool: &sqlx::PgPool,
-    event: &BackdatedEvent,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(INSERT_EVENT_SQL)
-        .bind(event.id)
-        .bind(&event.event_type)
-        .bind(&event.payload)
-        .bind(event.created)
-        .bind(event.thread_id)
-        .bind(event.thread_id.map(|id| id.to_string()))
-        .execute(pool)
-        .await?;
-
+async fn append_backdated_event(bus: &EventBus, event: &BackdatedEvent) -> Result<(), sqlx::Error> {
+    let aggregate_id = event.thread_id.map(|id| id.to_string());
+    bus.replay_historical_event(HistoricalReplay {
+        event_id: event.id,
+        aggregate: "thread",
+        aggregate_id: aggregate_id.as_deref(),
+        event_type: &event.event_type,
+        payload: &event.payload,
+        thread_id: event.thread_id,
+        created: Some(event.created),
+        broadcast: false,
+    })
+    .await?;
     Ok(())
 }
 
@@ -3502,12 +3497,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .max_connections(10)
         .connect(&database_url)
         .await?;
-
     lucidos_engine::core::store::MIGRATOR.run(&pool).await?;
+    let (bus, _subscriber) = EventBus::new(pool.clone());
     log_legacy!("[Populate] Schema migrated");
 
     log_legacy!("[Populate] Initializing embedder (first run downloads the model)...");
-    lucidos_engine::memory::apply_default_cache_dir(&workspace_path);
+    lucidos_memory::memory::apply_default_cache_dir(&workspace_path);
     let embedder = FastEmbedProvider::new()?;
 
     log_legacy!("[Populate] Creating memory index...");
@@ -3547,7 +3542,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
             let user_msg = generate_user_message(day, i, project);
             let user_event = BackdatedEvent::user_message(request_id, &user_msg, msg_time);
-            append_backdated_event(&pool, &user_event).await?;
+            append_backdated_event(&bus, &user_event).await?;
 
             let embedding = embedder.embed(&user_msg).await?;
             memory_index
@@ -3561,7 +3556,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &embedding,
                     embedder.model_id(),
                     msg_time,
-                    lucidos_engine::memory::EXTRACTOR_VERSION,
+                    lucidos_memory::memory::EXTRACTOR_VERSION,
                 )
                 .await?;
             event_count += 1;
@@ -3570,7 +3565,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let assistant_msg = generate_assistant_response(day, i, project);
             let assistant_event =
                 BackdatedEvent::assistant_response(request_id, &assistant_msg, response_time);
-            append_backdated_event(&pool, &assistant_event).await?;
+            append_backdated_event(&bus, &assistant_event).await?;
 
             let embedding = embedder.embed(&assistant_msg).await?;
             memory_index
@@ -3586,7 +3581,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &embedding,
                     embedder.model_id(),
                     response_time,
-                    lucidos_engine::memory::EXTRACTOR_VERSION,
+                    lucidos_memory::memory::EXTRACTOR_VERSION,
                 )
                 .await?;
             event_count += 1;
@@ -3612,7 +3607,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }),
                 artifact_time,
             );
-            append_backdated_event(&pool, &artifact_event).await?;
+            append_backdated_event(&bus, &artifact_event).await?;
 
             let summary = format!("**{}**: {}", path, description);
             let embedding = embedder.embed(&summary).await?;
@@ -3631,7 +3626,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &embedding,
                     embedder.model_id(),
                     artifact_time,
-                    lucidos_engine::memory::EXTRACTOR_VERSION,
+                    lucidos_memory::memory::EXTRACTOR_VERSION,
                 )
                 .await?;
             event_count += 1;
@@ -3663,7 +3658,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             &brief,
             morning_time,
         );
-        append_backdated_event(&pool, &task_event).await?;
+        append_backdated_event(&bus, &task_event).await?;
         event_count += 1;
 
         let embedding = embedder.embed(&brief).await?;
@@ -3678,7 +3673,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 &embedding,
                 embedder.model_id(),
                 morning_time,
-                lucidos_engine::memory::EXTRACTOR_VERSION,
+                lucidos_memory::memory::EXTRACTOR_VERSION,
             )
             .await?;
 
@@ -3791,13 +3786,6 @@ mod tests {
     fn an_artifact_event_belongs_to_no_thread() {
         let event = BackdatedEvent::new("ArtifactCreated", serde_json::json!({}), Utc::now());
         assert_eq!(event.thread_id, None);
-    }
-
-    #[test]
-    fn the_insert_names_the_thread_columns() {
-        let sql = INSERT_EVENT_SQL;
-        assert!(sql.contains("thread_id"), "{sql}");
-        assert!(sql.contains("aggregate_id"), "{sql}");
     }
 
     #[test]

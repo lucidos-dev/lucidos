@@ -68,6 +68,13 @@ describe('a queued message', () => {
     expect(actions?.contains(bin())).toBe(true);
   });
 
+  it('offers Edit and a bin on a Pi thread, whose driver withdraws from its queue', () => {
+    draw(true, 'pi');
+    expect(host.textContent).toContain('Queued');
+    expect(edit()).not.toBeNull();
+    expect(bin()).not.toBeNull();
+  });
+
   it('offers Edit and a bin on a Lucidos Agent thread', () => {
     draw(false);
     expect(edit()).not.toBeNull();

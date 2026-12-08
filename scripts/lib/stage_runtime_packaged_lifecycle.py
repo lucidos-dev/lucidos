@@ -34,7 +34,7 @@ def snapshot(scope, port):
     owned = {str(pid): started for pid, (pgid, started) in rows.items()
              if pid in owners or pgid in groups}
     ports = {int(port)}
-    for path in (scope / "gateway/workspaces").glob("*/.lucidos/ports"):
+    for path in (scope / "workspaces").glob("*/.lucidos/ports"):
         for line in path.read_text().splitlines():
             if line.startswith("API_PORT="):
                 ports.add(int(line.split("=", 1)[1]))

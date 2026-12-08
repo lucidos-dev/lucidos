@@ -65,6 +65,7 @@ const RESERVED_EXACT: &[&str] = &[
     "LUCIDOS_FRONTEND_PID",
     "LUCIDOS_API_PORT",
     "LUCIDOS_API_BASE_URL",
+    "LUCIDOS_PROXY_URL",
     "LUCIDOS_EVENT_ID",
     "LUCIDOS_SESSION_KIND",
     AGENT_RUN_ENV,
@@ -315,7 +316,7 @@ const PER_SPAWN_ORIGIN_VARS: &[&str] = &[
 
 static STARTUP_ENV_VARS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
 
-fn startup_env_vars() -> &'static [(String, String)] {
+pub(super) fn startup_env_vars() -> &'static [(String, String)] {
     STARTUP_ENV_VARS.get().map_or(&[], Vec::as_slice)
 }
 
@@ -348,24 +349,25 @@ fn apply_env_over_startup(
     pairs: &[(String, String)],
     inherited: super::InheritedSecrets<'_>,
 ) {
-    let current: std::collections::HashSet<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+    for name in subprocess_env_removals(startup, inherited) {
+        cmd.env_remove(name);
+    }
+    cmd.envs(pairs.iter().map(|(key, value)| (key, value)));
+}
+
+pub(super) fn subprocess_env_removals<'a>(
+    startup: &'a [(String, String)],
+    inherited: super::InheritedSecrets<'a>,
+) -> impl Iterator<Item = &'a str> {
     let stripped = match inherited {
         super::InheritedSecrets::Keep => None,
         super::InheritedSecrets::Strip(snapshot) => Some(snapshot.names()),
     };
-    let removed = startup
+    startup
         .iter()
         .map(|(name, _)| name.as_str())
         .chain(PER_SPAWN_ORIGIN_VARS.iter().copied())
-        .chain(stripped.into_iter().flatten());
-    for name in removed {
-        if !current.contains(name) {
-            cmd.env_remove(name);
-        }
-    }
-    for (key, value) in pairs {
-        cmd.env(key, value);
-    }
+        .chain(stripped.into_iter().flatten())
 }
 
 fn unquote(s: &str) -> String {

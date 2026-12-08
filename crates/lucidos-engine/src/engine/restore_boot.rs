@@ -14,11 +14,11 @@ pub trait RestoreSettlement: Sync {
 pub async fn settle_restored_authority(bus: &EventBus) -> Result<(), BoxError> {
     let pool = bus.pool();
     settle_restored_threads(pool, bus).await?;
-    super::event_wait::settle_restored_waits(pool, bus).await?;
-    super::apply_all_driver::settle_restored_batches(pool, bus).await?;
-    super::standing_apply::settle_restored_standing_applies(pool, bus).await?;
-    super::landing_lane::settle_restored_lane(pool, bus).await?;
-    super::main_check::settle_restored_checks(pool, bus).await?;
+    super::restore_boot_settlement::settle_restored_waits(pool, bus).await?;
+    super::restore_boot_settlement::settle_restored_batches(pool, bus).await?;
+    super::restore_boot_settlement::settle_restored_standing_applies(pool, bus).await?;
+    super::restore_boot_settlement::settle_restored_lane(pool, bus).await?;
+    super::restore_boot_settlement::settle_restored_checks(pool, bus).await?;
     Ok(())
 }
 
@@ -148,20 +148,4 @@ pub async fn settle_restored_threads(
     Ok(())
 }
 
-#[macro_export]
-macro_rules! turn_terminal_events {
-    () => {
-        "'ResponseGenerated','ResponseCanceled','ResponseAborted','ResponseFailed',\
-         'CodingAgentIdled','SessionEnded'"
-    };
-}
-
-#[macro_export]
-macro_rules! turn_activity_events {
-    () => {
-        "'TextStreamed','Thinking','ThoughtStreamed','ToolCalled','ToolResult',\
-         'CodingAgentTextStreamed','CodingAgentToolCalled','CodingAgentToolResult'"
-    };
-}
-
-pub use crate::{turn_activity_events, turn_terminal_events};
+pub use lucidos_core::{turn_activity_events, turn_terminal_events};

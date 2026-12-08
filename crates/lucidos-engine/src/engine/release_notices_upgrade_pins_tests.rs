@@ -81,3 +81,30 @@ fn the_shipped_home_board_notice_is_superseded_by_two_dashboards() {
     let home_board = notices.iter().find(|n| n.id == "home-board").unwrap();
     assert_eq!(home_board.superseded_by.as_deref(), Some("two-dashboards"));
 }
+
+#[test]
+fn the_proxy_credentials_notice_first_applies_in_0_65_1() {
+    let facts = NoticeFacts {
+        has_ungranted_raw_credential_use: true,
+        ..TREE
+    };
+    let cursor = Some("agent-database-writes-closed");
+    let proxy_notice = "credentials-through-the-proxy";
+    let notices = parse(RELEASE_NOTICES_TOML).unwrap();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.id == proxy_notice)
+        .unwrap();
+
+    let first_release = v("0.65.1");
+    assert_eq!(v(&notice.since), first_release);
+    assert!(!walk(&v("0.64.1"), &facts, cursor)
+        .iter()
+        .any(|id| id == proxy_notice));
+    assert!(!walk(&v("0.65.0"), &facts, cursor)
+        .iter()
+        .any(|id| id == proxy_notice));
+    assert!(walk(&first_release, &facts, cursor)
+        .iter()
+        .any(|id| id == proxy_notice));
+}

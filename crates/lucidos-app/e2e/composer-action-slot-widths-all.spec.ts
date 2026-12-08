@@ -52,6 +52,66 @@ test.describe('The composer row keeps its widths', () => {
     await assertHealthy(page);
   });
 
+  test('the picker keeps its width while its skeleton waits out the minimum visible time', async ({ page }) => {
+    const suffix = uniqueMessage('slotheld').replace(/[^a-z0-9-]/g, '');
+    const { threadId, changeId, branch, file } = createCCThreadWithChange(
+      'E2E Slot Held', suffix, { requiresRestart: true },
+    );
+    try {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      await page.exposeFunction('__releaseRungGate', () => release());
+      await page.route('**/api/v1/claude-code/commands**', async (route) => {
+        const response = await route.fetch();
+        await gate;
+        await route.fulfill({ response });
+      });
+      await page.addInitScript((tid: string) => {
+        localStorage.setItem('lucidos-focused-thread', tid);
+        const samples: { width: number; pending: boolean; held: boolean }[] = [];
+        const w = window as unknown as { __rungSamples: typeof samples; __releaseRungGate: () => void };
+        w.__rungSamples = samples;
+        let released = false;
+        setInterval(() => {
+          const picker = Array.from(document.querySelectorAll<HTMLElement>('.rung-control'))
+            .find((el) => el.getBoundingClientRect().width > 0);
+          if (!picker) return;
+          if (!released && picker.querySelector('.rung-label-fade .loading-fade-skeleton')) {
+            released = true;
+            w.__releaseRungGate();
+          }
+          samples.push({
+            width: picker.getBoundingClientRect().width,
+            pending: picker.hasAttribute('data-pending'),
+            held: !!picker.querySelector('.rung-label-fade.loading-fade-held'),
+          });
+        }, 16);
+      }, threadId);
+      if (!isMobileViewport(page)) await page.setViewportSize({ width: 2600, height: 1000 });
+      await hideDashboardRail(page);
+      await navigateToApp(page);
+      await ensureOnThreadPane(page);
+      await expect(page.locator('.rung-control:visible[data-pending]')).toHaveCount(0, { timeout: 15_000 });
+      await expect(page.locator('.rung-label-fade .loading-fade-skeleton')).toHaveCount(0, { timeout: 15_000 });
+
+      const samples = await page.evaluate(() => (window as unknown as {
+        __rungSamples: { width: number; pending: boolean; held: boolean }[];
+      }).__rungSamples);
+      const describe = (list: typeof samples) => list
+        .filter((s, i) => i === 0 || JSON.stringify(s) !== JSON.stringify(list[i - 1]))
+        .map((s) => `${s.width}${s.pending ? ' pending' : ''}${s.held ? ' held' : ''}`).join(' -> ');
+      const firstHeld = samples.findIndex((s) => !s.pending && s.held);
+      expect(firstHeld, `the skeleton never waited out its minimum: ${describe(samples)}`).toBeGreaterThanOrEqual(0);
+      const loaded = samples.slice(firstHeld).filter((s) => !s.pending);
+      expect(loaded.some((s) => !s.held), 'no sample of the picker after its skeleton cleared').toBe(true);
+      const widths = loaded.map((s) => s.width);
+      const steps = describe(loaded);
+      expect(Math.max(...widths) - Math.min(...widths), `the picker changed width once its label loaded: ${steps}`).toBeLessThan(0.5);
+    } finally {
+      cleanupCCThread(threadId, changeId, branch, file);
+    }
+  });
+
   for (const scale of [100, 112.5, 137.5]) {
     test(`the action slot and the picker hold still from Apply to Send at ui-scale ${scale}`, async ({ page }) => {
       const suffix = uniqueMessage('slotwidth').replace(/[^a-z0-9-]/g, '');

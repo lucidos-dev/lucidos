@@ -124,7 +124,7 @@ cat "$FIXTURE_XML"
             pg = scope / "gateway/pgdata"
             pg.mkdir(parents=True)
             (pg / "postmaster.pid").write_text("104\n")
-            ws = scope / "gateway/workspaces/smoke/.lucidos"
+            ws = scope / "workspaces/smoke/.lucidos"
             ws.mkdir(parents=True)
             (ws / "ports").write_text("API_PORT=54321\nPROTO=http\n")
             rows = {101: (101, "a"), 102: (102, "b"), 103: (102, "c"),

@@ -230,10 +230,36 @@
     gap: var(--space-sm);
 }
 
+.pi-binary-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+}
+
+.pi-binary-head-info {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+    flex: 1;
+    min-width: 0;
+}
+
+.pi-binary-head-info .list-row-details {
+    margin-bottom: 0;
+}
+
 .pi-binary-actions {
-    justify-content: flex-start;
+    justify-content: flex-end;
     gap: var(--space-sm);
     margin-top: var(--space-xs);
+}
+
+.pi-binary-head .pi-binary-actions {
+    align-self: flex-start;
+    max-width: 100%;
+    margin-top: 0;
 }
 
 .pi-binary-actions:empty {

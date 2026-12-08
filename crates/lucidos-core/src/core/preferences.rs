@@ -399,7 +399,11 @@ impl PreferenceStore {
         Ok(removed)
     }
 
-    pub async fn set_silent(pool: &PgPool, key: &str, value: &str) -> Result<(), sqlx::Error> {
+    pub async fn set_silent<'e>(
+        executor: impl sqlx::Executor<'e, Database = Postgres>,
+        key: &str,
+        value: &str,
+    ) -> Result<(), sqlx::Error> {
         if !crate::core::preference_catalog::is_silent_key(key) {
             return Err(sqlx::Error::Protocol(format!(
                 "'{key}' is not an engine-internal preference key, so it must be written through \
@@ -407,7 +411,7 @@ impl PreferenceStore {
                  PrefAccess::Engine catalog spec with a reason if it really is internal state."
             )));
         }
-        Self::set_row(pool, key, value).await
+        Self::set_row(executor, key, value).await
     }
 
     pub async fn compare_set_silent(

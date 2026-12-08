@@ -74,12 +74,19 @@ The shared policy is defined in `crates/lucidos-core/src/core/agent_sandbox.rs`.
 | A private file an older release kept directly in `~/.lucidos/` (`local-token`, `secret-keys/`, `snapshots/`, `network.toml`, `run/`, `gateway/` and the rest) | hidden, the same way |
 | The socket named by `LUCIDOS_DATABASE_URL` | connectable for gateway-managed bundled databases after disk and effective password checks; its folder stays hidden |
 | Paths listed in Settings → Permissions → Private paths | hidden for newly started processes |
-| Each gateway's data dir | hidden, except its `workspaces/` folder |
-| `~/.lucidos/pi/` | read-only: agents can read and execute the managed pi |
+| Each gateway's data dir | hidden; only the active, verified legacy workspace can reopen inside it |
+| `~/.lucidos/workspaces/` | outside private gateway data; normal workspace access rules apply |
+| `~/.lucidos/claude-code/`, `~/.lucidos/codex/`, `~/.lucidos/pi/` | read-only: agents can read and execute the managed binaries |
 | `~/.lucidos/pi/profiles/` | hidden, except a Pi session's own profile, which it can read but not write |
 | A workspace's `.lucidos/` | read-only |
 | A workspace's `.lucidos/worktrees`, `pi-sessions`, `runtime`, `tmp`, `exhaust` and `staging` | writable |
 | A workspace's `.lucidos/frontend-preview` | read-only for agents; writable only for the frontend preview process |
+
+The legacy exception applies to subprocesses and in-process file tools. In-process
+file writes also obey the policy's read-only rules, such as `.lucidos/`. The
+exception never opens the whole gateway `workspaces/` folder or adjacent private
+files. Configured private paths still take precedence. macOS allows only metadata
+on the exact ancestors needed to resolve the reopened workspace path.
 
 An event hook's choices script can write only under `/dev` for facilities such
 as `/dev/null`. It uses the read-only agent database role. Lucidos refuses to run

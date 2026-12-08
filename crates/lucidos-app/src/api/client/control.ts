@@ -24,6 +24,7 @@ export interface WorkspaceStatus {
   unread_count?: number;
   last_successful_backup?: LastSuccessfulBackup;
   delete_interrupted?: boolean;
+  relocation_pending?: boolean;
 }
 
 export interface LastSuccessfulBackup {
@@ -92,6 +93,24 @@ export async function stopWorkspace(id: string): Promise<void> {
   await controlJson<void>(`/workspaces/${encodeURIComponent(id)}/stop`, {
     method: 'POST',
     headers: deviceIdHeader(),
+  });
+}
+
+export interface RelocationReview {
+  blocker: string | null;
+  confirmation: string | null;
+  threads: { thread_id: string; title: string | null }[];
+}
+
+export function reviewWorkspaceRelocation(id: string): Promise<RelocationReview> {
+  return controlJson<RelocationReview>(`/workspaces/${encodeURIComponent(id)}/relocation`);
+}
+
+export function confirmWorkspaceRelocation(id: string, confirmation: string | null): Promise<void> {
+  return controlJson<void>(`/workspaces/${encodeURIComponent(id)}/relocation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirmation }),
   });
 }
 
@@ -387,14 +406,14 @@ export interface GatewayNetworkConfig {
   detected_tailscale_ip: string | null;
 }
 
-export async function getGatewayNetworkConfig(): Promise<GatewayNetworkConfig> {
-  return controlJson<GatewayNetworkConfig>('/network-config');
+export async function getGatewayNetworkConfig(gateway: string | null = null): Promise<GatewayNetworkConfig> {
+  return accessControlJson<GatewayNetworkConfig>(gateway, '/network-config');
 }
 
-export async function setGatewayNetworkConfig(body: {
-  gateway_bind: string;
-}): Promise<void> {
-  await controlJson<void>('/network-config', {
+export async function setGatewayNetworkConfig(
+  body: { gateway_bind: string }, gateway: string | null = null,
+): Promise<void> {
+  await accessControlJson<void>(gateway, '/network-config', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -408,8 +427,8 @@ export interface GatewayTailnetStatus {
   reason: string | null;
 }
 
-export async function getGatewayTailnetStatus(): Promise<GatewayTailnetStatus> {
-  return controlJson<GatewayTailnetStatus>('/tailnet-status');
+export async function getGatewayTailnetStatus(gateway: string | null = null): Promise<GatewayTailnetStatus> {
+  return accessControlJson<GatewayTailnetStatus>(gateway, '/tailnet-status');
 }
 
 
@@ -433,12 +452,14 @@ export interface ExternalAddressInfo {
   public_port: number | null;
 }
 
-export async function getExternalAddress(): Promise<ExternalAddressInfo> {
-  return controlJson<ExternalAddressInfo>('/external-address');
+export async function getExternalAddress(gateway: string | null = null): Promise<ExternalAddressInfo> {
+  return accessControlJson<ExternalAddressInfo>(gateway, '/external-address');
 }
 
-export async function setExternalAddress(externalAddress: string): Promise<ExternalAddressInfo> {
-  return controlJson<ExternalAddressInfo>('/external-address', {
+export async function setExternalAddress(
+  externalAddress: string, gateway: string | null = null,
+): Promise<ExternalAddressInfo> {
+  return accessControlJson<ExternalAddressInfo>(gateway, '/external-address', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ external_address: externalAddress }),
@@ -454,8 +475,8 @@ export interface GatewayTls {
   https_origin: string | null;
 }
 
-export async function getGatewayTls(): Promise<GatewayTls> {
-  return controlJson<GatewayTls>('/tls');
+export async function getGatewayTls(gateway: string | null = null): Promise<GatewayTls> {
+  return accessControlJson<GatewayTls>(gateway, '/tls');
 }
 
 
@@ -531,6 +552,18 @@ export async function clearRestoreStatus(
 
 const AUTH = '/~/api/v1/auth';
 const REMOTE_GATEWAYS = '/~/api/v1/remote-gateways';
+
+function adminBase(gateway: string): string {
+  return `${REMOTE_GATEWAYS}/${encodeURIComponent(gateway)}/admin`;
+}
+
+function accessControlJson<T>(gateway: string | null, path: string, init?: RequestInit): Promise<T> {
+  return gateway === null ? controlJson<T>(path, init) : gatewayJson<T>(`${adminBase(gateway)}/control${path}`, init);
+}
+
+function pairingAuthJson<T>(gateway: string | null, path: string, init?: RequestInit): Promise<T> {
+  return gateway === null ? authJson<T>(null, path, init) : gatewayJson<T>(`${adminBase(gateway)}/auth${path}`, init);
+}
 
 function authBase(gateway: string | null): string {
   return gateway === null ? AUTH : `${REMOTE_GATEWAYS}/${encodeURIComponent(gateway)}/manage`;
@@ -698,18 +731,25 @@ export interface RemovedRemoteGateway {
   detail?: string;
 }
 
-export function mintGatewayPairingCode(grants: readonly HopGrant[]): Promise<GatewayPairingCode> {
-  const query = new URLSearchParams(grants.map((grant) => [grant, 'true']));
-  const suffix = grants.length === 0 ? '' : `?${query}`;
-  return authJson<GatewayPairingCode>(null, `/gateway-pairing-code${suffix}`, { method: 'POST' });
+export function mintGatewayPairingCode(
+  grants: readonly HopGrant[], gateway: string | null = null, remoteStarts?: RemoteStartSetting,
+): Promise<GatewayPairingCode> {
+  const query = new URLSearchParams();
+  if (gateway === null) {
+    for (const grant of grants) query.set(grant, 'true');
+    if (remoteStarts !== undefined) query.set('remote_starts', remoteStarts);
+  }
+  const params = query.toString();
+  const suffix = params === '' ? '' : `?${params}`;
+  return pairingAuthJson<GatewayPairingCode>(gateway, `/gateway-pairing-code${suffix}`, { method: 'POST' });
 }
 
-export function listPairedGateways(): Promise<PairedGateway[]> {
-  return authJson<PairedGateway[]>(null, '/gateways');
+export function listPairedGateways(gateway: string | null = null): Promise<PairedGateway[]> {
+  return pairingAuthJson<PairedGateway[]>(gateway, '/gateways');
 }
 
-export async function unpairGateway(id: string): Promise<void> {
-  await authJson<void>(null, `/gateways/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export async function unpairGateway(id: string, gateway: string | null = null): Promise<void> {
+  await pairingAuthJson<void>(gateway, `/gateways/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 export type HopGrant = 'manage' | 'control' | 'admin';

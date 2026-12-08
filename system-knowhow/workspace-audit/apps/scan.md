@@ -33,6 +33,9 @@ scan state-as-action "classList[[:space:]]*\.[[:space:]]*(toggle|remove|replace)
 ## Checks
 
 
+- **Raw OAuth tokens in an app.** Apply `cross-cutting`'s credentials check to `getAccessToken` calls.
+  Check grants per app and provider against `system-knowhow/js-sdk/lucidos-apiurl.md` § `lucidos.oauth`; prefer the proxy.
+
 - **Apps writing the landing setting.** Only a person can designate the lander in Settings → Coding Agents.
 - **Apps changing a coding-agent executable.** Look for `lucidos.preferences.set` on `coding_agent_claude_path`, `coding_agent_codex_path` or `coding_agent_pi_path`.
   The engine refuses each of those writes from an app, so flag one as **broken**.

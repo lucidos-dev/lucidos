@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import { assertHealthy, hideDashboardRail, navigateToApp } from './helpers';
-import { drawnInkShift, inkFont, MEASURE_PX } from '../src/utils/inkCentre';
+import { drawnInkShift, inkFont, measureSizePx } from '../src/utils/inkCentre';
 
 test.use({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 4 });
 
@@ -217,15 +217,83 @@ const PHONE_GLYPHS = ['1', '2', '3', '4', '5', '38'];
 async function stateInkShift(page: import('@playwright/test').Page): Promise<void> {
   const { text, style } = await page.evaluate(() => {
     const probe = document.querySelector<HTMLElement>('[data-badge-probe]')!;
-    const { fontStyle, fontWeight, fontFamily } = getComputedStyle(probe);
-    return { text: probe.textContent ?? '', style: { fontStyle, fontWeight, fontFamily } };
+    const { fontStyle, fontWeight, fontFamily, fontSize } = getComputedStyle(probe);
+    return { text: probe.textContent ?? '', style: { fontStyle, fontWeight, fontFamily, fontSize } };
   });
-  const shift = (await page.evaluate(drawnInkShift, { text, font: inkFont(style), px: MEASURE_PX })) ?? 0;
+  const px = measureSizePx(style.fontSize);
+  const shift = (await page.evaluate(drawnInkShift, { text, font: inkFont(style, px), px })) ?? 0;
   await page.evaluate((shift) => {
     document.querySelector<HTMLElement>('[data-badge-probe]')!
       .style.setProperty('--badge-ink-shift', `${shift.toFixed(4)}em`);
   }, shift);
 }
+
+async function originOnDevicePixel(page: import('@playwright/test').Page, dsf: number): Promise<boolean> {
+  return page.evaluate((dsf) => {
+    const probe = document.querySelector('[data-badge-probe]')!;
+    const onGrid = (x: number) => Math.abs(x * dsf - Math.round(x * dsf)) <= 0.01;
+    return onGrid(probe.getBoundingClientRect().left) && onGrid(probe.firstElementChild!.getBoundingClientRect().left);
+  }, dsf);
+}
+
+test.describe('Desktop header brand badge at 2x across UI scales', () => {
+  const dsf = 2;
+  test.use({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: dsf });
+
+  test.beforeEach(async ({ page }) => {
+    await assertHealthy(page);
+    await hideDashboardRail(page);
+  });
+
+  test('unread count on the mark stays circular for single digits and centred across scales', async ({ page, browserName }) => {
+    await navigateToApp(page);
+    await expect(page.locator('.boot-splash')).toHaveCount(0);
+    const bound = 0.25 + 0.5 / dsf;
+    const webkitBound = bound + (browserName === 'webkit' ? 0.5 / dsf : 0);
+    const failures: string[] = [];
+    for (let scale = 100; scale <= 200; scale += 12.5) {
+      await page.evaluate((scale) => {
+        document.documentElement.style.setProperty('--user-ui-scale', `${scale}%`);
+      }, scale);
+      await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).fontSize))
+        .toBe(`${(16 * scale) / 100}px`);
+      await page.waitForTimeout(150);
+      for (const glyph of ['1', '2', '3', '9', '12']) {
+        await page.evaluate((glyph) => {
+          document.querySelector('[data-badge-probe]')?.remove();
+          const slot = [...document.querySelectorAll<HTMLElement>('.desktop-header .brand-mark-slot')]
+            .find(e => e.getBoundingClientRect().width > 0)!;
+          const probe = document.createElement('span');
+          probe.className = 'badge brand-unread-badge';
+          probe.dataset.badgeProbe = '';
+          if (glyph.length === 1) probe.dataset.badgeSingle = '';
+          const ink = document.createElement('span');
+          ink.className = 'badge-ink';
+          ink.textContent = glyph;
+          probe.appendChild(ink);
+          slot.appendChild(probe);
+          probe.style.cssText = 'background:#000!important;color:#f00!important;'
+            + 'box-shadow:0 0 0 3px #fff!important;border-radius:0!important';
+        }, glyph);
+        await stateInkShift(page);
+        const box = (await page.locator('[data-badge-probe]').boundingBox())!;
+        const png = await page.screenshot({
+          clip: { x: box.x - 2, y: box.y - 2, width: box.width + 4, height: box.height + 4 },
+        });
+        const { dx, dy } = await glyphOffset(page, png, dsf);
+        if (glyph.length === 1 && Math.abs(box.width - box.height) > 0.1) {
+          failures.push(`"${glyph}" at ${scale}% stretched to oval ${box.width.toFixed(2)}x${box.height.toFixed(2)}`);
+        }
+        const fractional = !(await originOnDevicePixel(page, dsf));
+        if (Math.abs(dx) > (fractional ? webkitBound : bound) || Math.abs(dy) > bound) {
+          failures.push(`"${glyph}" at ${scale}%: dx=${dx.toFixed(2)}px dy=${dy.toFixed(2)}px `
+            + `in ${box.width.toFixed(2)}x${box.height.toFixed(2)} at x=${box.x.toFixed(3)}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+});
 
 test.describe('Phone header badges at every UI scale', () => {
   const dsf = 3;
@@ -257,6 +325,7 @@ test.describe('Phone header badges at every UI scale', () => {
             const probe = document.createElement('span');
             probe.className = badge;
             probe.dataset.badgeProbe = '';
+            if (glyph.length === 1) probe.dataset.badgeSingle = '';
             const ink = document.createElement('span');
             ink.className = 'badge-ink';
             ink.textContent = glyph;
@@ -271,7 +340,7 @@ test.describe('Phone header badges at every UI scale', () => {
             clip: { x: box.x - 2, y: box.y - 2, width: box.width + 4, height: box.height + 4 },
           });
           const { dx, dy } = await glyphOffset(page, png, dsf);
-          const fractional = Math.abs(box.x * dsf - Math.round(box.x * dsf)) > 0.01;
+          const fractional = !(await originOnDevicePixel(page, dsf));
           if (Math.abs(dx) > (fractional ? fractionalBound : bound) || Math.abs(dy) > bound) {
             failures.push(`${name} "${glyph}" at ${scale}%: ${dx.toFixed(2)}px across, `
               + `${dy.toFixed(2)}px down, in a ${box.width.toFixed(2)}x${box.height.toFixed(2)} pill `

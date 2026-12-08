@@ -183,6 +183,9 @@ for (const packaged of [false, true]) {
     });
 
     test('shutting and opening the drawer glides it between the drawer edge and corner without dimming or doubling', async ({ page }) => {
+      const drawnDrawerPx = await page.evaluate(() =>
+        parseFloat(document.documentElement.style.getPropertyValue('--content-offset')));
+      expect(drawnDrawerPx, 'the open drawer draws no width').toBeGreaterThan(0);
       await startSampling(page);
       await clickToggle(page);
       const shut = await finishSampling(page);
@@ -199,8 +202,9 @@ for (const packaged of [false, true]) {
         expect(Math.abs(s.toggle!.width - openPos.width), `frame ${s.frame}: the toggle resized`)
           .toBeLessThanOrEqual(1);
       }
-      expect(openPos.right, 'the open toggle left the drawer trailing edge')
-        .toBeGreaterThan(OPEN_DRAWER_WIDTH - 20);
+      const trailInsetPx = 8;
+      expect(Math.abs(openPos.right - (drawnDrawerPx - trailInsetPx)), 'the open toggle left the drawn drawer trailing edge')
+        .toBeLessThanOrEqual(1);
       expect(Math.abs(reopenedPos.left - openPos.left), 'reopening did not return the toggle to the drawer edge')
         .toBeLessThanOrEqual(1);
       if (packaged) expect(closedPos.left, 'the closed toggle sits on the traffic lights').toBeGreaterThanOrEqual(70);

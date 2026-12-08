@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use lucidos_agents_api::engine::turn_end::{
-    AnsweredQuestion, InFlight, PushedNotification, TurnRead,
-};
+use lucidos_chat::engine::turn_end::{AnsweredQuestion, InFlight, PushedNotification, TurnRead};
 use lucidos_engine::llm::judgment::JudgmentProvider;
 use serde::Deserialize;
 
@@ -12,7 +10,7 @@ use crate::Fallible;
 pub(crate) const CHECK: Check = Check {
     command: "read-decision",
     name: "read decision",
-    chat_judge: lucidos_agents_api::engine::turn_end::read_decision_chat_judge,
+    chat_judge: lucidos_chat::engine::turn_end::read_decision_chat_judge,
     missed: "Missed must-read",
     noise: "Noise passed",
 };
@@ -82,7 +80,7 @@ impl Labelled for LabelledTurn {
     }
 
     async fn decide(&self, provider: &dyn JudgmentProvider) -> Fallible<Answer> {
-        let d = lucidos_agents_api::engine::turn_end::decide_read_for_eval(
+        let d = lucidos_chat::engine::turn_end::decide_read_for_eval(
             provider,
             &self.turn()?,
             lucidos_engine::llm::metered::CallToken::for_eval_harness(),

@@ -309,7 +309,7 @@ test_every_confinement_test_is_ignored() {
     assert_eq "" "$(unignored_confinement_tests $files)" "no confinement test without its ignore"
     count="$(git -C "$ROOT" grep -c 'confinement test: ./scripts/confinement-tests.sh runs it' -- 'crates/*.rs' |
         awk -F: '{ n += $2 } END { print n }')"
-    assert_eq 32 "$count" "the thirty-two known confinement tests are ignored"
+    assert_eq 33 "$count" "the thirty-three known confinement tests are ignored"
 }
 
 test_linux_runs_here

@@ -25,7 +25,7 @@ report. Each section carries its own scan, checks and fixes.
 | `plugins` | `system-knowhow/workspace-audit/plugins` | the `engine` requirement |
 | `mcp-servers` | `system-knowhow/workspace-audit/mcp-servers` | MCP server launch lines: unapproved, or not statically safe |
 | `artifacts` | `system-knowhow/workspace-audit/artifacts` | structural rules only |
-| `cross-cutting` | `system-knowhow/workspace-audit/cross-cutting` | credentials in code, broken references, removed flags and fields |
+| `cross-cutting` | `system-knowhow/workspace-audit/cross-cutting` | credentials, raw lookups, broken refs, removed flags/fields |
 | `prompt-footprint` | `system-knowhow/workspace-audit/prompt-footprint` | the *workspace prompt footprint*: sections over their ceilings, clipped descriptions, unused items |
 
 Load a section with `load_knowhow` and its id. A section split into parts lists
@@ -336,7 +336,7 @@ suggested fixes".
 
 - **No edits or deletes during the sweep.** Suggested fixes only; see § Remediation for the ask-first fix path.
 - **No code-style linting.** That is `cargo fmt` / `prettier`.
-- **No `.lucidos/` or `data/postgres/`** (ephemeral / event store, not user content).
+- **No `.lucidos/` or `data/postgres/`** (Lucidos-owned; not inspected by this audit).
 - **No per-file artifact enumeration.** Structural rules only.
 - **No codebase audit** (`crates/`, `cli/`, `scripts/`). This audits the workspace's *use* of those surfaces, not the surfaces themselves.
 

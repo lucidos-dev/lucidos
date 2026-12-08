@@ -65,6 +65,37 @@ pub enum SystemEvent {
         actor: Option<MessageOrigin>,
     },
 
+    CodingAgentInstallStarted {
+        agent: String,
+        version: String,
+        updating: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    CodingAgentDownloadProgressed {
+        agent: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    CodingAgentInstalled {
+        agent: String,
+        version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    CodingAgentInstallFailed {
+        agent: String,
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    CodingAgentRemoved {
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    CodingAgentUpdatesChanged,
+
     InternalFaultRecorded {
         kind: crate::internal_faults::FaultKind,
     },
@@ -614,6 +645,14 @@ pub enum SystemEvent {
         thread_id: uuid::Uuid,
         sent_at_ms: i64,
     },
+    EngineBootCompleted {
+        total_ms: u64,
+        stages: Vec<crate::boot_report::BootStageTiming>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_teardown: Option<crate::boot_report::TeardownReport>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_span: Option<lucidos_gateway_stamp::restart_span::GatewayRestartSpan>,
+    },
     EngineVersionActivated {
         build_id: String,
         engine_version: String,
@@ -628,6 +667,10 @@ pub enum SystemEvent {
     EngineBuildCompleted {
         outcome: String,
         duration_ms: u64,
+        #[serde(default)]
+        builds: u64,
+        #[serde(default)]
+        last_build_ms: u64,
         built_head: Option<String>,
     },
     EngineBuildStateChanged {
@@ -700,6 +743,20 @@ pub enum SystemEvent {
     },
     ChangeDiscarded {
         change_id: String,
+    },
+    /// INVARIANT: An owning agent's act, recorded before its handler runs.
+    /// `actor` names the creator workspace's thread; a refused act stays here.
+    OwningAgentActed {
+        action: String,
+        arguments_digest: String,
+        actor: MessageOrigin,
+    },
+    /// INVARIANT: An owning agent's `db exec` that committed. The statement
+    /// itself stays out of the log; its digest identifies it.
+    OwningAgentSqlExecuted {
+        statement_digest: String,
+        rows_affected: u64,
+        actor: MessageOrigin,
     },
     DeviceVisible {
         device_id: String,
@@ -1159,6 +1216,18 @@ pub enum SystemEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<MessageOrigin>,
     },
+    /// INVARIANT: Carries names and identifiers only, never secret values.
+    RawCredentialAccessGranted {
+        grant: crate::core::raw_credential_grants::RawCredentialGrant,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    /// INVARIANT: Carries names and identifiers only, never secret values.
+    RawCredentialAccessRevoked {
+        grant: crate::core::raw_credential_grants::RawCredentialGrant,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
     /// INVARIANT: One lane's standing tool grants changed: the *permission grants* the
     /// `permissions` table holds for the workspace, one row per pattern.
     ///
@@ -1532,6 +1601,12 @@ pub enum SystemEvent {
         died_at: chrono::DateTime<chrono::Utc>,
         supervisor_pid: u32,
     },
+    EmailMailboxChanged {
+        account: String,
+        result: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
     EmailSent {
         account: String,
         to: Vec<String>,
@@ -1701,11 +1776,16 @@ impl SystemEvent {
     }
 
     pub const PERSISTED_TYPE_NAMES: &'static [&'static str] = &[
+        "CodingAgentInstallStarted",
+        "CodingAgentInstalled",
+        "CodingAgentInstallFailed",
+        "CodingAgentRemoved",
         "PiInstallStarted",
         "PiInstalled",
         "PiInstallFailed",
         "PiRemoved",
         "EngineBuildCompleted",
+        "EngineBootCompleted",
         "EngineVersionActivated",
         "ServedFrontendCommitChanged",
         "NotificationCreated",
@@ -1741,6 +1821,8 @@ impl SystemEvent {
         "LanguageSet",
         "TimezoneSet",
         "ChangeDiscarded",
+        "OwningAgentActed",
+        "OwningAgentSqlExecuted",
         "PluginInstalled",
         "PluginLocalChangesMerged",
         "PluginUninstalled",
@@ -1828,6 +1910,7 @@ impl SystemEvent {
         "InternalFaultRecorded",
         "DiagnosticBundleSent",
         "DiagnosticBundleReceived",
+        "EmailMailboxChanged",
         "EmailSent",
         "ProxyModulesReloaded",
         "HandshakeScriptApproved",
@@ -1874,6 +1957,8 @@ impl SystemEvent {
         "GitHubCopilotSignInStarted",
         "GitHubCopilotSignInCanceled",
         "GitHubCopilotSignInFailed",
+        "RawCredentialAccessGranted",
+        "RawCredentialAccessRevoked",
     ];
 
     pub fn is_persisted(&self) -> bool {
@@ -1900,6 +1985,12 @@ impl SystemEvent {
             Self::NotificationsAllRead { .. } => "NotificationsAllRead",
             Self::PreferencesChanged { .. } => "PreferencesChanged",
             Self::ReleaseNoticeResolved { .. } => "ReleaseNoticeResolved",
+            Self::CodingAgentInstallStarted { .. } => "CodingAgentInstallStarted",
+            Self::CodingAgentDownloadProgressed { .. } => "CodingAgentDownloadProgressed",
+            Self::CodingAgentInstalled { .. } => "CodingAgentInstalled",
+            Self::CodingAgentInstallFailed { .. } => "CodingAgentInstallFailed",
+            Self::CodingAgentRemoved { .. } => "CodingAgentRemoved",
+            Self::CodingAgentUpdatesChanged => "CodingAgentUpdatesChanged",
             Self::PiInstallStarted { .. } => "PiInstallStarted",
             Self::PiDownloadProgressed { .. } => "PiDownloadProgressed",
             Self::PiInstalled { .. } => "PiInstalled",
@@ -1967,6 +2058,7 @@ impl SystemEvent {
             Self::FrontendPreviewStarted { .. } => "FrontendPreviewStarted",
             Self::FrontendPreviewStopped { .. } => "FrontendPreviewStopped",
             Self::EngineBuildCompleted { .. } => "EngineBuildCompleted",
+            Self::EngineBootCompleted { .. } => "EngineBootCompleted",
             Self::EngineVersionActivated { .. } => "EngineVersionActivated",
             Self::ServedFrontendCommitChanged { .. } => "ServedFrontendCommitChanged",
             Self::EngineBuildStateChanged { .. } => "EngineBuildStateChanged",
@@ -1983,6 +2075,8 @@ impl SystemEvent {
             Self::TriggerCompleted { .. } => "TriggerCompleted",
             Self::TriggerSlotsSkipped { .. } => "TriggerSlotsSkipped",
             Self::ChangeDiscarded { .. } => "ChangeDiscarded",
+            Self::OwningAgentActed { .. } => "OwningAgentActed",
+            Self::OwningAgentSqlExecuted { .. } => "OwningAgentSqlExecuted",
             Self::DeviceVisible { .. } => "DeviceVisible",
             Self::DeviceHidden { .. } => "DeviceHidden",
             Self::PresenceCheck { .. } => "PresenceCheck",
@@ -2034,6 +2128,8 @@ impl SystemEvent {
             Self::McpServerRemoved { .. } => "McpServerRemoved",
             Self::McpServerStopped { .. } => "McpServerStopped",
             Self::McpLaunchApproved { .. } => "McpLaunchApproved",
+            Self::RawCredentialAccessGranted { .. } => "RawCredentialAccessGranted",
+            Self::RawCredentialAccessRevoked { .. } => "RawCredentialAccessRevoked",
             Self::PermissionGrantsChanged { .. } => "PermissionGrantsChanged",
             Self::OAuthAccountConnected { .. } => "OAuthAccountConnected",
             Self::OAuthAccountDeleted { .. } => "OAuthAccountDeleted",
@@ -2087,6 +2183,7 @@ impl SystemEvent {
             Self::DiagnosticBundleSent { .. } => "DiagnosticBundleSent",
             Self::DiagnosticBundleReceived { .. } => "DiagnosticBundleReceived",
             Self::EngineSupervisorRespawned { .. } => "EngineSupervisorRespawned",
+            Self::EmailMailboxChanged { .. } => "EmailMailboxChanged",
             Self::EmailSent { .. } => "EmailSent",
             Self::ProxyModulesReloaded { .. } => "ProxyModulesReloaded",
             Self::HandshakeScriptApproved { .. } => "HandshakeScriptApproved",
@@ -2137,6 +2234,12 @@ impl SystemEvent {
         "NotificationsAllRead",
         "PreferencesChanged",
         "ReleaseNoticeResolved",
+        "CodingAgentInstallStarted",
+        "CodingAgentDownloadProgressed",
+        "CodingAgentInstalled",
+        "CodingAgentInstallFailed",
+        "CodingAgentRemoved",
+        "CodingAgentUpdatesChanged",
         "PiInstallStarted",
         "PiDownloadProgressed",
         "PiInstalled",
@@ -2204,6 +2307,7 @@ impl SystemEvent {
         "FrontendPreviewStarted",
         "FrontendPreviewStopped",
         "EngineBuildCompleted",
+        "EngineBootCompleted",
         "EngineVersionActivated",
         "ServedFrontendCommitChanged",
         "EngineBuildStateChanged",
@@ -2220,6 +2324,8 @@ impl SystemEvent {
         "TriggerCompleted",
         "TriggerSlotsSkipped",
         "ChangeDiscarded",
+        "OwningAgentActed",
+        "OwningAgentSqlExecuted",
         "DeviceVisible",
         "DeviceHidden",
         "PresenceCheck",
@@ -2317,6 +2423,7 @@ impl SystemEvent {
         "InternalFaultRecorded",
         "DiagnosticBundleSent",
         "DiagnosticBundleReceived",
+        "EmailMailboxChanged",
         "EmailSent",
         "ProxyModulesReloaded",
         "HandshakeScriptApproved",
@@ -2342,6 +2449,8 @@ impl SystemEvent {
         "GitHubCopilotSignInStarted",
         "GitHubCopilotSignInCanceled",
         "GitHubCopilotSignInFailed",
+        "RawCredentialAccessGranted",
+        "RawCredentialAccessRevoked",
     ];
 
     pub fn is_reserved_type_name(name: &str) -> bool {
@@ -2350,6 +2459,12 @@ impl SystemEvent {
 
     pub fn aggregate(&self) -> &str {
         match self {
+            Self::CodingAgentInstallStarted { .. }
+            | Self::CodingAgentDownloadProgressed { .. }
+            | Self::CodingAgentInstalled { .. }
+            | Self::CodingAgentInstallFailed { .. }
+            | Self::CodingAgentRemoved { .. }
+            | Self::CodingAgentUpdatesChanged => "coding_agent_update",
             Self::PiInstallStarted { .. }
             | Self::PiDownloadProgressed { .. }
             | Self::PiInstalled { .. }
@@ -2368,6 +2483,7 @@ impl SystemEvent {
             | Self::TimezoneSet { .. } => "preference",
             Self::ReleaseNoticeResolved { .. } => "release_notice",
             Self::ChangesUpdated { .. } | Self::ChangeDiscarded { .. } => "change",
+            Self::OwningAgentActed { .. } | Self::OwningAgentSqlExecuted { .. } => "owning_agent",
             Self::SnapshotProgress { .. }
             | Self::SnapshotRestoreRequested { .. }
             | Self::WorkspaceRestored { .. }
@@ -2482,6 +2598,9 @@ impl SystemEvent {
             | Self::McpServerRemoved { .. }
             | Self::McpServerStopped { .. }
             | Self::McpLaunchApproved { .. } => "mcp_server",
+            Self::RawCredentialAccessGranted { .. } | Self::RawCredentialAccessRevoked { .. } => {
+                "raw_credential_grant"
+            }
             Self::PermissionGrantsChanged { .. } => "permission_grant",
             Self::OAuthAccountConnected { .. } | Self::OAuthAccountDeleted { .. } => {
                 "oauth_account"
@@ -2539,13 +2658,14 @@ impl SystemEvent {
             | Self::FrontendPreviewStarted { .. }
             | Self::FrontendPreviewStopped { .. }
             | Self::EngineBuildCompleted { .. }
+            | Self::EngineBootCompleted { .. }
             | Self::EngineVersionActivated { .. }
             | Self::ServedFrontendCommitChanged { .. }
             | Self::EngineBuildStateChanged { .. }
             | Self::EngineVersionStatusChanged { .. }
             | Self::FrontendRefreshStateChanged { .. }
             | Self::FrontendBuildWatchStateChanged { .. } => "engine",
-            Self::EmailSent { .. } => "email",
+            Self::EmailMailboxChanged { .. } | Self::EmailSent { .. } => "email",
             Self::ProxyModulesReloaded { .. } => "proxy_modules",
             Self::HandshakeScriptApproved { .. }
             | Self::HandshakeScriptScopeBound { .. }
@@ -2672,6 +2792,8 @@ impl SystemEvent {
             | Self::McpServerRemoved { server_id, .. }
             | Self::McpServerStopped { server_id, .. }
             | Self::McpLaunchApproved { server_id, .. } => server_id.clone(),
+            Self::RawCredentialAccessGranted { grant, .. }
+            | Self::RawCredentialAccessRevoked { grant, .. } => grant.id.to_string(),
             Self::PermissionGrantsChanged { grant_file, .. } => grant_file.file_name().to_string(),
             Self::OAuthAccountConnected { account_id, .. }
             | Self::OAuthAccountDeleted { account_id, .. } => account_id.clone(),
@@ -2727,7 +2849,9 @@ impl SystemEvent {
             | Self::FrontendPreviewStopped { thread_id, .. } => thread_id.to_string(),
             Self::ModelSpendCapReached { provider, .. }
             | Self::ModelSpendCapHoldEnded { provider, .. } => provider.as_str().into(),
-            Self::EmailSent { account, .. } => account.clone(),
+            Self::EmailMailboxChanged { account, .. } | Self::EmailSent { account, .. } => {
+                account.clone()
+            }
             Self::OrdinarySubmissionAccepted { thread_id, .. } => thread_id.to_string(),
             Self::DraftSubmissionAccepted { receipt, .. } => receipt.thread_id.to_string(),
             Self::SubThreadCardOpened {

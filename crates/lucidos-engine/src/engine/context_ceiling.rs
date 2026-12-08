@@ -1273,6 +1273,61 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn session_reading_takes_the_latest_tokens_and_latest_positive_window() {
+            use crate::engine::handoff_state::{session_reading, SessionReading};
+            use serde_json::json;
+
+            let (pool, db) = setup_test_db().await;
+            let (bus, _rx) = EventBus::new(pool.clone());
+            let thread = seed_coding_thread(&bus, None).await;
+            let capture = |tokens, window| {
+                insert(
+                    &pool,
+                    thread,
+                    "ContextCaptured",
+                    json!({"usage": {"input_tokens": tokens}, "context_window": window}),
+                )
+            };
+            let compact = |tokens| {
+                insert(
+                    &pool,
+                    thread,
+                    "CodingAgentCompacted",
+                    json!({"post_tokens": tokens}),
+                )
+            };
+            capture(350_000, 900_000).await;
+            compact(80_000).await;
+            insert(
+                &pool,
+                thread,
+                "SessionStarted",
+                json!({"continuity": {"kind": "handoff", "opening": "narrative"}}),
+            )
+            .await;
+            assert_eq!(
+                session_reading(&pool, thread).await.unwrap(),
+                SessionReading::default()
+            );
+
+            capture(300_000, 500_000).await;
+            compact(20_000).await;
+            let expected = SessionReading {
+                tokens: Some(20_000),
+                window: Some(500_000),
+            };
+            assert_eq!(session_reading(&pool, thread).await.unwrap(), expected);
+
+            capture(25_000, 0).await;
+            let expected = SessionReading {
+                tokens: Some(25_000),
+                ..expected
+            };
+            assert_eq!(session_reading(&pool, thread).await.unwrap(), expected);
+            teardown_test_db(&db).await;
+        }
+
+        #[tokio::test]
         async fn only_this_sessions_open_card_holds_the_ceiling_off() {
             let (pool, db) = setup_test_db().await;
             let (bus, _rx) = EventBus::new(pool.clone());

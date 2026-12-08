@@ -19,7 +19,7 @@ repairs the environment in place on the next call, keeping installed packages.
 
 - **Packages**: declare in the tool call's `packages: ["numpy", "pandas", ...]` arg. They're installed into the workspace venv before the script runs; already-installed packages are no-ops. Give PyPI names with an optional version (`numpy>=1.26`, `requests[socks]`). A URL, a path, an archive file or a pip flag is refused. A call with packages goes to the guard's judge, because installing one runs its build code. Don't `pip install` from inside `code`.
 - **Working directory**: scripts execute with cwd = workspace root. So `open("data/artifacts/foo.csv")` is correct; `open("/Users/.../data/...")` is brittle.
-- **Env vars**: `LUCIDOS_WORKSPACE` (workspace root, absolute) is always set. A `CRED_*` credential or an `OAUTH_*_ACCESS_TOKEN` is set only when `code`, or a workspace script it runs, names it: write `os.environ["CRED_GITHUB"]`, not a name built at run time. See `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
+- **Env vars**: `LUCIDOS_WORKSPACE` (workspace root, absolute) is always set. Use `lucidos proxy --url <https-url>` for credentialed HTTP requests. Gateway-managed engines also provide `LUCIDOS_PROXY_URL` for named proxy requests. General scripts receive no stored credentials or OAuth tokens; no approval can enable injection. See `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
 
 ## Importing from `data/apps/<x>/scripts/`
 

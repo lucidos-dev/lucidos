@@ -122,6 +122,11 @@ independent.
   held. Archiving the child still sets its work aside.
 - `CodingAgentThreadSpawned` stays unchanged. It is a transient frame emitted
   only by the LLM `run_coding_agent` path, so nothing durable could rest on it.
+- An integrated child resting on `hardening_missing` wakes its parent with a
+  failure report. An ordinary (non-integrated) child resting on
+  `hardening_missing` keeps its `success` status and normal delivery. Its
+  summary opens with a note to ask the child to run `/harden` or use
+  `--integrated` for branches the parent merges.
 
 ## Alternatives considered
 

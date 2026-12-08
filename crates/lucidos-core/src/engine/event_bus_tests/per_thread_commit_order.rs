@@ -129,7 +129,7 @@ async fn a_historical_replay_on_a_thread_waits_for_an_emit_in_flight() {
             bus.replay_historical_event(HistoricalReplay {
                 event_id: Uuid::new_v4(),
                 aggregate: "thread",
-                aggregate_id: &thread_id.to_string(),
+                aggregate_id: Some(&thread_id.to_string()),
                 event_type: "WorkingUnderstandingWritten",
                 payload: &serde_json::json!({ "document": "backfilled" }),
                 thread_id: Some(thread_id),

@@ -243,7 +243,7 @@ def check_core_dependencies(core_src):
     core_id = next(package["id"] for package in packages.values()
                    if package["name"] == "lucidos-core" and package["source"] is None)
     dependencies = {node["id"]: node["dependencies"] for node in graph["resolve"]["nodes"]}
-    upper_names = {"lucidos-engine", "lucidos-agents-api", "lucidos-engine-bin"}
+    upper_names = {"lucidos-engine", "lucidos-api", "lucidos-engine-bin"}
     visited = {core_id}
     pending = [core_id]
     upward = set()
@@ -266,7 +266,7 @@ def cut_inventory(src, cut, widened=None):
     """Inventory syntactic candidates. Rust resolves the final types and imports."""
     upper_unit = agent_unit if cut == "agents" else lambda unit: not core_unit(unit)
     roots = [src]
-    agents_src = os.path.join(src, "..", "..", "lucidos-agents-api", "src")
+    agents_src = os.path.join(src, "..", "..", "lucidos-api", "src")
     if os.path.isdir(agents_src):
         roots.append(agents_src)
     if cut == "core":

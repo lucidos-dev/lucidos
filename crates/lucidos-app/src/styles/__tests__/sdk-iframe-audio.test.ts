@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const here: string = dirname(fileURLToPath(import.meta.url));
 const shim: string = readFileSync(
-  resolve(here, '../../../../lucidos-agents-api/src/api/sdk_iframe_audio.js'),
+  resolve(here, '../../../../lucidos-api/src/api/sdk_iframe_audio.js'),
   'utf-8',
 );
 

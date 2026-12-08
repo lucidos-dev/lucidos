@@ -102,7 +102,7 @@ export function applyAppearanceBoot(opts: BootOptions): BootResult {
     served?.[PREF_UI_SCALE.key] || served?.['text-size'] || served?.['font-size']
     || wsLocalGet('lucidos-ui-scale'),
   );
-  if (scale !== null) d.style.setProperty('--user-ui-scale', `${scale}%`);
+  d.style.setProperty('--user-ui-scale', `${scale ?? Number(PREF_UI_SCALE.fallback)}%`);
 
   const reducedMotion = resolveReducedMotion(
     parseMotion(seeded(served, PREF_MOTION.key, MOTION_STORAGE_KEY)),

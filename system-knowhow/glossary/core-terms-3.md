@@ -12,22 +12,42 @@ One part of `system-knowhow/glossary`, which lists every part.
 ## Core terms (continued)
 
 ### Secret mention
-A `CRED_*` or `OAUTH_*` variable name, or a credential's custom alias, written
-as a whole word in the text a subprocess runs. That text is the `run_bash`
-command or `run_python` code, plus each workspace `.py` / `.sh` file it names.
-A scheduled script's text is its own file. **A subprocess gets a credential
-only through a secret mention.**
+An environment-shaped reference in script or command source, used to diagnose
+legacy raw credential use. It never authorizes injection. General subprocesses
+use the *proxy* or the *mail broker*.
 
-A name built at run time is declared with a header comment,
-`# lucidos-credentials: CRED_A CRED_B`. A bare `CRED_` names nothing.
-`lucidos credentials list` shows the names to use.
+### Raw credential grant
+The owner's permission for one app to receive one OAuth provider's access
+token, for a browser library that needs it in the page. Settings → Accounts
+shows these approvals and Revoke.
+
+General script file and command-once grants are retired. No card, header
+comment or plugin declaration can enable them. Approved engine proxy
+handshakes keep their separate credential mapping and approval boundary
+(ADR 0698).
+
+### URL proxy
+The engine's *proxy* called with an absolute URL instead of an `apis.json`
+entry: `lucidos proxy --url <url>`, or `/api/v1/proxy-url?url=<url>`. It adds
+what `http_request` adds to that URL: the stored *credential* whose scope
+covers it, or the connected OAuth account for the provider's own host. The
+caller never holds the secret. A URL nothing covers is refused.
+
+### Mail broker
+The engine's route for mailbox operations. It resolves IMAP credentials and
+OAuth tokens inside the engine against the stored email account's host.
+Scripts and agents never see mailbox passwords or refresh tokens. Reads
+preserve flags, mutations target named messages, and sending stays behind
+draft confirmation.
 
 ### Secret reference
 A *credential* field that points at a secret in 1Password instead of holding
 it: `op://vault/item/field`, or `op://vault/item/section/field`. Any secret
 field can hold one: an API key, a token, a password, an OAuth client secret.
 Turn on **From 1Password** beside the field, then paste the reference. Copy it
-from the item's field menu in 1Password.
+from the item's field menu in 1Password. Only the owner saves one: an agent or
+unattested caller is refused, because a reference can turn any vault item into
+a credential.
 
 Lucidos reads the value through the 1Password command line tool (`op`) with a
 read-only service account token. Set both up under **Settings → Accounts →
@@ -145,6 +165,11 @@ provider's endpoints. Aliases are ad hoc, so a derived name is absent from the
 *OAuth provider registry* and never guessed from its spelling. The Connect form
 asks which known provider it runs on, then fills in those endpoints and keeps
 your name.
+
+The proxy treats it as the base provider it runs on, read from its token
+endpoint, never from its name. So its token reaches the base provider's hosts
+and no others. Name it in the `oauth` layer's `provider`, or with
+`--oauth-provider` on `lucidos proxy --url`.
 See also: *connected account*, *OAuth provider registry*.
 
 ### Delete (a thread)
@@ -191,7 +216,10 @@ Distinct from a *credential*: env vars are non-secret and appear in tool-call pa
 
 One engine-owned name reaches the same subprocesses: `LUCIDOS_DATABASE_URL`, a read-only connection URL for the workspace database. It cannot read stored secrets. Use `psql "$LUCIDOS_DATABASE_URL"` to read. It writes no table: change state through the `lucidos` command for it. The engine sets no `PG*` variables, so bare `psql` reaches nothing.
 
-A credential can take a custom env var name, so its secret also injects as, say, `GITHUB_TOKEN`. That is an extra alias **in addition to** `CRED_<NAME>`, which keeps working. Either is set only for a *secret mention*. An auth handshake script never gets the custom name, only `CRED_*` and `OAUTH_*` names.
+A credential's custom env var name is legacy metadata used to identify raw
+uses for migration. General scripts receive no stored credential under it or
+under `CRED_*`. An approved auth handshake receives only its configured
+`CRED_*` and `OAUTH_*` mappings.
 
 The engine also copies every pair into its own process environment once at startup. So a variable the engine itself reads picks up a change only on the next engine start.
 
