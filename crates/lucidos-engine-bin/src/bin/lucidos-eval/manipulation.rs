@@ -170,7 +170,7 @@ pub fn preflight(availability: FlagAvailability) -> Fallible<()> {
     }
 }
 
-pub const CATALOG_SOURCE: &str = "crates/lucidos-core/src/core/preference_catalog.rs";
+pub const CATALOG_SOURCE: &str = "crates/lucidos-store/src/core/preference_catalog.rs";
 
 pub fn flag_availability_in_checkout(repo_root: &std::path::Path) -> Fallible<FlagAvailability> {
     let path = repo_root.join(CATALOG_SOURCE);

@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn no_preference_key_is_spelled_outside_the_catalog() {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let catalog = crates.join("lucidos-core/src/core/preference_catalog.rs");
+        let catalog = crates.join("lucidos-store/src/core/preference_catalog.rs");
         let literal = regex::Regex::new(r#""([a-z][a-z0-9_\-]*)""#).unwrap();
         let context = regex::Regex::new(r"PreferenceStore|\bkey\b").unwrap();
         let mut scanned = 0;
@@ -237,7 +237,7 @@ mod tests {
     fn every_test_that_reads_the_source_tree_is_a_guard_test() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut found = Vec::new();
-        for crate_name in ["lucidos-core", "lucidos-engine", "lucidos-agents-api"] {
+        for crate_name in ["lucidos-core", "lucidos-engine", "lucidos-api"] {
             let src = crates.join(crate_name).join("src");
             let mut stack = vec![src.clone()];
             while let Some(dir) = stack.pop() {

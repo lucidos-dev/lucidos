@@ -1,7 +1,7 @@
 use super::codex::UNREQUESTED_INTERRUPT_ERROR;
-use super::codex_parse::CodexInput;
+use super::codex_parse::{command_result_output, tool_status, CodexInput};
 use crate::engine::thread_events::{ProviderError, TurnEndFacts, TurnEndStatus};
-use crate::runtime::agent_runtime::AgentEvent;
+use crate::runtime::agent_runtime::{AgentEvent, ToolCallStatus};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,13 +129,6 @@ pub(super) fn parse_approval_request(
             })
         }
         _ => None,
-    }
-}
-
-fn tool_status(status: &str) -> &'static str {
-    match status {
-        "failed" | "declined" => "error",
-        _ => "success",
     }
 }
 
@@ -305,7 +298,7 @@ impl AppServerTracker {
             .into_iter()
             .map(|id| AgentEvent::ToolResult {
                 output: "(abandoned — turn ended before the tool finished)".to_string(),
-                status: "error".to_string(),
+                status: ToolCallStatus::Error,
                 id,
                 parent_tool_use_id: None,
             })
@@ -601,7 +594,7 @@ impl AppServerTracker {
                     },
                     AgentEvent::ToolResult {
                         output: String::new(),
-                        status: "success".to_string(),
+                        status: ToolCallStatus::Success,
                         id,
                         parent_tool_use_id: None,
                     },
@@ -758,21 +751,14 @@ impl AppServerTracker {
                         return Vec::new();
                     }
                     self.open_tool_ids.retain(|open| open != &id);
-                    let aggregated = str_field(item, "aggregatedOutput");
-                    let output = if aggregated.is_empty() {
-                        // INVARIANT: A killed or abandoned command reports no code, and a
-                        // missing key reads the same. Never stand `0` in for
-                        // that: the model takes it as success.
-                        match item.get("exitCode").and_then(|v| v.as_i64()) {
-                            Some(code) => format!("exit_code: {}", code),
-                            None => "exit_code: unknown".to_string(),
-                        }
-                    } else {
-                        aggregated
-                    };
+                    let status = str_field(item, "status");
                     vec![AgentEvent::ToolResult {
-                        output,
-                        status: tool_status(&str_field(item, "status")).to_string(),
+                        output: command_result_output(
+                            str_field(item, "aggregatedOutput"),
+                            item.get("exitCode").and_then(|v| v.as_i64()),
+                            &status,
+                        ),
+                        status: tool_status(&status),
                         id,
                         parent_tool_use_id: None,
                     }]
@@ -794,7 +780,7 @@ impl AppServerTracker {
                     let status = str_field(item, "status");
                     vec![AgentEvent::ToolResult {
                         output: status.clone(),
-                        status: tool_status(&status).to_string(),
+                        status: tool_status(&status),
                         id,
                         parent_tool_use_id: None,
                     }]
@@ -827,7 +813,7 @@ impl AppServerTracker {
                     });
                     vec![AgentEvent::ToolResult {
                         output,
-                        status: tool_status(&str_field(item, "status")).to_string(),
+                        status: tool_status(&str_field(item, "status")),
                         id,
                         parent_tool_use_id: None,
                     }]
@@ -859,7 +845,7 @@ impl AppServerTracker {
                     },
                     AgentEvent::ToolResult {
                         output: String::new(),
-                        status: "success".to_string(),
+                        status: ToolCallStatus::Success,
                         id,
                         parent_tool_use_id: None,
                     },

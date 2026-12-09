@@ -68,7 +68,7 @@ A **workspace** is a user's live Lucidos instance: a workspace directory with gi
     - **A narrow filter cannot certify a merge resolution.** Take one side's implementation and the other side's tests, and the contradiction lands in a file the filter excludes. The implementation's own test module passes, while the test asserting the opposite contract never runs. Any merge that mixes sides runs the FULL suite.
   - TypeScript (`.ts`, `.tsx`) → `cd crates/lucidos-app && npm run typecheck && npm test` (both regenerate first)
   - CSS (`crates/lucidos-app/src/**/*.css`) → `cd crates/lucidos-app && npx vite build`. **Not "no tests".** Nothing else in the gate parses CSS: `tsc` ignores it and Vitest never built it, so a syntax error lands on `main` clean. There it kills the shared build-watch's `vite build`, which keeps serving the previous `dist/` and republishes nothing. Every LATER frontend Apply then strands with "applied but not served yet", pointing at the build-watch rather than at the CSS. `vite build` is sub-second and is the exact command the build-watch runs, so it fails on what the watch fails on.
-  - The engine's `crates/lucidos-agents-api/src/api/sdk_iframe.css` → `cd crates/lucidos-app && npm test`. It is `include_str!`d and served to app iframes, so it is OUTSIDE the Vite graph and `vite build` never reads it. A syntax error there ships silently rather than breaking a build. `styles/__tests__/engine-served-css-parses.test.ts` postcss-parses it under the ordinary Vitest run. Add a new engine-served stylesheet to `ENGINE_SERVED_CSS` (`styles/__tests__/css-rule-helpers.ts`) in the same change that adds the `include_str!`.
+  - The engine's `crates/lucidos-api/src/api/sdk_iframe.css` → `cd crates/lucidos-app && npm test`. It is `include_str!`d and served to app iframes, so it is OUTSIDE the Vite graph and `vite build` never reads it. A syntax error there ships silently rather than breaking a build. `styles/__tests__/engine-served-css-parses.test.ts` postcss-parses it under the ordinary Vitest run. Add a new engine-served stylesheet to `ENGINE_SERVED_CSS` (`styles/__tests__/css-rule-helpers.ts`) in the same change that adds the `include_str!`.
   - Docs-only → no tests
   - Mixed Rust and TS → run both
 - **Test locations** — Rust unit: inline `#[cfg(test)]`. TS unit: `*.test.ts` next to source. Browser e2e: `crates/lucidos-app/e2e/*.spec.ts` (`./scripts/e2e-browser.sh`). API e2e: `crates/lucidos-e2e/tests/` (`./scripts/e2e-api.sh`). Contract tests: `crates/lucidos-app/src/contract-tests/`. See `testing.md`.
@@ -122,7 +122,7 @@ skill is not loaded:
 
 See `docs/taxonomy.md` for the full content taxonomy. Key points:
 
-- `.lucidos/` — gitignored, ephemeral runtime/cache; can be rebuilt.
+- `.lucidos/` — gitignored; holds runtime files, worktrees and protected workspace records. Do not delete it as a unit.
 - `data/artifacts/` — git-tracked, NEVER auto-delete.
 - `data/postgres/` — legacy per-workspace Postgres data, kept only on old workspaces until verified shared-Postgres migration + decommission.
 - **Intent** = what the user wants (stable). **Knowhow** = how to achieve it (evolves). **Script** = code invoked by either.
@@ -134,7 +134,7 @@ See `docs/taxonomy.md` for the full content taxonomy. Key points:
 
 ## One-Click Install
 
-Self-contained install, with no terminal, Docker, or dev tools required. Two shipped shapes: the **macOS `.app`/`.dmg`** (Apple Silicon only) and the **headless tarball** the `curl … | sh` installer lays down (macOS and Linux, both architectures). There is **no Windows build and no Linux AppImage**: `install.sh` refuses any OS other than Darwin or Linux. Bundled: PostgreSQL with pgvector, the engine binary, the static frontend. No OS-specific commands in the engine, which reaches Postgres by URL. `.lucidos/` is rebuildable, and `artifacts/` plus Postgres is the complete state.
+Self-contained install, with no terminal, Docker, or dev tools required. Two shipped shapes: the **macOS `.app`/`.dmg`** (Apple Silicon only) and the **headless tarball** the `curl … | sh` installer lays down (macOS and Linux, both architectures). There is **no Windows build and no Linux AppImage**: `install.sh` refuses any OS other than Darwin or Linux. Bundled: PostgreSQL with pgvector, the engine binary, the static frontend. No OS-specific commands in the engine, which reaches Postgres by URL.
 
 ## Maintaining This File
 

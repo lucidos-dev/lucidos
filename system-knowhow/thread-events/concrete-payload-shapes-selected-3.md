@@ -18,6 +18,8 @@ One part of `system-knowhow/thread-events`, which lists every part.
     "name": "run_bash",
     "result": "file1.txt\nfile2.txt\n",
     "images": [],
+    "success": true,
+    "outcome": "success",
     "tool_called_event_id": "8b1d3e0a-7c0b-4e2f-9c4a-1a2b3c4d5e6f"
   }
 }
@@ -26,6 +28,10 @@ One part of `system-knowhow/thread-events`, which lists every part.
 `result` is the textual output, such as bash stdout or file contents. `images` carries generated-image hashes that render inline in the chat exchange. `tool_called_event_id` names the `ToolCalled` it answers, on every live emit and on backfills from `recover_orphan_tool_calls`. It is the only reliable pairing key, since a batch of pure reads answers in completion order. Every engine reader and the frontend's step rows pair by it, falling back to position only for legacy rows.
 
 **Snapshot endpoint strips the heavy field, for both channels**, like `ContextCaptured` above. `GET /api/v1/threads/:thread_id/events` removes `result` from every `ToolResult` and `CodingAgentToolResult` and stamps `result_stripped: true`. One bash result can be 150 kB. Only the step detail (`StepDetailModal.tsx`) renders a result. The strip keeps `name`, `images` and `tool_use_id`, which the step label, the image paths and the pairing need.
+
+The tool result outcome is `success`, `empty`, `partial`, or `error`. `empty` means the lookup completed with no matches, and `partial` reports recovery or incomplete results. Only `error` sets `success` to false. Error rows also carry `failure_kind` (`actionable` or `routine`) so routine exits stay calm in the UI while preserving failure telemetry. The strip preserves `outcome`, `failure_kind`, and the optional sanitized `summary`. Older rows can omit these fields; read `success` in that case.
+
+A chat lookup that recovers the immediately preceding failed lookup can carry `retry_of_tool_called_event_id`. The engine requires the same tool and original request arguments, and never links parallel calls. The client uses this optional ID, not the displayed label, to combine the two steps in the same exchange. The combined step opens details for the final attempt.
 
 To fetch the dropped text, call `GET /api/v1/events/:event_id/tool-result`. It returns `{ result: string | null }`, with `null` for an image-only result. `?include_context=true` on the snapshot opts back into `result` as well as `ContextCaptured.sections`; `exportThread.ts` uses it.
 
@@ -258,7 +264,7 @@ Same payload as `ChildThreadCompleted`, under its own type:
 
 A child's *wake mode* filed its report here instead of waking this thread. A `no-wake` child files every report, whatever its `status`: a failure, a cancel and an `interrupted` turn too, since the child shows those itself (ADR 0545). A `wake-when-all-done` child files a clean report while a sibling of its batch still works. A child with no mode files a clean report when its *wake decision* said no. A parent that needs the result spawns with `wake`. Under every other mode, a failure, a cancel, an `interrupted` turn, a cut-short turn and an empty reply send a waking `ChildThreadCompleted`.
 
-An integrated child held for missing hardening sends a waking failure report with retry instructions in every wake mode. If the parent is held, the engine files the report for its next turn.
+An integrated child held for missing hardening sends a waking failure report with retry instructions in every wake mode. If the parent is held, the engine files the report for its next turn. An ordinary (non-integrated) child resting on `hardening_missing` keeps its `success` status and normal wake-mode delivery. Its summary opens with a note that its work is held, unproposed, for missing hardening. The note points the parent to ask the child to run `/harden` or spawn merged children with `--integrated`.
 
 It never re-opens the parent, moves no status and no drawer row, and the boot sweep never re-fires it. It does settle what the child owed, as the card would. A chat parent reads it as a `[CHILD THREAD REPORT FILED]` block in its history, with a note that it woke nothing. A coding-agent parent reads it whole in the turn-gap note at the front of its next prompt, once.
 

@@ -1,6 +1,9 @@
 #[path = "api_support/mod.rs"]
 mod support;
 
+#[path = "api_support/mailbox_test.rs"]
+mod mailbox_test;
+
 #[path = "api_support/health_test.rs"]
 mod health_test;
 
@@ -141,6 +144,12 @@ mod permission_prompt_test;
 
 #[path = "api_support/unattested_caller_test.rs"]
 mod unattested_caller_test;
+
+#[path = "api_support/credential_doors_test.rs"]
+mod credential_doors_test;
+
+#[path = "api_support/proxy_canary_test.rs"]
+mod proxy_canary_test;
 
 #[path = "api_support/ask_user_question_hook_test.rs"]
 mod ask_user_question_hook_test;

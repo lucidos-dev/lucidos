@@ -37,6 +37,11 @@ moves.
   there at 200% (0.5px, against 0.83px before).
   `e2e/badge-glyph-centring-all.spec.ts` allows exactly that on WebKit, and still
   fails at the 0.67px the original bug showed.
+- That allowance keys on the glyph origin being off the device grid, not only
+  the pill. Linux WebKit drops up to one device pixel of a fractional text
+  origin. Measured: "2" at 187.5%, dsf 3, pill on the grid at x 49.000, ink
+  origin 56.995 CSS px (170.985 device px), dx -0.50px. Shipped WebKit builds
+  round to the nearest device pixel.
 - The mobile nav cluster is placed by `left`, not `translateX(-50%)`. A
   half-pixel translate added one more device pixel of the same split.
 

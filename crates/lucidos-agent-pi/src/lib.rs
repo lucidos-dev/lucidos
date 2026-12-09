@@ -1,7 +1,7 @@
 //! The Pi coding-agent driver and its workspace model routes.
 
-use lucidos_core::{core, llm, log_legacy, net_config, paths};
-use lucidos_engine::{engine, runtime};
+use lucidos_core::{log_legacy, net_config, paths};
+use lucidos_engine::{core, engine, llm, runtime};
 use runtime::{agent_runtime, lucidos_cli, spawn_env};
 
 mod billing;
@@ -21,6 +21,7 @@ pub mod prefs;
 mod prompt;
 
 pub use driver::PiDriver;
+pub use lucidos_pi_tools;
 
 #[cfg(test)]
 use lucidos_engine::test_support;

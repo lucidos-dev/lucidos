@@ -19,6 +19,7 @@ import type {
   RecalledMemory,
   SideEffectCategory,
   ThreadEvent,
+  ToolResultOutcome,
 } from '../generated/thread-event-wire';
 import type { Tap } from '@lucidos/sdk';
 
@@ -91,11 +92,14 @@ export const MENU_ITEM_LABELS: Record<MenuItem, string> = {
 
 export type ConnectionStatus = 'connected' | 'disconnected' | 'connecting' | 'stopped' | 'starting';
 
-export type StepOutcome = 'pending' | 'success' | 'error' | 'unfinished' | 'blocked' | 'denied';
+export type StepOutcome = ToolResultOutcome | 'pending' | 'unfinished' | 'blocked' | 'denied';
 
 export interface Step {
   description: string;
   outcome: StepOutcome;
+  detail?: string;
+  tool_name?: string;
+  tool_channel?: 'chat' | 'coding_agent';
   tool_use_id?: string;
   parent_tool_use_id?: string;
   api_call_id?: string;
@@ -137,34 +141,20 @@ type ResponseEventKind =
       md: string;
       pieces?: { at: number; seq?: number }[];
     }
-  | {
+  | (Step & {
       type: 'step';
-      description: string;
-      tool_name?: string;
-      outcome: StepOutcome;
-      tool_use_id?: string;
-      parent_tool_use_id?: string;
-      api_call_id?: string;
       children?: Extract<ResponseEvent, { type: 'step' }>[];
       finalContextCapture?: ContextCapture;
-      detail?: string;
-      context_tokens?: number;
-      context_messages?: number;
-      trimmed?: boolean;
       full?: string;
       created?: string;
       result?: string;
       result_stripped?: boolean;
       result_event_id?: string;
       args_stripped?: boolean;
-      tool_channel?: 'chat' | 'coding_agent';
-      call_event_id?: string;
       /** @deprecated kept for legacy backend payloads. */
       context?: ContextAssembledData;
-      contextCapture?: ContextCapture;
-      thinkingText?: string;
       recall?: StepRecall;
-    }
+    })
   | { type: 'section_break'; channel: string }
   | {
       type: 'restart';
@@ -414,6 +404,19 @@ export interface CredentialInfo {
   created_at: string;
   env_var_name?: string | null;
   secret_reference: boolean;
+}
+
+export type RawGrantTarget =
+  | { kind: 'credential'; credential_id: string }
+  | { kind: 'oauth'; provider: string };
+
+export interface RawCredentialGrant {
+  id: string;
+  target: RawGrantTarget;
+  label: string;
+  subject: { kind: 'app'; app_id: string };
+  app_name?: string;
+  granted_at: string;
 }
 
 export interface EmailAccountInfo {

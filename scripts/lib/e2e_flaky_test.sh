@@ -66,7 +66,7 @@ test_failures_across_both_engine_libraries_are_collected() {
     local log="$SANDBOX/both.log"
     cat "$FIXTURE" > "$log"
     cat >> "$log" <<'EOF'
-     Running unittests src/lib.rs (target/debug/deps/lucidos_agents_api-0a1b2c3d4e5f6789)
+     Running unittests src/lib.rs (target/debug/deps/lucidos_api-0a1b2c3d4e5f6789)
 failures:
     api::tests::other
 
@@ -77,6 +77,29 @@ api::tests::other" ]; then
         pass "both libraries' failures are named"
     else
         fail "names: $(e2e_failed_engine_tests "$log")"
+    fi
+}
+
+test_integration_target_failures_are_collected_and_crashes_invalidated() {
+    local log="$SANDBOX/integration.log"
+    cat > "$log" <<'EOF'
+     Running tests/event_bus_suite.rs (target/debug/deps/event_bus_suite-0a1b2c3d4e5f6789)
+failures:
+    engine::event_bus_tests::wake_mode::sample_failure
+
+test result: FAILED. 372 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+EOF
+    if [ "$(e2e_failed_engine_tests "$log")" = "engine::event_bus_tests::wake_mode::sample_failure" ]; then
+        pass "integration test failure is named"
+    else
+        fail "names: $(e2e_failed_engine_tests "$log")"
+    fi
+    # A crash mid-integration-test binary leaves no test result line and invalidates rerun.
+    sed '/^test result:/d' "$log" > "$SANDBOX/integration-crash.log"
+    if [ -z "$(e2e_failed_engine_tests "$SANDBOX/integration-crash.log")" ]; then
+        pass "crashed integration test binary reruns nothing"
+    else
+        fail "listed: $(e2e_failed_engine_tests "$SANDBOX/integration-crash.log")"
     fi
 }
 
@@ -129,6 +152,7 @@ test_nothing_to_rerun_runs_nothing() {
 test_a_cargo_failure_names_the_test_to_rerun
 test_a_failure_that_does_not_add_up_is_never_rerun
 test_failures_across_both_engine_libraries_are_collected
+test_integration_target_failures_are_collected_and_crashes_invalidated
 test_a_test_that_passes_its_rerun_is_flaky
 test_a_test_that_fails_its_rerun_stays_red
 test_a_rerun_that_ran_nothing_is_not_a_pass

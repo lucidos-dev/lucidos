@@ -1,8 +1,19 @@
 ---
 paths:
+  - "crates/lucidos-events/**/*.rs"
+  - "crates/lucidos-store/**/*.rs"
+  - "crates/lucidos-content/**/*.rs"
+  - "crates/lucidos-snapshot/**/*.rs"
+  - "crates/lucidos-llm/**/*.rs"
   - "crates/lucidos-core/**/*.rs"
   - "crates/lucidos-engine/**/*.rs"
-  - "crates/lucidos-agents-api/**/*.rs"
+  - "crates/lucidos-api/**/*.rs"
+  - "crates/lucidos-api-proxy/**/*.rs"
+  - "crates/lucidos-api-threads/**/*.rs"
+  - "crates/lucidos-tools/**/*.rs"
+  - "crates/lucidos-chat/**/*.rs"
+  - "crates/lucidos-agent-session/**/*.rs"
+  - "crates/lucidos-agent-loop/**/*.rs"
   - "crates/lucidos-engine-bin/**/*.rs"
   - "crates/lucidos-engine-boot/**/*.rs"
   - "Cargo.toml"
@@ -32,7 +43,6 @@ paths:
   - A new custom type needs the same structural reason. "I want a typed error for this layer" is not one. If the caller only formats the error into a string, use the boxed trait object.
 - **Shared state:** `Arc<Mutex<T>>` for exclusive access, `Arc<RwLock<T>>` for read-heavy.
 - **Logging:** use `log!("[Module] message", args)` from `crate::lib`, never raw `println!`/`eprintln!`. Raw output is reserved for the `log!` definition itself and for user-facing CLI output that tooling parses (`--version`, `--help`). A new exception needs the same justification, in an `INVARIANT:` comment at the call site (a kept class, so the comment strip leaves it).
-- **Commit messages:** conventional commits (`feat:`, `fix:`, `docs:`, `refactor:`, `chore:`).
 - **Path validation:** check user-provided paths for `..`, a leading `/` and a leading `\`.
 - **Serialization:** `#[derive(Serialize, Deserialize)]` on all API and event types, `#[derive(sqlx::FromRow)]` on DB types.
 - **Tests:** `#[cfg(test)]` modules sit beside their source. Inline `mod tests` is the default. A module where tests dominate lifts them into a sibling file: `#[cfg(test)] #[path = "foo_tests.rs"] mod tests;`, or a `foo_tests/` directory with one file per `mod`. Examples: `event_bus_tests.rs`, `context_tests/`.
@@ -65,7 +75,7 @@ paths:
   - **A device actor carries the id only** (`MessageOrigin::Device { device_id }`). A display resolves the name through `DeviceStore::friendly_name`. A new `ThreadEvent` variant uses `EventMeta::with_actor(actor)`. A `SystemEvent` variant adds `actor: Option<MessageOrigin>` as a `#[serde(default, skip_serializing_if = "Option::is_none")]` field.
 - **What the AGENT wrote names which agent.** An agent's own output stamps `EventMeta::authored_by(AgentParticipant::…)` (ADR 0150). Stamp the AUTHORED event only, never the turn's shared request meta, or a user's Stop click is attributed to the agent.
 - **Dependencies: the committed lockfile is authoritative, and builds are `--locked` (ADR 0020).** Keep caret ranges in `Cargo.toml` (`serde = "1"`), never `=` pins. Commit `Cargo.toml` and `Cargo.lock` together. Change a version only through a deliberate `cargo update`.
-- **Schema changes are migrations.** Create one with `./scripts/new-migration.sh <description>`, never a hand-picked timestamp (parallel branches collide and crash startup on `_sqlx_migrations_pkey`). The file is `YYYYMMDDHHMMSS_description.sql` in `crates/lucidos-core/migrations/`. Never put ALTER TABLE in `init_schema`.
+- **Schema changes are migrations.** Create one with `./scripts/new-migration.sh <description>`, never a hand-picked timestamp (parallel branches collide and crash startup on `_sqlx_migrations_pkey`). The file is `YYYYMMDDHHMMSS_description.sql` in `crates/lucidos-store/migrations/`. Never put ALTER TABLE in `init_schema`.
 
 ## Database
 
@@ -92,7 +102,7 @@ Only conversational data goes through the HTTP API. DB access, vector search, em
 
 ## API URL Conventions
 
-**Every HTTP route lives under `/api/v1/`.** The engine mounts one router there (`create_router` in `crates/lucidos-agents-api/src/api/mod.rs`). Define a new route relative to the mount (`/threads/list`). The nest stamps the prefix once.
+**Every HTTP route lives under `/api/v1/`.** The engine mounts one router there (`create_router` in `crates/lucidos-api/src/api/mod.rs`). Define a new route relative to the mount (`/threads/list`). The nest stamps the prefix once.
 
 - Frontend callers build URLs from the single `API` const in `crates/lucidos-app/src/api/client.ts`.
 - SDK callers pass suffix-only paths (`request('/threads/list')`). `_fetch.ts` stamps the prefix. For a full URL (`EventSource`, `<script src>`, hrefs) use `apiUrl('/events')`.

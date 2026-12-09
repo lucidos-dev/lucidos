@@ -167,7 +167,9 @@ describe('the Changes panel row', () => {
       data: [makeChange({ thread_unsettled: true, apply_ready: false, thread_settling: false })],
     };
     render(<ChangesView />, host);
-    expect(actionLabels()).toEqual(['Diff']);
+    expect(actionLabels()).toContain('Diff');
+    expect(actionLabels()).toContain('Apply on settle');
+    expect(actionLabels()).not.toContain('Apply');
     expect(host.textContent).toContain('The thread has not finished');
   });
 
@@ -202,7 +204,11 @@ describe('the Not finished bulk control', () => {
     return btn;
   }
 
-  it('offers the arm while nothing is armed, and arms the listed change', () => {
+  it.each([true, false])('arms the listed change even when thread_settling is %s', (settling) => {
+    changes.value = {
+      status: 'loaded',
+      data: [makeChange({ thread_unsettled: true, apply_ready: false, thread_settling: settling })],
+    };
     render(<ChangesView />, host);
     expect(bulkButton().textContent).toBe('Apply all on settle');
     expect(bulkButton().getAttribute('aria-pressed')).toBe('false');
@@ -235,10 +241,10 @@ describe('the Not finished bulk control', () => {
     expect(disabledActionButtons()).not.toContain('✓ Applying all on settle');
   });
 
-  it('draws no toggle when nothing in the section can be armed', () => {
+  it('draws no toggle when the only change is resolving a conflict', () => {
     changes.value = {
       status: 'loaded',
-      data: [makeChange({ thread_unsettled: true, apply_ready: false, thread_settling: false })],
+      data: [makeChange({ thread_unsettled: true, apply_ready: false, resolving_conflict: true })],
     };
     render(<ChangesView />, host);
     expect(host.querySelector('.changes-bulk-actions')).toBeNull();

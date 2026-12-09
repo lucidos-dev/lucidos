@@ -7,7 +7,7 @@ use uuid::Uuid;
 type LaneWaitRelease = Box<dyn Fn(Uuid) + Send + Sync>;
 
 #[derive(Default)]
-pub(crate) struct ApplyClaims {
+pub struct ApplyClaims {
     held: Mutex<HashMap<Uuid, Holder>>,
     next_generation: AtomicU64,
     lane_wait_release: OnceLock<LaneWaitRelease>,
@@ -28,7 +28,7 @@ pub struct ApplyClaim {
 }
 
 impl ApplyClaims {
-    pub(crate) fn try_claim(self: &Arc<Self>, change_id: Uuid) -> Option<ApplyClaim> {
+    pub fn try_claim(self: &Arc<Self>, change_id: Uuid) -> Option<ApplyClaim> {
         self.claim(change_id, false)
     }
 
@@ -36,11 +36,11 @@ impl ApplyClaims {
     /// change, its release tells the lane, through the callback that
     /// [`Self::on_lane_wait_release`] set. That holder may never reach the
     /// lane: a refused Apply, Discard or Set aside lets go silently.
-    pub(crate) fn try_claim_for_lane(self: &Arc<Self>, change_id: Uuid) -> Option<ApplyClaim> {
+    pub fn try_claim_for_lane(self: &Arc<Self>, change_id: Uuid) -> Option<ApplyClaim> {
         self.claim(change_id, true)
     }
 
-    pub(crate) fn is_held(&self, change_id: Uuid) -> bool {
+    pub fn is_held(&self, change_id: Uuid) -> bool {
         self.held().get(&change_id).is_some_and(|holder| {
             !holder
                 .handed_off
@@ -49,7 +49,7 @@ impl ApplyClaims {
         })
     }
 
-    pub(crate) fn on_lane_wait_release(&self, release: impl Fn(Uuid) + Send + Sync + 'static) {
+    pub fn on_lane_wait_release(&self, release: impl Fn(Uuid) + Send + Sync + 'static) {
         if self.lane_wait_release.set(Box::new(release)).is_err() {
             log_legacy!("[ApplyClaim] the lane's release callback was already set");
         }

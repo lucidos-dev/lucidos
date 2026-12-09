@@ -283,13 +283,13 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Open — mitigated via preflight health check, retry, and reaper; not deterministically fixed (browser-side).
 
 ### `bash_background` unit tests are load-sensitive and flake under host contention
-- **Where:** `crates/lucidos-engine/src/engine/bash_background.rs` `#[cfg(test)] mod tests` — notably `killed_task_preserves_output_written_before_kill` (:547), `drain_returns_only_new_output_each_call` (:446), `wait_zero_matches_legacy_non_blocking_drain` (:870).
+- **Where:** `crates/lucidos-event-wait/src/engine/bash_background.rs` `#[cfg(test)] mod tests`, notably `killed_task_preserves_output_written_before_kill` (:547), `drain_returns_only_new_output_each_call` (:446), `wait_zero_matches_legacy_non_blocking_drain` (:870).
 - **Gap:** These spawn real subprocesses and poll for their output within fixed windows (e.g. "task did not finish within 8s after kill"). On a saturated host they intermittently fail with `first stdout: ""` / `stdout: ""` / the 8s timeout, and *which* test fails varies per run. Observed 2026-07-26 while the machine was running continuous cargo + vite builds: 1 failure in a full-suite run, then across three consecutive module-only runs — ok, 2 failures (a different pair), ok. The same test passes reliably when run alone.
 - **Why:** The assertions are wall-clock races against real process scheduling, not logic. Under contention the child simply hasn't been scheduled to write before the deadline. Making them deterministic means restructuring around a readiness signal rather than a sleep/poll window — a change to the tested module's test harness, not to any caller.
 - **Status:** Open — unrelated to any feature work that trips it, so don't chase it from an unrelated diff. Re-run the module (or the single test) to confirm a failure is this flake before treating it as a regression; a genuine regression fails deterministically and names the same test every time.
 
 ### `git_cmd_await_lock_file_does_not_retry_a_real_failure` flakes under host load
-- **Where:** `crates/lucidos-engine/src/engine/git_ops_tests/merge.rs` (the ceiling assertion at the end of the test).
+- **Where:** `crates/lucidos-git/tests/git_ops_suite/merge.rs` (the ceiling assertion at the end of the test).
 - **Gap:** The test proves a non-lock git failure returns on the first attempt rather than burning the retry budget. It does that with a wall clock, so under contention it intermittently fails by a small margin. Observed at 860.40ms against an 840.95ms ceiling on a full-suite run that took 166s, where the same run usually takes 100s. It passed immediately on a re-run of the module alone.
 - **Why:** The ceiling is already calibrated per host, as `one_fork * 2 + LOCK_FILE_RETRIES * LOCK_FILE_BACKOFF / 2`, after a flat 500ms bound proved to be measuring fork latency. Calibration still times the control fork and the measured fork at two different moments, so load between them lands directly in the margin. The test's own comment concedes the limit: fork jitter on a loaded host is larger than one backoff, so no wall-clock bound separates one stray retry from none.
 - **Status:** Open, same class as the `bash_background` row above. Re-run the module alone before treating a failure here as a regression; a real one fails deterministically. Closing it means asserting the retry COUNT rather than elapsed time, which needs a seam in `git_cmd_await_lock_file` that does not exist today.
@@ -407,13 +407,13 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 ## Coding agents
 
 ### A coding-agent thread's backend is locked at first session
-- **Where:** `crates/lucidos-agents-api/src/api/chat.rs` (`validate_thread_continuity` → `StatusCode::CONFLICT`), `docs/adr/0004-codex-as-second-coding-agent.md`
+- **Where:** `crates/lucidos-api-threads/src/api/chat.rs` (`validate_thread_continuity` → `StatusCode::CONFLICT`), `docs/adr/0004-codex-as-second-coding-agent.md`
 - **Gap:** Claude Code, Codex and Pi are fixed for the life of a session. A follow-up requesting a different backend receives HTTP 409.
 - **Why:** The backend is chosen at first send and locked. Each backend resumes only its own sessions, so a mid-thread flip would silently lose the conversation context.
 - **Status:** Open by design. Start a new thread to use another backend.
 
 ### The Codex `exec` protocol lacks cards, streaming, and graceful interrupt
-- **Where:** `crates/lucidos-agent-codex/src/codex.rs` (module header), `docs/adr/0005-codex-app-server-protocol.md`, `crates/lucidos-agents-api/src/engine/agent_session/run_session/run.rs` (`INTERRUPT_ESCALATE_AFTER`)
+- **Where:** `crates/lucidos-agent-codex/src/codex.rs` (module header), `docs/adr/0005-codex-app-server-protocol.md`, `crates/lucidos-agent-session/src/engine/agent_session/run_session/run.rs` (`INTERRUPT_ESCALATE_AFTER`)
 - **Gap:** Running Codex under `LUCIDOS_CODEX_PROTOCOL=exec` (the escape hatch) gives no permission cards (sandbox escalations fail instead of asking), no per-token streaming (items arrive whole), and no graceful interrupt (cancel kills the child, losing partial work).
 - **Why:** `codex exec` runs exactly one turn per process with no protocol for permission requests or a graceful wind-down; the OS sandbox is the only guard. It's kept wired only as a rollback lever because the app-server protocol is upstream-experimental. (Even app-server's graceful `turn/interrupt` hard-kills after an 8s escalation.)
 - **Status:** Open by design — default `app-server` protocol carries these; `exec` is a deliberately reduced fallback.
@@ -437,25 +437,25 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Resolved. A card pick now lives in its own `successorCardPick` signal, never in a pair a send carries, and the card drops it when it closes. A send while the card holds it asks first, and *Switch* records it on the engine. The redesign still stands as the cleaner shape: the successor's model is chosen in one place on the card, and the prompt box's rung control only ever applies to the current thread.
 
 ### A failed warm Continue leaves its successor request open
-- **Where:** `crates/lucidos-agents-api/src/api/threads/successor.rs` (`request_narrative`), `crates/lucidos-agents-api/src/engine/successor.rs` (`pending_successor_request`)
+- **Where:** `crates/lucidos-api-threads/src/api/threads/successor.rs` (`request_narrative`), `crates/lucidos-chat/src/engine/successor.rs` (`pending_successor_request`)
 - **Gap:** A warm Continue records `SuccessorRequested` before it submits the handoff request. The submit can fail, for example when the thread turned busy. The UI then reports a failure, but the event stays open until the thread next idles. An agent handoff in that window picks up the message and implementer of the failed Continue.
 - **Why:** Recording and submitting are two steps with no rollback, and no event withdraws a request.
 - **Status:** Open, deferred to the same Successor card redesign as the gap above.
 
 ### Pi runs only where the workspace's Vertex provider serves Gemini 4
-- **Where:** `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`provider_available`, `usable`), `crates/lucidos-core/src/llm/pi_menu_options.json`, `crates/lucidos-agents-api/src/api/pi_model_route/`, `docs/adr/0836-github-copilot-provider-and-universal-pi-model-route.md`
+- **Where:** `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`provider_available`, `usable`), `crates/lucidos-core/src/llm/pi_menu_options.json`, `crates/lucidos-agent-pi/src/pi_model_route/`, `docs/adr/0836-github-copilot-provider-and-universal-pi-model-route.md`
 - **Gap:** Pi previously offered only three Gemini 4 models routed exclusively through Vertex, locking out workspaces without Vertex ("Pi needs Vertex").
 - **Why:** Pi's original model route only spoke the Vertex wire protocol.
 - **Status:** Resolved (ADR 0836). Pi's loopback model route now serves four native wire families (`vertex`, `anthropic`, `openai-responses`, `openai-completions`) through `model_registry::resolve_route`. Pi unlocks whenever any configured provider serves a Pi model (`provider-missing` replaces `vertex-missing`).
 
 ### Pi gets no cache keep-alive
-- **Where:** `crates/lucidos-engine/src/engine/event_wait/keep_alive.rs` (`status`, `Agent::Pi`), `crates/lucidos-core/src/engine/thread_events/keep_alive_status.rs` (`CacheKeepAliveNotKeptReason::Pi`)
+- **Where:** `crates/lucidos-event-wait/src/engine/event_wait/keep_alive.rs` (`status`, `Agent::Pi`), `crates/lucidos-core/src/engine/thread_events/keep_alive_status.rs` (`CacheKeepAliveNotKeptReason::Pi`)
 - **Gap:** A waiting Pi thread is never pinged. Its keep-alive status is `not_kept` with reason `pi`, whatever `cache_keep_alive_mode` says.
 - **Why:** The keep-alive pings a Claude Code session or a Lucidos Agent thread. It has no ping for a pi process, as it has none for Codex.
 - **Status:** Open, deferred.
 
 ### Pi has no sub-agents
-- **Where:** `crates/lucidos-core/src/core/pi_tools.rs` (`PiTool`), `crates/lucidos-agents-api/src/engine/agent_session/prompts.rs` (`PI_TOOLS_RULE`)
+- **Where:** `crates/lucidos-core/src/core/pi_tools.rs` (`PiTool`), `crates/lucidos-agent-session/src/engine/agent_session/prompts.rs` (`PI_TOOLS_RULE`)
 - **Gap:** A Pi session cannot hand work to a sub-agent, so a Pi thread never shows a *sub-agent step*. It has no web search tool either.
 - **Why:** The gate allows `bash`, `edit`, `write`, `read` and the question tool. It refuses any other tool name.
 - **Status:** Open, deferred. A new tool needs a `PiTool` row first.
@@ -473,13 +473,13 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Open. Remove Pi in Settings → Coding Agents and install it again to reclaim the space.
 
 ### Stop does not interrupt a pi update that a turn started
-- **Where:** `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`ensure_pinned_before_turn`), `crates/lucidos-runtime/src/runtime/pi.rs` (`PiRuntime::spawn`), `crates/lucidos-agents-api/src/engine/agent_session/run_session/run.rs`
+- **Where:** `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`ensure_pinned_before_turn`), `crates/lucidos-runtime/src/runtime/pi.rs` (`PiRuntime::spawn`), `crates/lucidos-agent-session/src/engine/agent_session/run_session/run.rs`
 - **Gap:** The first Pi turn after a pin move downloads the pinned pi before its session starts. A Stop during that download takes effect only when the download ends.
 - **Why:** `ensure_pinned_before_turn` takes no cancel token. The session reads its startup cancel again only after the spawn returns.
 - **Status:** Open. The wait is one archive download.
 
 ### Removing Pi does not wait for running Pi sessions
-- **Where:** `crates/lucidos-agents-api/src/api/pi_install.rs` (`remove_at`), `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`remove`)
+- **Where:** `crates/lucidos-agent-pi/src/pi_install.rs` (`remove_at`), `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`remove`)
 - **Gap:** Remove in Settings deletes every managed pi tree and every Pi profile at once. It does not look for a running Pi session, so a session can lose its files in the middle of a turn.
 - **Why:** `remove` takes only the install's own locks. Nothing ties a running session to the tree it runs from.
 - **Status:** Open. Stop the running Pi threads before you remove Pi.
@@ -501,7 +501,7 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 ## Agent safety & capability surface
 
 ### A dead MCP server keeps reading as Running until someone stops it
-- **Where:** `crates/lucidos-engine/src/mcp/mod.rs` (the `running` registry), `crates/lucidos-engine/src/mcp/client.rs` (`request`)
+- **Where:** `crates/lucidos-guard/src/mcp/mod.rs` (the `running` registry), `crates/lucidos-guard/src/mcp/client.rs` (`request`)
 - **Gap:** Nothing removes a server from the registry when its process dies. Settings keeps showing it as "Running, this session", with its tools priced into every request. `get_tool_definitions` keeps offering them until the user presses Stop or the engine restarts. Every call meanwhile fails with a clear error naming the server.
 - **Why:** Death is only observed at call time, and not every call failure is death: a 30s timeout is not, nor is a tool-level error. Distinguishing them means a liveness concept the client does not have today. The frame cap added one case the engine causes deliberately, killing a server that breaks JSON-RPC framing. A server crashing on its own has always behaved this way.
 - **Status:** Open. Closing it means marking the client dead on the failures that ARE terminal: a killed child, a closed stdout, a broken stdin pipe. `call_tool` would then evict such an entry, which also buys self-healing, since the next call restarts the server on demand.
@@ -513,7 +513,7 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Open by design — accepted trade-off; the reopen criterion is a too-high judge error rate (fall back to static-only or move inline).
 
 ### The command guard does not see through every shell-wrapper form
-- **Where:** `crates/lucidos-engine/src/engine/command_guard.rs` (`unwrap_shell_command`, `catastrophic_reason`, `bash_destruction_scope`, `segment_heads`)
+- **Where:** `crates/lucidos-guard/src/engine/command_guard.rs` (`unwrap_shell_command`, `catastrophic_reason`, `bash_destruction_scope`, `segment_heads`)
 - **Gap:** **A wrapper behind a benign prefix.** `unwrap_shell_command` resolved the FIRST token, so `sudo bash -c '...'` and `env bash -c '...'` were not unwrapped and read as head `sudo`. The decorated forms (`\bash`, `"bash"`) are unwrapped, since 2026-08-06.
 - **Why:** `unwrap_shell_command` is the one place the tail-discard in `tail_runs_more_commands` is sound. That soundness argument is written for a shell whose operands after the script set `$0`. Walking past a prefix means re-deriving it for whatever the prefix does with its own arguments.
 - **Status:** **Closed.** `shell_token_index` now walks the whole preamble, so a shell behind a benign prefix OR an exec wrapper is unwrapped: `sudo bash -c`, `nohup bash -c`, `timeout 5 sh -c`, `flock <lock> bash -c`. The tail-discard is unaffected, since it still runs on the shell's own operands and the walk only decides WHICH token is the shell. Pinned by `a_wrapper_in_front_of_a_shell_still_unwraps_the_payload`.
@@ -525,14 +525,14 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
   - **The raw head** is now the deliberate MATCHING rule rather than an accident. `segment_heads` (basenamed) derives what a grant stores; `segment_heads_as_written` (verbatim) is what a grant is matched against, so `Bash(ls:*)` covers `ls` and never `data/bin/ls`. The over-blocking worry that kept this open was about the two sharing one function, which they no longer do.
 
 ### An unattended coding-agent session auto-allowed anything the guard could not settle
-- **Where:** `crates/lucidos-engine/src/engine/agent_permission.rs` (`classify_coding_agent_request`, `decide_unattended`), `docs/adr/0002-lucidos-agent-command-safety.md` § Addendum (2026-08-24)
+- **Where:** `crates/lucidos-guard/src/engine/agent_permission.rs` (`classify_coding_agent_request`, `decide_unattended`), `docs/adr/0002-lucidos-agent-command-safety.md` § Addendum (2026-08-24)
 - **Gap:** The unattended lane mapped `fallback_classify`'s `Safe` to `RequestVerdict::Benign`. So a shape the Safe fast path deliberately refuses was re-settled as an allow, with no card and no human: substitution, an `LD_PRELOAD=`/`PATH=` preamble, a path-qualified head, an out-of-workspace write, an executable git config. A `Bash` / `command_execution` request whose `command` could not be read fell to the same default. A stored session grant covered the same shapes, and on that lane it is checked BEFORE classification.
 - **Why:** The lane was written to answer the three verdicts the classifier produced, and "the static pass declined" was not one of them: it arrived as the absence of a verdict.
 - **Status:** **Closed (2026-08-24)** by `docs/plans/2026-08-24-command-guard-bypass-cluster.md`. A refusal is now `RequestVerdict::Unclassified`: it denies whatever the grant holds, and no stored grant covers one. Every unattended deny records the ordinary request/resolved pair, so the run is diagnosable. A merely UNRECOGNISED head (`cargo build`) still runs, which is the line the ADR addendum draws and defends. **One residual, accepted rather than overlooked:** the refusal set is coarser than an attack shape, so a `/tmp` log redirect, a `./scripts/x.sh` head and `sort /etc/passwd` are denied unattended too. Separating them needs per-head flag arity; a deny costs one request, not the run.
 - **Superseded:** the unattended lane is gone. Every coding-agent session now takes the workspace's grants and a card, and the trust decision sits at spawn (`docs/plans/2026-11-09-coding-agents-trust-by-provenance.md`).
 
 ### The chat and trigger lane still settles a fast-path-REFUSED shape as Safe
-- **Where:** `crates/lucidos-engine/src/engine/command_guard.rs` (`fallback_classify`), against the entry above, which fixed the same predicate on the coding-agent lane
+- **Where:** `crates/lucidos-guard/src/engine/command_guard.rs` (`fallback_classify`), against the entry above, which fixed the same predicate on the coding-agent lane
 - **Gap:** `JudgeInput.fast_path_refused` says the Safe fast path actively REFUSED this text, rather than merely missing its head: a command substitution, a code-injecting `VAR=` preamble, a path-qualified head, or a write outside the workspace. `agent_permission` reads that flag and denies. `fallback_classify` ignores it, so with the judge off, `bash -c "$(cat data/payload.sh)"` runs with no card on chat and auto-allows on a trigger. A judge that errors no longer reaches this path: it asks (ADR 0002, 2026-10-09 addendum). One predicate, two answers.
 - **Why:** Not an oversight, and not cheap to close. `static_classify` makes EVERY python decline a Refusal, so returning `IrreversibleDanger` for the flag deletes the `ReversibleDanger` checkpoint lane for `run_python` outright and leaves `python_destruction_scope` dead. On bash it moves `echo "$(date +%F)" >> data/artifacts/report.md`, `./scripts/collect.sh` and `cmd > /tmp/out` from Safe to a permission card. It fails any trigger granted less than `Other`, including one granted exactly what the command does, since the derived category goes with it. That was written and reverted, unreviewed, on 2026-09-08.
 - **Status:** **Closed (2026-11-01)** by the owner's decision in ADR 0002 § Addendum (2026-11-01): a refusal asks, as `IrreversibleDanger` with category `Other`. Harmless refusals asking while the judge is off is the accepted cost. A temp-dir redirect is an omission since the 2026-10-24 addendum, so it still runs. A Python destruction call that is the whole refusal keeps the checkpoint lane, which keeps `a_command_destroying_only_ignored_content_leaves_no_undo_card` valid. **Two residuals remain open:**
@@ -546,19 +546,19 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Open — for more than 4 choices, enumerate the overflow in prose and take a free-text answer.
 
 ### Archive and cancel carry no parent-child check, so any thread can reach any thread
-- **Where:** `crates/lucidos-agents-api/src/api/thread_reach.rs` (the gate), `crates/lucidos-agents-api/src/api/threads/archive.rs` (`archive_thread`), `crates/lucidos-agents-api/src/api/chat.rs` (`cancel_chat`); contrast `docs/adr/0043-parent-to-child-privileged-write.md` and `docs/adr/0083-sibling-threads-observe-never-direct.md`
+- **Where:** `crates/lucidos-engine/src/api_shared/thread_reach.rs` (the gate), `crates/lucidos-api-threads/src/api/threads/archive.rs` (`archive_thread`), `crates/lucidos-api-threads/src/api/chat.rs` (`cancel_chat`); contrast `docs/adr/0043-parent-to-child-privileged-write.md` and `docs/adr/0083-sibling-threads-observe-never-direct.md`
 - **Gap:** `POST /api/v1/threads/archive` and `POST /api/v1/chat/cancel` accept any thread id in the workspace and run no authorization ladder. The actor resolved from headers is display attribution only (ADR 0050). So a coding-agent subprocess reaching the loopback API can archive or cancel a sibling thread, or its own parent.
 - **Why:** Both predate the thread-bound origin token. The messaging edge got the ladder when it shipped (`follow_up_child_thread` refuses unless `row.parent_thread_id == caller`), and the two older destructive verbs were never revisited. No LLM tool exposes either, so no agent reaches them by accident, which is why this went unnoticed.
 - **Status:** **Closed (2026-08-17)** by `docs/plans/2026-08-17-archive-and-cancel-reach-self-and-descendants.md`. Both routes now run the ladder in `api::thread_reach`: a token-bearing caller reaches itself and its own descendants, and nothing further, with a 403 otherwise. A caller with no token is untouched: the user's device, the local API surface, the e2e suites. A threadless subprocess is refused rather than handed every thread, and a thread-bound caller cannot cancel everything by omitting `thread_id`. **One residual, and it belongs to the whole surface:** `/api/v1` has no authentication (*unattributed caller* in `docs/glossary.md`). So a subprocess that drops its token keeps full reach, and closing that is owed its own ADR.
 
 ### Three tool sources sit outside the gated registry tables
-- **Where:** `crates/lucidos-core/src/llm/tools/mod.rs` (`FAMILIES`, `CHAT_TAIL`), against the splice in `crates/lucidos-agents-api/src/engine/chat/process/run.rs`; `docs/adr/0088-tool-schemas-are-gated-by-capability-not-trimmed.md` Consequences.
+- **Where:** `crates/lucidos-core/src/llm/tools/mod.rs` (`FAMILIES`, `CHAT_TAIL`), against the splice in `crates/lucidos-chat/src/engine/chat/process/run.rs`; `docs/adr/0088-tool-schemas-are-gated-by-capability-not-trimmed.md` Consequences.
 - **Gap:** ADR 0088 rules that a new tool family must state its gate, or state that it has none. The *type* enforces it for the two registry tables: a row cannot be written without a `Gate`. Three sources are spliced outside them and can still arrive resident by omission. `send_notification` is a bare `push` between the two tables. `capability_manifest::llm_tools()` contributes 14 grouped schemas with no gate concept at all. MCP-discovered tools come from running servers.
 - **Why:** The wire ORDER is the first cache segment's prefix, and reordering it rewrites the tools tier for every workspace. `send_notification` sits between the two tables and the manifest set sits after it, so folding either into a table would move schemas. The manifest is also a different owner (`crate::capability_manifest`), whose declared-parity model has no gate field; adding one is its own change. MCP tools are a workspace's own configuration already, so they are gated in the only sense that applies.
 - **Status:** Open, and narrowed rather than closed. Every hand-written flat family is in a table, pinned by `every_offered_schema_comes_from_a_gated_registry_row`. So the omission cannot happen where new families are actually added. Closing the rest means giving `capability_manifest` a gate field, which is worth doing when a grouped domain first turns out to be unusable somewhere.
 
 ### The always-loaded meter bills two of the three turn-tail blocks
-- **Where:** `always_loaded_areas` in `crates/lucidos-agents-api/src/engine/chat/process/system_prompt.rs`, against `chat::process::turn_clock::current_time_block`.
+- **Where:** `always_loaded_areas` in `crates/lucidos-chat/src/engine/chat/process/system_prompt.rs`, against `chat::process::turn_clock::current_time_block`.
 - **Gap:** The meter behind `always_loaded_context_stays_under_budget` bills the `[ENGINE BUILD]` and `[CLIENT URL]` blocks, both halves each, but not `[CURRENT TIME]`. So roughly 60 characters of engine-authored labels and scaffolding ship on every turn outside the only meter that watches always-loaded text.
 - **Why:** The clock moved to the tail under ADR 0084 and was never added to the meter; the other two were added when they moved. Adding the clock now would move the ratchet for an unrelated reason. That attribution is exactly what the ceiling's doc comment exists to keep honest.
 - **Status:** Open, and small. Fold it in on the next deliberate move of `ALWAYS_LOADED_BUDGET_CHARS`, billing the labels rather than the reading. The timezone name and the timestamp are workspace and per-turn values, not engine-authored text.

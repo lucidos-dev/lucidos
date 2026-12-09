@@ -155,7 +155,14 @@ async fn the_admin_hop_serves_its_allow_list_and_no_grant_switch() {
 async fn a_hop_mint_never_grants_anything() {
     let p = paired().await;
     grant(&p, HopGrant::Admin, true);
-    for ticks in ["admin=true", "manage=true", "control=true"] {
+    for ticks in [
+        "admin=true",
+        "manage=true",
+        "control=true",
+        "remote_starts=allow",
+        "remote_starts=ask",
+        "remote_starts=deny",
+    ] {
         let rest = format!("/auth/gateway-pairing-code?{ticks}");
         let (status, body) = through_a(&p, &ADMIN, "POST", &rest, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{ticks}: {body}");
@@ -186,6 +193,50 @@ async fn a_hop_mint_never_grants_anything() {
             .find(|g| g.label == "Gateway C")
             .unwrap();
     assert!(!c.may_manage && !c.may_control && !c.may_admin);
+    assert_eq!(c.remote_starts, Default::default());
+}
+
+#[tokio::test]
+async fn a_local_mint_sets_the_redeemed_pairings_remote_start_policy() {
+    let p = paired().await;
+    for (query, expected) in [
+        ("", "ask"),
+        ("?remote_starts=allow", "allow"),
+        ("?remote_starts=ask", "ask"),
+        ("?remote_starts=deny", "deny"),
+    ] {
+        let response = crate::server::gateway_router(p.b.clone())
+            .oneshot(
+                axum::http::Request::post(format!("/~/api/v1/auth/gateway-pairing-code{query}"))
+                    .header(auth::HEADER_LOCAL_TOKEN, "test-local-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let redeemed = p.b.paired_gateways().redeem(
+            body["code"].as_str().unwrap(),
+            None,
+            crate::pairing::OwnerGate::NoDevicePaired,
+        );
+        let crate::gateway_protocol::GatewayRedemption::Paired { pairing_id, .. } =
+            redeemed.unwrap()
+        else {
+            panic!("the minted secret must redeem");
+        };
+        let row =
+            p.b.paired_gateways()
+                .list()
+                .into_iter()
+                .find(|g| g.id == pairing_id)
+                .unwrap();
+        assert_eq!(serde_json::to_value(row.remote_starts).unwrap(), expected);
+    }
 }
 
 #[test]

@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
@@ -26,8 +25,6 @@ use crate::runtime::{
 };
 use crate::{managed, models};
 use lucidos_core::runtime::SkillInvocation;
-
-const AGENT_ID: &str = "pi";
 
 pub struct PiDriver {
     id: AgentId,
@@ -123,6 +120,14 @@ impl CodingAgentDriver for PiDriver {
         Some(managed::spec())
     }
 
+    fn pinned_install_event(
+        &self,
+        event: &crate::engine::managed_binary::InstallEvent,
+        actor: Option<crate::engine::thread_events::MessageOrigin>,
+    ) -> Option<crate::engine::event_bus::SystemEvent> {
+        Some(managed::pinned_install_event(event, actor))
+    }
+
     async fn managed_install_usable(&self, root: &Path, routes: &ModelRoutes) -> bool {
         managed::settings_provider_available(root, routes).await
     }
@@ -153,7 +158,7 @@ impl CodingAgentDriver for PiDriver {
     }
 
     async fn detect_binary(&self, override_path: Option<&str>) -> AgentBinaryStatus {
-        detect_binary(override_path).await
+        detect_binary(override_path)
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {
@@ -257,7 +262,7 @@ impl CodingAgentDriver for PiDriver {
     }
 }
 
-pub async fn detect_binary(override_path: Option<&str>) -> AgentBinaryStatus {
+fn detect_binary(override_path: Option<&str>) -> AgentBinaryStatus {
     let spec = managed::spec();
     let source = if override_path.is_some() {
         "override"
@@ -268,18 +273,13 @@ pub async fn detect_binary(override_path: Option<&str>) -> AgentBinaryStatus {
         .root()
         .and_then(|root| spec.resolve(&root, override_path))
     {
-        Ok(Some(binary)) => {
-            let version =
-                crate::runtime::probe_agent_version(AGENT_ID, &binary.path, Duration::from_secs(5))
-                    .await;
-            AgentBinaryStatus {
-                valid: true,
-                path: Some(binary.path.display().to_string()),
-                source,
-                version,
-                error: None,
-            }
-        }
+        Ok(Some(binary)) => AgentBinaryStatus {
+            valid: true,
+            path: Some(binary.path.display().to_string()),
+            source,
+            version: binary.version,
+            error: None,
+        },
         Ok(None) => AgentBinaryStatus {
             valid: false,
             path: None,

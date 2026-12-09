@@ -34,7 +34,7 @@ const cases: {
   validValues: string[];
   invalidValues: string[];
 } = JSON.parse(readFileSync(
-  resolve(here, '../../../crates/lucidos-core/src/core/themes/theme-validation-cases.json'),
+  resolve(here, '../../../crates/lucidos-content/src/core/themes/theme-validation-cases.json'),
   'utf-8',
 ));
 

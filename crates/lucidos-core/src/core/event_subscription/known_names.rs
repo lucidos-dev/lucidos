@@ -47,20 +47,7 @@ pub fn pascal_tokens(name: &str) -> Vec<String> {
     tokens
 }
 
-pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
-    let b_chars: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut cur = vec![0usize; b_chars.len() + 1];
-    for (i, ca) in a.chars().enumerate() {
-        cur[0] = i + 1;
-        for (j, &cb) in b_chars.iter().enumerate() {
-            let substitution = prev[j] + usize::from(ca != cb);
-            cur[j + 1] = substitution.min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    prev[b_chars.len()]
-}
+pub(crate) use crate::core::pref_domain::levenshtein;
 
 fn distance_ratio(a: &str, b: &str) -> f64 {
     let longest = a.chars().count().max(b.chars().count());

@@ -451,7 +451,7 @@ fn plugin_hooks_copy_a_shipped_script_into_the_hashed_folder() {
     std::fs::write(hook.join("hook.toml"), &definition).unwrap();
     std::fs::write(root.join("scripts/check.py"), "print('allow')").unwrap();
 
-    let mut planned = lucidos_core::core::plugins::plan_files(root);
+    let mut planned = lucidos_engine::core::plugins::plan_files(root);
     WorkspaceHooks
         .bundle_plugin_scripts(root, &mut planned)
         .unwrap();
@@ -517,7 +517,7 @@ fn rejects_invalid_argument_names_and_blank_labels() {
 #[test]
 fn software_factory_archive_bundles_both_shadow_hooks() {
     use lucidos_core::core::event_hooks::{APPLY_CHECK_EVENT, PROPOSAL_CHECK_EVENT};
-    use lucidos_core::core::plugins::validate_tree;
+    use lucidos_engine::core::plugins::validate_tree;
 
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/software-factory-plan-rule");

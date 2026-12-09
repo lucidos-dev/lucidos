@@ -57,7 +57,7 @@ my-plugin/
 
 The `manifest.json` sidecar carries only WASM-host metadata (`secret_handles`, `body_mode`, `capabilities`). The engine never loads provider config from it: `data/config/apis.json` is the single source of truth for proxy entries. A plugin that ships a signer puts the matching `apis.json` snippet in its `setup` field. The install-time LLM then walks the user through pasting it into `data/config/apis.json` and registering the credential.
 
-Install validates the tree (`crates/lucidos-core/src/core/plugins.rs::validate_tree` and `validate_archive_entry_path`). Any failure rejects the archive before any file is written:
+Install validates the tree (`crates/lucidos-content/src/core/plugins.rs::validate_tree` and `validate_archive_entry_path`). Any failure rejects the archive before any file is written:
 
 - `manifest.toml` exists at the plugin root and parses.
 - All required manifest fields are present (`id`, `version`, `name`, `description`).
@@ -111,7 +111,7 @@ Four required fields, nine optional. Unknown extra fields are accepted and round
 | `videos` | no | array of string | Paths inside `media/`, shown after the screenshots. |
 | `categories` | no | array of string | Topical tags for browsing the **Store** (the Plugins panel's category filter). A **controlled vocabulary** (see below): pick from the allowed set. Normalised to lowercase on parse. An unknown value is **dropped and flagged** at catalog-scan time (it appears in the catalog's `errors`), never blocking install. |
 
-**Plugin categories: the controlled vocabulary.** The allowed values are: `productivity`, `finance`, `health`, `developer-tools`, `data`, `communication`, `automation`, `lifestyle`, `research`, `fun` (kebab-case). The catalog offers a filter pill per category that appears in it, and each card shows its category chips. The set stays small so categories stay browsable: a free-form tag would fragment (`finance` vs `money` vs `budgeting`). Tag a plugin with the one or few that fit, or omit `categories` if none do. (Source of truth: `PLUGIN_CATEGORIES` in `crates/lucidos-core/src/core/plugins.rs`.)
+**Plugin categories: the controlled vocabulary.** The allowed values are: `productivity`, `finance`, `health`, `developer-tools`, `data`, `communication`, `automation`, `lifestyle`, `research`, `fun` (kebab-case). The catalog offers a filter pill per category that appears in it, and each card shows its category chips. The set stays small so categories stay browsable: a free-form tag would fragment (`finance` vs `money` vs `budgeting`). Tag a plugin with the one or few that fit, or omit `categories` if none do. (Source of truth: `PLUGIN_CATEGORIES` in `crates/lucidos-content/src/core/plugins.rs`.)
 
 **The `engine` requirement.** Set `engine` to the **first Lucidos release that has every platform feature your plugin uses**, as a floor: `engine = ">=0.46.1"`. For example, a plugin that styles a field with the shared `.text-input` class needs 0.46.1, the first release that ships it. The engine checks it every time a plugin is staged: the `plugins(action="install")` and `plugins(action="update")` tools, and the Plugins panel's Install and Update buttons.
 

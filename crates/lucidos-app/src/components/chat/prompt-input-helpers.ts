@@ -2,7 +2,7 @@ import { signal } from '@preact/signals';
 import { restoreAdmissionReady } from '../../utils/restoreAdmission';
 import { focusedThreadId, isMidTurn } from '../../store/store';
 import { computeExchanges, findQuestionAnswer, hasContentEvents, isTriggerGrantSelection } from '../../store/thread-events';
-import type { ThreadState, ThreadStatus } from '../../store/thread-events';
+import type { QuestionBatch, ThreadState, ThreadStatus } from '../../store/thread-events';
 import { uploadsGate, type PendingUpload } from '../../store/pendingUploads';
 import { matchShortcut } from '../../store/actions/keybindings';
 import type { ComposerEnterKey } from '../../store/actions/preferences';
@@ -224,9 +224,15 @@ export function promptPlaceholder(
   answeringQuestionCard: boolean,
   sideQuestionMode: boolean,
   agentPaused = false,
+  batch?: QuestionBatch,
 ): string {
   if (sideQuestionMode) return PLACEHOLDER_SIDE_QUESTION;
-  if (answeringQuestionCard) return PLACEHOLDER_ANSWERING;
+  if (answeringQuestionCard) {
+    if (!batch) return PLACEHOLDER_ANSWERING;
+    const position = `question ${batch.index + 1} of ${batch.headers.length}`;
+    const header = batch.headers[batch.index];
+    return `Type an answer to ${header ? `${header} (${position})` : position}…`;
+  }
   if (agentPaused) return PLACEHOLDER_AGENT_PAUSED;
   return hasConversation ? PLACEHOLDER_FOLLOW_UP : PLACEHOLDER_NEW_THREAD;
 }
@@ -278,7 +284,7 @@ export function recoverableAnswerDraft(args: {
 
 export function findLatestPendingQuestion(
   thread: ThreadState | undefined,
-): { toolUseId: string; multiSelect: boolean; hookInput?: true } | null {
+): { toolUseId: string; multiSelect: boolean; hookInput?: true; batch?: QuestionBatch } | null {
   if (!thread) return null;
   const exchanges = computeExchanges(thread);
   for (let i = exchanges.length - 1; i >= 0; i--) {
@@ -286,7 +292,12 @@ export function findLatestPendingQuestion(
     const ue = ex.userEvent;
     if (ue.type !== 'UserQuestionAsked') continue;
     if (findQuestionAnswer(ex, ue.tool_use_id) || isTriggerGrantSelection(ue)) return null;
-    return { toolUseId: ue.tool_use_id, multiSelect: !!ue.multi_select, ...(ue.hook_input ? { hookInput: true } : {}) };
+    return {
+      toolUseId: ue.tool_use_id,
+      multiSelect: !!ue.multi_select,
+      ...(ue.hook_input ? { hookInput: true } : {}),
+      ...(ue.batch ? { batch: ue.batch } : {}),
+    };
   }
   return null;
 }

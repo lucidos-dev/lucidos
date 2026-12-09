@@ -7,7 +7,7 @@ import { FONT_CATALOG } from '../../../../../packages/lucidos-sdk/src/generated/
 import { block, cssRules, decl, REPO_ROOT } from './css-rule-helpers';
 
 const base = readFileSync(resolve(REPO_ROOT, 'crates/lucidos-app/src/styles/global/base.css'), 'utf8');
-const iframe = readFileSync(resolve(REPO_ROOT, 'crates/lucidos-agents-api/src/api/sdk_iframe.css'), 'utf8');
+const iframe = readFileSync(resolve(REPO_ROOT, 'crates/lucidos-api/src/api/sdk_iframe.css'), 'utf8');
 
 describe('native monospace font stack', () => {
   it('keeps protected, bootstrap and theme defaults aligned with the catalog', () => {
@@ -18,7 +18,7 @@ describe('native monospace font stack', () => {
     const bootstrap = readFileSync(resolve(REPO_ROOT, 'crates/lucidos-app/index.html'), 'utf8');
     expect(bootstrap).toContain(`font-family: ${stack};`);
     const catalog = JSON.parse(readFileSync(
-      resolve(REPO_ROOT, 'crates/lucidos-core/src/core/themes/theme-tokens.json'), 'utf8',
+      resolve(REPO_ROOT, 'crates/lucidos-content/src/core/themes/theme-tokens.json'), 'utf8',
     )) as { tokens: { name: string; default: { dark: string; light: string } }[] };
     expect(catalog.tokens.find(token => token.name === '--font-mono')!.default).toEqual({
       dark: stack, light: stack,

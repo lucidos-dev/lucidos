@@ -1,6 +1,7 @@
 import { isTauri } from '../utils/platform';
 import { WORKSPACE_ID } from '../utils/basePath';
-import { deviceDatabaseName } from './deviceDatabase';
+import { isAbortError } from '../utils/errorDetail';
+import { deviceDatabaseName, rerunWhenPageShows } from './deviceDatabase';
 import { createInteractiveDelivery, type InteractiveDeliveryDependencies } from './interactiveDelivery';
 import { createInteractiveDeliveryBackend } from './interactiveDeliveryRecords';
 import { holdPageOwnerLock, liveOwnerIds, pageOwnerId, PAGE_OWNER_LOCK_PREFIX } from './pageOwner';
@@ -16,6 +17,7 @@ export function createDeviceInteractiveDelivery(options: {
   present: InteractiveDeliveryDependencies['present'];
   uncertain: InteractiveDeliveryDependencies['uncertain'];
   failed(error: unknown): void;
+  recovered?(): void;
 }) {
   const name = interactiveDeliveryName(WORKSPACE_ID, options.deviceId);
   const lifetime = new AbortController();
@@ -26,13 +28,39 @@ export function createDeviceInteractiveDelivery(options: {
   catch {  }
   holdPageOwnerLock();
 
+  function deferIfPageHid(error: unknown): boolean {
+    return rerunWhenPageShows(error, () => {
+      if (!lifetime.signal.aborted) {
+        void coordinator.reconsider().then(() => options.recovered?.(), report);
+      }
+    });
+  }
+
   function report(error: unknown): void {
-    if (!lifetime.signal.aborted) {
-      options.failed(error);
-      void coordinator.reconsider().catch((recoveryError) => {
-        if (!lifetime.signal.aborted) options.failed(recoveryError);
-      });
+    if (lifetime.signal.aborted || deferIfPageHid(error)) return;
+    if (isAbortError(error)) {
+      // BEST-EFFORT: browser-aborted IndexedDB transaction or Web Lock during
+      // background state sync or peer watch; recovery reconsider runs immediately
+      // and the next interaction or event retries.
+      console.warn('[InteractiveDelivery] background coordination aborted; recovering', error);
+      void coordinator.reconsider().then(
+        () => options.recovered?.(),
+        (recoveryError) => {
+          if (lifetime.signal.aborted || deferIfPageHid(recoveryError)) return;
+          if (isAbortError(recoveryError)) {
+            console.warn('[InteractiveDelivery] background recovery aborted', recoveryError);
+            return;
+          }
+          options.failed(recoveryError);
+        },
+      );
+      return;
     }
+    options.failed(error);
+    void coordinator.reconsider().catch((recoveryError) => {
+      if (lifetime.signal.aborted || deferIfPageHid(recoveryError) || isAbortError(recoveryError)) return;
+      options.failed(recoveryError);
+    });
   }
 
   function watch(owner: string): void {
@@ -40,8 +68,13 @@ export function createDeviceInteractiveDelivery(options: {
     watched.add(owner);
     void navigator.locks.request(PAGE_OWNER_LOCK_PREFIX + owner, { signal: lifetime.signal }, () => {
       watched.delete(owner);
-      if (!lifetime.signal.aborted) void coordinator.reconsider().catch(report);
-    }).catch(report);
+      if (!lifetime.signal.aborted) {
+        void coordinator.reconsider().then(() => options.recovered?.(), report);
+      }
+    }).catch((error) => {
+      watched.delete(owner);
+      report(error);
+    });
   }
 
   const coordinator = createInteractiveDelivery({
@@ -75,11 +108,12 @@ export function createDeviceInteractiveDelivery(options: {
     changed: () => { if (!lifetime.signal.aborted) channel?.postMessage('changed'); },
     now: Date.now,
   });
-  if (channel) channel.onmessage = () => { void coordinator.reconsider().catch(report); };
-  const stopObserving = observeWindowState(() => { void coordinator.publish().catch(report); });
+  if (channel) channel.onmessage = () => { void coordinator.reconsider().then(() => options.recovered?.(), report); };
+  const stopObserving = observeWindowState(() => { void coordinator.publish().then(() => options.recovered?.(), report); });
 
   return {
     ...coordinator,
+    publish: () => coordinator.publish().then(() => { options.recovered?.(); }),
     async synchronizeForms(body: () => Promise<void>): Promise<void> {
       if (typeof navigator === 'undefined' || !navigator.locks) {
         throw new Error('Interactive forms need Web Locks. Reopen Lucidos in a supported browser.');

@@ -14,11 +14,11 @@ import { openSettingsSubview } from '../../store/actions/menu';
 import { takeTerminalOpenIntent, threadCanHaveTerminal } from '../../store/actions/terminal';
 import { viewportIsMobile } from '../../utils/viewport';
 import { onPageWake } from '../../utils/pageVisit';
-import { copyToClipboard, clipboardOrReport } from '../../utils/clipboard';
+import { copyToClipboard } from '../../utils/clipboard';
 import { terminalSocketUrl } from '../../utils/socketUrl';
 import { blockedRelayGateway, RelayBlockedError } from '../../utils/socketProbe';
 import { RelayBlockedExplainer } from './RelayBlockedExplainer';
-import { TerminalKeyRow } from './TerminalKeyRow';
+import { TerminalKeyRow, TerminalPasteBar } from './TerminalKeyRow';
 import { TerminalConnection, type ConnectionState } from '../../terminal/connection';
 import { terminalTheme } from '../../terminal/theme';
 import { installHyperlinks, labelShowsTarget } from '../../terminal/hyperlinks';
@@ -80,11 +80,13 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const liveRef = useRef<Live | null>(null);
+  const attachedRef = useRef(false);
   const focusOnAttach = useRef(false);
   const ctrlRef = useRef(false);
   const [phase, setPhase] = useState<TerminalPhase>({ kind: 'checking' });
   const [attachments, setAttachments] = useState(0);
   const [ctrlArmed, setCtrlArmed] = useState(false);
+  const [pasteOpen, setPasteOpen] = useState(false);
 
   const meta = threadMap.value.get(threadId)?.meta;
   const switchOn = currentTerminalEnabled();
@@ -137,6 +139,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
 
   async function startShell(): Promise<void> {
     armCtrl(false);
+    setPasteOpen(false);
     setPhase({ kind: 'checking' });
     try {
       const opened = await openTerminal(threadId, ownSize());
@@ -176,13 +179,29 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     }
   }
 
+  function pasteIntoTerminal(text: string): void {
+    if (!attachedRef.current) return;
+    armCtrl(false);
+    setPasteOpen(false);
+    if (text) termRef.current?.paste(text);
+    termRef.current?.focus();
+  }
+
+  function closePasteBar(): void {
+    setPasteOpen(false);
+    termRef.current?.focus();
+  }
+
   async function paste(): Promise<void> {
-    const clipboard = clipboardOrReport();
-    if (!clipboard) return;
+    const clipboard = navigator.clipboard;
+    if (typeof clipboard?.readText !== 'function') {
+      setPasteOpen(true);
+      return;
+    }
     try {
-      termRef.current?.paste(await clipboard.readText());
-    } catch (err) {
-      showToast(`Could not read the clipboard: ${errorDetail(err)}`, 'error');
+      pasteIntoTerminal(await clipboard.readText());
+    } catch {
+      setPasteOpen(true);
     }
   }
 
@@ -289,13 +308,18 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
 
   const shown: TerminalPhase = switchOn ? phase : { kind: 'off' };
   const live = shown.kind === 'live' && (shown.state.kind === 'attached' || shown.state.kind === 'reconnecting');
+  const attached = shown.kind === 'live' && shown.state.kind === 'attached';
+  attachedRef.current = attached;
   useLayoutEffect(() => {
     const term = termRef.current;
     const textarea = term?.textarea;
     if (!term || !textarea) return;
     term.options.cursorBlink = live;
     term.options.cursorInactiveStyle = live ? 'outline' : 'none';
-    if (!live) textarea.blur();
+    if (!live) {
+      textarea.blur();
+      setPasteOpen(false);
+    }
     textarea.disabled = !live;
     if (live && focusOnAttach.current) {
       focusOnAttach.current = false;
@@ -341,7 +365,11 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
         )}
       </div>
       <div class="terminal-screen" ref={hostRef} />
-      {mobile && live && <TerminalKeyRow ctrlArmed={ctrlArmed} onPress={pressKey} />}
+      {mobile && live && (
+        pasteOpen
+          ? <TerminalPasteBar canSend={attached} onPaste={pasteIntoTerminal} onCancel={closePasteBar} />
+          : <TerminalKeyRow ctrlArmed={ctrlArmed} onPress={pressKey} />
+      )}
     </div>
   );
 }

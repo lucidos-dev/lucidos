@@ -1,6 +1,8 @@
 use serde_json::json;
 
-use crate::http::{client as http_client, client_with_timeout, send_and_print};
+use crate::http::{
+    client as http_client, client_with_timeout, send_and_print, send_and_print_acking_child_reports,
+};
 use crate::workspace::{BoxError, Workspace};
 
 pub(crate) fn calling_thread() -> Result<String, BoxError> {
@@ -86,7 +88,7 @@ pub(crate) fn cmd_wait(
     if let Some(secs) = max_secs {
         request = request.query(&[("max_secs", secs)]);
     }
-    send_and_print("GET", &url, request)
+    send_and_print_acking_child_reports("GET", &url, request, ws, &thread_id)
 }
 
 pub(crate) fn cmd_output(ws: &Workspace, task_id: &str) -> Result<(), BoxError> {

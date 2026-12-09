@@ -1,5 +1,5 @@
 import { hasUpdateChannelChoice } from '../../utils/updateChannel';
-import { enginePackaged, releaseCheck, aliasRetiredSettingsAnchor, type SettingsSubview } from '../../store/store';
+import { enginePackaged, releaseCheck, aliasRetiredSettingsAnchor, landerEligible, type SettingsSubview } from '../../store/store';
 import type { SearchResultItem } from '../../api/client';
 import { SHORTCUT_DEFS, bindingSearchText, shortcutSearchAnchor } from '../../utils/shortcuts';
 import { displayBinding, bindingFor } from '../../store/actions/keybindings';
@@ -37,6 +37,8 @@ interface SettingsSearchEntry {
 const hasStyleOverrides = () => Object.keys(currentStyleOverrides()).length > 0;
 
 const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
+  { id: 'appearance', label: 'Appearance & Behavior', subview: 'appearance', path: 'Settings', keywords: 'appearance interface behavior theme font scale links browser' },
+  { id: 'keyboard-shortcuts', label: 'Keyboard Shortcuts', subview: 'keyboard-shortcuts', path: 'Settings', keywords: 'keybindings hotkeys shortcut' },
   { id: 'providers', label: 'Providers', subview: 'providers', path: 'Settings', keywords: 'providers vertex anthropic openai openrouter xai grok opencode free keyless local gcloud gcp google api key direct credential gpt claude system one typesafe cloudflare' },
   { id: 'models', label: 'Models', subview: 'models', path: 'Settings' },
   { id: 'intelligence', label: 'Intelligence', subview: 'intelligence', path: 'Settings', keywords: 'intelligence ladder rung model effort default picker cost time band price prices lucidos agent claude code codex' },
@@ -54,8 +56,6 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'devices:paired', label: 'Paired devices', subview: 'devices', path: 'Settings → Devices', anchor: 'devices:list', keywords: 'paired pairing device revoke unpair sign out cut off network access', gatewayOnly: true },
   { id: 'system', label: 'System', subview: 'system', path: 'Settings' },
   { id: 'updates', label: 'Updates & Installs', subview: 'updates', path: 'Settings', keywords: 'update updates upgrade new version release channel install installs desktop app' },
-  { id: 'appearance', label: 'Appearance & Behavior', subview: 'appearance', path: 'Settings', keywords: 'appearance interface behavior theme font scale links browser' },
-  { id: 'keyboard-shortcuts', label: 'Keyboard Shortcuts', subview: 'keyboard-shortcuts', path: 'Settings', keywords: 'keybindings hotkeys shortcut' },
   { id: 'keyboard-shortcuts:composer-enter-key', label: 'Enter key', subview: 'keyboard-shortcuts', path: 'Settings → Keyboard Shortcuts → Composer', anchor: 'keyboard-shortcuts:composer-enter-key', keywords: 'enter return key send message new line newline shift enter multi-line multiline prompt composer accidentally sent half-finished' },
 
   { id: 'system-overview', label: 'Overview', subview: 'system-overview', path: 'Settings → System', keywords: 'connection status workspace path api versions build uptime restart refresh' },
@@ -99,11 +99,13 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'locale:timezone', label: 'Timezone', subview: 'locale', path: 'Settings → Locale', anchor: 'locale:timezone', keywords: 'timezone time zone iana triggers schedule' },
 
   { id: 'coding-agents:binaries', label: 'Binaries', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:binaries', keywords: 'coding agent claude codex binary path cli override auto-detect' },
+  { id: 'coding-agents:claude-code', label: 'Claude Code binary', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:claude-code', keywords: 'claude managed binary install update remove override path' },
+  { id: 'coding-agents:codex', label: 'Codex binary', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:codex', keywords: 'codex managed binary install update remove override path' },
   { id: 'coding-agents:pi', label: 'Pi', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:pi', keywords: 'pi managed binary install remove vertex override path' },
   { id: 'coding-agents:permissions', label: 'Permissions', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:permissions', keywords: 'permission mode claude code auto accept edits classifier approve prompt card ask' },
   { id: 'coding-agents:context-ceiling', label: 'Context ceiling', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:context-ceiling', keywords: 'context ceiling hand off handoff fresh session successor size tokens 300k window' },
-  { id: 'coding-agents:landing', label: 'Land changes', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:landing', keywords: 'landing lander here another host repository origin' },
-  { id: 'coding-agents:main-check', label: 'Main check', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:main-check', keywords: 'main check harden github slow suites here another host off repair red' },
+  { id: 'coding-agents:landing', label: 'Land changes', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:landing', keywords: 'landing lander here another host repository origin', when: landerEligible },
+  { id: 'coding-agents:main-check', label: 'Main check', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:main-check', keywords: 'main check harden github slow suites here another host off repair red', when: landerEligible },
   { id: 'models:cache-keep-alive', label: 'Cache keep-alive', subview: 'models', path: 'Settings → Models', anchor: 'models:cache-keep-alive', keywords: 'cache keep-alive keep warm prompt cache reread rewrite ping beat prefill give up reread cap on off cost claude code lucidos agent' },
   { id: 'models:cache-cards', label: 'Cache cards', subview: 'models', path: 'Settings → Models → Cache keep-alive', anchor: 'models:cache-keep-alive', keywords: 'cache cards warm line kept warm keep-alive prompt cache countdown time left hide show' },
   { id: 'coding-agents:intelligence', label: 'Intelligence ladders', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:intelligence', keywords: 'intelligence ladder claude code codex link' },
@@ -117,7 +119,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
 
   { id: 'access:addresses', label: 'Other addresses', subview: 'access', path: 'Settings → Access', anchor: 'access:addresses', keywords: 'other addresses connect url lan tailnet magicdns address phone open elsewhere' },
   { id: 'access:pair-device', label: 'Pair a device', subview: 'access', path: 'Settings → Access', anchor: 'access:pair-device', keywords: 'pair pairing code qr scan phone new device enrol add' },
-  { id: 'access:pair-gateway', label: 'Pair a gateway', subview: 'access', path: 'Settings → Access', anchor: 'access:pair-gateway', keywords: 'pair gateway code another gateway let in unpair relay remote' },
+  { id: 'access:pair-gateway', label: 'Paired gateways', subview: 'access', path: 'Settings → Access', anchor: 'access:pair-gateway', keywords: 'pair a gateway add gateway code secret another gateway unpair relay remote permissions thread starts' },
   { id: 'access:remote-gateways', label: 'Remote gateways', subview: 'access', path: 'Settings → Access', anchor: 'access:remote-gateways', keywords: 'remote gateway add another machine cloud server workspaces elsewhere pair' },
   { id: 'access:tailscale', label: 'Tailscale', subview: 'access', path: 'Settings → Access', anchor: 'access:tailscale', keywords: 'tailscale tailnet vpn magicdns serve https sign in' },
   { id: 'access:external-address', label: 'External address', subview: 'access', path: 'Settings → Access', anchor: 'access:external-address', keywords: 'external address pairing qr vpn wireguard zerotier netbird headscale reverse proxy domain origin' },

@@ -1358,6 +1358,294 @@ async fn a_burst_shares_one_probe_and_a_navigation_always_probes() {
 }
 
 #[tokio::test]
+async fn a_cold_navigation_warms_the_probe_for_the_first_api_request() {
+    let (p, probes, _) = counted().await;
+    let page = p
+        .device_get(
+            "/dev@cloud/?notification=example",
+            &[("sec-fetch-dest", "document")],
+        )
+        .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(!page.headers().contains_key("x-lucidos-boot-splash"));
+    let api = p.device_get("/dev@cloud/api/v1/threads/list", &[]).await;
+    assert_eq!(api.status(), StatusCode::OK);
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+}
+
+const DOCUMENT: &[(&str, &str)] = &[("sec-fetch-dest", "document")];
+const SPLASH_WAIT: &[(&str, &str)] = &[
+    ("sec-fetch-dest", "empty"),
+    ("accept", "text/html"),
+    ("x-lucidos-splash-wait", "1"),
+];
+
+fn route_through(p: &Paired, wrap: impl FnOnce(axum::Router) -> axum::Router) {
+    let listener = serve_https(crate::remote_gateways::tests::proxy_guard(wrap(
+        crate::server::gateway_router(p.b.clone()),
+    )));
+    let mut remote = p.a.remote_gateways().remove("cloud").unwrap().unwrap();
+    remote.address = format!("https://localhost:{}", listener.port());
+    p.a.remote_gateways().add(remote).unwrap();
+}
+
+struct HeldDocument {
+    release: Arc<tokio::sync::Semaphore>,
+    probes: Arc<AtomicUsize>,
+    opens: Arc<AtomicUsize>,
+}
+
+fn hold_document(p: &Paired, phase: &str) -> HeldDocument {
+    hold_peer_response(
+        p,
+        format!("{GATEWAY_API_PREFIX}{RELAY_PATH}/dev{phase}"),
+        |response| response,
+    )
+}
+
+fn hold_peer_response(p: &Paired, held: String, finish: fn(Response) -> Response) -> HeldDocument {
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let probes = Arc::new(AtomicUsize::new(0));
+    let opens = Arc::new(AtomicUsize::new(0));
+    let (gate, probe_hits, open_hits) = (release.clone(), probes.clone(), opens.clone());
+    let probe = format!("{GATEWAY_API_PREFIX}{RELAY_PATH}/dev/~client");
+    let open = format!("{probe}/open");
+    route_through(p, |router| {
+        router.layer(axum::middleware::from_fn(
+            move |req: Request, next: axum::middleware::Next| {
+                assert!(!req.headers().contains_key("x-lucidos-splash-wait"));
+                let delay = req.uri().path() == held;
+                if req.uri().path() == probe {
+                    probe_hits.fetch_add(1, Ordering::SeqCst);
+                } else if req.uri().path() == open {
+                    open_hits.fetch_add(1, Ordering::SeqCst);
+                }
+                let gate = gate.clone();
+                async move {
+                    let response = next.run(req).await;
+                    if delay {
+                        let _ = gate.acquire().await;
+                        return finish(response);
+                    }
+                    response
+                }
+            },
+        ))
+    });
+    HeldDocument {
+        release,
+        probes,
+        opens,
+    }
+}
+
+async fn opening_splash(p: &Paired, url: &str) -> String {
+    let splash = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        p.device_get(url, DOCUMENT),
+    )
+    .await
+    .expect("the splash must arrive before B is released");
+    assert_eq!(splash.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(splash.headers()["x-lucidos-boot-splash"], "1");
+    assert_eq!(splash.headers()[header::CACHE_CONTROL], "no-store");
+    String::from_utf8(body_bytes(splash).await).unwrap()
+}
+
+#[tokio::test]
+async fn slow_remote_notification_resumes_once_at_the_same_url() {
+    let p = paired().await;
+    let held = hold_document(&p, "/~client");
+    let url = "/dev@cloud/?notification=example%3A42";
+    let splash = opening_splash(&p, url).await;
+    assert!(splash.contains("Opening notification"));
+    assert!(splash.contains("notification-progress-status"));
+    assert!(splash.contains("x-lucidos-splash-wait"));
+    assert!(!splash.contains("lucidos-splash-mark-formed"));
+
+    let wait = p.device_get(url, SPLASH_WAIT);
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    held.release.close();
+    assert_eq!(wait.await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(p.device_get(url, DOCUMENT).await.status(), StatusCode::OK);
+    assert_eq!(held.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(p.device_get(url, DOCUMENT).await.status(), StatusCode::OK);
+    assert_eq!(held.probes.load(Ordering::SeqCst), 2);
+    assert_eq!(held.opens.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        p.device_get(url, SPLASH_WAIT).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn splash_wait_only_attaches_to_the_same_device_target_and_pairing_generation() {
+    let p = paired().await;
+    let held = hold_document(&p, "/~client");
+    let url = "/dev@cloud/?notification=example";
+    opening_splash(&p, url).await;
+    p.a.seed_device_for_test(auth::PairedDevice {
+        id: "device-2".into(),
+        label: "Second browser".into(),
+        credential_digest: auth::digest("cred-def"),
+        paired_at: "2020-01-01T00:00:00Z".into(),
+        last_seen_at: None,
+    })
+    .unwrap();
+    for (cookie, status) in [
+        ("".to_string(), StatusCode::UNAUTHORIZED),
+        (
+            format!("{}=cred-def", p.a.device_cookie_name()),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let mut req = Request::builder().uri(url).header(header::COOKIE, cookie);
+        for (name, value) in SPLASH_WAIT {
+            req = req.header(*name, *value);
+        }
+        assert_eq!(
+            p.to_a(req.body(Body::empty()).unwrap()).await.status(),
+            status
+        );
+    }
+    let wrong = p
+        .device_get("/dev@cloud/?notification=other", SPLASH_WAIT)
+        .await;
+    assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+    held.release.close();
+    assert_eq!(
+        p.device_get(url, SPLASH_WAIT).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    p.a.remote_gateways()
+        .set_trusted_pairing("cloud", true)
+        .unwrap();
+    assert_eq!(
+        p.device_get(url, SPLASH_WAIT).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(p.device_get(url, DOCUMENT).await.status(), StatusCode::OK);
+    assert_eq!(held.probes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn slow_remote_startup_continues_with_the_normal_boot_poller() {
+    let p = paired_with_engine(|_, _| {
+        axum::Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
+    })
+    .await;
+    let held = hold_peer_response(
+        &p,
+        format!("{GATEWAY_API_PREFIX}{RELAY_PATH}/dev/~client/open"),
+        |_| {
+            (
+                StatusCode::ACCEPTED,
+                axum::Json(crate::remote_browser::RemoteStartup {
+                    label: "Starting engine…".into(),
+                }),
+            )
+                .into_response()
+        },
+    );
+    let url = "/dev@cloud/index.html";
+    let splash = opening_splash(&p, url).await;
+    assert!(splash.contains("Opening dev…"));
+    assert!(splash.contains("lucidos-splash-mark-formed"));
+    held.release.close();
+    assert_eq!(
+        p.device_get(url, SPLASH_WAIT).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let startup = p.device_get(url, DOCUMENT).await;
+    assert_eq!(startup.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let html = String::from_utf8(body_bytes(startup).await).unwrap();
+    assert!(html.contains("Starting engine…"));
+    assert!(html.contains(r#"data-poll-secs="2""#));
+    assert!(!html.contains("x-lucidos-splash-wait"));
+    assert_eq!(held.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(held.opens.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn slow_remote_refusals_keep_the_original_picker_redirect() {
+    fn incompatibility(_: Response) -> Response {
+        crate::remote_browser::PeerContractMismatch::response(None, false)
+    }
+    fn unavailable(_: Response) -> Response {
+        StatusCode::BAD_GATEWAY.into_response()
+    }
+    fn unsupported_gateway(_: Response) -> Response {
+        axum::Json(serde_json::json!({})).into_response()
+    }
+    let refusals = [
+        (
+            format!("{GATEWAY_API_PREFIX}{RELAY_PATH}/dev/~client"),
+            incompatibility as fn(Response) -> Response,
+            StatusCode::SEE_OTHER,
+            "/~/?pick&incompatible=",
+        ),
+        (
+            crate::peers::GATEWAY_HEALTH_PATH.into(),
+            unavailable,
+            StatusCode::TEMPORARY_REDIRECT,
+            "/~/?pick",
+        ),
+        (
+            crate::peers::GATEWAY_HEALTH_PATH.into(),
+            unsupported_gateway,
+            StatusCode::SEE_OTHER,
+            "/~/?pick&incompatible=",
+        ),
+    ];
+    for (path, finish, status, location) in refusals {
+        let p = paired().await;
+        let held = hold_peer_response(&p, path, finish);
+        let url = "/dev@cloud/?notification=refused";
+        opening_splash(&p, url).await;
+        held.release.close();
+        assert_eq!(
+            p.device_get(url, SPLASH_WAIT).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        let refusal = p.device_get(url, DOCUMENT).await;
+        assert_eq!(refusal.status(), status);
+        assert!(refusal.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with(location));
+        assert_eq!(held.probes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            held.opens.load(Ordering::SeqCst),
+            0,
+            "a refused gateway must not start B"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_splash_handover_probes_fresh_without_losing_the_notification() {
+    for trusted in [false, true] {
+        let (p, _, changed) = counted().await;
+        let held = hold_document(&p, "/~client");
+        p.a.remote_gateways()
+            .set_trusted_pairing("cloud", trusted)
+            .unwrap();
+        let url = "/dev@cloud/?notification=changed";
+        opening_splash(&p, url).await;
+        held.release.close();
+        assert_eq!(
+            p.device_get(url, SPLASH_WAIT).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        changed.store(true, Ordering::SeqCst);
+        p.b.set_route_for_test("dev", p.b.engine_address("dev").unwrap());
+        assert_eq!(p.device_get(url, DOCUMENT).await.status(), StatusCode::OK);
+        assert_eq!(held.probes.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
 async fn a_preflight_navigation_reuses_the_binding_and_refuses_a_changed_peer() {
     let page = &[("sec-fetch-dest", "document")];
     for trusted in [false, true] {

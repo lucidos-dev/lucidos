@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { ComponentChildren, VNode } from 'preact';
-import { getBannerActions, getWaitingState, getStandaloneActions, DiffButton } from '../WaitingBanner';
+import { getBannerActions, getWaitingState, getStandaloneActions, DiffButton, StandingApplyButton } from '../WaitingBanner';
 import type { HeaderActionSpec } from '../../layout/headerActions';
 import {
   threadMap,
@@ -11,6 +11,7 @@ import {
   cancelingThreadIds,
   changes,
   setAsideChanges,
+  standingApplyThreadIds,
 } from '../../../store/store';
 import type { ThreadState } from '../../../store/thread-events';
 import type { TaggedAction } from '../../../store/actions/threadActions';
@@ -74,6 +75,7 @@ beforeEach(() => {
   cancelingThreadIds.value = new Set();
   changes.value = { status: 'loaded', data: [] };
   setAsideChanges.value = { status: 'loaded', data: [] };
+  standingApplyThreadIds.value = new Set();
   vi.mocked(viewChangeDiff).mockReset();
   vi.mocked(viewThreadCcDiff).mockReset();
 });
@@ -145,6 +147,27 @@ describe('getBannerActions', () => {
     expect(face.label).toBe('Apply*');
     expect(face.tone).toBe('confirm');
     expect(menuLabel).toBe('More change actions');
+  });
+
+  it('keeps the standing flag beside Archive, and beside immediate Apply only while armed', () => {
+    const thread = makeCCThread('tid', {
+      status: 'idle',
+      codingAgentChangeState: { kind: 'unproposed', reason: 'hardening_missing' },
+    });
+    threadMap.value = new Map([['tid', thread]]);
+    const archive = getBannerActions(actionsState(ARCHIVE_ONLY, { showDiff: true }));
+    expect(archive.slot.face.key).toBe('archive');
+    expect(archive.situational.map((a) => a.key)).toEqual(['thread-diff', 'standing-apply']);
+    const archiveStanding = rowOf(archive.situational[1]) as VNode<{ showShortcut?: boolean }>;
+    expect(archiveStanding.type).toBe(StandingApplyButton);
+    expect(archiveStanding.props.showShortcut).toBe(true);
+    expect(getBannerActions(actionsState(DISCARD_APPLY)).situational).toEqual([]);
+    standingApplyThreadIds.value = new Set(['tid']);
+    const apply = getBannerActions(actionsState(DISCARD_APPLY));
+    expect(apply.situational.map((a) => a.key)).toEqual(['standing-apply']);
+    const applyStanding = rowOf(apply.situational[0]) as VNode<{ showShortcut?: boolean }>;
+    expect(applyStanding.type).toBe(StandingApplyButton);
+    expect(applyStanding.props.showShortcut).toBe(false);
   });
 
   it('merges several close actions without Apply under an Archive face', () => {

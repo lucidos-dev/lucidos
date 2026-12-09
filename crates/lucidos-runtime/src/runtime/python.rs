@@ -91,7 +91,7 @@ const AGENT_ORIGIN_SHIM_PY: &str = r#"# Lucidos venv bootstrap — auto-attribut
 # "Lucidos Agent".
 #
 # Inert (no patch installed) if LUCIDOS_AGENT_ORIGIN_TOKEN or
-# LUCIDOS_API_PORT is missing. See crates/lucidos-agents-api/src/api/actor.rs
+# LUCIDOS_API_PORT is missing. See crates/lucidos-engine/src/api_shared/actor.rs
 # for the engine-side token resolution and crates/lucidos-cli/src/http.rs
 # for the parallel CLI implementation.
 import os as _os
@@ -499,21 +499,25 @@ impl PythonRuntime {
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let started = chrono::Utc::now();
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to execute Python: {}", e))?;
-        let pid = child.id();
-        let (stdout_pipe, stderr_pipe) = (child.stdout.take(), child.stderr.take());
         let run = async {
-            tokio::join!(
-                read_capped(stdout_pipe, Keep::Head),
-                read_capped(stderr_pipe, Keep::Tail),
-                child.wait()
-            )
+            use crate::runtime::spawn_env::{spawn_below_engine, ProcessGroupGuard};
+
+            let mut child = spawn_below_engine(&mut cmd)?;
+            let pid = child.id();
+            let mut group = ProcessGroupGuard::new(pid);
+            // INVARIANT: Keep the group ID reserved while descendants can hold the pipes open.
+            let (out, err) = tokio::join!(
+                read_capped(child.stdout.take(), Keep::Head),
+                read_capped(child.stderr.take(), Keep::Tail),
+            );
+            let status = child.wait().await;
+            group.disarm();
+            status.map(|status| (out, err, status, pid))
         };
-        let (out, err, status) = match tokio::time::timeout(self.execution_timeout, run).await {
-            Ok((out, err, Ok(status))) => (out, err, status),
-            Ok((_, _, Err(e))) => return Err(format!("Failed to execute Python: {}", e)),
+        let (out, err, status, pid) = match tokio::time::timeout(self.execution_timeout, run).await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => return Err(format!("Failed to execute Python: {}", e)),
             Err(_) => return Err(self.on_execution_timeout(run_dir)),
         };
 

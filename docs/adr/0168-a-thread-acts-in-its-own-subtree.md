@@ -17,6 +17,9 @@
   A card answer leaves clauses 3 and 5. No thread answers a card on its own
   subtree or on a standing instruction, only through a batch the owner
   confirms.
+- **Amended by**: [0877: A standing apply waits through recoverable pauses](0877-standing-apply-waits-until-terminal.md).
+  Clause 5's standing apply survives questions, failed turns and other
+  recoverable pauses. Its authority and the workspace sweep's scope are unchanged.
 
 ## Context
 

@@ -16,7 +16,7 @@ fn production_checks_precede_workspace_mutation() {
     assert!(
         verify
             < run
-                .find("proxy_migration::migrate_apis_json_if_needed")
+                .find("wiring::proxy::migrate_apis_json_if_needed")
                 .unwrap()
     );
     let construction = include_str!("../../lucidos-engine/src/engine/engine_impl/construction.rs");
@@ -42,7 +42,7 @@ fn production_checks_precede_workspace_mutation() {
             .find("settle_before_dispatch(bus, restore_boot.as_ref()).await?")
             .unwrap()
             < implementation
-                .find("restore_boot.complete(bus).await?")
+                .find("restore_boot.complete(bus.pool(), bus).await?")
                 .unwrap()
     );
     let sequence = &boot[boot.find("async fn settle_before_dispatch").unwrap()..];
@@ -179,7 +179,7 @@ async fn fresh_boot_retries_keep_the_floor_and_announce_without_rebroadcast() {
         }
         assert!(read_marker(&workspace).unwrap().is_some());
         if attempt == 4 {
-            verified.complete(&bus).await.unwrap();
+            verified.complete(&pool, &bus).await.unwrap();
             assert!(read_marker(&workspace).unwrap().is_none());
             assert_eq!(
                 Store::existing_at(root.clone(), "demo".into())
@@ -258,7 +258,7 @@ async fn completion_failure_keeps_marker_and_releases_archive_lock_for_retry() {
         if !event.is_empty() {
             refuse_event_type(&pool, event).await;
         }
-        let result = verified.complete(&bus).await;
+        let result = verified.complete(&pool, &bus).await;
         let store = Store::existing_at(root.clone(), "demo".into()).unwrap();
         let lock = store
             .try_lock()
@@ -317,7 +317,7 @@ async fn completion_filesystem_failures_preserve_retry_and_durable_announcements
         let verified = guard.install_boundary_for_test(&pool).await.unwrap();
         let floor = verified.boundary_for_test().clone();
         let (bus, mut live) = EventBus::new(pool.clone());
-        verified.announce_restored(&bus).await.unwrap();
+        verified.announce_restored(&pool, &bus).await.unwrap();
         while live.try_recv().is_ok() {}
         let blocked = if fail_journal {
             root.join("journal")
@@ -327,7 +327,7 @@ async fn completion_filesystem_failures_preserve_retry_and_durable_announcements
         let permissions = std::fs::metadata(&blocked).unwrap().permissions();
         let restore_permissions = ReadOnlyDirectory(blocked.clone(), permissions);
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(verified.complete(&bus).await.is_err());
+        assert!(verified.complete(&pool, &bus).await.is_err());
         drop(restore_permissions);
 
         let store = Store::existing_at(root.clone(), "demo".into()).unwrap();
@@ -355,7 +355,7 @@ async fn completion_filesystem_failures_preserve_retry_and_durable_announcements
         let verified = guard.install_boundary_for_test(&pool).await.unwrap();
         let retried_floor = verified.boundary_for_test().clone();
         assert_eq!(retried_floor, floor);
-        verified.complete(&bus).await.unwrap();
+        verified.complete(&pool, &bus).await.unwrap();
         let store = Store::existing_at(root, "demo".into()).unwrap();
         assert!(store.try_lock().is_ok());
         assert_eq!(store.journals().unwrap()[0].phase(), Phase::Completed);

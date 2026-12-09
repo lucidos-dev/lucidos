@@ -11,8 +11,9 @@ use super::append_ticket::{AppendTickets, InFlightAppend, ReplayStart};
 use super::{committed_event_horizon, BusEvent, EmittedEvent, EventBus, SystemEvent};
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 
+#[doc(hidden)]
 #[derive(Clone, Default)]
-pub(super) struct UnbroadcastRows(Arc<Mutex<BTreeSet<i64>>>);
+pub struct UnbroadcastRows(Arc<Mutex<BTreeSet<i64>>>);
 
 impl UnbroadcastRows {
     pub(super) fn record(&self, seq: i64) {
@@ -41,9 +42,12 @@ pub enum ReplayScope {
 pub struct ReplayWindow {
     pub after: i64,
     pub through: i64,
-    skip: Vec<RangeInclusive<i64>>,
-    floor: i64,
-    owed: Vec<i64>,
+    #[doc(hidden)]
+    pub skip: Vec<RangeInclusive<i64>>,
+    #[doc(hidden)]
+    pub floor: i64,
+    #[doc(hidden)]
+    pub owed: Vec<i64>,
 }
 
 impl ReplayWindow {
@@ -64,16 +68,19 @@ impl ReplayWindow {
 /// **[`Self::read`] hands on only the event types it is given.** `None` means
 /// every type. The position itself records every live frame, of any type.
 pub struct LagReplay {
-    scope: ReplayScope,
+    #[doc(hidden)]
+    pub scope: ReplayScope,
     restore_floor: i64,
     event_types: Option<Vec<&'static str>>,
     unbroadcast: UnbroadcastRows,
     tickets: AppendTickets,
-    floor: Option<i64>,
+    #[doc(hidden)]
+    pub floor: Option<i64>,
     opened_at: Option<i64>,
     in_flight: Vec<InFlightAppend>,
     seen_below: BTreeSet<i64>,
-    received: BTreeMap<i64, i64>,
+    #[doc(hidden)]
+    pub received: BTreeMap<i64, i64>,
     replayed: Option<RangeInclusive<i64>>,
 }
 
@@ -94,7 +101,8 @@ impl LagReplay {
         (receiver, replay)
     }
 
-    fn opened(
+    #[doc(hidden)]
+    pub fn opened(
         scope: ReplayScope,
         event_types: Option<Vec<&'static str>>,
         unbroadcast: UnbroadcastRows,
@@ -157,7 +165,8 @@ impl LagReplay {
                 .is_none_or(|types| types.contains(&type_name))
     }
 
-    fn first_sight(&mut self, seq: i64) -> bool {
+    #[doc(hidden)]
+    pub fn first_sight(&mut self, seq: i64) -> bool {
         if self.is_covered(Some(seq)) {
             return false;
         }
@@ -165,7 +174,8 @@ impl LagReplay {
         true
     }
 
-    fn received(&mut self, seq: Option<i64>) {
+    #[doc(hidden)]
+    pub fn received(&mut self, seq: Option<i64>) {
         let Some(seq) = seq else {
             return;
         };
@@ -209,7 +219,7 @@ impl LagReplay {
     pub async fn window(&mut self, pool: &PgPool) -> Option<ReplayWindow> {
         // INVARIANT: Refuse the entire window on an unknown restore boundary. No position
         // advances, so a later successful read can recover new work.
-        self.restore_floor = match crate::core::snapshot::boundary::read(pool).await {
+        self.restore_floor = match lucidos_store::core::restore_boundary::read(pool).await {
             Ok(boundary) => boundary.map_or(0, |b| b.event_sequence),
             Err(error) => {
                 log_legacy!(
@@ -288,14 +298,16 @@ impl LagReplay {
     /// above it may still be unlearned and lower than any learned one, so the
     /// floor never rises above `committed`. `None` while nothing is learned,
     /// since then nothing was sent.
-    fn first_floor(&mut self, committed: i64) -> Option<i64> {
+    #[doc(hidden)]
+    pub fn first_floor(&mut self, committed: i64) -> Option<i64> {
         let lowest = self.tickets.lowest_learned()?;
         self.floor = Some(committed.min(lowest - 1));
         self.advance_floor();
         self.floor
     }
 
-    fn owed(&self) -> Vec<i64> {
+    #[doc(hidden)]
+    pub fn owed(&self) -> Vec<i64> {
         let Some(opened_at) = self.opened_at else {
             return Vec::new();
         };
@@ -349,7 +361,8 @@ impl LagReplay {
         });
     }
 
-    fn is_covered(&self, seq: Option<i64>) -> bool {
+    #[doc(hidden)]
+    pub fn is_covered(&self, seq: Option<i64>) -> bool {
         seq.is_some_and(|seq| {
             seq <= self.restore_floor
                 || self.seen_below.contains(&seq)
@@ -413,7 +426,8 @@ impl LagReplay {
     }
 }
 
-fn gaps_between(after: i64, owed: &[i64], floor: i64) -> Vec<RangeInclusive<i64>> {
+#[doc(hidden)]
+pub fn gaps_between(after: i64, owed: &[i64], floor: i64) -> Vec<RangeInclusive<i64>> {
     let mut gaps = Vec::new();
     let mut previous = after;
     for &seq in owed.iter().chain(std::iter::once(&(floor + 1))) {
@@ -485,7 +499,3 @@ impl ReplayRow {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "lag_replay_tests.rs"]
-mod tests;

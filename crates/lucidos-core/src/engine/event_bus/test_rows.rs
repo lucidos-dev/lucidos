@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use super::{BusEvent, EmittedEvent, EventBus, SystemEvent};
 
-pub(super) fn build_observed() -> SystemEvent {
+pub fn build_observed() -> SystemEvent {
     SystemEvent::DomainEvent {
         event_type: "BuildObserved".into(),
         payload: serde_json::json!({"summary": "green"}),
@@ -13,7 +13,7 @@ pub(super) fn build_observed() -> SystemEvent {
     }
 }
 
-pub(super) async fn emit_row(bus: &EventBus) -> i64 {
+pub async fn emit_row(bus: &EventBus) -> i64 {
     bus.emit(BusEvent::System(build_observed()))
         .await
         .unwrap()
@@ -21,7 +21,7 @@ pub(super) async fn emit_row(bus: &EventBus) -> i64 {
         .seq
 }
 
-pub(super) fn row_frame(seq: i64) -> EmittedEvent {
+pub fn row_frame(seq: i64) -> EmittedEvent {
     EmittedEvent {
         event_id: Uuid::new_v4(),
         seq: Some(seq),

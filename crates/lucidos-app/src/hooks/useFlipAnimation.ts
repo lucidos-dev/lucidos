@@ -263,6 +263,7 @@ export function useFlipTransitions(
     const oldRects = new Map<string, Rect>();
     const ghosts = new Map<string, HTMLElement>();
     const departures = new Map<string, HTMLElement>();
+    const pushedOut = new Map<string, HTMLElement>();
     const seen = new Map<string, { rect: Rect; opacity: number }>();
     const hidingLineLefts = new Map<string, number | null>();
     const lifts = new Map<string, number>();
@@ -285,6 +286,7 @@ export function useFlipTransitions(
             const onScreen = rect.top + rect.height > 0 && rect.top < window.innerHeight;
             const left = removed.has(id) || transitioned.has(id);
             if (!disclosing && left && onScreen) departures.set(id, ghostOf(row));
+            if (revealRuns.length > 0 && affectedSiblings.has(id) && onScreen) pushedOut.set(id, ghostOf(row));
         }
         for (const run of hideRuns) {
             const rects = run.ids.map(id => oldRects.get(id)).filter((r): r is Rect => !!r);
@@ -351,6 +353,7 @@ export function useFlipTransitions(
         const rowById = new Map<string, HTMLElement>();
         for (const row of rows) rowById.set(row.dataset.flipId!, row);
         const newAnims: Animation[] = [];
+        let animSerial = 0;
         const touched: HTMLElement[] = [];
         const hidden: HTMLElement[] = [];
         const created: HTMLElement[] = [];
@@ -467,20 +470,33 @@ export function useFlipTransitions(
         }
 
         const orderIndex = new Map(currentOrder.map((id, i) => [id, i]));
-        const cutBelow = (id: string) => {
+        const anchorIndex = (run: DisclosureRun) => run.anchor ? orderIndex.get(run.anchor) ?? -1 : -1;
+        const disclosureAbove = (id: string) => {
             let hidingCut = 0;
             let end = 0;
+            let hideRoll = 0;
+            let revealRoll = 0;
+            let firstAnchor = Infinity;
+            let drift = 0;
             const at = orderIndex.get(id) ?? -1;
             for (const block of blocks) {
-                const after = block.run.anchor ? orderIndex.get(block.run.anchor) ?? -1 : -1;
+                const after = anchorIndex(block.run);
                 if (at <= after) continue;
-                if (block.reveal) end -= block.cut;
-                else hidingCut += block.cut;
+                if (after < firstAnchor) {
+                    firstAnchor = after;
+                    drift = block.drift;
+                }
+                if (block.reveal) {
+                    end -= block.cut;
+                    revealRoll += block.roll;
+                } else {
+                    hidingCut += block.cut;
+                    hideRoll += block.roll;
+                }
             }
             const start = hidingCut > 0 ? -Math.max(0, (lifts.get(id) ?? 0) + hidingCut) : 0;
-            return { start, end };
+            return { start, end, hideRoll, revealRoll, drift };
         };
-        const anchorIndex = (run: DisclosureRun) => run.anchor ? orderIndex.get(run.anchor) ?? -1 : -1;
         const stillAfter = [
             ...revealRuns.map(run => [run, run.anchor ? rowById.get(run.anchor)?.getBoundingClientRect() : undefined] as const),
             ...hideRuns.map(run => [run, run.anchor ? oldRects.get(run.anchor) : undefined] as const),
@@ -527,6 +543,7 @@ export function useFlipTransitions(
             touched.push(row);
             const anim = row.animate(motion.keyframes, motion.timing);
             newAnims.push(anim);
+            animSerial++;
             return anim;
         };
         const arrival = (id: string): Motion | null => {
@@ -547,6 +564,21 @@ export function useFlipTransitions(
             return null;
         };
 
+        const unmountedSlide = (id: string): Motion | null => {
+            if (disclosureDuration <= 0 || belowStill(id)) return null;
+            const { hideRoll, revealRoll, drift } = disclosureAbove(id);
+            if (hideRoll <= 0 || revealRoll > 0) return null;
+            const startY = hideRoll + drift;
+            if (Math.abs(startY) < 1) return null;
+            return {
+                keyframes: [
+                    { transform: `translate(0px, ${startY}px)` },
+                    { transform: 'translate(0, 0px)' },
+                ],
+                timing: { duration: disclosureDuration, easing: EASING_DISCLOSURE, fill: 'none' },
+            };
+        };
+
         const slides = new Map<string, Motion | null>();
         for (const row of rows) {
             const id = row.dataset.flipId!;
@@ -557,10 +589,15 @@ export function useFlipTransitions(
                 continue;
             }
             if (!affectedSiblings.has(id)) continue;
-            const oldRect = oldRects.get(id);
-            if (!oldRect) continue;
             if (belowStill(id)) {
                 slides.set(id, null);
+                continue;
+            }
+            const oldRect = oldRects.get(id);
+            if (!oldRect) {
+                const slide = unmountedSlide(id);
+                slides.set(id, slide);
+                if (slide) play(row, slide);
                 continue;
             }
 
@@ -577,17 +614,77 @@ export function useFlipTransitions(
                 ? disclosureDuration
                 : flightDurationMs(Math.sqrt(deltaX * deltaX + deltaY * deltaY)) * scale;
 
-            const { start, end } = cutBelow(id);
+            const { start, end, hideRoll, revealRoll, drift } = disclosureAbove(id);
+            const startY = hideRoll > 0 && revealRoll === 0
+                ? Math.min(deltaY + start, hideRoll + drift)
+                : deltaY + start;
+            const endY = revealRoll > 0 && hideRoll === 0
+                ? Math.min(end, deltaY + revealRoll - drift)
+                : end;
+            if (Math.abs(deltaX) < 1 && Math.abs(startY) < 1 && Math.abs(endY) < 1) {
+                slides.set(id, null);
+                continue;
+            }
             const slide: Motion = {
                 keyframes: [
-                    { transform: `translate(${deltaX}px, ${deltaY + start}px)` },
-                    { transform: `translate(0, ${end}px)` },
+                    { transform: `translate(${deltaX}px, ${startY}px)` },
+                    { transform: `translate(0, ${endY}px)` },
                 ],
                 timing: { duration, easing: pushed ? EASING_DISCLOSURE : easing, fill: 'none' },
             };
             slides.set(id, slide);
             play(row, slide);
         }
+
+        const hostOrigin = box(el);
+        const pushedGhosts = new Map<string, { ghost: HTMLElement; anim: Animation; rect: Rect; pushY: number }>();
+        const pushedEntry = (id: string): { id: string; ghost: HTMLElement; rect: Rect; pushY: number } | null => {
+            const ghost = pushedOut.get(id);
+            if (!ghost || belowStill(id)) return null;
+            const { hideRoll, revealRoll, drift } = disclosureAbove(id);
+            if (revealRoll <= 0 || hideRoll > 0) return null;
+            const pushY = revealRoll - drift - (lifts.get(id) ?? 0);
+            if (Math.abs(pushY) < 1) return null;
+            return { id, ghost, rect: oldRects.get(id)!, pushY };
+        };
+        const syncWithLead = (anim: Animation) => {
+            const lead = newAnims[0];
+            if (!lead || lead === anim) return;
+            if (lead.playState === 'paused') anim.pause();
+            else if (lead.startTime !== null) anim.startTime = lead.startTime;
+        };
+        const mountPushed = (entries: { id: string; ghost: HTMLElement; rect: Rect; pushY: number }[], sync: boolean) => {
+            if (entries.length === 0) return;
+            const curOrigin = box(el);
+            const shiftTop = curOrigin.top - hostOrigin.top;
+            const shiftLeft = curOrigin.left - hostOrigin.left;
+            const shifted = entries.map(e => ({
+                ...e,
+                rect: { ...e.rect, top: e.rect.top + shiftTop, left: e.rect.left + shiftLeft },
+            }));
+            const layer = mountDepartureLayer(el, shifted);
+            created.push(layer);
+            const timing = { duration: disclosureDuration, easing: EASING_DISCLOSURE, fill: 'forwards' as const };
+            for (const { id, ghost, rect, pushY } of entries) {
+                const anim = ghost.animate([
+                    { transform: 'translateY(0px)' },
+                    { transform: `translateY(${pushY}px)` },
+                ], timing);
+                newAnims.push(anim);
+                animSerial++;
+                pushedGhosts.set(id, { ghost, anim, rect, pushY });
+                if (sync) syncWithLead(anim);
+            }
+        };
+
+        const initialPushed: { id: string; ghost: HTMLElement; rect: Rect; pushY: number }[] = [];
+        for (const id of [...pushedOut.keys()]) {
+            if (rowById.has(id)) continue;
+            const entry = pushedEntry(id);
+            pushedOut.delete(id);
+            if (entry) initialPushed.push(entry);
+        }
+        mountPushed(initialPushed, false);
 
         const priorIndex = new Map(priorOrder.map((id, i) => [id, i]));
         const inheritedSlide = (id: string): Motion | null => {
@@ -606,20 +703,41 @@ export function useFlipTransitions(
             const arriving = arrival(id);
             if (arriving || !affectedSiblings.has(id)) return arriving;
             if (slides.has(id)) return slides.get(id)!;
-            const inherited = inheritedSlide(id);
-            if (inherited) slides.set(id, inherited);
-            return inherited;
+            const motion = inheritedSlide(id) ?? unmountedSlide(id);
+            if (motion) slides.set(id, motion);
+            return motion;
         };
         const joinLate = (row: HTMLElement) => {
             const id = row.dataset.flipId!;
             if (rowById.get(id) === row || revealed.has(id)) return;
             rowById.set(id, row);
+            const existingGhost = pushedGhosts.get(id);
+            if (existingGhost) {
+                const idx = newAnims.indexOf(existingGhost.anim);
+                if (idx >= 0) newAnims.splice(idx, 1);
+                try { existingGhost.anim.cancel(); } catch { }
+                existingGhost.ghost.remove();
+                pushedGhosts.delete(id);
+                const shiftedOldTop = existingGhost.rect.top + (box(el).top - hostOrigin.top);
+                if (shiftedOldTop + existingGhost.rect.height + existingGhost.pushY <= 0) {
+                    slides.set(id, null);
+                    return;
+                }
+                const deltaY = shiftedOldTop - row.getBoundingClientRect().top;
+                const motion: Motion = {
+                    keyframes: [
+                        { transform: `translate(0px, ${deltaY}px)` },
+                        { transform: `translate(0, ${deltaY + existingGhost.pushY}px)` },
+                    ],
+                    timing: { duration: disclosureDuration, easing: EASING_DISCLOSURE, fill: 'none' },
+                };
+                slides.set(id, motion);
+                syncWithLead(play(row, motion));
+                return;
+            }
             const motion = lateMotion(id);
             if (!motion) return;
-            const anim = play(row, motion);
-            const lead = newAnims[0];
-            if (lead.playState === 'paused') anim.pause();
-            else if (lead.startTime !== null) anim.startTime = lead.startTime;
+            syncWithLead(play(row, motion));
         };
 
         runningAnims.current = newAnims;
@@ -630,21 +748,36 @@ export function useFlipTransitions(
 
         if (newAnims.length > 0) {
             const observer = new MutationObserver((records) => {
+                const lateEvicted: { id: string; ghost: HTMLElement; rect: Rect; pushY: number }[] = [];
+                const checkEvicted = (row: HTMLElement) => {
+                    const id = row.dataset.flipId!;
+                    if (row.isConnected || rowById.get(id) !== row) return;
+                    rowById.delete(id);
+                    const entry = pushedEntry(id);
+                    pushedOut.delete(id);
+                    if (entry) lateEvicted.push(entry);
+                };
                 for (const record of records) {
                     for (const node of record.addedNodes) {
                         if (!(node instanceof HTMLElement)) continue;
                         if (node.dataset.flipId !== undefined) joinLate(node);
                         for (const row of node.querySelectorAll<HTMLElement>('[data-flip-id]')) joinLate(row);
                     }
+                    for (const node of record.removedNodes) {
+                        if (!(node instanceof HTMLElement)) continue;
+                        if (node.dataset.flipId !== undefined) checkEvicted(node);
+                        for (const row of node.querySelectorAll<HTMLElement>('[data-flip-id]')) checkEvicted(row);
+                    }
                 }
+                mountPushed(lateEvicted, true);
             });
             observer.observe(el, { childList: true, subtree: true });
             lateRows.current = observer;
 
             const allFinished = (): Promise<void> => {
-                const count = newAnims.length;
+                const seenSerial = animSerial;
                 return Promise.allSettled(newAnims.map(a => a.finished))
-                    .then(() => (newAnims.length > count ? allFinished() : undefined));
+                    .then(() => (animSerial > seenSerial ? allFinished() : undefined));
             };
             allFinished().then(() => {
                 if (runningAnims.current !== newAnims) return;

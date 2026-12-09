@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-09-17
+- **Amended by**: [ADR 0878](0878-packaged-restart-intent-routes-through-gateway.md), which moves the notification through the gateway for device attestation.
 
 ## Context
 

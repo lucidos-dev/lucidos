@@ -1,6 +1,6 @@
+use lucidos_core::engine::git_ops::{FollowOutcome, LandingOrder};
 use lucidos_core::log_legacy;
 use lucidos_engine::engine::follow_main::{follow_source_main, FollowHost};
-use lucidos_engine::engine::git_ops::{FollowOutcome, LandingOrder};
 use lucidos_engine::runtime::is_packaged;
 use std::sync::Arc;
 

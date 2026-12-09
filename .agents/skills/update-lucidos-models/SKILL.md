@@ -140,7 +140,7 @@ answer for Lucidos's own calls.
 
 ## Refreshing the rung estimates
 
-`crates/lucidos-core/src/llm/rung_estimates.json` holds the *rung
+`crates/lucidos-events/src/llm/rung_estimates.json` holds the *rung
 estimates* (ADR 0525). It bands every estimated (model, effort) pair, and
 lists each *ladder surface*'s shipped pairs (chat, Claude Code, Codex, Pi) in
 order, each with `on`. Each pair carries a `general_band` and a `coding_band`,

@@ -84,6 +84,7 @@ import {
   type BindDraft,
 } from '../../utils/bindMode';
 import { workspaceFaultNote, workspaceState, workspaceStateLabel, type WorkspaceState } from '../../utils/workspaceState';
+import { relocationNote } from '../../utils/workspaceRelocation';
 import { networkAccessBody, type NetworkEditor } from './NetworkAccessPopover';
 import {
   applyRestoreFile,
@@ -1278,6 +1279,7 @@ export function WorkspacePicker() {
               const state = workspaceState(w);
               const running = state === 'healthy' || state === 'booting';
               const fault = workspaceFaultNote(w);
+              const relocation = relocationNote(w);
               const backup = backupNote(w);
               const rowLabel = [
                 w.health === 'restoring' ? `Restoring ${w.name}` : fault ? `Retry ${w.name} · ${fault}` : `Open ${w.name}`,
@@ -1447,6 +1449,7 @@ export function WorkspacePicker() {
                         </div>
                       </div>
                       {fault && <p class={w.delete_interrupted ? 'ws-picker-row-note ws-picker-row-note-soft' : 'ws-picker-row-note'}>{fault}</p>}
+                      {relocation && <p class="ws-picker-row-note ws-picker-row-note-soft">{relocation}</p>}
                     </div>
                   ));
             })}

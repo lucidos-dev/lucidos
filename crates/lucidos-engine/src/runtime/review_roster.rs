@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use lucidos_core::llm::intelligence_rungs::{intelligence_rung_model_base, rung_estimates};
+use crate::llm::intelligence_rungs::{intelligence_rung_model_base, rung_estimates};
 use lucidos_core::runtime::AgentId;
 
 use super::agent_registry::AgentRegistry;

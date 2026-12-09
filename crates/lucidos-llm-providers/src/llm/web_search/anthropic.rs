@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use std::time::Duration;
 
-use super::{format_search_result, WebSearchProvider, WebSearchResult, SEARCH_SYSTEM_PROMPT};
+use super::{
+    format_search_result, SearchAnswer, WebSearchProvider, WebSearchResult, SEARCH_SYSTEM_PROMPT,
+};
 use crate::llm::anthropic::chat::{auth_header, ANTHROPIC_VERSION};
 use crate::llm::anthropic_wire::ANTHROPIC_OAUTH_BETA;
 use crate::llm::anthropic_wire::{thinking_mode, ThinkingMode};
@@ -83,7 +85,7 @@ fn build_request(model: &str, query: &str) -> serde_json::Value {
 fn parse_response(
     body: &serde_json::Value,
     max_results: usize,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<SearchAnswer, Box<dyn std::error::Error + Send + Sync>> {
     if body["stop_reason"].as_str() == Some("refusal") {
         return Err("Anthropic declined the search request (stop_reason: refusal)".into());
     }
@@ -217,7 +219,8 @@ impl WebSearchProvider for AnthropicServerToolSearch {
         let parsed: serde_json::Value = serde_json::from_str(&body)
             .map_err(|e| format!("Failed to parse Anthropic search response: {e}"))?;
         Ok(WebSearchResult {
-            text: parse_response(&parsed, max_results)?,
+            answer: parse_response(&parsed, max_results)?,
+            recovery: None,
             usage: crate::llm::usage_wire::from_json(&parsed),
             model: self.model.clone(),
             provider: Some(self.auth.billing_provider()),
@@ -347,6 +350,7 @@ mod tests {
             ]
         });
         let out = parse_response(&body, 5).unwrap();
+        let out = out.as_str();
         assert!(out.starts_with("Rust 1.99 shipped in July 2026."), "{out}");
         assert!(out.contains("Sources:"), "{out}");
         assert!(out.contains("1. Announcing Rust"), "{out}");
@@ -363,6 +367,7 @@ mod tests {
             ]}]
         });
         let out = parse_response(&body, 2).unwrap();
+        let out = out.as_str();
         assert!(out.contains("1. A") && out.contains("2. B"), "{out}");
         assert!(!out.contains("3. C"), "must truncate to max_results: {out}");
     }
@@ -402,13 +407,13 @@ mod tests {
             ]}]
         });
         let out = parse_response(&body, 5).expect("partial results are still a success");
-        assert!(out.contains("1. A"), "{out}");
+        assert!(out.as_str().contains("1. A"), "{out:?}");
     }
 
     #[test]
     fn genuinely_empty_result_is_ok_not_an_error() {
         let body = serde_json::json!({"stop_reason": "end_turn", "content": []});
         let out = parse_response(&body, 5).expect("an empty result is a success");
-        assert!(out.contains("No search results found"), "{out}");
+        assert_eq!(out, SearchAnswer::Empty);
     }
 }

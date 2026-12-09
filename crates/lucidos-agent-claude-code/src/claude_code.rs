@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::start_failure::AgentStartFailure;
+use crate::engine::types::ChatImageExt as _;
 use crate::notes::NotesReminderDue;
 use crate::parse;
 use crate::runtime::agent_runtime::{
@@ -212,6 +213,26 @@ pub(crate) fn route_stdout_line(
     parse_line(state, line)
 }
 
+async fn route_stdout_line_async(
+    state: &mut CcStreamState,
+    pending: &mut PendingReplies,
+    notes_reminder: &mut NotesReminderDue,
+    line: &str,
+) -> Vec<AgentEvent> {
+    let mut events = route_stdout_line(state, pending, notes_reminder, line);
+    for flush in state.take_pending_transcript_flushes() {
+        let wanted = flush.message_ids();
+        let path = flush.output_file.clone();
+        let upgrades = tokio::task::spawn_blocking(move || {
+            parse::read_sub_agent_transcript_usage(&path, &wanted)
+        })
+        .await
+        .unwrap_or_default();
+        events.extend(state.complete_sub_agent_flush(flush, &upgrades));
+    }
+    events
+}
+
 /// A cold process group: a side question or a model probe. It is killed if
 /// Answer a side question from a copy of the thread's session, under the
 /// side question's turn cap. See [`ask_session_copy`].
@@ -413,10 +434,13 @@ pub async fn probe_cc_models(
     let deadline = tokio::time::Instant::now() + CC_MODEL_PROBE_TIMEOUT;
     let mut command = build_command(&args, lucidos_cli_dir())?;
     command.cmd.arg("--no-session-persistence");
-    let cc_version = crate::runtime::probe_agent_version(
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let binary = resolve_claude_binary(home.as_deref(), args.binary_override.map(Path::new))?;
+    let cc_version = crate::runtime::probe_agent_version_in(
         CodingAgent::ClaudeCode.as_str(),
-        Path::new(command.cmd.as_std().get_program()),
+        Path::new(&binary),
         std::time::Duration::from_secs(10),
+        &args.sandbox,
     )
     .await;
     let models = probe_models_of(
@@ -783,14 +807,16 @@ impl StartupPlan {
     }
 }
 
-/// Read `claude --version` on a blocking worker, so the probe inside
-/// `plan_startup` finds it cached and never stalls an async worker.
+/// Read `claude --version` before building startup instructions so command
+/// construction only needs the cached banner.
 async fn warm_claude_version(args: &SpawnArgs<'_>) {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let claude_bin = resolve_claude_binary(home.as_deref(), args.binary_override.map(Path::new));
-    if let Err(e) = tokio::task::spawn_blocking(move || claude_version(&claude_bin)).await {
-        log_legacy!("[ClaudeCode] the version probe did not finish: {}", e);
-    }
+    let Ok(claude_bin) =
+        resolve_claude_binary(home.as_deref(), args.binary_override.map(Path::new))
+    else {
+        return; // Command construction reports the install error.
+    };
+    startup_instructions::probe_claude_version(&claude_bin, &args.sandbox).await;
 }
 
 /// The directory Claude Code reads its user file and transcripts from.
@@ -923,7 +949,7 @@ fn build_command_with_settings(
     review_temp_dir: Option<&Path>,
 ) -> std::io::Result<CcCommand> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let claude_bin = resolve_claude_binary(home.as_deref(), args.binary_override.map(Path::new));
+    let claude_bin = resolve_claude_binary(home.as_deref(), args.binary_override.map(Path::new))?;
     let mut startup = plan_startup(args, &claude_bin, home.as_deref(), settings);
     if args.coding_agent_kind == crate::engine::thread_events::CodingAgentKind::Lucidos
         && args.worktree_path.join(".git").is_file()
@@ -961,6 +987,7 @@ fn build_command_with_settings(
     if sandbox.is_enforced() && !args.read_only_review {
         prepare_config_folder(home.as_deref());
     }
+    let managed_binary = crate::managed::is_managed(home.as_deref(), Path::new(&claude_bin));
     let mut cmd = sandbox.command(claude_bin)?;
     // The user's `coding_agent_claude_permission_mode`, defaulting to
     // acceptEdits: in-cwd writes auto-approve, and out-of-cwd writes plus Bash
@@ -1062,6 +1089,9 @@ fn build_command_with_settings(
         sandbox.compile_cache(),
         "ClaudeCode",
     );
+    if managed_binary {
+        cmd.env(crate::managed::DISABLE_UPDATES_ENV, "1");
+    }
     // Push CC's own byte-idle streaming deadline out past the engine's
     // inactivity watchdog, so a provider stall auto-resumes instead of killing
     // the turn. See `CC_BYTE_STREAM_IDLE_TIMEOUT_MS` for the full reasoning.
@@ -1218,8 +1248,9 @@ pub(super) fn auth_command(
     args: &SpawnArgs<'_>,
 ) -> std::io::Result<crate::runtime::agent_sandbox::SandboxedCommand> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let binary = resolve_claude_binary(home.as_deref(), args.binary_override.map(Path::new));
+    let binary = resolve_claude_binary(home.as_deref(), args.binary_override.map(Path::new))?;
     let cli_dir = crate::runtime::lucidos_cli::lucidos_cli_dir();
+    let managed_binary = crate::managed::is_managed(home.as_deref(), Path::new(&binary));
     let mut cmd = args.sandbox.command(binary)?;
     apply_lucidos_env(
         &mut cmd,
@@ -1228,6 +1259,9 @@ pub(super) fn auth_command(
         args.sandbox.compile_cache(),
         "ClaudeCodeAuth",
     );
+    if managed_binary {
+        cmd.env(crate::managed::DISABLE_UPDATES_ENV, "1");
+    }
     apply_account_pin(&mut cmd, args.account_pin);
     if args.sandbox.is_enforced() {
         move_config_into_a_folder(&mut cmd, home.as_deref());
@@ -1586,12 +1620,13 @@ async fn driver_task(
                         // read can leave a last line that EOF ends without a
                         // newline, so forward what `line_buf` still holds.
                         if !line_buf.is_empty() {
-                            let events = route_stdout_line(
+                            let events = route_stdout_line_async(
                                 &mut stream_state,
                                 &mut pending_replies,
                                 &mut notes_reminder,
                                 &String::from_utf8_lossy(&line_buf),
-                            );
+                            )
+                            .await;
                             forward_stdout_events(
                                 events,
                                 &mut session_id,
@@ -1605,12 +1640,13 @@ async fn driver_task(
                         break;
                     }
                     Ok(_) => {
-                        let events = route_stdout_line(
+                        let events = route_stdout_line_async(
                             &mut stream_state,
                             &mut pending_replies,
                             &mut notes_reminder,
                             &String::from_utf8_lossy(&line_buf),
-                        );
+                        )
+                        .await;
                         // A consumer that dropped stops the forwarding of this
                         // line only. Teardown is the `cancel` and `child.wait()`
                         // arms' job, and dropping the receiver goes hand in
@@ -1715,12 +1751,13 @@ async fn driver_task(
                     {
                         Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                         Ok(Ok(_)) => {
-                            let events = route_stdout_line(
+                            let events = route_stdout_line_async(
                                 &mut stream_state,
                                 &mut pending_replies,
                                 &mut notes_reminder,
                                 &String::from_utf8_lossy(&line_buf),
-                            );
+                            )
+                            .await;
                             forward_stdout_events(
                                 events,
                                 &mut session_id,
@@ -1734,12 +1771,13 @@ async fn driver_task(
                 }
                 // A last line CC wrote with no newline before it exited.
                 if !line_buf.is_empty() {
-                    let events = route_stdout_line(
+                    let events = route_stdout_line_async(
                         &mut stream_state,
                         &mut pending_replies,
                         &mut notes_reminder,
                         &String::from_utf8_lossy(&line_buf),
-                    );
+                    )
+                    .await;
                     forward_stdout_events(
                         events,
                         &mut session_id,

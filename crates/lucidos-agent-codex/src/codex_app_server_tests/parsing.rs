@@ -1,7 +1,7 @@
 use crate::codex::UNREQUESTED_INTERRUPT_ERROR;
 use crate::codex_app_server_parse::*;
 use crate::engine::thread_events::{TurnEndFacts, TurnEndStatus};
-use crate::runtime::agent_runtime::AgentEvent;
+use crate::runtime::agent_runtime::{AgentEvent, ToolCallStatus};
 
 fn note(
     tracker: &mut AppServerTracker,
@@ -370,7 +370,7 @@ fn plan_update_emits_normalized_todo_list_pair() {
         }] => {
             assert_eq!(name, "todo_list");
             assert_eq!(id, result_id, "pair must share an id");
-            assert_eq!(status, "success");
+            assert_eq!(status, &ToolCallStatus::Success);
             assert_eq!(
                 input,
                 &serde_json::json!({"items": [
@@ -509,8 +509,26 @@ fn command_execution_pairs_tool_use_and_result() {
     assert!(matches!(
         &evs[..],
         [AgentEvent::ToolResult { id, status, output, .. }]
-            if id == "i2" && status == "success" && output == "file.txt\n"
+            if id == "i2" && status == &ToolCallStatus::Success && output == "file.txt\n"
     ));
+}
+
+#[test]
+fn failed_app_server_command_keeps_output_and_exit_code() {
+    let mut t = AppServerTracker::new(Some("t-1".into()));
+    t.begin_turn(None);
+    let evs = note(
+        &mut t,
+        "item/completed",
+        serde_json::json!({"item": {
+            "id": "i9", "type": "commandExecution", "status": "failed",
+            "aggregatedOutput": "no match\n", "exitCode": 1,
+        }}),
+    );
+    assert!(
+        matches!(&evs[..], [AgentEvent::ToolResult { output, status: ToolCallStatus::Error, .. }]
+        if output == "no match\n\n\nexit_code: 1")
+    );
 }
 
 #[test]
@@ -563,7 +581,7 @@ fn declined_command_maps_to_error_status() {
     );
     assert!(matches!(
         &evs[..],
-        [AgentEvent::ToolResult { status, .. }] if status == "error"
+        [AgentEvent::ToolResult { status: ToolCallStatus::Error, output, .. }] if output == "Permission refused"
     ));
 }
 
@@ -609,7 +627,7 @@ fn approval_gated_command_started_waits_until_acceptance() {
     assert!(matches!(
         &evs[..],
         [AgentEvent::ToolResult { id, status, output, .. }]
-            if id == "i7" && status == "success" && output == "ok\n"
+            if id == "i7" && status == &ToolCallStatus::Success && output == "ok\n"
     ));
 }
 
@@ -694,7 +712,7 @@ fn turn_completed_closes_open_tools_then_emits_result() {
         [
             AgentEvent::ToolResult { id, status, .. },
             AgentEvent::Result { error: None, .. },
-        ] if id == "i5" && status == "error"
+        ] if id == "i5" && status == &ToolCallStatus::Error
     ));
     assert!(t.turn_terminal_seen);
 }
@@ -1247,7 +1265,7 @@ fn a_sub_agents_turn_completed_leaves_the_session_turn_running() {
     );
     assert!(matches!(
         &evs[..],
-        [AgentEvent::ToolResult { status, .. }] if status == "success"
+        [AgentEvent::ToolResult { status, .. }] if status == &ToolCallStatus::Success
     ));
 }
 

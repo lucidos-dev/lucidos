@@ -1235,6 +1235,7 @@ mark.search-match {
 
 :root {
     --coding-agent-pill-height: 1.375rem;
+    --coding-agent-pill-icon: 0.8125rem;
 }
 
 .coding-agent-pill {
@@ -1254,14 +1255,26 @@ mark.search-match {
 }
 
 .coding-agent-pill svg {
-    width: 0.8125rem;
-    height: 0.8125rem;
+    width: var(--coding-agent-pill-icon);
+    height: var(--coding-agent-pill-icon);
     display: block;
     flex-shrink: 0;
 }
 
 .coding-agent-pill .claude-icon {
     color: var(--claude-mark);
+}
+
+@container thread-title-bar (max-width: 30rem) {
+    .coding-agent-pill.thread-harness-badge .coding-agent-pill-label {
+        display: none;
+    }
+}
+
+@media (--phone-layout) {
+    .coding-agent-pill.thread-harness-badge .coding-agent-pill-label {
+        display: none;
+    }
 }
 
 button.coding-agent-pill {

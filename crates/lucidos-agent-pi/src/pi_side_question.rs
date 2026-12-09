@@ -17,7 +17,7 @@ use crate::engine::side_question_policy::{
     kept_reaching_for_tools, side_question_timeout_message, SIDE_QUESTION_INSTRUCTIONS,
     SIDE_QUESTION_MAX_TURNS,
 };
-use crate::engine::types::ChatImage;
+use crate::engine::types::{ChatImage, ChatImageExt as _};
 use crate::llm::model_registry::ModelRegistry;
 use crate::llm::ProviderKind;
 use crate::managed;

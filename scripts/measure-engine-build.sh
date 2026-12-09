@@ -154,7 +154,7 @@ if [ -z "$PACKAGES" ]; then
         if [ -f crates/crate-tiers.tsv ]; then
             PACKAGES="$(awk '$3 == "engine" || $3 == "leaf" {print $1}' crates/crate-tiers.tsv)" || exit 1
         else
-            PACKAGES="lucidos-core lucidos-engine lucidos-agents-api lucidos-engine-bin"
+            PACKAGES="lucidos-core lucidos-engine lucidos-api lucidos-engine-bin"
         fi
     else
         PACKAGES="lucidos-engine"
@@ -193,13 +193,19 @@ fi
 
 probe_file() {
     local tail="$1"
-    local paths
+    local paths preferred=""
     paths="$(git ls-files "crates/lucidos-*/$tail")" || return
+    case "$tail" in
+        src/engine/thread_events/mod.rs) preferred="crates/lucidos-events/$tail" ;;
+        src/engine/event_bus/mod.rs) preferred="crates/lucidos-core/$tail" ;;
+        src/llm/mod.rs) preferred="crates/lucidos-llm/$tail" ;;
+        src/runtime/mod.rs) preferred="crates/lucidos-runtime/$tail" ;;
+    esac
+    if [ -n "$preferred" ] && printf '%s\n' "$paths" | grep -qx "$preferred"; then
+        printf '%s\n' "$preferred"
+        return
+    fi
     if [ "$tail" = "src/runtime/mod.rs" ]; then
-        if printf '%s\n' "$paths" | grep -qx 'crates/lucidos-runtime/src/runtime/mod.rs'; then
-            printf 'crates/lucidos-runtime/src/runtime/mod.rs\n'
-            return
-        fi
         # The API crate also carries a test-only runtime shim.
         printf '%s\n' "$paths" | while IFS= read -r candidate; do
             if [ -f "$candidate" ] && ! grep -q '^#!\[cfg(test)\]' "$candidate"; then
@@ -501,7 +507,8 @@ if { [ -n "$ONLY" ] && {
         fi
         if [ "$PROBE_SET" != stack ] && [ -n "$ONLY" ] && selected local_release_chat; then
             chat_file="$(git ls-files 'crates/lucidos-engine/src/engine/chat/mod.rs' \
-                'crates/lucidos-agents-api/src/engine/chat/mod.rs')" || exit 1
+                'crates/lucidos-chat/src/engine/chat/mod.rs' \
+                'crates/lucidos-api/src/engine/chat/mod.rs')" || exit 1
             [ -f "$chat_file" ] || { echo "expected one tracked chat module" >&2; exit 2; }
             printf '\n// Benchmark: change the chat module.\n' >> "$chat_file"
             local_release local_release_chat
@@ -509,7 +516,7 @@ if { [ -n "$ONLY" ] && {
             git restore -- "$chat_file" || exit 1
         fi
         if selected local_release_comment; then
-            test_file=crates/lucidos-engine/src/engine/change_ops_tests.rs
+            test_file=crates/lucidos-landing/src/engine/change_ops_tests.rs
             printf '\n// Benchmark: change a test-only comment.\n' >> "$test_file"
             local_release local_release_comment
             check_build_id local_release_comment "$commit" dirty || exit 1

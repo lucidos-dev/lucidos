@@ -6,9 +6,9 @@ import { makeThreadState } from './thread-events-helpers';
 const OPENED = 'evt-review-opened';
 const at = (s: number) => `2026-06-01T00:00:${String(s).padStart(2, '0')}Z`;
 
-interface CardKind { action?: string; prepared?: string }
+interface CardKind { action?: string; prepared?: string; wakesThread?: boolean }
 
-function card(id: string, { action = 'run-batch', prepared }: CardKind): ThreadEvent {
+function card(id: string, { action = 'run-batch', prepared, wakesThread }: CardKind): ThreadEvent {
   return {
     type: 'UserQuestionAsked',
     tool_use_id: id,
@@ -16,7 +16,7 @@ function card(id: string, { action = 'run-batch', prepared }: CardKind): ThreadE
     question: `Choose grants for ${id}`,
     options: [{ id: 'Bash(curl:*)', label: 'curl' }],
     multi_select: true,
-    permission_request: { action, choices: {}, ...(prepared ? { prepared } : {}) },
+    permission_request: { action, choices: {}, ...(prepared ? { prepared } : {}), wakes_thread: wakesThread },
     request_event_id: OPENED,
     channel: 'chat',
     created: at(1),
@@ -33,7 +33,7 @@ function reviewThread(kind: CardKind) {
       type: 'UserQuestionAnswered',
       tool_use_id: 'first',
       answer: { kind: 'MultiSelected', option_ids: ['Bash(curl:*)'] },
-      quiet: true,
+      quiet: !kind.wakesThread,
       channel: 'chat',
       created: at(9),
     } as unknown as ThreadEvent],
@@ -57,6 +57,10 @@ describe('answering an engine card', () => {
       { card: 'first', status: 'done' },
       { card: 'second', status: 'awaiting-answer' },
     ]);
+  });
+
+  it('treats an opt-in engine card as the start of a turn', () => {
+    expect(rows({ wakesThread: true }).slice(-1)[0]).toEqual({ card: 'first', status: 'pending' });
   });
 
   it('still resumes the turn for a card an agent prepared', () => {

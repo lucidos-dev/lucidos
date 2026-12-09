@@ -44,7 +44,7 @@ Undo restores a deleted credential's metadata with an empty value, for someone t
 The engine runs the PresenceCheck protocol (§3) to find out. Each page acts on the check first and then reports its outcome. After Step A, the engine has a boolean `push_allowed` and zero or more `PresencePong` records.
 
 - `push_allowed = true` if and only if NO pong reported `shown`, `auto_read` or `silenced` within the deadline.
-- The engine skips the protocol and sets `push_allowed = true` directly only when **nobody is reachable**. That means zero open SSE connections (`GET /api/v1/events`) AND zero `device_presence` candidate rows fresher than `PRESENCE_STALE_AFTER` (120s, `crates/lucidos-core/src/core/device_presence.rs`).
+- The engine skips the protocol and sets `push_allowed = true` directly only when **nobody is reachable**. That means zero open SSE connections (`GET /api/v1/events`) AND zero `device_presence` candidate rows fresher than `PRESENCE_STALE_AFTER` (120s, `crates/lucidos-store/src/core/device_presence.rs`).
 - The live SSE-connection count is the primary gate, and the heartbeat candidates are a secondary signal (see §3 "Trigger").
 
 **Step B: per device, in this exact order. First match wins:**

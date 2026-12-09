@@ -27,3 +27,24 @@ pub fn summary_entry_kinds() -> [&'static str; 9] {
 pub fn title_match_fixture() -> String {
     crate::engine::title_match::codegen::render_fixture()
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceResidentSectionSpec {
+    pub id: &'static str,
+    pub title: &'static str,
+}
+
+pub const VOICE_RESIDENT_SECTIONS: &[VoiceResidentSectionSpec] = &[
+    VoiceResidentSectionSpec {
+        id: "who-and-where",
+        title: "Who you are talking to, and when",
+    },
+    VoiceResidentSectionSpec {
+        id: "this-thread",
+        title: "This conversation",
+    },
+    VoiceResidentSectionSpec {
+        id: "workspace-shape",
+        title: "What this workspace has",
+    },
+];

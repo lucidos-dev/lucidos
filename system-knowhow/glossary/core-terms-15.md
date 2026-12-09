@@ -19,9 +19,9 @@ The surface for users running coding-agent workflows: Claude Code, Codex and Pi,
 ### Apply
 The user-clicked action that merges a *coding-agent thread*'s worktree branch into `main`. **Always non-disruptive**: it never restarts the engine on click. The button reads **Apply** for a change that needs no restart. It reads **Apply\*** when the change is engine-affecting, a compact asterisk marker the tooltip explains.
 
-**Asking the agent to apply asks the same question the button does.** A *thread* that has not settled is refused either way (ADR 0233). For a *settling* thread the agent is pointed at a *standing apply*. For one parked on a question or a failed turn, the agent comes back to you.
+**Asking the agent to apply asks the same question the button does.** A *thread* that has not settled is refused either way (ADR 0233). For a *settling thread* or one parked on a question, the refusal points the agent to a *standing apply*. The instruction waits through the pause; it does not answer the question or continue a failed turn.
 
-There is no "Apply & Restart" label: even for an **Apply\***, the restart is the separate *Switch to new version*, never Apply itself. A merged *change* touching engine-affecting source also starts a background engine rebuild (dev only). That surfaces later as *New version available / Switch to new version*. If the session didn't run *hardening* first, Apply runs it synchronously and the user waits. Source: `crates/lucidos-engine/src/engine/git_ops/restart_detection.rs` (`files_require_restart`).
+There is no "Apply & Restart" label: even for an **Apply\***, the restart is the separate *Switch to new version*, never Apply itself. A merged *change* touching engine-affecting source also starts a background engine rebuild (dev only). That surfaces later as *New version available / Switch to new version*. If the session didn't run *hardening* first, Apply runs it synchronously and the user waits. Source: `crates/lucidos-core/src/engine/git_ops/restart_detection.rs` (`files_require_restart`).
 
 ### Start failure
 A *coding-agent thread* whose agent process exited on its own before its session began, usually from an expired login or no network. Lucidos shows a red card headed "Claude Code could not start" ("Codex could not start" or "Pi could not start"). It quotes the CLI's own words and says why Lucidos did not retry.
@@ -153,14 +153,21 @@ While this gateway holds a *gateway pairing*, the lane uses *origin-first landin
 The workspace preference in **Settings → Coding Agents** that decides who
 lands Lucidos-source changes on a repository's `origin`. **Here** is the
 default. **Another host** queues changes for the *lander* through `origin`.
-Only a person changes it. `lucidos landing setting` reads it.
+Only a person changes it. `lucidos landing setting` reads it. A *machine-made
+workspace* always acts as **Another host** (ADR 0868). Settings shows the row
+only where a person made the workspace and it runs from a Lucidos source
+checkout.
 
 ### Lander
 
 The source workspace designated by **Here** in the *landing setting*.
 Choose one per repository. It lands its own changes and takes those queued
-by workspaces set to **Another host**. The Lucidos menu warns if another
-lander takes a queue entry or moves `main` while a batch is open.
+by workspaces set to **Another host**. A *machine-made workspace* is never a
+lander. On one host, only the first **Here** workspace to read `origin` takes
+the queue. It holds a lock in the repository's git directory while its engine
+runs. Any other reads "Another workspace on this host lands for this
+repository". The Lucidos menu warns if another lander takes a queue entry or
+moves `main` while a batch is open.
 
 ### Origin-first landing
 How the *landing lane* lands a handed-off change or lands while this gateway holds a *gateway pairing* in either direction (ADR 0589). A change has landed only once `origin/main` holds it. The lane fetches, builds on the newer of `main` and `origin/main`, and pushes before `main` moves. Sometimes `origin` cannot take the push, or the gateway cannot say whether it is paired. The lane's line then reads "Waiting for origin", and its changes stay queued.

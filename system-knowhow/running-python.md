@@ -10,7 +10,7 @@ How the chat agent runs Python in a workspace, and which mistakes silently burn 
 A failed command that names a protected path gets diagnostic-log guidance.
 Successful commands do not get that failure guidance.
 
-The shared background task outcome lives in `crates/lucidos-core/src/core/shell.rs`.
+The shared background task outcome lives in `crates/lucidos-content/src/core/shell.rs`.
 Its description is used by the tool result and the completion event.
 
 ## Parts

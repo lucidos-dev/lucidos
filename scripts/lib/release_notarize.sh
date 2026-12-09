@@ -404,3 +404,91 @@ release_notarize_valid_submission_id() {
         *)  return 1 ;;
     esac
 }
+
+# release_notarize_api_key_configured — true when any App Store Connect API key
+# variable is set. Once configured, API key mode is authoritative and never
+# silently falls back to the Apple ID triple.
+release_notarize_api_key_configured() {
+    [ -n "${APPLE_API_KEY_PATH:-}" ] \
+        || [ -n "${APPLE_API_KEY_ID:-}" ] \
+        || [ -n "${APPLE_API_ISSUER_ID:-}" ]
+}
+
+# release_notarize_api_key_path — print APPLE_API_KEY_PATH with leading ~/
+# expanded. Returns 1 when unset or empty.
+release_notarize_api_key_path() {
+    local p="${APPLE_API_KEY_PATH:-}"
+    [ -n "$p" ] || return 1
+    case "$p" in
+        "~"/*) p="$HOME/${p#"~"/}" ;;
+    esac
+    printf '%s' "$p"
+}
+
+# release_notarize_api_key_ready — App Store Connect API key credentials ready
+# for `xcrun notarytool` (-k APPLE_API_KEY_PATH -d APPLE_API_KEY_ID [-i APPLE_API_ISSUER_ID]).
+# Requires an absolute path (or ~/...) so the key still resolves after release.sh
+# changes directory into its release worktree.
+release_notarize_api_key_ready() {
+    local p
+    p="$(release_notarize_api_key_path)" || return 1
+    case "$p" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    [ -n "${APPLE_API_KEY_ID:-}" ] \
+        && [ -f "$p" ] \
+        && [ -r "$p" ] \
+        && [ -s "$p" ]
+}
+
+# release_notarize_apple_id_ready — Apple ID + app-specific password triple.
+release_notarize_apple_id_ready() {
+    [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]
+}
+
+# release_notarize_credentials_present — true when the selected notarization
+# credential path is complete. If any API key variable is set, API key mode is
+# selected and must be valid rather than silently falling back to Apple ID.
+release_notarize_credentials_present() {
+    if release_notarize_api_key_configured; then
+        release_notarize_api_key_ready
+        return $?
+    fi
+    release_notarize_apple_id_ready
+}
+
+# release_notarize_missing_credentials — print one missing or invalid
+# notarization credential per line and return 1 when not ready; silent and
+# return 0 when ready. Shared by release_signing.sh and build-dmg.sh so the two
+# gates cannot drift.
+release_notarize_missing_credentials() {
+    if release_notarize_credentials_present; then
+        return 0
+    fi
+    if release_notarize_api_key_configured; then
+        local p
+        if ! p="$(release_notarize_api_key_path)"; then
+            printf '%s\n' "APPLE_API_KEY_PATH (path to App Store Connect .p8 key)"
+        else
+            case "$p" in
+                /*)
+                    if [ ! -f "$p" ] || [ ! -r "$p" ] || [ ! -s "$p" ]; then
+                        printf '%s\n' "APPLE_API_KEY_PATH (must be a readable, non-empty .p8 file: ${APPLE_API_KEY_PATH})"
+                    fi
+                    ;;
+                *)
+                    printf '%s\n' "APPLE_API_KEY_PATH (must be an absolute path or ~/...: ${APPLE_API_KEY_PATH})"
+                    ;;
+            esac
+        fi
+        if [ -z "${APPLE_API_KEY_ID:-}" ]; then
+            printf '%s\n' "APPLE_API_KEY_ID (App Store Connect API key ID)"
+        fi
+    else
+        [ -n "${APPLE_ID:-}" ]       || printf '%s\n' "APPLE_ID (Apple account email) or set APPLE_API_KEY_PATH + APPLE_API_KEY_ID"
+        [ -n "${APPLE_PASSWORD:-}" ] || printf '%s\n' "APPLE_PASSWORD (app-specific password) or set APPLE_API_KEY_PATH + APPLE_API_KEY_ID"
+        [ -n "${APPLE_TEAM_ID:-}" ]  || printf '%s\n' "APPLE_TEAM_ID or set APPLE_API_KEY_PATH + APPLE_API_KEY_ID"
+    fi
+    return 1
+}

@@ -60,8 +60,9 @@ its own copy in `artifacts/token-cost/pricing.json`, so the two drift.
 - **0653:** supersedes the coding-dip policy above. Both profiles now use
   nondecreasing operational effort estimates; raw inputs remain unchanged.
 - **0526:** the Lucidos Agent's rung control lists the chat ladder's rungs,
-  as a coding agent's does, and its ‹ › steps move along them. A rung with a choice
-  of backend then opens the preferred-provider step.
+  as a coding agent's does, and its ‹ › steps move along them. See the
+  [rung picker amendment in ADR 0247](0247-one-model-row-many-routes.md#lucidos-agent-rung-picker)
+  for when a rung opens the provider step.
 
 ## Rationale
 

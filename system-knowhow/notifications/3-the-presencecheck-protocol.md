@@ -7,10 +7,10 @@ One part of `system-knowhow/notifications`, which lists every part.
 
 ## §3: The PresenceCheck protocol
 
-**Trigger.** When `NotificationCreated` is emitted, the engine decides whether to run the PresenceCheck from two signals (`expected_pong_count` in `crates/lucidos-engine/src/scheduler/push.rs`):
+**Trigger.** When `NotificationCreated` is emitted, the engine decides whether to run the PresenceCheck from two signals (`expected_pong_count` in `crates/lucidos-scheduler/src/scheduler/push.rs`):
 
 1. **Live SSE-connection count** (`engine.sse_connections.count()`, the number of open `GET /api/v1/events` streams). This is the **primary, authoritative** gate: a connected page can pong however stale its heartbeat is. It increments when a page opens its EventSource and decrements when the stream drops, so it can't go stale.
-2. **`device_presence` candidates**: rows fresher than `PRESENCE_STALE_AFTER` (120s, `crates/lucidos-core/src/core/device_presence.rs`). A 30s heartbeat (`device-presence.ts:HEARTBEAT_INTERVAL_MS`) refreshes them, plus a forced refresh on `visibilitychange-while-visible`. This secondary signal covers a page that heartbeated recently but whose SSE connection just dropped (network blip).
+2. **`device_presence` candidates**: rows fresher than `PRESENCE_STALE_AFTER` (120s, `crates/lucidos-store/src/core/device_presence.rs`). A 30s heartbeat (`device-presence.ts:HEARTBEAT_INTERVAL_MS`) refreshes them, plus a forced refresh on `visibilitychange-while-visible`. This secondary signal covers a page that heartbeated recently but whose SSE connection just dropped (network blip).
 
 A `DeviceHidden` deletes the device's row and stamps `devices.last_seen_at` with the hide time. So the agent's Known devices list still reads a hidden device as seen at the hide, not at its last page load. The stamp plays no part in this gate. `navigate_ui` reads the same row to tell the agent whether its target device had Lucidos visible.
 
@@ -42,7 +42,7 @@ The engine runs the PresenceCheck when `max(sse_connections, candidate_count) > 
 }
 ```
 
-The deadline (`DEADLINE_MS` in `crates/lucidos-engine/src/scheduler/push.rs`) is sized for an iOS PWA reaching the engine over cellular or a Tailscale tunnel. Real traces show two RTT bands for the SSE-out plus pong-POST trip:
+The deadline (`DEADLINE_MS` in `crates/lucidos-scheduler/src/scheduler/push.rs`) is sized for an iOS PWA reaching the engine over cellular or a Tailscale tunnel. Real traces show two RTT bands for the SSE-out plus pong-POST trip:
 - Steady-state cellular or Tailscale relay: 400–800 ms.
 - The first packet after the phone radio resumes from idle pays the Tailscale (userspace WireGuard) path renegotiation: 1100–1800 ms.
 

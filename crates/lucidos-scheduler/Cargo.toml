@@ -1,0 +1,66 @@
+[package]
+name = "lucidos-scheduler"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = [
+    "lucidos-core/test-support",
+    "lucidos-store/test-support",
+    "lucidos-content/test-support",
+    "lucidos-snapshot/test-support",
+    "lucidos-llm/test-support",
+]
+e2e-test-hooks = [
+    "lucidos-core/e2e-test-hooks",
+    "lucidos-content/e2e-test-hooks",
+    "lucidos-snapshot/e2e-test-hooks",
+]
+
+[dependencies]
+age = "0.12"
+async-compression = { version = "0.4", features = ["tokio", "gzip"] }
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cron = "0.15"
+fs2 = "0.4"
+futures = "0.3"
+lucidos-agent-sandbox = { path = "../lucidos-agent-sandbox" }
+lucidos-capabilities = { path = "../lucidos-capabilities" }
+lucidos-content = { path = "../lucidos-content" }
+lucidos-core = { path = "../lucidos-core" }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-events = { path = "../lucidos-events" }
+lucidos-home = { path = "../lucidos-home" }
+lucidos-installs = { path = "../lucidos-installs" }
+lucidos-llm = { path = "../lucidos-llm" }
+lucidos-secret-store = { path = "../lucidos-secret-store" }
+lucidos-snapshot = { path = "../lucidos-snapshot" }
+lucidos-store = { path = "../lucidos-store" }
+lucidos-update-channel = { path = "../lucidos-update-channel" }
+p256 = { version = "0.13", features = ["ecdsa", "pem"] }
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+tar = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-cron-scheduler = { version = "0.15", features = ["signal"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.8"
+urlencoding = "2.1.3"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+web-push = "0.11"
+zstd = "0.13"
+
+[dev-dependencies]
+lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
+lucidos-llm = { path = "../lucidos-llm", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }

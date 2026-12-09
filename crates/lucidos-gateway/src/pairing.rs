@@ -204,6 +204,7 @@ pub struct PairingIntent {
     pub user_id: Option<String>,
     /// Gateway pairings only: the hop grants it starts with (ADRs 0656, 0811).
     pub grants: crate::gateway_protocol::HopGrants,
+    pub remote_starts: lucidos_gateway_stamp::remote_start::RemoteStartSetting,
     pub minter: Minter,
 }
 

@@ -47,6 +47,7 @@ export const EVENT_CLASSIFICATION: Readonly<Record<string, EventClass>> = {
   CodingAgentPromptSent: 'activity',
   CodingAgentInputRead: 'metadata',
   CodingAgentInputDiscarded: 'metadata',
+  ChildReportTakeOffered: 'metadata',
   ChildReportTaken: 'metadata',
   CodingAgentIdled: 'action_required',
   ContinuationRequested: 'start',
@@ -299,8 +300,7 @@ export function availableThreadActions(
       actions.push('archive');
     }
   }
-  const watching = hasLiveEventWaits && status !== 'waiting_for_user_answer' && status !== 'failed';
-  if (threadType === 'claude_code' && (status === 'running' || status === 'paused' || watching)) {
+  if (threadType === 'claude_code' && !actions.includes('apply') && (storedSection !== 'archived' || live || hasLiveEventWaits || status === 'paused' || status === 'failed')) {
     actions.push('apply_when_settled');
   }
   actions.push(isSaved ? 'unsave' : 'save');

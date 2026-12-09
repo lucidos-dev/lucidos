@@ -23,6 +23,11 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
 - `coding_agent_auto_answer`: whether Lucidos answers coding-agent command
   cards with the guard's checks and judge. Off by default, and independent of
   `command_guard`. Only it lets the judge answer a coding agent. Settings → Permissions → Coding agent permissions only.
+- `coding_agent_auto_update`: Default `false`. The owner sets it in Settings → Coding Agents → Binaries.
+  Scheduled checks can install newer versions of agents Lucidos already manages.
+  Custom paths, external installs, and skipped versions are ineligible.
+- `coding_agent_skipped_updates`: internal state for the last version the owner
+  skipped for each coding agent in this workspace. A newer version can appear in Updates.
 - `agents_unsandboxed`: Default `false`. The **Sandbox agents** toggle shows the inverse of this stored value.
   With the toggle on, every process an agent steers
   runs in an OS sandbox that hides Lucidos's private files. The sandbox also keeps each
@@ -180,9 +185,15 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
 - `backfill_trigger_id_from_events_done`,
   `backfill_trigger_id_v5_to_config_id_done`,
   `backfill_repo_names_from_changes_done`,
-  `backfill_cc_repo_id_to_deterministic_done`: engine bookkeeping, never shown
+  `backfill_cc_repo_id_to_deterministic_done`,
+  `image_migration_legacy_payloads_done`,
+  `backfill_image_described_done`,
+  `retire_legacy_reviews_done`: engine bookkeeping, never shown
   by `preferences(action="get")`. They are one-shot migration markers. `vapid_keys` is
   retired: the Web Push signing keypair is a sealed secret in its own table now.
+- `backfill_turn_state_cursor` and `backfill_turn_state_done` track the engine's
+  background fill of turn state. The engine uses history for boot recovery until
+  the fill completes. Both keys are internal and set only by the engine.
 - `provider_enabled_vertex`, `provider_enabled_anthropic`,
   `provider_enabled_openai`, `provider_enabled_openrouter`,
   `provider_enabled_xai`, `provider_enabled_local`,

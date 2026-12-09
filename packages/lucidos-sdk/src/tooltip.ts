@@ -57,12 +57,16 @@ function hasTooltipContent(el: HTMLElement): boolean {
   return el.hasAttribute('data-tooltip') || el.hasAttribute('data-tooltip-rows');
 }
 
+export function visibleElementText(target: Pick<HTMLElement, 'innerText' | 'textContent'>): string {
+  return typeof target.innerText === 'string' ? target.innerText : (target.textContent || '');
+}
+
 function shouldSuppress(target: HTMLElement): boolean {
   if (target.hasAttribute('aria-haspopup') && target.getAttribute('aria-expanded') === 'true') return true;
   if (target.hasAttribute('data-tooltip-rows')) return false;
   const text = target.getAttribute('data-tooltip');
   if (!text) return false;
-  const visible = target.textContent || '';
+  const visible = visibleElementText(target);
   const truncated = target.scrollWidth > target.clientWidth || target.scrollHeight > target.clientHeight;
   return isRedundantTooltip(visible, text, truncated);
 }

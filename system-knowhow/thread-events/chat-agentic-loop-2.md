@@ -25,6 +25,8 @@ Two checks apply. The in-memory `AgentSession::external_terminal_emitted` flag i
 
 The session payload enums use these wire values. `SessionContinuity` is tagged by `kind`.
 Its `fresh` variant carries a `FreshSessionReason` in `reason`.
+`workspace-relocated` means the gateway moved the workspace and could not carry over that Claude Code session.
+The Lucidos conversation and original Claude Code files remain intact.
 Its `handoff` variant carries a `HandoffOpening` in `opening` and the opening text in `message`.
 
 <!-- generated:begin SandboxMode -->
@@ -65,6 +67,7 @@ FreshSessionReason wire values:
 - `resume-failed`
 - `no-resumable-session`
 - `provider-blocked`
+- `workspace-relocated`
 <!-- generated:end -->
 
 <!-- generated:begin HandoffOpening -->

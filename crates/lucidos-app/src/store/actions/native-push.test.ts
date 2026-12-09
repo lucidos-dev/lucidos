@@ -142,8 +142,43 @@ describe('NativePushRequested → native desktop banner', () => {
         event_id: 'e-1',
         tap: { kind: 'modal' },
         workspace: 'myws',
+        restore_generation: null,
       },
     });
+  });
+
+  it('stamps restore_generation so a native banner tap round-trips to a matching generation', async () => {
+    const { observeSourceGeneration } = await import('../../utils/restoreSourceGeneration');
+    const restored = '11111111-1111-4111-8111-111111111111';
+    try {
+      for (const [observed, expected] of [
+        [null, 'none'],
+        [restored, restored],
+      ] as const) {
+        observeSourceGeneration(observed);
+        showNativeNotification.mockClear();
+        dispatchDeepLink.mockClear();
+
+        emit({ notification_id: `n-${expected}`, tap: { kind: 'modal' } });
+        await flush();
+
+        const sent = showNativeNotification.mock.calls[0]?.[0]?.deepLink;
+        expect(sent?.restore_generation).toBe(observed);
+
+        takePendingNativeTaps.mockResolvedValueOnce([sent!]);
+        await setupNativePushTapRouting();
+        await flush();
+
+        expect(dispatchDeepLink).toHaveBeenCalledWith(
+          expect.objectContaining({
+            notification: `n-${expected}`,
+            restoreGeneration: expected,
+          }),
+        );
+      }
+    } finally {
+      observeSourceGeneration(null);
+    }
   });
 
   it('no-ops when not running in Tauri (browser / PWA get the real web push)', async () => {

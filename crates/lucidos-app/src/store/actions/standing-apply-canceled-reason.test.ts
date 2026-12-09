@@ -9,7 +9,7 @@ import { STANDING_APPLY_CANCELED } from './chat-changes';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '../../../../..');
-const STANDING_APPLY_RS = 'crates/lucidos-engine/src/engine/standing_apply.rs';
+const STANDING_APPLY_RS = 'crates/lucidos-engine/src/engine/ports/landing.rs';
 
 describe('the canceled-drop reason', () => {
   it('is spelled the same in the engine and here', () => {

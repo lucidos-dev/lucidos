@@ -1,5 +1,5 @@
-import { effect } from '@preact/signals';
-import { focusedThreadId, setFocusedThread, showToast, threadsLoaded } from '../store';
+import { effect, untracked } from '@preact/signals';
+import { dismissToast, focusedThreadId, setFocusedThread, showToast, threadsLoaded } from '../store';
 import type { WithheldThread } from '../restoreGuard';
 import { whenWindowSeen } from '../windowPeers';
 import { windowId } from '../../utils/windowStorage';
@@ -47,20 +47,59 @@ export function releaseWithheldToLiveWindow(withheld: WithheldThread | null): ()
   });
 }
 
+export const RESTORE_OFFER_TOAST_KEY = 'restore-guard-offer';
+
+function landedAwayFromHome(focused: string | null, withheldId: string, homeId: string | null): boolean {
+  return focused === withheldId || (focused !== null && focused !== homeId);
+}
+
 export function offerWithheldThread(threadId: string | null): () => void {
   if (threadId === null) return () => {};
   let offered = false;
-  return effect(() => {
-    if (offered || !threadsLoaded.value) return;
-    offered = true;
-    if (focusedThreadId.peek() === threadId) return;
-    showToast(
-      `Lucidos closed while ${formatThreadLabel(threadId)} was open, so it started on Home.`,
-      'info',
-      {
-        title: 'Started on Home',
-        action: { label: 'Open thread', onClick: () => focusThreadOrBootstrap(threadId), deliberate: true },
-      },
-    );
+  let dismissed = false;
+  let lastFocused: string | null = null;
+  const stop = effect(() => {
+    if (dismissed) return;
+    if (!offered) {
+      if (!threadsLoaded.value) return;
+      offered = true;
+      lastFocused = focusedThreadId.value;
+      if (landedAwayFromHome(lastFocused, threadId, homeThreadId.peek())) {
+        dismissed = true;
+        return;
+      }
+      untracked(() => showToast(
+        `Lucidos closed while ${formatThreadLabel(threadId)} was open, so it started on Home.`,
+        'info',
+        {
+          key: RESTORE_OFFER_TOAST_KEY,
+          title: 'Started on Home',
+          action: {
+            label: 'Open thread',
+            onClick: () => {
+              dismissed = true;
+              dismissToast(RESTORE_OFFER_TOAST_KEY);
+              focusThreadOrBootstrap(threadId);
+            },
+            deliberate: true,
+          },
+        },
+      ));
+      return;
+    }
+    const focused = focusedThreadId.value;
+    if (focused === lastFocused) return;
+    lastFocused = focused;
+    if (focused === threadId || focused !== homeThreadId.peek()) {
+      dismissed = true;
+      untracked(() => dismissToast(RESTORE_OFFER_TOAST_KEY));
+    }
   });
+  return () => {
+    stop();
+    if (offered && !dismissed) {
+      dismissed = true;
+      dismissToast(RESTORE_OFFER_TOAST_KEY);
+    }
+  };
 }

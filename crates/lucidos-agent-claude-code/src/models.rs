@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use lucidos_core::engine::thread_events::AgentSignInTarget;
-use lucidos_core::llm::coding_agent_models::{
+use lucidos_engine::llm::coding_agent_models::{
     context_window_from_options, validate_effort_against, validate_model_against,
     validate_model_id_against, CcMenuOption, MenuOptionsFile,
 };
@@ -14,9 +14,7 @@ use lucidos_engine::runtime::agent_commands::model_and_effort_commands;
 use lucidos_engine::runtime::agent_sign_in::{
     mcp_login_suggestion, shell_quote, SignInReason, SignInSuggestion,
 };
-use lucidos_engine::runtime::{
-    detect_cli_binary, detect_cli_binary_with_version, AgentBinaryStatus,
-};
+use lucidos_engine::runtime::{detect_cli_binary, AgentBinaryStatus};
 
 const CC_MENU_OPTIONS_JSON: &str = include_str!("cc_menu_options.json");
 
@@ -261,10 +259,23 @@ impl CcSettingsScope<'_> {
     }
 }
 
-pub fn resolve_claude_binary(home: Option<&Path>, override_path: Option<&Path>) -> OsString {
-    if let Some(p) = override_path {
-        return p.as_os_str().to_os_string();
+pub fn resolve_claude_binary(
+    home: Option<&Path>,
+    override_path: Option<&Path>,
+) -> std::io::Result<OsString> {
+    if let Some(path) = override_path {
+        return Ok(path.as_os_str().to_os_string());
     }
+    Ok(crate::managed::SPEC
+        .installed_in(home)
+        .map_err(std::io::Error::other)?
+        .map_or_else(
+            || external_claude_binary(home),
+            |binary| binary.binary.into_os_string(),
+        ))
+}
+
+fn external_claude_binary(home: Option<&Path>) -> OsString {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(home) = home {
         candidates.push(home.join(".local/bin/claude"));
@@ -282,27 +293,17 @@ pub fn resolve_claude_binary(home: Option<&Path>, override_path: Option<&Path>) 
 
 pub fn detect_claude_binary(override_path: Option<&str>, pref_key: &str) -> AgentBinaryStatus {
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    if override_path.is_none() {
+        if let Some(status) = crate::managed::SPEC.detect_installed(home.as_deref()) {
+            return status;
+        }
+    }
     detect_cli_binary(
         "Claude Code (`claude`)",
-        resolve_claude_binary(home.as_deref(), None),
+        external_claude_binary(home.as_deref()),
         override_path,
         pref_key,
     )
-}
-
-pub async fn detect_claude_binary_with_version(
-    override_path: Option<&str>,
-    pref_key: &str,
-) -> AgentBinaryStatus {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    detect_cli_binary_with_version(
-        "claude-code",
-        "Claude Code (`claude`)",
-        resolve_claude_binary(home.as_deref(), None),
-        override_path,
-        pref_key,
-    )
-    .await
 }
 
 pub fn claude_sign_in_suggestion(
@@ -312,8 +313,8 @@ pub fn claude_sign_in_suggestion(
     binary_override: Option<&str>,
 ) -> Option<SignInSuggestion> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let binary = resolve_claude_binary(home.as_deref(), binary_override.map(Path::new));
-    match target {
+    let binary = resolve_claude_binary(home.as_deref(), binary_override.map(Path::new)).ok()?;
+    let mut suggestion = match target {
         AgentSignInTarget::McpServer { name } => mcp_login_suggestion(&binary, name, reason),
         AgentSignInTarget::ModelLogin if gateway => {
             let quoted = shell_quote(binary.to_str()?);
@@ -330,14 +331,22 @@ pub fn claude_sign_in_suggestion(
                 label: "Sign in to Claude Code".to_string(),
             })
         }
+    }?;
+    if crate::managed::is_managed(home.as_deref(), Path::new(&binary)) {
+        suggestion.command = format!(
+            "env {}=1 {}",
+            crate::managed::DISABLE_UPDATES_ENV,
+            suggestion.command
+        );
     }
+    Some(suggestion)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lucidos_core::llm::coding_agent_models::{effort_within_row_tiers, offered_row};
-    use lucidos_core::llm::intelligence_rungs::strip_version_pin;
+    use lucidos_engine::llm::coding_agent_models::{effort_within_row_tiers, offered_row};
+    use lucidos_engine::llm::intelligence_rungs::strip_version_pin;
     use lucidos_engine::runtime::agent_commands::model_and_effort_options;
 
     #[test]

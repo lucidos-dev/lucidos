@@ -118,11 +118,11 @@ export const KEEP_ALIVE_ENDING_EVENT_TYPES = ["UserQuestionAsked", "CodingAgentP
 /** `ThreadEvent::QUESTION_OVERTAKEN_EVENT_TYPES` in `engine/thread_events/event_impl.rs`. */
 export const QUESTION_OVERTAKEN_EVENT_TYPES = ["ResponseAborted", "ResponseCanceled", "ResponseFailed", "CodingAgentIdled", "CodingAgentTextStreamed", "CodingAgentToolCalled", "CodingAgentPromptSent", "TextStreamed", "ThoughtStreamed", "ToolCalled", "ToolResult"] as const;
 
-/** `Action::ENGINE_STEPS` in `../../lucidos-core/src/engine/thread_events/permission/action.rs`. */
+/** `Action::ENGINE_STEPS` in `../../lucidos-events/src/engine/thread_events/permission/action.rs`. */
 export const ENGINE_STEP_ACTIONS = ["harden","set-plan-marker","build-approved-plan","hand-off","read-waiting-reports"] as const;
 
-/** `FALLBACK_TITLE_MAX_CHARS` in `../../lucidos-core/src/core/store/threads/mod.rs`. */
-export const FALLBACK_TITLE_MAX_CHARS = 100;
+/** `FALLBACK_TITLE_MAX_CHARS` in `../../lucidos-store/src/core/store/threads/mod.rs`. */
+export const FALLBACK_TITLE_MAX_CHARS = 40;
 
 /** `ROOT_THREAD_ROLE_ALIASES` in `../../lucidos-core/src/core/event_subscription/mod.rs`. */
 export const ROOT_THREAD_ROLE_ALIASES = [["WorkItemDriverTaken","RootThreadDriverTaken"],["WorkItemDriverReleased","RootThreadDriverReleased"],["WorkItemGateEscalated","RootThreadGateEscalated"],["WorkItemWatched","RootThreadWatched"],["WorkItemUnwatched","RootThreadUnwatched"]] as const;

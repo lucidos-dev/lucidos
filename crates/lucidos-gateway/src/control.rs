@@ -20,6 +20,7 @@ use axum::routing::{delete, get, head, post, put};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 /// The routes the control hop shares with this gateway's own picker: restore
 /// and the workspace lifecycle (ADR 0811).
@@ -128,6 +129,10 @@ pub fn router() -> Router<GatewayState> {
         // The update relay (ADR 0338). The desktop client beats here, and a
         // session that cannot install asks it to.
         .route("/desktop-client/heartbeat", post(desktop_client_heartbeat))
+        .route(
+            "/desktop-client/restart-intent",
+            post(desktop_restart_intent),
+        )
         .route("/update-relay", post(request_update_relay))
         // An engine pushed to `origin`, so the remote gateways follow now.
         .route(
@@ -157,6 +162,7 @@ pub fn router() -> Router<GatewayState> {
         )
         .route("/workspaces/:id/rename", post(rename))
         .route("/workspaces/:id/restart", post(restart))
+        .route("/workspaces/:id/relocation", post(retry_relocation))
         .route("/workspaces/:id/autostart", post(set_autostart))
         // A booting engine reports its current phase here (best-effort) so the
         // boot splash can narrate the wait. Called by the engine during its own
@@ -187,13 +193,22 @@ fn cleanup_device(
     device: Option<Extension<auth::AuthenticatedDevice>>,
     headers: &HeaderMap,
 ) -> Result<auth::AuthenticatedDevice, ApiError> {
-    if device.is_none() || headers.contains_key(auth::HEADER_AGENT_ORIGIN_TOKEN) {
-        return Err(ApiError::forbidden("cleanup requires a paired device"));
-    }
-    device
-        .map(|Extension(device)| device)
-        .ok_or_else(|| ApiError::forbidden("cleanup requires a paired device"))
+    paired_owner_device(device, headers, "cleanup requires a paired device")
 }
+
+fn paired_owner_device(
+    device: Option<Extension<auth::AuthenticatedDevice>>,
+    headers: &HeaderMap,
+    why: &'static str,
+) -> Result<auth::AuthenticatedDevice, ApiError> {
+    match device {
+        Some(Extension(device)) if !headers.contains_key(auth::HEADER_AGENT_ORIGIN_TOKEN) => {
+            Ok(device)
+        }
+        _ => Err(ApiError::forbidden(why)),
+    }
+}
+
 async fn freeze_cleanup(
     State(state): State<GatewayState>,
     device: Option<Extension<auth::AuthenticatedDevice>>,
@@ -852,6 +867,26 @@ async fn desktop_client_heartbeat(
     Ok(Json(json!({ "request": request })))
 }
 
+#[derive(Deserialize)]
+struct DesktopRestartIntent {
+    devices: BTreeMap<String, String>,
+}
+
+/// Record a user-requested teardown before the desktop stops its service.
+async fn desktop_restart_intent(
+    State(state): State<GatewayState>,
+    local: Option<Extension<auth::AuthenticatedLocalProcess>>,
+    Json(intent): Json<DesktopRestartIntent>,
+) -> Result<Json<Value>, ApiError> {
+    if local.is_none() {
+        return Err(ApiError::forbidden(
+            "only the desktop app on this machine can announce a service restart",
+        ));
+    }
+    let announced = state.announce_restart_intent(&intent.devices).await;
+    Ok(Json(json!({ "announced": announced })))
+}
+
 /// POST /~/api/v1/control/update-relay: ask the desktop client to install the
 /// newest published release. 200 with the ticket, or 409 saying why not.
 ///
@@ -1251,11 +1286,27 @@ async fn restart(
     device: Option<Extension<auth::AuthenticatedDevice>>,
 ) -> Result<StatusCode, ApiError> {
     reject_invalid_id(&id)?;
+    let received_at_ms = chrono::Utc::now().timestamp_millis();
     state
         .restart_workspace(&id, requesting_device(device.as_deref(), None))
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let accepted_at_ms = chrono::Utc::now().timestamp_millis();
+    state.note_restart_accepted(&id, accepted_at_ms);
+    crate::log_legacy!(
+        "[Gateway] restart of '{id}' returning 202 (request {received_at_ms}, accepted {accepted_at_ms})"
+    );
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Run a stopped legacy workspace's move again, for the app's "Retry move".
+async fn retry_relocation(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    reject_invalid_id(&id)?;
+    state.retry_workspace_relocation(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Start a registered workspace that is not running. The window of a stopped
@@ -1296,13 +1347,8 @@ async fn stop(
     Ok(StatusCode::ACCEPTED)
 }
 
-/// Record the booting engine's current phase for the boot splash. Best-effort
-/// telemetry: an unknown phase string is accepted and ignored (a newer engine
-/// may report a phase this gateway doesn't render), and an unknown/healthy
-/// workspace is a harmless no-op (the splash only renders for a stopped slug;
-/// the next healthy probe clears the phase). 204 on success (400 only for a
-/// malformed id, which the engine never sends); either way the engine's
-/// fire-and-forget caller ignores the response, so a report can't fail the boot.
+/// Accept best-effort boot telemetry for an open boot window. An unrecognized
+/// phase or a report that arrives outside a boot window is a no-op.
 async fn set_boot_phase(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
@@ -1310,7 +1356,7 @@ async fn set_boot_phase(
 ) -> Result<StatusCode, ApiError> {
     reject_invalid_id(&id)?;
     if let Some(phase) = crate::boot_phase::BootPhase::from_wire(&body.phase) {
-        state.set_boot_phase(&id, phase);
+        state.update_boot_phase(&id, phase);
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1696,6 +1742,7 @@ mod authz_tests {
         ("GET", "/~/api/v1/control/slowness"),
         // The update relay (ADR 0338). A fake heartbeat would fake a client.
         ("POST", "/~/api/v1/control/desktop-client/heartbeat"),
+        ("POST", "/~/api/v1/control/desktop-client/restart-intent"),
         ("POST", "/~/api/v1/control/update-relay"),
     ];
 
@@ -2184,6 +2231,7 @@ mod authz_tests {
     }
 
     const HEARTBEAT: &str = "/~/api/v1/control/desktop-client/heartbeat";
+    const DESKTOP_RESTART: &str = "/~/api/v1/control/desktop-client/restart-intent";
     const REQUEST: &str = "/~/api/v1/control/update-relay";
 
     #[tokio::test]
@@ -2211,6 +2259,98 @@ mod authz_tests {
             state.update_relay().snapshot(std::time::Instant::now())["client"]["version"],
             "1.0.0"
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_local_process_can_announce_desktop_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, cookie) = state_with_phone(dir.path());
+        let payload = json!({ "devices": {} });
+        let local = [(auth::HEADER_LOCAL_TOKEN, "test-local-token")];
+
+        for (headers, expected) in [
+            (&[][..], StatusCode::UNAUTHORIZED),
+            (&[("cookie", cookie.as_str())][..], StatusCode::FORBIDDEN),
+            (&local[..], StatusCode::OK),
+        ] {
+            let (status, body) =
+                relay_call(&state, DESKTOP_RESTART, headers, payload.clone()).await;
+            assert_eq!(status, expected);
+            if status == StatusCode::OK {
+                assert_eq!(body, json!({ "announced": 0 }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_restart_delivers_only_resolvable_stamped_device_claims() {
+        use crate::engine_hop::test_engine;
+        use lucidos_gateway_stamp::{Claim, StampKey, HEADER_GATEWAY_STAMP};
+
+        let dir = test_engine::scratch();
+        let (state, _) = state_with_phone(dir.path());
+        let mut verifiers = Vec::new();
+        for (slug, expected_device) in [("dev", "desktop-local"), ("other", "device-1")] {
+            let workspace = dir.path().join(slug);
+            std::fs::create_dir(&workspace).unwrap();
+            state
+                .install_notification_stack_named_for_test(slug, &workspace)
+                .await;
+            state.set_stamp_key_for_test(slug, StampKey::generate().unwrap());
+            let key = state.stamp_key(slug).unwrap();
+            let listener = test_engine::bind_for_workspace(&workspace);
+            let app = Router::new().route(
+                "/api/v1/internal/restart-intent",
+                post(move |headers: HeaderMap| async move {
+                    let device = headers[crate::stack::HEADER_DEVICE_ID].to_str().unwrap();
+                    let stamp = headers[HEADER_GATEWAY_STAMP].to_str().unwrap();
+                    assert_eq!(device, expected_device);
+                    assert!(key.verify_now(
+                        stamp,
+                        Claim::Device {
+                            workspace_id: slug,
+                            device_id: device
+                        }
+                    ));
+                    StatusCode::NO_CONTENT
+                }),
+            );
+            verifiers.push(tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        hyper_util::rt::TokioIo::new(stream),
+                        hyper_util::service::TowerToHyperService::new(app),
+                    )
+                    .await;
+            }));
+        }
+
+        let local = [(auth::HEADER_LOCAL_TOKEN, "test-local-token")];
+        for (devices, expected) in [
+            (json!({}), 0),
+            (
+                json!({"dev": "  ", "other": "unsafe\r\nid", "unused": "unregistered"}),
+                0,
+            ),
+            (
+                json!({"dev": " desktop-local ", "other": "unsafe\r\nid", "unused": "device-1"}),
+                2,
+            ),
+        ] {
+            let (status, body) = relay_call(
+                &state,
+                DESKTOP_RESTART,
+                &local,
+                json!({ "devices": devices }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, json!({ "announced": expected }));
+        }
+        for task in verifiers {
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]

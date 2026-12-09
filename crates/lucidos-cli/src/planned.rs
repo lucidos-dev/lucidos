@@ -485,7 +485,7 @@ fn marker_refusal(body: &str) -> Option<String> {
     Some(body.get("error")?.as_str()?.to_string())
 }
 
-#[path = "../../lucidos-core/src/core/plan_status.rs"]
+#[path = "../../lucidos-events/src/core/plan_status.rs"]
 mod plan_status;
 use plan_status::{approved_plan_text, APPROVED_STATUS};
 

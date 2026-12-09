@@ -25,8 +25,8 @@ Split the codebase into 8 non-overlapping chunks. Launch ALL 8 agents **in a sin
 |-------|-------------|
 | core | `crates/lucidos-core/src/core/` |
 | engine | `crates/lucidos-engine/src/engine/` |
-| api | `crates/lucidos-agents-api/src/api/` + top-level `crates/lucidos-engine/src/*.rs` |
-| llm-infra | `crates/lucidos-core/src/llm/`, `crates/lucidos-engine/src/mcp/`, `crates/lucidos-engine/src/memory/`, `crates/lucidos-engine/src/runtime/`, `crates/lucidos-engine/src/scheduler/`, `crates/lucidos-engine/src/triggers/` |
+| api | `crates/lucidos-api/src/api/` + top-level `crates/lucidos-engine/src/*.rs` |
+| llm-infra | `crates/lucidos-llm/src/llm/`, `crates/lucidos-engine/src/mcp/`, `crates/lucidos-engine/src/memory/`, `crates/lucidos-engine/src/runtime/`, `crates/lucidos-engine/src/scheduler/`, `crates/lucidos-engine/src/triggers/` |
 
 ### Frontend (TypeScript/CSS) — include the frontend checklist
 

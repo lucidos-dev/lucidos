@@ -210,16 +210,16 @@ fn tool_definitions(tools: ToolSet) -> Vec<Value> {
                                             "description": "True for an option that \
                                                 needs nothing more from you, such as \
                                                 \"Leave it as is\" or \"Not now\". \
-                                                Picking it ends your turn. Never for \
-                                                an option that promises work, and \
-                                                never on every option."
+                                                Picking it ends your turn and requires \
+                                                quiet_reply. Never for an option that \
+                                                promises work, and never on every option."
                                         },
                                         "quiet_reply": {
                                             "type": "string",
-                                            "description": "Optional, quiet options \
-                                                only: the fixed answer the thread \
-                                                shows when this is picked, written \
-                                                as your own reply."
+                                            "description": "Required when quiet is \
+                                                true (and only then): the fixed answer \
+                                                the thread shows when this is picked, \
+                                                written as your own reply."
                                         }
                                     },
                                     "required": ["label"]

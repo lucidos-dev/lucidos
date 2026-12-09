@@ -1,12 +1,12 @@
 ---
 paths:
-  - "crates/lucidos-core/migrations/**"
+  - "crates/lucidos-store/migrations/**"
   - "**/*.sql"
 ---
 
 # Database Schema Reference
 
-Lucidos uses **event sourcing**: the `events` table is the central source of truth. Projections such as `thread_summaries` are maintained in-tx by the EventBus. `crates/lucidos-core/migrations/` is the schema authority, and `SystemEvent` (`crates/lucidos-core/src/engine/event_bus_system_event.rs`) is the event catalog. Per-table and per-event notes live in [`docs/database-schema-notes.md`](../../docs/database-schema-notes.md) and [`docs/system-events.md`](../../docs/system-events.md).
+Lucidos uses **event sourcing**: the `events` table is the central source of truth. Projections such as `thread_summaries` are maintained in-tx by the EventBus. `crates/lucidos-store/migrations/` is the schema authority, and `SystemEvent` (`crates/lucidos-events/src/engine/event_bus_system_event.rs`) is the event catalog. Per-table and per-event notes live in [`docs/database-schema-notes.md`](../../docs/database-schema-notes.md) and [`docs/system-events.md`](../../docs/system-events.md).
 
 ## Conventions
 

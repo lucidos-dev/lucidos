@@ -11,10 +11,10 @@ If an intent ID shows in the prompt but not under `apps/<app>/intents/`, **check
 
 ## Three sources
 
-The agent prompt in `crates/lucidos-agents-api/src/engine/chat/process/system_prompt.rs`
+The agent prompt in `crates/lucidos-chat/src/engine/chat/process/system_prompt.rs`
 advertises the intent IDs loaded by the engine.
 
-`IntentStore::load_all` in `crates/lucidos-core/src/core/intents.rs` walks:
+`IntentStore::load_all` in `crates/lucidos-content/src/core/intents.rs` walks:
 
 | Source | ID format | Notes |
 |---|---|---|

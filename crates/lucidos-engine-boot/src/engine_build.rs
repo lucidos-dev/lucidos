@@ -1,6 +1,7 @@
 use lucidos_engine::engine::engine_version::{
     classify_build_failure, published_engine_exe, published_launch_dir, unrecognized_build_failure,
-    BuildFailure, BuildFailureKind, EngineBuildOutcome, EngineBuildRunner, ENGINE_BUILD_LOG_PATH,
+    BuildFailure, BuildFailureKind, EngineBuildOutcome, EngineBuildRun, EngineBuildRunner,
+    ENGINE_BUILD_LOG_PATH,
 };
 use lucidos_engine::runtime::spawn_env::BUILD_SLOT_CLASS_ENV;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,7 +17,7 @@ impl EngineBuildRunner for CheckoutEngineBuildRunner {
         previous_failure: Option<&str>,
         published_group: &AtomicU32,
         fresh: bool,
-    ) -> EngineBuildOutcome {
+    ) -> EngineBuildRun {
         run_engine_build(workspace, previous_failure, published_group, fresh).await
     }
 
@@ -233,7 +234,7 @@ async fn run_engine_build(
     previous_failure: Option<&str>,
     published_group: &AtomicU32,
     fresh: bool,
-) -> EngineBuildOutcome {
+) -> EngineBuildRun {
     // Elect a single builder across co-located engines. With no resolvable
     // checkout there is no shared `target/` to coordinate on, so proceed
     // uncoordinated rather than never building. Only a genuinely held lock
@@ -248,7 +249,10 @@ async fn run_engine_build(
                      advances the shared binary for us too)",
                     BUILD_LOCK_WAIT.as_secs()
                 );
-                return EngineBuildOutcome::SkippedLocked;
+                return EngineBuildRun {
+                    outcome: EngineBuildOutcome::SkippedLocked,
+                    started_at: None,
+                };
             }
         },
         None => None,
@@ -257,21 +261,36 @@ async fn run_engine_build(
         Ok(s) => s,
         Err(e) => {
             lucidos_engine::log_legacy!("[Rebuild] cannot locate web-dev.sh: {e}");
-            return EngineBuildOutcome::Failed(BuildFailure::plain(format!(
-                "cannot locate web-dev.sh: {e}"
-            )));
+            return EngineBuildRun {
+                outcome: EngineBuildOutcome::Failed(BuildFailure::plain(format!(
+                    "cannot locate web-dev.sh: {e}"
+                ))),
+                started_at: None,
+            };
         }
     };
     let publish_to = match published_engine_exe().as_deref().and_then(published_launch_dir) {
         Some(path) => path,
-        _ => return EngineBuildOutcome::Failed(BuildFailure::delivery(
-            BuildFailureKind::UnsupportedLaunch,
-            "Launch the engine from the checkout's published .launch/<profile>/<variant>/ path to enable background builds.",
-        )),
+        _ => return EngineBuildRun {
+            outcome: EngineBuildOutcome::Failed(BuildFailure::delivery(
+                BuildFailureKind::UnsupportedLaunch,
+                "Launch the engine from the checkout's published .launch/<profile>/<variant>/ path to enable background builds.",
+            )),
+            started_at: None,
+        },
     };
     let cmd = engine_build_command(&script, workspace, &publish_to, fresh);
     let log_path = workspace.join(ENGINE_BUILD_LOG_PATH);
-    match run_capturing_output(cmd, &log_path, BUILD_OUTPUT_DRAIN_GRACE, published_group).await {
+    let mut started_at = None;
+    let outcome = match run_capturing_output(
+        cmd,
+        &log_path,
+        BUILD_OUTPUT_DRAIN_GRACE,
+        published_group,
+        &mut started_at,
+    )
+    .await
+    {
         Ok((status, _)) if status.success() => EngineBuildOutcome::Succeeded,
         Ok((status, output)) => {
             lucidos_engine::log_legacy!("[Rebuild] engine build exited {status}");
@@ -286,6 +305,10 @@ async fn run_engine_build(
             lucidos_engine::log_legacy!("[Rebuild] {e}");
             EngineBuildOutcome::Failed(BuildFailure::plain(e))
         }
+    };
+    EngineBuildRun {
+        outcome,
+        started_at,
     }
 }
 
@@ -338,6 +361,7 @@ async fn run_capturing_output(
     log_path: &std::path::Path,
     drain_grace: Duration,
     published_group: &AtomicU32,
+    started_at: &mut Option<Instant>,
 ) -> Result<(std::process::ExitStatus, BuildOutput), String> {
     use tokio::io::AsyncReadExt;
     let capture_failed = |e: std::io::Error| format!("could not capture the build output: {e}");
@@ -347,9 +371,11 @@ async fn run_capturing_output(
     cmd.stdout(stdout).stderr(stderr);
     // `spawn` + `wait` rather than `status`, so the pid is in hand for the
     // group-kill guard before the wait can be cancelled.
+    let start = Instant::now();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start the build: {e}"))?;
+    *started_at = Some(start);
     // Our copies of the write end must go, or end-of-file never arrives.
     drop(cmd);
     let mut group_guard = BuildProcessGroupGuard::arm(child.id(), published_group);

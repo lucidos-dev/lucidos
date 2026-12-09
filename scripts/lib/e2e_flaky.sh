@@ -21,7 +21,7 @@ E2E_FLAKY_END_MARK="── end flaky ──"
 # those failures are never rerun.
 e2e_failed_engine_tests() {
     awk '
-        /^ *Running unittests / {
+        /^ *Running (unittests |tests\/)/ {
             if (running) invalid = 1
             running = 1
             next

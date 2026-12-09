@@ -88,6 +88,7 @@
 }
 
 
+.inline-step.empty .step-icon,
 .inline-step.unfinished .step-icon {
     color: var(--text-muted);
 }
@@ -107,6 +108,7 @@
     }
 }
 
+.inline-step.partial .step-icon,
 .inline-step.blocked .step-icon,
 .inline-step.blocked .step-fold {
     color: var(--accent-notable);
@@ -495,14 +497,13 @@
     color: var(--accent-red);
 }
 
-.step-detail-icon.pending {
-    color: var(--text-muted);
-}
-
+.step-detail-icon.pending,
+.step-detail-icon.empty,
 .step-detail-icon.unfinished {
     color: var(--text-muted);
 }
 
+.step-detail-icon.partial,
 .step-detail-icon.blocked {
     color: var(--accent-notable);
 }

@@ -92,20 +92,49 @@ impl Policy {
             || self.path_is_hidden(&target)
     }
 
+    pub(crate) fn path_is_read_only(&self, path: &Path) -> bool {
+        let read_only_depth = self
+            .read_only
+            .iter()
+            .filter(|root| beneath(path, root))
+            .map(|root| root.components().count())
+            .max();
+        if let Some(ro_depth) = read_only_depth {
+            let writable_depth = self
+                .writable_within_read_only
+                .iter()
+                .filter(|root| beneath(path, root))
+                .map(|root| root.components().count())
+                .max();
+            if writable_depth.is_none_or(|d| d < ro_depth) {
+                return true;
+            }
+        }
+        self.write_scope
+            .as_deref()
+            .is_some_and(|roots| !roots.iter().any(|root| beneath(path, root)))
+    }
+
+    pub fn forbids_write(&self, path: &Path) -> bool {
+        self.resolved().forbids_write_resolved(path)
+    }
+
+    pub fn forbids_write_resolved(&self, path: &Path) -> bool {
+        if self.hides_resolved(path) {
+            return true;
+        }
+        let target = resolve_deepest(path);
+        self.path_is_read_only(&target)
+    }
+
     pub fn for_topology(
         data_dirs: &[PathBuf],
         workspaces: &[PathBuf],
         writable: &[&str],
     ) -> Policy {
         let mut policy = Policy::default();
-        let mut workspaces = workspaces.to_vec();
         for data in data_dirs {
             push_unique(&mut policy.hidden, data.clone());
-            let open = data.join("workspaces");
-            if let Ok(entries) = std::fs::read_dir(&open) {
-                workspaces.extend(entries.flatten().map(|entry| entry.path()));
-            }
-            push_unique(&mut policy.open_within_hidden, open);
         }
         for ws in workspaces {
             push_unique(&mut policy.read_only, ws.join(".lucidos"));
@@ -342,6 +371,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn forbids_write_enforces_read_only_writable_subpaths_symlinks_and_scope() {
+        let scratch = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(scratch.path()).unwrap();
+        let ws = top.join("ws");
+        std::fs::create_dir_all(ws.join(".lucidos/worktrees/wt")).unwrap();
+        std::fs::write(ws.join(".lucidos/grants.json"), "{}").unwrap();
+        std::fs::write(ws.join("README.md"), "ok").unwrap();
+        std::os::unix::fs::symlink(
+            ws.join(".lucidos/grants.json"),
+            ws.join(".lucidos/worktrees/wt/grant-link"),
+        )
+        .unwrap();
+
+        let policy = Policy::for_topology(
+            &[top.join("gw")],
+            std::slice::from_ref(&ws),
+            &[".lucidos/worktrees"],
+        );
+        assert!(policy.forbids_write(&ws.join(".lucidos/grants.json")));
+        assert!(policy.forbids_write(&ws.join(".lucidos/worktrees/wt/grant-link")));
+        assert!(policy.forbids_write(&top.join("gw/config.json")));
+        assert!(!policy.forbids_write(&ws.join("README.md")));
+        assert!(!policy.forbids_write(&ws.join(".lucidos/worktrees/wt/file.rs")));
+
+        let mut scoped = policy.clone();
+        scoped.write_scope = Some(vec![ws.join(".lucidos/worktrees")]);
+        assert!(scoped.forbids_write(&ws.join("README.md")));
+        assert!(!scoped.forbids_write(&ws.join(".lucidos/worktrees/wt/file.rs")));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn resolved_keeps_both_the_given_and_the_real_spelling() {
         let scratch = tempfile::tempdir().unwrap();
         let top = std::fs::canonicalize(scratch.path()).unwrap();
@@ -369,7 +430,8 @@ mod tests {
         assert!(confined.read_only.contains(&PathBuf::from("/")));
         assert!(confined
             .read_only
-            .contains(&PathBuf::from("/h/.lucidos/gateway/workspaces")));
+            .iter()
+            .all(|path| !path.starts_with("/h/.lucidos/gateway")));
         assert!(confined
             .writable_within_read_only
             .contains(&PathBuf::from("/w/.lucidos/worktrees/t1")));

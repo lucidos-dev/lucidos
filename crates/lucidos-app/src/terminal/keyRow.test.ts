@@ -16,6 +16,13 @@ describe('the phone key row', () => {
     expect(bytesOf(PASTE_KEY_ID)).toBeUndefined();
   });
 
+  it('places Paste early on the left, before the arrow keys', () => {
+    const pasteIndex = KEY_ROW.findIndex((key) => key.id === PASTE_KEY_ID);
+    const leftArrowIndex = KEY_ROW.findIndex((key) => key.id === 'left');
+    expect(pasteIndex).toBeGreaterThanOrEqual(0);
+    expect(pasteIndex).toBeLessThan(leftArrowIndex);
+  });
+
   it('labels every key for a screen reader', () => {
     expect(KEY_ROW.every((key) => key.ariaLabel.length > 0)).toBe(true);
   });

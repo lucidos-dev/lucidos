@@ -1,4 +1,7 @@
-use crate::http::{client as http_client, send_and_print, send_or_refusal};
+use crate::http::{
+    child_reports_url, client as http_client, send_and_print, send_and_print_acking_child_reports,
+    send_or_refusal,
+};
 use crate::workspace::{BoxError, Workspace};
 
 pub(crate) const ENV_SOURCE_THREAD_ID: &str = "LUCIDOS_THREAD_ID";
@@ -155,11 +158,8 @@ pub(crate) fn cmd_child_reports(ws: &Workspace) -> Result<(), BoxError> {
         "LUCIDOS_THREAD_ID is not set, so there is no thread to read child reports for. \
          This subcommand only works from inside a Lucidos coding-agent session.",
     )?;
-    let url = format!(
-        "{}/api/v1/threads/{thread_id}/child-reports/take",
-        ws.base_url()
-    );
-    send_and_print("POST", &url, http_client()?.post(&url))
+    let url = format!("{}/take", child_reports_url(ws, &thread_id));
+    send_and_print_acking_child_reports("POST", &url, http_client()?.post(&url), ws, &thread_id)
 }
 
 pub(crate) fn cmd_archive(ws: &Workspace, thread: &str) -> Result<(), BoxError> {

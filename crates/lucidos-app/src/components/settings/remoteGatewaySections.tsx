@@ -2,7 +2,7 @@
 import { useEffect } from 'preact/hooks';
 import { GatewaySwitcher } from '../picker/GatewaySwitcher';
 import { Disclosure } from '../shared/Disclosure';
-import { revokePairedDevice, type PairedDevice } from '../../api/client/control';
+import { GatewayError, revokePairedDevice, type PairedDevice } from '../../api/client/control';
 import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import {
@@ -39,8 +39,8 @@ export function ManageNotGranted({ gateway }: { gateway: string }) {
   return (
     <div class="settings-section-desc" data-role="manage-not-granted">
       {gateway} does not let devices on this gateway manage its users and devices. To allow
-      it, open Settings → Access on {gateway} itself, and turn on the switch on this
-      gateway's row under Pair a gateway.
+      it, open Settings → Access on {gateway} itself. Under Paired gateways, turn on
+      Users &amp; devices for this gateway.
     </div>
   );
 }
@@ -51,6 +51,30 @@ export function ManageRefused({ gateway, refusal }: { gateway: string; refusal: 
     <div class="settings-section-desc" data-role="remote-gateway-too-old">
       {gateway} runs an older Lucidos that cannot be managed from another gateway. Update
       {' '}{gateway} to manage it from here.
+    </div>
+  );
+}
+
+export type AdminRefusal = 'admin-not-granted' | 'remote-gateway-too-old';
+
+export function adminRefusal(error: unknown): AdminRefusal | null {
+  if (!(error instanceof GatewayError)) return null;
+  const kind = error.reasonKind;
+  return kind === 'admin-not-granted' || kind === 'remote-gateway-too-old' ? kind : null;
+}
+
+export function AdminRefused({ gateway, refusal }: { gateway: string; refusal: AdminRefusal }) {
+  return (
+    <div class="settings-section">
+      <div class="settings-section-title">On {gateway}</div>
+      <div class="settings-section-desc" data-role={refusal}>
+        {refusal === 'admin-not-granted' ? (
+          <>
+            {gateway} has not granted this gateway Admin access. Open Settings → Access on {gateway}.
+            Under Paired gateways, turn on Admin for this gateway.
+          </>
+        ) : <>Update {gateway} to manage its Access settings from here.</>}
+      </div>
     </div>
   );
 }

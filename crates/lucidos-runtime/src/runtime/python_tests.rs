@@ -730,6 +730,43 @@ async fn warmed_runtime(workspace: &std::path::Path, ceiling: Duration) -> Pytho
     runtime.with_execution_timeout(ceiling)
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn script_group_stops_when_python_exits_with_a_descendant_holding_stdout() {
+    let dir = tempdir().unwrap();
+    let runtime = warmed_runtime(dir.path(), Duration::from_secs(4)).await;
+    let sandbox = crate::runtime::agent_sandbox::Sandbox::unsandboxed();
+    let script = r#"
+import os, time
+from pathlib import Path
+child = os.fork()
+if child == 0:
+    time.sleep(20)
+    os._exit(0)
+Path('report.tmp').write_text(f'{os.getpid()} {os.getpgrp()} {os.getpriority(os.PRIO_PROCESS, 0)} {child}')
+os.replace('report.tmp', 'report')
+"#;
+    let report = dir.path().join("report");
+    for cancel in [false, true] {
+        if cancel {
+            tokio::select! {
+                result = runtime.execute(&sandbox, script) => panic!("finished before cancel: {result:?}"),
+                () = async {
+                    while !report.exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => {}
+            }
+        } else {
+            let err = runtime.execute(&sandbox, script).await.unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+        let fields = std::fs::read_to_string(&report).expect("the script started");
+        crate::runtime::spawn_env::assert_script_group_stopped(&fields).await;
+        std::fs::remove_file(&report).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn sync_execution_is_bounded_by_the_hard_ceiling() {
     let dir = tempdir().unwrap();

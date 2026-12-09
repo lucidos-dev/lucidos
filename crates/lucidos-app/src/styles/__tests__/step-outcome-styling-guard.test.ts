@@ -13,6 +13,8 @@ const steps: string = readFileSync(resolve(here, '../steps.css'), 'utf8');
 const OUTCOMES: Record<StepOutcome, true> = {
   pending: true,
   success: true,
+  empty: true,
+  partial: true,
   error: true,
   unfinished: true,
   blocked: true,

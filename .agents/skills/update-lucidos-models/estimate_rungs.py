@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the rung estimates file, crates/lucidos-core/src/llm/rung_estimates.json.
+"""Write the rung estimates file, crates/lucidos-events/src/llm/rung_estimates.json.
 
 Usage: estimate_rungs.py <inputs-dir> [--print]
 
@@ -68,10 +68,10 @@ from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-TARGET = ROOT / "crates/lucidos-core/src/llm/rung_estimates.json"
+TARGET = ROOT / "crates/lucidos-events/src/llm/rung_estimates.json"
 PRICE_TABLE = TARGET.with_name("model_prices.json")
-PI_MENU = TARGET.with_name("pi_menu_options.json")
-PREFERENCES = ROOT / "crates/lucidos-core/src/core/preference_catalog.rs"
+PI_MENU = ROOT / "crates/lucidos-agent-pi/src/pi_menu_options.json"
+PREFERENCES = ROOT / "crates/lucidos-agent-pi/src/prefs.rs"
 
 
 def pi_default():

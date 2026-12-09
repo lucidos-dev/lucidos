@@ -825,7 +825,7 @@ mod tests {
             reply: crate::llm::prefill::ReplyShape::Json,
             wire_model: "claude-opus-5.5".to_string(),
             betas: vec![],
-            body: bytes::Bytes::from_static(b"{}"),
+            body: std::sync::Arc::from(&b"{}"[..]),
         };
         assert!(provider
             .prefill(&body, CallToken::for_test())

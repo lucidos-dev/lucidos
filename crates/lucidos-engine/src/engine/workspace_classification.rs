@@ -4,7 +4,7 @@ use super::workspace_directory::{list_from_gateway, ListedWorkspace, GATEWAY_DEA
 pub const MISSING_GATEWAY: &str =
     "This engine runs without a gateway, and the gateway keeps the workspaces.";
 
-pub(crate) async fn unclassified_drift(workspaces: &[String]) -> Result<Option<String>, String> {
+pub async fn unclassified_drift(workspaces: &[String]) -> Result<Option<String>, String> {
     let port = crate::core::base_path::gateway_port().ok_or_else(|| MISSING_GATEWAY.to_string())?;
     let listing = list_from_gateway(&port, GATEWAY_DEADLINE)
         .await
@@ -24,12 +24,9 @@ pub fn classification_drift(listing: &[ListedWorkspace], workspaces: &[String]) 
         })
 }
 
-pub(crate) struct ClassifyStop {
-    pub(crate) moved: usize,
-    pub(crate) reason: String,
-}
+pub use lucidos_core::ports::guard::WorkspaceClassifyStop as ClassifyStop;
 
-pub(crate) async fn classify(
+pub async fn classify(
     workspaces: &[String],
     origin: crate::engine::permission::batch::ClassifiedOrigin,
 ) -> Result<(), ClassifyStop> {

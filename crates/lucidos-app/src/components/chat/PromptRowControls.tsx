@@ -53,21 +53,17 @@ export function composerRowMembers(m: {
   codingAgentMenu: HeaderActionSpec | null;
   attachImage: HeaderActionSpec;
   readouts: readonly HeaderActionSpec[];
-  wipPreview: HeaderActionSpec | null;
-  clearDraft: HeaderActionSpec | null;
   toggles: readonly HeaderActionSpec[];
   situational: readonly HeaderActionSpec[];
   rung: HeaderActionSpec | null;
-}): { row: HeaderActionSpec[]; cluster: HeaderActionSpec[]; foldOrder: HeaderActionSpec[]; mergeAt: string } {
+}): { row: HeaderActionSpec[]; cluster: HeaderActionSpec[]; foldOrder: HeaderActionSpec[] } {
   const present = (a: HeaderActionSpec | null): a is HeaderActionSpec => a !== null;
   const rest = [m.codingAgentMenu, m.attachImage].filter(present);
-  const tail = [m.wipPreview, m.clearDraft].filter(present);
   const cluster = [...m.situational, m.rung].filter(present);
   return {
-    row: [...m.toggles, ...rest, ...m.readouts, ...tail],
+    row: [...m.toggles, ...rest, ...m.readouts],
     cluster,
-    foldOrder: [...m.readouts, ...m.toggles, ...rest, ...tail, ...cluster],
-    mergeAt: [...m.toggles, ...rest][0].key,
+    foldOrder: [...m.readouts, ...m.toggles, ...rest, ...cluster],
   };
 }
 

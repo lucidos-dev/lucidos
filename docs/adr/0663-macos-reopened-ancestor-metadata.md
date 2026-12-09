@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-11
 - **Amends**: ADR 0645
+- **Amended by**: [ADR 0874](0874-workspace-storage-outside-private-gateway-data.md) removes the gateway-wide reopened folder. The metadata rule still applies to the active, verified legacy workspace.
 
 ## Context
 

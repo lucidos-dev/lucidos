@@ -247,7 +247,7 @@ describe('the permission card shape', () => {
 
   it('heads the reason box with the engine\'s own heading', () => {
     const rust = readFileSync(
-      new URL('../../../../../lucidos-core/src/engine/thread_events/permission/request.rs', import.meta.url),
+      new URL('../../../../../lucidos-events/src/engine/thread_events/permission/request.rs', import.meta.url),
       'utf8',
     );
     expect(rust).toContain(`pub const REASON_HEADING: &str = ${JSON.stringify(REASON_HEADING)};`);

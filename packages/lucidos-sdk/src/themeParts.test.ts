@@ -14,7 +14,7 @@ const cases: {
   valid: { token: string; value: string; canonical: string }[];
   invalid: { token: string; value: string; error: string }[];
 } = JSON.parse(readFileSync(
-  resolve(here, '../../../crates/lucidos-core/src/core/themes/theme-part-cases.json'),
+  resolve(here, '../../../crates/lucidos-content/src/core/themes/theme-part-cases.json'),
   'utf-8',
 ));
 

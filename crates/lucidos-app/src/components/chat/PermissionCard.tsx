@@ -788,20 +788,22 @@ export function permissionSlot(choice: PermissionChoice | undefined): Permission
 
 const SLOT_ORDER: Record<PermissionSlot, number> = { deny: 0, once: 1, other: 2, remember: 3 };
 
+type EnginePermissionButton = ButtonSpec & { optionId: string; label: string };
+
 export function enginePermissionButtons(
   options: QuestionOption[],
   request: PermissionRequest,
   pick: (optionId: string) => void,
-): (ButtonSpec & { optionId: string })[] {
+): EnginePermissionButton[] {
   const taken = new Set<PermissionSlot>();
-  const specs = options.map((option): { slot: PermissionSlot; spec: ButtonSpec & { optionId: string } } => {
+  const specs = options.map((option): { slot: PermissionSlot; spec: EnginePermissionButton } => {
     const choice = request.choices[option.id];
     let slot = permissionSlot(choice);
     if ((slot === 'deny' || slot === 'once') && taken.has(slot)) slot = 'other';
     taken.add(slot);
     const cancels = slot === 'deny' && option.label === CANCEL_LABEL;
     const ariaLabel = option.description ? `${option.label}. ${option.description}` : option.label;
-    const spec: ButtonSpec & { optionId: string } = {
+    const spec: EnginePermissionButton = {
       optionId: option.id,
       choice: slot === 'deny' ? 'deny' : slot === 'once' ? 'allow' : `option:${option.id}`,
       btnClass: cancels ? 'action-btn action-btn-secondary'
@@ -819,10 +821,24 @@ export function enginePermissionButtons(
   return specs.sort((a, b) => SLOT_ORDER[a.slot] - SLOT_ORDER[b.slot]).map(({ spec }) => spec);
 }
 
-export function engineAnswerNote(answer: AnswerKind | undefined): string | null {
+export function engineAnswerNote(
+  answer: AnswerKind | undefined,
+  request: PermissionRequest,
+  buttons: readonly EnginePermissionButton[],
+): string | null {
   if (answer?.kind === 'Canceled') return 'Canceled';
   if (answer?.kind === 'Superseded') return QUESTION_SUPERSEDED_NOTE;
-  return null;
+  if (answer?.kind !== 'Selected') return null;
+
+  if (request.action === 'grant-trigger-folders' || request.action === 'grant-trigger-programs') {
+    switch (request.choices[answer.option_id]?.kind) {
+      case 'grant': return 'Access saved for future runs of this trigger.';
+      case 'refuse_standing': return 'Denial saved for future runs of this trigger.';
+      case 'refuse': return 'Canceled. Trigger grants did not change.';
+    }
+  }
+  const label = buttons.find(button => button.optionId === answer.option_id)?.label;
+  return label ? `Choice recorded: ${label}.` : 'Choice recorded.';
 }
 
 interface EnginePermissionBodyProps {
@@ -873,7 +889,7 @@ export function EnginePermissionBody({
       answered={effective !== undefined}
       mark={mark}
       terminated={!!terminated}
-      note={engineAnswerNote(effective)}
+      note={engineAnswerNote(resolved, request, buttons)}
       footer={
         <>
           {unsentSelected && <UnsentNotice failure={unsentPick.failure} refusal={unsentPick.refusal} onRetry={() => void retryPick(threadId, toolUseId)} />}

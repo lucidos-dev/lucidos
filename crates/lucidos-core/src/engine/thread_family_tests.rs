@@ -2,6 +2,7 @@ use super::*;
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 use crate::test_support::{message_received, seed_chat_thread, setup_test_db, teardown_test_db};
+use uuid::Uuid;
 
 pub(crate) async fn seed_child(bus: &EventBus, parent: Uuid) -> Uuid {
     let child = Uuid::new_v4();

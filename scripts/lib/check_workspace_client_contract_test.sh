@@ -15,7 +15,7 @@ SCRATCH = CHECK.parents[1] / '.lucidos'
 SCRATCH.mkdir(exist_ok=True)
 STAMP = 'crates/lucidos-gateway-stamp/src/workspace_client.rs'
 RECORD = 'crates/lucidos-gateway-stamp/workspace-client-surface.txt'
-API = 'crates/lucidos-agents-api/src/api/threads.rs'
+API = 'crates/lucidos-api-threads/src/api/threads.rs'
 SURFACE = 'docs/generated/agent-surface.json'
 WIRE = 'crates/lucidos-app/src/generated/thread-event-wire.ts'
 

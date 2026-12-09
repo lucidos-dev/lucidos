@@ -117,10 +117,10 @@ for crate in lucidos-core lucidos-cli lucidos-installs lucidos-update-channel lu
     expect_ne "$crate changes the fingerprint" "$clean" "$(codegen_fingerprint "$R")"
     rm "$R/crates/$crate/src/lib.rs"
 done
-mkdir -p "$R/crates/lucidos-core/migrations"
-echo 'SELECT 1;' > "$R/crates/lucidos-core/migrations/fixture.sql"
+mkdir -p "$R/crates/lucidos-store/migrations"
+echo 'SELECT 1;' > "$R/crates/lucidos-store/migrations/fixture.sql"
 expect_eq "an embedded migration keeps the fingerprint" "$clean" "$(codegen_fingerprint "$R")"
-rm "$R/crates/lucidos-core/migrations/fixture.sql"
+rm "$R/crates/lucidos-store/migrations/fixture.sql"
 mkdir -p "$R/packages/lucidos-sdk/src"
 echo 'export const lucidos = { added };' > "$R/packages/lucidos-sdk/src/index.ts"
 expect_ne "SDK exports change the fingerprint" "$clean" "$(codegen_fingerprint "$R")"
@@ -183,8 +183,8 @@ rm -f "$R/$WIRE"
 echo "dep-info check"
 printf '%s: %s %s %s %s\n' "$R/target/debug/x" \
     "$R/crates/lucidos-core" \
-    "$R/crates/lucidos-core/migrations" \
-    "$R/crates/lucidos-core/migrations/fixture.sql" \
+    "$R/crates/lucidos-store/migrations" \
+    "$R/crates/lucidos-store/migrations/fixture.sql" \
     "$R/crates/lucidos-core/src/lib.rs" > "$TMP/core.d"
 expect_eq "core source and embedded migrations are covered" "" \
     "$(codegen_undeclared_inputs "$R" "$TMP/core.d")"

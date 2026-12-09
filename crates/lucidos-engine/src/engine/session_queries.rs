@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use super::git_ops::{find_worktree_for_branch, short_thread_id, worktrees_dir, WorktreeLookup};
+pub use super::git_ops::{deterministic_worktree_path, lookup_session_branch_for_thread};
+use super::git_ops::{find_worktree_for_branch, worktrees_dir, WorktreeLookup};
 
 /// INVARIANT: Keeps a session-id lookup (bound to `thread_id = $1`) to events after the
 /// thread's newest `SessionEnded { StaleResume }`. That event proves every
@@ -12,37 +13,57 @@ pub const AFTER_LAST_STALE_RESUME_SQL: &str = "sequence > COALESCE(( \
      WHERE thread_id = $1 AND event_type = 'SessionEnded' \
        AND payload->>'reason' = 'stale_resume'), 0)";
 
-pub fn deterministic_worktree_path(workspace_path: &Path, thread_id: uuid::Uuid) -> PathBuf {
-    worktrees_dir(workspace_path).join(format!("thread-{}", short_thread_id(thread_id)))
-}
-
 pub async fn lookup_latest_worktree_path(
     pool: &sqlx::PgPool,
     thread_id: uuid::Uuid,
+    workspace_path: &Path,
 ) -> Option<PathBuf> {
-    sqlx::query_scalar::<_, Option<String>>(
-        "SELECT payload->>'worktree_path' FROM events \
-         WHERE thread_id = $1 AND event_type = 'CodingAgentIdled' \
-           AND payload->>'worktree_path' IS NOT NULL \
-           AND payload->>'worktree_path' != '' \
-         ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(thread_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
+    let lookup = async {
+        let binding: Option<(String, i64)> = sqlx::query_as(
+            "SELECT payload->>'worktree_path', sequence FROM events \
+             WHERE thread_id = $1 AND event_type = 'CodingAgentIdled' \
+               AND payload->>'worktree_path' != '' \
+             ORDER BY sequence DESC LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((path, sequence)) = binding else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(path);
+        let relocation =
+            crate::core::workspace_relocation::AppliedRelocation::load(pool, workspace_path)
+                .await?;
+        let rebased = relocation
+            .map(|r| r.resolve(sequence, &path))
+            .transpose()?
+            .flatten();
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(rebased.unwrap_or(path)))
+    };
+    lookup.await.unwrap_or_else(|error| {
         log_legacy!(
-            "[AgentSession] Failed to look up latest worktree_path for {}: {}",
+            "[AgentSession] Failed to resolve latest worktree path for {}: {}",
             thread_id,
-            e
+            error
         );
-        e
+        None
     })
-    .ok()
-    .flatten()
-    .flatten()
-    .filter(|s| !s.is_empty())
-    .map(PathBuf::from)
+}
+
+/// INVARIANT: A spawn builds a checkout wherever the resolver points. So a path
+/// that is gone and outside the managed worktrees dir is never returned: no
+/// cleanup looks there. A path that cannot be checked counts as existing.
+fn is_reusable_worktree_path(workspace_path: &Path, path: &Path) -> bool {
+    let reusable =
+        path.starts_with(worktrees_dir(workspace_path)) || path.try_exists().unwrap_or(true);
+    if !reusable {
+        log_legacy!(
+            "[AgentSession] Ignoring worktree path {}: it is gone and outside this workspace",
+            path.display()
+        );
+    }
+    reusable
 }
 
 pub async fn resolve_worktree_path(
@@ -52,7 +73,10 @@ pub async fn resolve_worktree_path(
     repo_root: &Path,
     branch_hint: Option<&str>,
 ) -> PathBuf {
-    if let Some(path) = lookup_latest_worktree_path(pool, thread_id).await {
+    if let Some(path) = lookup_latest_worktree_path(pool, thread_id, workspace_path)
+        .await
+        .filter(|path| is_reusable_worktree_path(workspace_path, path))
+    {
         log_legacy!(
             "[AgentSession] Resolved worktree path from CodingAgentIdled event for thread {}: {}",
             thread_id,
@@ -63,7 +87,7 @@ pub async fn resolve_worktree_path(
 
     if let Some(branch) = branch_hint {
         match find_worktree_for_branch(repo_root, branch).await {
-            WorktreeLookup::Found(path) => {
+            WorktreeLookup::Found(path) if is_reusable_worktree_path(workspace_path, &path) => {
                 log_legacy!(
                     "[AgentSession] Resolved worktree path via git worktree list for thread {} branch {}: {}",
                     thread_id,
@@ -72,7 +96,7 @@ pub async fn resolve_worktree_path(
                 );
                 return path;
             }
-            WorktreeLookup::NotFound => {}
+            WorktreeLookup::Found(_) | WorktreeLookup::NotFound => {}
             WorktreeLookup::Unknown => log_legacy!(
                 "[AgentSession] git worktree list gave no answer for thread {} branch {}; falling back to the deterministic path",
                 thread_id,
@@ -88,31 +112,6 @@ pub async fn resolve_worktree_path(
         path.display()
     );
     path
-}
-
-pub async fn lookup_session_branch_for_thread(
-    pool: &sqlx::PgPool,
-    thread_id: uuid::Uuid,
-) -> Option<String> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT payload->>'branch' FROM events \
-         WHERE thread_id = $1 AND event_type = 'SessionStarted' \
-           AND payload->>'branch' IS NOT NULL AND payload->>'branch' != '' \
-         ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(thread_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        log_legacy!(
-            "[AgentSession] Failed to look up session branch for {}: {}",
-            thread_id,
-            e
-        );
-        e
-    })
-    .ok()
-    .flatten()
 }
 
 pub async fn latest_originating_event_id(

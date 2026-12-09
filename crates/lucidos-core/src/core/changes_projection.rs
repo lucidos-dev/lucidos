@@ -1,8 +1,10 @@
 use chrono::{DateTime, Utc};
+use lucidos_home::workspace_relocation::WorkspaceRelocation;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::core::changes::{Change, ChangeStatus, RestartGroup};
+use crate::core::workspace_relocation::{rebase_path_column, AppliedRelocation};
 use crate::engine::thread_lifecycle::ChangeStateKind;
 
 const SELECT_CHANGE: &str =
@@ -66,7 +68,8 @@ impl ChangesProjection {
     ///
     /// `leaving` is where a thread lands when its last pending change goes:
     /// [`landing_after`] of the status that took it.
-    pub(crate) async fn sync_thread_proposal<'e, E>(
+    #[doc(hidden)]
+    pub async fn sync_thread_proposal<'e, E>(
         executor: E,
         thread_id: Uuid,
         leaving: ChangeStateKind,
@@ -618,7 +621,33 @@ impl ChangesProjection {
         .await
     }
 
+    pub(super) async fn relocate_workspace_paths(
+        tx: &mut Transaction<'_, Postgres>,
+        relocation: &WorkspaceRelocation,
+    ) -> sqlx::Result<()> {
+        for (select, update) in [
+            (
+                "SELECT DISTINCT repo_root FROM changes",
+                "UPDATE changes SET repo_root = $1 WHERE repo_root = $2",
+            ),
+            (
+                "SELECT DISTINCT merge_worktree_path FROM changes WHERE merge_worktree_path IS NOT NULL",
+                "UPDATE changes SET merge_worktree_path = $1 WHERE merge_worktree_path = $2",
+            ),
+        ] {
+            rebase_path_column(tx, relocation, select, update).await?;
+        }
+        Ok(())
+    }
+
     pub async fn rebuild_missing_from_events(&self) -> sqlx::Result<usize> {
+        self.rebuild_missing_with_relocation(None).await
+    }
+
+    pub async fn rebuild_missing_with_relocation(
+        &self,
+        relocation: Option<&AppliedRelocation>,
+    ) -> sqlx::Result<usize> {
         let missing_ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT (payload->>'change_id')::uuid AS change_id
              FROM events
@@ -642,7 +671,7 @@ impl ChangesProjection {
 
         let mut recovered = 0usize;
         for id in &missing_ids {
-            if rebuild_one_from_events(&self.pool, *id).await? {
+            if rebuild_one_from_events(&self.pool, *id, relocation).await? {
                 recovered += 1;
             }
         }
@@ -655,9 +684,15 @@ impl ChangesProjection {
     }
 }
 
-async fn rebuild_one_from_events(pool: &PgPool, change_id: Uuid) -> sqlx::Result<bool> {
-    let rows: Vec<(String, serde_json::Value, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT event_type, payload, thread_id, created
+type RebuildEvent = (String, serde_json::Value, Option<Uuid>, DateTime<Utc>, i64);
+
+async fn rebuild_one_from_events(
+    pool: &PgPool,
+    change_id: Uuid,
+    relocation: Option<&AppliedRelocation>,
+) -> sqlx::Result<bool> {
+    let rows: Vec<RebuildEvent> = sqlx::query_as(
+        "SELECT event_type, payload, thread_id, created, sequence
          FROM events
          WHERE payload->>'change_id' = $1
            AND event_type IN (
@@ -666,7 +701,7 @@ async fn rebuild_one_from_events(pool: &PgPool, change_id: Uuid) -> sqlx::Result
                'ChangeSetAside','ChangeBroughtBack','ChangeWithdrawn',
                'MergeResolutionStarted','MergeResolutionCleared'
            )
-         ORDER BY created",
+         ORDER BY created, sequence",
     )
     .bind(change_id.to_string())
     .fetch_all(pool)
@@ -675,7 +710,7 @@ async fn rebuild_one_from_events(pool: &PgPool, change_id: Uuid) -> sqlx::Result
     // INVARIANT: Per-commit ChangeProposed emits carry an empty change_id (filtered out
     // upstream by the uuid regex), so any ChangeProposed reaching us here is
     // an aggregate. The `commit_sha` guard is defense in depth.
-    let is_aggregate_proposed = |r: &(String, serde_json::Value, Option<Uuid>, DateTime<Utc>)| {
+    let is_aggregate_proposed = |r: &RebuildEvent| {
         r.0 == "ChangeProposed" && r.1.get("commit_sha").map(|v| v.is_null()).unwrap_or(true)
     };
 
@@ -709,7 +744,14 @@ async fn rebuild_one_from_events(pool: &PgPool, change_id: Uuid) -> sqlx::Result
     };
 
     let branch_name = str_field(&latest.1, "branch_name");
-    let repo_root = str_field(&latest.1, "repo_root");
+    let resolve = |sequence, path: String| -> sqlx::Result<String> {
+        let rebased = relocation
+            .map(|r| r.resolve_text(sequence, &path))
+            .transpose()?
+            .flatten();
+        Ok(rebased.unwrap_or(path))
+    };
+    let repo_root = resolve(latest.4, str_field(&latest.1, "repo_root"))?;
     let description = str_field(&latest.1, "description");
     let files = str_array(&latest.1, "files");
     let mut hardened = bool_field(&latest.1, "hardened");
@@ -729,9 +771,8 @@ async fn rebuild_one_from_events(pool: &PgPool, change_id: Uuid) -> sqlx::Result
         .map(|r| str_field(&r.1, "summary"))
         .filter(|s| !s.is_empty());
 
-    let proposed_set_aside = |r: &(String, serde_json::Value, Option<Uuid>, DateTime<Utc>)| {
-        is_aggregate_proposed(r) && bool_field(&r.1, "set_aside")
-    };
+    let proposed_set_aside =
+        |r: &RebuildEvent| is_aggregate_proposed(r) && bool_field(&r.1, "set_aside");
     let terminal = rows
         .iter()
         .rev()
@@ -753,12 +794,15 @@ async fn rebuild_one_from_events(pool: &PgPool, change_id: Uuid) -> sqlx::Result
     // Without this, a recovered change with a half-finished merge is invisible
     // to with_merge_worktree() and the on-disk worktree leaks.
     let (merge_worktree_path, merge_temp_branch) = {
-        let mut wt: Option<&str> = None;
+        let mut wt = None;
         let mut tb: Option<&str> = None;
         for r in &rows {
             match r.0.as_str() {
                 "MergeResolutionStarted" => {
-                    wt = r.1.get("worktree_path").and_then(|v| v.as_str());
+                    wt =
+                        r.1.get("worktree_path")
+                            .and_then(|v| v.as_str())
+                            .map(|p| (r.4, p));
                     tb = r.1.get("temp_branch").and_then(|v| v.as_str());
                 }
                 "MergeResolutionCleared" => {
@@ -768,7 +812,11 @@ async fn rebuild_one_from_events(pool: &PgPool, change_id: Uuid) -> sqlx::Result
                 _ => {}
             }
         }
-        (wt, tb)
+        (
+            wt.map(|(sequence, path)| resolve(sequence, path.to_owned()))
+                .transpose()?,
+            tb,
+        )
     };
 
     let (status, resolved_at, commits, pre_sha, post_sha) = match terminal {
@@ -850,27 +898,3 @@ pub(crate) fn landing_after(status: ChangeStatus) -> ChangeStateKind {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "changes_projection_tests/helpers.rs"]
-mod cp_helpers;
-
-#[cfg(test)]
-#[path = "changes_projection_tests/projection.rs"]
-mod projection_tests;
-
-#[cfg(test)]
-#[path = "changes_projection_tests/rebuild.rs"]
-mod rebuild_tests;
-
-#[cfg(test)]
-#[path = "changes_projection_tests/set_aside.rs"]
-mod set_aside_tests;
-
-#[cfg(test)]
-#[path = "changes_projection_tests/summary.rs"]
-mod summary_tests;
-
-#[cfg(test)]
-#[path = "changes_projection_tests/withdrawn.rs"]
-mod withdrawn_tests;

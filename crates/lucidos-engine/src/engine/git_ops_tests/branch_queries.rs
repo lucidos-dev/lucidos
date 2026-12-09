@@ -487,7 +487,7 @@ fn files_have_client_update_ignores_files_outside_the_bundle() {
         "crates/lucidos-app/e2e/transcript-window-fills-the-pane.spec.ts",
         "crates/lucidos-app/e2e/fixture.html",
         "crates/lucidos-app/dev-build-watch.mjs",
-        "crates/lucidos-agents-api/src/api/sdk_iframe_audio.js",
+        "crates/lucidos-api/src/api/sdk_iframe_audio.js",
         "packages/lucidos-sdk/tests/preferences.test.ts",
         "scripts/lib/e2e.ts",
         "crates/lucidos-engine/src/main.rs",
@@ -827,7 +827,7 @@ fn files_require_restart_detects_rust_and_migrations() {
     assert!(files_require_restart(&["Cargo.toml".into()]));
     assert!(files_require_restart(&["Cargo.lock".into()]));
     assert!(files_require_restart(&[
-        "crates/lucidos-core/migrations/001.sql".into()
+        "crates/lucidos-store/migrations/001.sql".into()
     ]));
 }
 
@@ -897,10 +897,10 @@ fn files_require_restart_for_sdk_bundle_sources() {
 #[test]
 fn files_require_restart_for_engine_bundled_iframe_assets() {
     assert!(files_require_restart(&[
-        "crates/lucidos-agents-api/src/api/sdk_iframe.css".into()
+        "crates/lucidos-api/src/api/sdk_iframe.css".into()
     ]));
     assert!(files_require_restart(&[
-        "crates/lucidos-agents-api/src/api/sdk_iframe_audio.js".into()
+        "crates/lucidos-api/src/api/sdk_iframe_audio.js".into()
     ]));
 }
 
@@ -962,7 +962,7 @@ fn production_source_drops_test_bodies_and_keeps_what_follows() {
 #[test]
 fn files_require_restart_for_embedded_data_and_the_iframe_stylesheet() {
     assert!(files_require_restart(&[
-        "crates/lucidos-core/src/core/themes/builtin/nord.json".into()
+        "crates/lucidos-content/src/core/themes/builtin/nord.json".into()
     ]));
     assert!(files_require_restart(&[
         "crates/lucidos-app/src/styles/global/shared-components.css".into()

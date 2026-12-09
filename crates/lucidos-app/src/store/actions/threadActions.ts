@@ -6,7 +6,7 @@ import { availableThreadActions, type ThreadAction } from '../../generated/threa
 import { draftPresentThreadIds } from '../composeDrafts';
 import { handleArchiveThread, handleSaveThread, handleUnsaveThread } from './threads';
 import { endClaudeCodeAndApply, handleDiscardCCChanges } from './codingAgentChanges';
-import { armStandingApply, disarmStandingApply, APPLY_NEW_VERSION_TOOLTIP } from './chat-changes';
+import { armStandingApply, disarmStandingApply, standingApplyTooltip, APPLY_NEW_VERSION_TOOLTIP } from './chat-changes';
 import { HOLD_TOOLTIP, promptAndHoldThread } from './threadHold';
 import { discardCompose, updateCompose } from './compose';
 
@@ -84,8 +84,24 @@ export function resolveThreadActions(threadId: string): TaggedAction[] {
       return [a];
     });
   }
-  if (isExternalRepo || pendingChange?.resolving_conflict) {
+  const armed = standingApplyThreadIds.value.has(threadId);
+  const changeState = thread.meta.codingAgentChangeState;
+  const endedElsewhere = changeState.kind === 'unproposed' && (
+    changeState.reason === 'integrated_into_parent' || changeState.reason === 'carried_by_successor'
+  );
+  const isUnproposedActive = changeState.kind === 'unproposed' && !endedElsewhere;
+  const offersStandingApply = threadType === 'claude_code' && !isExternalRepo &&
+    thread.meta.state !== 'composing' &&
+    !pendingChange?.resolving_conflict &&
+    (armed || (!kinds.includes('apply') && !endedElsewhere && (
+      thread.meta.section !== 'archived' ||
+      kinds.includes('apply_when_settled') ||
+      isUnproposedActive
+    )));
+  if (!offersStandingApply) {
     kinds = kinds.filter((a) => a !== 'apply_when_settled');
+  } else if (!kinds.includes('apply_when_settled')) {
+    kinds = [...kinds, 'apply_when_settled'];
   }
 
   if (!threadIsPinnable(thread.meta)) {
@@ -100,8 +116,6 @@ export function resolveThreadActions(threadId: string): TaggedAction[] {
     threadType === 'claude_code' &&
     kinds.includes('apply') &&
     (pendingChange?.requires_restart || ccInfo?.requiresRestart || false);
-
-  const armed = standingApplyThreadIds.value.has(threadId);
 
   return kinds.map((kind) =>
     tagAction(kind, threadId, {
@@ -177,9 +191,7 @@ function tagAction(
         kind,
         category: 'primary',
         label: opts.armed ? 'Applying on settle' : 'Apply on settle',
-        tooltip: opts.armed
-          ? 'Armed. The change applies when this thread finishes, and drops with a report if the thread stops on a question or fails. Click to cancel.'
-          : 'The thread has not finished. Apply its change the moment it does.',
+        tooltip: standingApplyTooltip(opts.armed),
         invoke: () =>
           opts.armed
             ? void disarmStandingApply(threadId)

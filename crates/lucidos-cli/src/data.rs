@@ -146,17 +146,7 @@ pub(crate) fn cmd_write(
     let normalized = normalize_data_path(relative)?;
     let abs = ws.data_dir().join(&normalized);
 
-    let bytes = match source {
-        WriteSource::Stdin => {
-            let mut buf = Vec::new();
-            io::stdin()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to read stdin: {}", e))?;
-            buf
-        }
-        WriteSource::File(path) => std::fs::read(&path)
-            .map_err(|e| format!("Failed to read source file {}: {}", path.display(), e))?,
-    };
+    let bytes = read_source(source)?;
 
     let size = is_image(&normalized).then(|| drawn_size(&bytes)).flatten();
 
@@ -184,6 +174,81 @@ pub(crate) fn cmd_write(
         .map_err(|e| format!("Failed to write status to stderr: {}", e))?;
 
     println!("{}", chat_link(&normalized, size));
+    Ok(())
+}
+
+fn read_source(source: WriteSource) -> Result<Vec<u8>, BoxError> {
+    match source {
+        WriteSource::Stdin => {
+            let mut buf = Vec::new();
+            io::stdin()
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed to read stdin: {}", e))?;
+            Ok(buf)
+        }
+        WriteSource::File(path) => Ok(std::fs::read(&path)
+            .map_err(|e| format!("Failed to read source file {}: {}", path.display(), e))?),
+    }
+}
+
+/// Write a file into the machine-made workspace `--workspace` selects, as
+/// its owning agent.
+pub(crate) fn cmd_write_routed(
+    ws: &Workspace,
+    route: &crate::routing::Selection,
+    relative: &str,
+    source: WriteSource,
+) -> Result<(), BoxError> {
+    use base64::Engine as _;
+    let path = normalize_data_path(relative)?;
+    let content_base64 = base64::engine::general_purpose::STANDARD.encode(read_source(source)?);
+    crate::routing::print_act(
+        ws,
+        route,
+        crate::routing::ActRequest::DataWrite {
+            path,
+            content_base64,
+        },
+    )
+}
+
+/// Print a `data/` file's bytes, from this workspace or the one `--workspace`
+/// selects.
+pub(crate) fn cmd_read(
+    ws: &Workspace,
+    route: &crate::routing::Selection,
+    relative: &str,
+) -> Result<(), BoxError> {
+    use crate::http::ConnectRetry as _;
+    use base64::Engine as _;
+    let path = normalize_data_path(relative)?;
+    let bytes = if route.active() {
+        let reply = crate::routing::act(ws, route, crate::routing::ActRequest::DataRead { path })?;
+        let encoded = reply["content_base64"]
+            .as_str()
+            .ok_or("The workspace returned no file content.")?;
+        base64::engine::general_purpose::STANDARD.decode(encoded)?
+    } else {
+        let url = format!(
+            "{}/api/v1/data/{}",
+            ws.base_url(),
+            encode_path_segments(&path)
+        );
+        let response = crate::http::require_live_response(
+            client_with_timeout(DATA_MUTATION_RESPONSE_DEADLINE)?
+                .get(&url)
+                .send_with_connect_retry()
+                .map_err(|e| format!("GET {url} failed: {e}"))?,
+        )?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("GET {url} returned {status}: {}", response.text()?).into());
+        }
+        response.bytes()?.to_vec()
+    };
+    io::stdout()
+        .write_all(&bytes)
+        .map_err(|e| format!("Failed to write the file to stdout: {e}"))?;
     Ok(())
 }
 
@@ -245,7 +310,7 @@ mod tests {
 
     #[test]
     fn every_data_prefix_list_matches_the_engine() {
-        const ENGINE: &str = include_str!("../../lucidos-core/src/core/data_prefixes.rs");
+        const ENGINE: &str = include_str!("../../lucidos-events/src/core/data_prefixes.rs");
         const FRONTEND: &str = include_str!("../../lucidos-app/src/utils/dataPathPrefixes.ts");
         let engine = quoted_list(ENGINE, "pub const MUTABLE_PREFIXES: &[&str] = &[", '"');
         assert!(engine.contains(&"themes/"), "parsed: {engine:?}");
@@ -456,8 +521,7 @@ mod tests {
 
     #[test]
     fn the_card_gate_reads_the_same_picture_extensions() {
-        const GATE: &str =
-            include_str!("../../lucidos-agents-api/src/engine/question_card_gate.rs");
+        const GATE: &str = include_str!("../../lucidos-chat/src/engine/question_card_gate.rs");
         const LIST: &str = r#"&["gif", "jpeg", "jpg", "png", "svg", "webp"]"#;
         assert!(GATE.contains(LIST), "the gate's `is_picture` list drifted");
         assert!(include_str!("data.rs").contains(LIST), "`is_image` drifted");

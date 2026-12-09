@@ -3,9 +3,9 @@ import { useRef, useEffect, useLayoutEffect, useState, useMemo } from 'preact/ho
 import { Overlay } from '../shared/Overlay';
 import { Disclosure } from '../shared/Disclosure';
 import { effect, signal, untracked, useComputed, useSignalEffect } from '@preact/signals';
-import { pendingChatMessage, showToast, openImagePopupFromGroup, focusedThreadId, threadMap, panelUrl, panelTitle, cancelingThreadIds, answeringThreadIds, clearThreadAnswering, effectiveThreadStatus, currentApp, wipPreviewThreadId, promptSendCollapsing, composeViewActive, scaledDurationMs } from '../../store/store';
+import { pendingChatMessage, showToast, openImagePopupFromGroup, focusedThreadId, threadMap, panelUrl, panelTitle, cancelingThreadIds, answeringThreadIds, clearThreadAnswering, effectiveThreadStatus, promptSendCollapsing, composeViewActive, scaledDurationMs } from '../../store/store';
 import { resolveCodingAgent } from '../../store/composeSelections';
-import { chatTurnSelection } from '../../store/threadModelSelections';
+import { chatTurnSelection, isActiveTurnStatus } from '../../store/threadModelSelections';
 import { discardUnsentAnswers, sendMessage, handleCancelExchange } from '../../store/actions/chat';
 import { currentChatContext, type ChatContext } from '../../store/actions/chatContext';
 import { answerThreadQuestion } from '../../store/actions/chat-claude-code';
@@ -18,15 +18,13 @@ import {
 import { pendingAnswers } from '../../store/pendingDecisions';
 import { updateCompose, updateComposeSelection, sendCompose, sendFollowup, ensureFocusedComposeThread } from '../../store/actions/compose';
 import { focusPane } from '../../store/actions/pane';
-import { openAppById } from '../../store/actions/apps';
-import { pushNavState } from '../../store/actions/navigation';
 import { tooltipWithShortcut } from '../../store/actions/keybindings';
 import { getDraft } from '../../store/composeDrafts';
 import { askSideQuestion, routeSideQuestion, sideQuestionModeOn } from '../../store/sideQuestions';
 import { ComposeDestinationRow } from './ComposeDestinationRow';
 import { pickAnswer } from './QuestionCard';
 import { followAnsweredQuestion, followCanceledTurn, followSentMessage, followSideQuestion } from './scrollState';
-import { CaptureIcon, CheckIcon, ImageIcon, CameraIcon, FileIcon, CloseIcon, ClearIcon, GlobeIcon, SendArrowIcon, SideQuestionIcon, StopIcon, WarningIcon } from '../shared/icons';
+import { CaptureIcon, CheckIcon, ImageIcon, CameraIcon, FileIcon, CloseIcon, GlobeIcon, SendArrowIcon, SideQuestionIcon, StopIcon, WarningIcon } from '../shared/icons';
 import { BlobImage } from '../shared/BlobImage';
 import { closeControlMenus, codingAgentCommandsReady, codingAgentMenuOpenRequest, rungFoldOpenRequest } from './controlMenuRequests';
 import {
@@ -39,10 +37,10 @@ import { RUNG_FOLD_KEY, RungMenuIcon } from './RungButtons';
 import { renderHeaderAction, renderMenuAction, type HeaderActionSpec } from '../layout/headerActions';
 import { OverflowMenu } from '../shared/OverflowMenu';
 import { useComposerCompact } from '../../hooks/useComposerCompact';
-import { FOLD_KEY_ATTR, usePromptActionCollapse, type FoldGroup, type PromptMerge } from '../../hooks/usePromptActionCollapse';
+import { FOLD_KEY_ATTR, usePromptActionCollapse, type FoldGroup } from '../../hooks/usePromptActionCollapse';
 import { TodoPanelSlot, closeTodoPanel, todoIndicatorAction } from './todoIndicator';
 import { WaitingPanelHost, closeWaitingPanel, waitingIndicatorAction } from './WaitingPanel';
-import { composerBannerState, DIFF_APPLY_MERGE, DiffApplyMenu, getBannerActions, getWaitingState, getStandaloneActions } from './WaitingBanner';
+import { composerBannerState, getBannerActions, getWaitingState, getStandaloneActions } from './WaitingBanner';
 import { ActionSlot, SlotFace } from './ActionSlot';
 import { composeHasContent, sideQuestionModeActive, computeMorphMode, computeAnswerActionMode, computePromptEscapeAction, dispatchSend, computeSubmitMultiCount, recoverableAnswerDraft, findLatestPendingQuestion, promptPlaceholder, threadHasConversation, shouldClearCanceling, shouldClearSubmitting, submittingThreadIds, queuedUploadSends, queueUploadSend, clearQueuedUploadSend, uploadBlockedSends, markUploadBlockedSend, settleQueuedUploadSends, uploadSendNotice, uploadSendNoticeText, clearSubmittingThread, armCancelSettle, isCancelSettling, promptStopRequested, promptSideQuestionRequested, sideQuestionBlocker, composerEnterSends, type UploadSendIntent } from './prompt-input-helpers';
 import { currentComposerEnterKey } from '../../store/actions/preferences';
@@ -193,45 +191,6 @@ export function CameraCaptureSlot() {
   return cameraOpen.value ? <CameraCapture /> : null;
 }
 
-function wipPreviewAction(ft: ThreadState | undefined): HeaderActionSpec | null {
-  if (!ft || ft.meta.codingAgentKind !== 'app') return null;
-  if (ft.meta.codingAgentChangeState.kind === 'none') return null;
-  const folder = ft.meta.codingAgentFolder;
-  const appId = folder ? folder.split('/').filter(Boolean).pop() : undefined;
-  if (!appId) return null;
-  const wipOn = wipPreviewThreadId.value === ft.meta.id;
-  return {
-    key: 'wip-preview-toggle',
-    dataRole: 'wip-preview-toggle',
-    label: wipOn ? 'Stop WIP app preview' : 'Show WIP app preview',
-    tooltip: wipOn
-      ? 'Showing the WIP app preview from this thread’s worktree. Click to return to the live app.'
-      : 'Preview the in-flight changes from this app coding-agent thread in the panel.',
-    icon: () => (
-      <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-        <path d="M8 3C4.5 3 1.7 5.3 0.5 8c1.2 2.7 4 5 7.5 5s6.3-2.3 7.5-5c-1.2-2.7-4-5-7.5-5zm0 8a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm0-1.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z"/>
-      </svg>
-    ),
-    active: wipOn,
-    onClick: () => {
-      if (wipOn) {
-        wipPreviewThreadId.value = null;
-        pushNavState();
-        return;
-      }
-      void (async () => {
-        if (currentApp.value?.id !== appId) {
-          await openAppById(appId);
-          if (currentApp.value?.id !== appId) return;
-        }
-        wipPreviewThreadId.value = ft.meta.id;
-        pushNavState();
-      })();
-    },
-  };
-}
-
-
 export function PromptInput() {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -260,7 +219,6 @@ export function PromptInput() {
   });
 
   const tid = focusedThreadId.value;
-  const hasTextSignal = useComputed(() => getDraft(focusedThreadId.value).text.length > 0);
   const hasTrimmedTextSignal = useComputed(() => getDraft(focusedThreadId.value).text.trim().length > 0);
   const toggleModeSignal = useComputed(() => {
     const id = focusedThreadId.value;
@@ -272,7 +230,6 @@ export function PromptInput() {
     const thread = id ? threadMap.value.get(id) : undefined;
     return effectiveCodingAgentBackend(thread, resolveCodingAgent(id));
   });
-  const hasText = hasTextSignal.value;
   const hasTrimmedText = hasTrimmedTextSignal.value;
   const toggleMode = toggleModeSignal.value;
   const promptCodingAgent = promptCodingAgentSignal.value;
@@ -717,7 +674,9 @@ export function PromptInput() {
   });
   const pausableThreadId = mentionsEnabled.value && focusedThread?.meta.state === 'active' ? focusedThreadId.value : null;
   const agentPaused = useAgentPaused(pausableThreadId);
-  const placeholder = promptPlaceholder(threadHasConversation(focusedThreadId.value, focusedThread), answeringQuestionCard, sideQuestionMode, agentPaused);
+  const placeholder = promptPlaceholder(
+    threadHasConversation(focusedThreadId.value, focusedThread), answeringQuestionCard, sideQuestionMode, agentPaused, pendingQ?.batch,
+  );
   useEffect(() => {
     const el = inputRef.current;
     if (el) remeasureTextareaForPlaceholder(el);
@@ -977,7 +936,7 @@ export function PromptInput() {
     </button>
   ) : null;
 
-  const pendingRung = !inComposeContext && promptCodingAgent === null && ['running', 'waiting_for_user_answer', 'paused'].includes(focusedStatus)
+  const pendingRung = !inComposeContext && promptCodingAgent === null && isActiveTurnStatus(focusedStatus)
     && chatTurnSelection(focusedThreadId.value ?? undefined).pending;
   const rungDisabledReason = answersCard && promptCodingAgent
     ? 'Answer or cancel the pending question or permission request before changing the model and effort'
@@ -1076,27 +1035,10 @@ export function PromptInput() {
       </div>
     ),
   };
-  const clearDraftAction: HeaderActionSpec | null = hasText ? {
-    key: 'prompt-clear',
-    extraClass: 'prompt-clear',
-    label: 'Clear draft',
-    icon: () => <ClearIcon />,
-    onClick: () => {
-      const el = inputRef.current;
-      if (!el) return;
-      writeComposerValue(el, '');
-      const id = focusedThreadId.value;
-      if (id) updateCompose(id, { text: '' });
-      autoResize();
-      el.focus();
-    },
-  } : null;
   const members = composerRowMembers({
     codingAgentMenu: promptCodingAgent ? codingAgentMenuAction(promptCodingAgent) : null,
     attachImage: attachImageAction,
     readouts,
-    wipPreview: wipPreviewAction(focusedThread),
-    clearDraft: clearDraftAction,
     toggles: promptRowToggles(
       promptCodingAgent, focusedThread,
       sideQuestionRefusal === null ? sideQuestionToggleAction(sideQuestionMode, toggleSideQuestionMode) : null,
@@ -1120,15 +1062,8 @@ export function PromptInput() {
     () => foldActions.map((a) => (clusterKeys.has(a.key) ? 'cluster' : 'row')),
     [foldSignature],
   );
-  const pairAt = foldKeys.indexOf(DIFF_APPLY_MERGE.keys[0]);
-  const mergeSpec = useMemo<PromptMerge | null>(
-    () => (pairAt !== -1 && foldKeys[pairAt + 1] === DIFF_APPLY_MERGE.keys[1]
-      ? { ...DIFF_APPLY_MERGE, atKey: members.mergeAt }
-      : null),
-    [foldSignature],
-  );
-  const { folded: collapsedActions, merged } = usePromptActionCollapse(
-    promptActionsAreaRef, foldKeys, foldGroups, mergeSpec, composerCompact,
+  const collapsedActions = usePromptActionCollapse(
+    promptActionsAreaRef, foldKeys, foldGroups, composerCompact,
   );
   const hidden = foldActions.slice(0, collapsedActions);
   const foldedKeys = new Set(hidden.map((a) => a.key));
@@ -1157,13 +1092,6 @@ export function PromptInput() {
     ),
   };
   const renderMember = (a: HeaderActionSpec) => {
-    if (merged && mergeSpec && standing(a)) {
-      if (a.key === mergeSpec.keys[0]) {
-        const pair = foldActions.filter((m) => mergeSpec.keys.includes(m.key));
-        return <Fragment key={a.key}><DiffApplyMenu members={pair} attrs={foldAttrs(mergeSpec.foldKey)} /></Fragment>;
-      }
-      if (a.key === mergeSpec.keys[1]) return null;
-    }
     const mounted = mountedWhileFolded[a.key];
     if (mounted) return <Fragment key={a.key}>{mounted(foldedKeys.has(a.key))}</Fragment>;
     return standing(a) ? <Fragment key={a.key}>{renderHeaderAction(a, foldAttrs(a.key))}</Fragment> : null;

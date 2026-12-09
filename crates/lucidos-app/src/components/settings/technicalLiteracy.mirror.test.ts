@@ -14,7 +14,7 @@ import { technicalLiteracyOptions } from './ResponseStylesSection';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUST: string = readFileSync(
-  resolve(HERE, '../../../../lucidos-core/src/core/technical_literacy.rs'),
+  resolve(HERE, '../../../../lucidos-events/src/core/technical_literacy.rs'),
   'utf8',
 );
 

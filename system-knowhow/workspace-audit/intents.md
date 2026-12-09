@@ -1,7 +1,7 @@
 ---
 name: Workspace audit: intents
 description: The intents audit section: frontmatter, knowhow ids that resolve, intents shadowed by a same-id knowhow doc, and user-facing tone.
-sources: ["system-knowhow/intent-registry.md", "crates/lucidos-agents-api/src/engine/chat/process/system_prompt.rs"]
+sources: ["system-knowhow/intent-registry.md", "crates/lucidos-chat/src/engine/chat/process/system_prompt.rs"]
 ---
 
 # Workspace audit section: intents
@@ -15,9 +15,13 @@ the report. This file carries its scan, its checks and its fixes.
 No grep decides this section. Its checks read files and events directly,
 so it adds no row to the receipts.
 
-The registry implementation lives in `crates/lucidos-core/src/core/intents.rs`.
+The registry implementation lives in `crates/lucidos-content/src/core/intents.rs`.
 
 ## Checks
+
+- **Raw credentials in general scripts.** An intent directing a script or chat command to read stored `CRED_*`, `OAUTH_*` or credential aliases is **broken**. Use the HTTP proxy or engine mailbox broker. App/provider token approvals and approved engine proxy handshakes are separate boundaries; neither enables general raw execution. See `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
+
+- **Recommendations that depend on an unverified lookup.** Check how an intent uses partial or failed results. Require it to name the missing evidence before recommending, rather than treating a failed read as proof of absence.
 
 Version-build readings in the turn tail describe runtime state, not available intents.
 Use `system-knowhow/glossary/core-terms-15.md` § Build deferral when checking an intent that promises a new version.
@@ -32,6 +36,8 @@ Only a device in the Lucidos shell can change those lists.
 
 An intent that reads unattended trigger output must name a file read rather than rely on workspace memory.
 See `docs/system-events.md` § Artifact provenance and provider holds.
+
+Trigger grant cards raised during create or update save quietly by default. Only `wake_on_grant_answer: true` opens a follow-up turn after the owner answers.
 
 For each finding, capture: **location**, **what's wrong**, **which reference owns the rule** (link, don't quote), **suggested fix**.
 

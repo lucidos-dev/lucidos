@@ -60,6 +60,26 @@ impl RelayProbeCache {
         }
     }
 
+    pub fn record_passed(&self, key: &ProbeKey, generation: u64, verdict: &Verdict) {
+        if verdict.binding.is_none() {
+            return;
+        }
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.0 > generation {
+            return;
+        }
+        if slots.0 < generation {
+            *slots = (generation, HashMap::new());
+        }
+        slots.1.insert(
+            key.clone(),
+            Arc::new(tokio::sync::Mutex::new(Some(Probed::Passed {
+                verdict: verdict.clone(),
+                at: Instant::now(),
+            }))),
+        );
+    }
+
     pub async fn bound_verdict(&self, key: &ProbeKey, generation: u64) -> Option<Verdict> {
         let slot = {
             let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,10 +109,13 @@ impl RelayProbeCache {
     {
         let slot = {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if slots.0 != generation {
+            if slots.0 < generation {
                 *slots = (generation, HashMap::new());
             }
-            slots.1.entry(key.clone()).or_default().clone()
+            (slots.0 == generation).then(|| slots.1.entry(key.clone()).or_default().clone())
+        };
+        let Some(slot) = slot else {
+            return probe().await;
         };
         let mut probed = slot.lock().await;
         match probed.as_ref() {

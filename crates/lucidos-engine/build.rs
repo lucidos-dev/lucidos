@@ -123,7 +123,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn core_migrations_count_as_engine_source_changes() {
+    fn store_migrations_count_as_engine_source_changes() {
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let output = Command::new("git")
@@ -147,10 +147,10 @@ mod tests {
         git(&["commit", "--quiet", "--allow-empty", "-m", "base"]);
         let migration = repo
             .path()
-            .join("crates/lucidos-core/migrations/001_example.sql");
+            .join("crates/lucidos-store/migrations/001_example.sql");
         fs::create_dir_all(migration.parent().unwrap()).unwrap();
         fs::write(migration, "SELECT 1;").unwrap();
-        git(&["add", "crates/lucidos-core"]);
+        git(&["add", "crates/lucidos-store"]);
         git(&["commit", "--quiet", "-m", "migration"]);
         assert!(has_source_changes_between("HEAD^", "HEAD", repo.path()));
     }

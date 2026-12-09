@@ -31,7 +31,7 @@ A clean turn that ends while the thread holds a live event wait only re-syncs an
 
 The plan floor also withholds. A Lucidos-source branch with no approved implementation plan proposes nothing. Its turn end emits `ProposalWithheld` with the plan reason, and a live coding agent gets a `missing_plan` message (ADR 0397).
 
-**Apply acts only on a proposal.** Apply Now refuses a thread with nothing pending, and never turns unproposed work into a change. A standing apply drops when the settle withholds the work, and waits while unproposed work has no reason yet.
+**Apply acts only on a proposal.** Apply Now refuses a thread with nothing pending, and never turns unproposed work into a change. A *standing apply* waits through recoverable proposal holds, including missing hardening, and can wait for a coding-agent thread's first proposal. It ends if the work is carried by a parent or legacy successor instead. An arm bound to a change never follows a replacement proposal.
 
 The Diff button follows git separately. It can appear earlier, when the worktree post-commit hook moves the change state from `none` to `unproposed`.
 
@@ -43,7 +43,7 @@ A merge-conflict re-run, or any re-spawn, can propose on a *new* branch. `propos
 
 As a backstop, `LucidosEngine::apply_change` runs the same reconcile after a *successful* apply. It is gated on `ApplyStatus::Applied`, never `Noop`, `Hardening` or `Conflict`, which would discard a newer sibling. That covers the panel Apply, the no-live `apply_now` paths and the Apply-All driver. The live in-place merge path reconciles in `apply_now_success`.
 
-Without this, an orphaned `pending` row lingers on the abandoned branch. The frontend reads *any* pending row as "has pending changes", so it offers Apply and Discard and never Archive. The reconcile keys on branch and `change_id`, so same-branch multi-change survives. `discard_change` notifies the Apply-All driver, so discarding a batch member advances the batch. See `docs/plans/2026-07-01-orphaned-pending-change-blocks-archive.md`.
+Without this, an orphaned `pending` row lingers on the abandoned branch. The frontend reads *any* pending row as "has pending changes", so it offers Apply and Discard and never Archive. The reconcile keys on branch and `change_id`, so same-branch multi-change survives. `discard_change` notifies the Apply-All driver, so discarding a batch member advances the batch.
 
 **A proposal never takes a thread off an open question.** A thread parked on an unanswered `UserQuestionAsked` keeps `waiting_for_user_answer` through a `ChangeProposed`. So recovery after a restart never offers Apply over the question. Apply Now refuses a parked thread with a 409 and the `question_open` reason, or `question_unknown` when it cannot check. Every other Apply route refuses a parked thread whatever its status reads. See ADR 0293.
 

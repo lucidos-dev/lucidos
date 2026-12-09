@@ -16,7 +16,7 @@ const repoRoot: string = resolve(here, '../../../../..');
 const baseCss: string = readFileSync(resolve(stylesRoot, 'global/base.css'), 'utf-8');
 const sharedCss: string = readFileSync(resolve(stylesRoot, 'global/shared-components.css'), 'utf-8');
 const iframeCss: string = readFileSync(
-  resolve(repoRoot, 'crates/lucidos-agents-api/src/api/sdk_iframe.css'),
+  resolve(repoRoot, 'crates/lucidos-api/src/api/sdk_iframe.css'),
   'utf-8'
 );
 const typeScaleWalk: string = readFileSync(

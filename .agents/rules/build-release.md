@@ -31,31 +31,28 @@ paths:
   - "scripts/lib/onnxruntime_*.sh"
   - "crates/vendor/ort-sys/build.rs"
   - "scripts/lib/tauri_signing_key.sh"
-  # Carries beforeBuildCommand, which is the build gate's only hook inside
-  # `cargo tauri build`. Editing it is a build change, so this rule loads.
   - "crates/lucidos-app/tauri.conf.json"
   - "scripts/lib/updater_payload*.sh"
   - "scripts/lib/codesign.sh"
-  # The version-source release gate: see "One source of truth for the version".
   - "scripts/lib/version_sources*_test.sh"
   - "install.sh"
   - "uninstall.sh"
   - "rust-toolchain.toml"
-  - ".github/workflows/release-tarballs.yml"
-  - ".github/workflows/install-smoke.yml"
-  - ".github/workflows/e2e.yml"
+  - ".github/workflows/*.yml"
   - "scripts/check-e2e-workflow.sh"
   - "scripts/lib/check_e2e_workflow_test.sh"
-  # The mirror's one-door gate: see "The mirror has one door" below.
   - "scripts/check-mirror-pushers.sh"
   - "scripts/mirror-push-gate.sh"
   - "scripts/lib/check_mirror_pushers_test.sh"
   - "scripts/lib/plan_archive.sh"
-  # The Local publisher; see "Named update channels" below.
   - "scripts/publish-local-channel.sh"
   - "scripts/lib/local_channel*.sh"
   - "scripts/lib/update_channel_feed*"
   - "scripts/lib/release_channel*.py"
+  - "scripts/*agent-verdict*.sh"
+  - "scripts/lib/agent_*"
+  - "scripts/lib/r2_put*"
+  - "scripts/updates-worker/*"
 ---
 
 # Build, Packaging & Installer

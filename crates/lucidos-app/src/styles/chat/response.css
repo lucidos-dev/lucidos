@@ -493,6 +493,25 @@ html[data-theme-mode="dark"] .thread-skeleton-block {
     gap: 0.75rem;
 }
 
+.question-batch {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
+    margin-bottom: 0.5rem;
+}
+
+.question-batch-count {
+    color: var(--text-muted);
+    font-size: var(--font-size-xs);
+    margin-inline-end: 0.25rem;
+}
+
+.question-batch .label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
 .question-text {
     color: var(--text-primary);
     font-size: var(--font-size-md);

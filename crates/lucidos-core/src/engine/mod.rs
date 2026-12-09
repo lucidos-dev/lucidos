@@ -1,25 +1,46 @@
-pub mod chat_image;
+pub mod branch_recovery_queries;
+pub mod card_queue_prompt;
 pub mod consumption_claim;
-pub mod continuation_reason;
 pub mod event_bus;
-pub mod form_requests;
-pub mod handoff_sql;
+pub mod git_ops;
+pub mod home_thread;
+pub mod in_place_merge;
 pub mod pending_handoff;
-pub mod provider_events;
-pub mod provider_rejection;
+pub mod permission;
 pub mod proxy_auth_layer;
 pub mod proxy_token_cache;
-pub mod question_park_sql;
-pub mod question_parsing;
 pub mod session_scope;
 pub mod standing_instruction;
-pub mod switch_recovery_sql;
 pub mod thread_events;
 pub mod thread_family;
 pub mod thread_lifecycle;
-pub mod thread_state;
-pub mod trigger_context;
-pub mod widget_embed;
+pub mod worktree_artifacts;
+pub mod worktree_provision;
+pub mod worktree_removal;
+
+pub use lucidos_events::engine::{
+    chat_image, continuation_reason, handoff_sql, provider_events, provider_rejection,
+    question_park_sql, question_parsing, switch_recovery_sql, thread_state, tool_arguments,
+    trigger_context, widget_embed,
+};
 
 #[doc(hidden)]
 pub mod event_bus_test_support;
+
+#[macro_export]
+macro_rules! turn_terminal_events {
+    () => {
+        "'ResponseGenerated','ResponseCanceled','ResponseAborted','ResponseFailed',\
+         'CodingAgentIdled','SessionEnded'"
+    };
+}
+
+#[macro_export]
+macro_rules! turn_activity_events {
+    () => {
+        "'TextStreamed','Thinking','ThoughtStreamed','ToolCalled','ToolResult',\
+         'CodingAgentTextStreamed','CodingAgentToolCalled','CodingAgentToolResult'"
+    };
+}
+
+pub use crate::{turn_activity_events, turn_terminal_events};

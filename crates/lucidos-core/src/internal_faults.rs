@@ -1,32 +1,13 @@
 use crate::engine::event_bus::EventBus;
-pub use lucidos_diagnostic_log::fault::{FaultKind, Inbox};
+pub use lucidos_store::internal_faults::{
+    install, record_pending, to_wire_fault_kind, FaultKind, Inbox,
+};
 use std::path::Path;
 use std::sync::OnceLock;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-static INBOX: OnceLock<Inbox> = OnceLock::new();
 type Barrier = tokio::sync::oneshot::Sender<Result<(), String>>;
 static WORKER: OnceLock<tokio::sync::mpsc::Sender<Barrier>> = OnceLock::new();
-
-/// INVARIANT: Install before constructing the engine, so pre-DB panics survive too.
-pub fn install(workspace: &Path) {
-    if INBOX.set(Inbox::new(workspace)).is_err() {
-        return;
-    }
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        record_pending(FaultKind::Panic);
-        previous(info);
-    }));
-}
-
-pub fn record_pending(kind: FaultKind) {
-    if let Some(inbox) = INBOX.get() {
-        if let Err(e) = inbox.record(kind) {
-            crate::log_legacy!("[InternalFault] could not persist {}: {}", kind.as_str(), e);
-        }
-    }
-}
 
 pub async fn drain(inbox: &Inbox, bus: &EventBus) -> Result<(), Error> {
     for (kind, id) in inbox.pending()? {

@@ -30,6 +30,8 @@ One part of the `system-knowhow/workspace-audit/triggers` audit section. Load ev
       )"
   ```
 
+  This finds candidate commands, not proof of a specific side effect. A background start is not a completed command, and a failed command may already have changed data.
+
   Review the command against that trigger's `program_grants` in `lucidos triggers list`. Report the trigger's link, the uncovered program and one example command. Severity: **broken** while the guard is on, since the next such run fails with a notification. Skip the check when the workspace turned the guard off. A failed run's text ends with a `Decision trace:` line, which names the layer that gated the command.
 
 - **A trigger script that reaches the workspace database through libpq defaults.** The `scripts` section owns the check and its fix (`system-knowhow/workspace-audit/scripts.md`, the `db-defaults` scan). Its scan covers `data/triggers/**/scripts/**` too. Report those hits once, under the trigger. Severity: **broken**, since each fire now fails to connect.
@@ -87,10 +89,10 @@ The review is a Lucidos Agent thread that asks one trigger per card.
 Each card saves its grants without running the trigger.
 
 A blocked intent run's permission request offers Allow once or Always allow, and the run carries on. A blocked script run's request grants and reruns. Both also offer Always deny.
-A program or folder the trigger's run ended on with no card may be a *trigger deny* (`system-knowhow/triggers/grouping-triggers.md` § Trigger denies).
-Report it, and leave lifting the deny to the owner in the trigger's details.
-If the result says the guard could not rule out workspace deletion, cite
-`system-knowhow/running-python/pick-the-right-tool.md` § The command guard (dangerous commands are gated).
+A run that ended with no card may have hit a *trigger deny* (`system-knowhow/triggers/grouping-triggers.md` § Trigger denies).
+Report a confirmed deny and leave lifting it to the owner.
+If the guard says it could not offer a covering grant or rule out workspace deletion, report that refusal instead.
+See `system-knowhow/running-python/pick-the-right-tool.md` § The command guard.
 
 Recommend an owner-started coding agent where outside content steers the trigger.
 

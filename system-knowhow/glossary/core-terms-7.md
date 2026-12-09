@@ -78,10 +78,10 @@ A one-way grant from one *workspace gateway* to another: gateway B lets gateway 
 The grant is one-way: general access both ways means pairing twice. Pairing alone gives B no return authority. A serves its own frontend for remote workspaces; B supplies data and sandboxed content, without A's browser authority (ADR 0723).
 
 **Unpair** on B ends it on A's next request. **Remove** on A ends it on A and asks B to forget it too. Gateways pair over `https` only, except on loopback, where nothing crosses a network.
-See also: *gateway pairing secret*, *remote gateway*, `system-knowhow/remote-access/settings-access-2.md` § Pair a gateway.
+See also: *gateway pairing secret*, *remote gateway*, `system-knowhow/remote-access/settings-access-2.md` § Paired gateways.
 
 ### Gateway pairing secret
-The one-time secret that makes a *gateway pairing*: `lgp_` and 26 more characters, pasted rather than typed. It works once and expires in five minutes. It is long enough that no flood of guesses can find it, so it is accepted from any address and never rate limited (ADR 0615). It never pairs a device, and a device's *pairing secret* never pairs a gateway. Two places mint one: **Settings → Access → Pair a gateway**, and `lucidos pair --gateway`.
+The one-time secret that makes a *gateway pairing*: `lgp_` and 26 more characters, pasted rather than typed. It works once and expires in five minutes. It is long enough that no flood of guesses can find it, so it is accepted from any address and never rate limited (ADR 0615). It never pairs a device, and a device's *pairing secret* never pairs a gateway. Two places mint one: **Add gateway** under **Settings → Access → Paired gateways**, and `lucidos pair --gateway`.
 See also: *gateway pairing*, *pairing secret*, `system-knowhow/lucidos-cli/subcommands-14.md` § `lucidos pair`.
 
 ### Manage grant
@@ -98,7 +98,7 @@ See also: *gateway pairing*, `system-knowhow/remote-access/settings-access-2.md`
 
 ### Gateway switcher
 The row of pills above the Workspaces list that picks which gateway the list shows: **This gateway** first, then each *remote gateway* with a dot for whether it answers. **This gateway** keeps the usual list, local and remote rows mixed. Picking a remote lists its workspaces, and **New workspace**, **Restore**, **Start** and **Stop** act there when its *control grant* is on (ADR 0811). It shows only while a remote gateway is paired.
-The same switcher heads every page of the Settings **Gateway** group (Access, Devices, Users, Updates & Installs) and picks whose pages they show. Inside a *remote workspace* it opens on that workspace's gateway. A remote gateway's Devices and Users need its *manage grant* or *admin grant*. Its Access and Updates & Installs pages do not open from another gateway yet, and the page says to open them on that gateway itself.
+The same switcher heads every page of the Settings **Gateway** group (Access, Devices, Users, Updates & Installs) and picks whose pages they show. Inside a *remote workspace* it opens on that workspace's gateway. A remote gateway's Devices and Users need its *manage grant* or *admin grant*. Its Access page needs its *admin grant*. Open Updates & Installs on the gateway itself.
 See also: *admin grant*, *control grant*, *manage grant*, *remote workspace*.
 
 ### Restore upload
@@ -123,12 +123,14 @@ See also: *gateway pairing*, *remote gateway*.
 
 ### Remote gateway
 Another *workspace gateway* this one has a *gateway pairing* with, listed under **Settings → Access → Remote gateways**. You give it a short name, such as `cloud`, when you add it.
-See also: *gateway pairing*, *remote workspace*, `system-knowhow/remote-access/settings-access-2.md` § Pair a gateway.
+See also: *gateway pairing*, *remote workspace*, `system-knowhow/remote-access/settings-access-2.md` § Paired gateways.
 
 ### Remote start setting
-A setting on one incoming *gateway pairing*, on the gateway being opened: may agents on the other gateway start threads here? **Allow** starts the thread at once. **Ask** starts it parked on a **Remote start** card, and no model call runs until the owner taps an answer. **Deny** refuses the spawn before a thread exists. Every pairing starts at Deny, existing ones included. Reads are not affected (ADR 0725).
+A setting on one incoming *gateway pairing*, on the gateway being opened: may agents on the other gateway start threads here? **Allowed** starts the thread at once. **Ask me** starts it parked on a **Remote start** card, and no model call runs until the owner answers. **Refused** blocks the spawn before a thread exists.
 
-Set it under **Settings → Access → Pair a gateway**, or with **Always allow** or **Always deny** on the card.
+A secret minted locally defaults to **Ask me**. A secret minted through the Admin hop starts at **Refused**. Existing pairings keep their setting. Reads do not depend on it (ADR 0725).
+
+Set **Thread starts** under **Settings → Access → Paired gateways**, or use **Always allow** or **Always deny** on the card.
 See also: *gateway pairing*, *return access grant*, `system-knowhow/remote-access/settings-access-2.md` § Remote start setting.
 
 ### Remote workspace

@@ -24,10 +24,22 @@
 }
 
 .compose-destination-row {
+    --compose-destination-control-height: 1.5rem;
+    --compose-toggle-track-padding: 0.125rem;
     display: flex;
     flex-wrap: wrap-reverse;
     align-items: center;
     gap: 0.375rem;
+    max-width: 100%;
+}
+
+.compose-destination-row[data-stacked="true"] {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: flex-start;
+}
+
+.compose-destination-row[data-stacked="true"] .compose-destination-picker {
     max-width: 100%;
 }
 
@@ -39,6 +51,7 @@
 
 .compose-destination-row .compose-destination-picker .dropdown-trigger {
     min-width: 0;
+    height: var(--compose-destination-control-height);
 }
 
 @media (--phone-layout) {
@@ -49,6 +62,10 @@
 
     .compose-destination-row .compose-destination-picker {
         flex: 1 1 auto;
+    }
+
+    .compose-destination-row[data-stacked="true"] .compose-destination-picker {
+        width: 100%;
     }
 
     .compose-destination-row .compose-destination-picker .dropdown-trigger {
@@ -92,7 +109,7 @@
 
 @media (--phone-layout) {
     .compose-coding-agent-pills {
-        max-height: calc(var(--coding-agent-pill-height) + 0.5rem + 2 * (var(--focus-ring-width) + var(--pill-bar-hit-slop, 0rem)));
+        max-height: calc(var(--compose-destination-control-height) + 2 * (var(--focus-ring-width) + var(--pill-bar-hit-slop, 0rem)));
         transition:
             opacity var(--duration-normal) cubic-bezier(0.2, 0, 0, 1),
             transform var(--duration-normal) cubic-bezier(0.2, 0, 0, 1),
@@ -115,8 +132,12 @@
 }
 
 .compose-coding-agent-pills > .segmented-control {
+    --coding-agent-pill-height: calc(var(--compose-destination-control-height) - 2 * var(--compose-toggle-track-padding));
     flex-wrap: nowrap;
     flex-shrink: 0;
+    height: var(--compose-destination-control-height);
+    padding: var(--compose-toggle-track-padding);
+    align-items: center;
 }
 
 @media (pointer: coarse) {
@@ -571,6 +592,7 @@
 .prompt-actions-right .icon-btn.header-icon {
     transform: none;
     margin-block: -0.375rem;
+    margin-inline: -0.25rem;
 }
 
 .prompt-actions-row .icon-btn.header-icon[data-role="waiting-indicator"] {

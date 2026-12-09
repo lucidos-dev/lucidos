@@ -1,10 +1,12 @@
 use super::*;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use uuid::Uuid;
 
 const SETTLE: Duration = Duration::from_millis(50);
 
 fn tails(order: &InputOrder) -> usize {
-    lock(&order.threads).tails.len()
+    order.tracked_tail_count()
 }
 
 async fn is_released(turn: &mut InputTurn) -> bool {

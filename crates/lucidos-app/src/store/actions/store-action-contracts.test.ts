@@ -16,7 +16,7 @@ describe('store action contracts with the backend', () => {
   it('lets the page report a capture timeout before the engine gives up waiting', () => {
     const page = handlerBody(source('./apps.ts'), 'export async function captureAppUI(');
     const deadline = numberIn(page, /setTimeout\([^\n]*deadline exceeded[^\n]*,\s*([\d_]+)\)/);
-    const engine = rust('lucidos-agents-api/src/engine/tools/app_capture.rs');
+    const engine = rust('lucidos-engine/src/engine/ports/tools.rs');
     const budget = numberIn(engine, /const CAPTURE_TIMEOUT[^=]*= Duration::from_secs\(([\d_]+)\)/) * 1000;
     expect(deadline).toBeGreaterThan(0);
     expect(deadline).toBeLessThan(budget);
@@ -29,14 +29,14 @@ describe('store action contracts with the backend', () => {
   });
 
   it('still accepts the desktop banner request after the engine has waited for page answers', () => {
-    const engine = rust('lucidos-engine/src/scheduler/push.rs');
+    const engine = rust('lucidos-core/src/ports/notifications/mod.rs');
     const deadline = numberIn(engine, /const DEADLINE_MS[^=]*=\s*([\d_]+)/);
     expect(numberIn(source('./native-push.ts'), /const NATIVE_PUSH_STALE_AFTER_MS = ([\d_]+)/))
       .toBeGreaterThanOrEqual(deadline);
   });
 
   it('refreshes Backup settings for the keys registered by the engine', () => {
-    const catalog = rust('lucidos-core/src/core/preference_catalog.rs');
+    const catalog = rust('lucidos-store/src/core/preference_catalog.rs');
     const engine = [...catalog.matchAll(/key: "(backup_(?:provider|schedule|retention))"/g)].map(([, key]) => key).sort();
     const client = /const BACKUP_PREFERENCE_KEYS = new Set\(\[([^\]]+)\]\)/.exec(source('./thread-sync.ts'))?.[1] ?? '';
     const listenedFor = [...client.matchAll(/['"]([^'"]+)['"]/g)].map(([, key]) => key).sort();
@@ -45,7 +45,7 @@ describe('store action contracts with the backend', () => {
   });
 
   it('uses the same complete notification projection for list rows and detail', () => {
-    const store = rust('lucidos-engine/src/scheduler/notifications.rs');
+    const store = rust('lucidos-core/src/ports/notifications/store.rs');
     for (const method of ['get_filtered', 'get_by_id']) {
       const body = handlerBody(store, `pub async fn ${method}(`);
       expect(body).toMatch(/query_as::<_, Notification>\(/);

@@ -8,7 +8,7 @@ import { dirname, resolve } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '../../../../../..');
-const COMMAND_GUARD = 'crates/lucidos-core/src/engine/thread_events/permission/side_effect.rs';
+const COMMAND_GUARD = 'crates/lucidos-events/src/engine/thread_events/permission/side_effect.rs';
 const SDK_TRIGGERS = 'packages/lucidos-sdk/src/triggers.ts';
 
 function source(file: string): string {

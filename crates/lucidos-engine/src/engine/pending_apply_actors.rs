@@ -26,7 +26,7 @@ pub struct PendingApplyActors {
 }
 
 impl PendingApplyActors {
-    pub(crate) fn stash(&self, change_id: Uuid, actor: MessageOrigin) {
+    pub fn stash(&self, change_id: Uuid, actor: MessageOrigin) {
         match self.inner.lock() {
             Ok(mut g) => {
                 g.insert(change_id, actor);

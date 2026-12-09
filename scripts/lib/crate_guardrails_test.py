@@ -271,6 +271,92 @@ class GraphTests(Fixture):
         ]
         self.run_check("graph", failure="workspace dependency cycle")
 
+    def test_foundation_split_radius_exemption(self):
+        base, core, engine, outside = "lucidos-base", "lucidos-core", "lucidos-engine", "lucidos-gateway"
+        self.package(base)
+        self.package(core, (base, None))
+        self.package(engine, (core, None), kinds=("test",))
+        self.package(outside, kinds=("test",))
+        self.write(
+            "crates/crate-tiers.tsv",
+            f"{base}\t-3\n{core}\t2\tengine\n{engine}\t4\tengine\n{outside}\t4\n",
+        )
+        self.write(f"crates/{base}/src/lib.rs", "pub fn base() {}\n")
+        self.write(f"crates/{core}/src/lib.rs", "pub fn core() {}\n")
+        self.write(f"crates/{engine}/tests/feature.rs", "\n" * 150_001)
+        self.write(f"crates/{outside}/tests/feature.rs", "\n" * 10)
+        baseline = "crates/crate-graph-baseline.tsv"
+        self.write(
+            baseline,
+            f"depth\t2\n{base}\t{core},{engine}\n{core}\t{engine}\n{engine}\t\n{outside}\t\n",
+        )
+        self.git("add", "crates")
+        self.git("commit", "-qm", "baseline")
+        self.run_check("graph")
+
+        # A new tier 0..2 engine crate whose existing dependents stay inside
+        # lucidos-core and its main dependents is exempt from the 150k cap.
+        events = "lucidos-events"
+        self.package(events)
+        self.packages[1]["dependencies"] = [
+            {"name": events, "kind": None, "path": str(self.repo / "crates" / events)}
+        ]
+        self.write(
+            "crates/crate-tiers.tsv",
+            f"{base}\t-3\n{events}\t0\tengine\n{core}\t2\tengine\n{engine}\t4\tengine\n{outside}\t4\n",
+        )
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.run_check("graph")
+
+        # An existing dependent outside lucidos-core's main dependents fails.
+        self.packages[3]["dependencies"].append(
+            {"name": events, "kind": None, "path": str(self.repo / "crates" / events)}
+        )
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.run_check("graph", failure=f"{events}: new crate exceeds 150000")
+        self.packages[3]["dependencies"].clear()
+
+        # A new tier >= 3 crate over 150k still fails even with the same dependents.
+        tier3 = "lucidos-mid"
+        self.package(tier3, (core, None))
+        self.packages[1]["dependencies"].clear()
+        self.packages[2]["dependencies"] = [
+            {"name": tier3, "kind": None, "path": str(self.repo / "crates" / tier3)}
+        ]
+        self.write(
+            "crates/crate-tiers.tsv",
+            f"{base}\t-3\n{events}\t0\tengine\n{core}\t2\tengine\n{tier3}\t3\tengine\n"
+            f"{engine}\t4\tengine\n{outside}\t4\n",
+        )
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.run_check("graph", failure=f"{tier3}: new crate exceeds 150000")
+
+        # A new support crate (tier < 0) over 150k is not exempt.
+        self.packages.pop()
+        self.packages[2]["dependencies"] = [
+            {"name": core, "kind": None, "path": str(self.repo / "crates" / core)}
+        ]
+        support = "lucidos-support"
+        self.package(support)
+        self.packages[1]["dependencies"] = [
+            {"name": support, "kind": None, "path": str(self.repo / "crates" / support)}
+        ]
+        self.write(
+            "crates/crate-tiers.tsv",
+            f"{base}\t-3\n{support}\t-3\n{events}\t0\tengine\n{core}\t2\tengine\n"
+            f"{engine}\t4\tengine\n{outside}\t4\n",
+        )
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.run_check("graph", failure=f"{support}: new crate exceeds 150000")
+
+        # An untiered oversized new crate fails cleanly instead of raising KeyError.
+        self.write(
+            "crates/crate-tiers.tsv",
+            f"{base}\t-3\n{events}\t0\tengine\n{core}\t2\tengine\n"
+            f"{engine}\t4\tengine\n{outside}\t4\n",
+        )
+        self.run_check("graph", failure=f"missing workspace tiers: {support}")
+
     def test_coding_agent_variant_branch_guard(self):
         engine = "lucidos-engine"
         leaf = "lucidos-agent-sample"

@@ -38,6 +38,6 @@ describe('ChatExchange reads of the thread flags', () => {
     const reads = readsOf('threadAwaitingAnswer');
     expect(reads).toHaveLength(2);
     expect(reads.some((line) => line.includes('exchangeStatus('))).toBe(true);
-    expect(reads.some((line) => line.includes('isQueuedUserMessage && threadAwaitingAnswer'))).toBe(true);
+    expect(reads.some((line) => line.includes('isQueuedMessage && threadAwaitingAnswer'))).toBe(true);
   });
 });

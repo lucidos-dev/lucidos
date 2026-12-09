@@ -92,7 +92,11 @@ pub enum ScopeBinding {
     /// A secret the engine paired with a fixed upstream when it resolved the
     /// target, from an input no API caller can write. That upstream is the
     /// scope. `what` names the secret for the refusal message.
-    Pinned { what: String, base_url: String },
+    Pinned {
+        what: String,
+        base_url: String,
+    },
+    OAuthProvider(String),
 }
 
 /// Whether a layer wants the pipeline to retry once after a 401.

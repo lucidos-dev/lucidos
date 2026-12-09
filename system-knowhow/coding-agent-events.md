@@ -98,6 +98,8 @@ Differences a workspace can observe:
 
 Two recurring confusions: there is no `CodingAgentPermission*Event` separate from `UserQuestionAsked`, and there is no `CodingAgentErrored` event at all.
 
+An engine-raised permission card also uses `UserQuestionAsked` and `UserQuestionAnswered`. It does not have a blocked question tool. The answer starts a new turn only if `permission_request.wakes_thread` is `true`.
+
 An event hook also uses `UserQuestionAsked` and `UserQuestionAnswered`. Its card carries `hook_input` and can appear before the first message. An owner can pick a choice, write a `FreeText` reply, or cancel. An answer can open another card before the original message runs.
 
 For the **full ThreadEvent enum**, with persistence and triggerability for every variant, see `system-knowhow/thread-events.md`. This file is the coding-agent deep-dive.

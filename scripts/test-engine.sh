@@ -30,13 +30,13 @@
 # which the sweep keeps. setup_test_db builds and retires those itself.
 #
 # Usage:
-#   ./scripts/test-engine.sh                  # all engine library suites
-#   ./scripts/test-engine.sh --engine        # orchestration library only
-#   ./scripts/test-engine.sh --core          # core library only
-#   ./scripts/test-engine.sh --agents        # agent API library only
+#   ./scripts/test-engine.sh                  # all engine library + integration suites
+#   ./scripts/test-engine.sh --engine        # orchestration library + integration tests
+#   ./scripts/test-engine.sh --core          # core library + integration tests
+#   ./scripts/test-engine.sh --agents        # agent API library + integration tests
 #   ./scripts/test-engine.sh --package <name> # only the named packages (repeatable)
 #                                             # with a suite flag, adds to that suite
-#   ./scripts/test-engine.sh --package-targets # include executable and integration tests
+#   ./scripts/test-engine.sh --package-targets # include executable and doc tests too
 #   ./scripts/test-engine.sh --full           # full library and executable package suites
 #   ./scripts/test-engine.sh --fresh          # recreate the test DB container first
 #   ./scripts/test-engine.sh -- <cargo args>  # everything after -- is appended to
@@ -75,6 +75,7 @@ PG_PORT="${LUCIDOS_TEST_PG_PORT:-5510}"  # apart from the shared workspace Postg
 
 FULL=0
 PACKAGE_TARGETS=0
+TESTS_ONLY=0
 SUITE=
 FRESH=0
 PASSTHRU=()
@@ -87,6 +88,7 @@ while [ $# -gt 0 ]; do
         --agents) SUITE=agents; shift ;;
         --full)  FULL=1; shift ;;
         --package-targets) PACKAGE_TARGETS=1; shift ;;
+        --tests-only) TESTS_ONLY=1; shift ;;
         --package) EXTRA_PACKAGES+=("${2:?--package needs a package name}"); shift 2 ;;
         --fresh) FRESH=1; shift ;;
         --)      shift; PASSTHRU=("$@"); break ;;
@@ -258,26 +260,26 @@ if ! pg_client_covers_server "$CLIENT_VERSION" "$SERVER_VERSION"; then
     exit 1
 fi
 
+# Reclaim leaked test databases and temporary private storage on exit,
+# including SIGINT/SIGTERM. Registered after ensure_test_pg so the container
+# exists when the trap fires.
 TEST_PRIVATE_DIR=""
-if [ -z "${LUCIDOS_PRIVATE_DIR:-}" ]; then
-    # Isolate unit tests from the host's ~/.lucidos/private, which is hidden
-    # inside sandboxed coding-agent sessions and holds real user secrets.
-    TEST_PRIVATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lucidos-test-private.XXXXXX")"
-    export LUCIDOS_PRIVATE_DIR="$TEST_PRIVATE_DIR"
-fi
-
-cleanup_test_run() {
-    sweep_orphan_test_dbs
+cleanup_test_env() {
     if [ -n "$TEST_PRIVATE_DIR" ]; then
         rm -rf "$TEST_PRIVATE_DIR"
     fi
+    sweep_orphan_test_dbs
 }
+trap cleanup_test_env EXIT
 
-# Reclaim leaked test databases after the run completes (covers normal exit plus
-# SIGINT/SIGTERM); a previous run hard-killed before its trap fired is caught by
-# the next invocation's sweep. Registered after ensure_test_pg so the container
-# is guaranteed to exist when the trap fires.
-trap cleanup_test_run EXIT
+# Scope LUCIDOS_PRIVATE_DIR to the test process so tests never hit a confined
+# ~/.lucidos/private while the build-slot broker keeps the caller's environment.
+TEST_ENV=()
+if [ -z "${LUCIDOS_PRIVATE_DIR:-}" ]; then
+    _test_tmp="${TMPDIR:-/tmp}"
+    TEST_PRIVATE_DIR="$(mktemp -d "${_test_tmp%/}/lucidos-test-private.XXXXXX")"
+    TEST_ENV=(env "LUCIDOS_PRIVATE_DIR=$TEST_PRIVATE_DIR")
+fi
 
 cd "$PROJECT_DIR"
 
@@ -305,7 +307,7 @@ case "$FULL:$SUITE" in
         list="$(python3 "$SCRIPT_DIR/lib/crate_guardrails.py" engine-packages --libraries)" ;;
     0:core) list=lucidos-core ;;
     0:engine) list=lucidos-engine ;;
-    0:agents) list=lucidos-agents-api ;;
+    0:agents) list=lucidos-api ;;
     0:packages) list= ;;
 esac
 PACKAGES=()
@@ -325,15 +327,17 @@ if [ "${#PACKAGES[@]}" -eq 0 ]; then
     echo "no engine packages selected" >&2
     exit 2
 fi
-TEST_ARGS=(--no-fail-fast --lib)
-if [ "$FULL" = 1 ] || [ "$PACKAGE_TARGETS" = 1 ]; then
-    TEST_ARGS=()
+TEST_ARGS=(--no-fail-fast --lib --tests)
+if [ "$TESTS_ONLY" = 1 ]; then
+    TEST_ARGS=(--no-fail-fast --tests)
+elif [ "$FULL" = 1 ] || [ "$PACKAGE_TARGETS" = 1 ]; then
+    TEST_ARGS=(--no-fail-fast)
 fi
 echo "[test] cargo test --locked ${PACKAGES[*]} ${TEST_ARGS[*]-}"
 run_engine_tests() {
     "$SLOT" --label "engine test build" -- \
         cargo test --locked --no-run "${PACKAGES[@]}" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} ${PASSTHRU[@]+"${PASSTHRU[@]}"} || return $?
     "$SLOT" --label "engine tests" -- "${LIMIT[@]}" "engine tests" -- \
-        cargo test --locked "${PACKAGES[@]}" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} ${PASSTHRU[@]+"${PASSTHRU[@]}"}
+        ${TEST_ENV[@]+"${TEST_ENV[@]}"} cargo test --locked "${PACKAGES[@]}" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} ${PASSTHRU[@]+"${PASSTHRU[@]}"}
 }
 build_slot_leased "engine tests" run_engine_tests

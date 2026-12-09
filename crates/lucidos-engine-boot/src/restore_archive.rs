@@ -21,12 +21,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = dotenvy::dotenv();
     let key_text = std::env::var("LUCIDOS_RESTORE_KEY")
         .map_err(|_| "restore-archive: LUCIDOS_RESTORE_KEY env var is required")?;
-    let key: lucidos_core::core::backup::crypto::OpeningKey = key_text
+    let key: lucidos_engine::core::backup::crypto::OpeningKey = key_text
         .parse()
         .map_err(|e| format!("restore-archive: {e}"))?;
     let database_url = lucidos_core::core::database_url();
 
-    let warnings = lucidos_core::core::backup::restore_archive_into(
+    let warnings = lucidos_engine::core::backup::restore_archive_into(
         &workspace_dir,
         &database_url,
         key,

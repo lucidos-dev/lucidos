@@ -16,4 +16,5 @@ hmac = "0.12"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.22"
 lucidos-local-token = { path = "../lucidos-local-token" }

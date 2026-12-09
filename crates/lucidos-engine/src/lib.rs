@@ -8,13 +8,47 @@ pub use lucidos_core::{
     typed_log_line,
 };
 
+pub mod api_shared;
 pub mod app_reach_policy;
 pub use lucidos_core::boot_failure;
 pub use lucidos_core::boot_report;
 pub use lucidos_core::capability_manifest;
 #[doc(hidden)]
 pub mod codegen_inputs;
-pub use lucidos_core::core;
+pub mod core {
+    pub use lucidos_content::core::*;
+    pub use lucidos_content::core::{
+        base_path, credentials, data_prefixes, secret_store, technical_literacy,
+    };
+    pub use lucidos_core::core::*;
+    pub use lucidos_snapshot::core::*;
+
+    pub mod workspace_relocation {
+        pub use lucidos_core::core::workspace_relocation::*;
+
+        /// INVARIANT: The engine owns the workspace and has not started work when this runs.
+        pub async fn at_boot(
+            bus: &crate::engine::event_bus::EventBus,
+            workspace: &std::path::Path,
+        ) -> Result<Option<AppliedRelocation>, Box<dyn std::error::Error + Send + Sync>> {
+            let Some(relocation) =
+                lucidos_home::workspace_relocation::WorkspaceRelocation::load(workspace)?
+            else {
+                return Ok(None);
+            };
+            if let Some(sequence) = applied_sequence(bus.pool(), &relocation).await? {
+                return Ok(Some(AppliedRelocation::from_applied(relocation, sequence)));
+            }
+            lucidos_content::core::repositories::RepositoryStore::relocate_workspace_paths(
+                bus,
+                &relocation,
+            )
+            .await?;
+            Ok(Some(commit_boot_relocation(bus, relocation).await?))
+        }
+    }
+}
+pub mod core_backup_oauth;
 pub use lucidos_core::diagnostic_bundles;
 pub use lucidos_core::diagnostic_log;
 pub mod engine;
@@ -28,12 +62,29 @@ pub use lucidos_core::gateway_users;
 #[cfg(test)]
 mod guard_tests;
 pub use lucidos_core::internal_faults;
-pub mod landing_gateway;
-pub use lucidos_core::llm;
-pub mod mcp;
-pub mod memory;
-#[cfg(test)]
-mod migration_tests;
+pub mod llm {
+    pub use lucidos_llm::llm::*;
+}
+pub use {async_compression, tokio_util};
+pub mod mcp {
+    pub use lucidos_core::ports::guard::{
+        describe_dropped_mcp_tools, dropped_notice, mcp_tool_char_ceiling,
+        mcp_tool_char_ceiling_for, parse_mcp_tool_name, McpBudget, McpCostTotals, McpDroppedTools,
+        McpManagerHandle, McpServerStatus, McpStartFailure, McpStartOutcome, McpStopOutcome,
+        McpToolSurface, McpToolsSource, NoopMcpManager, CALLABLE_NOW,
+    };
+}
+pub mod memory {
+    pub use lucidos_core::ports::memory::{
+        cosine_similarity, model_id_from_env, CorrectedMemory, CorrectionRefusal, CorrectionReply,
+        EmbedderSlot, EmbeddingModelLoadState, EmbeddingModelStatus, EmbeddingProvider,
+        ExtractedFact, ImportanceDistribution, MemoryEntry, MemoryIndexHandle, MemorySource,
+        MemoryStats, QueryClassification, SearchResult, SimilarEntry, TopicCount,
+        DEFAULT_EMBEDDING_MODEL, EMBEDDER_UNAVAILABLE, EXTRACTOR_VERSION, MEMORY_CORRECTED,
+        MEMORY_CORRECTION_THRESHOLD, MODEL_BGE_SMALL_EN, MODEL_MULTILINGUAL_E5_SMALL,
+        RETRIEVAL_MIN_IMPORTANCE, RETRIEVAL_MIN_SIMILARITY,
+    };
+}
 pub use lucidos_core::net_config;
 pub use lucidos_core::paths;
 #[cfg(test)]
@@ -43,21 +94,21 @@ pub mod scheduler;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support {
-    #[cfg(test)]
-    pub use crate::engine_test_support::boot_mock_engine;
     pub use crate::engine_test_support::{
-        boot_mock_engine_with_host, test_coding_agent_registry, Fixed384Embedder,
+        boot_mock_engine, boot_mock_engine_with_host, spawn_self_signed_ok_upstream,
+        test_coding_agent_registry,
+    };
+    pub use lucidos_content::test_support::{
+        seed_oauth_account, seed_oauth_account_with_desired, seed_oauth_connection,
     };
     pub use lucidos_core::test_support::*;
 
-    #[cfg(test)]
     pub async fn setup_test_db() -> (sqlx::PgPool, String) {
         crate::core::secret_store::key_store::install_test_key_store();
         lucidos_core::test_support::setup_test_db().await
     }
 }
 pub mod triggers;
-pub mod voice;
 
 pub use engine::LucidosEngine;
 
@@ -159,39 +210,6 @@ pub fn build_identity() -> &'static BuildIdentity {
 pub(crate) mod test_util {
     use crate::memory::EmbeddingProvider;
     use async_trait::async_trait;
-
-    #[cfg(feature = "real-embedder-tests")]
-    enum SharedEmbedder {
-        Ready(crate::memory::FastEmbedProvider),
-        FetchUnavailable(String),
-    }
-
-    #[cfg(feature = "real-embedder-tests")]
-    use crate::memory::fastembed::is_model_fetch_failure;
-
-    #[cfg(feature = "real-embedder-tests")]
-    pub fn shared_embedder() -> Option<&'static crate::memory::FastEmbedProvider> {
-        use crate::memory::FastEmbedProvider;
-        use std::sync::OnceLock;
-        static PROVIDER: OnceLock<SharedEmbedder> = OnceLock::new();
-        let outcome = PROVIDER.get_or_init(|| match FastEmbedProvider::new() {
-            Ok(provider) => SharedEmbedder::Ready(provider),
-            Err(e) if is_model_fetch_failure(e.as_ref()) => {
-                SharedEmbedder::FetchUnavailable(e.to_string())
-            }
-            Err(e) => panic!("FastEmbedProvider init failed (not a model-fetch error): {e}"),
-        });
-        match outcome {
-            SharedEmbedder::Ready(provider) => Some(provider),
-            SharedEmbedder::FetchUnavailable(msg) => {
-                crate::log_legacy!(
-                    "[real-embedder-tests] SKIP: MultilingualE5Small model unavailable \
-                     (huggingface.co fetch failed): {msg}"
-                );
-                None
-            }
-        }
-    }
 
     pub struct KeywordEmbedder {
         keywords: Vec<String>,

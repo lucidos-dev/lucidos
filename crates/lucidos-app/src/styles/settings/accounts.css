@@ -26,6 +26,41 @@
     align-self: flex-end;
 }
 
+.raw-access {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+    margin-top: var(--space-sm);
+}
+
+.raw-access-title {
+    color: var(--text-secondary);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+}
+
+.raw-access-grant {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-sm);
+    font-size: var(--font-size-xs);
+}
+
+.raw-access-path {
+    font-family: var(--font-mono);
+    overflow-wrap: anywhere;
+}
+
+.raw-access-revoke {
+    margin-left: auto;
+}
+
+.raw-access-actions {
+    display: flex;
+    justify-content: flex-end;
+}
+
 .oauth-connect-row {
     display: flex;
     flex-direction: column;

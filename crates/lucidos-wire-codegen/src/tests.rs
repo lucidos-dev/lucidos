@@ -6,7 +6,7 @@ mod guard_tests {
     }
 
     fn load_ir() -> Ir {
-        super::super::load_ir(&repo_root().join(SOURCE_ROOT))
+        super::super::load_ir(&repo_root())
     }
 
     mod unit {
@@ -46,13 +46,21 @@ mod guard_tests {
         }
 
         #[test]
-        fn option_never_becomes_a_nullable_type() {
+        fn field_options_are_not_nullable_types() {
             let ir = load_ir();
             let msg = variant(&ir, "MessageReceived");
             assert_eq!(field(msg, "device_id").ts_type, "string");
             assert_eq!(field(msg, "origin").ts_type, "MessageOrigin");
             let bg = variant(&ir, "BackgroundBashCompleted");
             assert_eq!(field(bg, "exit_code").ts_type, "number");
+        }
+
+        #[test]
+        fn collection_options_keep_null_elements() {
+            assert_eq!(
+                ts_type(&syn::parse_quote!(Option<Vec<Option<String>>>)).unwrap(),
+                "(string | null)[]"
+            );
         }
 
         #[test]

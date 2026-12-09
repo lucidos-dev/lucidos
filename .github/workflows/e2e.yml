@@ -553,4 +553,4 @@ jobs:
         run: cargo test --locked -p lucidos-e2e --no-run
       # The suites job runs the engine suite on both platforms.
       - name: Compile the engine suite's test binary
-        run: cargo test --locked -p lucidos-engine -p lucidos-agents-api --lib --no-run
+        run: cargo test --locked -p lucidos-engine -p lucidos-api --lib --no-run

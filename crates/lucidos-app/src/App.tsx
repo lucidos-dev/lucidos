@@ -12,6 +12,7 @@ import { AgentSandboxBanner } from './components/layout/AgentSandboxBanner';
 import { PeerClientBanner } from './components/layout/PeerClientBanner';
 import { SlownessBanner } from './components/layout/SlownessBanner';
 import { MobileSwipeContainer } from './components/layout/MobileSwipeContainer';
+import { CodingAgentUpdatesSlot } from './components/layout/CodingAgentUpdatesPopover';
 import { OverlayLayer } from './components/layout/OverlayLayer';
 import { ProgressDialog } from './components/shared/ProgressDialog';
 import { ThreadDrawer } from './components/drawer/ThreadDrawer';
@@ -133,6 +134,7 @@ export function App() {
       </div>
 
       <OverlayLayer>
+        <CodingAgentUpdatesSlot />
         <FileSearchModalSlot />
         <Toast />
         <ImagePopupSlot />

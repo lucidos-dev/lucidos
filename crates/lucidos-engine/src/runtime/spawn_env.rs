@@ -254,6 +254,40 @@ pub fn spawn_below_engine(cmd: &mut SandboxedCommand) -> std::io::Result<tokio::
     Ok(child)
 }
 
+/// Collect an isolated child's output, killing its group on cancellation.
+///
+/// INVARIANT: Drain both pipes before reaping the leader. A descendant can
+/// hold a pipe open after the leader exits, so cleanup must still be armed.
+pub async fn wait_with_group_output(
+    mut child: tokio::process::Child,
+    input: Option<&[u8]>,
+) -> std::io::Result<std::process::Output> {
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+    async fn drain(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes).await?;
+        }
+        Ok(bytes)
+    }
+
+    let mut group = ProcessGroupGuard::new(child.id());
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        // INVARIANT: An early interpreter exit can close stdin. Keep its exit status.
+        let _ = stdin.write_all(input).await;
+    }
+    let (stdout, stderr) =
+        tokio::try_join!(drain(child.stdout.take()), drain(child.stderr.take()))?;
+    let status = child.wait().await;
+    group.disarm();
+    Ok(std::process::Output {
+        status: status?,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(unix)]
 fn lower_group_below_engine(pgid: u32) -> std::io::Result<()> {
     // SAFETY: getpriority takes no pointers. PRIO_PROCESS with who = 0 names
@@ -305,60 +339,12 @@ pub(super) fn signal_child_process_group(pid: u32, signal: i32) {
 #[cfg(not(unix))]
 pub(super) fn signal_child_process_group(_pid: u32, _signal: i32) {}
 
-/// INVARIANT: Gracefully tear down an agent child's whole process group, then force what
-/// ignores it. Sends the group SIGTERM (CATCHABLE — a descendant such as a
-/// Playwright test runner handles it and closes the browsers it tracks; those
-/// browsers `setsid`-DETACH into their own group, so a group signal can't reach
-/// them directly — only the runner's own teardown reaps them), waits `grace` for
-/// that teardown to run, then SIGKILLs the group to force anything that ignored
-/// the SIGTERM.
-///
-/// A bare SIGKILL (the previous behavior) gave the runner no chance to close its
-/// detached browsers — they orphaned and piled up (the 2026-06-24 WebKit
-/// pile-up that, combined with an over-eager gateway respawn, fed a respawn
-/// storm). macOS has no `PR_SET_PDEATHSIG`/cgroup guarantee, so graceful-first +
-/// a content-matching reaper backstop (`scripts/lib/webkit_reaper.sh`) is the
-/// accepted shape; this makes graceful teardown the PRIMARY mechanism.
-///
-/// `grace` is a fixed wait, not a liveness poll: the group LEADER (the agent
-/// child) is the engine's direct child and becomes an unreaped zombie the instant
-/// it exits — until the caller `wait()`s it — so a `kill(-pgid, 0)` poll would
-/// never see the group empty and couldn't end early. This runs in the detached
-/// `driver_task`, off the user-visible cancel path, so the wait costs no
-/// interactive latency.
-///
-/// Best-effort, and MUST only be called while the child is still unreaped — after
-/// `wait()` the pid (hence the group id) can be recycled and signalling a
-/// recycled group would hit unrelated processes (see `signal_child_process_group`).
-#[cfg(unix)]
-pub async fn graceful_kill_child_process_group(pid: u32, grace: std::time::Duration) {
-    graceful_kill_child_process_group_or_sooner(pid, grace, std::future::pending()).await;
-}
-
-#[cfg(not(unix))]
-pub async fn graceful_kill_child_process_group(_pid: u32, _grace: std::time::Duration) {}
-
-#[cfg(unix)]
-pub async fn graceful_kill_child_process_group_or_sooner(
-    pid: u32,
-    grace: std::time::Duration,
-    sooner: impl std::future::Future<Output = ()>,
-) {
-    signal_child_process_group(pid, libc::SIGTERM);
-    tokio::select! {
-        _ = tokio::time::sleep(grace) => {}
-        _ = sooner => {}
-    }
-    signal_child_process_group(pid, libc::SIGKILL);
-}
-
-#[cfg(not(unix))]
-pub async fn graceful_kill_child_process_group_or_sooner(
-    _pid: u32,
-    _grace: std::time::Duration,
-    _sooner: impl std::future::Future<Output = ()>,
-) {
-}
+/// Re-exported from `lucidos_core::runtime::process_group` (see its docs for
+/// SIGTERM-grace, `WNOWAIT` early-exit, and unreaped-child invariants).
+pub use lucidos_core::runtime::process_group::{
+    graceful_kill_child_process_group, graceful_kill_child_process_group_or_sooner,
+    ProcessGroupGuard,
+};
 
 /// INVARIANT: SIGKILL a child's whole process group, synchronously.
 ///
@@ -378,7 +364,7 @@ pub fn kill_child_process_group_now(pid: u32) {
     signal_child_process_group(pid, KILL_SIGNAL);
 }
 
-pub(crate) fn terminate_child_process_group(pid: u32) {
+pub fn terminate_child_process_group(pid: u32) {
     signal_child_process_group(pid, TERM_SIGNAL);
 }
 
@@ -386,7 +372,7 @@ pub(crate) fn terminate_child_process_group(pid: u32) {
 /// going away and asks it to detach. Not SIGHUP, which a supervisor may have
 /// ignored for the whole tree, and bash cannot trap a signal ignored at start.
 /// Same reaping caveat as [`kill_child_process_group_now`].
-pub(crate) fn detach_child_process_group(pid: u32) {
+pub fn detach_child_process_group(pid: u32) {
     signal_child_process_group(pid, DETACH_SIGNAL);
 }
 
@@ -664,6 +650,41 @@ pub fn format_exit_status(wait_result: &std::io::Result<std::process::ExitStatus
             }
         }
     }
+}
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub async fn assert_script_group_stopped(report: &str) {
+    let fields: Vec<i32> = report
+        .split_whitespace()
+        .map(|field| field.parse().expect("integer process field"))
+        .collect();
+    let [leader, group, nice, descendant] = fields.as_slice() else {
+        panic!("expected leader PID, PGID, nice and descendant PID; got {report:?}");
+    };
+    let descendant = descendant.to_string();
+    // A dead orphan may stay a zombie until the OS adopts and reaps it.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &descendant])
+                .output()
+                .expect("query the descendant's state");
+            let stat = String::from_utf8_lossy(&out.stdout);
+            if stat.trim().is_empty() || stat.trim().starts_with('Z') {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("script descendant {descendant} survived teardown"));
+    assert_eq!(
+        leader, group,
+        "the script should lead its own process group"
+    );
+    // SAFETY: PRIO_PROCESS with who = 0 reads this process's priority.
+    let parent_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    assert_eq!(*nice, (parent_nice + BELOW_ENGINE_NICE).min(MAX_NICE));
 }
 
 #[cfg(test)]

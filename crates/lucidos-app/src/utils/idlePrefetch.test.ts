@@ -53,6 +53,19 @@ describe('idle prefetch', () => {
     expect(a.preload).toHaveBeenCalledTimes(1);
   });
 
+  it('prefers silent prefetch over on-demand preload when a surface offers both', async () => {
+    const { prefetchWhenIdle, startIdlePrefetch } = await import('./idlePrefetch');
+    const surface = {
+      preload: vi.fn(() => Promise.resolve()),
+      prefetch: vi.fn(() => Promise.resolve()),
+    };
+    prefetchWhenIdle(surface);
+    startIdlePrefetch();
+    vi.runAllTimers();
+    expect(surface.prefetch).toHaveBeenCalledTimes(1);
+    expect(surface.preload).not.toHaveBeenCalled();
+  });
+
   it('is started by the splash dismissal itself, on every path that lifts it', async () => {
     // @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
     const { readFileSync } = await import('node:fs');

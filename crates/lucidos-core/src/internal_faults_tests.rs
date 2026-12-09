@@ -10,7 +10,7 @@ async fn every_internal_fault_kind_is_persisted_and_broadcast_once() {
     for kind in FaultKind::ALL {
         for _ in 0..2 {
             bus.emit(BusEvent::System(SystemEvent::InternalFaultRecorded {
-                kind,
+                kind: to_wire_fault_kind(kind),
             }))
             .await
             .unwrap();
@@ -42,7 +42,7 @@ async fn internal_faults_dedupe_across_buses_restart_and_reset_on_sent() {
         .unwrap();
     let emit = |bus: EventBus| async move {
         bus.emit(BusEvent::System(SystemEvent::InternalFaultRecorded {
-            kind: FaultKind::Panic,
+            kind: to_wire_fault_kind(FaultKind::Panic),
         }))
         .await
         .unwrap();
@@ -50,7 +50,7 @@ async fn internal_faults_dedupe_across_buses_restart_and_reset_on_sent() {
     tokio::join!(emit(a.clone()), emit(b));
     assert_eq!(count(&a).await.unwrap(), 1);
     a.emit(BusEvent::System(SystemEvent::InternalFaultRecorded {
-        kind: FaultKind::TaskPanic,
+        kind: to_wire_fault_kind(FaultKind::TaskPanic),
     }))
     .await
     .unwrap();

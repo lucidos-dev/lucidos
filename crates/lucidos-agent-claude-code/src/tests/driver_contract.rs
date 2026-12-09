@@ -26,7 +26,7 @@ fn claude_code_driver_identity_and_capabilities() {
     assert!(caps.supports_plan_gate);
     assert!(caps.supports_account_pin);
     assert!(caps.supports_model_discovery);
-    assert!(!caps.supports_managed_install);
+    assert!(caps.supports_managed_install);
     assert_eq!(caps.permission_model, PermissionModel::HookAndFlags);
     assert_eq!(caps.skill_invocation, SkillInvocation::Slash);
     assert_eq!(driver.legacy_branch_prefixes(), &["claude-code/"]);

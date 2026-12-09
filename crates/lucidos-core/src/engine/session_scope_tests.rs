@@ -1,10 +1,11 @@
 use super::*;
 use crate::engine::event_bus::{BusEvent, EventBus};
-use crate::engine::thread_events::CodingAgent;
 use crate::engine::thread_events::{
-    EventChannel, EventMeta, FreshSessionReason, HandoffOpening, ThreadEvent,
+    CodingAgent, EventChannel, EventMeta, FreshSessionReason, HandoffOpening, SessionContinuity,
+    ThreadEvent,
 };
 use crate::test_support::{seed_coding_thread, setup_test_db, teardown_test_db};
+use uuid::Uuid;
 
 fn kind_of(continuity: &SessionContinuity) -> String {
     serde_json::to_value(continuity).unwrap()["kind"]

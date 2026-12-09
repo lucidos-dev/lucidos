@@ -77,36 +77,9 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for SavedDraftRow {
 }
 
 /// Stable identity returned only after durable acceptance. Retrying an accepted
-/// request returns the original receipt; it does not create another send.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DraftSubmissionReceipt {
-    pub thread_id: Uuid,
-    pub revision: i64,
-    pub epoch: i64,
-    pub retry_key: Uuid,
-    pub event_id: Uuid,
-    pub queue_entry_id: Uuid,
-}
-
-/// Evidence rechecked in the acceptance transaction, retained beside
-/// the accepted payload so execution and recovery cannot invent a device send.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum DraftSubmissionAuthority {
-    StandingInstruction {
-        instruction_event_id: Uuid,
-    },
-    /// A once permission to send this draft. The acceptance spends it.
-    Permission {
-        permission_id: Uuid,
-    },
-    /// History only: an Allow once card from before permissions. Nothing
-    /// builds it now, and acceptance refuses it.
-    OwnerApproval {
-        tool_use_id: String,
-    },
-}
+pub use lucidos_events::core::draft_submission::{
+    DraftSubmissionAuthority, DraftSubmissionReceipt,
+};
 
 /// Stored composer selections use the frontend's camel-case field names.
 /// Keeping a strict typed shape prevents an unknown future pick from being
@@ -187,9 +160,11 @@ impl SavedDraftSnapshot {
     pub fn resolve_images(
         &self,
         workspace: &std::path::Path,
-    ) -> Result<Vec<crate::core::blobs::ResolvedBlob>, Box<dyn std::error::Error + Send + Sync>>
-    {
-        use crate::core::blobs::{compute_hash, resolve_blob, sniff_image_mime};
+    ) -> Result<
+        Vec<lucidos_store::core::blobs::ResolvedBlob>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        use lucidos_store::core::blobs::{compute_hash, resolve_blob, sniff_image_mime};
         self.report
             .image_hashes
             .iter()
@@ -474,8 +449,8 @@ mod tests {
     #[test]
     fn every_image_is_resolved_in_saved_order() {
         let workspace = tempfile::tempdir().unwrap();
-        let first = crate::core::blobs::write_blob(workspace.path(), &png(1)).unwrap();
-        let second = crate::core::blobs::write_blob(workspace.path(), &png(2)).unwrap();
+        let first = lucidos_store::core::blobs::write_blob(workspace.path(), &png(1)).unwrap();
+        let second = lucidos_store::core::blobs::write_blob(workspace.path(), &png(2)).unwrap();
         let mut raw = row();
         raw.3 = json!([second.hash, first.hash]);
         let snapshot = SavedDraftSnapshot::try_from(SavedDraftRow::new(0, raw)).unwrap();
@@ -488,7 +463,7 @@ mod tests {
     #[test]
     fn one_missing_image_refuses_the_whole_draft() {
         let workspace = tempfile::tempdir().unwrap();
-        let first = crate::core::blobs::write_blob(workspace.path(), &png(1)).unwrap();
+        let first = lucidos_store::core::blobs::write_blob(workspace.path(), &png(1)).unwrap();
         let mut raw = row();
         raw.3 = json!([first.hash, "f".repeat(64)]);
         let snapshot = SavedDraftSnapshot::try_from(SavedDraftRow::new(0, raw)).unwrap();
@@ -500,7 +475,7 @@ mod tests {
     #[test]
     fn a_replaced_blob_is_refused_even_when_its_path_still_exists() {
         let workspace = tempfile::tempdir().unwrap();
-        let first = crate::core::blobs::write_blob(workspace.path(), &png(1)).unwrap();
+        let first = lucidos_store::core::blobs::write_blob(workspace.path(), &png(1)).unwrap();
         let mut raw = row();
         raw.3 = json!([first.hash]);
         let snapshot = SavedDraftSnapshot::try_from(SavedDraftRow::new(0, raw)).unwrap();

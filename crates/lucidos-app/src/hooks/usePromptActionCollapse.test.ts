@@ -15,7 +15,7 @@ const foldAt = (containerWidth: number, memberWidths: readonly number[] = ICONS)
     pinnedClusterCount: 1,
     gapPx: 0,
     moreWidth: ICON,
-  }).folded;
+  });
 
 describe('the composer row folds only when it has to', () => {
   it('folds nothing while every member fits', () => {
@@ -101,7 +101,7 @@ describe('a cluster member takes its gap with it', () => {
       pinnedClusterCount: 1,
       gapPx: GAP,
       moreWidth: ICON,
-    }).folded;
+    });
 
   it('charges a gap per adjacent pair the candidate leaves standing', () => {
     expect(clusterFoldAt(PINNED + 2 * ICON + 2 * GAP)).toBe(0);
@@ -118,111 +118,5 @@ describe('a cluster member takes its gap with it', () => {
       expect(folded).toBeLessThanOrEqual(previous);
       previous = folded;
     }
-  });
-});
-
-describe('the merge step comes before the member at `atFold` folds', () => {
-  const MEMBERS = [ICON, ICON, ICON, ICON];
-  const AT_FOLD = 1;
-  const settle = (containerWidth: number, mergedWidth = ICON) =>
-    computePromptCollapse({
-      containerWidth,
-      pinnedWidth: PINNED,
-      memberWidths: MEMBERS,
-      memberGroups: MEMBERS.map((): FoldGroup => 'row'),
-      pinnedClusterCount: 1,
-      gapPx: 0,
-      moreWidth: ICON,
-      merge: { first: 2, count: 2, width: mergedWidth, atFold: AT_FOLD },
-    });
-
-  it('draws the pair as separate boxes while everything fits', () => {
-    expect(settle(PINNED + 4 * ICON)).toEqual({ folded: 0, merged: false });
-  });
-
-  it('merges the pair without folding a lone icon when `atFold` is 1', () => {
-    expect(settle(PINNED + 3 * ICON)).toEqual({ folded: 0, merged: true });
-    for (let width = 0; width <= PINNED + 5 * ICON; width += 1) {
-      expect(settle(width).folded).not.toBe(1);
-    }
-  });
-
-  it('still folds a lone wide member before merging when `atFold` is 1', () => {
-    const wideFirst = [ICON * 5, ICON, ICON, ICON];
-    const wideSettle = (containerWidth: number) =>
-      computePromptCollapse({
-        containerWidth,
-        pinnedWidth: PINNED,
-        memberWidths: wideFirst,
-        memberGroups: wideFirst.map((): FoldGroup => 'row'),
-        pinnedClusterCount: 1,
-        gapPx: 0,
-        moreWidth: ICON,
-        merge: { first: 2, count: 2, width: ICON, atFold: 1 },
-      });
-    expect(wideSettle(PINNED + 4 * ICON)).toEqual({ folded: 1, merged: false });
-    expect(wideSettle(PINNED + 3 * ICON)).toEqual({ folded: 1, merged: true });
-  });
-
-  it('folds two icons before merging when `atFold` is 2', () => {
-    const five = [ICON, ICON, ICON, ICON, ICON];
-    const settleTwo = (containerWidth: number) =>
-      computePromptCollapse({
-        containerWidth,
-        pinnedWidth: PINNED,
-        memberWidths: five,
-        memberGroups: five.map((): FoldGroup => 'row'),
-        pinnedClusterCount: 1,
-        gapPx: 0,
-        moreWidth: ICON,
-        merge: { first: 3, count: 2, width: ICON, atFold: 2 },
-      });
-    expect(settleTwo(PINNED + 4 * ICON)).toEqual({ folded: 2, merged: false });
-    expect(settleTwo(PINNED + 3 * ICON)).toEqual({ folded: 2, merged: true });
-  });
-
-  it('folds the member at `atFold` only once the pair is merged', () => {
-    for (let width = 0; width <= PINNED + 5 * ICON; width += 1) {
-      const { folded, merged } = settle(width);
-      if (folded > AT_FOLD) expect(merged).toBe(true);
-    }
-  });
-
-  it('folds the merged pair whole, never half', () => {
-    for (let width = 0; width <= PINNED + 5 * ICON; width += 1) {
-      expect(settle(width).folded).not.toBe(3);
-    }
-    expect(settle(PINNED + ICON).folded).toBe(4);
-  });
-
-  it('spends the merged control\'s own width', () => {
-    expect(settle(PINNED + 3 * ICON, 2 * ICON).folded).toBe(2);
-  });
-
-  it('never merges or folds more as the row grows', () => {
-    let previous = { folded: Infinity, merged: true };
-    for (let width = 0; width <= PINNED + 6 * ICON; width += 1) {
-      const next = settle(width);
-      expect(next.folded).toBeLessThanOrEqual(previous.folded);
-      if (next.folded === previous.folded) expect(next.merged && !previous.merged).toBe(false);
-      previous = next;
-    }
-  });
-
-  it('counts the merged group as one member of the gapped cluster', () => {
-    const GAP = 4;
-    const clusterSettle = (containerWidth: number) =>
-      computePromptCollapse({
-        containerWidth,
-        pinnedWidth: PINNED,
-        memberWidths: MEMBERS,
-        memberGroups: ['row', 'row', 'cluster', 'cluster'],
-        pinnedClusterCount: 1,
-        gapPx: GAP,
-        moreWidth: ICON,
-        merge: { first: 2, count: 2, width: ICON, atFold: AT_FOLD },
-      });
-    expect(clusterSettle(PINNED + 3 * ICON + GAP)).toEqual({ folded: 0, merged: true });
-    expect(clusterSettle(PINNED + 3 * ICON + GAP - 1).folded).toBe(2);
   });
 });

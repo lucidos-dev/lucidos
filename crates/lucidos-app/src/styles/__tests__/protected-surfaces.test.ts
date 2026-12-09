@@ -15,7 +15,7 @@ const read = (path: string): string => readFileSync(resolve(src, path), 'utf-8')
 const protectedCss = read('styles/global/protected-surface.css');
 const baseCss = read('styles/global/base.css');
 const catalog: { tokens: { name: string; kind: string }[] } = JSON.parse(
-  read('../../lucidos-core/src/core/themes/theme-tokens.json'),
+  read('../../lucidos-content/src/core/themes/theme-tokens.json'),
 );
 
 const PROTECTED_CLASS = 'protected-surface';
@@ -230,7 +230,7 @@ describe('theme parts never reach a protected surface (ADR 0307)', () => {
   const partsCatalog: {
     properties: Record<string, { inherits: boolean }>;
     parts: { properties: { token: string }[] }[];
-  } = JSON.parse(read('../../lucidos-core/src/core/themes/theme-parts.json'));
+  } = JSON.parse(read('../../lucidos-content/src/core/themes/theme-parts.json'));
   const generated = read('styles/generated/theme-parts.css');
 
   it('resets every part token on the surface', () => {

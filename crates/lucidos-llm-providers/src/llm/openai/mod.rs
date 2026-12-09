@@ -360,10 +360,10 @@ impl OpenAiProvider {
             stop_reason: meta.stop_reason,
             served_model: meta.served_model,
             provider: None,
-            thinking_chars: None,
-            thinking_blocks: None,
+            thinking_chars: (meta.thinking_chars > 0).then_some(meta.thinking_chars),
+            thinking_blocks: (meta.thinking_chars > 0 || meta.billed_thinking).then_some(1),
             unknown_sse_dropped: 0,
-            // Like Anthropic: text always rides in `content`, printable.
+            // Only printable model text rides in `content`.
             model_only_text: None,
             progress_notes: Vec::new(),
             prefill: None,
@@ -392,9 +392,22 @@ struct StreamMeta {
     served_model: Option<String>,
     /// The tier the completed response says served it.
     service_tier: Option<crate::llm::ServiceTier>,
+    thinking_chars: usize,
+    billed_thinking: bool,
 }
 
 impl StreamMeta {
+    fn count_reasoning(&mut self, text: &str) {
+        self.thinking_chars = self.thinking_chars.saturating_add(text.chars().count());
+    }
+
+    fn absorb_reasoning_usage(&mut self, output_details: Option<&serde_json::Value>) {
+        self.billed_thinking |= output_details
+            .and_then(|details| details.get("reasoning_tokens"))
+            .and_then(|tokens| tokens.as_u64())
+            .is_some_and(|tokens| tokens > 0);
+    }
+
     /// Merge one frame's usage into the stream's.
     fn absorb_usage(&mut self, frame: Option<ApiUsage>) {
         if let Some(frame) = frame {
@@ -416,6 +429,7 @@ impl StreamMeta {
             .and_then(|t| t.as_str())
             .and_then(crate::llm::ServiceTier::from_wire);
         self.absorb_usage(usage_wire::from_frame(resp));
+        self.absorb_reasoning_usage(resp.pointer("/usage/output_tokens_details"));
         // For incomplete responses the reason lives at
         // `incomplete_details.reason` (e.g. "max_output_tokens",
         // "content_filter"). For normal completions the top-level `status`

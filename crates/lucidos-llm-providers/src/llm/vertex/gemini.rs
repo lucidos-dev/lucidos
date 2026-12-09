@@ -3,6 +3,7 @@ use crate::llm::provider::{
     ContentBlock, LlmResponse, Message, MessageContent, TokenCallback, ToolCall, ToolDefinition,
 };
 use crate::llm::vertex_defaults::{gemini_generation_config, VertexGenerationConfig};
+use crate::llm::web_search::SearchAnswer;
 use crate::llm::{ModelNotServed, ModelSelection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -13,7 +14,7 @@ impl VertexProvider {
         query: &str,
         max_results: usize,
     ) -> Result<
-        (String, Option<crate::llm::api_usage::ApiUsage>),
+        (SearchAnswer, Option<crate::llm::api_usage::ApiUsage>),
         Box<dyn std::error::Error + Send + Sync>,
     > {
         let model = super::GROUNDING_MODEL;
@@ -44,8 +45,8 @@ impl VertexProvider {
         let parsed: serde_json::Value = serde_json::from_str(&body)
             .map_err(|e| format!("Failed to parse Gemini search response: {}", e))?;
 
-        let text = grounded_search_result(&parsed, max_results)?;
-        Ok((text, crate::llm::usage_wire::from_json(&parsed)))
+        let answer = grounded_search_result(&parsed, max_results)?;
+        Ok((answer, crate::llm::usage_wire::from_json(&parsed)))
     }
 
     pub(super) async fn chat_gemini(
@@ -140,7 +141,7 @@ impl VertexProvider {
 fn grounded_search_result(
     parsed: &serde_json::Value,
     max_results: usize,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<SearchAnswer, Box<dyn std::error::Error + Send + Sync>> {
     let Some(candidate) = parsed["candidates"].as_array().and_then(|c| c.first()) else {
         let reason = parsed["promptFeedback"]["blockReason"]
             .as_str()
@@ -1308,7 +1309,7 @@ mod tests {
         });
         assert_eq!(
             grounded_search_result(&body, 5).unwrap(),
-            "No search results found."
+            SearchAnswer::Empty
         );
     }
 
@@ -1326,6 +1327,7 @@ mod tests {
             }]
         });
         let rendered = grounded_search_result(&body, 5).expect("a real answer is a success");
+        let rendered = rendered.as_str();
         assert!(rendered.contains("Rust 1.99 shipped."), "{rendered}");
         assert!(rendered.contains("https://example.com/rust"), "{rendered}");
     }

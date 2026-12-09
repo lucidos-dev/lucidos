@@ -1,14 +1,6 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
-/// INVARIANT: The Providers page as copy names it: the one definition for engine strings.
-/// A macro, not a `const`, so `concat!` can take it in `const` strings and
-/// `match` arms. The frontend's twin is `PROVIDERS_SETTINGS_PATH`.
-#[macro_export]
-macro_rules! providers_settings {
-    () => {
-        "Settings → Providers"
-    };
-}
+pub use lucidos_events::{providers_settings, restore_floor_sql};
 
 #[macro_export]
 macro_rules! log {
@@ -18,25 +10,6 @@ macro_rules! log {
     ($($arg:tt)*) => {
         $crate::typed_log_line($crate::module_label(module_path!()), ::lucidos_diagnostic_log::line!($($arg)*))
     };
-}
-
-pub fn typed_log_line(label: &'static str, line: lucidos_diagnostic_log::Line) {
-    log_output::host(
-        label,
-        &line.render(lucidos_diagnostic_log::Destination::Owner),
-    );
-    lucidos_diagnostic_log::record(label, line);
-}
-
-#[allow(clippy::print_stdout)]
-mod log_output {
-    pub fn host(label: &str, msg: &str) {
-        println!(
-            "{} [pid:{}] [{label}] {msg}",
-            super::log_stamp(),
-            std::process::id()
-        );
-    }
 }
 
 #[macro_export]
@@ -49,75 +22,97 @@ macro_rules! log_legacy {
     };
 }
 
-pub fn log_line(label: &'static str, msg: String) {
-    log_output::host(label, &msg);
-    diagnostic_log::record(label, msg);
-}
+pub use lucidos_store::{
+    boot_failure, boot_report, diagnostic_log, gateway_auth, gateway_devices, log_line, log_stamp,
+    module_label, net_config, paths, runtime, typed_log_line,
+};
 
-pub fn log_stamp() -> impl std::fmt::Display {
-    chrono::Local::now().format(lucidos_gateway_constants::LOG_STAMP_FORMAT)
-}
-
-#[cfg(test)]
-mod log_stamp_tests {
-    #[test]
-    fn a_log_stamp_is_rfc_3339_with_a_date_and_an_offset() {
-        let stamp = super::log_stamp().to_string();
-        let parsed = chrono::DateTime::parse_from_rfc3339(&stamp).expect(&stamp);
-        assert_eq!(parsed.to_rfc3339(), stamp);
-    }
-}
-
-pub fn module_label(path: &str) -> &str {
-    let segment = match path.rfind("::") {
-        Some(i) => &path[i + 2..],
-        None => path,
-    };
-    match segment {
-        "api" => "API",
-        "engine" => "Engine",
-        "pinned_apps" => "Apps",
-        "store" => "Store",
-        "events" => "Events",
-        "artifacts" => "Artifacts",
-        "credentials" => "Credentials",
-        "devices" => "Devices",
-        "preferences" => "Preferences",
-        "changes" => "Changes",
-        "scheduler" | "persistence" | "tasks" | "user_tasks" | "config" | "triggers"
-        | "condition" => "Scheduler",
-        "push" | "notifications" => "Push",
-        "memory" | "extractor" | "pgvector" | "fastembed" | "provider" => "Memory",
-        "vertex" | "openai" => "LLM",
-        "mcp" | "mcp_servers" | "client" => "MCP",
-        "browser" | "browser_consent" => "Browser",
-        "chat" | "agentic_loop" => "Engine",
-        "context" | "document" | "types" => "Engine",
-        "claude_code" => "Engine",
-        "files" | "http" | "import" | "python" | "web" => "Engine",
-        "email" => "Engine",
-        "populate_memory" => "Populate",
-        "lucidos_engine" => "Engine",
-        _ => segment,
-    }
-}
-
-pub mod boot_failure;
-pub mod boot_report;
-pub mod capability_manifest;
+pub use lucidos_events::capability_manifest;
 pub mod core;
 pub mod diagnostic_bundles;
-pub mod diagnostic_log;
 pub mod engine;
-pub mod engine_runtime;
-pub mod gateway_auth;
-pub mod gateway_devices;
+pub use lucidos_events::engine_runtime;
 pub mod gateway_users;
 pub mod internal_faults;
-pub mod llm;
-pub mod net_config;
-pub mod paths;
-pub mod runtime;
+pub mod ports;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use axum;
+pub use libc;
+pub use lucidos_gateway_constants;
+pub use lucidos_local_token;
+pub use lucidos_tailscale;
+
+#[cfg(test)]
+mod boot_report_wire_parity_tests {
+    #[test]
+    fn gateway_restart_span_matches_gateway_stamp_wire() {
+        assert_eq!(
+            lucidos_events::boot_report::ENGINE_RESTART_SPAN_ENV,
+            lucidos_gateway_stamp::restart_span::ENGINE_RESTART_SPAN_ENV,
+        );
+        let stamp = lucidos_gateway_stamp::restart_span::GatewayRestartSpan {
+            requested_at_ms: 100,
+            reload_scheduled_at_ms: Some(101),
+            exec_attempted_at_ms: Some(102),
+            sigusr1_at_ms: Some(103),
+            accepted_at_ms: Some(104),
+            spawn_requested_at_ms: Some(105),
+        };
+        let wire = serde_json::to_value(&stamp).unwrap();
+        let events: lucidos_events::boot_report::GatewayRestartSpan =
+            serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&events).unwrap(), wire);
+
+        let minimal = lucidos_gateway_stamp::restart_span::GatewayRestartSpan {
+            requested_at_ms: 200,
+            ..Default::default()
+        };
+        let minimal_wire = serde_json::to_value(&minimal).unwrap();
+        let minimal_events: lucidos_events::boot_report::GatewayRestartSpan =
+            serde_json::from_value(minimal_wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&minimal_events).unwrap(), minimal_wire);
+    }
+}
+
+#[cfg(test)]
+mod boot_failure_gateway_tests {
+    type Seen = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
+    fn stub_gateway(status: axum::http::StatusCode) -> (String, Seen) {
+        let seen: Seen = Default::default();
+        let record = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+            let record = record.clone();
+            async move {
+                *record.lock().unwrap() = Some(format!("POST {} {body}", uri.path()));
+                status
+            }
+        });
+        let port = lucidos_local_token::test_support::serve_https(app).port();
+        (port.to_string(), seen)
+    }
+
+    #[tokio::test]
+    async fn post_reaches_the_gateway_before_returning() {
+        let (port, seen) = stub_gateway(axum::http::StatusCode::NO_CONTENT);
+        crate::boot_failure::post_failure(&port, "ws-id", "database is newer").await;
+        let request = seen.lock().unwrap().clone().unwrap_or_default();
+        assert!(
+            request.contains("POST /~/api/v1/control/workspaces/ws-id/boot-failure"),
+            "{request}"
+        );
+        assert!(request.contains("database is newer"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn older_gateway_404_is_tolerated() {
+        let (port, seen) = stub_gateway(axum::http::StatusCode::NOT_FOUND);
+        crate::boot_failure::post_failure(&port, "ws-id", "database is newer").await;
+        let request = seen.lock().unwrap().clone().unwrap_or_default();
+        assert!(request.contains("boot-failure"), "{request}");
+    }
+}

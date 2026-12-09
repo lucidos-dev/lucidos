@@ -5,7 +5,8 @@ mod guard_tests {
         Announcement, DataWriterRule, TableRule, DATA_WRITERS, RUNTIME_CREATED_TABLES, TABLES,
     };
     use crate::test_support::source_scan::{
-        engine_source, is_test_path, production_sources, read_production_source, src_root,
+        engine_source, engine_sources, is_test_path, production_sources, read_production_source,
+        src_root,
     };
     use crate::test_support::{setup_test_db, teardown_test_db};
 
@@ -201,22 +202,24 @@ mod guard_tests {
             let exempt_names: BTreeSet<&str> = exempt.iter().map(|e| e.function).collect();
 
             for owner in rule.owners {
-                let text = read_production_source(&engine_source(owner));
-                for segment in fn_segments(&text) {
-                    if !tables_written(&segment.body).contains(rule.table) {
-                        continue;
+                for path in engine_sources(owner) {
+                    let text = read_production_source(&path);
+                    for segment in fn_segments(&text) {
+                        if !tables_written(&segment.body).contains(rule.table) {
+                            continue;
+                        }
+                        if !segment.reachable || announces(&segment.body) {
+                            continue;
+                        }
+                        if exempt_names.contains(segment.name.as_str()) {
+                            continue;
+                        }
+                        violations.push(format!(
+                            "{owner}::{} writes `{}` and is reachable from outside the module, but never \
+                         emits",
+                            segment.name, rule.table
+                        ));
                     }
-                    if !segment.reachable || announces(&segment.body) {
-                        continue;
-                    }
-                    if exempt_names.contains(segment.name.as_str()) {
-                        continue;
-                    }
-                    violations.push(format!(
-                        "{owner}::{} writes `{}` and is reachable from outside the module, but never \
-                     emits",
-                        segment.name, rule.table
-                    ));
                 }
             }
         }
@@ -240,9 +243,11 @@ mod guard_tests {
             };
             for entry in *exempt {
                 let found = rule.owners.iter().any(|owner| {
-                    fn_segments(&read_production_source(&engine_source(owner)))
-                        .iter()
-                        .any(|s| s.name == entry.function)
+                    engine_sources(owner).iter().any(|path| {
+                        fn_segments(&read_production_source(path))
+                            .iter()
+                            .any(|s| s.name == entry.function)
+                    })
                 });
                 if !found {
                     stale.push(format!(
@@ -261,7 +266,7 @@ mod guard_tests {
 
     #[test]
     fn every_declared_event_is_a_real_system_event_variant() {
-        let text = std::fs::read_to_string(src_root().join("engine/event_bus_system_event.rs"))
+        let text = std::fs::read_to_string(engine_source("engine/event_bus_system_event.rs"))
             .expect("read event_bus_system_event.rs");
         let variants: BTreeSet<String> = text
             .lines()
@@ -310,22 +315,24 @@ mod guard_tests {
                 continue;
             };
             let exempt_names: BTreeSet<&str> = exempt.iter().map(|e| e.function).collect();
-            let text = read_production_source(&engine_source(rule.owner));
-            for segment in fn_segments(&text) {
-                if !mutates_filesystem(&segment.body) {
-                    continue;
+            for path in engine_sources(rule.owner) {
+                let text = read_production_source(&path);
+                for segment in fn_segments(&text) {
+                    if !mutates_filesystem(&segment.body) {
+                        continue;
+                    }
+                    if !segment.reachable || announces(&segment.body) {
+                        continue;
+                    }
+                    if exempt_names.contains(segment.name.as_str()) {
+                        continue;
+                    }
+                    violations.push(format!(
+                        "{}::{} mutates the filesystem and is reachable from outside the module, but never \
+                     emits",
+                        rule.owner, segment.name
+                    ));
                 }
-                if !segment.reachable || announces(&segment.body) {
-                    continue;
-                }
-                if exempt_names.contains(segment.name.as_str()) {
-                    continue;
-                }
-                violations.push(format!(
-                    "{}::{} mutates the filesystem and is reachable from outside the module, but never \
-                 emits",
-                    rule.owner, segment.name
-                ));
             }
         }
 

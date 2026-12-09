@@ -239,6 +239,21 @@ impl LucidosEngine {
     }
 
     pub async fn shutdown_agent_sessions(&self) {
+        self.shutdown_agent_sessions_with_timeouts(
+            SHUTDOWN_POLL_INTERVAL,
+            SHUTDOWN_INTERRUPT_TIMEOUT,
+            SHUTDOWN_FORCE_STOP_TIMEOUT,
+        )
+        .await;
+    }
+
+    #[doc(hidden)]
+    pub async fn shutdown_agent_sessions_with_timeouts(
+        &self,
+        poll_interval: std::time::Duration,
+        interrupt_timeout: std::time::Duration,
+        force_stop_timeout: std::time::Duration,
+    ) {
         // INVARIANT: Mark all sessions as shutting down and collect their interrupt/stop handles.
         // The flag is what makes the teardown boundary an abort rather than a cancel:
         // `stop_terminal_kind` reads it and yields `Aborted(EngineShutdown)`, which the
@@ -246,12 +261,13 @@ impl LucidosEngine {
         // *Switch to new version* fingerprint. It does NOT produce a `SessionEnded`
         // (the post-loop cleanup bails out early during shutdown), and the retired
         // `SessionEndReason::Completed` this comment used to contrast with is long gone.
-        // Thread, interrupt, stop, and the startup cancel of a run still starting.
+        // Thread, interrupt, stop, startup cancel, and whether it is currently in flight.
         type SessionHandles = (
             uuid::Uuid,
             std::sync::Arc<tokio::sync::Notify>,
             std::sync::Arc<tokio::sync::Notify>,
             Option<tokio_util::sync::CancellationToken>,
+            bool,
         );
         let sessions: Vec<SessionHandles> = {
             let guard = self.agent_sessions.lock().await;
@@ -269,7 +285,13 @@ impl LucidosEngine {
                         crate::engine::SessionPhase::Running { .. }
                         | crate::engine::SessionPhase::Applying => None,
                     };
-                    (*tid, s.interrupt.clone(), s.stop.clone(), startup_cancel)
+                    (
+                        *tid,
+                        s.interrupt.clone(),
+                        s.stop.clone(),
+                        startup_cancel,
+                        s.is_in_flight(),
+                    )
                 })
                 .collect()
         };
@@ -310,30 +332,57 @@ impl LucidosEngine {
         // per-thread lookups in `abort_in_flight_for_restart` above: serial
         // awaits here would hold every session's Esc behind N round-trips on a
         // busy restart.
-        let parked: Vec<bool> = futures::future::join_all(sessions.iter().map(|(tid, _, _, _)| {
-            crate::engine::question_park_sql::preserve_question_park_at_shutdown(
-                &self.pool,
-                "session sweep",
-                *tid,
-                true,
-            )
-        }))
-        .await;
-        for ((tid, interrupt, stop, startup_cancel), is_parked) in sessions.iter().zip(parked) {
+        let parked: Vec<bool> =
+            futures::future::join_all(sessions.iter().map(|(tid, _, _, _, _)| {
+                crate::engine::question_park_sql::preserve_question_park_at_shutdown(
+                    &self.pool,
+                    "session sweep",
+                    *tid,
+                    true,
+                )
+            }))
+            .await;
+
+        let mut stopped = std::collections::HashSet::with_capacity(sessions.len());
+        for ((tid, interrupt, stop, startup_cancel, in_flight), is_parked) in
+            sessions.iter().zip(parked)
+        {
             if is_parked {
                 stop.notify_one();
+                stopped.insert(*tid);
+                continue;
+            }
+            if let Some(startup_cancel) = startup_cancel {
+                log_legacy!(
+                    "[Shutdown] Cancelling starting coding-agent session {}",
+                    tid
+                );
+                startup_cancel.cancel();
+                continue;
+            }
+            if !in_flight {
+                // Already between turns: deliver the same stop it would otherwise
+                // wait until the interrupt deadline to receive.
+                log_legacy!("[Shutdown] Stopping idle coding-agent session {}", tid);
+                stop.notify_one();
+                stopped.insert(*tid);
                 continue;
             }
             log_legacy!("[Shutdown] Interrupting Claude Code session {}", tid);
-            match startup_cancel {
-                Some(startup_cancel) => startup_cancel.cancel(),
-                None => interrupt.notify_one(),
-            }
+            interrupt.notify_one();
         }
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + interrupt_timeout;
         loop {
-            let remaining = self.agent_sessions.lock().await.len();
+            let remaining = {
+                let guard = self.agent_sessions.lock().await;
+                for (tid, s) in guard.iter() {
+                    if !s.is_in_flight() && stopped.insert(*tid) {
+                        s.stop.notify_one();
+                    }
+                }
+                guard.len()
+            };
             if remaining == 0 {
                 break;
             }
@@ -342,15 +391,23 @@ impl LucidosEngine {
                     "[Shutdown] {} session(s) still active after timeout — force-stopping",
                     remaining
                 );
-                for (tid, _, stop, _) in &sessions {
-                    if self.agent_sessions.lock().await.contains_key(tid) {
-                        stop.notify_one();
+                {
+                    let guard = self.agent_sessions.lock().await;
+                    for (tid, s) in guard.iter() {
+                        if stopped.insert(*tid) {
+                            s.stop.notify_one();
+                        }
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let force_deadline = tokio::time::Instant::now() + force_stop_timeout;
+                while !self.agent_sessions.lock().await.is_empty()
+                    && tokio::time::Instant::now() < force_deadline
+                {
+                    tokio::time::sleep(poll_interval).await;
+                }
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(poll_interval).await;
         }
 
         log_legacy!("[Shutdown] Coding-agent sessions stopped.");
@@ -370,6 +427,9 @@ impl TeardownBoundary {
     }
 }
 
+const SHUTDOWN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+const SHUTDOWN_INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SHUTDOWN_FORCE_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const TEARDOWN_ABORT_ATTEMPTS: u32 = 3;
 
 pub async fn emit_teardown_abort_unless_question_parked(

@@ -11,7 +11,7 @@ One part of `system-knowhow/notifications`, which lists every part.
 
 Google's [web.dev push-notifications-common-issues guide](https://web.dev/push-notifications-common-issues-and-reporting-bugs) gives the canonical workaround for a wedged SW: send it a push. Every push event resurrects the worker, and queued `notificationclick` events drain as a side effect. Lucidos does this from the engine on a fixed delay, whether or not the user returns to the tab.
 
-In `crates/lucidos-engine/src/scheduler/push.rs::send_push_to_all_with_app`, after fanning out the real push, the engine:
+In `crates/lucidos-scheduler/src/scheduler/push.rs::send_push_to_all_with_app`, after fanning out the real push, the engine:
 - reads each subscription's owning `devices.user_agent` and keeps macOS-Chromium devices (`is_mac_chromium`);
 - dedupes per `device_id`, since a multi-tab device has several subscriptions sharing one SW;
 - for each device, `tokio::spawn`s a task that sleeps `MAC_CHROMIUM_WAKE_DELAY` (3 seconds), then calls `scheduler::push::send_wake_push_to_device(device_id, notification_id)`.
@@ -30,7 +30,7 @@ The SW push handler (`sw.js`, `push` event) branches on `data.wake === true`. It
 
 **Why 3 seconds.** It is short enough that a tap feels immediate, and long enough that Chrome doesn't coalesce the two pushes into one dispatch. The wake must be a separate `push` event to resurrect the worker. A real trace shows the queued click draining inside this window while `visibility: 'hidden'`.
 
-**UA gate is engine-side.** Device registration captures `devices.user_agent` (`POST /api/v1/devices/register`, called from `registerCurrentDevice` on every page load). See `crates/lucidos-agents-api/src/api/settings.rs::register_device` and `core::DeviceStore::register`.
+**UA gate is engine-side.** Device registration captures `devices.user_agent` (`POST /api/v1/devices/register`, called from `registerCurrentDevice` on every page load). See `crates/lucidos-api/src/api/settings.rs::register_device` and `core::DeviceStore::register`.
 - `PushSubscriptionStore::get_push_enabled` returns it alongside the subscription tuple, so the engine asks the page nothing per push.
 - Non-Mac-Chromium devices (Safari, iOS, Firefox, Tauri, Chrome on Windows / Linux) skip the wake entirely.
 - Devices with `user_agent = NULL` (legacy rows from before UA capture, or a registration race) are conservatively skipped; see `pick_mac_chromium_wake_targets`.
@@ -63,7 +63,7 @@ The SW push handler (`sw.js`, `push` event) branches on `data.wake === true`. It
     - A 503 carries the branded boot splash (ideally marked `X-Lucidos-Boot-Splash`) for a document navigation, or a plain "workspace stopped" body. A stale shell instead would 503-storm the down engine (a red connection dot, or a white screen).
     - The branch keys on the **503 status**, not the marker header. The gateway is a machine-global daemon that does NOT restart on a CC Apply, so the running one may predate the marker.
     - **Exception: the pairing screen.** The gateway answers an unpaired navigation with it in place, as an ordinary 200 marked `X-Lucidos-Pairing`. `networkFirstShell` and the `install` precache both refuse to pin it, through `isPairingShell`.
-    - A redirect guard hands the browser a real `Response.redirect` rather than a stale shell. The gateway's `serve_pairing_shell` and `docs/plans/2026-08-19-nobody-is-stranded-by-the-pairing-update.md` explain why the screen is served in place.
+    - A redirect guard hands the browser a real `Response.redirect` rather than a stale shell. The gateway's `serve_pairing_shell` explains why the screen is served in place.
     - The shell branch is gated on `IS_BUILT` + `mode === 'navigate'` + `path === '/'`. The Vite dev server stays network-fresh for HMR. App-UI iframe navigations under `/app/<id>/` are excluded, being their own server-rendered HTML.
     - The `/assets/*` branch self-gates by path. A Vite dev install serves unhashed modules under `/src`,`/@vite`,`/node_modules/.vite`, never `/assets/*`, and those must not be cached. So dev gets no shell or asset cache.
     - The windowed thread-list GET is deliberately NOT cached. `loadAllThreadsInner` only upserts and SSE has no resume cursor, so a stale list would strand threads deleted while away.

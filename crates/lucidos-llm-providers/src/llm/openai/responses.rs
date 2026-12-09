@@ -356,6 +356,12 @@ impl OpenAiProvider {
                 }
             }
 
+            "response.reasoning_summary_text.delta" => {
+                if let Some(delta) = data.get("delta").and_then(|d| d.as_str()) {
+                    meta.count_reasoning(delta);
+                }
+            }
+
             "response.output_item.added" => {
                 if let Some(item) = data.get("item") {
                     if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
@@ -1151,6 +1157,39 @@ mod tests {
                     "{model} rewrote {effort}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_reasoning_is_counted_without_rendering() {
+        let provider = OpenAiProvider::new("k".into(), "custom-model".into()).unwrap();
+        let on_token: Option<TokenCallback> = Some(Box::new(|text| panic!("rendered {text}")));
+        let summary = concat!(
+            "event: response.reasoning_summary_text.delta\n",
+            r#"data: {"delta":"café"}"#,
+            "\n\nevent: response.reasoning_summary_text.delta\n",
+            r#"data: {"delta":" test"}"#,
+            "\n\n",
+        );
+        for (prefix, reasoning_tokens, thinking_chars) in [(summary, 0, Some(9)), ("", 40, None)] {
+            let completed = serde_json::json!({"response": {
+                "status": "completed",
+                "usage": {"input_tokens": 10, "output_tokens": 40,
+                    "output_tokens_details": {"reasoning_tokens": reasoning_tokens}},
+            }});
+            let body = format!("{prefix}event: response.completed\ndata: {completed}\n\n");
+            let response =
+                reqwest::Response::from(axum::http::Response::new(reqwest::Body::from(body)));
+            let (result, trace) = crate::llm::call_trace::scoped(
+                provider.parse_responses_stream(response, &on_token),
+            )
+            .await;
+            let result = result.unwrap();
+            assert!(result.content.is_none());
+            assert!(trace.first_delta.is_none());
+            assert_eq!(result.thinking_chars, thinking_chars);
+            assert_eq!(result.thinking_blocks, Some(1));
+            assert_eq!(result.usage.unwrap().output_tokens, 40);
         }
     }
 
@@ -2123,8 +2162,8 @@ mod tests {
         let result = plan_search(&plan_provider(&base, Default::default()))
             .await
             .unwrap();
-        assert!(result.text.contains("News café"));
-        assert!(result.text.contains("https://example.com/news"));
+        assert!(result.answer.as_str().contains("News café"));
+        assert!(result.answer.as_str().contains("https://example.com/news"));
         assert_eq!(result.usage.unwrap().input_tokens, 12);
         assert_eq!(
             result.provider,
@@ -2211,11 +2250,13 @@ mod tests {
         const EMPTY: &str = "event: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
         const INCOMPLETE: &str = "event: response.incomplete\ndata: {\"response\":{\"status\":\"incomplete\",\"output\":[]}}\n\n";
         let (base, _) = serve_plan(|_| (200, EMPTY)).await;
-        assert!(plan_search(&plan_provider(&base, Default::default()))
-            .await
-            .unwrap()
-            .text
-            .contains("No search results found"));
+        assert_eq!(
+            plan_search(&plan_provider(&base, Default::default()))
+                .await
+                .unwrap()
+                .answer,
+            crate::llm::web_search::SearchAnswer::Empty
+        );
         for answer in [0, 1] {
             let (base, _) = if answer == 0 {
                 serve_plan(|_| (200, INCOMPLETE)).await

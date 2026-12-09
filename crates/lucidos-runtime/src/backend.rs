@@ -47,7 +47,7 @@ impl PythonBackend for PythonRuntime {
         sandbox: &Sandbox,
         script_path: &Path,
         env_vars: Vec<(String, String)>,
-    ) -> Result<lucidos_core::core::script_output::ScriptSuccess, String> {
+    ) -> Result<lucidos_engine::core::script_output::ScriptSuccess, String> {
         PythonRuntime::execute_file_with_env(self, sandbox, script_path, env_vars).await
     }
 

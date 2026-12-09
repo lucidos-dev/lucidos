@@ -10,6 +10,9 @@ vi.mock('./clientLog', () => ({
 }));
 
 import { importedChunkOf, chunkGroup, lazyComponent, lazyModule, whenLoaded } from './lazyComponent';
+import { showToast } from '../store/store';
+
+vi.mock('../store/store', () => ({ showToast: vi.fn() }));
 
 describe('importedChunkOf', () => {
   it('reads the chunk out of the loader Vite builds', () => {
@@ -23,7 +26,7 @@ describe('importedChunkOf', () => {
 });
 
 describe('lazyComponent.preload', () => {
-  beforeEach(() => reloadForStaleChunk.mockClear());
+  beforeEach(() => reloadForStaleChunk.mockReset().mockReturnValue(true));
 
   it('resolves true once the component is in memory', async () => {
     const Lazy = lazyComponent(() => Promise.resolve(() => null));
@@ -118,6 +121,99 @@ describe('lazyComponent.preload', () => {
     await Lazy.preload();
     await Lazy.preload();
     expect(loader).toHaveBeenCalledTimes(2);
+    error.mockRestore();
+  });
+
+  it('keeps a failed speculative prefetch silent, without reloading or toasting', async () => {
+    postClientLog.mockClear();
+    reloadForStaleChunk.mockClear();
+    vi.mocked(showToast).mockClear();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    const Lazy = lazyComponent(failingBuiltLoader());
+    await expect(Lazy.prefetch()).resolves.toBe(false);
+
+    expect(reloadForStaleChunk).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(postClientLog).toHaveBeenCalledWith('chunk', 'prefetch_failed', {
+      message: 'TypeError: Importing a module script failed.',
+      importedChunk: './doesNotExist-AbC123.js',
+    });
+
+    fetchSpy.mockRestore();
+    warn.mockRestore();
+  });
+
+  it('escalates an in-flight speculative prefetch when an on-demand preload joins it', async () => {
+    postClientLog.mockClear();
+    reloadForStaleChunk.mockClear();
+    vi.mocked(showToast).mockClear();
+    reloadForStaleChunk.mockReturnValueOnce(false);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    let rejectLoad!: (err: Error) => void;
+    const loader = vi.fn(() => new Promise<ComponentType>(() => {}).catch(() => null as unknown as ComponentType));
+    loader.mockImplementationOnce(() => new Promise<ComponentType>((_res, rej) => { rejectLoad = rej; }));
+
+    const Lazy = lazyComponent(loader);
+    const speculative = Lazy.prefetch();
+    const onDemand = Lazy.preload();
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    rejectLoad(new Error('404'));
+    await expect(speculative).resolves.toBe(false);
+    await expect(onDemand).resolves.toBe(false);
+
+    expect(reloadForStaleChunk).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith('Failed to load. Refresh the page to try again.', 'error');
+    error.mockRestore();
+  });
+
+  it('allows an on-demand preload to succeed after a speculative prefetch failed', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const Body = () => null;
+    const loader = vi.fn()
+      .mockReturnValueOnce(Promise.reject(new Error('transient')))
+      .mockReturnValueOnce(Promise.resolve(Body));
+    const Lazy = lazyComponent(loader);
+
+    await expect(Lazy.prefetch()).resolves.toBe(false);
+    await expect(Lazy.preload()).resolves.toBe(true);
+    expect(Lazy.isLoaded()).toBe(true);
+    expect(loader).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
+  });
+
+  it('triggers on-demand recovery instead of rendering unstyled after a CSS prefetch failure', async () => {
+    postClientLog.mockClear();
+    reloadForStaleChunk.mockReturnValueOnce(false);
+    vi.mocked(showToast).mockClear();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const Body = () => null;
+    const loader = vi.fn()
+      .mockReturnValueOnce(Promise.reject(new Error('Unable to preload CSS for /assets/View.css')))
+      .mockReturnValueOnce(Promise.resolve(Body));
+    const Lazy = lazyComponent(loader);
+
+    await expect(Lazy.prefetch()).resolves.toBe(false);
+    expect(reloadForStaleChunk).not.toHaveBeenCalled();
+
+    const retry = Lazy.preload();
+    expect(reloadForStaleChunk).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+    await expect(retry).resolves.toBe(false);
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(Lazy.isLoaded()).toBe(false);
+    expect(reloadForStaleChunk).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith('Failed to load. Refresh the page to try again.', 'error');
+    expect(postClientLog).toHaveBeenCalledWith('chunk', 'load_failed', expect.objectContaining({
+      message: 'Error: Unable to preload CSS for /assets/View.css',
+    }));
+
+    warn.mockRestore();
     error.mockRestore();
   });
 });
@@ -226,6 +322,24 @@ describe('chunkGroup', () => {
     expect(parts[1].preload).not.toHaveBeenCalled();
     expect(parts[2].preload).not.toHaveBeenCalled();
     expect(group.isLoaded()).toBe(false);
+  });
+
+  it('uses silent prefetch on every part when prefetched', async () => {
+    const makePart = () => {
+      let loaded = false;
+      return {
+        preload: vi.fn(async () => { loaded = true; return true; }),
+        prefetch: vi.fn(async () => { loaded = true; return true; }),
+        isLoaded: () => loaded,
+      };
+    };
+    const parts = [makePart(), makePart()];
+    const group = chunkGroup(parts[0], parts[1]);
+    expect(await group.prefetch?.()).toBe(true);
+    expect(parts[0].prefetch).toHaveBeenCalledTimes(1);
+    expect(parts[1].prefetch).toHaveBeenCalledTimes(1);
+    expect(parts[0].preload).not.toHaveBeenCalled();
+    expect(parts[1].preload).not.toHaveBeenCalled();
   });
 });
 

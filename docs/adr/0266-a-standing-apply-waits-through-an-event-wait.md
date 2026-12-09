@@ -4,6 +4,9 @@
 - **Date**: 2026-09-24
 - **Amends**: [0168: A thread acts in its own subtree](0168-a-thread-acts-in-its-own-subtree.md)
 - **Amended by**: [0441: An event that records another commits with it](0441-an-event-that-records-another-commits-with-it.md)
+- **Amended by**: [0877: A standing apply waits through recoverable pauses](0877-standing-apply-waits-until-terminal.md).
+  A question or failed turn now keeps the arm too. The event-wake gap still
+  cannot fire it.
 
 ## Context
 

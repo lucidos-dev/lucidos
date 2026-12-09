@@ -173,11 +173,17 @@ pub fn render_cli_module() -> String {
                 .filter(|a| matches!(a.loc, ArgIn::Body | ArgIn::FixedBody(_)))
                 .collect();
             let body_clause = if !body_args.is_empty() {
-                out.push_str("            let mut body = serde_json::Map::new();\n");
+                let mut body_var = "body".to_owned();
+                while op.args.iter().any(|a| a.name == body_var) {
+                    body_var.push('_');
+                }
+                out.push_str(&format!(
+                    "            let mut {body_var} = serde_json::Map::new();\n"
+                ));
                 for a in &body_args {
                     if let ArgIn::FixedBody(literal) = a.loc {
                         out.push_str(&format!(
-                            "            body.insert(\"{}\".into(), serde_json::json!({literal}));\n",
+                            "            {body_var}.insert(\"{}\".into(), serde_json::json!({literal}));\n",
                             a.name
                         ));
                         continue;
@@ -185,24 +191,24 @@ pub fn render_cli_module() -> String {
                     let flag = a.name.replace('_', "-");
                     match (a.ty, a.required) {
                         (ArgType::Json, true) => out.push_str(&format!(
-                            "            body.insert(\"{0}\".into(), serde_json::from_str::<serde_json::Value>(&{0}).map_err(|e| format!(\"--{1} must be valid JSON: {{}}\", e))?);\n",
+                            "            {body_var}.insert(\"{0}\".into(), serde_json::from_str::<serde_json::Value>(&{0}).map_err(|e| format!(\"--{1} must be valid JSON: {{}}\", e))?);\n",
                             a.name, flag
                         )),
                         (ArgType::Json, false) => out.push_str(&format!(
-                            "            if let Some(v) = {0} {{ body.insert(\"{0}\".into(), serde_json::from_str::<serde_json::Value>(&v).map_err(|e| format!(\"--{1} must be valid JSON: {{}}\", e))?); }}\n",
+                            "            if let Some(v) = {0} {{ {body_var}.insert(\"{0}\".into(), serde_json::from_str::<serde_json::Value>(&v).map_err(|e| format!(\"--{1} must be valid JSON: {{}}\", e))?); }}\n",
                             a.name, flag
                         )),
                         (_, true) => out.push_str(&format!(
-                            "            body.insert(\"{0}\".into(), serde_json::json!({0}));\n",
+                            "            {body_var}.insert(\"{0}\".into(), serde_json::json!({0}));\n",
                             a.name
                         )),
                         (_, false) => out.push_str(&format!(
-                            "            if let Some(v) = {0} {{ body.insert(\"{0}\".into(), serde_json::json!(v)); }}\n",
+                            "            if let Some(v) = {0} {{ {body_var}.insert(\"{0}\".into(), serde_json::json!(v)); }}\n",
                             a.name
                         )),
                     }
                 }
-                ".json(&serde_json::Value::Object(body))".to_string()
+                format!(".json(&serde_json::Value::Object({body_var}))")
             } else if op.method != Method::Get {
                 ".json(&serde_json::json!({}))".to_string()
             } else {
@@ -214,9 +220,16 @@ pub fn render_cli_module() -> String {
                 Method::Put => "put",
                 Method::Delete => "delete",
             };
+            // INVARIANT: Mailbox operations have a 120s engine deadline, so the
+            // CLI waits 130s while keeping normal attribution and retry policy.
+            let client_expr = if d.name == "mail" {
+                "crate::http::client_with_timeout(std::time::Duration::from_secs(130))?"
+            } else {
+                "client()?"
+            };
             out.push_str(&format!(
-                "            let req = client()?.{}(&url){}{};\n",
-                method_call, query_clause, body_clause
+                "            let req = {}.{}(&url){}{};\n",
+                client_expr, method_call, query_clause, body_clause
             ));
             out.push_str(&format!(
                 "            send_and_report(\"{}\", &url, req)\n",
@@ -275,6 +288,37 @@ pub fn render_sdk_capabilities(regenerate: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_keeps_attribution_client_and_longer_deadline() {
+        let generated = render_cli_module();
+        let mail = generated
+            .split("pub fn dispatch_mail(")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        assert!(mail.contains("client_with_timeout(std::time::Duration::from_secs(130))?"));
+        assert!(mail.contains("send_and_report"));
+        assert!(mail.contains("/email/mail/send"));
+        assert!(!mail.contains("/api/v1/email/send"));
+    }
+
+    #[test]
+    fn mail_send_serializes_the_body_argument_without_shadowing_it() {
+        let generated = render_cli_module();
+        let send = generated
+            .split("MailCmd::Send {")
+            .nth(1)
+            .unwrap()
+            .split("send_and_report")
+            .next()
+            .unwrap();
+        assert!(send.contains("let mut body_ = serde_json::Map::new();"));
+        assert!(send.contains("body_.insert(\"body\".into(), serde_json::json!(body));"));
+        assert!(send.contains(".json(&serde_json::Value::Object(body_))"));
+    }
 
     #[test]
     fn pascal_handles_kebab_and_snake() {

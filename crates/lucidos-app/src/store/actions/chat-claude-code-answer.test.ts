@@ -114,6 +114,37 @@ describe('answerThreadQuestion', () => {
     }
   });
 
+  it.each([undefined, false, true])('marks a trigger grant card answering only if wakes_thread is true (%s)', async (wakesThread) => {
+    threadMap.value = new Map([['t1', { events: new Map([[1, {
+      type: 'UserQuestionAsked', tool_use_id: 'tool-use-1',
+      options: [{ id: 'opt-a', label: 'Always allow' }],
+      permission_request: { action: 'grant-trigger-programs', choices: {}, wakes_thread: wakesThread },
+    }]]) }]]);
+    try {
+      expect(await answerThreadQuestion('t1', 'tool-use-1', pick)).toBe('sent');
+      expect(markThreadAnswering).toHaveBeenCalledTimes(wakesThread ? 1 : 0);
+    } finally {
+      threadMap.value = new Map();
+    }
+  });
+
+  it('lets a waking engine card override option-level quiet, but never wakes on teardown', async () => {
+    threadMap.value = new Map([['t1', { events: new Map([[1, {
+      type: 'UserQuestionAsked', tool_use_id: 'tool-use-1',
+      options: [{ id: 'opt-a', label: 'Deny', quiet: true }],
+      permission_request: { action: 'apply', choices: {}, wakes_thread: true },
+    }]]) }]]);
+    try {
+      await answerThreadQuestion('t1', 'tool-use-1', { kind: 'Canceled' });
+      await answerThreadQuestion('t1', 'tool-use-1', { kind: 'Superseded' });
+      expect(markThreadAnswering).not.toHaveBeenCalled();
+      await answerThreadQuestion('t1', 'tool-use-1', pick);
+      expect(markThreadAnswering).toHaveBeenCalledOnce();
+    } finally {
+      threadMap.value = new Map();
+    }
+  });
+
   it('clears the optimistic answering flag on a 409 (stale/duplicate, no resume coming)', async () => {
     apiAnswerThreadQuestion.mockResolvedValueOnce(false);
     const outcome = await answerThreadQuestion('t1', 'tool-use-1', { kind: 'Selected', option_id: 'opt-a' });

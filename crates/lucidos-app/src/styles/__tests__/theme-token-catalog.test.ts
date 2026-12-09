@@ -14,7 +14,7 @@ const read = (path: string): string => readFileSync(resolve(repo, path), 'utf-8'
 
 const baseCss = read('crates/lucidos-app/src/styles/global/base.css');
 const shellCss = read('crates/lucidos-app/src/styles/panels/shell.css');
-const iframeCss = read('crates/lucidos-agents-api/src/api/sdk_iframe.css');
+const iframeCss = read('crates/lucidos-api/src/api/sdk_iframe.css');
 
 interface CatalogToken {
   name: string;
@@ -30,7 +30,7 @@ interface Catalog {
   groups: { id: string }[];
   tokens: CatalogToken[];
 }
-const catalog: Catalog = JSON.parse(read('crates/lucidos-core/src/core/themes/theme-tokens.json'));
+const catalog: Catalog = JSON.parse(read('crates/lucidos-content/src/core/themes/theme-tokens.json'));
 
 function tokensOf(css: string, selector: string): Map<string, string> {
   const rules = cssRules(css).filter(r => r.selector === selector && r.atRules === '');

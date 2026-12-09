@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import catalog from '../../../../lucidos-core/src/core/preference_catalog.rs?raw';
-import providerPreferences from '../../../../lucidos-core/src/llm/provider_preferences.rs?raw';
+import catalog from '../../../../lucidos-store/src/core/preference_catalog.rs?raw';
+import providerPreferences from '../../../../lucidos-llm/src/llm/provider_preferences.rs?raw';
 import previewModal from './filePreviewModal.ts?raw';
 import navigation from './navigation-request.ts?raw';
 import toast from './in-app-notification-toast.ts?raw';

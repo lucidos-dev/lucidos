@@ -131,7 +131,7 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
 }
 
 const MIGRATION: &str = include_str!(
-    "../../../lucidos-core/migrations/20261019131405_chat_ladder_replaces_enabled.sql"
+    "../../../lucidos-store/migrations/20261019131405_chat_ladder_replaces_enabled.sql"
 );
 
 #[tokio::test]

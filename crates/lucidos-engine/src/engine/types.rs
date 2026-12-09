@@ -10,8 +10,8 @@ pub type SharedEngine = std::sync::Arc<super::LucidosEngine>;
 
 pub use super::thread_events::queue::{AppContext, UrlContext};
 pub use super::thread_events::{ContextProducer, ContextPurpose, ContextRole, ContextSection};
-pub use lucidos_core::engine::chat_image::{
-    ChatImage, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_DIMENSION,
+pub use lucidos_content::engine::chat_image::{
+    ChatImage, ChatImageExt, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_DIMENSION,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -250,11 +250,7 @@ impl StopReason {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChangeClaim {
-    Apply,
-    Discard,
-}
+pub use lucidos_core::ports::git::ChangeClaim;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictBinding {
@@ -662,10 +658,7 @@ fn applied_message(restart_required: bool) -> String {
 }
 
 impl ApplyResult {
-    pub(crate) fn with_version_build(
-        mut self,
-        request: super::build_deferral::BuildRequest,
-    ) -> Self {
+    pub fn with_version_build(mut self, request: super::build_deferral::BuildRequest) -> Self {
         use super::build_deferral::BuildRequest;
         match request {
             BuildRequest::None => {}

@@ -7,13 +7,16 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 
 ## Waiting through an engine restart
 
-Engine requests retry refused or unreachable connections and explicit boot
-rejections. The default window is 30 seconds, with exponential backoff
-from 100 ms up to 1 second.
-This lets script triggers and app scripts ride out a normal engine restart.
+Engine requests retry with exponential backoff from 100 ms up to 1 second.
+The default window is 30 seconds for refused or unreachable connections and
+10 minutes when the engine explicitly says it is booting. Both measure from
+when the command starts sending the request. If the engine stops responding
+with a boot rejection and the connection is refused, the shorter window
+applies again. This lets script triggers and app scripts wait through a slow
+boot without keeping other calls waiting on an engine that is down.
 Set `LUCIDOS_CLI_CONNECT_WAIT_SECS` to a nonnegative whole number of seconds
-to override the window. `0` disables retries; unset or invalid values use
-the default.
+to override both defaults. `0` disables retries. Probes with an explicit
+shorter budget keep that budget.
 
 Retries apply to every HTTP method when the connection failed before sending
 or the engine returned a 503 with `x-lucidos-engine-booting: 1`.
@@ -86,8 +89,8 @@ App UIs in the browser use the JS SDK (`lucidos.data.*`, `lucidos.events.*`). Th
 
 **A fact worth keeping goes in `data/`, never in the agent's own memory directory.** Claude Code writes per-user memory under `$CLAUDE_CONFIG_DIR/projects/<cwd>/memory/`, outside both the worktree and the workspace. The engine never indexes it, and Codex, the user and the next session on another machine never read it. Write the fact to `knowhow/<topic>/`, or the relevant app's or plugin's knowhow, with `lucidos data write`. In the Lucidos repo itself, a convention for coding agents goes in `CLAUDE.md` or `.claude/rules/`, committed with the change.
 
-The CLI embeds the coding-agent effort menus from `crates/lucidos-core/src/llm/`.
-Its data path tests check the prefix list in `crates/lucidos-core/src/core/data_prefixes.rs`.
+The CLI embeds the coding-agent effort menus from `crates/lucidos-agent-claude-code/src/cc_menu_options.json` and `crates/lucidos-agent-codex/src/codex_menu_options.json`.
+Its data path tests check the prefix list in `crates/lucidos-events/src/core/data_prefixes.rs`.
 
 ## Subcommands
 
@@ -180,10 +183,76 @@ spawn permission and always starts a new thread. Its JSON result reports
 it (`system-knowhow/remote-access/settings-access-2.md` § Remote start setting). Preserve those selectors for subsequent
 reads; browser thread links use a different gateway namespace. Child callbacks and integrated sub-threads remain local.
 
-Other mutations
-are refused before sending a routed request. Missing protocol support names
-the gateway or engine to update. A failed or uncertain spawn is never retried
-automatically; inspect its reported thread id through the same route first.
+Other mutations reach only a workspace you created (§ "Acting in a workspace
+you created"). Any other mutation is refused before sending a routed request.
+Missing protocol support names the gateway or engine to update. A failed or
+uncertain spawn is never retried automatically. Inspect its reported thread id
+through the same route first.
+
+### Acting in a workspace you created
+
+A workspace your workspace made with `lucidos workspaces create` is yours to
+run. Every agent thread here acts as its *owning agent*. Name it with
+`--workspace <slug>` (an alias of `--to`) on the ordinary verb. It acts at once,
+with no card, and the target records an `OwningAgentActed` event naming your
+thread.
+
+```bash
+lucidos threads archive --thread THREAD_ID --workspace demo-rig
+lucidos threads cancel --thread THREAD_ID --workspace demo-rig
+lucidos threads answer --thread THREAD_ID --tool-use-id TOOL_USE_ID --option OPTION_ID --workspace demo-rig
+lucidos changes list --workspace demo-rig
+lucidos changes discard CHANGE_ID --workspace demo-rig
+lucidos data write artifacts/notes.md --from notes.md --workspace demo-rig
+lucidos data read artifacts/notes.md --workspace demo-rig
+lucidos preferences set --key KEY --value VALUE --workspace demo-rig
+lucidos permissions grant --pattern 'Bash(python3:*)' --workspace demo-rig
+lucidos snapshot restore SNAPSHOT --workspace demo-rig --expected-workspace-id demo-rig
+```
+
+The verbs that route this way:
+
+| Group | Verbs |
+|---|---|
+| `threads` | `archive`, `cancel`, `continue`, `follow-up`, `answer`, `dismiss` |
+| `changes` | `list`, `apply`, `apply-all`, `discard`, `discard-all`, `set-aside`, `bring-back`, `revert` |
+| `data` | `read`, `list`, `write`, `delete` |
+| `preferences` | `get`, `set`, `reset`, without `--device-id` |
+| `permissions` | `list`, `revoke`, `grant` |
+| `snapshot` | `create` (without `--wait`), `list`, `get`, `restore` |
+| `db` | `query`, `exec`, only with `--workspace` |
+
+Without `--workspace`, each verb acts in your own workspace as before. Some
+things stay the owner's even in a workspace you created:
+
+- Approving a permission card. You may answer a question card and dismiss a
+  card that `threads messages` lists with a `tool_use_id`. A coding agent's
+  tool-permission prompt is not one of them: only the owner answers it.
+- A standing deny rule, and every human-only preference.
+- Stored secrets, devices, pairing and device sessions.
+
+`lucidos db query --sql '…' --workspace demo-rig` runs one statement read-only.
+It prints at most 1000 rows as JSON, with a 15 second timeout. `lucidos db exec`
+runs one statement in a read-write transaction, commits it and prints
+`rows_affected`. Both run as that workspace's agent role, with exactly the
+rights its own agents hold through `$LUCIDOS_DATABASE_URL`. In a machine-made
+workspace that role writes most tables, `events` included, but never a secret
+column.
+
+A direct write announces nothing, so open pages show it after a reload.
+Stop and start the workspace with `lucidos workspaces stop` and `start` when its
+engine must reread the rows.
+
+The gateway checks ownership from its registry. A user-made workspace, one
+with no recorded creator, and any `workspace@remote` refuse the act. Ask the
+owner with `lucidos ask-permission` there instead.
+
+The `snapshot` verbs fall back on their own when the target is not yours:
+`restore` takes the owner's card route, and the rest call that workspace
+directly, as before. So do `check`, `status`, `delete` and `create --wait`,
+which have no act. Any other refusal, such as no gateway serving the target,
+also sends the verb directly. A `list` or `get` falls back after any failure,
+but a `create` with an uncertain outcome fails instead.
 
 ### The broker verbs
 
@@ -336,33 +405,4 @@ pending: empty rows do not mean no workspaces exist. The CLI prints that warning
 to stderr. Run it again after the scan finishes. `refreshing` indicates a scan
 is still running; unknown sizes or failed observations never authorize deletion.
 This command does not freeze or confirm a batch and does not mutate workspaces.
-
-### Hidden: `lucidos coding-agent-diff-hook`
-
-A git `post-commit` hook in Lucidos-managed coding-agent worktrees. When the
-process has `LUCIDOS_THREAD_ID` set, it posts the repo root and branch to the
-parent engine. The engine then moves the thread's `coding_agent_change_state` between
-`none` and `unproposed` right after a commit. It is silent and best-effort. It
-creates no `ChangeProposed` event and no Apply-able change: the formal proposal
-still happens when the coding-agent turn idles.
-
-Do not call it from scripts. It needs the subprocess-origin headers the CLI
-attaches in spawned subprocesses.
-
-### Hidden: `lucidos merge-driver`
-
-A git merge driver, run by git for a path whose `.gitattributes` line names
-`merge=lucidos-sorted-lines` or `merge=lucidos-blocks`.
-Git passes the base, ours and theirs files. The driver writes the merge over
-ours and exits 0 for a clean merge or 1 for a conflict.
-
-- `sorted-lines` merges a list of numbered `- ` lines by number and keeps it
-  sorted.
-- `blocks` merges markdown by heading and top-level bullet, so two entries
-  added at one spot both stay. An entry both sides edited gets git's line
-  merge.
-
-Exit 2 means it did not merge, for example a file it cannot key. The
-registered command then merges the path as plain text. Nothing registers these
-drivers except a repository's own setup, so the subcommand is inert elsewhere.
 

@@ -21,7 +21,7 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '../../../..');
-const WIRE_RS = 'crates/lucidos-engine/src/voice/wire.rs';
+const WIRE_RS = 'crates/lucidos-engine/src/engine/ports/voice.rs';
 
 const source: string = readFileSync(resolve(REPO_ROOT, WIRE_RS), 'utf8');
 
@@ -127,7 +127,7 @@ describe('the client and the engine speak one vocabulary', () => {
 });
 
 describe('the reason that leads somewhere', () => {
-  const VOICE_RS = 'crates/lucidos-agents-api/src/api/voice.rs';
+  const VOICE_RS = 'crates/lucidos-api/src/api/voice.rs';
   const handler: string = readFileSync(resolve(REPO_ROOT, VOICE_RS), 'utf8');
 
   it('is worded exactly as the engine sends it', () => {

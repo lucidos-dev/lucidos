@@ -4,7 +4,7 @@ paths:
   - "crates/lucidos-app/src/**/*.rs"
   - "crates/lucidos-app/src/**/*.test.ts"
   - "crates/lucidos-engine/tests/**"
-  - "crates/lucidos-agents-api/tests/**"
+  - "crates/lucidos-api*/tests/**"
   - "crates/lucidos-engine-bin/tests/**"
   - "crates/lucidos-e2e/tests/**"
   - "crates/lucidos-app/src/generated/**"
@@ -103,7 +103,7 @@ Rust is the source of truth. TS is generated, so never hand-edit `src/generated/
 
 The `syn` reader in `crates/lucidos-wire-codegen` generates the payload shapes into `src/generated/thread-event-wire.ts`. `store/thread-events/thread-event-types.ts` re-exports them and keeps only what the wire does not decide (labels, summary helpers, fingerprints).
 
-It emits the **wire** shape: `variant + EventMeta fields + API stamps - API strips`. `#[serde(default…)]` or `skip_serializing_if` makes a property optional. `Option<T>` is `T`, never `T | null`.
+It emits the **wire** shape (`variant + EventMeta + API stamps - strips`). `#[serde(default…)]` or `skip_serializing_if` makes fields optional. `Option<T>` fields emit `T`; inside a collection, `T | null` (serde emits `None`).
 
 **When you add a `ThreadEvent` variant or field:** regenerate. Nothing to hand-write. Two things fail loudly:
 

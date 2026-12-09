@@ -129,7 +129,3 @@ pub fn integrated_spawn_refusal(spawn: &IntegratedSpawn) -> Option<&'static str>
     }
     None
 }
-
-#[cfg(test)]
-#[path = "integrated_tests.rs"]
-mod tests;

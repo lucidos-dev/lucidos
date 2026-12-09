@@ -338,11 +338,15 @@ mod persisted {
             bus,
             thread,
             ThreadEvent::ToolResult {
+                outcome: None,
+                failure_kind: None,
+                summary: None,
                 name: name.to_string(),
                 result,
                 images: vec![],
                 success: true,
                 tool_called_event_id: Some(call),
+                retry_of_tool_called_event_id: None,
             },
         )
         .await;

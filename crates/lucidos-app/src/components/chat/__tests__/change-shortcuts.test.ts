@@ -95,6 +95,14 @@ describe('the Apply shortcut', () => {
     expect(invokes.apply_when_settled).toHaveBeenCalledTimes(1);
   });
 
+  it('toggles the standing apply while Archive occupies the close slot', () => {
+    focus({ status: 'failed' });
+    const invokes = offer('archive', 'apply_when_settled');
+    applyFocusedThreadChange();
+    expect(invokes.apply_when_settled).toHaveBeenCalledTimes(1);
+    expect(invokes.archive).not.toHaveBeenCalled();
+  });
+
   it('drops a press while the standing apply is already arming, as the button does', () => {
     focus({ status: 'running' });
     armingStandingApplyThreadIds.value = new Set([ID]);

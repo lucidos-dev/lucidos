@@ -6,18 +6,21 @@ import type { ResponseEvent, StepOutcome } from '../../../store/types';
 
 const MARK: Record<Exclude<StepOutcome, 'pending'>, string> = {
   success: 'step-outcome-icon-success',
+  empty: 'step-outcome-icon-empty',
+  partial: 'step-outcome-icon-partial',
   error: 'step-outcome-icon-error',
   unfinished: 'step-outcome-icon-unfinished',
   blocked: 'step-outcome-icon-blocked',
   denied: 'step-outcome-icon-denied',
 };
 
-function row(outcome: StepOutcome) {
+function row(outcome: StepOutcome, detail?: string) {
   const event: Extract<ResponseEvent, { type: 'step' }> = {
     type: 'step',
     description: 'Run shellcheck scripts/lib/webkit_shard.sh',
     tool_name: 'Bash',
     outcome,
+    detail,
   };
   const vnode = InlineStep({ event }) as VNode<{ class?: string; 'data-tooltip'?: string }>;
   return { text: vnodeToText(vnode), props: vnode.props };
@@ -58,6 +61,18 @@ describe('InlineStep rendering per step outcome', () => {
     expect(text).not.toContain(MARK.unfinished);
     expect(text).not.toContain(MARK.success);
     expect(props['data-tooltip']).toBe('Failed');
+  });
+
+  it.each([
+    ['empty', 'No results', 'No matching articles'],
+    ['partial', 'Partial result', 'Only cached data was available'],
+    ['error', 'Failed', 'Rate-limited (HTTP 429)'],
+  ] as const)('%s shows the safe reason inline', (outcome, label, detail) => {
+    const { text, props } = row(outcome, detail);
+    expect(props.class).toContain(outcome);
+    expect(props['data-tooltip']).toBe(label);
+    expect(text).toContain(MARK[outcome]);
+    expect(text).toContain(`class="step-detail">${detail}`);
   });
 
   it('blocked: a pause mark, no shimmer, no checkmark', () => {

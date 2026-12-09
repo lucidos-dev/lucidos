@@ -1,7 +1,8 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import causes from '../../../../../lucidos-core/src/engine/thread_events/cause.rs?raw';
-import store from '../../../../../lucidos-core/src/core/store/mod.rs?raw';
-import threads from '../../../../../lucidos-core/src/core/store/threads/mod.rs?raw';
+import causes from '../../../../../lucidos-events/src/engine/thread_events/cause.rs?raw';
+import eventsStore from '../../../../../lucidos-events/src/core/store/mod.rs?raw';
+import store from '../../../../../lucidos-store/src/core/store/mod.rs?raw';
+import threads from '../../../../../lucidos-store/src/core/store/threads/mod.rs?raw';
 import type { AbortCause, CancelCause, MessageOrigin } from '../../../generated/thread-event-wire';
 import { memoryRecalledLabel } from '../exchange-render';
 import { groupIntoExchanges } from '../exchange-grouping';
@@ -85,17 +86,18 @@ function rustFields(src: string, marker: string): string[] {
 
 describe('thread projection wire contracts', () => {
   it('exposes section on both projections under the existing wire key', () => {
-    const source = stripComments(threads);
-    expect(source).toMatch(/#\[serde\(rename_all = "camelCase"\)\]\s*pub struct ThreadAggregate\s*\{/);
-    expect(rustFields(source, 'pub struct ThreadAggregate ')).toContain('section');
-    expect(rustFields(source, 'pub struct ThreadSummary ')).toContain('section');
+    const aggregateSource = stripComments(eventsStore);
+    const summarySource = stripComments(threads);
+    expect(aggregateSource).toMatch(/#\[serde\(rename_all = "camelCase"\)\]\s*pub struct ThreadAggregate\s*\{/);
+    expect(rustFields(aggregateSource, 'pub struct ThreadAggregate ')).toContain('section');
+    expect(rustFields(summarySource, 'pub struct ThreadSummary ')).toContain('section');
     expectTypeOf<ThreadAggregate['section']>().toEqualTypeOf<ThreadSection>();
     expectTypeOf<ThreadMeta['section']>().toEqualTypeOf<ThreadSection>();
   });
 
   it('does not ship compose fields in the aggregate that overlays local state', () => {
     const summary = rustFields(threads, 'pub struct ThreadSummary ');
-    const aggregate = rustFields(threads, 'pub struct ThreadAggregate ');
+    const aggregate = rustFields(eventsStore, 'pub struct ThreadAggregate ');
     expect(summary).toEqual(expect.arrayContaining(['compose_text', 'compose_images', 'compose_mode']));
     expect(aggregate.filter((field) => field.startsWith('compose_'))).toEqual([]);
     expectTypeOf<Extract<keyof ThreadAggregate, `compose${string}`>>().toBeNever();
@@ -113,7 +115,7 @@ describe('thread projection wire contracts', () => {
   );
 
   it('uses the same recalled-memory labels as session replay', () => {
-    const rust = handlerBody(stripComments(store), 'pub(crate) fn memory_recalled_label(');
+    const rust = handlerBody(stripComments(store), 'pub fn memory_recalled_label(');
     const forms = [...rust.matchAll(/=>\s*(?:format!\()?"([^"]+)"/g)].map(([, label]) => label);
     expect(forms).toHaveLength(3);
     for (const results of [0, 1, 2, 20]) {

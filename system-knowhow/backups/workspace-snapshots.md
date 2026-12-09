@@ -40,6 +40,13 @@ can never restore the workspace it runs in. Source identity must be verified thr
 the gateway before policy is considered. A lost authorization or
 restore response is uncertain: inspect status, never blindly retry.
 
+Agents in the workspace that created one act as its *owning agent*. For them,
+`--workspace <slug>` runs `create`, `list`, `get` and `restore`
+(`system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in
+a workspace you created). `restore` falls back to the card route above for a
+workspace this one did not create. `check`, `status` and `delete` stay with
+that workspace's own agents.
+
 CLI restore accepts `--wait` to poll the admitted restore's exact gateway
 journal through verified boot completion. A failed status read ends the wait;
 continue with `lucidos snapshot restore-status`, never another restore request.

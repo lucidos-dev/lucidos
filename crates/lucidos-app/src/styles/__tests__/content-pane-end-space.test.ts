@@ -20,10 +20,14 @@ const SPACER = '.content-pane-body > :not(.content-view-full-bleed)::after';
 const VIEW_ROOT = new RegExp(`\\.(${CONTENT_VIEW_ROOTS.join('|')})(?![\\w-])`);
 const COLUMN_ROOT = new RegExp(`\\.(${COLUMN_VIEW_ROOTS.join('|')})(?![\\w-])`);
 
-function subject(selector: string): string {
+function withoutArguments(selector: string): string {
   let flat = selector;
   while (/\([^()]*\)/.test(flat)) flat = flat.replace(/\([^()]*\)/g, '');
-  return flat.trim().split(/[\s>+~]+/).pop() ?? '';
+  return flat.trim();
+}
+
+function subject(selector: string): string {
+  return withoutArguments(selector).split(/[\s>+~]+/).pop() ?? '';
 }
 
 const FULL_BLEED: Record<string, string> = {
@@ -58,7 +62,7 @@ describe('the content pane end space', () => {
 
   it('is styled in one place plus the phone opt-in, so no view can cancel it', () => {
     const touching = ALL_RULES.filter(rule => selectorList(rule.selector).some(s =>
-      s.endsWith('::after') && (/\.content-pane-body\s*>/.test(s) || VIEW_ROOT.test(subject(s)))));
+      s.endsWith('::after') && (/\.content-pane-body\s*>/.test(withoutArguments(s)) || VIEW_ROOT.test(subject(s)))));
     const optIn = touching.filter(r => r.selector.includes('.file-preview-frame:has('));
     expect(optIn.length, 'the phone opt-in rule is gone').toBe(1);
     expect(optIn[0].atRules).toContain('@media (--phone-layout)');

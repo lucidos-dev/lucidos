@@ -11,7 +11,7 @@ vi.mock('../../../store/actions/repositories', () => ({
   viewThreadCcDiff: vi.fn(),
 }));
 
-import { getStandaloneActions } from '../WaitingBanner';
+import { composerBannerState, getBannerActions, getStandaloneActions, getWaitingState, StandingApplyButton } from '../WaitingBanner';
 import {
   changes,
   standingApplyThreadIds,
@@ -23,7 +23,9 @@ import type { Change } from '../../../api/client';
 import type { ThreadState } from '../../../store/thread-events';
 
 function standingApply(): ComponentChild | null {
-  const member = getStandaloneActions().find((m) => m.key === 'standing-apply');
+  const banner = composerBannerState(getWaitingState(), false);
+  const members = banner ? getBannerActions(banner).situational : getStandaloneActions();
+  const member = members.find((m) => m.key === 'standing-apply');
   return member?.render ? member.render({}) : null;
 }
 
@@ -57,7 +59,7 @@ function makeChange(): Change {
   } as Change;
 }
 
-function makeThread(): ThreadState {
+function makeThread(overrides: Partial<ThreadState['meta']> = {}): ThreadState {
   return {
     meta: {
       id: THREAD,
@@ -83,6 +85,7 @@ function makeThread(): ThreadState {
       latestTodoList: null,
       liveEventWaitCount: 0,
       liveEventWaits: [],
+      ...overrides,
     },
     events: new Map(),
     streamingBuffer: '',
@@ -146,6 +149,18 @@ describe('the icon says which state it is in', () => {
     expect(control().getAttribute('aria-pressed')).toBe('true');
   });
 
+  it.each(['idle', 'failed', 'waiting_for_user_answer'] as const)('keeps the armed flag in the prompt row at %s', (status) => {
+    changes.value = { status: 'loaded', data: [] };
+    standingApplyThreadIds.value = new Set([THREAD]);
+    threadMap.value = new Map([[THREAD, makeThread({
+      status,
+      codingAgentChangeState: { kind: 'unproposed', reason: 'hardening_missing' },
+    })]]);
+    const button = control();
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+    expect(button.disabled).toBe(false);
+  });
+
   it('fills the glyph once armed, and outlines it otherwise', () => {
     expect(control().querySelector('svg')?.getAttribute('fill')).toBe('none');
     standingApplyThreadIds.value = new Set([THREAD]);
@@ -202,6 +217,24 @@ describe('the icon keeps the word it stopped showing', () => {
     expect(off).toBeTruthy();
     expect(on).toBeTruthy();
     expect(on).not.toBe(off);
+  });
+
+  it('omits the Apply shortcut from the tooltip when showShortcut is false', () => {
+    standingApplyThreadIds.value = new Set([THREAD]);
+    const action = {
+      kind: 'apply_when_settled' as const,
+      category: 'primary' as const,
+      label: 'Applying on settle',
+      tooltip: 'Applying on settle. Click to cancel.',
+      invoke: () => {},
+    };
+    render(<StandingApplyButton threadId={THREAD} action={action} showShortcut />, host);
+    const withShortcut = host.querySelector('button')?.getAttribute('data-tooltip') ?? '';
+    render(<StandingApplyButton threadId={THREAD} action={action} showShortcut={false} />, host);
+    const withoutShortcut = host.querySelector('button')?.getAttribute('data-tooltip') ?? '';
+    expect(withoutShortcut).toBe(action.tooltip);
+    expect(withShortcut.startsWith(withoutShortcut)).toBe(true);
+    expect(withShortcut.length).toBeGreaterThan(withoutShortcut.length);
   });
 
   it('opts the tooltip into a touch long press', () => {

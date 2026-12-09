@@ -12,6 +12,7 @@ export const KEY_ROW: readonly KeyRowKey[] = [
   { id: 'esc', label: 'Esc', ariaLabel: 'Escape', bytes: '\x1b' },
   { id: 'tab', label: 'Tab', ariaLabel: 'Tab', bytes: '\t' },
   { id: CTRL_KEY_ID, label: 'Ctrl', ariaLabel: 'Control' },
+  { id: PASTE_KEY_ID, label: 'Paste', ariaLabel: 'Paste' },
   { id: 'left', label: '←', ariaLabel: 'Left arrow', bytes: '\x1b[D' },
   { id: 'up', label: '↑', ariaLabel: 'Up arrow', bytes: '\x1b[A' },
   { id: 'down', label: '↓', ariaLabel: 'Down arrow', bytes: '\x1b[B' },
@@ -20,7 +21,6 @@ export const KEY_ROW: readonly KeyRowKey[] = [
   { id: 'tilde', label: '~', ariaLabel: 'Tilde', bytes: '~' },
   { id: 'slash', label: '/', ariaLabel: 'Slash', bytes: '/' },
   { id: 'dash', label: '-', ariaLabel: 'Dash', bytes: '-' },
-  { id: PASTE_KEY_ID, label: 'Paste', ariaLabel: 'Paste' },
 ];
 
 export function withControl(data: string): string {

@@ -13,7 +13,7 @@ const REPO_ROOT = resolve(here, '../../../../..');
 
 const baseCss = readFileSync(resolve(here, '../global/base.css'), 'utf8');
 const iframeCss = readFileSync(
-  resolve(REPO_ROOT, 'crates/lucidos-agents-api/src/api/sdk_iframe.css'), 'utf8',
+  resolve(REPO_ROOT, 'crates/lucidos-api/src/api/sdk_iframe.css'), 'utf8',
 );
 const effectsSrc = readFileSync(resolve(here, '../../store/effects.ts'), 'utf8');
 

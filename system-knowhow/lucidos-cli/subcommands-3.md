@@ -64,9 +64,10 @@ $ lucidos threads detach --thread 9c1f2b40-...
 
 ### `lucidos threads child-reports`
 
-Read the reports your child threads filed that you have not read yet. Wraps
-`POST /api/v1/threads/<id>/child-reports/take`, for the thread in
-`$LUCIDOS_THREAD_ID`.
+Read the waiting reports from your child threads. Calls
+`POST /api/v1/threads/<id>/child-reports/take` for `$LUCIDOS_THREAD_ID`.
+After the CLI prints the reports, it posts their `card_ids` to
+`POST /api/v1/threads/<id>/child-reports/ack`.
 
 A child that finishes while your turn runs sends its report as your next
 input, and your agent reads input only between turns. So the report waits
@@ -82,12 +83,18 @@ it to you instead:
 ```bash
 $ lucidos threads child-reports
 {"child_reports":[{"card_id":"7d2e…","report":"[CHILD THREAD COMPLETED] …"}],
- "message":"Your children's reports, oldest first. They will not be delivered again."}
+ "message":"Your children's reports, oldest first."}
 ```
 
-- **Each report reaches you once.** Taking it withdraws the queued copy, so it
-  is not delivered again when your turn ends. A report your agent already read
-  is not handed back, and an empty list means none waits.
+- **An acknowledged report does not arrive again.** The engine withdraws the
+  queued copy and records `ChildReportTakeOffered` before replying. If
+  persisting that offer fails, the reply omits that card and retries it
+  through normal admission. An empty list means no report is ready for a take.
+- **Unacknowledged reports are not lost.** Until `ChildReportTaken`,
+  `CodingAgentInputRead`, or `QueuedMessageRemoved` settles the card, it stays
+  owed. The live session retries after 30 seconds through normal admission,
+  which respects stops, holds, and open cards. Unsettled offers also recover
+  on next session startup, on hold lift or card close, and on clean-idle boot.
 - **Nothing interrupts your turn.** The report waits for one of your calls.
 - Only the thread's own agent can take its reports.
 
@@ -111,6 +118,26 @@ $ lucidos threads archive --thread current
 - **The Archive button's refusals apply.** A running target or one waiting on the user is a 409 with `parent_not_archivable`. A pending change is `parent_has_pending_changes`, and a blocking sub-thread is `descendants_blocking`. A target parked on an event wait with unproposed work is `parent_holds_held_proposal`: stop waiting first. Each body carries a `message` saying what to do.
 - **A pinned target is a 409 with `thread_pinned`**: only the user archives a pinned thread. A pinned sub-thread of the target stays open and is listed under `skipped`.
 - **Archiving removes the worktree about an hour later.** Lucidos commits uncommitted work on the thread's branch first and keeps the branch. A later follow-up recreates the worktree on that branch.
+
+### `lucidos threads cancel | continue --thread <uuid>`
+
+`cancel` stops a thread's running turn, as its Stop button does. `continue`
+starts a stopped thread's next turn, as its Continue button does. The engine
+checks your reach exactly as for `archive`.
+
+### `lucidos threads answer --thread <uuid> --tool-use-id <id> (--option <id> | --text <T>)`
+
+Answer an open question card on a thread. Find the card's `tool_use_id` in
+`lucidos threads messages`. A permission card is never yours to approve.
+
+### `lucidos threads dismiss --thread <uuid> --tool-use-id <id>`
+
+Dismiss an open question or Lucidos permission card without answering it.
+A coding agent's tool-permission prompt refuses with a 409: only the owner
+answers it.
+
+These verbs, `archive` and `follow-up` take `--workspace <name>` to act in a
+workspace you created (`system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created).
 
 ### `lucidos threads context-ceiling <ceiling> [--thread <uuid>]`
 

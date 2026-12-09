@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 lucidos-core = { path = "../lucidos-core" }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
 lucidos-engine = { path = "../lucidos-engine" }
 lucidos-home = { path = "../lucidos-home" }
 lucidos-local-token = { path = "../lucidos-local-token" }

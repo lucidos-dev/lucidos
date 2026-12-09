@@ -172,7 +172,7 @@ fn remaining_of(age_secs: Option<f64>, ttl: CacheTtl) -> CacheRemaining {
 
 /// INVARIANT: How warm `thread_id`'s cache is now. Cold when the thread has made no
 /// main-session call. The age is computed in SQL, so no host clock enters.
-pub(crate) async fn cache_remaining(
+pub async fn cache_remaining(
     pool: &PgPool,
     thread_id: Uuid,
 ) -> Result<CacheRemaining, sqlx::Error> {
@@ -207,12 +207,12 @@ async fn cache_age_and_ttl(
     Ok((age, write.ttl))
 }
 
-pub(crate) struct CacheWrite {
+pub struct CacheWrite {
     pub ttl: CacheTtl,
     pub model: Option<String>,
 }
 
-pub(crate) async fn last_cache_write(
+pub async fn last_cache_write(
     pool: &PgPool,
     thread_id: Uuid,
 ) -> Result<Option<CacheWrite>, sqlx::Error> {

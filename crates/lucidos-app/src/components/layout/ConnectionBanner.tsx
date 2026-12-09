@@ -65,8 +65,8 @@ export function ConnectionBanner({ layout }: { layout: BannerLayout }) {
   useEffect(() => {
     if (status !== 'stopped') setStarting(false);
   }, [status]);
-  const remoteFailure = remoteConnectionFailure.value;
-  const show = (REMOTE_GATEWAY !== null && remoteFailure !== null && bannerBelongsToLayout(layout, viewportIsMobile.value)) || shouldRenderConnectionBanner({
+  const remoteFailure = status === 'disconnected' ? remoteConnectionFailure.value : null;
+  const show = shouldRenderConnectionBanner({
     layout,
     mobileViewport: viewportIsMobile.value,
     status,

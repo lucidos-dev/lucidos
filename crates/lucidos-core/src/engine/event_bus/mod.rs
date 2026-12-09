@@ -16,7 +16,11 @@ type MutationFuture<'a> =
 type ThreadMutation =
     Box<dyn for<'a> FnOnce(&'a mut sqlx::PgConnection) -> MutationFuture<'a> + Send>;
 
-enum ThreadAppendEffect {
+enum ThreadAppendEffect<'a> {
+    RetireAgentQuestions {
+        answer: AnswerKind,
+        tool_use_ids: &'a mut Vec<String>,
+    },
     Mutation(ThreadMutation),
     TriggerWrite(Box<SystemEvent>),
     /// The domain events an allowing *event hook* returned (ADR 0746).
@@ -28,12 +32,12 @@ enum ThreadAppendEffect {
 }
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use sqlx::PgPool;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
-use crate::engine::thread_events::{CancelCause, EventMeta, ThreadEvent};
+use crate::engine::thread_events::{AnswerKind, CancelCause, EventChannel, EventMeta, ThreadEvent};
 use crate::engine::thread_lifecycle::{
     self, ArchiveState, ChangeStateKind, ThreadStatus, ThreadType,
 };
@@ -253,73 +257,11 @@ pub(super) static CLEAR_CODING_AGENT_FLAGS: std::sync::LazyLock<String> =
 // Types
 // ---------------------------------------------------------------------------
 
-/// What flows through the broadcast channel. Consumers match on `typed`.
-#[derive(Clone, Debug)]
-pub struct EmittedEvent {
-    /// Event UUID — always present. For persisted events this is the DB primary key;
-    /// for transient events a fresh UUID is generated for SSE correlation.
-    pub event_id: Uuid,
-    /// DB sequence number (None for transient events).
-    pub seq: Option<i64>,
-    /// When the event was created.
-    pub created: DateTime<Utc>,
-    /// Typed event — consumers match on the variant.
-    pub typed: BusEvent,
-    /// Post-event projection snapshot. Set for persisted Thread events
-    /// (fetched in-tx after the projection update) and for a few transient
-    /// thread broadcasts that carry out-of-band projection refreshes.
-    /// `None` for System events and projection-free transient Thread events.
-    pub aggregate: Option<crate::core::store::ThreadAggregate>,
-    /// How deep in an event-trigger chain the work that emitted this was
-    /// running. Resolved by [`emit_depth`] from the emitting task's scope and
-    /// the Thread Queue's per-thread registration, whichever is deeper.
-    ///
-    /// The scheduler dispatches a thread event at this depth. That is what
-    /// makes the depth cap engage for a chain across triggers, where A's fire
-    /// wakes B and B's fire wakes A. It reaches a chain routed through spawned
-    /// work too, unlike `emitting_trigger_id` below. A domain event carries its
-    /// own depth on the variant instead: see [`Self::trigger_chain_depth`].
-    ///
-    /// The stored row records the dispatch depth in `trigger_chain_depth`, so a
-    /// lagged scheduler's replay dispatches at the depth the live frame had.
-    pub depth: u32,
-    /// Which trigger's fire emitted this, if any. Read from
-    /// [`current_trigger_id`], or stated outright by a
-    /// caller of [`EventBus::emit_as_trigger`].
-    ///
-    /// The scheduler drops this trigger from the matches, so a trigger is never
-    /// woken by an event its own fire emitted. The stored row records it in
-    /// `emitting_trigger_id`, so a replay suppresses the same wake. Absent means
-    /// no suppression, which is the direction to fail in: an extra wake, never a
-    /// missing one. See `docs/adr/0137-a-trigger-never-wakes-itself.md`.
-    pub emitting_trigger_id: Option<String>,
-}
-
-/// The depth the trigger matcher dispatches `event` at, given the depth of the
-/// frame that carries it.
-///
-/// A domain event reads its own variant's depth, set when it was built. Every
-/// other event reads the frame's. `persist` stores the same answer, so a replay
-/// dispatches at the live depth.
-pub(crate) fn trigger_chain_depth(event: &BusEvent, frame_depth: u32) -> u32 {
-    match event {
-        BusEvent::System(se) => system_trigger_chain_depth(se, frame_depth),
-        BusEvent::Thread { .. } => thread_trigger_chain_depth(frame_depth),
-    }
-}
-
-/// [`trigger_chain_depth`] for a thread event.
-fn thread_trigger_chain_depth(frame_depth: u32) -> u32 {
-    frame_depth
-}
-
-/// [`trigger_chain_depth`] for a system event.
-fn system_trigger_chain_depth(event: &SystemEvent, frame_depth: u32) -> u32 {
-    match event {
-        SystemEvent::DomainEvent { depth, .. } => *depth,
-        _ => frame_depth,
-    }
-}
+pub use lucidos_events::engine::event_bus::{
+    system_trigger_chain_depth, thread_trigger_chain_depth, trigger_chain_depth, ArtifactWriter,
+    BusEvent, EmittedEvent, EventBusEmitter, EventEmitter, HistoricalReplay, SubThreadCardKind,
+    SystemEvent, THREAD_APPEND_LOCK_CLASS,
+};
 
 /// The chain depth an event belongs to, resolved from both carriers.
 ///
@@ -352,9 +294,11 @@ struct NewEventRow<'a> {
 }
 
 /// A system event whose row has committed and whose broadcast has not gone out.
-struct CommittedSystemEvent {
+#[doc(hidden)]
+pub struct CommittedSystemEvent {
     event_id: Uuid,
-    seq: i64,
+    #[doc(hidden)]
+    pub seq: i64,
     event: SystemEvent,
     depth: u32,
     emitting_trigger_id: Option<String>,
@@ -368,61 +312,21 @@ pub(crate) fn thread_emit_depth(thread_id: Uuid) -> u32 {
     current_event_trigger_depth().max(registered)
 }
 
-/// Arguments to [`EventBus::replay_historical_event`]. Fields mirror the
-/// `events` table schema 1:1; named-field construction keeps the call site
-/// self-documenting.
-pub(crate) struct HistoricalReplay<'a> {
-    pub event_id: Uuid,
-    pub aggregate: &'a str,
-    pub aggregate_id: &'a str,
-    pub event_type: &'a str,
-    pub payload: &'a serde_json::Value,
-    pub thread_id: Option<Uuid>,
-    pub created: Option<DateTime<Utc>>,
-    /// Whether subscribers hear about the row. `true` is the default a
-    /// backfill wants: SSE, the memory indexer and everything else observe
-    /// the replay as they would a live emit.
-    ///
-    /// `false` for a bulk pass writing rows nothing needs to see arrive.
-    /// `core::aux_context_backfill` writes tens of thousands of accounting
-    /// rows. A burst that size buys no client anything, and would flood every
-    /// open SSE connection on engine start.
-    pub broadcast: bool,
-}
-
-/// Typed union of all aggregate events.
-// `Thread` carries a fat `ThreadEvent` payload; boxing would touch every emit
-// site for a marginal cache win on a struct that's already cheap to clone.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
-pub enum BusEvent {
-    /// Thread-scoped event (persisted or transient, determined by event.is_persisted()).
-    Thread {
-        thread_id: Uuid,
-        event: ThreadEvent,
-        meta: EventMeta,
-    },
-    /// System/global event (aggregate identity on the event itself).
-    System(SystemEvent),
-}
-
-#[path = "../event_bus_system_event.rs"]
-mod system_event;
-pub use system_event::{ArtifactWriter, SubThreadCardKind, SystemEvent};
-
 mod auto_resume_hold;
 pub(crate) use auto_resume_hold::AutoResumeHolds;
 
 mod parent_wake_hold;
 use parent_wake_hold::ParentWakeHold;
 
-mod parent_callback;
+#[doc(hidden)]
+pub mod parent_callback;
 pub use {
     parent_callback::batch_still_working_sql, parent_callback::ChildSettle,
     parent_callback::Delivery,
 };
 
-mod append_horizon;
+#[doc(hidden)]
+pub mod append_horizon;
 const CARD_TOPOLOGY_LOCK: i64 = i64::from_be_bytes(*b"cardtree");
 
 pub(crate) mod card_slot;
@@ -437,6 +341,7 @@ pub use parked_hook_start::ParkHookStart;
 mod internal_faults;
 mod ordinary_submission;
 pub mod spend_cap;
+pub mod turn_state;
 pub use append_horizon::committed_event_horizon;
 use append_horizon::Append;
 pub use draft_submission::PreparedDraftSubmission;
@@ -445,95 +350,29 @@ pub use ordinary_submission::{
     OrdinaryAcceptance, OrdinarySubmissionIntent, OrdinarySubmissionReceipt,
 };
 
-mod append_ticket;
+#[doc(hidden)]
+pub mod append_ticket;
 
 #[cfg(test)]
 mod test_rows;
 use append_ticket::{AppendTicket, AppendTickets};
 
-mod lag_replay;
+#[doc(hidden)]
+pub mod lag_replay;
 pub use lag_replay::ReplayWindow;
 use lag_replay::UnbroadcastRows;
 pub use {lag_replay::LagReplay, lag_replay::ReplayScope};
-
-impl EmittedEvent {
-    /// The depth the trigger matcher dispatches this frame at. See
-    /// [`trigger_chain_depth`].
-    pub fn trigger_chain_depth(&self) -> u32 {
-        trigger_chain_depth(&self.typed, self.depth)
-    }
-
-    /// Convert to SSE-compatible JSON string.
-    /// Thread events use `{ "type": "ThreadEvent", "data": { thread_id, seq?, event } }`.
-    /// System events serialize via serde `#[serde(tag = "type", content = "data")]`.
-    /// Every envelope carries its emitted `event_id`, separate from payload ids.
-    pub fn to_sse_json(&self) -> String {
-        let mut json = match &self.typed {
-            BusEvent::Thread {
-                thread_id,
-                event,
-                meta,
-            } => {
-                let mut event_json = serde_json::to_value(event).unwrap_or_default();
-                // Merge EventMeta fields (channel, request_event_id, etc.) into the
-                // event JSON so SSE consumers see the same shape as DB-loaded events.
-                if let Some(obj) = event_json.as_object_mut() {
-                    meta.apply(obj);
-                    // Goes to every client for every thread, and only the step
-                    // modal reads it, which fetches it by event id.
-                    if matches!(event, ThreadEvent::CodingAgentToolResult { .. }) {
-                        ThreadEvent::strip_result_text(obj);
-                    }
-                    ThreadEvent::strip_tool_call_args(event.event_type(), obj);
-                }
-                let mut data = serde_json::json!({
-                    "thread_id": thread_id.to_string(),
-                    "event": event_json,
-                    "created": self.created.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                });
-                if let Some(seq) = self.seq {
-                    data["seq"] = serde_json::json!(seq);
-                }
-                data["event_id"] = serde_json::json!(self.event_id.to_string());
-                if let Some(agg) = &self.aggregate {
-                    if let Ok(agg_json) = serde_json::to_value(agg) {
-                        data["aggregate"] = agg_json;
-                    }
-                }
-                serde_json::json!({ "type": "ThreadEvent", "data": data })
-            }
-            BusEvent::System(domain @ SystemEvent::DomainEvent { event_type, .. }) => {
-                // Domain events are user-defined at runtime, so they live inside a
-                // wrapper variant in Rust. On the wire we unwrap to the inner type so
-                // the frontend can dispatch by the actual event name (e.g. the SDK's
-                // `lucidos.sse.on('SlidePresenterState', ...)` matches the producer's
-                // `emit_event('SlidePresenterState', payload)`). `to_payload`
-                // injects `actor` (when set) so SSE consumers see the same shape
-                // as a DB-loaded event.
-                serde_json::json!({ "type": event_type, "data": domain.to_payload() })
-            }
-            BusEvent::System(event) => serde_json::to_value(event).unwrap_or_default(),
-        };
-        json["event_id"] = serde_json::json!(self.event_id.to_string());
-        json.to_string()
-    }
-}
 
 // ---------------------------------------------------------------------------
 // EventBus
 // ---------------------------------------------------------------------------
 
-/// Result of emitting a persisted event.
-pub struct EmitResult {
-    /// UUID of the persisted event row.
-    pub event_id: Uuid,
-    /// Auto-assigned DB sequence number.
-    pub seq: i64,
-    /// The thread's `summary_version` right after this event's projection,
-    /// read from the aggregate this emit broadcast. `None` for a system event,
-    /// which has no thread row. A write that answers with it lets the client
-    /// hold its optimistic state until that version arrives (ADR 0437).
-    pub summary_version: Option<i64>,
+pub use lucidos_events::EmitResult;
+
+pub struct AgentQuestionRetirement {
+    pub boundary: EmitResult,
+    pub answer: AnswerKind,
+    pub tool_use_ids: Vec<String>,
 }
 
 /// Whether a failed [`EventBus::emit`] lost at the unique index `index`.
@@ -605,32 +444,8 @@ pub enum SpawnRequest {
     },
 }
 
-/// Trait for emitting domain events. Extracted from `EventBus` to allow
-/// mock implementations in tests.
-#[async_trait]
-pub trait EventBusEmitter: Send + Sync {
-    async fn emit(
-        &self,
-        event: BusEvent,
-    ) -> Result<Option<EmitResult>, Box<dyn std::error::Error + Send + Sync>>;
-    async fn emit_system_batch(
-        &self,
-        mut events: Vec<SystemEvent>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if events.len() != 1 {
-            return Err("This event emitter cannot write a system event batch.".into());
-        }
-        self.emit(BusEvent::System(events.remove(0))).await?;
-        Ok(())
-    }
-}
-
 /// Channel capacity for the event broadcast.
 pub const BUS_CAPACITY: usize = 4096;
-
-/// Advisory-lock class for [`EventBus::lock_thread_append`]. The two-key form
-/// keeps it apart from the one-key locks elsewhere in the engine.
-pub const THREAD_APPEND_LOCK_CLASS: i32 = 0x6170_6e64;
 
 /// Single entry point for every domain event. Carries two distinct contracts:
 ///
@@ -708,7 +523,8 @@ pub struct EventBus {
     pub input_order: crate::engine::thread_events::input_order::InputOrder,
     accepted_input_turns:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Uuid, AcceptedInputTurns>>>,
-    spend_cap_holds: std::sync::Arc<tokio::sync::Mutex<crate::llm::spend_cap::SpendCapHolds>>,
+    spend_cap_holds:
+        std::sync::Arc<tokio::sync::Mutex<lucidos_events::llm::spend_cap::SpendCapHolds>>,
     pool: PgPool,
     /// Broadcast channel for the post-commit subscriber contract — every
     /// `subscribe()` returns a `Receiver` cloned from here. Sent to once per
@@ -935,7 +751,9 @@ impl EventBus {
     }
 
     /// The database this bus persists to.
-    pub fn spend_cap_holds(&self) -> &tokio::sync::Mutex<crate::llm::spend_cap::SpendCapHolds> {
+    pub fn spend_cap_holds(
+        &self,
+    ) -> &tokio::sync::Mutex<lucidos_events::llm::spend_cap::SpendCapHolds> {
         &self.spend_cap_holds
     }
 
@@ -1133,7 +951,8 @@ impl EventBus {
     /// **Only the in-flight append lock may come before it.** A waiter then
     /// holds just its own in-flight key, which only a horizon read waits on, so
     /// it cannot close a deadlock cycle (ADR 0364).
-    pub(crate) async fn lock_thread_append(
+    #[doc(hidden)]
+    pub async fn lock_thread_append(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         thread_id: Uuid,
     ) -> Result<(), sqlx::Error> {
@@ -1177,6 +996,7 @@ impl EventBus {
         .fetch_one(&mut **tx)
         .await?;
         ticket.learned(seq);
+        turn_state::project(tx, row.id, seq, row.event_type, Some(row.aggregate_id)).await?;
 
         Ok(seq)
     }
@@ -1184,14 +1004,15 @@ impl EventBus {
     // ---- Unified emit ----
 
     /// Insert a backfilled / migrated event directly into the events table and
-    /// broadcast it on the bus, **without** running projections or the
+    /// broadcast it on the bus, **without** running lifecycle projections or the
     /// request_event_id foreign-key check.
     ///
     /// Use ONLY for historical replay (one-shot backfills from legacy schemas,
     /// data migrations) where the row is a derived fact about events that
     /// already happened — the projection update would either be a no-op (no
-    /// thread state delta) or actively wrong (the historical event happened
-    /// long ago, applying it to today's projection state would corrupt it).
+    /// lifecycle delta) or actively wrong (the historical event happened
+    /// long ago, applying it to today's lifecycle state would corrupt it).
+    /// The turn-state projection uses stored sequence and creation time.
     /// The deterministic id supplied by the caller plus `ON CONFLICT (id) DO
     /// NOTHING` makes the operation idempotent across retries and restarts.
     ///
@@ -1216,7 +1037,7 @@ impl EventBus {
     /// It draws a sequence like any append, so it opens with
     /// [`Self::begin_append`] too (ADR 0364). A row with a `thread_id` then
     /// takes that thread's append lock, like every live append (ADR 0360).
-    pub(crate) async fn replay_historical_event(
+    pub async fn replay_historical_event(
         &self,
         replay: HistoricalReplay<'_>,
     ) -> Result<Option<i64>, sqlx::Error> {
@@ -1231,8 +1052,14 @@ impl EventBus {
             broadcast,
         } = replay;
         let Append { mut tx, ticket } = self.begin_append().await?;
-        if let Some(thread_id) = thread_id {
-            Self::lock_thread_append(&mut tx, thread_id).await?;
+        let mut keys = Vec::from_iter(thread_id);
+        if turn_state::contributes(event_type) {
+            keys.extend(aggregate_id.and_then(turn_state::canonical_thread_key));
+            keys.sort_unstable();
+            keys.dedup();
+        }
+        for key in keys {
+            Self::lock_thread_append(&mut tx, key).await?;
         }
         let seq: Option<i64> = sqlx::query_scalar(
             r#"INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, thread_id, created)
@@ -1251,6 +1078,7 @@ impl EventBus {
         .await?;
         if let Some(seq) = seq {
             ticket.learned(seq);
+            turn_state::project(&mut tx, event_id, seq, event_type, aggregate_id).await?;
         }
         tx.commit().await?;
 
@@ -1557,7 +1385,8 @@ impl EventBus {
 
     /// The first half of [`Self::append_system_event`]: persist, project and
     /// commit. A test parks between the halves to open a subscription there.
-    async fn commit_system_event(
+    #[doc(hidden)]
+    pub async fn commit_system_event(
         &self,
         append: Append,
         event_id: Uuid,
@@ -1617,7 +1446,8 @@ impl EventBus {
     }
 
     /// The second half of [`Self::append_system_event`]: broadcast the row.
-    fn publish_system_event(&self, committed: CommittedSystemEvent) -> EmitResult {
+    #[doc(hidden)]
+    pub fn publish_system_event(&self, committed: CommittedSystemEvent) -> EmitResult {
         let CommittedSystemEvent {
             event_id,
             seq,
@@ -1828,17 +1658,58 @@ impl EventBus {
             .is_some())
     }
 
+    /// Retire agent cards and record the prompt or watchdog continuation together.
+    /// The append lock orders this against concurrent question posts and answers.
+    pub async fn emit_retiring_agent_questions(
+        &self,
+        thread_id: Uuid,
+        event: ThreadEvent,
+        meta: EventMeta,
+    ) -> Result<Option<AgentQuestionRetirement>, Box<dyn std::error::Error + Send + Sync>> {
+        let answer = match &event {
+            ThreadEvent::CodingAgentPromptSent { .. } => AnswerKind::Superseded,
+            ThreadEvent::ContinuationRequested { reason }
+                if reason
+                    == crate::engine::continuation_reason::AUTO_RECOVERY_AFTER_HANG_REASON =>
+            {
+                AnswerKind::Canceled
+            }
+            _ => return Err("agent question retirement requires a follow-up or watchdog".into()),
+        };
+        let mut tool_use_ids = Vec::new();
+        let appended = self
+            .append_thread_events_with_question(
+                thread_id,
+                vec![(event, meta)],
+                thread_emit_depth(thread_id),
+                current_trigger_id(),
+                None,
+                Some(ThreadAppendEffect::RetireAgentQuestions {
+                    answer: answer.clone(),
+                    tool_use_ids: &mut tool_use_ids,
+                }),
+            )
+            .await?;
+        Ok(appended
+            .and_then(|mut results| results.pop())
+            .map(|boundary| AgentQuestionRetirement {
+                boundary,
+                answer,
+                tool_use_ids,
+            }))
+    }
+
     async fn append_thread_events_with_question(
         &self,
         thread_id: Uuid,
-        events: Vec<(ThreadEvent, EventMeta)>,
+        mut events: Vec<(ThreadEvent, EventMeta)>,
         depth: u32,
         emitting_trigger_id: Option<String>,
         question: Option<(
             Option<crate::engine::thread_events::input_order::InputPosition>,
             Option<i64>,
         )>,
-        effect: Option<ThreadAppendEffect>,
+        mut effect: Option<ThreadAppendEffect<'_>>,
     ) -> Result<Option<Vec<EmitResult>>, Box<dyn std::error::Error + Send + Sync>> {
         let Append { mut tx, ticket } = self.begin_append().await?;
 
@@ -1877,6 +1748,38 @@ impl EventBus {
                 }
             }
             _ => {}
+        }
+
+        if let Some(ThreadAppendEffect::RetireAgentQuestions {
+            answer,
+            tool_use_ids,
+        }) = &mut effect
+        {
+            let actor = events[0].1.actor.clone();
+            let cards =
+                crate::engine::question_park_sql::retirable_agent_cards(&mut tx, thread_id).await?;
+            let answers = cards.into_iter().map(|(tool_use_id, channel)| {
+                tool_use_ids.push(tool_use_id.clone());
+                (
+                    ThreadEvent::UserQuestionAnswered {
+                        compose: None,
+                        tool_use_id,
+                        answer: answer.clone(),
+                        quiet: false,
+                    },
+                    EventMeta {
+                        channel: Some(
+                            channel
+                                .as_deref()
+                                .and_then(EventChannel::from_wire)
+                                .unwrap_or(EventChannel::CODING_AGENT),
+                        ),
+                        actor: actor.clone(),
+                        ..EventMeta::NONE
+                    },
+                )
+            });
+            events.splice(..0, answers);
         }
 
         // A prompt resolved in the same atomic emit is a record, not a card.
@@ -2356,7 +2259,11 @@ impl EventBus {
                 None
             }
             Some(ThreadAppendEffect::Mutation(mutation)) => Some(mutation),
-            Some(ThreadAppendEffect::ParkHookStart(_)) | None => None,
+            Some(
+                ThreadAppendEffect::ParkHookStart(_)
+                | ThreadAppendEffect::RetireAgentQuestions { .. },
+            )
+            | None => None,
         };
         let mut system_rows = Vec::with_capacity(system_events.len());
         for event in system_events {
@@ -2772,6 +2679,73 @@ impl EventBusEmitter for EventBus {
     }
 }
 
+#[async_trait]
+impl EventEmitter for EventBus {
+    async fn emit_as_trigger(
+        &self,
+        event: BusEvent,
+        emitting_trigger_id: Option<String>,
+    ) -> Result<Option<EmitResult>, Box<dyn std::error::Error + Send + Sync>> {
+        EventBus::emit_as_trigger(self, event, emitting_trigger_id).await
+    }
+
+    async fn emit_or_log(&self, event: BusEvent, ctx: &str) {
+        EventBus::emit_or_log(self, event, ctx).await
+    }
+
+    async fn emit_or_log_as_trigger(
+        &self,
+        event: BusEvent,
+        ctx: &str,
+        emitting_trigger_id: Option<String>,
+    ) {
+        EventBus::emit_or_log_as_trigger(self, event, ctx, emitting_trigger_id).await
+    }
+
+    async fn emit_system_once(
+        &self,
+        event_id: Uuid,
+        event: SystemEvent,
+    ) -> Result<EmitResult, Box<dyn std::error::Error + Send + Sync>> {
+        EventBus::emit_system_once(self, event_id, event).await
+    }
+
+    fn broadcast_transient_system(&self, event: SystemEvent) {
+        EventBus::broadcast_transient_system(self, event)
+    }
+
+    async fn replay_historical_event(
+        &self,
+        replay: HistoricalReplay<'_>,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        EventBus::replay_historical_event(self, replay).await
+    }
+}
+
+impl lucidos_store::engine::PooledEventEmitter for EventBus {
+    fn pool(&self) -> &PgPool {
+        EventBus::pool(self)
+    }
+}
+
+#[async_trait]
+impl lucidos_store::engine::SystemMutationEmitter for EventBus {
+    async fn emit_system_with_boxed_mutation(
+        &self,
+        event: SystemEvent,
+        mutation: lucidos_store::engine::SystemMutation,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        EventBus::emit_system_with_mutation(self, event, mutation).await
+    }
+}
+
+#[async_trait]
+impl lucidos_events::engine::event_bus::ModelCallBus for EventBus {
+    async fn ensure_home_thread(&self) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
+        crate::engine::home_thread::ensure_home_thread(self, self.pool()).await
+    }
+}
+
 /// Test-only mock that records emitted events without touching a database.
 #[cfg(any(test, feature = "test-support"))]
 pub struct MockEventBus {
@@ -2816,9 +2790,22 @@ impl EventBusEmitter for MockEventBus {
     }
 }
 
-#[cfg(test)]
-#[path = "../event_bus_tests/mod.rs"]
-mod tests;
+#[cfg(any(test, feature = "test-support"))]
+#[async_trait]
+impl EventEmitter for MockEventBus {
+    fn broadcast_transient_system(&self, event: SystemEvent) {
+        self.emitted.lock().unwrap().push(BusEvent::System(event));
+    }
+
+    async fn replay_historical_event(
+        &self,
+        _replay: HistoricalReplay<'_>,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        Ok(None)
+    }
+}
 
 #[path = "../event_bus_projection.rs"]
 mod projection;
+#[doc(hidden)]
+pub use projection::write_thread_title;

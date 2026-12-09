@@ -22,6 +22,11 @@
     justify-content: center;
 }
 
+.rung-label-fade.loading-fade-held > .loading-fade-skeleton {
+    position: absolute;
+    inset: 0;
+}
+
 .rung-label .sk-bar {
     max-width: 100%;
 }

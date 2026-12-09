@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runCodexInitializeHandshake, validateSmokeInputs } from './agent_release_smoke.mjs';
+
+const VALID_SHA = 'a'.repeat(64);
+
+test('accepts official upstream URLs for claude-code, codex, and pi', () => {
+  const claude = validateSmokeInputs({
+    agent: 'claude-code',
+    version: '2.3.4',
+    artifactUrl: 'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.3.4/darwin-arm64/claude',
+    sha256: VALID_SHA.toUpperCase(),
+  });
+  assert.equal(claude.sha256, VALID_SHA);
+
+  validateSmokeInputs({
+    agent: 'codex',
+    version: '0.174.0',
+    artifactUrl: 'https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-aarch64-apple-darwin.tar.gz',
+    sha256: VALID_SHA,
+  });
+
+  validateSmokeInputs({
+    agent: 'pi',
+    version: '1.7.0',
+    artifactUrl: 'https://github.com/earendil-works/pi/releases/download/v1.7.0/pi-darwin-arm64.tar.gz',
+    sha256: VALID_SHA,
+  });
+});
+
+test('refuses off-host, cross-repo, insecure, traversal, and malformed inputs', () => {
+  const badCases = [
+    {
+      agent: 'claude-code',
+      version: '2.3.4',
+      artifactUrl: 'https://example.com/claude',
+      sha256: VALID_SHA,
+    },
+    {
+      agent: 'codex',
+      version: '0.174.0',
+      artifactUrl: 'https://github.com/attacker/codex/releases/download/rust-v0.174.0/codex.tar.gz',
+      sha256: VALID_SHA,
+    },
+    {
+      agent: 'codex',
+      version: '0.174.0',
+      artifactUrl: 'http://github.com/openai/codex/releases/download/rust-v0.174.0/codex.tar.gz',
+      sha256: VALID_SHA,
+    },
+    {
+      agent: 'claude-code',
+      version: '2.3.4',
+      artifactUrl: 'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/%2e%2e/other/claude',
+      sha256: VALID_SHA,
+    },
+    {
+      agent: 'codex',
+      version: '0.174.0',
+      artifactUrl: 'https://user@github.com/openai/codex/releases/download/rust-v0.174.0/codex.tar.gz',
+      sha256: VALID_SHA,
+    },
+    {
+      agent: 'codex',
+      version: 'not-a-version',
+      artifactUrl: 'https://github.com/openai/codex/releases/download/rust-v0.174.0/codex.tar.gz',
+      sha256: VALID_SHA,
+    },
+    {
+      agent: 'codex',
+      version: '0.174.0',
+      artifactUrl: 'https://github.com/openai/codex/releases/download/rust-v0.174.0/codex.tar.gz',
+      sha256: 'short',
+    },
+  ];
+  for (const input of badCases) {
+    assert.throws(() => validateSmokeInputs(input));
+  }
+});
+
+test('codex initialize handshake succeeds against the fake codex app-server', async () => {
+  const fakeCodex = fileURLToPath(new URL('../../crates/lucidos-app/e2e/fake-codex/codex.mjs', import.meta.url));
+  const result = await runCodexInitializeHandshake(process.execPath, [fakeCodex, 'app-server']);
+  assert.equal(typeof result.userAgent, 'string');
+});

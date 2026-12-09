@@ -8,7 +8,8 @@ const APPEND_IN_FLIGHT_CLASS: i32 = 0x696e_666c;
 
 const HORIZON_WAIT_TIMEOUT_MS: u64 = 10_000;
 
-pub(super) const HORIZON_MAX_SEQUENCE_SQL: &str = "SELECT COALESCE(MAX(sequence), 0) FROM events";
+#[doc(hidden)]
+pub const HORIZON_MAX_SEQUENCE_SQL: &str = "SELECT COALESCE(MAX(sequence), 0) FROM events";
 
 impl EventBus {
     /// INVARIANT: Begin a transaction that appends an events row, holding its in-flight
@@ -23,7 +24,8 @@ impl EventBus {
     ///
     /// The append's ticket opens first, before any sequence is drawn, so a
     /// lag replay can tell which appends may still send an older row.
-    pub(super) async fn begin_append(&self) -> Result<Append, sqlx::Error> {
+    #[doc(hidden)]
+    pub async fn begin_append(&self) -> Result<Append, sqlx::Error> {
         let ticket = self.append_tickets.open();
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1, pg_backend_pid())")
@@ -44,7 +46,8 @@ impl EventBus {
     }
 }
 
-pub(super) struct Append {
+#[doc(hidden)]
+pub struct Append {
     pub(super) tx: Transaction<'static, Postgres>,
     pub(super) ticket: AppendTicket,
 }
@@ -63,7 +66,8 @@ pub async fn committed_event_horizon(pool: &PgPool) -> Result<i64, sqlx::Error> 
     committed_event_horizon_within(pool, HORIZON_WAIT_TIMEOUT_MS).await
 }
 
-pub(super) async fn committed_event_horizon_within(
+#[doc(hidden)]
+pub async fn committed_event_horizon_within(
     pool: &PgPool,
     timeout_ms: u64,
 ) -> Result<i64, sqlx::Error> {

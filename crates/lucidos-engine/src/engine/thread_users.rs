@@ -83,7 +83,7 @@ pub async fn post_user_only_message(
 
 /// INVARIANT: Persist notice intent before recording the message. Recovery joins the
 /// recorded message, so an abandoned send can never notify anyone.
-pub(crate) async fn queue_user_notice(
+pub async fn queue_user_notice(
     engine: &crate::engine::types::SharedEngine,
     thread_id: Uuid,
     event_id: Uuid,
@@ -107,7 +107,7 @@ pub(crate) async fn queue_user_notice(
     Ok(())
 }
 
-pub(crate) async fn clear_unrecorded_user_notice(
+pub async fn clear_unrecorded_user_notice(
     pool: &sqlx::PgPool,
     event_id: Uuid,
 ) -> Result<(), BoxError> {
@@ -759,6 +759,10 @@ async fn announce(
     );
     Ok(())
 }
+
+#[cfg(feature = "test-support")]
+#[path = "thread_users_scheduler_tests.rs"]
+pub mod scheduler_cases;
 
 #[cfg(test)]
 #[path = "thread_users_tests.rs"]

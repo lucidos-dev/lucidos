@@ -585,6 +585,16 @@ export function renderChannelSection(
           <span>{origin.slug}</span>
         </div>
       );
+    case 'owning_agent':
+      return (
+        <>
+          <div class="route-row">
+            <strong>Owning agent in</strong>
+            <span>{origin.workspace_id}</span>
+          </div>
+          {renderWorkspaceThreadLink(origin.workspace_id, origin.thread_id, getLiveTitle)}
+        </>
+      );
     case 'agent':
     case 'engine':
     case 'system':

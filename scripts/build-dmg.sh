@@ -55,11 +55,12 @@
 #                     by --release-attach against the freshly-staged dir.
 #
 # Credentials in --release mode come ONLY from the auto-injected environment
-# (APPLE_ID / APPLE_TEAM_ID are DB env vars; APPLE_PASSWORD /
-# TAURI_SIGNING_PRIVATE_KEY_PATH are credentials mapped to those names). This
-# script never re-exports or overrides the Apple secrets — it asserts each is
-# non-empty at startup and fails loud if one is missing (the v0.10.1 clobber bug
-# was an empty `export APPLE_ID="$CRED_APPLE_ID"` in the hand-improvised LLM layer).
+# (APPLE_SIGNING_IDENTITY, TAURI_SIGNING_PRIVATE_KEY_PATH, and either
+# APPLE_API_KEY_PATH / APPLE_API_KEY_ID / APPLE_API_ISSUER_ID or legacy
+# APPLE_ID / APPLE_TEAM_ID / APPLE_PASSWORD). This script never re-exports or
+# overrides the Apple secrets; it asserts the required credentials are ready at
+# startup and fails loud if one is missing (the v0.10.1 clobber bug was an
+# empty `export APPLE_ID="$CRED_APPLE_ID"` in the hand-improvised LLM layer).
 #
 # The updater key is the one exception that IS resolved: supply its FILE PATH via
 # TAURI_SIGNING_PRIVATE_KEY_PATH (e.g. ~/.tauri/lucidos-updater.key) and the script
@@ -154,7 +155,7 @@
 #   ./scripts/build-dmg.sh --check         # validate the staged resource contract
 #   ./scripts/build-dmg.sh --emit-tarball  # also emit the headless .tar.gz + .sha256
 #   APPLE_SIGNING_IDENTITY="Developer ID Application: …" \
-#   APPLE_ID=… APPLE_PASSWORD=… APPLE_TEAM_ID=… \
+#   APPLE_API_KEY_PATH=/path/to/AuthKey.p8 APPLE_API_KEY_ID=… \
 #   TAURI_SIGNING_PRIVATE_KEY_PATH=~/.tauri/lucidos-updater.key \
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD=… \
 #     ./scripts/build-dmg.sh               # signed + notarized (local, no events/upload)
@@ -487,17 +488,19 @@ end_step() {    # <step-id> <success-summary>
 # ONLY on the auto-injected environment — it never re-exports them — so a missing
 # var must fail loud here rather than silently skip notarization (v0.10.1).
 assert_release_credentials() {
-    local missing=()
+    local missing=() notarize_missing line
     [ -n "${APPLE_SIGNING_IDENTITY:-}" ]   || missing+=("APPLE_SIGNING_IDENTITY")
-    [ -n "${APPLE_ID:-}" ]                 || missing+=("APPLE_ID")
-    [ -n "${APPLE_PASSWORD:-}" ]           || missing+=("APPLE_PASSWORD")
-    [ -n "${APPLE_TEAM_ID:-}" ]            || missing+=("APPLE_TEAM_ID")
+    if ! notarize_missing="$(release_notarize_missing_credentials)"; then
+        while IFS= read -r line; do
+            [ -n "$line" ] && missing+=("$line")
+        done <<< "$notarize_missing"
+    fi
     # By here resolve_tauri_signing_private_key has already loaded the key from
     # TAURI_SIGNING_PRIVATE_KEY_PATH (if that was how it was supplied), so an empty
     # TAURI_SIGNING_PRIVATE_KEY means neither var was set.
     [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || missing+=("TAURI_SIGNING_PRIVATE_KEY_PATH (path to the updater key) or TAURI_SIGNING_PRIVATE_KEY (key contents)")
     if [ "${#missing[@]}" -gt 0 ]; then
-        die "release mode requires these auto-injected vars to be non-empty: ${missing[*]} (do NOT export/override them — they are injected as DB env vars + mapped credentials; see docs/desktop-app.md § Shipping)"
+        die "release mode requires these auto-injected vars to be non-empty: ${missing[*]} (do NOT export/override them; see docs/desktop-app.md § Shipping)"
     fi
 }
 
@@ -546,7 +549,7 @@ Usage:
   ./scripts/build-dmg.sh --check         # validate the staged resource contract
   ./scripts/build-dmg.sh --emit-tarball  # also emit the headless .tar.gz + .sha256
   APPLE_SIGNING_IDENTITY="Developer ID Application: …" \
-  APPLE_ID=… APPLE_PASSWORD=… APPLE_TEAM_ID=… \
+  APPLE_API_KEY_PATH=/path/to/AuthKey.p8 APPLE_API_KEY_ID=… \
   TAURI_SIGNING_PRIVATE_KEY_PATH=~/.tauri/lucidos-updater.key \
   TAURI_SIGNING_PRIVATE_KEY_PASSWORD=… \
     ./scripts/build-dmg.sh               # signed + notarized (local, no events/upload)
@@ -1003,13 +1006,31 @@ run_release_attach() {
 # These live up here with the other entry-point helpers because the resume path
 # runs BEFORE the build section, and a function must be defined before its call.
 
-# notarize_credentials_present — the notarization gate, unchanged from the
-# original inline condition: notarization runs only when the Apple-ID triple is
-# fully set. The App Store Connect API key is a PREFERENCE WITHIN that gate (see
-# notarytool_run), not an alternative to it — widening the gate here would silently
-# change which local builds get notarized.
+# notarize_credentials_present — true when either the App Store Connect API key
+# (APPLE_API_KEY_PATH + APPLE_API_KEY_ID) or the legacy Apple-ID triple is set.
 notarize_credentials_present() {
-    [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]
+    release_notarize_credentials_present
+}
+
+# notarize_missing_summary: join missing credential lines with '; ', safe under
+# set -Eeuo pipefail where release_notarize_missing_credentials returns 1.
+notarize_missing_summary() {
+    local details=""
+    details="$(release_notarize_missing_credentials)" || true
+    printf '%s' "$details" | awk 'NR > 1 { printf "; " } { printf "%s", $0 }'
+}
+
+# assert_resume_notarize_credentials <label> <submission-id>: fail with the
+# exact API key error when API key vars are set, or name both credential modes.
+assert_resume_notarize_credentials() {
+    local label="$1" submission_id="$2"
+    if notarize_credentials_present; then
+        return 0
+    fi
+    if release_notarize_api_key_configured; then
+        die "resuming $label cannot use the configured App Store Connect API key for submission $submission_id: $(notarize_missing_summary)"
+    fi
+    die "resuming $label needs APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID or APPLE_API_KEY_PATH + APPLE_API_KEY_ID to ask Apple about submission $submission_id."
 }
 
 # notarytool_run <subcommand> [args…] — the SINGLE credential-resolution point for
@@ -1037,13 +1058,20 @@ notarize_credentials_present() {
 # path). -i (issuer) is REQUIRED for Team keys, must be OMITTED for Individual
 # keys -- Apple 401s a Team key submitted without it.
 notarytool_run() {
-    if [ -n "${APPLE_API_KEY_PATH:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ]; then
+    if release_notarize_api_key_configured; then
+        if ! release_notarize_api_key_ready; then
+            printf 'ERROR: App Store Connect API key is not ready: %s\n' \
+                "$(notarize_missing_summary)" >&2
+            return 1
+        fi
+        local key_path
+        key_path="$(release_notarize_api_key_path)"
         if [ -n "${APPLE_API_ISSUER_ID:-}" ]; then
             xcrun notarytool "$@" \
-                -k "$APPLE_API_KEY_PATH" -d "$APPLE_API_KEY_ID" -i "$APPLE_API_ISSUER_ID"
+                -k "$key_path" -d "$APPLE_API_KEY_ID" -i "$APPLE_API_ISSUER_ID"
         else
             xcrun notarytool "$@" \
-                -k "$APPLE_API_KEY_PATH" -d "$APPLE_API_KEY_ID"
+                -k "$key_path" -d "$APPLE_API_KEY_ID"
         fi
     else
         printf '%s' "$APPLE_PASSWORD" | xcrun notarytool "$@" \
@@ -1055,7 +1083,7 @@ notarytool_run() {
 # use, so a release log shows whether the API key or the Apple ID was picked.
 # Neither the key path nor the Apple ID itself is printed.
 notarize_announce_credentials() {
-    if [ -n "${APPLE_API_KEY_PATH:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ]; then
+    if release_notarize_api_key_configured; then
         echo "    notarizing via App Store Connect API key ${APPLE_API_KEY_ID}"
     else
         echo "    notarizing via Apple ID (app-specific password on stdin)"
@@ -2025,8 +2053,7 @@ run_app_notarize_resume() {
     DMG_PATH="$(dmg_volume_app_path "$BUNDLE_DIR/dmg" "$APP_PATH")" \
         || die "could not compute the DMG output path"
 
-    notarize_credentials_present \
-        || die "resuming the .app notarization needs APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID to ask Apple about submission $submission_id."
+    assert_resume_notarize_credentials "the .app notarization" "$submission_id"
     [ -n "${APPLE_SIGNING_IDENTITY:-}" ] \
         || die "resuming the .app notarization needs APPLE_SIGNING_IDENTITY: the DMG built around the stapled app still has to be signed before it can be submitted."
 
@@ -2079,10 +2106,12 @@ run_dmg_notarize_stage() {
                 # the wait; assert the DMG is still those bytes before stapling.
                 staple_notarized_artifacts "$NOTARIZE_EXPECTED_SHA"
             fi
+        elif release_notarize_api_key_configured; then
+            die "App Store Connect API key is not ready: $(notarize_missing_summary)"
         elif [ "$RELEASE_MODE" = "1" ]; then
-            die "release mode requires notarization but APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID are not all set. Refusing to ship an un-notarized DMG."
+            die "release mode requires notarization but neither APPLE_API_KEY_PATH + APPLE_API_KEY_ID nor APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID are set. Refusing to ship an un-notarized DMG."
         else
-            echo "    APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID not all set, so notarization is skipped."
+            echo "    Neither APPLE_API_KEY_PATH + APPLE_API_KEY_ID nor APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID are set, so notarization is skipped."
         fi
     elif [ "$RELEASE_MODE" = "1" ]; then
         # The dev-identity fallback above can NEVER reach this branch as a pass: a
@@ -2208,8 +2237,7 @@ run_notarize_resume() {
         return 0
     fi
 
-    notarize_credentials_present \
-        || die "resuming notarization needs APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID to ask Apple about submission $submission_id."
+    assert_resume_notarize_credentials "notarization" "$submission_id"
 
     begin_step notarize "Resuming notarization of submission $submission_id (submitted $submitted_at) — polling for the verdict, then stapling. No rebuild."
     step "Resuming notarization of $submission_id, submitted $submitted_at"
@@ -2943,14 +2971,18 @@ fi
 # so BOTH notary submissions report under one `notarize` step.
 #
 # Gated on the same credentials the DMG's own notarization is gated on. A local
-# build with the full Apple credential set is deliberately reproducing the
-# release and gets both submissions; one without them gets neither. A third
-# behaviour keyed on release mode would be a special case with no user.
+# build with valid credentials gets both submissions; one with none gets
+# neither. A broken API key configuration or missing release-mode credentials
+# fails fast instead of silently skipping .app notarization.
 begin_step notarize "Notarizing and stapling the .app, then assembling the DMG around it, signing the DMG, submitting it, polling for the verdict and stapling the ticket."
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && notarize_credentials_present; then
     notarize_announce_credentials
     notarize_app_submit_and_persist
     notarize_app_await_and_staple
+elif [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && release_notarize_api_key_configured; then
+    die "App Store Connect API key is not ready: $(notarize_missing_summary)"
+elif [ "$RELEASE_MODE" = "1" ]; then
+    die "release mode requires .app notarization, but signing or notarization credentials are not ready (APPLE_SIGNING_IDENTITY plus APPLE_API_KEY_PATH + APPLE_API_KEY_ID or APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID)."
 fi
 run_dmg_notarize_stage
 

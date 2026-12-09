@@ -35,6 +35,14 @@ pub enum ClaimRefused {
     },
 }
 
+/// INVARIANT: The rung a message asked for. The claim writes it into the new entry in
+/// the same lock hold, so no reader sees a live session that lacks it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestedRung<'a> {
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimFor {
     Run,
@@ -88,6 +96,7 @@ pub fn claim_thread_for(
         coding_agent,
         initial_can_steer,
         purpose,
+        RequestedRung::default(),
     )
 }
 
@@ -97,6 +106,7 @@ pub fn claim_thread_for_with_steer(
     coding_agent: CodingAgent,
     initial_can_steer: bool,
     purpose: ClaimFor,
+    requested: RequestedRung<'_>,
 ) -> Result<ClaimedEntry, ClaimRefused> {
     let applying = |s: &AgentSession| matches!(s.phase, SessionPhase::Applying);
     let previous = match sessions.get(&thread_id) {
@@ -121,6 +131,11 @@ pub fn claim_thread_for_with_steer(
             )
         })
         .unwrap_or_default();
+    let current_model = requested.model.map(str::to_string).or(current_model);
+    let current_reasoning_effort = requested
+        .effort
+        .map(str::to_string)
+        .or(current_reasoning_effort);
 
     let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel();
     let (withdraw_tx, withdraw_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -214,27 +229,6 @@ pub fn hand_hold_to_run(
     }
 }
 
-pub fn name_requested_settings(
-    sessions: &mut HashMap<Uuid, AgentSession>,
-    thread_id: Uuid,
-    claimed: &ClaimedEntry,
-    model: Option<&str>,
-    effort: Option<&str>,
-) {
-    let Some(session) = sessions
-        .get_mut(&thread_id)
-        .filter(|s| s.msg_tx.same_channel(&claimed.msg_tx))
-    else {
-        return;
-    };
-    if let Some(model) = model {
-        session.current_model = Some(model.to_string());
-    }
-    if let Some(effort) = effort {
-        session.current_reasoning_effort = Some(effort.to_string());
-    }
-}
-
 pub struct SpawnClaim {
     pub thread_id: Uuid,
     pub entry: ClaimedEntry,
@@ -251,31 +245,27 @@ impl crate::engine::LucidosEngine {
         thread_id: Uuid,
         requested_coding_agent: Option<CodingAgent>,
     ) -> Result<Option<SpawnClaim>, Box<dyn std::error::Error + Send + Sync>> {
-        self.claim_thread_waiting(thread_id, requested_coding_agent, ClaimFor::Run)
+        self.claim_thread_for_spawn_at(thread_id, requested_coding_agent, RequestedRung::default())
+            .await
+    }
+
+    pub async fn claim_thread_for_spawn_at(
+        &self,
+        thread_id: Uuid,
+        requested_coding_agent: Option<CodingAgent>,
+        requested: RequestedRung<'_>,
+    ) -> Result<Option<SpawnClaim>, Box<dyn std::error::Error + Send + Sync>> {
+        self.claim_thread_waiting(thread_id, requested_coding_agent, ClaimFor::Run, requested)
             .await
     }
 
     pub async fn claim_thread_for_keep_alive(
         &self,
         thread_id: Uuid,
+        requested: RequestedRung<'_>,
     ) -> Result<Option<SpawnClaim>, Box<dyn std::error::Error + Send + Sync>> {
-        self.claim_thread_waiting(thread_id, None, ClaimFor::KeepAlive)
+        self.claim_thread_waiting(thread_id, None, ClaimFor::KeepAlive, requested)
             .await
-    }
-
-    pub async fn name_requested_settings(
-        &self,
-        claim: &SpawnClaim,
-        model: Option<&str>,
-        effort: Option<&str>,
-    ) {
-        name_requested_settings(
-            &mut *self.agent_sessions.lock().await,
-            claim.thread_id,
-            &claim.entry,
-            model,
-            effort,
-        );
     }
 
     pub async fn hand_apply_hold_to_run(&self, hold: SpawnClaim) -> SpawnClaim {
@@ -291,7 +281,7 @@ impl crate::engine::LucidosEngine {
         &self,
         thread_id: Uuid,
     ) -> Result<Option<SpawnClaim>, Box<dyn std::error::Error + Send + Sync>> {
-        self.claim_thread_waiting(thread_id, None, ClaimFor::Apply)
+        self.claim_thread_waiting(thread_id, None, ClaimFor::Apply, RequestedRung::default())
             .await
     }
 
@@ -300,6 +290,7 @@ impl crate::engine::LucidosEngine {
         thread_id: Uuid,
         requested_coding_agent: Option<CodingAgent>,
         purpose: ClaimFor,
+        requested: RequestedRung<'_>,
     ) -> Result<Option<SpawnClaim>, Box<dyn std::error::Error + Send + Sync>> {
         let mut coding_agent = None;
         loop {
@@ -334,6 +325,7 @@ impl crate::engine::LucidosEngine {
                 agent,
                 initial_can_steer,
                 purpose,
+                requested,
             );
             match claimed {
                 Ok(entry) => {

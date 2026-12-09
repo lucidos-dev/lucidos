@@ -41,7 +41,7 @@ impl EventHooks for WorkspaceHooks {
     fn bundle_plugin_scripts(
         &self,
         plugin_root: &Path,
-        planned: &mut Vec<lucidos_core::core::plugins::PlannedFile>,
+        planned: &mut Vec<lucidos_engine::core::plugins::PlannedFile>,
     ) -> Result<(), String> {
         plugin::bundle_scripts(plugin_root, planned)
     }

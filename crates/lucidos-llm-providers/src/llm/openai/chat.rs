@@ -552,6 +552,7 @@ impl OpenAiProvider {
 
         if let Some(usage) = data.get("usage") {
             meta.absorb_usage(crate::llm::usage_wire::from_block(usage));
+            meta.absorb_reasoning_usage(usage.get("completion_tokens_details"));
         }
         if meta.served_model.is_none() {
             meta.served_model = crate::llm::served_model::served_model_of(&data);
@@ -568,6 +569,9 @@ impl OpenAiProvider {
         };
 
         if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
+            if reason == "error" {
+                return Err(ProviderError::from_finish_reason(provider, reason).into());
+            }
             meta.stop_reason = Some(reason.to_string());
         }
 
@@ -575,6 +579,14 @@ impl OpenAiProvider {
             Some(d) => d,
             None => return Ok(()),
         };
+
+        if let Some(text) = ["reasoning_text", "reasoning_content", "reasoning"]
+            .into_iter()
+            .filter_map(|key| delta.get(key).and_then(|value| value.as_str()))
+            .find(|text| !text.is_empty())
+        {
+            meta.count_reasoning(text);
+        }
 
         if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
             if !text.is_empty() {
@@ -1103,6 +1115,134 @@ mod tests {
 
     fn sse_response(body: &'static str) -> reqwest::Response {
         reqwest::Response::from(axum::http::Response::new(reqwest::Body::from(body)))
+    }
+
+    const REASONING_THEN_FINISH_ERROR: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_text\":\"private\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}],\"usage\":",
+        "{\"prompt_tokens\":110,\"completion_tokens\":490}}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[tokio::test]
+    async fn a_finish_error_is_a_retryable_provider_error() {
+        let provider = OpenAiProvider::new("k".into(), "custom-model".into()).unwrap();
+        let err = provider
+            .parse_chat_stream(sse_response(REASONING_THEN_FINISH_ERROR), &None)
+            .await
+            .expect_err("a finish reason of error must fail even with usage");
+        let err = err.downcast_ref::<ProviderError>().expect("typed error");
+        assert!(err.kind.is_retryable());
+        assert_eq!(err.code.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn a_finish_error_retries_only_before_text_has_rendered() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        for first_text in [None, Some("Partial answer")] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move || {
+                    let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let body = match (attempt, first_text) {
+                            (0, Some(text)) => {
+                                let frame =
+                                    serde_json::json!({"choices": [{"delta": {"content": text}}]});
+                                format!("data: {frame}\n\n{REASONING_THEN_FINISH_ERROR}")
+                            }
+                            (0, None) => REASONING_THEN_FINISH_ERROR.to_string(),
+                            _ => COMPLETED_TURN.to_string(),
+                        };
+                        ([("content-type", "text/event-stream")], body)
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let provider = OpenAiProvider::new_with_base_url(
+                crate::llm::ProviderKind::OpenAi,
+                "k".into(),
+                "custom-model".into(),
+                &base,
+                Vec::new(),
+                true,
+            )
+            .unwrap();
+            let rendered = Arc::new(Mutex::new(String::new()));
+            let sink = rendered.clone();
+            let response = provider
+                .chat_completions(
+                    &[],
+                    &[],
+                    ModelSelection::model("custom-model"),
+                    None,
+                    Some(Box::new(move |text| sink.lock().unwrap().push_str(text))),
+                )
+                .await;
+            server.abort();
+
+            if let Some(text) = first_text {
+                let err = response.expect_err("the visible partial reply must not retry");
+                assert!(
+                    lucidos_engine::llm::is_stream_cut_after_text(&err.to_string()),
+                    "{err}"
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(rendered.lock().unwrap().as_str(), text);
+            } else {
+                assert_eq!(response.unwrap().content.as_deref(), Some("done"));
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert_eq!(rendered.lock().unwrap().as_str(), "done");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_reasoning_is_counted_without_rendering() {
+        let provider = OpenAiProvider::new("k".into(), "custom-model".into()).unwrap();
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_text\":\"é\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"two\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"three\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":{\"text\":\"ignored\"}},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":30}}\n\n",
+        );
+        let on_token: Option<TokenCallback> = Some(Box::new(|text| panic!("rendered {text}")));
+        let (resp, trace) = crate::llm::call_trace::scoped(
+            provider.parse_chat_stream(sse_response(body), &on_token),
+        )
+        .await;
+        let resp = resp.unwrap();
+        assert!(resp.content.is_none());
+        assert!(trace.first_delta.is_none());
+        assert_eq!(resp.thinking_chars, Some(9));
+        assert_eq!(resp.thinking_blocks, Some(1));
+    }
+
+    #[tokio::test]
+    async fn chat_billed_reasoning_counts_when_no_text_is_sent() {
+        let provider = OpenAiProvider::new("k".into(), "custom-model".into()).unwrap();
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":40,",
+            "\"completion_tokens_details\":{\"reasoning_tokens\":40}}}\n\n",
+        );
+        let resp = provider
+            .parse_chat_stream(sse_response(body), &None)
+            .await
+            .unwrap();
+        assert!(resp.content.is_none());
+        assert!(resp.thinking_chars.is_none());
+        assert_eq!(resp.thinking_blocks, Some(1));
+        assert_eq!(resp.usage.unwrap().output_tokens, 40);
     }
 
     #[tokio::test]

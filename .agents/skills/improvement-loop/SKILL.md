@@ -72,6 +72,17 @@ A delivery finding needs all of these:
   `lucidos threads list --limit 1000` and read the titles that start with
   `Improvement proposal:`. A repeated finding adds no proposal.
 
+When comparing the engine build breakdown, cite the coverage line for the
+unit you use: joined builds by outcome, or covered engine changes. Use the
+component's own sample count. A shared build counts once per completion but
+can contribute timings for several changes. Start delay can include deferral;
+the scoreboard cannot measure deferral on its own.
+
+When comparing the ready-to-land breakdown, cite the coverage line from both
+windows. Name the distinct changes and repeat visits behind each result.
+Use each part's own sample count. The split measures recorded Apply wait,
+not why the user waited. Do not treat the rest as engine or agent time.
+
 Numbers from this host describe this host. Never compare hosts.
 
 ## Kept-list fallback

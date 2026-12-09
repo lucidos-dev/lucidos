@@ -291,6 +291,18 @@ describe('the ink, not the advance, sits in the middle', () => {
     expect(ink!.props.get('left')).toBe('var(--badge-ink-shift, 0em)');
   });
 
+  it('drops inline padding on single-character round badges so digits stay circular', () => {
+    const single = cssRules(badgesCss).find(r => r.props.get('padding-inline') === '0');
+    expect(single, 'no single-character padding-inline rule in badges.css').toBeDefined();
+    expect(single!.atRules).toBe('');
+    expect(selectorList(single!.selector)).toEqual([
+      '.badge[data-badge-single]',
+      '.section-count-badge[data-badge-single]',
+      '.drawer-badge[data-badge-single]',
+      '.ws-picker-badge[data-badge-single]',
+    ]);
+  });
+
   it('renders every glyph badge through GlyphBadge, which states the shift', () => {
     const measured = GLYPH_BADGES.filter(c => c !== 'thread-status-question-badge');
     const offenders: string[] = [];

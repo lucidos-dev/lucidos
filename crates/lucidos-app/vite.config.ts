@@ -244,6 +244,7 @@ export default defineConfig({
       '@lucidos/text-entry': resolve(__dirname, '../../packages/lucidos-sdk/src/textEntry.ts'),
       '@lucidos/pull-to-refresh': resolve(__dirname, '../../packages/lucidos-sdk/src/pullToRefresh.ts'),
       '@lucidos/segmented-control': resolve(__dirname, '../../packages/lucidos-sdk/src/segmentedControl.ts'),
+      '@lucidos/spinner-sync': resolve(__dirname, '../../packages/lucidos-sdk/src/spinnerSync.ts'),
       '@lucidos/pane-swipe': resolve(__dirname, '../../packages/lucidos-sdk/src/paneSwipe.ts'),
       '@lucidos/tap-press': resolve(__dirname, '../../packages/lucidos-sdk/src/tapPress.ts'),
       '@lucidos/link-press-guard': resolve(__dirname, '../../packages/lucidos-sdk/src/linkPressGuard.ts'),

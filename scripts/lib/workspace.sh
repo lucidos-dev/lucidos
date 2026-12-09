@@ -1516,7 +1516,7 @@ run_dev_window() {
 # (ADR 0063, which is why the dir is `.launch/`). Two things depend on the
 # location and both need only "somewhere under the repo root": the engine
 # resolves the checkout by walking `current_exe()`'s ancestors for
-# `scripts/web-dev.sh` (`crates/lucidos-core/src/paths.rs`), and ADR 0021's
+# `scripts/web-dev.sh` (`crates/lucidos-store/src/paths.rs`), and ADR 0021's
 # worktree refusal is a pure path test on `LUCIDOS_ENGINE_BIN`. A
 # WORKSPACE-local staging dir would break the first and launder a worktree
 # binary past the second, which is what ADR 0022 ruled out.

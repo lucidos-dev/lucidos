@@ -2,11 +2,11 @@
 
 use std::sync::{Arc, LazyLock};
 
-use lucidos_core::llm::coding_agent_models::{
+use lucidos_engine::llm::coding_agent_models::{
     context_window_from_options, validate_effort_against, validate_model_against,
     validate_model_id_against, CcMenuOption,
 };
-use lucidos_core::llm::{supported_efforts, ProviderKind, EFFORT_LADDER};
+use lucidos_engine::llm::{supported_efforts, ProviderKind, EFFORT_LADDER};
 use lucidos_engine::runtime::agent_commands::model_and_effort_commands;
 
 /// The canonical provider family used to determine a Pi model's reasoning
@@ -123,7 +123,8 @@ pub fn validate_pi_effort(
         return Ok(Some(effort.to_string()));
     }
     if !model.is_empty()
-        && lucidos_core::llm::coding_agent_models::offered_row(pi_model_options(), model).is_none()
+        && lucidos_engine::llm::coding_agent_models::offered_row(pi_model_options(), model)
+            .is_none()
     {
         return Err(format!("Pi does not offer model '{model}'"));
     }

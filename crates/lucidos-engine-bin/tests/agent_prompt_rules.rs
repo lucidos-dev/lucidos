@@ -1,7 +1,7 @@
 use lucidos_agent_claude_code::ClaudeCodeDriver;
 use lucidos_agent_codex::CodexDriver;
-use lucidos_agents_api::runtime::agent_driver::CodingAgentDriver;
-use lucidos_agents_api::test_support::coding_agent_prompt_fixtures;
+use lucidos_agent_session::test_support::coding_agent_prompt_fixtures;
+use lucidos_api::runtime::agent_driver::CodingAgentDriver;
 
 const PROMPT_FLAVOR_CEILINGS: &[(&str, &str, usize)] = &[
     ("worktree", "claude-code", 26485),

@@ -971,7 +971,7 @@ impl LucidosEngine {
     /// Whether recovery queued this thread for auto-resume. Only answers before
     /// [`resume_pending_switches`](Self::resume_pending_switches) drains the
     /// queue, so a caller must run between agent recovery and that drain.
-    pub(crate) fn switch_resume_queued(&self, thread_id: uuid::Uuid) -> bool {
+    pub fn switch_resume_queued(&self, thread_id: uuid::Uuid) -> bool {
         self.pending_switch_resumes
             .lock()
             .unwrap()
@@ -1576,7 +1576,7 @@ impl LucidosEngine {
         crate::engine::background_build::join_or_start(self);
     }
 
-    pub(crate) async fn automatic_background_rebuild(
+    pub async fn automatic_background_rebuild(
         self: &Arc<Self>,
     ) -> super::build_deferral::BuildDeferral {
         if crate::runtime::is_packaged() {
@@ -1643,7 +1643,7 @@ impl LucidosEngine {
 #[async_trait::async_trait]
 trait DeliveryHost: BuildHost {
     async fn head(&self) -> Option<String>;
-    async fn build(&self, previous_failure: Option<&str>, fresh: bool) -> EngineBuildOutcome;
+    async fn build(&self, previous_failure: Option<&str>, fresh: bool) -> EngineBuildRun;
     async fn delivered(&self, head: Option<&str>) -> Result<bool, BuildFailure>;
     /// Whether the build published a binary of `start` or a later snapshot.
     /// Looser than [`DeliveryHost::delivered`], so it only picks between a
@@ -1667,11 +1667,54 @@ async fn publish_build_progress(host: &impl BuildHost, generation: u64, state: B
     }
 }
 
+const BUILD_HEAD_POLL: Duration = Duration::from_secs(2);
+const BUILD_QUIET_WINDOW: Duration = Duration::from_secs(20);
+const BUILD_QUIET_CAP: Duration = Duration::from_secs(120);
+
+async fn wait_for_quiet_head(host: &impl DeliveryHost) {
+    let quiet = async {
+        let mut head = host.head().await;
+        let mut stable_since = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(BUILD_HEAD_POLL).await;
+            let observed = host.head().await;
+            if observed.is_none() || observed != head {
+                head = observed;
+                stable_since = tokio::time::Instant::now();
+            } else if stable_since.elapsed() >= BUILD_QUIET_WINDOW {
+                break;
+            }
+        }
+    };
+    // The deadline also bounds time spent waiting for a slow git probe.
+    let _deadline = tokio::time::timeout(BUILD_QUIET_CAP, quiet).await;
+}
+
+#[derive(Default)]
+struct BuildMeasurements {
+    builds: u64,
+    last_build_ms: u64,
+}
+
+impl BuildMeasurements {
+    fn record(&mut self, started_at: Option<Instant>) {
+        if let Some(started_at) = started_at {
+            self.builds += 1;
+            self.last_build_ms = started_at.elapsed().as_millis() as u64;
+        }
+    }
+}
+
 async fn build_and_verify(
     host: &impl DeliveryHost,
     previous_failure: Option<&str>,
     generation: u64,
+    wait_for_quiet: bool,
+    measurements: &mut BuildMeasurements,
 ) -> FinishedBuild {
+    if wait_for_quiet {
+        wait_for_quiet_head(host).await;
+    }
     let mut retry = DeliveryRetry::default();
     let mut fresh = false;
     // Bound HEAD churn too: a busy checkout must eventually yield a named
@@ -1695,54 +1738,47 @@ async fn build_and_verify(
                 built_head,
             };
         }
-        let outcome = host.build(previous_failure, fresh).await;
-        let state = match outcome {
+        let run = host.build(previous_failure, fresh).await;
+        let state = match run.outcome {
             EngineBuildOutcome::Succeeded => {
                 publish_build_progress(host, generation, BuildState::Verifying).await;
-                let build_head = built_head.clone();
-                let head = host.head().await;
-                let head_moved = head.is_some() && head != built_head;
-                built_head = head.clone();
-                let delivered = match host.delivered(head.as_deref()).await {
-                    Ok(delivered) => delivered,
-                    Err(reason) => {
-                        return FinishedBuild {
-                            state: BuildState::failed_with(reason),
-                            built_head,
-                        }
+                let build_head = built_head;
+                built_head = host.head().await;
+                let verification = async {
+                    let delivered = host.delivered(built_head.as_deref()).await?;
+                    let earlier_delivered = if !delivered
+                        && built_head.is_some()
+                        && built_head != build_head
+                        && build_head.is_some()
+                    {
+                        host.published_since(build_head.as_deref()).await?
+                    } else {
+                        false
+                    };
+                    Ok((delivered, earlier_delivered))
+                }
+                .await;
+                measurements.record(run.started_at);
+                match verification {
+                    Err(reason) => BuildState::failed_with(reason),
+                    Ok((true, _)) => BuildState::ready_from(built_head.clone()),
+                    Ok((false, earlier_delivered))
+                        if earlier_delivered || retry.can_fresh(built_head.as_deref()) =>
+                    {
+                        fresh = !earlier_delivered;
+                        publish_build_progress(host, generation, BuildState::building_now()).await;
+                        continue;
                     }
-                };
-                let earlier_delivered = if !delivered && head_moved && build_head.is_some() {
-                    match host.published_since(build_head.as_deref()).await {
-                        Ok(delivered) => delivered,
-                        Err(reason) => {
-                            return FinishedBuild {
-                                state: BuildState::failed_with(reason),
-                                built_head,
-                            }
-                        }
-                    }
-                } else {
-                    false
-                };
-                if delivered {
-                    BuildState::ready_from(head)
-                } else if earlier_delivered {
-                    fresh = false;
-                    publish_build_progress(host, generation, BuildState::building_now()).await;
-                    continue;
-                } else if retry.can_fresh(head.as_deref()) {
-                    fresh = true;
-                    publish_build_progress(host, generation, BuildState::building_now()).await;
-                    continue;
-                } else {
-                    BuildState::failed_with(BuildFailure::delivery(
-                            BuildFailureKind::NotDelivered,
-                            "The build did not publish a new executable covering HEAD after a fresh retry.",
-                        ))
+                    Ok((false, _)) => BuildState::failed_with(BuildFailure::delivery(
+                        BuildFailureKind::NotDelivered,
+                        "The build did not publish a new executable covering HEAD after a fresh retry.",
+                    )),
                 }
             }
-            EngineBuildOutcome::Failed(reason) => BuildState::failed_with(reason),
+            EngineBuildOutcome::Failed(reason) => {
+                measurements.record(run.started_at);
+                BuildState::failed_with(reason)
+            }
             EngineBuildOutcome::SkippedLocked => BuildState::Idle,
         };
         return FinishedBuild { state, built_head };
@@ -1760,9 +1796,18 @@ async fn run_recorded_build(
     bus: &EventBus,
     previous_failure: Option<&str>,
     generation: u64,
+    wait_for_quiet: bool,
 ) -> FinishedBuild {
     let started = Instant::now();
-    let finished = build_and_verify(host, previous_failure, generation).await;
+    let mut measurements = BuildMeasurements::default();
+    let finished = build_and_verify(
+        host,
+        previous_failure,
+        generation,
+        wait_for_quiet,
+        &mut measurements,
+    )
+    .await;
     let outcome = match &finished.state {
         BuildState::Ready { .. } => "succeeded",
         BuildState::Failed { .. } => "failed",
@@ -1772,6 +1817,8 @@ async fn run_recorded_build(
     let event = SystemEvent::EngineBuildCompleted {
         outcome: outcome.into(),
         duration_ms: started.elapsed().as_millis() as u64,
+        builds: measurements.builds,
+        last_build_ms: measurements.last_build_ms,
         built_head: match finished.state {
             BuildState::Idle => None,
             _ => finished.built_head.clone(),
@@ -1793,7 +1840,7 @@ impl DeliveryHost for LucidosEngine {
     async fn head(&self) -> Option<String> {
         current_head_sha().await
     }
-    async fn build(&self, previous_failure: Option<&str>, fresh: bool) -> EngineBuildOutcome {
+    async fn build(&self, previous_failure: Option<&str>, fresh: bool) -> EngineBuildRun {
         self.engine_build_runner
             .run(
                 self.workspace_path(),
@@ -1900,9 +1947,20 @@ impl BuildHost for LucidosEngine {
         super::build_deferral::automatic_build_deferral(self.pool()).await
     }
 
-    async fn run_build(&self, previous_failure: Option<&str>, generation: u64) -> FinishedBuild {
-        let finished =
-            run_recorded_build(self, &self.event_bus, previous_failure, generation).await;
+    async fn run_build(
+        &self,
+        previous_failure: Option<&str>,
+        generation: u64,
+        wait_for_quiet: bool,
+    ) -> FinishedBuild {
+        let finished = run_recorded_build(
+            self,
+            &self.event_bus,
+            previous_failure,
+            generation,
+            wait_for_quiet,
+        )
+        .await;
         if matches!(finished.state, BuildState::Failed { .. }) {
             let _ = super::background_build::with_current_build(self, generation, || {
                 let mut sh = self.self_heal_state.lock().unwrap();
@@ -2028,6 +2086,11 @@ pub enum EngineBuildOutcome {
     SkippedLocked,
 }
 
+pub struct EngineBuildRun {
+    pub outcome: EngineBuildOutcome,
+    pub started_at: Option<Instant>,
+}
+
 #[async_trait::async_trait]
 pub trait EngineBuildRunner: Send + Sync {
     async fn run(
@@ -2036,7 +2099,7 @@ pub trait EngineBuildRunner: Send + Sync {
         previous_failure: Option<&str>,
         published_group: &AtomicU32,
         fresh: bool,
-    ) -> EngineBuildOutcome;
+    ) -> EngineBuildRun;
 
     fn engine_build_in_progress_elsewhere(&self) -> bool;
     fn shared_engine_build_lock_held(&self) -> bool;
@@ -2052,10 +2115,13 @@ impl EngineBuildRunner for UnregisteredEngineBuildRunner {
         _: Option<&str>,
         _: &AtomicU32,
         _: bool,
-    ) -> EngineBuildOutcome {
-        EngineBuildOutcome::Failed(BuildFailure::plain(
-            "No engine build runner registered.".into(),
-        ))
+    ) -> EngineBuildRun {
+        EngineBuildRun {
+            outcome: EngineBuildOutcome::Failed(BuildFailure::plain(
+                "No engine build runner registered.".into(),
+            )),
+            started_at: None,
+        }
     }
 
     fn engine_build_in_progress_elsewhere(&self) -> bool {
@@ -2938,7 +3004,19 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         skip_locked: bool,
         delivered_head: Option<String>,
         published_since: Option<String>,
+        timed_heads: Option<(tokio::time::Instant, Vec<u64>)>,
+        launches: std::sync::Mutex<Vec<(u64, String)>>,
+
         heads: std::sync::Mutex<std::collections::VecDeque<Option<String>>>,
+    }
+
+    impl DeliveryStub {
+        fn timed_head(&self) -> Option<(u64, String)> {
+            let (start, lands) = self.timed_heads.as_ref()?;
+            let elapsed = start.elapsed().as_secs();
+            let head = lands.iter().rev().find(|&&land| land <= elapsed)?;
+            Some((elapsed, head.to_string()))
+        }
     }
 
     #[async_trait::async_trait]
@@ -2964,8 +3042,20 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         async fn automatic_deferral(&self) -> crate::engine::build_deferral::BuildDeferral {
             crate::engine::build_deferral::BuildDeferral::Admit
         }
-        async fn run_build(&self, previous: Option<&str>, generation: u64) -> super::FinishedBuild {
-            super::build_and_verify(self, previous, generation).await
+        async fn run_build(
+            &self,
+            previous: Option<&str>,
+            generation: u64,
+            wait_for_quiet: bool,
+        ) -> super::FinishedBuild {
+            super::build_and_verify(
+                self,
+                previous,
+                generation,
+                wait_for_quiet,
+                &mut super::BuildMeasurements::default(),
+            )
+            .await
         }
         async fn covers_head(&self, _: &super::FinishedBuild) -> bool {
             true
@@ -2975,16 +3065,30 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
     #[async_trait::async_trait]
     impl super::DeliveryHost for DeliveryStub {
         async fn head(&self) -> Option<String> {
+            if let Some((_, head)) = self.timed_head() {
+                return Some(head);
+            }
             self.heads
                 .lock()
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| Some("head1".into()))
         }
-        async fn build(&self, _: Option<&str>, fresh: bool) -> super::EngineBuildOutcome {
+        async fn build(&self, _: Option<&str>, fresh: bool) -> super::EngineBuildRun {
             self.fresh.lock().unwrap().push(fresh);
             if self.skip_locked {
-                return super::EngineBuildOutcome::SkippedLocked;
+                return super::EngineBuildRun {
+                    outcome: super::EngineBuildOutcome::SkippedLocked,
+                    started_at: None,
+                };
+            }
+            let started_at = Some(super::Instant::now());
+            if let Some(launch) = self.timed_head() {
+                self.launches.lock().unwrap().push(launch);
+                return super::EngineBuildRun {
+                    outcome: super::EngineBuildOutcome::Succeeded,
+                    started_at,
+                };
             }
             // A real successful process that publishes nothing, the original
             // false-success contract. It must never be enough to report Ready.
@@ -2994,7 +3098,10 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
                 .await
                 .unwrap();
             assert!(status.success());
-            super::EngineBuildOutcome::Succeeded
+            super::EngineBuildRun {
+                outcome: super::EngineBuildOutcome::Succeeded,
+                started_at,
+            }
         }
         async fn delivered(&self, head: Option<&str>) -> Result<bool, super::BuildFailure> {
             if self.probe_failure {
@@ -3013,6 +3120,58 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn apply_burst_builds_the_last_head_once() {
+        let host = timed_delivery(vec![0, 7, 12]);
+        crate::engine::background_build::automatic(&host).await;
+        tokio::time::sleep(super::Duration::from_secs(7)).await;
+        crate::engine::background_build::automatic(&host).await;
+        tokio::time::sleep(super::Duration::from_secs(5)).await;
+        crate::engine::background_build::automatic(&host).await;
+        assert!(matches!(
+            super::BuildHost::build_state(host.as_ref()),
+            BuildState::Building { .. }
+        ));
+        tokio::time::sleep(super::Duration::from_secs(21)).await;
+        assert_eq!(*host.launches.lock().unwrap(), [(32, "12".into())]);
+        assert!(matches!(
+            super::BuildHost::build_state(host.as_ref()),
+            BuildState::Ready { .. }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuous_lands_hit_the_wait_cap() {
+        let host = timed_delivery((0..=120).collect());
+        crate::engine::background_build::automatic(&host).await;
+        tokio::time::sleep(super::Duration::from_secs(121)).await;
+        assert_eq!(*host.launches.lock().unwrap(), [(120, "120".into())]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_restart_builds_immediately() {
+        let host = timed_delivery(vec![0]);
+        crate::engine::background_build::restart(&host);
+        tokio::time::sleep(super::Duration::from_secs(1)).await;
+        assert_eq!(*host.launches.lock().unwrap(), [(0, "0".into())]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_build_now_starts_immediately() {
+        let host = timed_delivery(vec![0]);
+        crate::engine::background_build::join_or_start(&host);
+        tokio::time::sleep(super::Duration::from_secs(1)).await;
+        assert_eq!(*host.launches.lock().unwrap(), [(0, "0".into())]);
+    }
+
+    fn timed_delivery(lands: Vec<u64>) -> std::sync::Arc<DeliveryStub> {
+        std::sync::Arc::new(DeliveryStub {
+            timed_heads: Some((tokio::time::Instant::now(), lands)),
+            delivered: true,
+            ..Default::default()
+        })
+    }
+
     #[tokio::test]
     async fn engine_build_fact_records_lock_skip_without_a_head() {
         assert_engine_build_fact(
@@ -3022,6 +3181,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             },
             "skipped-locked",
             None,
+            0,
         )
         .await;
     }
@@ -3030,12 +3190,13 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         host: &DeliveryStub,
         outcome: &str,
         built_head: Option<&str>,
+        builds: u64,
     ) -> super::FinishedBuild {
         use crate::test_support::{setup_test_db, teardown_test_db};
 
         let (pool, db) = setup_test_db().await;
         let (bus, _) = super::EventBus::new(pool.clone());
-        let finished = super::run_recorded_build(host, &bus, None, 0).await;
+        let finished = super::run_recorded_build(host, &bus, None, 0, false).await;
         let rows: Vec<serde_json::Value> = sqlx::query_scalar(
             "SELECT payload->'data' FROM events WHERE event_type = 'EngineBuildCompleted'",
         )
@@ -3045,7 +3206,10 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["outcome"], outcome);
         assert_eq!(rows[0]["built_head"], serde_json::json!(built_head));
-        assert!(rows[0]["duration_ms"].is_u64());
+        assert_eq!(rows[0]["builds"], builds);
+        assert!(
+            rows[0]["last_build_ms"].as_u64().unwrap() <= rows[0]["duration_ms"].as_u64().unwrap()
+        );
         drop(bus);
         teardown_test_db(&db).await;
         finished
@@ -3057,7 +3221,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             probe_failure: true,
             ..Default::default()
         };
-        let finished = assert_engine_build_fact(&host, "failed", Some("head1")).await;
+        let finished = assert_engine_build_fact(&host, "failed", Some("head1"), 1).await;
         let failure = finished.state.failure().unwrap();
         assert_eq!(failure.kind, None);
         assert!(failure.summary.contains("probe unavailable"));
@@ -3070,7 +3234,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         *host.heads.lock().unwrap() = [Some("head1".into()), Some("head1".into()), None]
             .into_iter()
             .collect();
-        let finished = super::build_and_verify(&host, None, 0).await;
+        let finished = super::BuildHost::run_build(&host, None, 0, false).await;
         let failure = finished.state.failure().unwrap();
         assert_eq!(failure.kind, None);
         assert!(failure.summary.contains("cannot read checkout HEAD"));
@@ -3082,7 +3246,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         let host = DeliveryStub::default();
         for _ in 0..2 {
             // A manual retry starts a new delivery budget.
-            let finished = super::build_and_verify(&host, None, 0).await;
+            let finished = super::BuildHost::run_build(&host, None, 0, false).await;
             assert_eq!(
                 finished.state.failure().unwrap().kind,
                 Some(super::BuildFailureKind::NotDelivered)
@@ -3111,7 +3275,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             .into_iter()
             .map(|head| Some(head.to_owned()))
             .collect();
-        let finished = super::build_and_verify(&host, None, 0).await;
+        let finished = super::BuildHost::run_build(&host, None, 0, false).await;
         assert_eq!(
             finished.state.failure().unwrap().kind,
             Some(super::BuildFailureKind::NotDelivered)
@@ -3129,7 +3293,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             .into_iter()
             .map(|head| Some(head.to_owned()))
             .collect();
-        let finished = super::build_and_verify(&host, None, 0).await;
+        let finished = super::BuildHost::run_build(&host, None, 0, false).await;
         assert!(matches!(finished.state, BuildState::Ready { .. }));
         assert_eq!(finished.built_head.as_deref(), Some("snapshot"));
         assert_eq!(*host.fresh.lock().unwrap(), [false]);
@@ -3146,7 +3310,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             .into_iter()
             .map(|head| Some(head.to_owned()))
             .collect();
-        let finished = super::build_and_verify(&host, None, 0).await;
+        let finished = assert_engine_build_fact(&host, "succeeded", Some("latest"), 2).await;
         assert!(matches!(finished.state, BuildState::Ready { .. }));
         assert_eq!(finished.built_head.as_deref(), Some("latest"));
         assert_eq!(*host.fresh.lock().unwrap(), [false, false]);
@@ -3159,7 +3323,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             .into_iter()
             .map(|head| Some(head.to_owned()))
             .collect();
-        let finished = super::build_and_verify(&host, None, 0).await;
+        let finished = super::BuildHost::run_build(&host, None, 0, false).await;
         assert_eq!(
             finished.state.failure().unwrap().kind,
             Some(super::BuildFailureKind::NotDelivered)
@@ -3173,7 +3337,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             delivered: true,
             ..Default::default()
         };
-        let finished = assert_engine_build_fact(&host, "succeeded", Some("head1")).await;
+        let finished = assert_engine_build_fact(&host, "succeeded", Some("head1"), 1).await;
         assert!(matches!(finished.state, BuildState::Ready { .. }));
         assert_eq!(*host.fresh.lock().unwrap(), [false]);
     }
@@ -3185,7 +3349,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             .into_iter()
             .map(|head| Some(head.to_owned()))
             .collect();
-        let finished = super::build_and_verify(&host, None, 0).await;
+        let finished = super::BuildHost::run_build(&host, None, 0, false).await;
         assert_eq!(
             finished.state.failure().unwrap().kind,
             Some(super::BuildFailureKind::NotDelivered)
@@ -3200,7 +3364,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             .into_iter()
             .map(|head| Some(head.to_owned()))
             .collect();
-        let finished = super::build_and_verify(&host, None, 0).await;
+        let finished = super::BuildHost::run_build(&host, None, 0, false).await;
         assert_eq!(
             finished.state.failure().unwrap().kind,
             Some(super::BuildFailureKind::NotDelivered)

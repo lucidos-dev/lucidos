@@ -201,11 +201,23 @@ impl GatewayState {
     }
 
     pub(super) fn cleanup_failure(&self, id: &str) -> Option<&'static str> {
+        workspace_relocation::blocked(self.app_data(), id).or_else(|| self.trash_failure(id))
+    }
+
+    fn trash_failure(&self, id: &str) -> Option<&'static str> {
         match crate::trash::blocks(&self.app_data().join("deleted"), id) {
             Ok(false) => None,
             Ok(true) => Some(CLEANUP_INTERRUPTED),
             Err(_) => Some("Workspace cleanup records could not be read. Recovery is required before opening the workspace to protect its data."),
         }
+    }
+
+    pub(super) fn recovery_blocks_workspace(&self, id: &str) -> bool {
+        self.trash_failure(id).is_some()
+            || self
+                .snapshot_records(id)
+                .map(|records| records.iter().any(|s| s.phase.active()))
+                .unwrap_or(true)
     }
 
     pub(crate) fn snapshot_restore_blocks(&self, id: &str) -> bool {
@@ -228,6 +240,9 @@ impl GatewayState {
         restore_id: &str,
     ) -> Result<(), ApiError> {
         let _operation = self.workspace_operation(id).await;
+        if let Some(message) = workspace_relocation::blocked(self.app_data(), id) {
+            return Err(ApiError::conflict(message));
+        }
         if !valid_restore_id(restore_id) {
             return Err(ApiError::bad_request("invalid restore id"));
         }
@@ -390,6 +405,9 @@ impl GatewayState {
     pub(super) async fn recover_snapshot_restores(&self) {
         let workspaces = self.inner.registry.lock().unwrap().workspaces.clone();
         for ws in workspaces {
+            if workspace_relocation::blocked(self.app_data(), &ws.id).is_some() {
+                continue;
+            }
             match self.snapshot_records(&ws.id) {
                 Ok(records) => {
                     for status in records

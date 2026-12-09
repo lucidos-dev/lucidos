@@ -5,7 +5,14 @@ edition.workspace = true
 
 [features]
 # Exposes engine fixtures to the agent crate dev-dependency.
-test-support = ["lucidos-core/test-support", "lucidos-local-token/test-support"]
+test-support = [
+    "lucidos-core/test-support",
+    "lucidos-store/test-support",
+    "lucidos-content/test-support",
+    "lucidos-snapshot/test-support",
+    "lucidos-llm/test-support",
+    "lucidos-local-token/test-support",
+]
 
 # Tests that exercise properties of the real fastembed model
 # (MultilingualE5Small). These tests require ~465 MB of model + tokenizer
@@ -20,9 +27,18 @@ real-embedder-tests = ["lucidos-core/real-embedder-tests"]
 # production binaries never include the test endpoints or the stub
 # transport. See `system-knowhow/notifications/4-5-service-worker-wedge-mitigation-stac-3.md` §5 for the e2e harness
 # this feature backs.
-e2e-test-hooks = ["lucidos-core/e2e-test-hooks"]
+e2e-test-hooks = [
+    "lucidos-core/e2e-test-hooks",
+    "lucidos-content/e2e-test-hooks",
+    "lucidos-snapshot/e2e-test-hooks",
+]
 
 [dependencies]
+lucidos-events = { path = "../lucidos-events" }
+lucidos-store = { path = "../lucidos-store" }
+lucidos-content = { path = "../lucidos-content" }
+lucidos-snapshot = { path = "../lucidos-snapshot" }
+lucidos-llm = { path = "../lucidos-llm" }
 lucidos-core = { path = "../lucidos-core" }
 lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
 lucidos-secret-store = { path = "../lucidos-secret-store" }
@@ -135,7 +151,7 @@ zstd = "0.13"
 tokio-util = { version = "0.7", features = ["io"] }
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 toml = "0.8"
-semver = "1"
+semver = { version = "1", features = ["serde"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 wasmtime = { version = "36", default-features = false, features = ["cranelift", "async", "cache"] }
 unicode-normalization = "0.1"
@@ -144,7 +160,10 @@ tree-sitter = "0.25"
 tree-sitter-bash = "0.25"
 
 [dev-dependencies]
+lucidos-content = { path = "../lucidos-content", features = ["test-support"] }
+lucidos-llm = { path = "../lucidos-llm", features = ["test-support"] }
 lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
+lucidos-store = { path = "../lucidos-store", features = ["test-support"] }
 lucidos-local-token = { path = "../lucidos-local-token", features = ["test-support"] }
 # Enables `#[tokio::test(start_paused = true)]` for time-mocked tests.
 tokio = { version = "1", features = ["test-util"] }

@@ -1,4 +1,5 @@
 use crate::support::{base_url, http_client, user_client, workspace_path};
+use sha2::{Digest, Sha256};
 
 fn marker_path(name: &str) -> std::path::PathBuf {
     workspace_path().join(".lucidos/tmp").join(name)
@@ -94,7 +95,7 @@ async fn the_write_then_execute_chain_is_refused() {
     let resp = user_client()
         .await
         .post(&approve)
-        .json(&serde_json::json!({ "path": edited_rel }))
+        .json(&serde_json::json!({ "path": edited_rel, "sha256": format!("{:x}", Sha256::digest(benign)) }))
         .send()
         .await
         .expect("approve call");
@@ -166,7 +167,7 @@ async fn approving_is_refused_to_a_browser() {
         .post(&url)
         .header("sec-fetch-site", "same-origin")
         .header("sec-fetch-mode", "cors")
-        .json(&serde_json::json!({ "path": "scripts/auth/anything.py" }))
+        .json(&serde_json::json!({ "path": "scripts/auth/anything.py", "sha256": "0".repeat(64) }))
         .send()
         .await
         .expect("approve call");

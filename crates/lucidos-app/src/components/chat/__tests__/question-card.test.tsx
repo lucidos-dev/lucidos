@@ -21,6 +21,65 @@ import {
 import { PLACEHOLDER_ANSWERING } from '../prompt-input-helpers';
 import { ANSWER_CANCEL_TOOLTIP } from '../PromptInput';
 import { vnodeToText } from './vnodeToText';
+import { ChatExchange } from '../ChatExchange';
+import { makeThreadState } from '../../../store/actions/threads-test-helpers';
+import { threadMap } from '../../../store/store';
+import type { StoredEvent } from '../../../store/thread-events';
+
+describe('question batch position', () => {
+  const batch = { index: 1, headers: ['Scope', 'Profile', 'Timing'] };
+  const props = { threadId: 'batch-thread', toolUseId: 'question', question: 'Which profile?', options: [] };
+
+  it('renders the wire position and chip states above a live question', () => {
+    const event = {
+      type: 'UserQuestionAsked', tool_use_id: props.toolUseId, cc_session_id: '',
+      question: props.question, options: props.options, batch,
+      created: '2026-01-01T00:00:00Z',
+    } as StoredEvent;
+    const host = document.createElement('div');
+    threadMap.value = new Map([[props.threadId, makeThreadState(props.threadId, { meta: { status: 'waiting_for_user_answer' } })]]);
+    try {
+      act(() => render(<ChatExchange
+        exchange={{ userEvent: event, userSeq: 1, steps: [] }}
+        revision={0}
+        streamingBuffer=""
+        isLast
+        threadId={props.threadId}
+        threadIsCC
+        threadIdle
+        threadAwaitingAnswer
+        threadCanceling={false}
+      />, host));
+      const strip = host.querySelector('.question-batch');
+      expect(strip?.textContent).toContain('Question 2 of 3');
+      expect(strip?.querySelector('.label-success')?.textContent).toContain('✓ Scope');
+      expect(strip?.querySelector('.label[aria-current="step"]')?.textContent).toBe('Profile');
+      expect(strip?.querySelector('.label-neutral')?.textContent).toBe('Timing');
+      expect(strip?.nextElementSibling?.textContent?.trim()).toBe(props.question);
+    } finally {
+      act(() => render(null, host));
+      threadMap.value = new Map();
+    }
+  });
+
+  it('keeps the position on answered and terminated cards', () => {
+    const host = document.createElement('div');
+    for (const state of [{ resolved: { kind: 'FreeText', text: 'Default' } as const }, { terminated: true }]) {
+      render(<QuestionBody {...props} {...state} batch={batch} />, host);
+      expect(host.querySelector('.question-batch')?.textContent).toContain('Question 2 of 3');
+    }
+    render(null, host);
+  });
+
+  it('uses the ordinal for a missing chip header, but never guesses a batch from a tool id', () => {
+    const host = document.createElement('div');
+    render(<QuestionBody {...props} batch={{ index: 1, headers: ['Scope', null, 'Timing'] }} />, host);
+    expect(host.querySelector('.label[aria-current="step"]')?.textContent).toBe('Question 2');
+    render(<QuestionBody {...props} toolUseId="question#q1" />, host);
+    expect(host.querySelector('.question-batch')).toBeNull();
+    render(null, host);
+  });
+});
 
 describe('OptionIndicator', () => {
   it('renders a radio-style indicator for single-select (multiSelect=false)', () => {

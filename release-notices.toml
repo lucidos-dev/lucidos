@@ -428,3 +428,22 @@ looks for affected scripts and knowhow and switches them to supported commands
 such as `lucidos preferences set`. It also checks recipes and triggers that
 depend on earlier sandbox behavior.
 """
+
+[[item]]
+id = "credentials-through-the-proxy"
+since = "0.65.3"
+title = "Credentials now go through the proxy"
+summary = "Check for scripts and apps that still read raw credentials."
+only_when = "has-ungranted-raw-credential-use"
+checks = ["cross-cutting: credentials"]
+body = """
+Scripts and apps now reach credentials through the engine proxy. It adds the \
+credential to each call without giving the code its plain value.
+
+Your workspace still has code that reads a credential raw. Those calls now \
+stop in general scripts and chat commands.
+
+**Check my workspace** lists these uses and proposes moving HTTP calls to the \
+proxy and mailbox operations to the engine broker. Browser libraries retain \
+separate app token approval cards. The audit changes nothing.
+"""

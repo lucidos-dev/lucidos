@@ -44,9 +44,11 @@ tool unreachable.
   resolved private data directory. Unset for headless, disposable and source
   gateways.
 - `LUCIDOS_AGENT_SANDBOXED`: Lucidos sets `1` on sandboxed children. A nested engine whose native probe cannot nest uses its existing inherited-sandbox mode when this marker is present. Disposable package launchers preserve a supplied `1` through environment clearing; they never invent it or pass through other values. See `system-knowhow/agent-sandbox.md`.
-- `LUCIDOS_CLI_CONNECT_WAIT_SECS`: CLI engine connection retry window in whole
-  seconds (default 30; `0` disables). Invalid values use the default.
-  See `system-knowhow/lucidos-cli.md` for retry safety and response deadlines.
+- `LUCIDOS_CLI_CONNECT_WAIT_SECS`: override both CLI engine retry windows in
+  whole seconds (`0` disables). Unset or invalid values use 30 seconds for
+  refused or unreachable connections and 10 minutes for explicit boot rejections.
+  See `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` for retry
+  safety and response deadlines.
 - `LUCIDOS_SYSTEM_KNOWHOW_DIR` / `LUCIDOS_SYSTEM_WIDGETS_DIR`: the shipped
   `system-knowhow/` and `system-widgets/` (the *built-in widgets*, ADR 0415).
   Both shipped launchers set them to the staged copies, and e2e points them at
@@ -55,6 +57,9 @@ tool unreachable.
   serves both, `core::shipped_dir::resolve_shipped_dir`.
 - `DATABASE_URL` — Postgres connection string for the engine, set by the gateway. The engine caches it, then removes it from its own env at boot, so no subprocess inherits it (ADR 0481). A user variable named `DATABASE_URL` still reaches subprocesses: it is the user's own project setting.
   - A packaged gateway hands the engine a socket URL naming a private `passfile`. The host is the *cluster socket directory* (ADR 0452).
+- `LUCIDOS_ENGINE_RESTART_SPAN`: per-launch restart timestamps from the gateway. The engine adds them to `EngineBootCompleted` when present.
+- `LUCIDOS_RELOAD_RESTART_SPANS`: workspace-keyed restart timestamps carried across a gateway re-exec. The gateway forwards only the matching workspace's span.
+- `LUCIDOS_GATEWAY_RELOAD_METADATA` carries drain PIDs, signal times and the observed gateway build ID and mtime across a gateway re-exec. The successor resumes scoped reaping and seeds the build check only if the ID and mtime match. The gateway removes this variable from engine launches.
 - `LUCIDOS_MANAGED_DATABASE`: gateway-only provenance for a database provisioned by the bundled password-only backend. The gateway sets `1` only for embedded provisioning and removes inherited values otherwise. The engine pins it with `DATABASE_URL` before user overlays and scrubs it before children spawn. Stored user variables cannot set it. An unmarked Unix database refuses sandboxed spawns; TCP databases and explicit owner sandbox opt-out retain their behavior (ADR 0720).
   - Boot preserves the launcher's marker across dotenv loading; a workspace or parent `.env` cannot grant provenance.
 - `LUCIDOS_WORKSPACE_ORIGIN`: the gateway's registered origin, passed to each
@@ -86,11 +91,11 @@ tool unreachable.
 
   Packaged builds can refresh `authorized_user` ADC without a gcloud binary.
   Other ADC types use the dev-only subprocess fallback.
-  See `crates/lucidos-core/src/llm/vertex/adc.rs`.
+  See `crates/lucidos-llm/src/llm/vertex_adc.rs`.
   - Region resolution order: the `vertex_region` preference, then a
     non-empty `VERTEX_REGION`, then `europe-west1`. The default lives in the
     catalog spec `prefs::VERTEX_REGION`
-    (`crates/lucidos-core/src/core/preference_catalog.rs`), and the frontend
+    (`crates/lucidos-store/src/core/preference_catalog.rs`), and the frontend
     reads it from the generated
     `packages/lucidos-sdk/src/generated/preference-catalog.ts`. So the
     Settings dropdown beats the env var. An exported value counts only if the
@@ -101,13 +106,13 @@ tool unreachable.
   Resolution tries the stored credential, the environment key, then the Codex
   CLI's `apikey` login in `${CODEX_HOME:-~/.codex}/auth.json`.
   OAuth logins are ignored. The engine reads the detected key at provider-build
-  time and never persists it. See `crates/lucidos-core/src/llm/openai/codex_detect.rs`.
+  time and never persists it. See `crates/lucidos-llm/src/llm/openai_cli_auth.rs`.
   Codex review sub-threads separately require this key in the engine environment:
   the isolated review profile does not reuse the owner's shared Codex sign-in.
 - `ANTHROPIC_API_KEY` supplies the direct `anthropic` provider when no stored
   credential exists. The engine sends it via `x-api-key` and ignores Claude Code logins.
   `resolve_anthropic_auth` serves the provider, Anthropic web search and the
-  built-in app proxy. See `crates/lucidos-core/src/llm/provider_credentials.rs`.
+  built-in app proxy. See `crates/lucidos-llm/src/llm/provider_credentials.rs`.
 - `LUCIDOS_OPENROUTER_API_KEY` — fallback for the `openrouter` provider (e.g. GLM 5.2 `z-ai/glm-5.2`) when no `openrouter` credential is set
 - `LUCIDOS_XAI_API_KEY`: fallback for the `xai` provider (the Grok family, e.g. `grok-4.6`) when no `xai` credential is set. xAI's API is OpenAI chat-completions compatible at `https://api.x.ai/v1`. The engine serves it with the same `OpenAiProvider` as OpenRouter and local, only the base URL differs. Ids are bare here; the same models via OpenRouter carry an `x-ai/` prefix and use the OpenRouter key instead
 - `LUCIDOS_OPENCODE_FREE`: turns on the keyless `opencode-free` provider, OpenCode's free tier on the Zen relay at `https://opencode.ai/zen/v1`. Truthy values are `1`, `true`, `yes`, `on`. Below the `opencode_free_enabled` preference (Settings → Providers), which wins when set. There is no key and no credential: the relay serves the free models anonymously and rejects a bearer it does not recognise, so the engine sends no `Authorization` header. Off by default, because a request carries the user's prompt to a third party and several free models may train on it.
@@ -165,8 +170,8 @@ tool unreachable.
 - `LUCIDOS_ORT_MIRROR_URL`: build-time only, read by the vendored `ort-sys` build script (`crates/vendor/ort-sys/build.rs`, ADR 0595). It replaces the base URL the ONNX Runtime archive is fetched from before `parcel.pyke.io`. The path after the base is the upstream path after `msort-binary/`. A download must still match the `dist.txt` SHA-256, so a wrong mirror falls through to upstream.
   - Unset in normal use. `ORT_LIB_LOCATION` skips the download entirely.
 - `LUCIDOS_CC_ADDITIONAL_DIRECTORIES`: set BY the engine on every Claude Code session, and read by `lucidos cc-agent-guard`. It holds the session's `--add-dir` list as a JSON array of strings. Claude Code loads agent definitions from those directories, and the hook payload does not name them. With no grants the engine removes it, so an inherited value cannot leak in. Never set it by hand. See `crates/lucidos-agent-claude-code/src/claude_code.rs` and `crates/lucidos-cli/src/cc_agent_definitions.rs`.
-- `LUCIDOS_CACHE_PROBE`: **temporary diagnostic**, off unless set to `1`/`true`/`yes`/`on`. Logs one `[CacheProbe] req` line per Claude request and one `[CacheProbe] resp` line per response, on both the Vertex and direct-Anthropic paths. The request line hashes each prompt-cache prefix segment (tools, system, messages) on its serialized JSON bytes, and censuses every `cache_control` marker. Joined on `thread`/`turn`/`round`, the pair says whether a zero-read call sent different bytes than the call before it. Read once at first use, so it cannot be flipped under a running engine. Registered in `docs/temporary-measures.md`; see `crates/lucidos-core/src/llm/cache_probe.rs`.
-- **Git clone credentials read NO environment variable.** One helper (`crates/lucidos-core/src/core/git_auth.rs`) authenticates every engine clone: the marketplace scan, the plugin install fetch, and both `git_clone` routes. An HTTPS secret comes from the **credential store** alone, matched on the credential's own Base URL. `GITHUB_TOKEN`, `GH_TOKEN`, `GIT_TOKEN` and the `GH_HOST` allowlist are gone: the environment store shows its values in plain text in Settings. An SSH URL still presents an ssh-agent key, and `git credential` is still consulted, since neither carries a secret through Lucidos. Setup: `system-knowhow/plugins/authoring-a-marketplace.md` § Private and internal repos.
+- `LUCIDOS_CACHE_PROBE`: **temporary diagnostic**, off unless set to `1`/`true`/`yes`/`on`. Logs one `[CacheProbe] req` line per Claude request and one `[CacheProbe] resp` line per response, on both the Vertex and direct-Anthropic paths. The request line hashes each prompt-cache prefix segment (tools, system, messages) on its serialized JSON bytes, and censuses every `cache_control` marker. Joined on `thread`/`turn`/`round`, the pair says whether a zero-read call sent different bytes than the call before it. Read once at first use, so it cannot be flipped under a running engine. Registered in `docs/temporary-measures.md`; see `crates/lucidos-llm/src/llm/cache_probe.rs`.
+- **Git clone credentials read NO environment variable.** One helper (`crates/lucidos-content/src/core/git_auth.rs`) authenticates every engine clone: the marketplace scan, the plugin install fetch, and both `git_clone` routes. An HTTPS secret comes from the **credential store** alone, matched on the credential's own Base URL. `GITHUB_TOKEN`, `GH_TOKEN`, `GIT_TOKEN` and the `GH_HOST` allowlist are gone: the environment store shows its values in plain text in Settings. An SSH URL still presents an ssh-agent key, and `git credential` is still consulted, since neither carries a secret through Lucidos. Setup: `system-knowhow/plugins/authoring-a-marketplace.md` § Private and internal repos.
 - **Network bind.** Every engine binds loopback, whatever the environment or `network.toml` says (ADR 0826). Only the gateway's bind is configurable. It defaults to loopback-only, and a malformed value fails safe to loopback, never to all.
   - `LUCIDOS_BIND_LOOPBACK` (engine only) no longer moves the bind. The gateway sets it as the *behind-gateway* signal, which picks the API base URL handed to subprocesses and skips the `lucidos.toml` port pin. `LUCIDOS_BIND_ADDR` and `LUCIDOS_BIND_ALL` are read by nothing, and stay reserved names in the environment store.
   - Gateway resolution precedence, highest first: `LUCIDOS_GATEWAY_BIND_ADDR` (a literal IP, e.g. a Tailscale `100.x` address) → `LUCIDOS_GATEWAY_BIND_ALL` (`1` = all interfaces, `[::]` dual-stack) → the machine-global `network.toml` → loopback. The resolver lives in `crates/lucidos-gateway/src/net_config.rs`.

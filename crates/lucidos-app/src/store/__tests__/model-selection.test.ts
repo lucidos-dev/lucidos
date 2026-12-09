@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import reasoning from '../../../../lucidos-core/src/llm/reasoning.rs?raw';
+import reasoning from '../../../../lucidos-events/src/llm/reasoning.rs?raw';
 import providerKind from '../../../../lucidos-capabilities/src/provider.rs?raw';
 import { PROVIDERS } from '../modelProviders';
 import { handlerBody, stripComments } from './sourceScan';

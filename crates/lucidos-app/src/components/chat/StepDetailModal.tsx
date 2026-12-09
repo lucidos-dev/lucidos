@@ -154,6 +154,11 @@ const STEP_DETAIL_NOTE: Partial<Record<StepOutcome, string>> = {
   blocked: 'Waiting for your decision on the permission card. The tool has not run, so there is nothing to report yet.',
 };
 
+const TOOL_OUTCOME_NOTE: Partial<Record<StepOutcome, string>> = {
+  empty: 'The lookup completed without returning data.',
+  partial: 'The tool did not finish cleanly or returned incomplete data.',
+};
+
 function StepDetailIcon({ outcome }: { outcome: StepOutcome }) {
   return (
     <span
@@ -170,6 +175,7 @@ export function StepDetailModal() {
   const step = stepDetailModal.value;
   const paneCentre = usePaneCentre('conversation');
   if (!step) return null;
+  const note = STEP_DETAIL_NOTE[step.outcome] ?? (step.detail ? undefined : TOOL_OUTCOME_NOTE[step.outcome]);
 
   return (
     <Overlay
@@ -200,9 +206,7 @@ export function StepDetailModal() {
         />
         {step.detail && <div class="step-detail-detail">{highlightEllipsis(step.detail)}</div>}
         {step.recall && <StepRecallList recall={step.recall} />}
-        {STEP_DETAIL_NOTE[step.outcome] && (
-          <div class="step-detail-note">{STEP_DETAIL_NOTE[step.outcome]}</div>
-        )}
+        {note && <div class="step-detail-note">{note}</div>}
         {step.thinkingText && (
           <>
             <div class="step-detail-section-label">Reasoning</div>

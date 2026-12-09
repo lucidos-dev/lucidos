@@ -4,11 +4,13 @@ use crate::gateway_protocol::{GatewayRedemption, GATEWAY_PROTOCOL};
 use crate::pairing::{Minter, OwnerGate};
 use crate::registry::Workspace;
 use crate::return_access::ReturnRoute;
+use axum::http::StatusCode;
 use lucidos_gateway_stamp::remote_start::{
     RemotePairing, RemoteStart, RemoteStartSetting, HEADER_REMOTE_START,
 };
 use lucidos_gateway_stamp::workspace_operation::{
-    receive_route, ReadRequest, RoutingRequest, RECEIVE_ROUTE, RECEIVE_START_ROUTE,
+    receive_route, ActRequest, ReadRequest, RoutingRequest, RECEIVE_ACT_ROUTE, RECEIVE_ROUTE,
+    RECEIVE_START_ROUTE,
 };
 use lucidos_gateway_stamp::StampKey;
 use std::sync::{Arc, Mutex};
@@ -216,6 +218,14 @@ fn engine_serving(
     state: &GatewayState,
     routes: &[&'static str],
 ) -> (Seen, Starts, tempfile::TempDir) {
+    engine_serving_as(state, routes, Default::default())
+}
+
+fn engine_serving_as(
+    state: &GatewayState,
+    routes: &[&'static str],
+    cleanup: crate::registry::WorkspaceCleanup,
+) -> (Seen, Starts, tempfile::TempDir) {
     let dir = test_engine::scratch();
     state.register_for_test(Workspace {
         id: "target".into(),
@@ -223,7 +233,7 @@ fn engine_serving(
         dir: dir.path().join("target").to_string_lossy().into_owned(),
         port: test_engine::TEST_PORT,
         database_url: None,
-        cleanup: Default::default(),
+        cleanup,
         autostart: false,
     });
     state.set_stamp_key_for_test("target", StampKey::generate().unwrap());
@@ -298,7 +308,7 @@ async fn a_peer_spawn_obeys_the_receiving_pairing_setting_and_reads_never_do() {
     assert!(denied.status().is_client_error(), "{}", denied.status());
     let denied = body_text(denied).await;
     assert!(
-        denied.contains("Settings → Access → Pair a gateway"),
+        denied.contains("Settings → Access → Paired gateways"),
         "{denied}"
     );
     assert!(seen.lock().unwrap().is_empty());
@@ -822,4 +832,92 @@ async fn targets_report_each_side_s_workspace_client_contract() {
         "{body}"
     );
     assert!(!body.to_string().contains("credential"), "{body}");
+}
+
+fn discard_act() -> WorkspaceOperation {
+    WorkspaceOperation::Act {
+        request: ActRequest::ChangeDiscard {
+            change_id: "00000000-0000-4000-8000-000000000005".into(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn an_act_reaches_only_a_machine_made_workspace_its_caller_created() {
+    use crate::registry::{CreatedBy, WorkspaceCleanup, WorkspaceOrigin};
+    let creator = |workspace: &str| {
+        Some(CreatedBy {
+            workspace_id: workspace.into(),
+            thread_id: "00000000-0000-0000-0000-000000000001".into(),
+        })
+    };
+    let made = |origin, created_by| WorkspaceCleanup {
+        origin,
+        ephemeral: origin == WorkspaceOrigin::Agent,
+        created_by,
+        ..Default::default()
+    };
+    for (case, cleanup, admitted) in [
+        (
+            "created by the caller",
+            made(WorkspaceOrigin::Agent, creator("source")),
+            true,
+        ),
+        (
+            "user-made",
+            made(WorkspaceOrigin::User, creator("source")),
+            false,
+        ),
+        (
+            "unknown origin",
+            made(WorkspaceOrigin::Unknown, creator("source")),
+            false,
+        ),
+        ("no created_by", made(WorkspaceOrigin::Agent, None), false),
+        (
+            "a foreign creator",
+            made(WorkspaceOrigin::Agent, creator("another")),
+            false,
+        ),
+    ] {
+        let (state, _dir) = isolated();
+        let key = source(&state);
+        let (seen, _, _engine) = engine_serving_as(&state, &[RECEIVE_ACT_ROUTE], cleanup);
+        let response = call(
+            &state,
+            &sign(&key, None, Some("target"), discard_act()),
+            true,
+        )
+        .await;
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status.is_success(), admitted, "{case}: {status} {body}");
+        assert_eq!(seen.lock().unwrap().len(), usize::from(admitted), "{case}");
+        if !admitted {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{case}");
+            assert!(body.contains("ask-permission"), "{case}: {body}");
+            let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                reply["reason"],
+                lucidos_gateway_stamp::workspace_operation::NOT_OWNING_AGENT,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_act_never_rides_a_pairing() {
+    let (state, _dir) = isolated();
+    let key = source(&state);
+    let response = call(
+        &state,
+        &sign(&key, None, Some("target@cloud"), discard_act()),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(body_text(response)
+        .await
+        .contains("A pairing never carries an act"));
 }

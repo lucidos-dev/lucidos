@@ -23,7 +23,7 @@ describe('Mobile Access reachability', () => {
   });
 
   it('gates the native-only CONTROLS inside the page instead', () => {
-    expect(page).toContain('const showMachineHalf = isTauri() && enginePackaged.value;');
+    expect(page).toContain('const showMachineHalf = local && isTauri() && enginePackaged.value;');
     expect(page).toContain('if (showMachineHalf) return tailscaleActionRow();');
   });
 
@@ -44,9 +44,9 @@ describe('Mobile Access reachability', () => {
     expect(page).toContain('return settled(null);');
   });
 
-  it('scopes every printed URL to this workspace', () => {
+  it('scopes local URLs to this workspace without appending its route on other gateways', () => {
     expect(page).toContain('workspaceUrlAt(lan, SCOPE_PATH)');
-    expect(page).toContain('workspaceUrlAt(external, SCOPE_PATH)');
+    expect(page).toContain('local ? workspaceUrlAt(external, SCOPE_PATH) : external');
     expect(page).toContain('scope: SCOPE_PATH');
   });
 
@@ -56,10 +56,10 @@ describe('Mobile Access reachability', () => {
     expect(page.match(/<LoadableError noun="this machine's Tailscale state"/g) ?? []).toHaveLength(2);
   });
 
-  it('skips only the BRIDGE fetch off the desktop app, never the HTTP one', () => {
+  it('skips the bridge fetch off the local desktop app, never the gateway HTTP reads', () => {
     const guard = page.indexOf('if (!showMachineHalf) return');
-    const httpFetch = page.indexOf('getGatewayNetworkConfig()');
-    const tailnetFetch = page.indexOf('getGatewayTailnetStatus()');
+    const httpFetch = page.indexOf('getGatewayNetworkConfig(gateway)');
+    const tailnetFetch = page.indexOf('getGatewayTailnetStatus(gateway)');
     const bridgeFetch = page.indexOf('getConnectInfo()');
     expect(httpFetch).toBeGreaterThan(-1);
     expect(tailnetFetch).toBeGreaterThan(-1);
@@ -69,7 +69,7 @@ describe('Mobile Access reachability', () => {
     expect(page).not.toContain('Mobile access is only available in the desktop app.');
   });
 
-  it('renders BOTH concerns regardless of platform', () => {
+  it('renders both local concerns regardless of platform', () => {
     expect(page).toContain('1. The machine running Lucidos');
     expect(page).toContain('2. This device');
     expect(page).toContain('<DeviceTailscaleRow state={device} />');
@@ -103,7 +103,7 @@ describe('Mobile Access reachability', () => {
   });
 
   it('puts pending pairing requests before the code and address sections', () => {
-    expect(page).toMatch(/return \(\s*<>\s*<PairingRequestsSection available=\{gatewayIsOurOrigin\} \/>\s*<PairDeviceSection/);
+    expect(page).toMatch(/\{local && \(\s*<>\s*<PairingRequestsSection available=\{gatewayIsOurOrigin\} \/>\s*<PairDeviceSection/);
   });
 
   it('never calls the reading device a phone', () => {

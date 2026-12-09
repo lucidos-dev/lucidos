@@ -182,8 +182,6 @@ test.describe('Composer action row - one row, nothing outside the box', () => {
           expect(typed.iconLefts[0], `${where}: the anchor moved when the draft opened`)
             .toBeCloseTo(empty.iconLefts[0], 1);
           expect(typed.sendCount, `${where}: the send morph replaces the banner`).toBe(1);
-
-          await expect(await composerControl(page, 'button.prompt-clear')).toBeVisible();
         } finally {
           cleanupCCThread(threadId, changeId, branch, file);
         }

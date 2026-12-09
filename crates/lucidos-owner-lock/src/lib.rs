@@ -4,20 +4,20 @@ use std::path::Path;
 
 #[derive(Debug)]
 pub struct OwnerLock {
-    _file: File,
+    file: File,
 }
 
 impl OwnerLock {
     pub fn acquire(path: &Path) -> std::io::Result<OwnerLock> {
         let file = open_lock_file(path)?;
         fs2::FileExt::lock_exclusive(&file)?;
-        Ok(OwnerLock { _file: file })
+        Ok(OwnerLock { file })
     }
 
     pub fn try_acquire(path: &Path) -> std::io::Result<Option<OwnerLock>> {
         let file = open_lock_file(path)?;
         match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => Ok(Some(OwnerLock { _file: file })),
+            Ok(()) => Ok(Some(OwnerLock { file })),
             Err(e) if is_contended(&e) => Ok(None),
             Err(e) => Err(e),
         }
@@ -25,7 +25,7 @@ impl OwnerLock {
 
     pub fn adopt(file: File) -> std::io::Result<Option<OwnerLock>> {
         match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => Ok(Some(OwnerLock { _file: file })),
+            Ok(()) => Ok(Some(OwnerLock { file })),
             Err(e) if is_contended(&e) => Ok(None),
             Err(e) => Err(e),
         }
@@ -44,10 +44,16 @@ impl OwnerLock {
     }
 }
 
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
 #[cfg(unix)]
 impl std::os::fd::AsRawFd for OwnerLock {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self._file.as_raw_fd()
+        self.file.as_raw_fd()
     }
 }
 
@@ -58,7 +64,10 @@ pub fn is_held(path: &Path) -> std::io::Result<bool> {
         Err(e) => return Err(e),
     };
     match fs2::FileExt::try_lock_shared(&file) {
-        Ok(()) => Ok(false),
+        Ok(()) => {
+            let _ = fs2::FileExt::unlock(&file);
+            Ok(false)
+        }
         Err(e) if is_contended(&e) => Ok(true),
         Err(e) => Err(e),
     }
@@ -82,19 +91,29 @@ fn read_pid(pid_path: &Path) -> Option<u32> {
 
 #[derive(Debug)]
 pub struct ConsumerLock {
-    _file: File,
+    file: File,
 }
 
 impl ConsumerLock {
     pub fn acquire(path: &Path) -> std::io::Result<ConsumerLock> {
         let file = open_lock_file(path)?;
         fs2::FileExt::lock_shared(&file)?;
-        Ok(ConsumerLock { _file: file })
+        Ok(ConsumerLock { file })
+    }
+}
+
+impl Drop for ConsumerLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
     }
 }
 
 pub mod engine {
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// Maximum time an engine may spend shutting down before it releases ownership.
+    pub const TEARDOWN_DEADLINE: Duration = Duration::from_secs(20);
 
     pub fn lock_path(workspace: &Path) -> PathBuf {
         workspace.join(".lucidos/engine.lock")
@@ -102,6 +121,11 @@ pub mod engine {
 
     pub fn pid_path(workspace: &Path) -> PathBuf {
         workspace.join(".lucidos/engine.pid")
+    }
+
+    /// Where a stopping engine records its shutdown steps for its successor's boot report.
+    pub fn teardown_report_path(workspace: &Path) -> PathBuf {
+        workspace.join(".lucidos/engine.teardown.json")
     }
 
     pub fn successor_lock_path(workspace: &Path) -> PathBuf {
@@ -367,5 +391,24 @@ mod tests {
         names.sort();
         assert_eq!(names, ["x.lock", "x.pid"]);
         drop(lock);
+    }
+
+    #[test]
+    fn dropping_a_lock_releases_it_even_with_a_duplicated_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner_path = tmp.path().join("owner.lock");
+        let owner = OwnerLock::acquire(&owner_path).unwrap();
+        let inherited_owner = owner.file.try_clone().unwrap();
+        drop(owner);
+        assert!(!is_held(&owner_path).unwrap());
+        assert!(OwnerLock::try_acquire(&owner_path).unwrap().is_some());
+        drop(inherited_owner);
+
+        let consumer_path = tmp.path().join("consumer.lock");
+        let consumer = ConsumerLock::acquire(&consumer_path).unwrap();
+        let inherited_consumer = consumer.file.try_clone().unwrap();
+        drop(consumer);
+        assert!(OwnerLock::try_acquire(&consumer_path).unwrap().is_some());
+        drop(inherited_consumer);
     }
 }

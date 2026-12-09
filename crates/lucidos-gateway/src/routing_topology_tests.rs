@@ -3,12 +3,13 @@ use serde_json::{json, Value};
 use snapshot_roundtrip_tests::fixture_client_builder;
 use std::os::unix::fs::PermissionsExt;
 
-fn fixture_workspace_dir(stem: &str, suffix: &str) -> String {
-    if suffix == "c" {
-        format!("workspaces/{stem}.{suffix}")
+fn fixture_workspace_dir(lucidos_home: &Path, stem: &str, suffix: &str) -> PathBuf {
+    let name = if suffix == "c" {
+        format!("{stem}.{suffix}")
     } else {
-        format!("workspaces/{stem}-{suffix}")
-    }
+        format!("{stem}-{suffix}")
+    };
+    lucidos_home::workspaces_dir_in(lucidos_home).join(name)
 }
 
 const TEST: &str = "server::routing_topology_tests::isolated_directional_gateway_routing";
@@ -79,7 +80,7 @@ async fn isolated_directional_gateway_routing() -> Result<(), BoxError> {
     let result = tokio::time::timeout(Duration::from_secs(600), command.status()).await;
     for suffix in ["a", "b", "c"] {
         let id = format!("{stem}-{suffix}");
-        let workspace = app_data.join(fixture_workspace_dir(&stem, suffix));
+        let workspace = fixture_workspace_dir(&root, &stem, suffix);
         stack::reclaim_stale_engine(&workspace);
         let deadline = Instant::now() + Duration::from_secs(30);
         while stack::live_engine_pid(&workspace).is_some() && Instant::now() < deadline {
@@ -346,7 +347,10 @@ async fn node(
         format!("Routing {suffix}"),
         reserved.local_addr()?.port(),
     );
-    workspace.dir = fixture_workspace_dir(stem, suffix);
+    workspace.dir = fixture_workspace_dir(&home.join(".lucidos"), stem, suffix)
+        .to_str()
+        .ok_or("fixture workspace path is not UTF-8")?
+        .to_owned();
     state
         .inner
         .registry

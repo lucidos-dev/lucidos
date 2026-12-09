@@ -65,6 +65,8 @@ pub fn server_config() -> Arc<rustls::ServerConfig> {
         .clone()
 }
 
+pub use axum;
+
 pub struct StandIn {
     pub addr: SocketAddr,
     handle: axum_server::Handle,
@@ -98,4 +100,19 @@ pub fn serve_https(router: axum::Router) -> StandIn {
     let listener =
         std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a loopback port");
     serve_https_on(listener, router)
+}
+
+pub fn serve_http(router: axum::Router) -> StandIn {
+    let listener =
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a loopback port");
+    listener
+        .set_nonblocking(true)
+        .expect("a non-blocking listener");
+    let addr = listener.local_addr().expect("a bound listener");
+    let handle = axum_server::Handle::new();
+    let serving = axum_server::from_tcp(listener).handle(handle.clone());
+    tokio::spawn(async move {
+        let _ = serving.serve(router.into_make_service()).await;
+    });
+    StandIn { addr, handle }
 }

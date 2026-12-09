@@ -63,7 +63,8 @@ its timeout is killed.
   final record, with `exit_code` and `status`. A `wait` that runs out of time
   never stops the task. `--max-secs` returns sooner, and the cap is 230.
 - **A child's report ends a `wait` early.** The answer then carries the report
-  under `child_reports`, and its `message` says to read it and wait again. See
+  under `child_reports`, and its `message` says to read it and wait again.
+  The CLI acknowledges the report after printing it, as in
   [`lucidos threads child-reports`](subcommands-3.md#lucidos-threads-child-reports).
 - The re-open message carries each output stream's last 4000 bytes. `output
   <task_id>` prints more: what arrived since your last read while the task

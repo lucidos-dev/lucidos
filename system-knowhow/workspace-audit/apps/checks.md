@@ -111,7 +111,7 @@ Per `system-knowhow/building-an-app/when-an-app-is-the-right-answer.md` § Widge
 - **A widget's origin.** A manifest with `"kind": "widget"` must carry exactly one owner. That is an `origin_thread_id` naming a thread in this workspace (`lucidos threads list`, or `thread_summaries`), or an `origin_plugin_id` naming an installed plugin (`system-knowhow/plugins/shipping-widgets.md` § Shipping widgets). A `reusable` thread widget is exempt from the thread check, since no thread owns it, but still needs the field.
   - **broken**: no owner, or an `origin_thread_id` that is not a uuid. No thread owns the widget, so no Delete (a thread) will ever remove it.
   - **broken**: both `origin_thread_id` and `origin_plugin_id`. Lucidos refuses to read the folder, so the widget is gone from every thread and dashboard. Keep the one that owns it.
-  - **broken**: an `origin_plugin_id` widget that is not `reusable`, or names a plugin that is not installed. No uninstall will remove it. Suggest reinstalling the plugin or removing the folder.
+  - **broken**: an `origin_plugin_id` widget that is not `reusable`, or names a plugin that is not installed. No uninstall will remove it. Suggest reinstalling the plugin or removing the folder. Verify the install record: a staged confirmation is not an install.
   - **stale**: it names a thread that no longer exists, and the widget is not `reusable`. Nothing shows it or removes it. Suggest making it reusable or removing the folder.
   - **broken**: `kind` holds a value other than `app` or `widget`. The folder lists as an app, which is not what the author meant.
 - **A widget drawn for its content height.** A widget draws into a *widget box* in its thread card and on a dashboard ("The widget box"). Read its HTML, CSS and JS.

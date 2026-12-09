@@ -15,7 +15,7 @@ import { getCollapsedVisibleEvents, headClampApplies, isMeaningfulText } from '.
 import { markdownEngine, renderMarkdown, renderMarkdownInline } from '../../utils/renderMarkdown';
 import { QUESTION_SUPERSEDED_NOTE, typedAnswerText } from '../../components/chat/QuestionCard';
 import {
-  engineAnswerNote, engineResolutionNote, renderCommandQuestion, renderMcpQuestion, renderQuestion,
+  engineAnswerNote, enginePermissionButtons, engineResolutionNote, renderCommandQuestion, renderMcpQuestion, renderQuestion,
 } from '../../components/chat/PermissionCard';
 import { stepRowText, waitDetail } from '../../components/chat/chat-exchange-parts';
 import { agentExitReason } from '../../components/chat/agentExitCopy';
@@ -170,7 +170,10 @@ function engineQuestionPassages(
   const answer = findQuestionAnswer(exchange, ev.tool_use_id)?.answer;
   const typed = answer ? typedAnswerText(answer) : exchange.typedAnswer?.text;
   if (typed) add({ selector: `${card} .question-freetext-text` }, INITIATOR, read.markdown(typed));
-  const note = engineAnswerNote(answer);
+  const request = ev.permission_request;
+  const note = answer && request && engineAnswerNote(
+    answer, request, enginePermissionButtons(ev.options ?? [], request, () => {}),
+  );
   if (note) add({ selector: `${card} > .permission-resolution-note` }, INITIATOR, note);
 }
 

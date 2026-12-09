@@ -1,4 +1,4 @@
-use lucidos_core::core::snapshot::offline;
+use lucidos_engine::core::snapshot::offline;
 
 pub use offline::Arguments;
 

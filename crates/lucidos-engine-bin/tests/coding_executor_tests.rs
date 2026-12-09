@@ -1,5 +1,17 @@
-use lucidos_agents_api::engine::draft_submission::submit_saved_draft_for_test;
-use lucidos_agents_api::engine::thread_queue::ExecutableEntry;
+#[allow(dead_code)]
+#[path = "../src/wiring/agent_host.rs"]
+mod agent_host_wiring;
+#[allow(dead_code)]
+#[path = "../src/wiring/agent_loop.rs"]
+mod agent_loop_wiring;
+#[allow(dead_code)]
+#[path = "../src/wiring/agent_session.rs"]
+mod agent_session_wiring;
+#[allow(dead_code)]
+#[path = "../src/wiring/chat.rs"]
+mod chat_wiring;
+
+use lucidos_agent_loop::test_support::submit_saved_draft_for_test;
 use lucidos_engine::core;
 use lucidos_engine::core::draft_submission::{
     DraftSubmissionAuthority, DraftSubmissionReceipt, SavedDraftRow, SavedDraftSnapshot,
@@ -9,6 +21,7 @@ use lucidos_engine::engine::event_bus::{BusEvent, EventBus, PreparedDraftSubmiss
 use lucidos_engine::engine::thread_events::{
     ActorMode, EventChannel, EventMeta, MessageOrigin, ThreadEvent,
 };
+use lucidos_engine::engine::thread_queue::ExecutableEntry;
 use lucidos_engine::engine::thread_queue::ThreadQueueRequest;
 use lucidos_engine::llm;
 use lucidos_engine::runtime;
@@ -155,7 +168,7 @@ async fn new_coding_test_engine(
                 chatgpt_plan_access: None,
                 github_copilot_token_cache: None,
             },
-            Arc::new(lucidos_agents_api::engine::agent_recovery::EngineAgentHost),
+            Arc::new(agent_host_wiring::EngineAgentHost),
             Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default()),
             Arc::new(lucidos_runtime::LocalAgentBackend),
             vec![
@@ -164,11 +177,16 @@ async fn new_coding_test_engine(
                 Arc::new(lucidos_agent_pi::PiDriver::new()),
             ],
             None,
+            None,
         )
         .await
         .unwrap(),
     );
     engine.set_self_arc(&engine);
+    let _event_wait = lucidos_event_wait::EventWaitServiceImpl::register(&engine).await;
+    chat_wiring::register(&engine);
+    agent_session_wiring::register(&engine);
+    agent_loop_wiring::register(&engine);
     engine
 }
 

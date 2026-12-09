@@ -10,7 +10,7 @@ import ts from 'typescript';
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '../../../../..');
 
-const SYSTEM_EVENT_RS = 'crates/lucidos-core/src/engine/event_bus_system_event.rs';
+const SYSTEM_EVENT_RS = 'crates/lucidos-events/src/engine/event_bus_system_event.rs';
 const SSE_ROUTE_RS = 'crates/lucidos-core/src/core/event_subscription/frames.rs';
 
 const DISPATCHERS = [
@@ -24,6 +24,8 @@ const NO_UI_STATE: Record<string, string> = {
     'The lander updates the lane certificate for a disjoint catch-up. The UI reads the lane snapshot in ChangesUpdated.',
   EngineBuildCompleted:
     'a durable rebuild result for event queries; EngineBuildStateChanged drives the live build state',
+  EngineBootCompleted:
+    'a durable boot timing report for event queries; the shell holds no timing state',
   EngineVersionActivated:
     'a boot record emitted before serving SSE; clients read the current version from the version status endpoint',
   ServedFrontendCommitChanged:
@@ -48,6 +50,12 @@ const NO_UI_STATE: Record<string, string> = {
   SnapshotProgress:
     'capture/check jobs are currently exposed through CLI and agent status polling; '
     + 'the shell holds no snapshot progress state',
+  OwningAgentActed:
+    'an audit record written before an owning agent\'s act runs; the act\'s own events '
+    + 'move the shell, and the record holds no UI state',
+  OwningAgentSqlExecuted:
+    'an audit record of an owning agent\'s committed SQL; a direct write announces nothing '
+    + 'else, and the record holds no UI state',
   SnapshotRestoreRequested:
     'the external restore journal and gateway own admission; the shell reconnects after restore',
   SnapshotChecked:
@@ -100,6 +108,8 @@ const NO_UI_STATE: Record<string, string> = {
     + 'shows the injects column either, and the Files panel banner moves on '
     + '`HandshakeScriptApproved`',
   EmailSent: 'an audit record of a send. No surface lists sent mail',
+  EmailMailboxChanged:
+    'an audit record of brokered mailbox mutations. No surface holds mailbox contents or flags',
   EventHookRefused:
     'an audit record of a stopped event. The person sees the refusal as a toast, the '
     + 'not-ready strip or the scheduler notice; no surface lists refusals yet',

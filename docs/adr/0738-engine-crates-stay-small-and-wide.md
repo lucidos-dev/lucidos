@@ -1,12 +1,19 @@
 # 0738: Keep engine crates small and wide
 
-- **Status**: Accepted, amended 2026-11-20
+- **Status**: Accepted, amended 2026-11-20, 2026-12-07
 - **Date**: 2026-11-19
 
 **Amendment (2026-11-20).** The ceiling was shrink-only at first. That froze
 each oversized crate at its size when the ratchet landed. Ordinary feature
 work then hit the gate before any split was ready. The owner chose 10%
 headroom over a tiny extraction crate made only to fit the number.
+
+**Amendment (2026-12-07).** Splitting `lucidos-core` at tiers 0 to 2 creates
+new foundation crates that inherit its dependents without adding a rebuild
+edge. Such a new tier 0 to 2 `engine` crate is exempt from the 150,000 line
+radius cap under one strict rule. Every existing `main` dependent must be
+`lucidos-core` or already in `lucidos-core`'s `main` dependents. The 150,000
+line cap stays unchanged for tier 3 and above.
 
 ## Context
 

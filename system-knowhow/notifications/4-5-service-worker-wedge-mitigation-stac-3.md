@@ -35,7 +35,7 @@ The rules above are current. Code and docs cite these iterations by ordinal, so 
   - Skipping `showNotification` was tested and showed no notification at all, so do NOT retry it.
   - Unresolved upstream, and navigate-on-receipt would hijack the session. What is left: an Apple Feedback filing, or a non-hijacking "pending notification" affordance on resume.
   - Worker push and notification-click breadcrumbs and mark-read requests carry the originating push's `notification.data.restore_generation` as `x-lucidos-restore-generation` (`null` becomes `none`). The engine captures that generation before presence waits and includes it in ordinary and wake envelopes before fitting their size. A delayed notification never borrows a page's current generation. Legacy payloads and asset-failure logs have unknown provenance; their explicit `unknown` header fails generation admission, so those worker logs do not reach the engine.
-  - The `[Client/sw] push` and `[Client/deeplink] *` breadcrumbs stay. Plan: `docs/plans/2026-06-19-ios-pure-declarative-push-tap.md`.
+  - The `[Client/sw] push` and `[Client/deeplink] *` breadcrumbs stay.
 - **Eighteenth**: built iOS `navigate` as an absolute URL from the stored `scope_url`, since real devices ignored the relative query. Coverage: `declarative_navigate_uses_absolute_scope_url_for_ios` and `declarative_navigate_normalizes_scope_url_before_query_append` (engine `push_tests.rs`).
 - **Nineteenth**: restored packaged-desktop IPC. Tauri 2.11 checks every IPC request from a non-local URL as `Origin::Remote`, and the window loads the gateway (ADR 0028). Every command, banners included, was rejected.
   - The app declares an ACL manifest (`crates/lucidos-app/permissions/app-ipc.json`). `desktop::launch` registers a capability for the gateway origin, pinned to the resolved port, before it navigates.
@@ -77,12 +77,12 @@ the section numbers describe routing rules rather than a test-name convention.
 
 ### Engine and API
 
-- `crates/lucidos-engine/src/scheduler/push_tests.rs`: candidate selection,
+- `crates/lucidos-scheduler/src/scheduler/push_tests.rs`: candidate selection,
   pong outcomes, deadlines, multi-tab suppression and platform predicates.
 - `crates/lucidos-e2e/tests/api_support/notifications_presence_test.rs`:
   the HTTP notification and presence protocol.
-- `crates/lucidos-engine/src/scheduler/push_test_log.rs` and
-  `crates/lucidos-agents-api/src/api/notifications.rs`: the test-only push log.
+- `crates/lucidos-scheduler/src/scheduler/push_test_log.rs` and
+  `crates/lucidos-api/src/api/notifications.rs`: the test-only push log.
   `GET /api/v1/_test/push-log` requires the `e2e-test-hooks` Cargo feature.
   Production binaries omit this endpoint.
 

@@ -4,6 +4,7 @@ use crate::engine::thread_events::{
     ActorMode, EngineReason, EventChannel, EventMeta, MessageOrigin, ThreadDirection, ThreadEvent,
 };
 use crate::test_support::{setup_test_db, teardown_test_db};
+use uuid::Uuid;
 
 pub(crate) async fn open_turn(
     bus: &EventBus,

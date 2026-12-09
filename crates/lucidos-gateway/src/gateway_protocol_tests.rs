@@ -10,7 +10,7 @@ async fn return_routes_and_receipts_require_the_current_pairing() {
     let (state, _dir) = gateway();
     let store = state.paired_gateways();
     let secret = store
-        .mint_secret(None, Default::default(), Minter::PairedDevice)
+        .mint_secret(None, Default::default(), pairing::Minter::PairedDevice)
         .unwrap();
     let GatewayRedemption::Paired {
         pairing_id,

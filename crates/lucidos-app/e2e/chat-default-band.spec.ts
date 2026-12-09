@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import { assertHealthy, navigateToApp, newThread, pickComposeDestination } from './helpers';
-import estimates from '../../lucidos-core/src/llm/rung_estimates.json' with { type: 'json' };
+import estimates from '../../lucidos-events/src/llm/rung_estimates.json' with { type: 'json' };
 
 test.use({ serviceWorkers: 'block' });
 

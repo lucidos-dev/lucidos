@@ -1,6 +1,6 @@
 pub(crate) fn key(handle: &str) -> &'static str {
     let sources = [
-        include_str!("../../lucidos-core/src/core/preference_catalog.rs"),
+        include_str!("../../lucidos-store/src/core/preference_catalog.rs"),
         include_str!("../../lucidos-agent-claude-code/src/prefs.rs"),
         include_str!("../../lucidos-agent-codex/src/prefs.rs"),
         include_str!("../../lucidos-agent-pi/src/prefs.rs"),

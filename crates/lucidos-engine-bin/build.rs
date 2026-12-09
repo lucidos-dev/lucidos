@@ -148,11 +148,11 @@ mod tests {
     }
 
     #[test]
-    fn core_migrations_change_the_build_identity_without_git() {
+    fn store_migrations_change_the_build_identity_without_git() {
         let repo = tempfile::tempdir().unwrap();
         let migration = repo
             .path()
-            .join("crates/lucidos-core/migrations/001_example.sql");
+            .join("crates/lucidos-store/migrations/001_example.sql");
         std::fs::create_dir_all(migration.parent().unwrap()).unwrap();
         std::fs::write(&migration, "SELECT 1;").unwrap();
         let before = hash_sources(repo.path());
@@ -165,7 +165,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let asset = repo
             .path()
-            .join("crates/lucidos-agents-api/src/api/sdk_iframe.css");
+            .join("crates/lucidos-api/src/api/sdk_iframe.css");
         std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
         std::fs::write(&asset, "body {}").unwrap();
         let before = hash_sources(repo.path());

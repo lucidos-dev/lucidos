@@ -376,6 +376,24 @@ pub(crate) async fn mark_parent_callback_pending(
     Ok(())
 }
 
+/// INVARIANT: A `ChildThreadCompleted` on `thread_id` starts its wake turn and
+/// writes no other start event, so the turn's finish owes `thread_id`'s own
+/// parent a report. It keeps the wake decision: the card can land mid-turn,
+/// after this turn already decided.
+pub(crate) async fn mark_woken_parent_callback_pending(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    thread_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE thread_summaries SET parent_callback_pending = TRUE \
+         WHERE thread_id = $1 AND parent_thread_id IS NOT NULL AND successor_thread_id IS NULL",
+    )
+    .bind(thread_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn mark_stopped_child(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     child_id: Uuid,

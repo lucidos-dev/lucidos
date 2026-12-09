@@ -2,10 +2,10 @@
 //!
 //! Tier-7 leaf crate: only `lucidos-engine-bin` may depend on this crate.
 
-pub(crate) use lucidos_core::core;
-pub(crate) use lucidos_core::llm;
 pub(crate) use lucidos_core::log_legacy;
+pub(crate) use lucidos_engine::core;
 pub(crate) use lucidos_engine::engine;
+pub(crate) use lucidos_engine::llm;
 pub(crate) use lucidos_engine::runtime;
 
 pub mod billing;
@@ -16,6 +16,7 @@ pub(crate) mod codex_error;
 pub(crate) mod codex_parse;
 pub mod codex_side_question;
 pub mod driver;
+mod managed;
 pub mod models;
 pub mod prefs;
 pub mod prompt;

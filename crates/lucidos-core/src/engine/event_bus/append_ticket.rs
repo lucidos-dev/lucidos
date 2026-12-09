@@ -5,8 +5,9 @@ use tokio::sync::broadcast;
 
 use super::EmittedEvent;
 
+#[doc(hidden)]
 #[derive(Clone, Default)]
-pub(super) struct AppendTickets(Arc<Mutex<Register>>);
+pub struct AppendTickets(Arc<Mutex<Register>>);
 
 #[derive(Default)]
 struct Register {
@@ -26,7 +27,8 @@ impl AppendTickets {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn open(&self) -> AppendTicket {
+    #[doc(hidden)]
+    pub fn open(&self) -> AppendTicket {
         let rows = Arc::new(Mutex::new(TicketRows::default()));
         let mut register = self.register();
         let id = register.next_id;
@@ -45,7 +47,8 @@ impl AppendTickets {
 
     /// INVARIANT: Subscribe, and say what the new receiver owes, in one step. Sends
     /// take the same lock, so no frame falls between the two.
-    pub(super) fn subscribe(
+    #[doc(hidden)]
+    pub fn subscribe(
         &self,
         event_tx: &broadcast::Sender<EmittedEvent>,
     ) -> (broadcast::Receiver<EmittedEvent>, ReplayStart) {
@@ -76,7 +79,8 @@ fn lock_rows(rows: &Mutex<TicketRows>) -> MutexGuard<'_, TicketRows> {
     rows.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(super) struct AppendTicket {
+#[doc(hidden)]
+pub struct AppendTicket {
     tickets: AppendTickets,
     id: u64,
     rows: Arc<Mutex<TicketRows>>,
@@ -85,7 +89,8 @@ pub(super) struct AppendTicket {
 impl AppendTicket {
     /// INVARIANT: Record a sequence this append drew. Call it before the commit, so a
     /// committed row is always learned.
-    pub(super) fn learned(&self, seq: i64) {
+    #[doc(hidden)]
+    pub fn learned(&self, seq: i64) {
         let mut register = self.tickets.register();
         register.learned = Some(match register.learned {
             Some((lowest, highest)) => (lowest.min(seq), highest.max(seq)),
@@ -93,7 +98,8 @@ impl AppendTicket {
         });
     }
 
-    pub(super) fn send(&self, event_tx: &broadcast::Sender<EmittedEvent>, frame: EmittedEvent) {
+    #[doc(hidden)]
+    pub fn send(&self, event_tx: &broadcast::Sender<EmittedEvent>, frame: EmittedEvent) {
         let seq = frame.seq;
         let _register = self.tickets.register();
         let _ = event_tx.send(frame);
@@ -111,12 +117,16 @@ impl Drop for AppendTicket {
     }
 }
 
-pub(super) struct ReplayStart {
-    pub(super) floor: Option<i64>,
-    pub(super) in_flight: Vec<InFlightAppend>,
+#[doc(hidden)]
+pub struct ReplayStart {
+    #[doc(hidden)]
+    pub floor: Option<i64>,
+    #[doc(hidden)]
+    pub in_flight: Vec<InFlightAppend>,
 }
 
-pub(super) struct InFlightAppend {
+#[doc(hidden)]
+pub struct InFlightAppend {
     rows: Arc<Mutex<TicketRows>>,
     sent_before: usize,
 }

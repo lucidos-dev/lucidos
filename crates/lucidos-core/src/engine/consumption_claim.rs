@@ -55,10 +55,10 @@ where
     .await
 }
 
-const CONSUMED_PREDICATE: &str = "e.thread_id = candidate.thread_id AND ( \
-    (e.event_type = 'PromptInjected' AND e.payload->>'injected_message_id' = candidate.id::text) \
- OR (e.event_type = 'ChatTurnSettingsResolved' AND e.payload->>'request_event_id' = candidate.id::text) \
- OR (e.event_type IN ('UserQuestionAnswered', 'UserOnlyMessagePosted', 'CodingAgentCommandReceived') AND e.id = candidate.id))";
+pub use lucidos_store::engine::consumption_claim::{
+    is_permission_held, model_delivery_join, model_event_visible, CONSUMED_PREDICATE,
+    HELD_MESSAGE_SQL,
+};
 
 pub const HELD_MESSAGE_RECEIPT_TYPES: &[&str] = &[
     "PromptInjected",
@@ -77,37 +77,6 @@ pub fn held_message_receipt_target(event: &ThreadEvent, meta: &EventMeta) -> Opt
         Some(MessageClaim::Consumes(id)) => Some(id),
         _ => None,
     }
-}
-
-pub fn is_permission_held(event: &EventRow) -> bool {
-    event.event_type == "MessageReceived"
-        && event.payload["queued_for_permission"].as_bool() == Some(true)
-}
-
-pub(crate) const HELD_MESSAGE_SQL: &str =
-    "candidate.event_type = 'MessageReceived' AND candidate.payload @> '{\"queued_for_permission\":true}'";
-
-pub(crate) fn model_delivery_join() -> String {
-    format!(
-        "LEFT JOIN LATERAL (
-             SELECT e.sequence, e.created FROM events e
-             WHERE ({HELD_MESSAGE_SQL})
-               AND ({CONSUMED_PREDICATE} OR (
-                   e.thread_id = candidate.thread_id AND e.event_type = 'CodingAgentInputRead'
-                   AND e.payload->>'input_event_id' = candidate.id::text))
-               AND e.sequence > candidate.sequence
-               AND NOT EXISTS (
-                   SELECT 1 FROM events removed
-                   WHERE removed.thread_id = candidate.thread_id
-                     AND removed.event_type = 'QueuedMessageRemoved'
-                     AND removed.payload->>'removed_message_id' = candidate.id::text)
-             ORDER BY e.sequence LIMIT 1
-         ) delivery ON TRUE"
-    )
-}
-
-pub(crate) fn model_event_visible() -> String {
-    format!("(NOT ({HELD_MESSAGE_SQL}) OR delivery.sequence IS NOT NULL)")
 }
 
 pub async fn held_message_at_receipt(
@@ -218,7 +187,8 @@ pub fn is_removed_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
     refusal_reason(error) == Some(REMOVED_REASON)
 }
 
-pub(crate) fn is_consumed_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
+#[doc(hidden)]
+pub fn is_consumed_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
     refusal_reason(error) == Some(CONSUMED_REASON)
 }
 
@@ -430,7 +400,3 @@ struct AcceptedContent {
     #[serde(default)]
     image_hashes: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "consumption_claim_tests.rs"]
-mod tests;

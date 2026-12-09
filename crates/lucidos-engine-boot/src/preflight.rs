@@ -1,22 +1,40 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::PgPool;
 
-use lucidos_core::core::backup::pg_tool_command;
 use lucidos_core::core::secret_store::boot::{self, Boot};
 use lucidos_core::core::secret_store::key_store::KeyStore;
 use lucidos_core::core::secret_store::SecretKey;
+use lucidos_core::core::store::MIGRATOR;
 use lucidos_core::log_legacy;
+use lucidos_engine::core::backup::pg_tool_command;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const MAX_DATABASE_NAME_BYTES: usize = 63;
 
 const COPY_JOBS: &str = "4";
+const MIGRATION_TABLE: &str = "_sqlx_migrations";
+
+#[derive(Debug, PartialEq, Eq)]
+enum CopyMode {
+    Full,
+    BootTablesOnly,
+}
+
+impl CopyMode {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Full => "full database, pending migration",
+            Self::BootTablesOnly => "boot tables only, no pending migration",
+        }
+    }
+}
 
 struct ScratchKeys<'a> {
     real: &'a dyn KeyStore,
@@ -112,7 +130,7 @@ async fn copy_and_boot(
         .execute(&admin)
         .await?;
     log_legacy!("[Preflight] Copying {source} to {copy}");
-    let outcome = boot_copy(database_url, &source, &copy, scratch_dir, store).await;
+    let outcome = boot_copy(&admin, database_url, &source, &copy, scratch_dir, store).await;
     if let Err(e) = drop_database(&admin, &copy).await {
         log_legacy!("[Preflight] Could not drop {copy}: {e}");
     }
@@ -143,24 +161,114 @@ async fn drop_database(admin: &PgPool, name: &str) -> Result<(), BoxError> {
     Ok(())
 }
 
-async fn boot_copy(
+fn is_missing_relation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| matches!(code.as_ref(), "42P01" | "3F000"))
+}
+
+async fn begin_read_only_snapshot(
+    admin: &PgPool,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, BoxError> {
+    let mut tx = admin.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+async fn pending_migrations(conn: &mut PgConnection) -> Result<Option<bool>, BoxError> {
+    let ledger = format!("public.{MIGRATION_TABLE}");
+    // INVARIANT: Lock before the first query so the REPEATABLE READ snapshot forms after any TRUNCATE.
+    if let Err(err) = sqlx::query(&format!("LOCK TABLE {ledger} IN ACCESS SHARE MODE"))
+        .execute(&mut *conn)
+        .await
+    {
+        if is_missing_relation(&err) {
+            return Ok(None);
+        }
+        return Err(err.into());
+    }
+    let applied: HashSet<i64> = sqlx::query_scalar(&format!("SELECT version FROM {ledger}"))
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(Some(MIGRATOR.iter().any(|m| !applied.contains(&m.version))))
+}
+
+async fn excluded_table_data(conn: &mut PgConnection) -> Result<Vec<String>, BoxError> {
+    let mut roots = boot::boot_tables();
+    roots.push(MIGRATION_TABLE);
+    let excluded: Vec<(String, String)> = sqlx::query_as(
+        "WITH RECURSIVE dependencies (source, target) AS (
+            SELECT conrelid, confrelid FROM pg_constraint WHERE contype = 'f'
+            UNION ALL
+            SELECT inhparent, inhrelid FROM pg_inherits
+         ), kept (oid) AS (
+            SELECT oid FROM pg_class
+            WHERE relnamespace = 'public'::regnamespace AND relname::text = ANY($1)
+            UNION
+            SELECT d.target FROM kept k JOIN dependencies d ON d.source = k.oid
+         )
+         SELECT n.nspname::text, c.relname::text FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind = 'r' AND c.relpersistence <> 't'
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND NOT EXISTS (SELECT 1 FROM kept WHERE kept.oid = c.oid)",
+    )
+    .bind(&roots)
+    .fetch_all(conn)
+    .await?;
+    Ok(excluded
+        .into_iter()
+        .map(|(schema, table)| {
+            format!("{}.{}", quote_identifier(&schema), quote_identifier(&table))
+        })
+        .collect())
+}
+
+async fn copy_database(
+    admin: &PgPool,
     database_url: &str,
-    source: &str,
     copy: &str,
     scratch_dir: &Path,
-    store: &dyn KeyStore,
-) -> Result<(), BoxError> {
+) -> Result<CopyMode, BoxError> {
     let dump_dir = tempfile::Builder::new()
         .prefix("lucidos-preflight-")
         .tempdir_in(scratch_dir)?;
     let archive = dump_dir.path().join("dump");
+
+    // INVARIANT: The decision and the archive see the same ledger and catalog.
+    let mut tx = begin_read_only_snapshot(admin).await?;
+    let (mode, excluded) = match pending_migrations(&mut tx).await? {
+        None => {
+            tx.rollback().await?;
+            tx = begin_read_only_snapshot(admin).await?;
+            (CopyMode::Full, Vec::new())
+        }
+        Some(true) => (CopyMode::Full, Vec::new()),
+        Some(false) => (
+            CopyMode::BootTablesOnly,
+            excluded_table_data(&mut tx).await?,
+        ),
+    };
+    let snapshot: String = sqlx::query_scalar("SELECT pg_export_snapshot()")
+        .fetch_one(&mut *tx)
+        .await?;
     run_pg_tool("pg_dump", database_url, None, |cmd| {
         cmd.args(["--format=directory", "--no-owner", "--no-acl", "--jobs"])
             .arg(COPY_JOBS)
             .arg("--file")
-            .arg(&archive);
+            .arg(&archive)
+            .arg("--snapshot")
+            .arg(snapshot);
+        for pattern in excluded {
+            cmd.arg("--exclude-table-data").arg(pattern);
+        }
     })
     .await?;
+    tx.commit().await?;
     run_pg_tool("pg_restore", database_url, Some(copy), |cmd| {
         cmd.args(["--no-owner", "--no-acl", "--jobs"])
             .arg(COPY_JOBS)
@@ -169,7 +277,24 @@ async fn boot_copy(
             .arg(&archive);
     })
     .await?;
-    drop(dump_dir);
+    Ok(mode)
+}
+
+async fn boot_copy(
+    admin: &PgPool,
+    database_url: &str,
+    source: &str,
+    copy: &str,
+    scratch_dir: &Path,
+    store: &dyn KeyStore,
+) -> Result<(), BoxError> {
+    let start = Instant::now();
+    let mode = copy_database(admin, database_url, copy, scratch_dir).await?;
+    log_legacy!(
+        "[Preflight] Copied {source} ({}) in {:.1}s",
+        mode.label(),
+        start.elapsed().as_secs_f64()
+    );
 
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -185,7 +310,7 @@ async fn migrate_and_unseal(
     source: &str,
     store: &dyn KeyStore,
 ) -> Result<(), BoxError> {
-    lucidos_core::core::store::MIGRATOR
+    MIGRATOR
         .run(pool)
         .await
         .map_err(|e| format!("migrations failed: {e}"))?;

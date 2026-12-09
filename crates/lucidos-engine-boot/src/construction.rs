@@ -20,8 +20,9 @@ pub async fn construct_engine(
     agent_backend: Arc<dyn AgentBackend>,
     extracted_drivers: Vec<Arc<dyn CodingAgentDriver>>,
     restore_boot: Option<VerifiedRestoreBoot<'_>>,
+    boot_stages: Option<&mut lucidos_engine::boot_report::BootStageTimer>,
 ) -> Result<LucidosEngine, Box<dyn std::error::Error + Send + Sync>> {
-    let mut engine = LucidosEngine::new_with_settlement(
+    let mut engine = LucidosEngine::new_with_settlement_timed(
         workspace_path,
         database_url,
         provider_ctx,
@@ -31,6 +32,7 @@ pub async fn construct_engine(
         extracted_drivers,
         restore_boot,
         &BootRestoreSettlement,
+        boot_stages,
     )
     .await?;
     engine.register_engine_build_runner(crate::engine_build::CheckoutEngineBuildRunner);
@@ -48,7 +50,7 @@ impl RestoreSettlement for BootRestoreSettlement {
     ) -> Result<(), BoxError> {
         settle_before_dispatch(bus, restore_boot.as_ref()).await?;
         if let Some(restore_boot) = restore_boot {
-            restore_boot.complete(bus).await?;
+            restore_boot.complete(bus.pool(), bus).await?;
         }
         Ok(())
     }
@@ -65,7 +67,7 @@ async fn settle_before_dispatch(
     }
     settle_restored_authority(bus).await?;
     if let Some(restore_boot) = restore_boot {
-        restore_boot.announce_restored(bus).await?;
+        restore_boot.announce_restored(bus.pool(), bus).await?;
     }
     Ok(())
 }

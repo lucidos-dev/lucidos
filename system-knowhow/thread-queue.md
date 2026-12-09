@@ -208,10 +208,12 @@ missing or invalid attachments instead of resuming with only the text.
 
 After snapshot restore, archived entries cannot authorize another run.
 Recovery checks the first `ThreadQueued` event against the restore boundary.
+Boot recovery keys `ThreadQueued` provenance lookups on `aggregate = 'thread_queue'`
+and `aggregate_id = entry_id`, so large histories do not scan `events`.
 Missing provenance also refuses recovery. Later requeue events cannot renew archived authority.
 Cancellation persists through `ThreadQueueDropped`; fresh entries remain eligible on subsequent boots.
 
-Queue orchestration lives in `crates/lucidos-engine/src/engine/thread_queue/`.
+Queue orchestration lives in `crates/lucidos-event-wait/src/engine/thread_queue/`.
 The persisted lane and admission types live with core thread events.
 
 **Background** entries live in the `thread_queue` projection (event-sourced from
@@ -250,7 +252,8 @@ The persisted lane and admission types live with core thread events.
 now**. The API its run would call back into is closing. The entry stays
 `queued` for the next engine. Spawn kinds still admit.
 
-On engine restart:
+On engine restart, one batched query reads the queue history of every entry, so
+a long queue does not slow boot:
 
 - `queued` entries are reloaded as-is.
 - `admitted` entries are work the old process had already started, and **one
@@ -335,7 +338,7 @@ Every other Thread Queue notification taps through to the **Thread Queue** panel
 
 ## HTTP API
 
-The HTTP handlers live in `lucidos-agents-api`. They read and update the queue
+The HTTP handlers live in `lucidos-api-threads`. They read and update the queue
 owned by the engine.
 
 - `GET /api/v1/thread-queue` → `{ entries, policy }`. `entries` are background

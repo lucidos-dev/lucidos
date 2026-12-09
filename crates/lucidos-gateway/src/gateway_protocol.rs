@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{self, ct_eq};
 use crate::error::ApiError;
 use crate::pairing::{
-    self, Minter, OwnerGate, PairingAnswer, PairingChannel, PairingKind, PairingRequest,
-    PendingPairings, Redemption,
+    self, OwnerGate, PairingAnswer, PairingChannel, PairingKind, PairingRequest, PendingPairings,
+    Redemption,
 };
 use crate::server::GatewayState;
 use crate::stack::Health;
@@ -185,21 +185,26 @@ impl PairedGatewayStore {
         })
     }
 
+    #[cfg(test)]
     pub fn mint_secret(
         &self,
         label: Option<String>,
         grants: HopGrants,
-        minter: Minter,
+        minter: pairing::Minter,
     ) -> Result<String, String> {
+        self.mint_pairing(pairing::PairingIntent {
+            label,
+            grants,
+            minter,
+            ..Default::default()
+        })
+    }
+
+    fn mint_pairing(&self, intent: pairing::PairingIntent) -> Result<String, String> {
         self.pending
             .lock()
             .map_err(|_| "gateway pairing state is unavailable".to_string())?
-            .mint(crate::pairing::PairingIntent {
-                label,
-                user_id: None,
-                grants,
-                minter,
-            })
+            .mint(intent)
             .map(|minted| minted.secret)
             .map_err(|e| format!("could not mint a gateway pairing secret: {e}"))
     }
@@ -245,7 +250,7 @@ impl PairedGatewayStore {
             may_manage: intent.grants.manage,
             may_control: intent.grants.control,
             may_admin: intent.grants.admin,
-            remote_starts: RemoteStartSetting::default(),
+            remote_starts: intent.remote_starts,
             return_route: None,
             badge_address: None,
         };
@@ -983,6 +988,7 @@ struct GatewayCodeQuery {
     /// Start it with the admin grant on, as `--admin` asks.
     #[serde(default)]
     admin: bool,
+    remote_starts: Option<RemoteStartSetting>,
 }
 
 #[derive(Serialize)]
@@ -999,21 +1005,26 @@ async fn gateway_pairing_code(
 ) -> Result<Json<GatewayCodeBody>, ApiError> {
     // Every grant lives only on this gateway. A grant minted through a hop
     // would outlive the caller's own admin grant (ADR 0830).
-    if hop_caller.is_some() && (query.manage || query.control || query.admin) {
+    if hop_caller.is_some()
+        && (query.manage || query.control || query.admin || query.remote_starts.is_some())
+    {
         return Err(ApiError::forbidden(
             "only a device paired with this gateway can grant another gateway access",
         ));
     }
-    let minter = match &hop_caller {
+    let (minter, remote_starts) = match &hop_caller {
         Some(Extension(caller)) => {
             crate::log_legacy!(
                 "[Gateway] '{}' via '{}' minted a gateway pairing secret",
                 caller.device,
                 caller.gateway
             );
-            pairing::Minter::RemoteDevice
+            (pairing::Minter::RemoteDevice, RemoteStartSetting::Deny)
         }
-        None => crate::pairing_requests::minter(device.as_ref()),
+        None => (
+            crate::pairing_requests::minter(device.as_ref()),
+            query.remote_starts.unwrap_or(RemoteStartSetting::Ask),
+        ),
     };
     let label = query
         .label
@@ -1023,15 +1034,17 @@ async fn gateway_pairing_code(
         .map(str::to_string);
     let secret = state
         .paired_gateways()
-        .mint_secret(
+        .mint_pairing(pairing::PairingIntent {
             label,
-            HopGrants {
+            grants: HopGrants {
                 manage: query.manage,
                 control: query.control,
                 admin: query.admin,
             },
+            remote_starts,
             minter,
-        )
+            ..Default::default()
+        })
         .map_err(ApiError::internal)?;
     Ok(Json(GatewayCodeBody {
         code: secret,

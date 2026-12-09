@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import PREVIEW_SOURCE from './FilePreviewInline.tsx?raw';
 import { SHORTCUT_MATCH_CASES, type ShortcutMatchCase } from '../../../../../packages/lucidos-sdk/src/shortcutMatchCases';
-import FILE_RESPONSE_RS from '../../../../lucidos-agents-api/src/api/file_response.rs?raw';
+import API_SHARED_RS from '../../../../lucidos-engine/src/api_shared/mod.rs?raw';
 
 const mocks = vi.hoisted(() => ({
   openFilePreview: vi.fn(),
@@ -78,9 +78,9 @@ describe('the preview frame sandbox', () => {
   });
 
   it('is the exact set the engine serves a data file under', () => {
-    const rust: string = FILE_RESPONSE_RS;
+    const rust: string = API_SHARED_RS;
     const csp = /DOCUMENT_SANDBOX_CSP: &str =\s*"sandbox ([^"]+)"/.exec(rust)?.[1];
-    expect(csp, 'DOCUMENT_SANDBOX_CSP not found in file_response.rs').toBeDefined();
+    expect(csp, 'DOCUMENT_SANDBOX_CSP not found in api_shared/mod.rs').toBeDefined();
     expect(new Set(csp!.split(/\s+/))).toEqual(new Set(tokens));
   });
 

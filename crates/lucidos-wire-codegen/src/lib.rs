@@ -58,12 +58,14 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
         "UnresolvedBillingReason",
         "engine/thread_events/billing_provider.rs",
     ),
-    ("ComposeReport", "core/store/threads/compose.rs"),
-    ("ComposeRestoration", "core/store/threads/compose.rs"),
+    ("ComposeReport", "core/store/mod.rs"),
+    ("ComposeRestoration", "core/store/mod.rs"),
     ("SpendCapNotice", "llm/spend_cap.rs"),
     ("SpendCapSource", "llm/spend_cap.rs"),
     ("SpendCapFallback", "llm/spend_cap.rs"),
     ("ProviderKind", "../../lucidos-capabilities/src/provider.rs"),
+    ("ToolResultOutcome", "engine/thread_events/event.rs"),
+    ("ToolFailureKind", "engine/thread_events/event.rs"),
     ("RecoveredCompose", "engine/thread_events/event.rs"),
     ("AgentDraft", "engine/thread_events/event.rs"),
     ("AgentSignInTarget", "engine/thread_events/event.rs"),
@@ -126,6 +128,7 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
     ("AnswerKind", "engine/thread_events/question.rs"),
     ("HookChoice", "core/event_hooks.rs"),
     ("HookInputCard", "core/event_hooks.rs"),
+    ("QuestionBatch", "engine/thread_events/question.rs"),
     ("QuestionOption", "engine/thread_events/question.rs"),
     ("WidgetEmbed", "engine/thread_events/question.rs"),
     ("OwnerApproval", "engine/thread_events/question.rs"),
@@ -141,7 +144,7 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
         "engine/thread_events/permission/mod.rs",
     ),
     ("GrantLines", "engine/thread_events/permission/mod.rs"),
-    ("GrantFile", "core/grants/mod.rs"),
+    ("GrantFile", "core/grants.rs"),
     ("PickedBy", "engine/thread_events/permission/mod.rs"),
     ("Batch", "engine/thread_events/permission/batch.rs"),
     ("BatchItem", "engine/thread_events/permission/batch.rs"),
@@ -215,8 +218,10 @@ const IMPORTED_TYPES: &[(&str, &str)] = &[
 
 /// The file `render` fills, relative to the repo root.
 pub const WIRE_FILE: &str = "crates/lucidos-app/src/generated/thread-event-wire.ts";
-/// Where the reader finds the source it parses, under the repo root.
-const SOURCE_ROOT: &str = "crates/lucidos-core/src";
+/// Where the reader searches for the source it parses, under the repo root.
+/// `lucidos-events` holds the wire types and `ThreadEvent`; `lucidos-core`
+/// holds `core/codegen.rs` (`REGENERATE`).
+const SOURCE_ROOTS: &[&str] = &["crates/lucidos-events/src", "crates/lucidos-core/src"];
 const REGENERATE_SOURCE: &str = "core/codegen.rs";
 const EVENT_SOURCE: &str = "engine/thread_events/event.rs";
 const EVENT_IMPL_SOURCE: &str = "engine/thread_events/event_impl.rs";
@@ -606,9 +611,13 @@ fn is_registered(name: &str) -> bool {
 
 /// Map a Rust type onto its wire spelling.
 ///
-/// `Option` is peeled here. A caller decides optionality from the serde
-/// attributes instead, because the wire omits the key rather than sending null.
+/// A field's optionality comes from its serde attributes. Within a collection,
+/// `None` occupies a slot and serializes as `null` instead.
 fn ts_type(ty: &syn::Type) -> Result<String, String> {
+    ts_type_inner(ty, false)
+}
+
+fn ts_type_inner(ty: &syn::Type, in_collection: bool) -> Result<String, String> {
     let syn::Type::Path(path) = ty else {
         return Err("only a path type can appear in an event payload".into());
     };
@@ -635,9 +644,10 @@ fn ts_type(ty: &syn::Type) -> Result<String, String> {
             .ok_or_else(|| format!("`{name}` needs a type argument at position {i}"))
     };
     match name.as_str() {
-        "Option" | "Box" => ts_type(arg(0)?),
-        "Vec" => Ok(format!("{}[]", ts_type(arg(0)?)?)),
-        "HashMap" | "BTreeMap" => Ok(format!("Record<string, {}>", ts_type(arg(1)?)?)),
+        "Option" if in_collection => Ok(format!("({} | null)", ts_type(arg(0)?)?)),
+        "Option" | "Box" => ts_type_inner(arg(0)?, in_collection),
+        "Vec" => Ok(format!("{}[]", ts_type_inner(arg(0)?, true)?)),
+        "HashMap" | "BTreeMap" => Ok(format!("Record<string, {}>", ts_type_inner(arg(1)?, true)?)),
         "String" | "str" => Ok("string".into()),
         "bool" => Ok("boolean".into()),
         "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" | "f32"
@@ -657,8 +667,17 @@ fn ts_type(ty: &syn::Type) -> Result<String, String> {
 // Parsing
 // ---------------------------------------------------------------------------
 
-fn parse_source(src: &Path, rel: &str) -> syn::File {
-    let path = src.join(rel);
+fn parse_source(repo_root: &Path, rel: &str) -> syn::File {
+    let path = SOURCE_ROOTS
+        .iter()
+        .map(|root| repo_root.join(root).join(rel))
+        .find(|candidate| candidate.exists())
+        .unwrap_or_else(|| {
+            panic!(
+                "cannot find {rel} under any source root ({})",
+                SOURCE_ROOTS.join(", ")
+            )
+        });
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     syn::parse_file(&text).unwrap_or_else(|e| panic!("cannot parse {}: {e}", path.display()))
@@ -813,7 +832,7 @@ pub fn enum_variant_names(repo_root: &Path, name: &str) -> BTreeSet<String> {
         .iter()
         .find(|(registered, _)| *registered == name)
         .unwrap_or_else(|| panic!("unregistered enum {name}"));
-    parse_source(&repo_root.join(SOURCE_ROOT), rel)
+    parse_source(repo_root, rel)
         .items
         .into_iter()
         .find_map(|item| match item {
@@ -1228,12 +1247,12 @@ fn generate_typescript(ir: &Ir) -> String {
 
 /// The wire types, read from the engine source under `repo_root`.
 pub fn render(repo_root: &Path) -> String {
-    generate_typescript(&load_ir(&repo_root.join(SOURCE_ROOT)))
+    generate_typescript(&load_ir(repo_root))
 }
 
 /// The wire name of every `ThreadEvent` variant the database keeps.
 pub fn persisted_event_type_names(repo_root: &Path) -> BTreeSet<String> {
-    let ir = load_ir(&repo_root.join(SOURCE_ROOT));
+    let ir = load_ir(repo_root);
     ir.variants
         .into_iter()
         .map(|variant| variant.name)

@@ -10,11 +10,11 @@ use lucidos_core::core::event_hooks::{
     effective_timeout, HookChoice, HookDefinition, Refusal, RefusalCause, HOOK_CHOICE_LIMIT,
     HOOK_CREATION_VALUE_LIMIT,
 };
-use lucidos_core::core::shell::{command_shell, TaskOutcome};
 use lucidos_core::core::{
     apply_to_subprocess_env, inherited_secret_env, redact_subprocess_output, sanitize_for_jsonb,
     subprocess_secret_values, InheritedSecrets,
 };
+use lucidos_engine::core::shell::{command_shell, TaskOutcome};
 use lucidos_engine::runtime::spawn_env::{kill_child_process_group_now, spawn_below_engine};
 use lucidos_engine::runtime::PythonBackend;
 use serde::Serialize;

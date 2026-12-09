@@ -5,33 +5,7 @@ use crate::engine::thread_events::queue::ThreadQueueRequest;
 use crate::engine::thread_events::{ActorMode, MessageOrigin};
 use serde::{Deserialize, Serialize};
 
-/// INVARIANT: The authenticated transport captures this before resolving defaults or contexts.
-/// Keep the normalized wire request, including its explicit selections and fence;
-/// the resolved execution request is separately retained in the acceptance event.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct OrdinarySubmissionIntent {
-    thread_id: Uuid,
-    message_event_id: Uuid,
-    request: serde_json::Value,
-}
-
-impl OrdinarySubmissionIntent {
-    pub fn new(
-        thread_id: Uuid,
-        message_event_id: Uuid,
-        request: &impl Serialize,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let request = serde_json::to_value(request)?;
-        if thread_id.is_nil() || message_event_id.is_nil() || !request.is_object() {
-            return Err("ordinary_intent_invalid".into());
-        }
-        Ok(Self {
-            thread_id,
-            message_event_id,
-            request,
-        })
-    }
-}
+pub use lucidos_events::engine::event_bus::OrdinarySubmissionIntent;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct OrdinarySubmissionReceipt {
@@ -73,7 +47,7 @@ impl EventBus {
             text,
             images,
         } = ordinary_identity(&request)?;
-        if intent.thread_id != thread_id || intent.message_event_id != message_id {
+        if intent.thread_id() != thread_id || intent.message_event_id() != message_id {
             return Err("ordinary_intent_identity_mismatch".into());
         }
         if actor.mode() != ActorMode::Human {
@@ -219,7 +193,7 @@ async fn read_receipt<'e>(
     intent: &OrdinarySubmissionIntent,
     actor: &MessageOrigin,
 ) -> Result<Option<OrdinarySubmissionReceipt>, Box<dyn std::error::Error + Send + Sync>> {
-    let message_id = intent.message_event_id;
+    let message_id = intent.message_event_id();
     let payload: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT payload FROM events WHERE event_type='OrdinarySubmissionAccepted' AND payload->'data'->>'message_event_id'=$1",
     ).bind(message_id.to_string()).fetch_optional(executor).await?;
@@ -249,7 +223,7 @@ fn decode_receipt(
         return Err("ordinary_retry_identity_conflict".into());
     }
     Ok(Some(OrdinarySubmissionReceipt {
-        event_id: intent.message_event_id,
+        event_id: intent.message_event_id(),
         entry_id,
         compose,
     }))
@@ -648,7 +622,7 @@ mod tests {
         );
         for altered in [
             OrdinarySubmissionIntent::new(thread, id, &json!({"message":"changed"})).unwrap(),
-            OrdinarySubmissionIntent::new(Uuid::new_v4(), id, &intent.request).unwrap(),
+            OrdinarySubmissionIntent::new(Uuid::new_v4(), id, intent.request()).unwrap(),
         ] {
             assert!(fresh_bus
                 .ordinary_submission_receipt(&altered, &actor)

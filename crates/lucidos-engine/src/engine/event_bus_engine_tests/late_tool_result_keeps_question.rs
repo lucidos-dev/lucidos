@@ -32,6 +32,10 @@ async fn emit_tool_result(bus: &EventBus, thread_id: Uuid, tool_use_id: &str) {
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::CodingAgentToolResult {
+            success: true,
+            outcome: None,
+            failure_kind: None,
+            summary: None,
             name: "command_execution".into(),
             result: "ok".into(),
             coding_agent: CodingAgent::Codex,
@@ -49,6 +53,7 @@ async fn emit_question(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         event: ThreadEvent::UserQuestionAsked {
             tool_use_id: QUESTION_ID.into(),
+            batch: None,
             cc_session_id: String::new(),
             question: "Keep open in place, or revise the plan?".into(),
             options: vec![],
@@ -90,6 +95,7 @@ async fn emit_permission_request(bus: &EventBus, thread_id: Uuid) {
             tool_name: "Bash".into(),
             input: serde_json::json!({"command": "rm -rf build"}),
             summary: "rm -rf build".into(),
+            auto_resolved: false,
             grant_offer: None,
         },
         meta: codex_meta(),

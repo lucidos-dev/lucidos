@@ -258,7 +258,7 @@ export function pickerFooter(p: PickerFooterProps): VNode {
         <div class="ws-picker-restore-form">
           <p class="ws-picker-lead">
             Open another Lucidos gateway's workspaces from here. On that gateway, open
-            Settings → Access → Pair a gateway for a code and its https address.
+            Settings → Access → Paired gateways and choose Add gateway for a secret and its HTTPS address.
           </p>
           <p class="ws-picker-note ws-picker-note-warn">{TRUST_NOTE}</p>
           {remoteField('Short name', 'name', 'cloud')}

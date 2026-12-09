@@ -218,25 +218,21 @@ pub(crate) async fn sample_calls(
 }
 
 pub(crate) async fn fresh_tokens_median(pool: &PgPool) -> Result<Option<f64>, sqlx::Error> {
-    let fresh_call = |thread: &str, after: &str| {
-        format!(
-            "(SELECT (c.payload->'usage'->>'input_tokens')::bigint FROM events c \
-               WHERE c.thread_id = {thread} AND c.sequence > {after} AND {MAIN_SESSION_CAPTURE} \
-               ORDER BY c.sequence OFFSET {} LIMIT 1)",
-            FRESH_CALL - 1
-        )
-    };
     let sql = format!(
-        "SELECT tokens FROM ( \
-           SELECT s.created AS started, {in_session} AS tokens FROM events s \
-            WHERE s.event_type = 'SessionStarted' \
-              AND s.payload->'continuity'->>'kind' = 'handoff' \
-           UNION ALL \
-           SELECT t.created_at, {in_thread} FROM thread_summaries t \
-            WHERE t.successor_of IS NOT NULL \
-         ) fresh ORDER BY started DESC LIMIT {RECENT_SAMPLES}",
-        in_session = fresh_call("s.thread_id", "s.sequence"),
-        in_thread = fresh_call("t.thread_id", "0"),
+        "SELECT (SELECT (c.payload->'usage'->>'input_tokens')::bigint FROM events c \
+                  WHERE c.thread_id = fresh.thread_id AND c.sequence > fresh.after \
+                    AND {MAIN_SESSION_CAPTURE} \
+                  ORDER BY c.sequence OFFSET {call_offset} LIMIT 1) \
+           FROM ( \
+             SELECT s.created AS started, s.thread_id, s.sequence AS after FROM events s \
+              WHERE s.event_type = 'SessionStarted' \
+                AND s.payload->'continuity'->>'kind' = 'handoff' \
+             UNION ALL \
+             SELECT t.created_at, t.thread_id, 0 FROM thread_summaries t \
+              WHERE t.successor_of IS NOT NULL \
+             ORDER BY started DESC LIMIT {RECENT_SAMPLES} \
+           ) fresh",
+        call_offset = FRESH_CALL - 1,
     );
     let tokens: Vec<Option<i64>> = sqlx::query_scalar(&sql).fetch_all(pool).await?;
     let tokens: Vec<f64> = tokens.into_iter().flatten().map(|t| t as f64).collect();

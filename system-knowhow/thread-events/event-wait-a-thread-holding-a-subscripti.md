@@ -91,8 +91,7 @@ mid-turn, so the turn's own terminator decides. A resolution lands on an idle
 thread, whose own `PromptInjected` sets `running`, or on one running
 unrelated work. A status write there would misreport it as revived.
 
-Waits were once **attached** to an unpaired `tool_use`. That shape is gone: see
-`docs/plans/2026-08-06-every-event-wait-is-detached.md`.
+Waits were once **attached** to an unpaired `tool_use`. That shape is gone (ADR 0049).
 
 ### The re-entry anchor
 

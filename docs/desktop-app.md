@@ -266,13 +266,11 @@ They can't run from a CC worktree; do them on a Mac with the secrets present.
 > **Automated by `scripts/release.sh` (host arch).** Cutting a release now builds
 > the signed + notarized `.dmg` and uploads it — plus the auto-update artifacts
 > (`.app.tar.gz`, `.app.tar.gz.sig`, and a generated `latest.json`) — to the
-> GitHub Release it creates. The release **refuses to start** (before any
-> force-push) unless all of `APPLE_SIGNING_IDENTITY`, `APPLE_ID`,
-> `APPLE_PASSWORD`, `APPLE_TEAM_ID`, and `TAURI_SIGNING_PRIVATE_KEY` are set and
-> `plugins.updater.pubkey` in `tauri.conf.json` is a real key (not the
-> placeholder) — see `scripts/lib/release_signing.sh`. So the steps below are now
-> mostly *setup* you do once (cert, updater key, pubkey); a release run performs
-> the build + upload for you. The bundle version is stamped from the `RELEASE`
+> GitHub Release it creates. The release refuses to start unless signing,
+> notarization (API key or Apple ID), updater key, and a real
+> `plugins.updater.pubkey` pass `scripts/lib/release_signing.sh`. The steps
+> below are one-time setup (cert, updater key, pubkey); releases build and
+> upload for you. The bundle version is stamped from the `RELEASE`
 > file so artifacts are named `Lucidos_<version>_<arch>`. Coverage is the
 > **host architecture only** — an Intel-only or Apple-Silicon-only `latest.json`;
 > dual-arch is the CI follow-up below.
@@ -618,13 +616,13 @@ signature and ticket. Before that, no shipped DMG contained a stapled app and a
 DMG install's first launch had to reach Apple to be assessed. The cost, including
 what it does to `--defer-notarization`, is recorded in ADR 0033.
 
-An App Store Connect API key is used in preference to the Apple ID when
-`APPLE_API_KEY_PATH` + `APPLE_API_KEY_ID` are set (plus `APPLE_API_ISSUER_ID`,
-which is **required for Team keys and must be omitted for Individual keys**). The
-Apple-ID fallback feeds `APPLE_PASSWORD` on **stdin** — never argv, which is
-world-readable via `ps`, and never a `notarytool store-credentials` keychain
-profile, which cannot work here: the release runs headless, so the Security
-framework refuses the keychain write with "User interaction is not allowed".
+An App Store Connect API key (`APPLE_API_KEY_PATH` + `APPLE_API_KEY_ID`) works
+on its own without `APPLE_ID`, `APPLE_PASSWORD`, or `APPLE_TEAM_ID`. It takes
+precedence when both credential sets are present. Set `APPLE_API_ISSUER_ID` for
+Team keys, and omit it for Individual keys. The Apple-ID fallback feeds
+`APPLE_PASSWORD` on **stdin**, never argv (world-readable via `ps`). It also
+avoids `notarytool store-credentials`, because headless releases fail keychain
+writes with "User interaction is not allowed".
 
 ### 2. Tauri updater signing key
 

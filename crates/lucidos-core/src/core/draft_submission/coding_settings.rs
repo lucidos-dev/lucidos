@@ -73,7 +73,7 @@ impl SavedDraftSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::coding_agent_models::{
+    use lucidos_events::llm::coding_agent_models::{
         validate_effort_against, validate_model_against, CcMenuOption,
     };
     use serde_json::json;

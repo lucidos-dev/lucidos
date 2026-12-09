@@ -139,7 +139,7 @@ The last three can be edited. An edited one keeps its shipped description, shows
 ### Preferred provider
 The *provider* a *model* was last picked on, remembered per model on its row. So Grok stays on xAI and Opus on Anthropic, neither overwriting the other.
 
-The picker asks for a provider last, after the model and its *reasoning effort*, and only when two of the model's providers are set up. With one set up it never asks, but still names the provider. A pick sticks to the thread or draft it was made in, so a later pick elsewhere never moves a running conversation. A *trigger* can pin its own. Settings → Models → Manage models shows and edits which providers serve each model, in the order tried.
+The Lucidos Agent *rung control* reuses the choice already set. It asks when there is no choice yet and multiple providers are set up, or to recover an unavailable choice. In **Settings → Models**, open **Manage models**, then **Routes**, and change **Remembered**. A pin sticks to the thread or draft that chose it, even when the preference changes. A *trigger* can pin its own.
 
 A model with no stored choice runs on its first backend with credentials. If the stored choice is later removed or switched off, the turn is refused rather than quietly moved. The picker badges it "not set up", so one click fixes it.
 

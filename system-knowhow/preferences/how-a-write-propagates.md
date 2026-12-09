@@ -8,7 +8,7 @@ One part of `system-knowhow/preferences`, which lists every part.
 ## How a write propagates
 
 `preferences(action="set")` validates against the **preference catalog**
-(`crates/lucidos-core/src/core/preference_catalog.rs`, the single source of
+(`crates/lucidos-store/src/core/preference_catalog.rs`, the single source of
 truth). It writes through the engine's one preference chokepoint, which emits the
 persisted **`PreferencesChanged`** event (or `LanguageSet` / `TimezoneSet` for
 locale). Open Lucidos pages live-apply on those events, with no reload, no

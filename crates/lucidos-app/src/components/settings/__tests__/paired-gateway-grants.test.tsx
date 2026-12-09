@@ -18,7 +18,7 @@ const paired: PairedGateway = {
 
 const { setGrant, mint, listed } = vi.hoisted(() => ({
   setGrant: vi.fn(async (_id: string, _grant: string, _on: boolean): Promise<unknown> => undefined),
-  mint: vi.fn(async (_grants: readonly string[]) => ({ code: 'secret', expires_in_secs: 600 })),
+  mint: vi.fn(async () => ({ code: 'secret-example', expires_in_secs: 600 })),
   listed: { rows: [] as PairedGateway[] },
 }));
 
@@ -34,7 +34,7 @@ vi.mock('../../../store/store', async (importOriginal) => ({
   showConfirm: vi.fn(async () => true),
 }));
 
-import { PairGatewaySection, grantsDetail } from '../GatewayPairingSections';
+import { PairGatewaySection } from '../GatewayPairingSections';
 
 let host: HTMLDivElement;
 
@@ -47,78 +47,94 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  render(null, host);
+  act(() => { render(null, host); });
   host.remove();
 });
 
 const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+const mount = async () => {
+  act(() => { render(<PairGatewaySection available target={{ kind: 'none' }} />, host); });
+  await settle();
+};
+const button = (text: string, scope: ParentNode = host) =>
+  [...scope.querySelectorAll('button')].find((b) => b.textContent === text)!;
+const toggle = (label: string, scope: ParentNode = host) =>
+  [...scope.querySelectorAll('input')].find((input) => input.getAttribute('aria-label') === label)!;
+const starts = (scope: ParentNode = host) => scope.querySelector<HTMLButtonElement>('button[aria-label="Thread starts"]')!;
+const setOn = (input: HTMLInputElement) => act(() => {
+  input.checked = true;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+});
+const cards = () => [...host.querySelectorAll('.gateway-pairing-card')];
 
-describe('paired gateway grants', () => {
-  it('names each grant the pairing carries', () => {
-    expect(grantsDetail(paired)).toBe(
-      "can open this gateway's workspaces · may manage its users and devices",
-    );
-    expect(grantsDetail({ ...paired, may_manage: false, may_control: true })).toBe(
-      "can open this gateway's workspaces · may create and restore its workspaces",
-    );
+describe('paired gateway permissions', () => {
+  it('lists existing pairings first and only opens a new card on Add gateway', async () => {
+    await mount();
+    const add = button('+ Add gateway');
+    expect(host.textContent).toContain('Paired gateways');
+    expect(add?.getAttribute('aria-expanded')).toBe('false');
+    expect(cards()).toHaveLength(1);
+    expect(cards()[0].textContent).toContain('Permissions for Gateway A');
+    expect(cards()[0].compareDocumentPosition(add) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    act(() => { add.click(); });
+    expect(cards()).toHaveLength(2);
+    expect(cards()[1].textContent).toContain('New gateway pairing');
+    expect(button('Cancel', cards()[1])).toBeDefined();
+    expect(button('Create secret', cards()[1])).toBeDefined();
   });
 
-  it('turns the control grant on from its own toggle, beside the manage one', async () => {
-    act(() => { render(<PairGatewaySection available target={{ kind: 'none' }} />, host); });
-    await settle();
-    const control = host.querySelector<HTMLInputElement>(
-      'input[aria-label="Let devices on Gateway A create, start, stop and restore workspaces"]',
-    );
-    const manage = host.querySelector<HTMLInputElement>(
-      'input[aria-label="Let devices on Gateway A manage users and devices"]',
-    );
-    expect(manage?.checked).toBe(true);
-    expect(control?.checked).toBe(false);
-    control!.checked = true;
-    act(() => { control!.dispatchEvent(new Event('change', { bubbles: true })); });
+  it('turns the workspace grant on from its own toggle, beside users and devices', async () => {
+    await mount();
+    expect(toggle('Users & devices').checked).toBe(true);
+    const control = toggle('Workspaces');
+    expect(control.checked).toBe(false);
+    setOn(control);
     await settle();
     expect(setGrant).toHaveBeenCalledWith('pairing-1', 'control', true);
   });
 
-  it('names only the admin grant once it includes the other two', () => {
-    expect(grantsDetail({ ...paired, may_admin: true })).toBe(
-      "can open this gateway's workspaces · may manage it as a device paired here",
-    );
-  });
-
-  it('locks manage and control on while the pairing holds admin', async () => {
+  it('locks both implied grants on while the pairing holds admin', async () => {
     listed.rows = [{ ...paired, may_manage: false, may_admin: true }];
-    act(() => { render(<PairGatewaySection available target={{ kind: 'none' }} />, host); });
-    await settle();
-    const manage = host.querySelector<HTMLInputElement>(
-      'input[aria-label="Let devices on Gateway A manage users and devices"]',
-    );
-    const admin = host.querySelector<HTMLInputElement>(
-      'input[aria-label="Let devices on Gateway A manage this gateway as a device paired here"]',
-    );
-    expect(admin?.checked).toBe(true);
-    expect(manage?.checked).toBe(true);
-    expect(manage?.disabled).toBe(true);
+    await mount();
+    expect(toggle('Admin').checked).toBe(true);
+    for (const label of ['Users & devices', 'Workspaces']) {
+      expect(toggle(label).checked).toBe(true);
+      expect(toggle(label).disabled).toBe(true);
+    }
   });
 
-  it('mints the secret with the grants ticked first', async () => {
+  it('mints with the explicit grants and chosen thread-start policy, then can close the secret', async () => {
     listed.rows = [];
-    act(() => { render(<PairGatewaySection available target={{ kind: 'none' }} />, host); });
+    await mount();
+    act(() => { button('+ Add gateway').click(); });
+    expect(starts().querySelector('.dropdown-sizer > span:first-child')?.textContent).toBe('Ask me');
+    setOn(toggle('Admin'));
+    expect(toggle('Workspaces').checked).toBe(true);
+    expect(toggle('Workspaces').disabled).toBe(true);
+    act(() => { starts().click(); });
+    const allowed = [...document.querySelectorAll<HTMLElement>('.dropdown-option-label')]
+      .find((item) => item.textContent === 'Allowed')!;
+    act(() => { allowed.click(); });
+    act(() => { button('Create secret').click(); });
     await settle();
-    const admin = host.querySelector<HTMLInputElement>(
-      'input[aria-label="Let devices on the other gateway manage this gateway as a device paired here"]',
-    );
-    admin!.checked = true;
-    act(() => { admin!.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(mint).toHaveBeenCalledWith(['admin'], null, 'allow');
+    expect(host.textContent).toContain('secret-example');
+    act(() => { button('Close').click(); });
+    expect(host.textContent).not.toContain('secret-example');
+    expect(button('+ Add gateway')).toBeDefined();
+  });
+
+  it('resets unsaved permissions when the new pairing is canceled', async () => {
+    listed.rows = [];
+    await mount();
+    act(() => { button('+ Add gateway').click(); });
+    setOn(toggle('Admin'));
+    act(() => { button('Cancel').click(); });
+    expect(mint).not.toHaveBeenCalled();
+    act(() => { button('+ Add gateway').click(); });
+    expect(toggle('Admin').checked).toBe(false);
+    act(() => { button('Create secret').click(); });
     await settle();
-    const control = host.querySelector<HTMLInputElement>(
-      'input[aria-label="Let devices on the other gateway create, start, stop and restore workspaces"]',
-    );
-    expect(control?.checked).toBe(true);
-    expect(control?.disabled).toBe(true);
-    const create = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Create a gateway secret');
-    act(() => { create!.click(); });
-    await settle();
-    expect(mint).toHaveBeenCalledWith(['admin']);
+    expect(mint).toHaveBeenCalledWith([], null, 'ask');
   });
 });

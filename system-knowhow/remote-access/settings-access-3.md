@@ -83,7 +83,7 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://mymac.tailnet-name.ts.net:5252
 
 ## Network bind
 
-The engine and gateway share bind parsing in `crates/lucidos-core/src/net_config.rs`.
+The engine and gateway share bind parsing in `crates/lucidos-store/src/net_config.rs`.
 
 Direct access (Routes A and C, and any LAN or tailnet-IP URL) needs the gateway
 bound beyond loopback. `tailscale serve` does not, since it proxies locally.

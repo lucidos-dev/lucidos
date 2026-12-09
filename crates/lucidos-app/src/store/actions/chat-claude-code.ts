@@ -8,11 +8,11 @@ import {
 import { answerThreadQuestion as apiAnswerThreadQuestion, sendControlRequest, ApiError, type AnswerPlacement } from '../../api/client';
 import { persistSendingMessage, forgetUnsentMessageRecord, markUnsentMessageRecordUnsent } from '../unsentMessageRecords';
 import { pendingAnswers, unsentPicks } from '../pendingDecisions';
-import { answerIsQuiet, askedOptions, questionAnswerText } from '../quietAnswer';
+import { answerIsQuiet, askedQuestion, questionAnswerText } from '../quietAnswer';
 import { inputRefusalOf, sendFailureOf, withQuietRetries } from './sendRetry';
 import { enterSendChain } from './sendChain';
 import { knownComposeEpoch, parseComposeReport, acceptComposeReport } from '../composeSync';
-import type { AnswerKind } from '../thread-events';
+import { isWakingEnginePermission, wakesNoAgent, type AnswerKind } from '../thread-events/thread-event-types';
 import { markThreadRerenderStart, clearThreadRerenderStart } from '../../utils/threadOpenMarks';
 import { currentPerfBaseline } from '../../utils/renderPhaseTimers';
 import { errorDetail } from '../../utils/errorDetail';
@@ -52,9 +52,12 @@ export async function answerThreadQuestion(
   if (focusedThreadId.value === threadId) {
     markThreadRerenderStart(threadId, { ...currentPerfBaseline(), cause: 'answer' });
   }
-  if (!answerIsQuiet(answer, askedOptions(threadMap.value.get(threadId), toolUseId))) {
-    markThreadAnswering(threadId);
-  }
+  const question = askedQuestion(threadMap.peek().get(threadId), toolUseId);
+  const options = question?.options ?? [];
+  const startsTurn = question && isWakingEnginePermission(question)
+    ? answer.kind !== 'Canceled' && answer.kind !== 'Superseded'
+    : !(question && wakesNoAgent(question)) && !answerIsQuiet(answer, options);
+  if (startsTurn) markThreadAnswering(threadId);
   unsentPicks.clear(toolUseId);
   const eventId = retryPlacement?.event_id ?? generateUuid();
   const slot = enterSendChain(threadId, retryPlacement ? retryPlacement.compose_epoch : knownComposeEpoch(threadId));
@@ -62,7 +65,7 @@ export async function answerThreadQuestion(
   const persistAnswer = (posting: AnswerPlacement) => {
     if (!composerAnswer) return;
     persistSendingMessage({
-      eventId, threadId, body: { message: questionAnswerText(wireAnswer, askedOptions(threadMap.peek().get(threadId), toolUseId)), image_hashes: 'image_hashes' in wireAnswer ? wireAnswer.image_hashes : undefined, thread_id: threadId, event_id: eventId, mode: 'human' },
+      eventId, threadId, body: { message: questionAnswerText(wireAnswer, options), image_hashes: 'image_hashes' in wireAnswer ? wireAnswer.image_hashes : undefined, thread_id: threadId, event_id: eventId, mode: 'human' },
       settlement: { kind: 'follow-up' }, sentAt: new Date().toISOString(),
       questionPick: { toolUseId, answer: wireAnswer, placement: posting },
     });

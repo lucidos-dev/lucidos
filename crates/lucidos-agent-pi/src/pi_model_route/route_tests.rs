@@ -201,6 +201,59 @@ fn an_answer_with_no_usage_reports_nothing() {
     assert_eq!(UsageReader::new(true).finish(), None);
 }
 
+#[test]
+fn a_no_usage_warning_describes_why_the_relay_ended() {
+    use lucidos_diagnostic_log::Destination;
+
+    let keys = PiSessionKeys::default();
+    for (ending, label) in [
+        (StreamEnd::CallerHungUp, "caller hung up"),
+        (StreamEnd::UpstreamError, "upstream error"),
+        (StreamEnd::UpstreamFinished, "upstream finished"),
+    ] {
+        let (mut report, _key, _calls, _) = report_for(&keys);
+        report.provider = ProviderKind::GitHubCopilot.into();
+        report.reader = UsageReader::new(true);
+        let partial = r#"data: {"choices":[{"delta":{},"finish_reason":"error"}]}"#;
+        let bytes = if matches!(ending, StreamEnd::UpstreamFinished) {
+            let (first, last) = partial.as_bytes().split_at(20);
+            report.reader.read(first);
+            report.reader.read(last);
+            partial.len()
+        } else {
+            0
+        };
+        let now = Instant::now();
+        report.started = now - Duration::from_secs(9);
+        if bytes > 0 {
+            report.reader.last_byte_at = Some(now - Duration::from_secs(2));
+        }
+        let warning = report.finish(ending, now).expect_err("no usage");
+        let owner = warning.render(Destination::Owner);
+        assert!(owner.contains("WARNING"), "{owner}");
+        assert!(owner.contains("gemini-4-neon"), "{owner}");
+        assert!(owner.contains("github-copilot"), "{owner}");
+        assert!(owner.contains(label), "{owner}");
+        assert!(owner.contains("duration_ms=9000"), "{owner}");
+        assert!(owner.contains(&format!("bytes_relayed={bytes}")), "{owner}");
+        let idle = if bytes > 0 { 2000 } else { 9000 };
+        assert!(owner.contains(&format!("idle_ms={idle}")), "{owner}");
+        assert!(
+            owner.contains(&format!("finish_reason_error={}", bytes > 0)),
+            "{owner}"
+        );
+    }
+}
+
+#[test]
+fn a_route_call_with_usage_has_no_no_usage_warning() {
+    let keys = PiSessionKeys::default();
+    let (mut report, _key, _calls, _) = report_for(&keys);
+    report.reader.read(frame(100, 40, 9, 6).as_bytes());
+    let usage = report.finish(StreamEnd::UpstreamFinished, Instant::now());
+    assert_eq!(usage.ok(), Some(used(100, 40, 15)));
+}
+
 #[tokio::test]
 async fn a_finished_answer_is_reported_to_the_holder_of_the_key() {
     use futures::StreamExt;

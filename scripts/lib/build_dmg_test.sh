@@ -308,6 +308,16 @@ if echo "$out" | grep -qi "checksum\|mismatch"; then
 else
     pass "no spurious mismatch for an intact handle"
 fi
+out="$(no_apple_creds env APPLE_API_KEY_PATH="./AuthKey.p8" APPLE_API_KEY_ID="KEY123" \
+        "$PROJECT_DIR/scripts/build-dmg.sh" --resume-notarize 2>&1)"
+rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "$FAKE_SUBMISSION" \
+   && echo "$out" | grep -q "must be an absolute path" \
+   && ! echo "$out" | grep -qi "needs APPLE_ID"; then
+    pass "--resume-notarize names the broken API key cause instead of asking for APPLE_ID"
+else
+    fail "expected API key path refusal on resume; got rc=$rc out: $out"
+fi
 clear_notarize_state
 fi
 
@@ -1277,6 +1287,56 @@ if [ -n "$NOTARIZE_GATE" ] \
     pass "notarization is still gated on APPLE_SIGNING_IDENTITY alone"
 else
     fail "the notarize block is no longer gated on APPLE_SIGNING_IDENTITY"
+fi
+if grep -q 'release mode requires \.app notarization' "$BUILD_DMG"; then
+    pass "release mode refuses instead of silently skipping .app notarization"
+else
+    fail "the release-mode .app notarization refusal is missing"
+fi
+# Configured-but-invalid API key credentials must fail fast in both local signed
+# builds and release builds, at both .app and DMG notarization gates.
+# shellcheck disable=SC2016 # matching the literal source text, not expanding it
+if [ "$(grep -Fc 'App Store Connect API key is not ready: $(notarize_missing_summary)' "$BUILD_DMG")" -ge 2 ]; then
+    pass "both .app and DMG notarization gates reject a broken API key in signed builds"
+else
+    fail "expected both .app and DMG notarization gates to reject a broken API key"
+fi
+# notarytool_run runs inside command substitutions during retryable polls, so a
+# broken API key must return 1 with stderr output and never call die or xcrun.
+NOTARY_RUN_FN="$(awk '/^notarytool_run\(\) \{$/,/^\}$/' "$BUILD_DMG")"
+NOTARY_SUMMARY_FN="$(awk '/^notarize_missing_summary\(\) \{$/,/^\}$/' "$BUILD_DMG")"
+out="$(bash -c '
+    set -Eeuo pipefail
+    err_fired=0
+    trap "err_fired=1" ERR
+    source "$1"
+    die() { echo "DIE_CALLED:$*" >&2; exit 99; }
+    xcrun() { echo "XCRUN_CALLED:$*" >&2; exit 98; }
+    eval "$2"
+    eval "$3"
+    export APPLE_API_KEY_PATH="/nonexistent/missing.p8"
+    export APPLE_API_KEY_ID="KEY123"
+    export APPLE_ID="user@example.com"
+    export APPLE_PASSWORD="secret"
+    export APPLE_TEAM_ID="TEAM123"
+    errfile="$(mktemp)"
+    if res="$(notarytool_run info fake-id 2>"$errfile")"; then
+        echo "UNEXPECTED_OK"
+        rm -f "$errfile"
+        exit 1
+    fi
+    err="$(cat "$errfile")"
+    rm -f "$errfile"
+    printf "ERR_FIRED=%s\nSTDERR=%s\n" "$err_fired" "$err"
+' _ "$PROJECT_DIR/scripts/lib/release_notarize.sh" "$NOTARY_SUMMARY_FN" "$NOTARY_RUN_FN" 2>&1)"
+rc=$?
+if [ $rc -eq 0 ] \
+   && grep -q '^ERR_FIRED=0$' <<<"$out" \
+   && grep -q 'App Store Connect API key is not ready:.*readable, non-empty' <<<"$out" \
+   && ! grep -q 'DIE_CALLED\|XCRUN_CALLED' <<<"$out"; then
+    pass "notarytool_run returns non-zero with stderr on broken API key without die, ERR trap, or Apple ID fallback"
+else
+    fail "notarytool_run misbehaved on broken API key (rc=$rc): $out"
 fi
 # The hardened runtime + secure timestamp are required for notarization and
 # deliberately NOT used for the self-signed identity (no team for library

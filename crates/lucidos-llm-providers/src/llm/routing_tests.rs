@@ -330,7 +330,7 @@ fn prefill_body(provider: Option<ProviderKind>) -> crate::llm::prefill::PrefillB
         reply: crate::llm::prefill::ReplyShape::Json,
         wire_model: "local-model".to_string(),
         betas: Vec::new(),
-        body: bytes::Bytes::from_static(b"{}"),
+        body: std::sync::Arc::from(&b"{}"[..]),
     }
 }
 
@@ -362,7 +362,7 @@ async fn a_beat_goes_only_to_the_backend_that_served_its_turn() {
     assert!(beat(None).await.contains("cannot prefill"));
     assert_eq!(
         beat(Some(ProviderKind::Vertex)).await,
-        lucidos_core::llm::routing::unconfigured_message(ProviderKind::Vertex)
+        lucidos_engine::llm::routing::unconfigured_message(ProviderKind::Vertex)
     );
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(beat(Some(ProviderKind::Local))
@@ -865,5 +865,5 @@ mod concrete_lineage {
         (router, seen)
     }
 
-    use lucidos_core::llm::routing::lineage_stub::lineage_registry;
+    use lucidos_engine::llm::routing::lineage_stub::lineage_registry;
 }

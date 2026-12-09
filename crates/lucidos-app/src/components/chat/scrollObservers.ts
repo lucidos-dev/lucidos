@@ -14,7 +14,7 @@ import {
   landingGlideInFlight,
 } from './scrollNavigation';
 import { isAtLiveEdge, notAtTop, isScrollable, scrolledFromTop, awayFromBottom } from './scrollSurface';
-import { readerGestureActive, attachReaderInput, readerScrollOwed } from './readerInput';
+import { readerGestureActive, attachReaderInput, readerScrollOwed, wheelLeavesTheLiveEdge } from './readerInput';
 import {
   followState,
   wakeParkedRide,
@@ -86,6 +86,13 @@ function liesInFullView(node: Node | null, container: HTMLElement): boolean {
 function attachReaderGestures(el: HTMLElement): () => void {
   if (typeof el.addEventListener !== 'function') return () => {};
   const detachInput = attachReaderInput(el);
+  const onWheel = (e: WheelEvent) => {
+    if (followState() !== 'riding' || !wheelLeavesTheLiveEdge(e, el)) return;
+    scrollPosition.transition({
+      type: 'scroll', atEdge: false, tookOver: true, gesture: true, placement: false, live: transcriptIsLive(),
+    });
+    if (followState() !== 'riding') leaveTheRide();
+  };
   const onDescendantKey = (e: KeyboardEvent) => {
     if (e.target === el || !isScrollKeyPress(e)) return;
     markRevealScroll(el);
@@ -96,9 +103,11 @@ function attachReaderGestures(el: HTMLElement): () => void {
     markRevealScroll(el);
   };
 
+  el.addEventListener('wheel', onWheel as EventListener, { passive: true });
   el.addEventListener('keydown', onDescendantKey);
   el.addEventListener('focusin', onFocusIn, { passive: true });
   return () => {
+    el.removeEventListener('wheel', onWheel as EventListener);
     el.removeEventListener('keydown', onDescendantKey);
     el.removeEventListener('focusin', onFocusIn);
     detachInput();

@@ -1,6 +1,5 @@
 use crate::test_support::test_db_url;
 
-#[cfg(test)]
 pub async fn boot_mock_engine(
     db: &str,
 ) -> (
@@ -30,7 +29,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
     };
     use crate::runtime::agent_driver::CodingAgentDriver;
     use crate::runtime::agent_sign_in::{mcp_login_suggestion, SignInReason, SignInSuggestion};
-    use crate::runtime::binary_probe::{detect_cli_binary, detect_cli_binary_with_version};
+    use crate::runtime::binary_probe::detect_cli_binary;
     use crate::runtime::{AgentId, CodingAgent};
     use async_trait::async_trait;
     use std::sync::{Arc, OnceLock};
@@ -601,14 +600,12 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
             &self,
             override_path: Option<&str>,
         ) -> crate::runtime::agent_runtime::AgentBinaryStatus {
-            detect_cli_binary_with_version(
-                self.id.as_str(),
+            detect_cli_binary(
                 self.binary_name(),
                 std::ffi::OsString::from(self.binary_name()),
                 override_path,
                 self.binary_key,
             )
-            .await
         }
     }
 
@@ -667,6 +664,7 @@ pub async fn boot_mock_engine_with_host(
     std::sync::Arc<crate::engine::LucidosEngine>,
     tempfile::TempDir,
 ) {
+    crate::core::secret_store::key_store::install_test_key_store();
     let workspace = tempfile::tempdir().unwrap();
     let engine = std::sync::Arc::new(
         crate::engine::LucidosEngine::new_with_settlement(
@@ -698,26 +696,19 @@ pub async fn boot_mock_engine_with_host(
     (engine, workspace)
 }
 
-pub struct Fixed384Embedder;
-
-#[async_trait::async_trait]
-impl crate::memory::EmbeddingProvider for Fixed384Embedder {
-    async fn embed(
-        &self,
-        _text: &str,
-    ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(vec![0.1f32; 384])
-    }
-    async fn embed_batch(
-        &self,
-        texts: &[&str],
-    ) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(texts.iter().map(|_| vec![0.1f32; 384]).collect())
-    }
-    fn dimensions(&self) -> usize {
-        384
-    }
-    fn model_id(&self) -> &str {
-        "test-fixed-384"
-    }
+pub async fn spawn_self_signed_ok_upstream() -> String {
+    crate::net_config::install_crypto_provider();
+    let (cert_pem, key_pem) = crate::test_support::self_signed_pem();
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem, key_pem)
+        .await
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new().fallback(|| async { "ok" });
+    tokio::spawn(async move {
+        let _ = axum_server::from_tcp_rustls(listener, tls)
+            .serve(app.into_make_service())
+            .await;
+    });
+    format!("https://127.0.0.1:{port}")
 }

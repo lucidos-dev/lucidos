@@ -19,8 +19,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '../../../../../..');
 
 const GRANT_SCOPE_SOURCES: Record<string, string> = {
-  google_drive: 'crates/lucidos-core/src/core/backup/google_drive.rs',
-  dropbox: 'crates/lucidos-core/src/core/backup/dropbox.rs',
+  google_drive: 'crates/lucidos-snapshot/src/core/backup/google_drive.rs',
+  dropbox: 'crates/lucidos-snapshot/src/core/backup/dropbox.rs',
 };
 
 function rustGrantScopes(id: string): string[] {

@@ -10,22 +10,23 @@ export function startDeferredBackgroundChecks() {
   let checks: Checks | undefined;
   let stopped = false;
   let loading: Promise<void> | null = null;
-  const preload = () => {
+  const start = (onDemand: boolean) => {
     if (stopped || checks) return Promise.resolve();
-    return loading ??= initialize().catch((error) => {
+    return loading ??= initialize(onDemand).catch((error) => {
       if (stopped) return;
       showToast(`Background checks could not start: ${errorDetail(error)}`, 'error', {
-        key: 'background-checks-startup', action: { label: 'Retry', onClick: () => { void preload(); } },
+        key: 'background-checks-startup', action: { label: 'Retry', onClick: () => { void start(true); } },
       });
     }).finally(() => { loading = null; });
   };
-  async function initialize() {
-    if (!await background.preload()) throw new Error('Code could not load. Retry or refresh Lucidos.');
+  async function initialize(onDemand: boolean) {
+    const loaded = onDemand ? await background.preload() : await background.prefetch();
+    if (!loaded) throw new Error('Code could not load. Retry or refresh Lucidos.');
     if (stopped) return;
     checks = background.get().startBackgroundChecks();
     removeToast('background-checks-startup');
   }
-  prefetchWhenIdle({ preload });
+  prefetchWhenIdle({ preload: () => start(false) });
   return {
     refreshEngine: () => checks?.refreshEngine(),
     refreshRelease: () => checks?.refreshRelease(),

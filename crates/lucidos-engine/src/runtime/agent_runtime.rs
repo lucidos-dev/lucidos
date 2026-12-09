@@ -19,7 +19,7 @@ use uuid::Uuid;
 pub use lucidos_core::runtime::{
     forwards_verbatim, AgentEvent, AgentExitFacts, AgentInput, AgentPermissionRequest,
     AgentUsageSnapshot, CodingAgent, ControlRequest, InputWithdrawal, McpServerStatus,
-    SessionContextBlock, WithdrawRequest,
+    SessionContextBlock, ToolCallStatus, WithdrawRequest,
 };
 
 pub use crate::llm::coding_agent_models::AccountPin;

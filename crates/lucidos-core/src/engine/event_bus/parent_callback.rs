@@ -20,7 +20,8 @@ struct ChildRow {
     holds_live_wait: bool,
     status: ThreadStatus,
     coding_agent_change_state: ChangeStateKind,
-    integrated_hardening_hold: bool,
+    coding_agent_integrated: bool,
+    hardening_hold: bool,
     parent_is_coding_agent: Option<bool>,
     parent_wake_requested: Option<bool>,
     wake_mode: Option<String>,
@@ -44,10 +45,9 @@ fn child_row_sql() -> String {
         "SELECT c.parent_thread_id, c.is_coding_agent, c.title, \
             c.first_message, c.parent_callback_pending, c.is_stopped_child, \
             c.live_event_wait_count > 0 AS holds_live_wait, c.status, \
-            c.coding_agent_change_state, c.parent_wake_requested, c.wake_mode, \
+            c.coding_agent_change_state, c.coding_agent_integrated, c.parent_wake_requested, c.wake_mode, \
             c.keep_alive_turn, \
-            (c.coding_agent_integrated AND COALESCE(c.coding_agent_unproposed_reason = $4, FALSE)) \
-                AS integrated_hardening_hold, \
+            COALESCE(c.coding_agent_unproposed_reason = $4, FALSE) AS hardening_hold, \
             (c.successor_thread_id IS NOT NULL OR {}) AS handed_off, \
             p.is_coding_agent AS parent_is_coding_agent, \
             {} AS batch_still_working \
@@ -101,6 +101,23 @@ const BATCH_ABORT_SUMMARY: &str = "This child's turn was aborted before it finis
      with no report of its own, and nothing will resume it. It was the last child of your \
      wake-when-all-done batch still working, so this card wakes you to combine what the \
      batch filed. Send it a follow-up with follow_up_child_thread if you need its part.";
+
+const ORDINARY_HARDENING_HOLD_NOTE: &str = "Work is held, unproposed, for missing hardening. \
+     Ask the child to run /harden, or spawn children whose branch you will merge with --integrated.";
+
+fn integrated_hardening_hold_summary(last_response: Option<&str>) -> String {
+    format!(
+        "Integrated work is held for missing hardening. Ask the child to run /harden and report back.\n\n{}",
+        last_response.unwrap_or_default()
+    )
+}
+
+fn prefix_ordinary_hardening_hold(last_response: Option<&str>) -> String {
+    match last_response.filter(|text| !text.is_empty()) {
+        Some(text) => format!("{ORDINARY_HARDENING_HOLD_NOTE}\n\n{text}"),
+        None => ORDINARY_HARDENING_HOLD_NOTE.to_string(),
+    }
+}
 
 fn restart_cut_without_resume(
     event: &ThreadEvent,
@@ -243,11 +260,15 @@ struct ChildCompletion {
 /// way back up. Closing it properly means asking whether a turn is really in
 /// flight, which only the engine can answer: the bus cannot see
 /// `active_threads`.
-pub(super) struct ParentWake {
-    pub(super) prev_status: String,
+#[doc(hidden)]
+pub struct ParentWake {
+    #[doc(hidden)]
+    pub prev_status: String,
     /// INVARIANT: Nullable: a thread that has never been revived carries no stamp.
-    pub(super) prev_revived_at: Option<chrono::DateTime<Utc>>,
-    pub(super) revived_at: chrono::DateTime<Utc>,
+    #[doc(hidden)]
+    pub prev_revived_at: Option<chrono::DateTime<Utc>>,
+    #[doc(hidden)]
+    pub revived_at: chrono::DateTime<Utc>,
 }
 
 impl EventBus {
@@ -349,7 +370,7 @@ impl EventBus {
         ) {
             return;
         }
-        match crate::core::snapshot::boundary::thread_turn_after_restore(
+        match lucidos_store::core::restore_boundary::thread_turn_after_restore(
             &self.pool,
             child_thread_id,
         )
@@ -409,7 +430,8 @@ impl EventBus {
             parent_is_coding_agent,
             parent_wake_requested,
             batch_still_working,
-            integrated_hardening_hold,
+            coding_agent_integrated,
+            hardening_hold,
             ..
         } = row
         else {
@@ -562,8 +584,12 @@ impl EventBus {
 
         let last_response = self.last_response_text(child_thread_id).await;
 
-        let reports_hardening_hold =
-            integrated_hardening_hold && matches!(event, ThreadEvent::CodingAgentIdled { .. });
+        let reports_integrated_hardening_hold = coding_agent_integrated
+            && hardening_hold
+            && matches!(event, ThreadEvent::CodingAgentIdled { .. });
+        let reports_ordinary_hardening_hold = !coding_agent_integrated
+            && hardening_hold
+            && matches!(event, ThreadEvent::CodingAgentIdled { .. });
         let (status, summary, cap) = match event {
             ThreadEvent::CodingAgentIdled {
                 reason: Some(reason),
@@ -578,19 +604,20 @@ impl EventBus {
                 INTERRUPTED_SUMMARY.to_string(),
                 SUCCESS_SUMMARY_CAP,
             ),
-            ThreadEvent::CodingAgentIdled { .. } if reports_hardening_hold => (
+            ThreadEvent::CodingAgentIdled { .. } if reports_integrated_hardening_hold => (
                 ChildCompletionStatus::Failure,
-                format!(
-                    "Integrated work is held for missing hardening. Ask the child to run /harden and report back.\n\n{}",
-                    last_response.as_deref().unwrap_or_default()
-                ),
+                integrated_hardening_hold_summary(last_response.as_deref()),
                 SUCCESS_SUMMARY_CAP,
             ),
             ThreadEvent::CodingAgentIdled {
                 has_changes: true, ..
             } => (
                 ChildCompletionStatus::Success,
-                last_response.clone().unwrap_or_default(),
+                if reports_ordinary_hardening_hold {
+                    prefix_ordinary_hardening_hold(last_response.as_deref())
+                } else {
+                    last_response.clone().unwrap_or_default()
+                },
                 SUCCESS_SUMMARY_CAP,
             ),
             ThreadEvent::CodingAgentIdled {
@@ -652,7 +679,7 @@ impl EventBus {
                 status,
                 summary: cap_summary(summary, cap),
                 terminal_event_id,
-                delivery: if reports_hardening_hold {
+                delivery: if reports_integrated_hardening_hold {
                     Delivery::Wake
                 } else {
                     Delivery::for_report(
@@ -763,6 +790,8 @@ impl EventBus {
             status,
             coding_agent_change_state,
             parent_is_coding_agent,
+            coding_agent_integrated,
+            hardening_hold,
             ..
         } = row
         else {
@@ -777,21 +806,42 @@ impl EventBus {
             child_thread_id,
             parent_id
         );
-        let summary = self
-            .last_response_text(child_thread_id)
-            .await
-            .unwrap_or_default();
+        let last_response = self.last_response_text(child_thread_id).await;
+        let has_changes = !(is_coding_agent && coding_agent_change_state == ChangeStateKind::None);
+        let reports_integrated_hardening_hold =
+            is_coding_agent && coding_agent_integrated && hardening_hold;
+        let reports_ordinary_hardening_hold =
+            is_coding_agent && !coding_agent_integrated && hardening_hold && has_changes;
+        let (completion_status, summary, delivery) = if reports_integrated_hardening_hold {
+            (
+                ChildCompletionStatus::Failure,
+                integrated_hardening_hold_summary(last_response.as_deref()),
+                Delivery::Wake,
+            )
+        } else if !has_changes {
+            (
+                ChildCompletionStatus::NoChanges,
+                last_response.unwrap_or_default(),
+                delivery,
+            )
+        } else {
+            (
+                ChildCompletionStatus::Success,
+                if reports_ordinary_hardening_hold {
+                    prefix_ordinary_hardening_hold(last_response.as_deref())
+                } else {
+                    last_response.unwrap_or_default()
+                },
+                delivery,
+            )
+        };
         self.deliver_child_completion(
             ChildCompletion {
                 child_thread_id,
                 parent_id,
                 parent_is_coding_agent,
                 label: child_label(title, first_msg),
-                status: if is_coding_agent && coding_agent_change_state == ChangeStateKind::None {
-                    ChildCompletionStatus::NoChanges
-                } else {
-                    ChildCompletionStatus::Success
-                },
+                status: completion_status,
                 summary: cap_summary(summary, SUCCESS_SUMMARY_CAP),
                 terminal_event_id: None,
                 delivery,
@@ -1255,10 +1305,8 @@ impl EventBus {
     /// can put it back. `None` means the parent's row is gone, so the UPDATE
     /// matched nothing and there is nothing to undo. Rationale and invariants:
     /// `docs/plans/2026-08-19-waking-a-parent-starts-its-exchange.md`.
-    pub(super) async fn update_parent_after_child_terminal(
-        &self,
-        parent_id: Uuid,
-    ) -> Option<ParentWake> {
+    #[doc(hidden)]
+    pub async fn update_parent_after_child_terminal(&self, parent_id: Uuid) -> Option<ParentWake> {
         // INVARIANT: The self-join reads the pre-UPDATE row in the same statement, so the
         // rollback value cannot be a second query racing the write.
         //
@@ -1347,11 +1395,8 @@ impl EventBus {
     /// Takes the pool rather than `&self`, for the reason
     /// `authorize_child_follow_up` does: the whole thing is one guarded query,
     /// so it is directly testable without standing up a bus.
-    pub(super) async fn undo_parent_wake(
-        pool: &sqlx::PgPool,
-        parent_id: Uuid,
-        wake: Option<&ParentWake>,
-    ) {
+    #[doc(hidden)]
+    pub async fn undo_parent_wake(pool: &sqlx::PgPool, parent_id: Uuid, wake: Option<&ParentWake>) {
         let Some(wake) = wake else { return };
         if let Err(e) = sqlx::query(
             "UPDATE thread_summaries SET status = $2, last_revived_at = $3 \
@@ -1399,22 +1444,28 @@ impl EventBus {
     pub async fn refire_unprocessed_child_completions(&self) -> usize {
         // INVARIANT: Restored completion cards are history on every boot, including
         // after the first-boot marker is gone. An unknown floor refuses wakes.
-        let floor = match crate::core::snapshot::boundary::read(&self.pool).await {
+        let floor = match lucidos_store::core::restore_boundary::read(&self.pool).await {
             Ok(boundary) => boundary.map_or(0, |boundary| boundary.event_sequence),
             Err(error) => {
                 crate::log_legacy!("[FanOut] restore boundary unavailable: {}", error);
                 return 0;
             }
         };
+        // INVARIANT: A later completion on the same parent is itself a
+        // non-excluded event, so only each parent's newest one can qualify.
         let rows: Vec<(Uuid, String, Option<String>, bool)> = match sqlx::query_as(
             "SELECT e.id, e.aggregate_id, e.payload->>'child_thread_id', p.is_coding_agent \
-             FROM events e \
+             FROM ( \
+               SELECT DISTINCT ON (aggregate_id) id, aggregate_id, sequence, payload \
+               FROM events \
+               WHERE aggregate = 'thread' \
+                 AND event_type = 'ChildThreadCompleted' AND sequence > $4 \
+               ORDER BY aggregate_id, sequence DESC \
+             ) e \
              JOIN thread_summaries p ON p.thread_id = e.aggregate_id::uuid \
              LEFT JOIN thread_summaries c \
                ON c.thread_id::text = e.payload->>'child_thread_id' \
-             WHERE e.aggregate = 'thread' \
-               AND e.event_type = 'ChildThreadCompleted' AND e.sequence > $4 \
-               AND p.state IS DISTINCT FROM 'discarded' \
+             WHERE p.state IS DISTINCT FROM 'discarded' \
                AND c.wake_mode IS DISTINCT FROM $3 \
                AND NOT EXISTS ( \
                  SELECT 1 FROM events later \

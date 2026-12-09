@@ -9,7 +9,7 @@ import { WRAPPER_SHELLS } from '../thread-events/tool-descriptions';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '../../../../..');
-const ENGINE_CORE = 'crates/lucidos-core/src/core/mod.rs';
+const ENGINE_CORE = 'crates/lucidos-events/src/core/tool_describe.rs';
 
 function rustShells(file: string, name: string): string[] {
   const src: string = readFileSync(resolve(REPO_ROOT, file), 'utf8');

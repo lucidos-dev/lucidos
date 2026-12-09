@@ -41,6 +41,8 @@ route /chat/queued-message/remove post
 route /chat/settings post
 route /chat/stream post
 route /coding-agent/intelligence-ladder get
+route /coding-agents/:agent/install post
+route /coding-agents/:agent/remove post
 route /coding-agents/pi/anthropic/v1/messages post
 route /coding-agents/pi/install post
 route /coding-agents/pi/openai-completions/chat/completions post
@@ -48,6 +50,10 @@ route /coding-agents/pi/openai-responses/responses post
 route /coding-agents/pi/remove post
 route /coding-agents/pi/status get
 route /coding-agents/pi/vertex/publishers/google/models/:call post
+route /coding-agents/updates get
+route /coding-agents/updates/check post
+route /coding-agents/updates/install-all post
+route /coding-agents/updates/skip post
 route /command-checkpoint/diff get
 route /command-checkpoint/undo post
 route /command-permission/consent post
@@ -78,6 +84,9 @@ route /disk-usage/summary get
 route /disk-usage/worktrees get
 route /disk-usage/worktrees/:thread_id/cleanup post
 route /email-account get
+route /email/mail/:action post
+route /email/mail/send post
+route /email/mailbox post
 route /email/send post
 route /engine/build-log get
 route /engine/changelog get
@@ -188,6 +197,7 @@ route /onepassword/test post
 route /operators/changed post
 route /operators/me get
 route /operators/people get
+route /owning-agent/sql get,post
 route /pairing-requests/changed post
 route /permission-requests post
 route /permissions get
@@ -223,12 +233,15 @@ route /providers/github-copilot/device/start post
 route /providers/github-copilot/sign-out post
 route /providers/github-copilot/status get
 route /proxy-modules/reload post
+route /proxy-url any
 route /proxy/:name any
 route /proxy/:name/ any
 route /proxy/:name/*path any
 route /push/subscribe post
 route /push/unsubscribe post
 route /push/vapid-key get
+route /raw-credential-grants delete,get
+route /raw-credential-uses get
 route /recall/date get
 route /recall/find get
 route /recall/search get
@@ -287,6 +300,7 @@ route /threads/:thread_id/background-tasks/:task_id/wait get
 route /threads/:thread_id/cache-keep-alive post
 route /threads/:thread_id/cache-warmth get
 route /threads/:thread_id/cc-diff get
+route /threads/:thread_id/child-reports/ack post
 route /threads/:thread_id/child-reports/take post
 route /threads/:thread_id/confinement-tests post
 route /threads/:thread_id/context get
@@ -378,6 +392,7 @@ route /widgets/stop-reusing post
 route /workspace-label get
 route /workspace-operations post
 route /workspace-operations/receive post
+route /workspace-operations/receive-act post
 route /workspace-operations/receive-start post
 route /workspace-prompt-footprint get
 route /workspaces get
@@ -423,6 +438,12 @@ event system ClaudeGatewaySignInFailed
 event system ClaudeGatewaySignInStarted
 event system ClaudeGatewaySignedIn
 event system ClaudeGatewaySignedOut
+event system CodingAgentDownloadProgressed
+event system CodingAgentInstallFailed
+event system CodingAgentInstallStarted
+event system CodingAgentInstalled
+event system CodingAgentRemoved
+event system CodingAgentUpdatesChanged
 event system CredentialCreated
 event system CredentialDeleted
 event system CredentialRevealed
@@ -445,8 +466,10 @@ event system DiagnosticBundleReceived
 event system DiagnosticBundleSent
 event system DomainEvent
 event system DraftSubmissionAccepted
+event system EmailMailboxChanged
 event system EmailSent
 event system EmbeddingModelStatusChanged
+event system EngineBootCompleted
 event system EngineBuildCompleted
 event system EngineBuildStateChanged
 event system EngineSupervisorRespawned
@@ -516,6 +539,8 @@ event system NotificationsAllRead
 event system OAuthAccountConnected
 event system OAuthAccountDeleted
 event system OrdinarySubmissionAccepted
+event system OwningAgentActed
+event system OwningAgentSqlExecuted
 event system PairingRequestsChanged
 event system PermissionGrantsChanged
 event system PiDownloadProgressed
@@ -538,6 +563,8 @@ event system PreferencesChanged
 event system PresenceCheck
 event system ProxyConfigRejected
 event system ProxyModulesReloaded
+event system RawCredentialAccessGranted
+event system RawCredentialAccessRevoked
 event system RecommendedCleanupCompleted
 event system RecommendedCleanupFailed
 event system RecommendedCleanupProgress
@@ -635,6 +662,7 @@ event thread ChangeWithdrawn
 event thread ChatSettingsChanged
 event thread ChatTurnSettingsResolved
 event thread ChildReportFiled
+event thread ChildReportTakeOffered
 event thread ChildReportTaken
 event thread ChildThreadCompleted
 event thread ChildThreadDetached
@@ -789,5 +817,5 @@ event thread WidgetUnpinned
 event thread WorkDelegated
 event thread WorkingUnderstandingWritten
 event thread WorktreeCleaned
-wire crates/lucidos-app/src/generated/thread-event-wire.ts c3019a386532a0723c164ddd61839ff96426729ecc09ddfb219dafe3d9e5e2d2
-wire crates/lucidos-app/src/generated/thread-lifecycle.ts ef637d7faf95b4bc084df19c2cd5066de49bf33a870522fba97fd3ba41548bba
+wire crates/lucidos-app/src/generated/thread-event-wire.ts 776bcf7178a3820fc04b76590f3472a5abadbdb2c43864873c0c5b8ddee080cd
+wire crates/lucidos-app/src/generated/thread-lifecycle.ts 916566717fbffa040af216dca8a8e173ec77f412cc17417cb1635d09370772ae

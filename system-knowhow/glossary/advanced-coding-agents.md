@@ -42,7 +42,7 @@ The *landing lane*'s line in the Lucidos menu says where it stands: "Main check:
 ### Main-check setting
 Which workspace runs the *main check* (ADR 0694), in Settings → Coding Agents. `here`: this workspace checks every new `main` and repairs a red one. `another-host`: another workspace checks `main`, so nothing starts here. `off`: no main check covers this workspace.
 
-Unset, it is `here` in a checkout that can run the main check, else `off`. Under `here` and `another-host`, `/harden` leaves the slow suites to the main check. Under `off`, it runs every suite before a change lands. Two workspaces set to `here` both check and both repair: set one of them to `another-host`. `lucidos main-check setting` prints it.
+Unset, it is `here` in a checkout that can run the main check, else `off`. Under `here` and `another-host`, `/harden` leaves the slow suites to the main check. Under `off`, it runs every suite before a change lands. Two workspaces set to `here` both check and both repair: set one of them to `another-host`. A workspace an agent, demo, eval or e2e run made always acts as `another-host` (ADR 0868). `lucidos main-check setting` prints it.
 
 ### Main repair
 The single repair that owns open main-check failures and flaky tests (ADR 0682). Its fix-thread identity stays stable across continued failures.
@@ -81,29 +81,29 @@ Cancel reaches the *landing lane* too. A member waiting there leaves it, and a *
 **The sweep is the prompt's form.** Ask Lucidos to apply everything as it settles, and it applies what is ready now. It also adds a *standing apply* to every *settling* thread whose change Lucidos applies, even one with no change yet. An *external-repo coding-agent thread* is passed over, having no change to apply. The batch's **Cancel** in the Lucidos menu takes back the whole sweep. The Changes panel's **Apply all on settle** arms only the changes it lists (*standing apply*).
 
 ### Standing apply
-The owner's instruction to *Apply* a *change* once its thread finishes: pressed while the thread settles, carried out by the engine later (ADR 0168 clause 5). It replaces the Apply button on an unsettled thread, so nothing on either surface renders disabled.
+The owner's instruction to *Apply* a *change* once its thread settles with a ready proposal (ADR 0168 clause 5, amended by ADR 0877). Where immediate Apply is absent, an eligible thread offers the standing apply instead of a disabled button.
 
-Two forms. **Apply on settle** arms one change, from the thread's prompt row or its Changes panel row. **Apply all on settle**, atop the Changes panel's **Not finished** section, arms each *settling* change listed there and touches nothing in **Ready**. Both follow the same rule and are one-shot. The *sweep* is the prompt's form (*Apply All*).
+Two forms. **Apply on settle** arms one thread from its prompt row, overflow menu, or Changes panel row. A coding-agent thread can be armed before it proposes a change. **Apply all on settle**, atop the Changes panel's **Not finished** section, arms the eligible unsettled rows listed there, including rows parked on a question. It touches nothing in **Ready**. The workspace *sweep* newly arms only *settling threads* (*Apply All*).
 
 It goes wherever *Apply* goes, and nowhere else. An *external-repo coding-agent thread* never gets one: Lucidos does not merge into that repo, and the thread proposes no *change*. So its prompt row draws no flag, the sweep passes it over, and the engine refuses any other arm.
 
 Nor does a change whose *Apply* hit merge conflicts. Its thread works only to resolve that merge, and the resolver lands the change itself. Its Changes panel row reads **Applying...** with "Resolving merge conflicts", and its prompt row draws no flag.
 
-It always ends. The change applies once the thread finishes and the agent has saved its last edits. A thread on an *event wait* keeps the instruction, since the wait ends by itself. A thread parked on a question, with a failed turn, or whose session stopped mid-settle never settles by itself. There the instruction is dropped and reported. It acts only on the change it was armed for, never a later one.
+It waits through an *event wait*, an open question, a failed or cut-off turn, and recoverable holds such as missing hardening. It fires once the thread is idle and settled with a ready change, no open question and no live event wait. It ends when canceled or when its work can no longer land here. An arm bound to a change never moves to a later one if its change is resolved, set aside, withdrawn, or empty.
 
 Cancel it from the control that armed it; every control is a toggle showing one shared state. A **Changes panel** row reads **✓ Applying on settle** once armed. The bulk control atop Not finished reads **✓ Applying all on settle** once all its changes are armed, and a press cancels them. On the **thread's own prompt row** it is a flag icon, filled once armed, with a matching tooltip.
 
 Cancelling stops what has not started. A change already merging or hardening finishes, and nothing applied is undone. A running *Apply All* has its own Cancel, on its Lucidos menu line.
 
 ### Settling thread
-A *coding-agent thread* that has not finished but will by itself: running, paused, or on an *event wait*. A *standing apply* waits through these, and through the moment after a turn while the agent saves its last edits. A thread parked on a question is not settling, since only you can end that. While it runs or watches an event, its *Apply* is withheld and the standing apply takes its place.
+A *coding-agent thread* that is running, paused, or on an *event wait*. This is the set the workspace sweep can newly arm. A thread parked on a question is not settling, since only you can answer, but a single *standing apply* can be armed there and wait.
 
 ### Cancel (Stop)
 The user-clicked **Stop** action on a working *coding-agent thread*. Like **Esc** in the *Claude Code* CLI, it *interrupts* the current turn but keeps the session resumable. The same `cc_session_id` and branch are kept, so the next message continues the *same* conversation (a `--resume`) with full context. It is NOT a kill and NOT a fresh start.
 
 It emits `ResponseCanceled` (the visible "Canceled" chip) and `CodingAgentIdled` (the resume anchor). *Apply*, Discard and Archive are distinct: each ends the turn with its own lifecycle event. A stopped turn proposes nothing. Its work stays on the branch as *unproposed work* with reason `turn_incomplete`, and the *Not ready* strip offers **Continue** (ADR 0400). Stopped work does not block Archive: archiving sets it aside.
 
-It routes through `interrupt_agent` (`POST /api/v1/coding-agents/stop`, default `StopReason::UserStop`). A bounded fallback hard-stops only if the agent fails to honor the interrupt. Source: `crates/lucidos-agents-api/src/engine/coding_agent/control.rs`, `agent_session/lifecycle.rs` (`idle_change_write`, `SessionEndAction`).
+It routes through `interrupt_agent` (`POST /api/v1/coding-agents/stop`, default `StopReason::UserStop`). A bounded fallback hard-stops only if the agent fails to honor the interrupt. Source: `crates/lucidos-agent-loop/src/engine/coding_agent/control.rs`, `agent_session/lifecycle.rs` (`idle_change_write`, `SessionEndAction`).
 
 ### Change
 A *coding-agent*-proposed set of file edits shown as a pending branch in the UI. It is resolved by *Apply* or Discard, or kept for later by putting its thread on *hold*. Apply is a non-disruptive merge into main; an engine-affecting change then surfaces *New version available / Switch to new version*. Lifecycle events: `ChangeProposed`, `ChangeApplied`, `ChangeDiscarded`, `ChangeSetAside`, `ChangeBroughtBack`, `ChangeWithdrawn`. Stored as a row in the `changes` table. Internal (Lucidos-repo) coding-agent threads produce changes; *external-repo coding-agent threads* skip this flow.

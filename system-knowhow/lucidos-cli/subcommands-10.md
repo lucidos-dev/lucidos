@@ -20,13 +20,11 @@ The result also reports `version_build`: `started` (started or joined), `deferre
 
 > **In-thread agent:** the chat Lucidos Agent has the `changes(action="apply")` LLM tool. It runs the same apply pipeline **in-process**. It stamps the apply as the agent, linked to the applying thread, so the route popover never mislabels it as "You". Use `changes(action="apply")` from a chat or trigger thread. Use this CLI from a `script:`-typed trigger or a bash or Python subprocess, which cannot call the in-process tool.
 
-> **Both refusals below reach the LLM tool too.** `changes(action="apply")` asks the same gate this CLI's route asks (ADR 0233). A thread that has not settled, or a change with no files left, is refused there as well. The tool error names the way forward. It offers `changes(action="apply_when_settled")` only for a *settling* thread, because `changes(action="apply_when_settled")` refuses one parked on a question.
+> **Both refusals below reach the LLM tool too.** `changes(action="apply")` asks the same gate this CLI's route asks (ADR 0233). A thread that has not settled, or a change with no files left, is refused there as well. The tool error names the way forward. It offers `changes(action="apply_when_settled")` for a *settling thread* or one parked on a question.
 
-> **Applying work that has not finished:** the agent also has two *standing apply* actions. `changes(action="apply_when_settled")` takes one thread's change, applied the moment that thread finishes. `changes(action="apply_as_they_settle")` takes everything pending that has settled, plus every *settling* thread as each one lands. Both arm the same instruction the Apply control arms from the UI. Both wait through an event wait, and drop with a report if a thread stops on a question or fails. LLM-only, with no CLI form.
+> **Applying work that has not finished:** `changes(action="apply_when_settled")` arms one eligible thread, even a coding-agent thread with no proposal yet. `changes(action="apply_as_they_settle")` applies ready changes and newly arms only *settling threads*. Unlike the single action, the sweep does not newly arm unrelated idle, failed, or question-parked threads. Both use the same *standing apply* as the UI and have no CLI form.
 
-> **Only a proposal lands.** A standing apply also drops when the settle withholds the work (`ProposalWithheld`), and the report names the reason.
-
-> **Nothing to wait for, nothing armed.** `changes(action="apply_when_settled")` refuses a thread that has already settled with nothing pending, parked on a question, or failed. So never re-arm a thread whose change just landed.
+> **Only a proposal lands.** Once armed, it waits through a question, an event wait, a failed or cut-off turn, and a recoverable `ProposalWithheld`, such as missing hardening. It fires only when the thread settles with a ready change. An arm bound to a terminal change ends instead of moving to a later change. Do not re-arm a thread just to apply work that already landed.
 
 > **Neither reaches a repo Lucidos does not apply into.** An *external-repo coding-agent thread* proposes no *change* at all, so `changes(action="apply_when_settled")` refuses one and the `changes(action="apply_as_they_settle")` sweep passes it over. That work is reviewed and pushed from the repo itself.
 
@@ -123,6 +121,27 @@ If you need the underlying URL for an operation the CLI covers, use
 § "Workspace resolution" for why. See `docs/apply-change-api.md` for the apply
 response shape and the full workflow.
 
+### `lucidos changes discard | set-aside | bring-back | revert <change-id>`
+
+Act on one change, as its buttons do. `discard` throws the pending work away.
+`set-aside` moves it out of the pending list and keeps its work, and
+`bring-back` returns it. `revert` undoes an applied change with a new commit.
+Each prints the engine's JSON reply. Add `--workspace <name>` to act in a
+workspace you created (`system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created).
+
+### `lucidos changes apply-all | discard-all`
+
+Apply every pending change whose thread has settled, or discard every pending
+change. Each prints the engine's JSON reply and takes `--workspace <name>` the
+same way.
+
+### `lucidos db query | exec --sql <statement> --workspace <name>`
+
+Run one SQL statement in a workspace you created, as its agent role. `query`
+is read-only and prints at most 1000 rows. `exec` commits and prints
+`rows_affected`. In your own workspace use `psql "$LUCIDOS_DATABASE_URL"`
+instead. Details: `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created.
+
 ### `lucidos landing`
 
 Read the *landing setting* for the current workspace.
@@ -130,8 +149,9 @@ Read the *landing setting* for the current workspace.
 ### `lucidos landing setting`
 
 Prints `here` if the workspace is a *lander*, or `another-host` if it hands
-queued Lucidos-source changes to the lander through `origin`. To change
-the setting, use **Settings → Coding Agents**.
+queued Lucidos-source changes to the lander through `origin`. A machine-made
+workspace prints `another-host` whatever it stores. To change the setting,
+use **Settings → Coding Agents**.
 
 ### `lucidos main-check status [--json]`
 

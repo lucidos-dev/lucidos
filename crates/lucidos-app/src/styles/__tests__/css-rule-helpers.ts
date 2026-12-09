@@ -14,9 +14,9 @@ export function readStyleSheet(path: string): string {
 }
 
 export const ENGINE_SERVED_CSS = [
-  'crates/lucidos-agents-api/src/api/sdk_iframe.css',
-  'crates/lucidos-agents-api/src/api/sdk_iframe_shapes.css',
-  'crates/lucidos-agents-api/src/api/sdk_iframe_control_theme_parts.css',
+  'crates/lucidos-api/src/api/sdk_iframe.css',
+  'crates/lucidos-api/src/api/sdk_iframe_shapes.css',
+  'crates/lucidos-api/src/api/sdk_iframe_control_theme_parts.css',
   'crates/lucidos-app/src/styles/generated/theme-parts-frame.css',
 ] as const;
 

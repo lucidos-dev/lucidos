@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use lucidos_core::core::event_hooks::{HOOKS_DIR, HOOK_DEFINITION_FILE};
-use lucidos_core::core::plugins::{plan_files, PlannedFile};
 use lucidos_core::core::{is_path_traversal, slug::slugify_kebab};
+use lucidos_engine::core::plugins::{plan_files, PlannedFile};
 
 use super::{contained, content_hash, definition_source, parse_definition};
 

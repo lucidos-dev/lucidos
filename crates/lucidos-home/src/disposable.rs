@@ -19,7 +19,7 @@ impl Scope {
         let scope = Self {
             root: root.canonicalize()?,
         };
-        for dir in [scope.home(), scope.app_data(), scope.private_dir()] {
+        for dir in scope.storage_dirs() {
             crate::create_new_storage_root(&dir)?;
         }
         std::fs::write(scope.root.join("scope"), "disposable-v1\n")?;
@@ -44,14 +44,27 @@ impl Scope {
         self.root.join("home")
     }
     pub fn app_data(&self) -> PathBuf {
-        self.root.join("gateway")
+        self.root.join(crate::GATEWAY_DIR_NAME)
     }
     pub fn private_dir(&self) -> PathBuf {
         self.root.join("private")
     }
 
+    pub fn workspaces(&self) -> PathBuf {
+        crate::workspaces_dir_in(&self.root)
+    }
+
+    fn storage_dirs(&self) -> [PathBuf; 4] {
+        [
+            self.home(),
+            self.app_data(),
+            self.private_dir(),
+            self.workspaces(),
+        ]
+    }
+
     fn validate_storage(&self) -> io::Result<()> {
-        for path in [self.home(), self.app_data(), self.private_dir()] {
+        for path in self.storage_dirs() {
             if path.canonicalize()? != path || !path.is_dir() {
                 return Err(io::Error::other(
                     "disposable storage must not contain symlinks",
@@ -63,7 +76,7 @@ impl Scope {
 
     fn require_fresh_storage(&self) -> io::Result<()> {
         self.validate_storage()?;
-        for path in [self.home(), self.app_data(), self.private_dir()] {
+        for path in self.storage_dirs() {
             if std::fs::read_dir(path)?.next().is_some() {
                 return Err(io::Error::other("disposable storage must be fresh"));
             }
@@ -98,7 +111,7 @@ impl Scope {
     }
 
     pub fn validate_workspace(&self, path: &Path) -> io::Result<()> {
-        let workspaces = self.app_data().join("workspaces");
+        let workspaces = self.workspaces();
         if !path.starts_with(&workspaces)
             || path == workspaces
             || path

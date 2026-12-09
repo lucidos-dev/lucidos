@@ -384,6 +384,12 @@ export async function discardAllChanges(): Promise<void> {
 
 export const STANDING_APPLY_CANCELED = 'Canceled.';
 
+export function standingApplyTooltip(armed: boolean): string {
+  return armed
+    ? 'Armed. This waits through pauses and applies once the change is ready. Click to cancel.'
+    : 'Apply automatically once the thread settles with a ready change.';
+}
+
 function setStandingApplyArmed(threadId: string, armed: boolean): void {
   if (standingApplyThreadIds.value.has(threadId) === armed) return;
   const next = new Set(standingApplyThreadIds.value);

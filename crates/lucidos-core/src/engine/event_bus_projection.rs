@@ -25,3 +25,5 @@ pub(super) mod propagation;
 mod system;
 #[path = "event_bus_projection_thread.rs"]
 mod thread;
+#[doc(hidden)]
+pub use thread::write_thread_title;

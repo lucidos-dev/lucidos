@@ -23,6 +23,7 @@ use axum::{
     Json, Router,
 };
 use futures::Stream;
+use lucidos_diagnostic_log::{line, private, Line, LogValue};
 use serde_json::{json, Value};
 
 use crate::engine::model_call::CallDetail;
@@ -139,6 +140,9 @@ pub(super) struct UsageReader {
     /// The unfinished line of an event stream, or the whole of any other answer.
     pending: Vec<u8>,
     usage: Option<ApiUsage>,
+    bytes_relayed: usize,
+    last_byte_at: Option<Instant>,
+    finish_reason_error: bool,
 }
 
 impl UsageReader {
@@ -147,10 +151,18 @@ impl UsageReader {
             event_stream,
             pending: Vec::new(),
             usage: None,
+            bytes_relayed: 0,
+            last_byte_at: None,
+            finish_reason_error: false,
         }
     }
 
-    pub(super) fn read(&mut self, chunk: &[u8]) {
+    fn read(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.bytes_relayed = self.bytes_relayed.saturating_add(chunk.len());
+        self.last_byte_at = Some(Instant::now());
         if !self.event_stream {
             if self.pending.len() + chunk.len() <= WHOLE_ANSWER_LIMIT {
                 self.pending.extend_from_slice(chunk);
@@ -171,11 +183,14 @@ impl UsageReader {
         let Some(data) = line.strip_prefix(b"data:") else {
             return;
         };
-        if let Some(frame_usage) = serde_json::from_slice::<Value>(data)
-            .ok()
-            .as_ref()
-            .and_then(usage_wire::from_sse_frame)
-        {
+        let Ok(frame) = serde_json::from_slice::<Value>(data) else {
+            return;
+        };
+        self.finish_reason_error |= frame
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            == Some("error");
+        if let Some(frame_usage) = usage_wire::from_sse_frame(&frame) {
             self.usage = Some(match self.usage {
                 Some(existing) => usage_wire::merge(existing, frame_usage),
                 None => frame_usage,
@@ -183,7 +198,7 @@ impl UsageReader {
         }
     }
 
-    pub(super) fn finish(mut self) -> Option<ApiUsage> {
+    fn finish(&mut self) -> Option<ApiUsage> {
         let rest = std::mem::take(&mut self.pending);
         if self.event_stream {
             self.read_event_line(&rest);
@@ -195,6 +210,24 @@ impl UsageReader {
         }
     }
 }
+
+enum StreamEnd {
+    UpstreamFinished,
+    UpstreamError,
+    CallerHungUp,
+}
+
+impl std::fmt::Display for StreamEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UpstreamFinished => "upstream finished",
+            Self::UpstreamError => "upstream error",
+            Self::CallerHungUp => "caller hung up",
+        })
+    }
+}
+
+impl LogValue for StreamEnd {}
 
 type RouteCapture = Box<dyn FnOnce(uuid::Uuid, RouteCaptureTask) + Send>;
 
@@ -209,16 +242,40 @@ pub(super) struct Report {
 }
 
 impl Report {
-    fn send(self) {
-        let Some(usage) = self.reader.finish() else {
-            return;
+    fn finish(&mut self, ending: StreamEnd, now: Instant) -> Result<ApiUsage, Line> {
+        self.reader.finish().ok_or_else(|| {
+            let last_byte = self.reader.last_byte_at.unwrap_or(self.started);
+            line!(
+                "WARNING: no model usage: model={model} provider={provider} ending={ending} \
+                 duration_ms={duration_ms} bytes_relayed={bytes} idle_ms={idle_ms} \
+                 finish_reason_error={finish_reason_error}",
+                model = private(&self.model),
+                provider = private(self.provider.id()),
+                ending = ending,
+                duration_ms = now.duration_since(self.started).as_millis(),
+                bytes = self.reader.bytes_relayed,
+                idle_ms = now.duration_since(last_byte).as_millis(),
+                finish_reason_error = self.reader.finish_reason_error,
+            )
+        })
+    }
+
+    fn send(mut self, ending: StreamEnd) {
+        let now = Instant::now();
+        let usage = match self.finish(ending, now) {
+            Ok(usage) => usage,
+            Err(warning) => {
+                lucidos_core::typed_log_line("Pi", warning);
+                return;
+            }
         };
         let thread_id = self.admitted.thread_id();
         let call = RouteCall {
             model: self.model,
             provider: self.provider,
             usage,
-            duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            duration_ms: u64::try_from(now.duration_since(self.started).as_millis())
+                .unwrap_or(u64::MAX),
         };
         if let Some(task) = self.admitted.report(call) {
             (self.capture)(thread_id, task);
@@ -252,9 +309,14 @@ where
                     report.reader.read(chunk);
                 }
             }
-            Poll::Ready(Some(Err(_)) | None) => {
+            Poll::Ready(item @ (Some(Err(_)) | None)) => {
                 if let Some(report) = self.report.take() {
-                    report.send();
+                    let ending = if item.is_some() {
+                        StreamEnd::UpstreamError
+                    } else {
+                        StreamEnd::UpstreamFinished
+                    };
+                    report.send(ending);
                 }
             }
             Poll::Pending => {}
@@ -266,7 +328,7 @@ where
 impl<S> Drop for Metered<S> {
     fn drop(&mut self) {
         if let Some(report) = self.report.take() {
-            report.send();
+            report.send(StreamEnd::CallerHungUp);
         }
     }
 }

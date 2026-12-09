@@ -1,7 +1,7 @@
 ---
 name: Workspace audit: prompt footprint
 description: The prompt-footprint audit section. Sections over their ceilings, clipped descriptions, unused apps and widgets, knowhow not loaded by name, and triggers listing an MCP server they never call.
-sources: ["system-knowhow/preferences.md", "system-knowhow/preferences/*.md", "crates/lucidos-engine/src/engine/prompt_footprint.rs", "crates/lucidos-agents-api/src/api/workspace_prompt_footprint.rs", "crates/lucidos-core/src/core/preference_catalog.rs"]
+sources: ["system-knowhow/preferences.md", "system-knowhow/preferences/*.md", "crates/lucidos-engine/src/engine/prompt_footprint.rs", "crates/lucidos-api/src/api/workspace_prompt_footprint.rs", "crates/lucidos-store/src/core/preference_catalog.rs"]
 ---
 
 # Workspace audit section: prompt-footprint
@@ -35,11 +35,13 @@ The three numbers come from the user's *preference*s:
 Quote them from there, never from memory.
 Read ceiling preferences from the workspace being audited. The engine-owned
 release notice cursor records which notice items the workspace has answered.
+Engine-owned backfill markers track recovery progress independently of these
+ceiling preferences.
 
 ## Checks
 
 Build-deferral settings control build admission, not footprint ceilings.
-Intelligence ladder settings, Pi's included, control which rungs an agent may pick, not footprint ceilings.
+Use the footprint ceilings above when auditing a workspace with a custom coding agent ladder or automatic coding agent updates.
 The system prompt footprint includes the held-build reading; use the measured report rather than reconstructing its text.
 
 Background extraction settings, including `reasoning_memory`, do not control this footprint.
@@ -51,6 +53,8 @@ The selected model's context budget governs request packing. Workspace preferenc
 The public webhook URL configures ingress monitoring. Footprint ceilings come from the prompt-footprint settings above.
 
 The landing setting controls which source workspace builds landing batches. Read footprint measurements from the workspace the audit covers.
+
+Engine-only migration done-markers (`PrefAccess::Engine`) are never exposed to prompts and do not affect workspace footprint ceilings.
 
 For each finding, capture: **location** (the section id, then the item id),
 **what's wrong**, **which reference owns the rule**, **suggested fix**.

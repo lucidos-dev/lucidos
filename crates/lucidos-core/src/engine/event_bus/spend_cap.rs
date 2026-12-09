@@ -1,14 +1,14 @@
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
-use crate::llm::spend_cap::{
-    SpendCapHold, SpendCapHoldChange, SpendCapHoldEndCause, SpendCapReached,
+use lucidos_events::llm::spend_cap::{
+    SpendCapHold, SpendCapHoldChange, SpendCapHoldEndCause, SpendCapPolicy, SpendCapReached,
 };
-use crate::llm::ProviderKind;
+use lucidos_events::llm::ProviderKind;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[async_trait::async_trait]
-impl crate::llm::spend_cap::SpendCapPolicy for EventBus {
+impl SpendCapPolicy for EventBus {
     async fn check(
         &self,
         provider: Option<ProviderKind>,

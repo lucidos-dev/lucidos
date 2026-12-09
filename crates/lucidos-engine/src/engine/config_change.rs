@@ -476,7 +476,7 @@ pub struct UndoTargets<'a> {
     pub pool: &'a sqlx::PgPool,
     pub bus: &'a crate::engine::event_bus::EventBus,
     pub triggers: crate::engine::trigger_writes::TriggerRegistryWriter<'a>,
-    pub mcp: &'a crate::mcp::McpManager,
+    pub mcp: std::sync::Arc<dyn crate::mcp::McpManagerHandle>,
 }
 
 impl LucidosEngine {
@@ -485,7 +485,7 @@ impl LucidosEngine {
             pool: self.pool(),
             bus: &self.event_bus,
             triggers: self.trigger_registry_writer(),
-            mcp: &self.mcp_manager,
+            mcp: self.mcp_manager(),
         }
     }
 }
@@ -508,7 +508,7 @@ pub async fn apply_undo(
     let actor = Some(actor);
     match undo {
         ConfigUndo::RemoveRepository { repo_id } => {
-            Ok(RepositoryStore::unregister(pool, bus, repo_id, actor).await?)
+            Ok(RepositoryStore::unregister(pool, *bus, repo_id, actor).await?)
         }
         ConfigUndo::RestoreRepository {
             repo_id,
@@ -527,7 +527,7 @@ pub async fn apply_undo(
             let root_commit_sha = crate::engine::git_ops::root_commit_sha(root).await;
             RepositoryStore::register(
                 pool,
-                bus,
+                *bus,
                 &name,
                 &path,
                 description.as_deref(),
@@ -582,13 +582,13 @@ pub async fn apply_undo(
             service_name,
             auth_type,
         } => match CredentialStore::id_of(pool, &service_name, auth_type).await? {
-            Some(id) => Ok(CredentialStore::delete(pool, bus, id, actor).await?),
+            Some(id) => Ok(CredentialStore::delete(pool, *bus, id, actor).await?),
             None => Ok(false),
         },
         ConfigUndo::RestoreCredential {
             service_name,
             metadata,
-        } => Ok(CredentialStore::restore(pool, bus, &service_name, &metadata, actor).await?),
+        } => Ok(CredentialStore::restore(pool, *bus, &service_name, &metadata, actor).await?),
     }
 }
 

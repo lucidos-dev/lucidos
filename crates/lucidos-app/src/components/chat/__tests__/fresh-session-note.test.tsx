@@ -37,6 +37,13 @@ describe('a fresh session is noted in the thread', () => {
     expect(s).toContain('The provider blocked the previous session');
   });
 
+  it('discloses that a workspace move started Claude Code fresh', () => {
+    const [note] = notes(turnStartingWith({ kind: 'fresh', reason: 'workspace-relocated' }));
+    expect(note).toMatchObject({ reason: 'workspace-relocated' });
+    expect(JSON.stringify(FreshSessionRow({ event: note })))
+      .toContain('The workspace moved, and this Claude Code session could not be resumed there.');
+  });
+
   it.each([
     ['a first session', { kind: 'first' } as const],
     ['a resumed session', { kind: 'resumed' } as const],

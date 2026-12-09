@@ -3,7 +3,7 @@
 
 use super::SavedDraftSnapshot;
 use crate::core::{ModelDefaults, PreferenceStore, ResolvedModelSelection};
-use crate::llm::model_registry::{resolve_route, ProviderKind};
+use lucidos_events::llm::model_registry::{resolve_route, ProviderKind};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -64,7 +64,7 @@ impl SavedDraftSnapshot {
         let route = resolve_route(&registry, model, chosen, is_configured)
             .map_err(|_| "draft_provider_unconfigured")?;
         let effort = resolved.reasoning_effort.as_deref().and_then(|effort| {
-            crate::llm::reasoning::clamp_effort(effort, route.provider, &route.wire_id)
+            lucidos_events::llm::reasoning::clamp_effort(effort, route.provider, &route.wire_id)
         });
         if selection.reasoning_effort.is_some() && effort != selection.reasoning_effort.as_deref() {
             return Err("draft_reasoning_effort_unsupported".into());
@@ -79,8 +79,8 @@ impl SavedDraftSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::model_registry::{empty, ModelRouting};
     use crate::test_support::{setup_test_db, teardown_test_db};
+    use lucidos_events::llm::model_registry::{empty, ModelRouting};
     use serde_json::json;
 
     #[tokio::test]

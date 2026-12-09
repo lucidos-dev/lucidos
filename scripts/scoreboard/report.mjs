@@ -258,6 +258,59 @@ function counts(map) {
   return [...shown, ...(rest > 0 ? [`and ${rest} more`] : [])].join(', ');
 }
 
+function percentileCells(summary) {
+  return [summary.n, ...(summary.tooFew ? ['-', '-'] : [minutes(summary.p50), minutes(summary.p90)])];
+}
+
+function formatEngineBreakdown({ builds, changes }) {
+  const out = ['Engine build breakdown: per build completion (minutes)'];
+  const outcomes = Object.entries(builds.by_outcome);
+  for (const [outcome, { coverage }] of outcomes) {
+    const { total, joined, missing, attempts } = coverage;
+    const histogram = Object.entries(attempts).map(([n, frequency]) => `${n}=${frequency}`).join(', ');
+    out.push(`${outcome}: joined ${joined}/${total} builds; missing: ${counts(missing)}; attempts: ${histogram || 'none'}`);
+  }
+  if (builds.skipped_locked) out.push(`skipped-locked: ${builds.skipped_locked} (not split)`);
+  if (outcomes.length) {
+    const labels = {
+      duration: 'total duration', slot_wait: 'slot wait', compile: 'compile',
+      in_slot_rest: 'preflight, publish and other in-slot work', retry: 'retries and checks between attempts',
+      outside_slot: 'startup and final verification outside slot',
+    };
+    out.push(table(['outcome', 'component', 'n', 'p50', 'p90'], outcomes.flatMap(([outcome, { parts }]) =>
+      Object.entries(labels).map(([key, label]) => [outcome, label, ...percentileCells(parts[key])]))));
+  } else if (!builds.skipped_locked) out.push('No build completions on record');
+
+  out.push('Engine build breakdown: per engine change (minutes)');
+  const { total, covered, missing, sole, shared, timing } = changes.coverage;
+  out.push(`covered ${covered}/${total} engine changes; missing: ${counts(missing)}; sole ${sole}, shared ${shared}; timing: ${counts(timing)}`);
+  if (total) {
+    const labels = { queue: 'total queue', behind_build: 'behind another build', start_delay: 'start delay', build_time: 'build time' };
+    out.push(table(['component', 'n', 'p50', 'p90'], Object.entries(labels).map(([key, label]) =>
+      [label, ...percentileCells(changes.parts[key])])));
+  }
+  if (outcomes.length || total) out.push('Dashes mark small samples. Component percentiles need not add up to the total percentile.');
+  return out;
+}
+
+function formatReadyToLandBreakdown({ coverage, parts, longest }) {
+  const missing = Object.values(coverage.missing).reduce((sum, n) => sum + n, 0);
+  const missingDetail = missing ? ` (${counts(coverage.missing)})` : '';
+  const visits = `${coverage.closed}/${coverage.visits} closed visits across ${coverage.changes} changes`;
+  const repeats = `${coverage.repeat_visits} repeat visits across ${coverage.changes_with_repeats} changes`;
+  const waits = `${coverage.with_apply_wait} with Apply wait, ${coverage.standing_apply_at_entry} with standing Apply at entry, ${coverage.no_apply_wait_other} other with no Apply wait`;
+  const unclosed = `${coverage.open} open, ${coverage.unknown} unknown, ${missing} missing${missingDetail}`;
+  const labels = { visit: 'visit', apply_wait: 'Apply wait', rest: 'rest', apply_wait_when_recorded: 'Apply wait when recorded' };
+  return [
+    'Ready-to-land breakdown (minutes)',
+    `${visits}; ${repeats}; ${waits}; ${unclosed}`,
+    table(['part', 'n', 'p50', 'p90'], Object.entries(labels).map(([key, label]) => [label, ...percentileCells(parts[key])])),
+    parts.visit.tooFew
+      ? 'Visits at or above p90: - (too few closed visits)'
+      : `Of ${longest.visits} visits at or above p90, Apply wait took most of ${longest.apply_majority}.`,
+  ];
+}
+
 export function formatText(r) {
   const out = [];
   const section = (title) => out.push('', `== ${title}`);
@@ -271,6 +324,7 @@ export function formatText(r) {
 
   section('Stages (minutes per closed visit)');
   out.push(table(['stage', 'visits', 'open', 'unknown'], Object.entries(r.stages).map(([s, v]) => [s, cell(v.visits), v.open, v.unknown])));
+  out.push('', ...formatReadyToLandBreakdown(r.unit_costs.ready_to_land_breakdown));
 
   const recent = [...r.changes].sort((a, b) => (b.live_at ?? b.landed_at ?? '').localeCompare(a.live_at ?? a.landed_at ?? ''));
   section(`Changes, latest landed first (${Math.min(TEXT_ROWS, recent.length)} of ${recent.length})`);
@@ -304,6 +358,7 @@ export function formatText(r) {
   slots.sort((a, b) => b[1].hold_ms.n - a[1].hold_ms.n);
   if (slots.length) out.push(table(['  label', 'wait', 'hold'], slots.slice(0, TEXT_ROWS).map(([l, s]) => [`  ${l}`, cell(s.wait_ms), cell(s.hold_ms)])));
   else out.push('  none on record');
+  out.push('', ...formatEngineBreakdown(u.engine_build_breakdown));
 
   section('Rework after landing');
   out.push(`reverted ${r.rework.reverted}, apply failed ${r.rework.apply_failed}, main check failed ${r.rework.main_check_failed}`);

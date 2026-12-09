@@ -230,6 +230,7 @@ impl Owned {
                 thread_id: self.thread,
                 event: ThreadEvent::UserQuestionAsked {
                     tool_use_id: tool_use_id.clone(),
+                    batch: None,
                     cc_session_id: String::new(),
                     options: parsed.options.clone(),
                     question: parsed.question,
@@ -378,6 +379,7 @@ async fn revised_variants_require_a_direct_plan_card_and_never_override_batch_bi
             thread_id: parent.thread,
             event: ThreadEvent::UserQuestionAsked {
                 tool_use_id: batch_card.into(),
+                batch: None,
                 cc_session_id: String::new(),
                 options: vec![],
                 question: "Run the batch?".into(),
@@ -392,6 +394,7 @@ async fn revised_variants_require_a_direct_plan_card_and_never_override_batch_bi
                     choices: Default::default(),
                     lines: None,
                     holds_a_turn: false,
+                    wakes_thread: false,
                     batch: Some(Batch {
                         items: vec![BatchItem::CardAnswer {
                             thread_id: owned.thread,

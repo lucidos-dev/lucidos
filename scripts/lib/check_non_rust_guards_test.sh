@@ -12,13 +12,13 @@ trap 'rm -rf "$TMP"' EXIT
 make_clean_tree() {
     local d=$1
     rm -rf "$d"
-    mkdir -p "$d/crates/lucidos-core/migrations" \
-        "$d/crates/lucidos-core/src/llm" \
+    mkdir -p "$d/crates/lucidos-store/migrations" \
+        "$d/crates/lucidos-events/src/llm" \
         "$d/crates/lucidos-app/src/store/actions" \
         "$d/crates/lucidos-app/src/components/settings"
-    printf '{"uncached_in": 1.0}\n' > "$d/crates/lucidos-core/src/llm/model_prices.json"
+    printf '{"uncached_in": 1.0}\n' > "$d/crates/lucidos-events/src/llm/model_prices.json"
     printf "SELECT retire_model('old-model-1', 'new-model-2', ARRAY['low']);\n" \
-        > "$d/crates/lucidos-core/migrations/20260101000000_retire.sql"
+        > "$d/crates/lucidos-store/migrations/20260101000000_retire.sql"
     printf "export const MODELS = [{ value: 'new-model-2' }];\n" \
         > "$d/crates/lucidos-app/src/store/models.ts"
     printf "export const PROMPT_FOOTPRINT_AUDIT_PROMPT = 'Audit my workspace prompt footprint';\n" \

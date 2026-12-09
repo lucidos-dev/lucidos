@@ -8,7 +8,8 @@
 # PRIVATE_DATA_DENYLIST_SOURCE at them. So this file names no real person and
 # no real private token (either would re-create the leak the split exists to
 # prevent), and its outcome cannot drift when the real WORKSPACES.md blocks
-# change.
+# change. The final test also checks the configured workspace rule against
+# a throwaway tree.
 #
 # Covered: planted leaks flagged (enumerated tokens AND novel same-shape
 # slips, under BOTH home roots — `/Users/<name>` and `/home/<name>`), the
@@ -436,6 +437,28 @@ if grep_under_release_shell "0000000000000000000000000000000000000000" >/dev/nul
   fail "a failing git grep read as clean under an exiting ERR trap"
 else
   pass "a failing git grep still exits non-zero under an exiting ERR trap"
+fi
+
+echo "test: the configured workspace denylist matches whole names"
+# Assemble the paths so the test source itself contains no live workspace path.
+workspace_prefix=workspaces
+write workspace_work.txt "$workspace_prefix/work"
+write workspace_child.txt "$workspace_prefix/work/foo"
+write workspace_personal.txt "$workspace_prefix/personal"
+write workspace_directory.txt "$workspace_prefix/workspace-directory"
+git -C "$REPO" add -- workspace_work.txt workspace_child.txt workspace_personal.txt workspace_directory.txt
+WORKSPACE_TREE="$(git -C "$REPO" write-tree)"
+if HITS="$(grep_under_release_shell "$WORKSPACE_TREE" "$SCRIPT_DIR/../../WORKSPACES.md")"; then
+  for f in workspace_work.txt workspace_child.txt workspace_personal.txt; do
+    if flagged "$f"; then pass "flagged $f"; else fail "did NOT flag $f"; fi
+  done
+  if flagged workspace_directory.txt; then
+    fail "wrongly flagged the workspace-directory suffix"
+  else
+    pass "allowed the workspace-directory suffix"
+  fi
+else
+  fail "could not scan with the configured workspace denylist"
 fi
 
 echo ""

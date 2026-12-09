@@ -78,6 +78,7 @@ pub(crate) fn gateway_owns_header(name: &HeaderName, keep_handover: bool) -> boo
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_SIGNATURE)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_LOCAL_BROWSER)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_CONTRACT)
+        || n.eq_ignore_ascii_case(crate::relay_navigation::WAIT_HEADER)
         || crate::relay::RELAY_USER_HEADERS
             .iter()
             .any(|h| n.eq_ignore_ascii_case(h))
@@ -473,6 +474,18 @@ pub fn starting_page(label: &str) -> Response {
     )
 }
 
+pub(crate) fn remote_opening_page(slug: &str, quiet: bool) -> Response {
+    let label = if quiet {
+        app_notification_status()
+    } else {
+        &format!("Opening {slug}…")
+    };
+    boot_splash_response(
+        render_splash(label, None, false, Splash::RemoteOpening { quiet }),
+        STARTING_POLL_SECS,
+    )
+}
+
 pub fn client_upgrade_page(script: &str) -> Response {
     let html = splash_page_html("Updating remote workspace access…", None, true)
         .replace("</head>", &format!("<script>{script}</script></head>"));
@@ -548,7 +561,16 @@ fn waiting_response(retry_after: u32) -> axum::http::response::Builder {
 }
 
 fn splash_page_html(label: &str, refresh_secs: Option<u32>, escape: bool) -> String {
-    const HEAD_A: &str = r##"<!doctype html><html><head><meta charset="utf-8">
+    render_splash(label, refresh_secs, escape, Splash::Boot)
+}
+
+enum Splash {
+    Boot,
+    RemoteOpening { quiet: bool },
+}
+
+fn render_splash(label: &str, refresh_secs: Option<u32>, escape: bool, splash: Splash) -> String {
+    const HEAD_A: &str = r##"><head><meta charset="utf-8">
 "##;
     const HEAD_B: &str = r##"
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><defs><radialGradient id='g' gradientUnits='userSpaceOnUse' cx='30' cy='22' r='125'><stop offset='0' stop-color='%232d83e0'/><stop offset='1' stop-color='%230a4ea8'/></radialGradient></defs><rect width='100' height='100' rx='22' fill='url(%23g)'/><g transform='translate(13 13) scale(0.74)' fill='%23fff'><rect x='17' y='17' width='29' height='29' rx='7'/><rect x='17' y='54' width='29' height='29' rx='7'/><rect x='54' y='54' width='29' height='29' rx='7'/><path d='M68.5 12 C71 25 74 28.5 87 31 C74 33.5 71 37 68.5 50 C66 37 63 33.5 50 31 C63 28.5 66 25 68.5 12 Z'/></g></svg>">
@@ -585,18 +607,21 @@ sheet and would otherwise put a name back on the animation it silences there.
 `:where` keeps the scope weightless, so the cascade is what it was unscoped. */
 :where(:root:not([data-motion="reduce"])) .boot-splash-mark{animation-name:boot-mark-reveal}
 :where(:root:not([data-motion="reduce"])) .boot-splash-formed .boot-splash-mark{animation-name:none}
-/* The escape link needs nothing here: `.boot-splash-escape` is in the shared
-sheet above, because the app document offers the same link when its own boot
-gives up. This page differs only in WHEN it renders one (outright, on the
-stalled/failed pages, where there is nothing else left to offer). */
 </style>
-<script>try{var s=location.pathname.split('/')[1],k='lucidos-motion',v=null;try{v=localStorage.getItem(s&&s!=='~'?'ws:'+s+':'+k:k)}catch(e){}var r=v==='reduce'||(v!=='full'&&matchMedia('(prefers-reduced-motion: reduce)').matches);document.documentElement.setAttribute('data-motion',r?'reduce':'full')}catch(e){}</script>
+<script>(function(){
+  var s=location.pathname.split('/')[1],d=document.documentElement;
+  function pref(k){try{return localStorage.getItem(s&&s!=='~'?'ws:'+s+':'+k:k)}catch(e){return null}}
+  var k='lucidos-motion',v=pref(k),r=v==='reduce'||(v!=='full'&&matchMedia('(prefers-reduced-motion: reduce)').matches);
+  d.setAttribute('data-motion',r?'reduce':'full');
+  if(d.hasAttribute('data-boot-splash-quiet')){
+    var t=pref('lucidos-theme-mode'),light=t==='light'||(t!=='dark'&&matchMedia('(prefers-color-scheme: light)').matches);
+    d.setAttribute('data-theme-mode',light?'light':'dark');
+    d.style.colorScheme=light?'light':'dark';
+  }
+})()</script>
 </head>
 <body>
 "##;
-    const MARK_TO_LABEL: &str = r##"
-<div class="boot-splash-foot">
-<div class="boot-splash-status boot-splash-status-shown">"##;
     const HANDOVER: &str = r##"<script>try{var f=sessionStorage.getItem('lucidos-splash-mark-formed')==='1';sessionStorage.setItem('lucidos-splash-mark-formed','1');if(f){document.querySelector('.boot-splash').classList.add('boot-splash-formed')}}catch(e){}</script>"##;
     const ESCAPE_LINK: &str =
         r##"<a class="boot-splash-escape" href="/~/?pick">Back to workspaces</a>"##;
@@ -611,19 +636,57 @@ stalled/failed pages, where there is nothing else left to offer). */
         ),
         None => (String::new(), String::new()),
     };
-    let title = if refresh_secs.is_some() {
+    let opening = matches!(splash, Splash::RemoteOpening { .. });
+    let quiet = matches!(splash, Splash::RemoteOpening { quiet: true });
+    let label = escape_html_text(label);
+    let title = if opening {
+        &label
+    } else if refresh_secs.is_some() {
         "Starting…"
     } else {
         "Cannot open workspace"
     };
-    let label = escape_html_text(label);
+    let (root_attr, cover_class, status_class, mark, handover) = if quiet {
+        (
+            " data-boot-splash-quiet",
+            " boot-splash-quiet",
+            " notification-progress-status",
+            "",
+            "",
+        )
+    } else {
+        ("", "", "", app_mark_svg(), HANDOVER)
+    };
+    let poller = if opening {
+        &opening_wait_script()
+    } else {
+        SPLASH_POLLER
+    };
+    let noscript = if opening {
+        format!("<noscript>{ESCAPE_LINK}</noscript>")
+    } else {
+        String::new()
+    };
     let css = app_splash_css();
-    let mark = app_mark_svg();
     let device_meta = app_device_meta();
     format!(
-        "{HEAD_A}{refresh_html}\n{device_meta}{HEAD_B}{title}{STYLE_OPEN}{css}{GATEWAY_CSS_AND_BODY}\
-         <div class=\"boot-splash\"{poll_attrs}>\n{mark}\
-         {MARK_TO_LABEL}{label}</div>\n{escape_html}\n</div>\n</div>\n{HANDOVER}\n{SPLASH_POLLER}\n</body></html>"
+        "<!doctype html><html{root_attr}{HEAD_A}{refresh_html}\n{device_meta}{HEAD_B}{title}{STYLE_OPEN}{css}{GATEWAY_CSS_AND_BODY}\
+         <div class=\"boot-splash{cover_class}\"{poll_attrs}>\n{mark}\n<div class=\"boot-splash-foot\">\n\
+         <div class=\"boot-splash-status boot-splash-status-shown{status_class}\" role=\"status\" aria-live=\"polite\">{label}</div>\n\
+         {escape_html}{noscript}\n</div>\n</div>\n{handover}\n{poller}\n</body></html>"
+    )
+}
+
+fn opening_wait_script() -> String {
+    let header = crate::relay_navigation::WAIT_HEADER;
+    format!(
+        r#"<script>(function(){{
+  function wait() {{
+    fetch(location.href, {{headers: {{'{header}': '1'}}, cache: 'no-store', redirect: 'manual'}})
+      .then(function() {{ location.reload(); }}, function() {{ setTimeout(wait, 1000); }});
+  }}
+  wait();
+}})()</script>"#
     )
 }
 
@@ -648,6 +711,11 @@ fn app_mark_svg() -> &'static str {
 
 fn app_status_text() -> &'static str {
     slice_between(APP_INDEX_HTML, STATUS_OPEN, "</div>").unwrap_or("")
+}
+
+fn app_notification_status() -> &'static str {
+    slice_between(APP_INDEX_HTML, "var notificationStatusText = '", "'")
+        .expect("the app shell supplies the notification label")
 }
 
 fn app_device_meta() -> String {
@@ -760,10 +828,7 @@ mod tests {
             .split(r#"<div class="boot-splash-foot">"#)
             .nth(1)
             .expect("the page must carry the shared foot");
-        assert!(
-            foot.starts_with("\n<div class=\"boot-splash-status boot-splash-status-shown\">"),
-            "{html}"
-        );
+        assert!(foot.trim_start().starts_with(STATUS_OPEN), "{html}");
         assert!(foot.contains("Back to workspaces"), "{html}");
         let tail = html.split("</style>").next().unwrap_or_default();
         let tail = tail.split("html,body{margin:0").nth(1).unwrap_or_default();
@@ -2097,6 +2162,7 @@ mod upgrade_tests {
             crate::stack::HEADER_DEVICE_ID,
             lucidos_gateway_stamp::HEADER_GATEWAY_STAMP,
             lucidos_gateway_stamp::HEADER_DEVICE_SESSION,
+            crate::relay_navigation::WAIT_HEADER,
             "transfer-encoding",
             "te",
         ] {

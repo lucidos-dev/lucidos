@@ -202,7 +202,7 @@ vi.mock('../../utils/lazyComponent', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../utils/lazyComponent')>();
   return { ...actual, lazyModule: (loader: () => Promise<unknown>) =>
     loader.toString().includes('thread-sync')
-      ? { isLoaded: () => sinkLoaded, preload: sinkPreload, get: () => sink }
+      ? { isLoaded: () => sinkLoaded, prefetch: sinkPreload, preload: sinkPreload, get: () => sink }
       : actual.lazyModule(loader) };
 });
 sink = await import('./thread-sync');

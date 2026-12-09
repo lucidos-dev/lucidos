@@ -291,7 +291,7 @@ The response carries `pending`, `set_aside` (kept for later, newest first), `app
 
 `predicted_conflict` is `conflict`, `clean` or `unknown`: would merging the change into `main` right now conflict. `unknown` means git could not answer, so never read it as clean. `apply_phase_started_at` is when a running hardening or conflict resolution began.
 
-**`thread_unsettled: true` means the proposing thread is still working on the change**: mid-turn, on a question card, resolving a merge conflict, or watching an event. `apply` refuses it for exactly that reason, so never report such a change as finished. `thread_settling` is the part of that a *standing apply* can wait out. `resolving_conflict` means an apply of it is merging now.
+**`thread_unsettled: true` means the proposing thread is still working on the change**: mid-turn, on a question card, resolving a merge conflict, or watching an event. `apply` refuses it for exactly that reason, so never report such a change as finished. `thread_settling` marks the threads the workspace sweep can newly arm. A single *standing apply* can also wait through an open question. `resolving_conflict` means an apply is already merging, so there is nothing to arm.
 
 **`apply_ready: true` means Apply merges the change as it stands**: its thread has finished, and it needs no hardening. It is exactly the Changes panel's **Ready** section, and what Apply All and Discard All act on. `needs_hardening: true` means Apply would run `/harden` first. A branch that carries only implementation plans never needs it.
 

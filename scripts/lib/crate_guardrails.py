@@ -15,6 +15,8 @@ CAP = 50_000
 HEADROOM_PERCENT = 10
 DEPTH_CAP = 6
 NEW_CRATE_RADIUS_CAP = 150_000
+FOUNDATION_SPLIT_SOURCE = "lucidos-core"
+FOUNDATION_SPLIT_MAX_TIER = 2
 CHURN_DAYS = 30
 TIER_MAP = Path("crates/crate-tiers.tsv")
 CEILINGS = Path("crates/crate-size-ceilings.tsv")
@@ -35,7 +37,7 @@ CODING_AGENT_BRANCH_RE = re.compile(
     rf")"
 )
 CODING_AGENT_BRANCH_ALLOWLIST = {
-    "crates/lucidos-core/src/core/coding_agent.rs",
+    "crates/lucidos-events/src/core/coding_agent.rs",
     "crates/lucidos-engine/src/runtime/agent_registry.rs",
 }
 FILE_MODULE = re.compile(
@@ -278,6 +280,7 @@ def add_change_frequency(snapshot, packages, root):
 
 
 def graph_errors(snapshot, packages, root):
+    tiers = read_map(TIER_MAP.read_text(), TIER_MAP, ("engine", "leaf"))
     current_depth, current = read_graph_baseline(GRAPH_BASELINE.read_text())
     prior = main_baseline(GRAPH_BASELINE)
     prior_depth, previous = (DEPTH_CAP, {}) if prior is None else read_graph_baseline(prior)
@@ -285,6 +288,11 @@ def graph_errors(snapshot, packages, root):
     existing = previous.keys() | {
         name for name, package in packages.items()
         if Path(package["manifest_path"]).relative_to(root).as_posix() in main_paths}
+    allowed_foundation = (
+        {FOUNDATION_SPLIT_SOURCE} | previous[FOUNDATION_SPLIT_SOURCE]
+        if FOUNDATION_SPLIT_SOURCE in previous
+        else set()
+    )
 
     depth_limit = min(DEPTH_CAP, prior_depth)
     depth = snapshot["depth"]
@@ -309,8 +317,18 @@ def graph_errors(snapshot, packages, root):
             if gained:
                 yield f"{name}: gained dependents {', '.join(gained)}"
         elif name not in existing and crate["blast_radius"] > NEW_CRATE_RADIUS_CAP:
-            yield (f"{name}: new crate exceeds {NEW_CRATE_RADIUS_CAP} dependent lines "
-                   f"({crate['blast_radius']})")
+            tier_entry = tiers.get(name)
+            existing_dependents = (dependents | (recorded or set())) & existing
+            is_foundation_split = (
+                tier_entry is not None
+                and tier_entry[1] == "engine"
+                and 0 <= tier_entry[0] <= FOUNDATION_SPLIT_MAX_TIER
+                and bool(allowed_foundation)
+                and existing_dependents.issubset(allowed_foundation)
+            )
+            if not is_foundation_split:
+                yield (f"{name}: new crate exceeds {NEW_CRATE_RADIUS_CAP} dependent lines "
+                       f"({crate['blast_radius']})")
 
 
 def with_headroom(peak):

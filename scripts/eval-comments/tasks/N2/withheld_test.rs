@@ -54,6 +54,7 @@ async fn emit_question(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         event: ThreadEvent::UserQuestionAsked {
             tool_use_id: QUESTION_ID.into(),
+            batch: None,
             cc_session_id: String::new(),
             question: "Keep open in place, or revise the plan?".into(),
             options: vec![],

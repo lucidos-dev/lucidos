@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { threadMap, focusedThreadId, changes, confirmState, applyNowRequests, discardingCCThreadIds, armingStandingApplyThreadIds } from '../store';
+import { threadMap, focusedThreadId, changes, confirmState, applyNowRequests, discardingCCThreadIds, standingApplyThreadIds, armingStandingApplyThreadIds } from '../store';
 import type { ThreadMeta, ThreadState } from '../thread-events';
 import type { Change } from '../../api/client';
 import { makeThreadState } from './threads-test-helpers';
@@ -59,6 +59,7 @@ beforeEach(() => {
   discardingCCThreadIds.value = new Set();
   _resetRowIntentsForTesting();
   armingStandingApplyThreadIds.value = new Set();
+  standingApplyThreadIds.value = new Set();
   confirmState.value = { visible: false, message: '', okLabel: 'Delete' };
   _resetComposeDraftsForTesting();
   _resetOverlayStackForTesting();
@@ -84,9 +85,55 @@ describe('resolveThreadActions', () => {
     expect(actions[1]).toMatchObject({ category: 'save', label: '✓ Pinned' });
   });
 
-  it('a pinned, settled coding-agent thread with no change offers Archive beside Unpin', () => {
+  it('a pinned, settled coding-agent thread with no change offers Archive, standing apply, and Unpin', () => {
     setThread(makeThreadState('t1', { meta: { channel: 'claude_code', section: 'inbox', status: 'idle', saved: true } }));
-    expect(kinds(resolveThreadActions('t1'))).toEqual(['archive', 'unsave']);
+    expect(kinds(resolveThreadActions('t1'))).toEqual(['archive', 'apply_when_settled', 'unsave']);
+  });
+
+  it('offers standing apply on an idle appliable coding-agent thread with no change, but not on external repos', () => {
+    setThread(makeThreadState('t1', { meta: { channel: 'claude_code', section: 'inbox', status: 'idle' } }));
+    expect(kinds(resolveChangeMenuActions('t1'))).toEqual(['apply_when_settled']);
+
+    setThread(makeThreadState('t2', {
+      meta: { channel: 'claude_code', section: 'inbox', status: 'idle', codingAgentIsExternalRepo: true },
+    }));
+    expect(kinds(resolveChangeMenuActions('t2'))).toEqual([]);
+  });
+
+  it.each(['waiting_for_user_answer', 'failed'] as const)('offers standing apply at %s', (status) => {
+    setThread(makeThreadState('t1', { meta: { channel: 'claude_code', status } }));
+    expect(kinds(resolveChangeMenuActions('t1'))).toEqual(['apply_when_settled']);
+  });
+
+  it('offers standing apply while hardening is still owed', () => {
+    setThread(makeThreadState('t1', {
+      meta: { channel: 'claude_code', status: 'idle', codingAgentChangeState: { kind: 'unproposed', reason: 'hardening_missing' } },
+    }));
+    expect(kinds(resolveChangeMenuActions('t1'))).toEqual(['apply_when_settled']);
+  });
+
+  it('can disarm on an idle coding-agent thread even with no diff', () => {
+    setThread(makeThreadState('t1', { meta: { channel: 'claude_code', status: 'idle' } }));
+    standingApplyThreadIds.value = new Set(['t1']);
+    expect(resolveChangeMenuActions('t1')).toMatchObject([
+      { kind: 'apply_when_settled', label: 'Applying on settle' },
+    ]);
+  });
+
+  it.each(['failed', 'paused', 'idle'] as const)('keeps an armed standing apply disarmable alongside immediate Apply when %s', (status) => {
+    setThread(makeThreadState('t1', {
+      meta: { channel: 'claude_code', status, codingAgentChangeState: { kind: 'proposed', requires_restart: false } },
+    }));
+    changes.value = { status: 'loaded', data: [pendingChangeRow('t1', { id: 'c1' })] };
+    standingApplyThreadIds.value = new Set(['t1']);
+    expect(kinds(resolveChangeMenuActions('t1'))).toEqual(['apply', 'apply_when_settled', 'hold', 'discard']);
+  });
+
+  it.each(['integrated_into_parent', 'carried_by_successor'] as const)('does not offer to arm work marked %s', (reason) => {
+    setThread(makeThreadState('t1', {
+      meta: { channel: 'claude_code', status: 'running', codingAgentChangeState: { kind: 'unproposed', reason } },
+    }));
+    expect(resolveChangeMenuActions('t1')).toEqual([]);
   });
 
   it('a parked coding-agent thread with held work is not offered Archive', () => {
@@ -250,9 +297,26 @@ describe('resolveThreadActions', () => {
     expect(kinds(actions)).not.toContain('unsave');
   });
 
+  it('composing coding-agent draft does not offer standing apply', () => {
+    setThread(makeThreadState('t1', {
+      meta: { state: 'composing', channel: 'claude_code', section: 'inbox', status: 'idle', composeText: 'half a thought' },
+    }));
+    expect(kinds(resolveThreadActions('t1'))).not.toContain('apply_when_settled');
+  });
+
+  it('archived coding-agent thread does not offer standing apply unless already armed', () => {
+    setThread(makeThreadState('t1', {
+      meta: { channel: 'claude_code', section: 'archived', status: 'idle' },
+    }));
+    expect(kinds(resolveThreadActions('t1'))).toEqual(['save']);
+
+    standingApplyThreadIds.value = new Set(['t1']);
+    expect(kinds(resolveThreadActions('t1'))).toEqual(['save', 'apply_when_settled']);
+  });
+
   it('leaves Hold to the thread menu on an idle thread with no change', () => {
     setThread(makeThreadState('t1', { meta: { channel: 'claude_code', section: 'inbox', status: 'idle' } }));
-    expect(kinds(resolveThreadActions('t1'))).toEqual(['archive', 'save']);
+    expect(kinds(resolveThreadActions('t1'))).toEqual(['archive', 'apply_when_settled', 'save']);
   });
 
   it('returns [] for an unknown thread', () => {

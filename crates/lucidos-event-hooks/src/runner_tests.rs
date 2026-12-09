@@ -51,7 +51,7 @@ impl PythonBackend for TestPythonBackend {
         _sandbox: &Sandbox,
         _script_path: &Path,
         _env_vars: Vec<(String, String)>,
-    ) -> Result<lucidos_core::core::script_output::ScriptSuccess, String> {
+    ) -> Result<lucidos_engine::core::script_output::ScriptSuccess, String> {
         Err("unused in runner_tests".into())
     }
 

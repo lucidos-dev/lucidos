@@ -1019,6 +1019,8 @@ html[data-theme-mode="light"] .ongoing-tile-selected {
 }
 
 .mobile-thread-title-bar {
+    container-type: inline-size;
+    container-name: thread-title-bar;
     position: relative;
     display: flex;
     align-items: flex-start;
@@ -1035,18 +1037,12 @@ html[data-theme-mode="light"] .ongoing-tile-selected {
     --title-icon-box: 1.75rem;
 }
 
-.mobile-thread-title-bar[data-pill-below="true"] .thread-title-menu {
-    padding-block: 0;
-}
-
 .mobile-thread-title-trailing {
-    position: absolute;
-    inset-inline-end: 0;
-    top: 50%;
-    transform: translateY(-50%);
     display: inline-flex;
+    flex: 0 0 auto;
     align-items: center;
     gap: 0.375rem;
+    margin-top: max(0px, calc((var(--title-line-box) - var(--title-icon-box)) / 2));
     pointer-events: none;
 }
 
@@ -1058,6 +1054,10 @@ html[data-theme-mode="light"] .ongoing-tile-selected {
     margin-left: 0;
 }
 
+.mobile-thread-title-trailing .thread-harness-badge:last-child {
+    margin-right: calc((var(--mobile-header-icon-box) - var(--coding-agent-pill-icon)) / 2);
+}
+
 .mobile-thread-title-trailing .thread-users-button {
     margin-left: 0;
     align-self: center;
@@ -1067,34 +1067,9 @@ html[data-theme-mode="light"] .ongoing-tile-selected {
     pointer-events: auto;
 }
 
-.mobile-thread-title-bar[data-pill-below="true"] .mobile-thread-title-trailing {
-    top: auto;
-    bottom: 0;
-    transform: none;
-}
-
-.mobile-thread-title-bar .thread-title-label .thread-title-trailing-spacer {
-    display: inline-block;
-    width: calc(var(--trailing-width, 0px) + 0.5rem);
-    height: 0;
-    vertical-align: baseline;
-    pointer-events: none;
-    user-select: none;
-}
-
-.mobile-thread-title-bar:has(.mobile-thread-title-trailing:empty) .thread-title-trailing-spacer {
-    display: none;
-}
-
-.mobile-thread-title-bar[data-pill-below="true"] .thread-title-label .thread-title-trailing-spacer {
-    height: var(--trailing-height, var(--title-icon-box));
-    vertical-align: top;
-    padding-top: 0.125rem;
-    box-sizing: content-box;
-}
-
 .mobile-thread-title-bar .thread-title {
     flex: 1 1 auto;
+    min-width: 0;
 }
 
 .mobile-thread-title-row .thread-title-menu {
@@ -1142,6 +1117,8 @@ html[data-theme-mode="light"] .ongoing-tile-selected {
 .thread-view-header {
     --title-icon-box: 1.75rem;
     --title-column-gap: 0.75rem;
+    container-type: inline-size;
+    container-name: thread-title-bar;
     flex-shrink: 0;
     display: flex;
     align-items: flex-start;
@@ -1305,6 +1282,10 @@ html:not([data-theme-mode="light"]) .thread-view-header.scrolled .thread-view-he
 .thread-harness-badge {
     align-self: center;
     margin-left: auto;
+}
+
+.thread-view-header > .thread-harness-badge:last-child {
+    margin-right: calc(1rem - var(--header-padding-x));
 }
 
 .thread-harness-badge + .thread-users-button {

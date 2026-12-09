@@ -7,6 +7,7 @@ import {
 } from '../../store/composeSelections';
 import {
   chatTurnSelection,
+  isActiveTurnStatus,
   resolveActiveThreadModel,
   resolveActiveThreadProvider,
   resolveActiveThreadReasoningEffort,
@@ -14,7 +15,7 @@ import {
 import { updateComposeSelection } from '../../store/actions/compose';
 import {
   loadChatLadder, loadChatModels, lucidosModelChoices, LUCIDOS_TIER_VOCABULARY,
-  PROVIDER_DEFAULT_EFFORT_LABEL, rememberProvider,
+  modelRow, PROVIDER_DEFAULT_EFFORT_LABEL, rememberProvider,
 } from '../../store/actions/models';
 import { accountChatEffort } from '../../store/actions/preferences';
 import { fetchSwitchEstimate, recordChatSettings } from '../../api/client';
@@ -46,7 +47,7 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
   }, []);
 
   const thread = threadId ? threadMap.value.get(threadId) : undefined;
-  const running = !perDraft && !!thread && ['running', 'waiting_for_user_answer', 'paused'].includes(effectiveThreadStatus(thread));
+  const running = !perDraft && !!thread && isActiveTurnStatus(effectiveThreadStatus(thread));
   const turn = chatTurnSelection(threadId);
 
   const modelValue = perDraft ? resolveModel(threadId) : resolveActiveThreadModel(threadId);
@@ -66,7 +67,6 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
       reasoningEffort: patch.reasoningEffort ?? undefined,
       provider: patch.provider ?? undefined,
     });
-    if (patch.provider) void rememberProvider(patch.model, patch.provider);
   }
 
   const selection = useModelSelection({
@@ -97,7 +97,7 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
     effort: selection.effort,
     modelLabel: labelOf,
     defaultPair: perDraft ? defaultRung : null,
-    opensStep: (model) => (selection.rows.find((r) => r.value === runModelOf(model))?.providers.length ?? 0) > 0,
+    opensStep: (model) => providerStepRow(model) !== undefined,
   });
 
   const at = onRungs.findIndex((r) => encodePair(r.model, r.effort) === rungList.current);
@@ -126,18 +126,19 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
     return withoutContextTwin(model) === withoutContextTwin(modelValue) ? modelValue : model;
   }
 
-  function rungPick(value: string, provider?: string): { encoded: string; provider?: string } {
-    const pair = decodePair(value);
-    const model = runModelOf(pair.model);
-    const row = selection.rows.find((r) => r.value === model);
-    if (provider && row) return { encoded: providerStepCommit(row, provider, pair.effort), provider };
-    return { encoded: encodePair(model, pair.effort) };
+  function providerStepRow(model: string) {
+    const row = selection.rows.find((r) => r.value === runModelOf(model));
+    if (!row?.providers.length) return;
+    const configured = row.providers.some((route) => route.value === row.provider && route.configured);
+    const alreadySet = providerFor(row.value) === row.provider
+      || modelRow(row.value)?.preferred_provider === row.provider;
+    return configured && alreadySet ? undefined : row;
   }
 
   function providerStep(value: string): RungProviderStep | null {
     if (value === LADDER_LINK_VALUE) return null;
-    const row = selection.rows.find((r) => r.value === runModelOf(decodePair(value).model));
-    if (!row || row.providers.length === 0) return null;
+    const row = providerStepRow(decodePair(value).model);
+    if (!row) return null;
     return {
       label: `${row.label} · Provider`,
       options: providerStepOptions(row),
@@ -171,8 +172,7 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
     return choice === 'switch';
   }
 
-  async function recordStartedPick(startedThreadId: string, encoded: string, provider: string | undefined) {
-    const label = pairLabelOf(selection.rows, encoded, provider);
+  async function recordStartedPick(startedThreadId: string, encoded: string, provider: string | undefined, label: string) {
     if (!await startedPickProceeds(startedThreadId, encoded, provider, label)) return false;
     const pair = decodePair(encoded);
     try {
@@ -185,33 +185,37 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
       showToast(`Could not switch to ${label}: ${errorDetail(err)}`, 'error');
       return false;
     }
-    if (provider) void rememberProvider(pair.model, provider);
     return true;
   }
 
-  async function pick(encoded: string, provider?: string, quiet = false) {
+  async function pick(value: string, chosenProvider?: string, quiet = false) {
+    const pair = decodePair(value);
+    const model = runModelOf(pair.model);
+    const row = selection.rows.find((r) => r.value === model);
+    const pinned = providerFor(model);
+    const pinStillApplies = row?.provider == null || pinned === row.provider;
+    const provider = chosenProvider ?? (pinStillApplies ? pinned : null) ?? undefined;
+    const route = chosenProvider ?? row?.provider;
+    const encoded = row && route
+      ? providerStepCommit(row, route, pair.effort)
+      : encodePair(model, pair.effort);
     const label = pairLabelOf(selection.rows, encoded, provider);
     if (perDraft || !threadId) selection.pick(encoded, provider);
-    else if (!await recordStartedPick(threadId, encoded, provider)) return;
+    else if (!await recordStartedPick(threadId, encoded, provider, label)) return;
+    if (chosenProvider) void rememberProvider(model, chosenProvider);
     if (!quiet) showToast(`${running ? 'Next turn' : 'Model'}: ${label}`, 'success');
   }
 
   function pickRung(value: string, provider?: string) {
-    if (value === LADDER_LINK_VALUE) {
-      openIntelligenceLadder('chat');
-      return;
-    }
-    const commit = rungPick(value, provider);
-    void pick(commit.encoded, commit.provider);
+    if (value === LADDER_LINK_VALUE) openIntelligenceLadder('chat');
+    else void pick(value, provider);
   }
 
   const steps = stepTargets(rungList.rows, rungList.current);
 
   function step(direction: -1 | 1) {
     const target = direction === -1 ? steps.prev : steps.next;
-    if (target === null) return;
-    const commit = rungPick(target);
-    void pick(commit.encoded, undefined, true);
+    if (target !== null) void pick(target, undefined, true);
   }
 
   const sizerNames = shown ? rungSizerNames(onRungs, shown.name) : [];

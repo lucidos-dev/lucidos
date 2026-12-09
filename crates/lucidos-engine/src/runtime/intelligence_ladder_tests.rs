@@ -2137,7 +2137,7 @@ async fn automatic_chat_defaults_share_routes_efforts_and_preserve_pins() {
 #[test]
 fn current_openai_default_keeps_the_standard_price_tier() {
     let table: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../lucidos-core/src/llm/model_prices.json"
+        "../../../lucidos-events/src/llm/model_prices.json"
     ))
     .unwrap();
     let card = |model: &str| &table["models"][model][0];

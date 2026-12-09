@@ -19,7 +19,7 @@ interface Catalog {
   properties: Record<string, { effect?: boolean }>;
   parts: Part[];
 }
-const catalog: Catalog = JSON.parse(read(resolve(repo, 'crates/lucidos-core/src/core/themes/theme-parts.json')));
+const catalog: Catalog = JSON.parse(read(resolve(repo, 'crates/lucidos-content/src/core/themes/theme-parts.json')));
 
 interface Sheet { file: string; rules: CssRule[] }
 
@@ -33,8 +33,8 @@ const sharedSheet: Sheet = {
 const frameSheet: Sheet = {
   file: 'sdk_iframe.css',
   rules: [
-    ...cssRules(read(resolve(repo, 'crates/lucidos-agents-api/src/api/sdk_iframe.css'))),
-    ...cssRules(read(resolve(repo, 'crates/lucidos-agents-api/src/api/sdk_iframe_control_theme_parts.css'))),
+    ...cssRules(read(resolve(repo, 'crates/lucidos-api/src/api/sdk_iframe.css'))),
+    ...cssRules(read(resolve(repo, 'crates/lucidos-api/src/api/sdk_iframe_control_theme_parts.css'))),
   ],
 };
 
@@ -151,7 +151,7 @@ describe('theme part consumers', () => {
 
   it('loads the generated @property rules and resets in the shell and in app frames', () => {
     expect(read(resolve(styles, 'global.css'))).toContain("@import './generated/theme-parts.css';");
-    expect(read(resolve(repo, 'crates/lucidos-agents-api/src/api/sdk.rs')))
+    expect(read(resolve(repo, 'crates/lucidos-api/src/api/sdk.rs')))
       .toContain('parts::codegen::frame_css()');
   });
 });

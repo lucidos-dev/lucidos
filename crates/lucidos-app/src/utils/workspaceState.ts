@@ -3,7 +3,7 @@ import type { ListedWorkspace } from '../api/client/control';
 
 export type WorkspaceState = 'healthy' | 'booting' | 'stopped' | 'unhealthy';
 
-export function workspaceState(w: ListedWorkspace): WorkspaceState {
+export function workspaceState(w: Pick<ListedWorkspace, 'health' | 'last_error'>): WorkspaceState {
   if (w.health === 'healthy') return 'healthy';
   if (w.health === 'booting' || w.health === 'restoring') return 'booting';
   return w.last_error === 'not started' ? 'stopped' : 'unhealthy';

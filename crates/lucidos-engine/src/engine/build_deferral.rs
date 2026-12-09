@@ -45,7 +45,7 @@ pub(crate) async fn active_coding_threads(pool: &PgPool) -> Result<ActiveThreads
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BuildDeferral {
+pub enum BuildDeferral {
     Admit,
     Defer(ActiveThreads),
 }

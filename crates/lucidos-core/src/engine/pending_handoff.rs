@@ -97,7 +97,7 @@ pub async fn pending_handoff<'e>(
             "SELECT handoff.payload FROM events handoff \
          WHERE handoff.thread_id = $1 AND handoff.event_type = 'SessionHandedOff' \
            AND handoff.sequence > ",
-            crate::core::snapshot::boundary::restore_floor_sql!(),
+            crate::restore_floor_sql!(),
             " \
            AND NOT EXISTS (SELECT 1 FROM events handoff_end \
                  WHERE handoff_end.thread_id = $1 AND {}) \

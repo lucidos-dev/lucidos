@@ -39,6 +39,10 @@ describe('the right-hand group undoes both halves of it', () => {
     expect(rightGroup[0].props.get('margin-block')).toMatch(/^-/);
   });
 
+  it('cancels the cluster flex gap between adjacent icons without overlapping hit targets', () => {
+    expect(rightGroup[0].props.get('margin-inline')).toBe('-0.25rem');
+  });
+
   it('comes after the nudge, which it ties with on specificity', () => {
     expect(iconRules.indexOf(rightGroup[0])).toBeGreaterThan(iconRules.indexOf(nudges[0]));
   });

@@ -416,5 +416,88 @@ else
 fi
 
 echo ""
+echo "test: notarization credential predicates and missing-credential diagnostics"
+CRED_TMP="$(mktemp -d)"
+KEY_FILE="$CRED_TMP/AuthKey.p8"
+printf 'FAKE_P8_KEY_MATERIAL\n' > "$KEY_FILE"
+EMPTY_KEY="$CRED_TMP/Empty.p8"
+: > "$EMPTY_KEY"
+
+if (unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_ISSUER_ID
+    APPLE_API_KEY_PATH="$KEY_FILE" APPLE_API_KEY_ID="KEYID12345" \
+        release_notarize_credentials_present \
+    && [ -z "$(APPLE_API_KEY_PATH="$KEY_FILE" APPLE_API_KEY_ID="KEYID12345" \
+        release_notarize_missing_credentials)" ]); then
+    pass "absolute API key path + ID satisfies notarization without Apple ID"
+else
+    fail "absolute API key path + ID was rejected"
+fi
+
+TILDE_KEY_PATH='~'"/AuthKey.p8"
+if (unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_ISSUER_ID
+    [ "$(HOME="$CRED_TMP" APPLE_API_KEY_PATH="$TILDE_KEY_PATH" \
+        release_notarize_api_key_path)" = "$KEY_FILE" ] \
+    && HOME="$CRED_TMP" APPLE_API_KEY_PATH="$TILDE_KEY_PATH" \
+        APPLE_API_KEY_ID="KEYID12345" release_notarize_credentials_present); then
+    pass "leading ~/ in APPLE_API_KEY_PATH expands against HOME"
+else
+    fail "leading ~/ in APPLE_API_KEY_PATH did not expand or failed readiness"
+fi
+
+rel_out="$(cd "$CRED_TMP" && unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_ISSUER_ID \
+    && APPLE_API_KEY_PATH="./AuthKey.p8" APPLE_API_KEY_ID="KEYID12345" \
+       release_notarize_missing_credentials 2>&1)"; rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$rel_out" | grep -q "absolute path"; then
+    pass "relative APPLE_API_KEY_PATH is rejected even when it exists in cwd"
+else
+    fail "relative APPLE_API_KEY_PATH was not rejected (rc=$rc): $rel_out"
+fi
+
+broken_with_apple_id="$(
+    APPLE_ID="dev@example.com" APPLE_PASSWORD="pw" APPLE_TEAM_ID="TEAMID" \
+    APPLE_API_KEY_PATH="$CRED_TMP/no-such-key.p8" APPLE_API_KEY_ID="KEYID12345" \
+    release_notarize_missing_credentials 2>&1
+)"; rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$broken_with_apple_id" | grep -q "APPLE_API_KEY_PATH"; then
+    pass "broken API key path fails fast instead of falling back to Apple ID"
+else
+    fail "broken API key path fell back to Apple ID (rc=$rc): $broken_with_apple_id"
+fi
+
+empty_key_out="$(
+    APPLE_ID="dev@example.com" APPLE_PASSWORD="pw" APPLE_TEAM_ID="TEAMID" \
+    APPLE_API_KEY_PATH="$EMPTY_KEY" APPLE_API_KEY_ID="KEYID12345" \
+    release_notarize_missing_credentials 2>&1
+)"; rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$empty_key_out" | grep -q "APPLE_API_KEY_PATH"; then
+    pass "empty API key file fails fast instead of falling back to Apple ID"
+else
+    fail "empty API key file was not rejected (rc=$rc): $empty_key_out"
+fi
+
+issuer_only_out="$(
+    unset APPLE_API_KEY_PATH APPLE_API_KEY_ID
+    APPLE_ID="dev@example.com" APPLE_PASSWORD="pw" APPLE_TEAM_ID="TEAMID" \
+    APPLE_API_ISSUER_ID="00000000-0000-0000-0000-000000000000" \
+    release_notarize_missing_credentials 2>&1
+)"; rc=$?
+if [ "$rc" -ne 0 ] \
+   && printf '%s\n' "$issuer_only_out" | grep -q "APPLE_API_KEY_PATH" \
+   && printf '%s\n' "$issuer_only_out" | grep -q "APPLE_API_KEY_ID"; then
+    pass "partial API key config (issuer only) fails fast instead of falling back to Apple ID"
+else
+    fail "partial API key config was not rejected (rc=$rc): $issuer_only_out"
+fi
+
+if (unset APPLE_API_KEY_PATH APPLE_API_KEY_ID APPLE_API_ISSUER_ID
+    APPLE_ID="dev@example.com" APPLE_PASSWORD="pw" APPLE_TEAM_ID="TEAMID" \
+    release_notarize_credentials_present); then
+    pass "Apple ID triple satisfies notarization when no API key vars are set"
+else
+    fail "Apple ID triple was rejected"
+fi
+rm -rf "$CRED_TMP"
+
+echo ""
 echo "release_notarize: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -9,7 +9,7 @@ layer costs, and the gate that keeps it honest.
 
 | Layer | Canonical location | When it loads |
 |---|---|---|
-| Engine system prompt | `crates/lucidos-agents-api/src/engine/agent_session/prompts.rs` | Every Lucidos-managed session; absent in a manual launch. |
+| Engine system prompt | `crates/lucidos-agent-session/src/engine/agent_session/prompts.rs` | Every Lucidos-managed session; absent in a manual launch. |
 | Always-loaded instructions | `AGENTS.md` and unscoped `.agents/rules/*.md` | The agreement loads at startup. See below for which agents load the rules. |
 | Path-scoped rules | `.agents/rules/*.md` with `paths:` | On a matching file read or through rule lookup. |
 | Skills and commands | `.agents/skills/*/SKILL.md` and `.agents/commands/*.md` | Skill descriptions load at discovery. Read the body or command on invocation. |
@@ -128,7 +128,7 @@ A rule in `.agents/rules/` is either unscoped or path-scoped.
 If the agent does not load rules automatically, run `./scripts/rules-for.sh` and read the listed unscoped rules. Pass repo-relative paths to add matching scoped rules, including paths you will create. Multiple paths return the union without duplicates. For example:
 
 ```bash
-./scripts/rules-for.sh scripts/rules-for.sh crates/lucidos-core/src/net_config.rs
+./scripts/rules-for.sh scripts/rules-for.sh crates/lucidos-store/src/net_config.rs
 ```
 
 - **Path-conditional**: the file declares a `paths:` list, and Claude Code
@@ -243,7 +243,7 @@ because every coding-agent session runs in a git worktree, and there are
 upstream reports of `paths:` filtering being skipped through worktree path
 resolution (claude-code#23569). Measured on Claude Code 2.1.220, scoping works
 correctly here: a session starts with only the unscoped files resident, and
-reading `crates/lucidos-core/src/net_config.rs` pulls in exactly `rust.md`
+reading `crates/lucidos-store/src/net_config.rs` pulls in exactly `rust.md`
 and `system-knowhow.md`.
 
 ## Hooks

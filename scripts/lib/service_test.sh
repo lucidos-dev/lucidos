@@ -170,6 +170,24 @@ fake_calls() { cat "$1/state/calls.$2.log" 2>/dev/null || true; }
 # the whole point when the defect is "acted before the job was actually gone".
 fake_line() { fake_calls "$1" "$2" | grep -n -x -F "$3" | head -1 | cut -d: -f1; }
 
+fake_purge_gateway() {
+    local gateway
+    gateway="$(service_runtime_program "${1:?}/runtime/current")"
+    mkdir -p "$(dirname "$gateway")"
+    cat > "$gateway" <<'FAKE_GATEWAY'
+#!/bin/sh
+case "$1" in
+    --build-id) [ "$2" = --workspace-storage ] && printf 'workspace-storage\n' ;;
+    --purge-install-data)
+        fixture="$(cd "$(dirname "$0")/../.." && pwd -P)" || exit 1
+        [ "$(cd "$(dirname "$2")" && pwd -P)" = "$fixture" ] || exit 1
+        [ -f "$2/port" ] && rm -rf -- "$2" ;;
+    *) exit 1 ;;
+esac
+FAKE_GATEWAY
+    chmod +x "$gateway"
+}
+
 # ── PURE: identity (slug-suffixed) ────────────────────────────────────────────
 echo "test: service identity is slug-suffixed (coexists; never collides with the .app's com.lucidos.engine)"
 if [ "$(service_launchd_label default)" = "com.lucidos.gateway.default" ]; then pass "launchd label (default)"; else fail "label: $(service_launchd_label default)"; fi
@@ -420,10 +438,16 @@ if has "$UNIT2" 'Environment="OPENAI_API_KEY=sk-10%%off\"then\\some"'; then pass
 if has "$UNIT2" 'ExecStart="/p/50%% full/lucidos-gateway"'; then pass "ExecStart %-escaped + quoted"; else fail "ExecStart escape: $UNIT2"; fi
 if has "$UNIT2" 'WorkingDirectory=/p/50%% full/test'; then pass "WorkingDirectory %-escaped"; else fail "workdir escape: $UNIT2"; fi
 
-# ── PURE: uninstall purge target = the instance data dir ─────────────────────
 echo ""
-echo "test: service_uninstall_purge_targets = the instance data dir"
-if [ "$(service_uninstall_purge_targets /home/u/.lucidos/test)" = "/home/u/.lucidos/test" ]; then pass "purge target = <data>"; else fail "purge target: $(service_uninstall_purge_targets /home/u/.lucidos/test)"; fi
+echo "test: the shell recognizes the native managed workspace marker"
+marker="$(grep 'const INSTALL_MARKER:' "$PROJECT_DIR/crates/lucidos-gateway/src/workspace_storage.rs" | cut -d '"' -f2)"
+marker_test="$(mktemp -d)"
+if [ -n "$marker" ] && touch "$marker_test/$marker" && service_install_has_managed_workspaces "$marker_test"; then
+    pass "managed install marker agrees with the gateway"
+else
+    fail "expected shell recognition of the gateway marker '$marker'"
+fi
+rm -rf "$marker_test"
 
 # ── OFFLINE FS: service_list_instance_names lists slugs (port marker), skips runtime ─
 echo ""
@@ -1006,6 +1030,7 @@ echo ""
 echo "test: --purge still deletes when the agent DOES go away"
 # The guard above must not become a blanket refusal: the normal path still purges.
 FB="$(make_fakebin "" 0 2)"; PREFIX="$(mktemp -d)"; FAKEHOME="$(mktemp -d)"
+fake_purge_gateway "$PREFIX"
 mkdir -p "$PREFIX/test" "$FAKEHOME/Library/LaunchAgents"; printf '5300\n' > "$PREFIX/test/port"
 PLIST="$FAKEHOME/Library/LaunchAgents/com.lucidos.gateway.test.plist"; printf 'x\n' > "$PLIST"
 out="$(PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' \
@@ -1056,6 +1081,7 @@ echo "test: uninstall.sh --name --purge removes the instance (plist + data) but 
 FB="$(make_fakebin "" 0)"   # launchctl print → loaded, so the bootout + plist-removal path runs
 PREFIX="$(mktemp -d)"; FAKEHOME="$(mktemp -d)"
 mkdir -p "$PREFIX/test" "$PREFIX/default" "$FAKEHOME/Library/LaunchAgents"
+fake_purge_gateway "$PREFIX"
 printf '5300\n' > "$PREFIX/test/port"; printf '5252\n' > "$PREFIX/default/port"
 PLIST="$FAKEHOME/Library/LaunchAgents/com.lucidos.gateway.test.plist"; printf 'x\n' > "$PLIST"
 out="$(PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' bash "$UNINSTALL" --prefix "$PREFIX" --name test --purge 2>&1)"; rc=$?
@@ -1066,11 +1092,63 @@ else
 fi
 rm -rf "$FB" "$PREFIX" "$FAKEHOME"
 
+echo "test: a managed purge keeps the registry and runtime if ownership cannot be verified"
+FB="$(make_fakebin "" 1)"; PREFIX="$(mktemp -d)"; FAKEHOME="$(mktemp -d)"
+mkdir -p "$PREFIX/test/config" "$PREFIX/runtime/current" "$FAKEHOME/.lucidos/workspaces/demo"
+printf '5300\n' > "$PREFIX/test/port"
+printf '{"workspaces": []}\n' > "$PREFIX/test/config/workspaces.json"
+: > "$PREFIX/test/managed-workspaces"
+gateway="$(service_runtime_program "$PREFIX/runtime/current")"
+cat > "$gateway" <<'FAKE_GATEWAY'
+#!/bin/sh
+case "$1" in
+    --build-id) printf 'workspace-storage\n' ;;
+    --purge-install-data) printf '%s\n' "$2" > "$HOME/purge-attempt"; return_code=1 ;;
+esac
+exit "${return_code:-0}"
+FAKE_GATEWAY
+chmod +x "$gateway"
+out="$(PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' bash "$UNINSTALL" --prefix "$PREFIX" --all --purge 2>&1)"; rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$FAKEHOME/purge-attempt" 2>/dev/null)" = "$PREFIX/test" ] \
+    && [ -f "$PREFIX/test/config/workspaces.json" ] && [ -x "$gateway" ] \
+    && [ -d "$FAKEHOME/.lucidos/workspaces/demo" ] && ! has "$out" "uninstalled + purged"; then
+    pass "native refusal kept the registry, workspace and runtime"
+else
+    fail "expected a failed managed purge that retained data (rc=$rc): $out"
+fi
+rm -f "$gateway"
+out="$(PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' bash "$UNINSTALL" --prefix "$PREFIX" --all --purge 2>&1)"; rc=$?
+if [ "$rc" -ne 0 ] && [ -f "$PREFIX/test/config/workspaces.json" ] && ! has "$out" "uninstalled + purged"; then
+    pass "a marked install never falls back to legacy deletion"
+else
+    fail "expected refusal without a compatible runtime (rc=$rc): $out"
+fi
+rm -rf "$FB" "$PREFIX" "$FAKEHOME"
+
+echo "test: legacy purge refuses without an ownership verifier"
+FB="$(make_fakebin "" 1)"; PREFIX="$(mktemp -d)"; FAKEHOME="$(mktemp -d)"
+mkdir -p "$PREFIX/test/config" "$PREFIX/test/adopted" "$PREFIX/runtime/current"
+printf '5300\n' > "$PREFIX/test/port"
+printf '{"workspaces":[{"id":"adopted","dir":"%s"}]}\n' "$PREFIX/test/adopted" > "$PREFIX/test/config/workspaces.json"
+printf 'user files\n' > "$PREFIX/test/adopted/keep.txt"
+gateway="$(service_runtime_program "$PREFIX/runtime/current")"
+printf '#!/bin/sh\nprintf "old-build-id\\n"\n' > "$gateway"
+chmod +x "$gateway"
+out="$(PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' bash "$UNINSTALL" --prefix "$PREFIX" --all --purge 2>&1)"; rc=$?
+if [ "$rc" -ne 0 ] && [ -f "$PREFIX/test/adopted/keep.txt" ] && [ -x "$gateway" ] \
+    && has "$out" "compatible gateway" && ! has "$out" "uninstalled + purged"; then
+    pass "legacy purge kept the adopted workspace and runtime"
+else
+    fail "legacy purge must refuse with no compatible gateway (rc=$rc): $out"
+fi
+rm -rf "$FB" "$PREFIX" "$FAKEHOME"
+
 # ── INTEGRATION: uninstall --all --purge removes every instance + the runtime ─
 echo ""
 echo "test: uninstall.sh --all --purge removes every instance AND the shared runtime"
 FB="$(make_fakebin "" 1)"; PREFIX="$(mktemp -d)"; FAKEHOME="$(mktemp -d)"
 mkdir -p "$PREFIX/default" "$PREFIX/test" "$PREFIX/runtime/$STEM"
+fake_purge_gateway "$PREFIX"
 printf '5252\n' > "$PREFIX/default/port"; printf '5300\n' > "$PREFIX/test/port"
 out="$(PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' bash "$UNINSTALL" --prefix "$PREFIX" --all --purge 2>&1)"; rc=$?
 if [ $rc -eq 0 ] && [ ! -e "$PREFIX/default" ] && [ ! -e "$PREFIX/test" ] && [ ! -e "$PREFIX/runtime" ]; then
@@ -1088,6 +1166,7 @@ forget_fixture() {
     FB="$(make_fakebin "" 1)"; PREFIX="$(mktemp -d)"; FAKEHOME="$(mktemp -d)"
     mkdir -p "$PREFIX/test" "$PREFIX/runtime/$STEM"; printf '5300\n' > "$PREFIX/test/port"
     ln -s "$PREFIX/runtime/$STEM" "$PREFIX/runtime/current"
+    fake_purge_gateway "$PREFIX"
     printf '#!/bin/sh\necho "$*" >> "%s/ran"\n' "$FAKEHOME" > "$PREFIX/runtime/$STEM/lucidos"
     chmod +x "$PREFIX/runtime/$STEM/lucidos"
     # pgrep answers from the fixture, never the host's process table.
@@ -1171,6 +1250,7 @@ rm -rf "$FB" "$PREFIX" "$FAKEHOME"
 echo ""
 echo "test: install.sh --uninstall --all --purge delegates to uninstall.sh"
 FB="$(make_fakebin "" 1)"; PREFIX="$(mktemp -d)"; FAKEHOME="$(mktemp -d)"
+fake_purge_gateway "$PREFIX"
 mkdir -p "$PREFIX/default"; printf '5252\n' > "$PREFIX/default/port"
 out="$(PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' bash "$INSTALL" --uninstall --all --purge --prefix "$PREFIX" 2>&1)"; rc=$?
 if [ $rc -eq 0 ] && [ ! -e "$PREFIX/default" ] && has "$out" "uninstalled + purged"; then

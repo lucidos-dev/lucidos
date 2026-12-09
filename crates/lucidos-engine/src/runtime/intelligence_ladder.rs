@@ -333,9 +333,9 @@ async fn load_resolved_with_registry(
             Some(key) => crate::core::preferences::read_pref_optional(pool, key).await,
             None => None,
         },
-        None => match surface.chat_override_pref() {
-            Some(pref) => pref.read(pool).await,
-            None => None,
+        None => match surface {
+            LadderSurface::Chat => prefs::INTELLIGENCE_LADDER_CHAT.read(pool).await,
+            _ => None,
         },
     };
     if let Some(offer) = workspace_routed_offer {
@@ -431,9 +431,9 @@ async fn load_resolved(
             .filter(|pair| is_estimated(&[], pair))
             .cloned(),
     };
-    let override_value = match surface.chat_override_pref() {
-        Some(pref) => pref.read(pool).await,
-        None => None,
+    let override_value = match surface {
+        LadderSurface::Chat => prefs::INTELLIGENCE_LADDER_CHAT.read(pool).await,
+        _ => None,
     };
     assemble(
         surface,

@@ -8,13 +8,24 @@ const CLIENT_WAIT_SECS: u64 = 660;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProxyArgs {
-    pub(crate) name: String,
-    pub(crate) path: String,
+    pub(crate) target: ProxyTarget,
     pub(crate) method: String,
     pub(crate) headers: Vec<String>,
     pub(crate) body: BodySource,
     pub(crate) include: bool,
     pub(crate) fail: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ProxyTarget {
+    Named {
+        name: String,
+        path: String,
+    },
+    Url {
+        url: String,
+        oauth_provider: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -26,7 +37,13 @@ pub(crate) enum BodySource {
 
 pub(crate) fn run(ws: &Workspace, args: ProxyArgs) -> Result<u8, BoxError> {
     let body_bytes = read_body(&args.body)?;
-    let url = build_request_url(&ws.base_url(), &args.name, &args.path)?;
+    let url = match &args.target {
+        ProxyTarget::Named { name, path } => build_request_url(&ws.base_url(), name, path)?,
+        ProxyTarget::Url {
+            url,
+            oauth_provider,
+        } => build_url_request_url(&ws.base_url(), url, oauth_provider.as_deref())?,
+    };
     let method = parse_method(&args.method)?;
     let headers = parse_headers(&args.headers)?;
 
@@ -117,6 +134,19 @@ pub(crate) fn build_request_url(
     ))
 }
 
+pub(crate) fn build_url_request_url(
+    base_url: &str,
+    target: &str,
+    oauth_provider: Option<&str>,
+) -> Result<String, BoxError> {
+    let route = format!("{}/api/v1/proxy-url", base_url.trim_end_matches('/'));
+    let params =
+        std::iter::once(("url", target)).chain(oauth_provider.map(|name| ("oauth_provider", name)));
+    let url = reqwest::Url::parse_with_params(&route, params)
+        .map_err(|e| format!("Invalid engine URL {:?}: {}", route, e))?;
+    Ok(url.to_string())
+}
+
 fn validate_name(name: &str) -> Result<(), BoxError> {
     if name.is_empty() {
         return Err("proxy name is empty".into());
@@ -166,6 +196,34 @@ mod tests {
         assert_eq!(
             url,
             "https://localhost:8443/api/v1/proxy/sonos/living-room/play"
+        );
+    }
+
+    #[test]
+    fn a_url_target_is_encoded_whole_into_one_parameter() {
+        let url = build_url_request_url(
+            "http://127.0.0.1:5000/",
+            "https://api.github.com/search?q=a b&page=2",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "http://127.0.0.1:5000/api/v1/proxy-url?url=https%3A%2F%2Fapi.github.com%2Fsearch%3Fq%3Da+b%26page%3D2"
+        );
+    }
+
+    #[test]
+    fn a_named_oauth_account_rides_as_its_own_parameter() {
+        let url = build_url_request_url(
+            "http://127.0.0.1:5000",
+            "https://www.googleapis.com/youtube/v3/channels?mine=true",
+            Some("gyoutube"),
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "http://127.0.0.1:5000/api/v1/proxy-url?url=https%3A%2F%2Fwww.googleapis.com%2Fyoutube%2Fv3%2Fchannels%3Fmine%3Dtrue&oauth_provider=gyoutube"
         );
     }
 

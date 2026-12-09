@@ -77,7 +77,7 @@ if crates_dir.is_dir():
                         errors.append(f"rate literal outside price table: {rel}:{idx}: {line.strip()}")
 
 # 2. Frontend model picker offers no retired model from migrations
-migrations_dir = root / "crates/lucidos-core/migrations"
+migrations_dir = root / "crates/lucidos-store/migrations"
 models_ts_path = root / "crates/lucidos-app/src/store/models.ts"
 if migrations_dir.is_dir() and models_ts_path.is_file():
     retire_re = re.compile(r"^SELECT retire_model\('([^']+)'", re.MULTILINE)

@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => {
     reconcileForms: vi.fn(async () => {}), submit: vi.fn(async () => {}), resolve: vi.fn(async () => {}),
     publish: vi.fn(async () => {}), reconsider: vi.fn(async () => {}), retry: vi.fn(async () => {}), stop: vi.fn(async () => {}),
   };
-  return { preload: vi.fn(async () => true), toast: vi.fn(), coordinator, create: vi.fn(() => coordinator), install: vi.fn((_service: InteractiveDeliveryService) => vi.fn()) };
+  return { preload: vi.fn(async () => true), toast: vi.fn(), removeToast: vi.fn(), coordinator, create: vi.fn((_opts: { uncertain(request: { id: string }): void; failed(error: unknown): void }) => coordinator), install: vi.fn((_service: InteractiveDeliveryService) => vi.fn()) };
 });
 vi.mock('../../utils/lazyComponent', () => ({ lazyModule: (load: () => Promise<unknown>) => {
   let loaded: unknown;
@@ -17,7 +17,7 @@ vi.mock('../interactiveDeliveryDevice', () => ({ createDeviceInteractiveDelivery
 vi.mock('../interactiveDeliveryService', () => ({ installInteractiveDeliveryService: mocks.install }));
 vi.mock('../store', async () => {
   const { signal } = await import('@preact/signals');
-  return { activeInlineForm: signal(null), confirmState: signal({ visible: false }), ensureAskDialogsReady: vi.fn(), showConfirm: vi.fn(), showToast: mocks.toast };
+  return { activeInlineForm: signal(null), confirmState: signal({ visible: false }), ensureAskDialogsReady: vi.fn(), showConfirm: vi.fn(), showToast: mocks.toast, removeToast: mocks.removeToast };
 });
 vi.mock('./form-requests', () => ({ presentFormRequest: vi.fn() }));
 vi.mock('./navigation-request', () => ({ presentThreadNavigation: vi.fn() }));
@@ -94,4 +94,75 @@ it('reports adapter cleanup failures after teardown', async () => {
   mocks.coordinator.stop.mockRejectedValueOnce(new Error('Storage refused'));
   stop();
   await vi.waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Interactive delivery cleanup failed: Storage refused', 'error'));
+});
+
+it('dismisses the error toast when Retry succeeds', async () => {
+  const stop = installInteractiveDelivery();
+  try {
+    await vi.waitFor(() => expect(mocks.create).toHaveBeenCalledOnce());
+    const createOpts = mocks.create.mock.calls[0][0];
+    createOpts.failed(new Error('Storage temporarily busy'));
+    expect(mocks.toast).toHaveBeenCalledWith(
+      'Interactive request delivery failed: Storage temporarily busy',
+      'error',
+      expect.objectContaining({ key: 'interactive-delivery-error' }),
+    );
+    const retry = mocks.toast.mock.calls[mocks.toast.mock.calls.length - 1]![2].action.onClick as () => void;
+    retry();
+    await vi.waitFor(() => expect(mocks.removeToast).toHaveBeenCalledWith('interactive-delivery-error'));
+  } finally { stop(); await vi.waitFor(() => expect(mocks.coordinator.stop).toHaveBeenCalledOnce()); }
+});
+
+it('stays silent when the busy-state publish aborts transiently or releases on pagehide', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { DeviceDatabaseReleasedError } = await import('../deviceDatabase');
+  mocks.coordinator.publish.mockRejectedValueOnce(new DOMException('The write was aborted', 'AbortError'));
+  const stop = installInteractiveDelivery();
+  try {
+    await vi.waitFor(() => expect(mocks.coordinator.reconsider).toHaveBeenCalledOnce());
+    expect(mocks.toast).not.toHaveBeenCalled();
+
+    const activeInlineForm = (await import('../store')).activeInlineForm as unknown as { value: unknown };
+    mocks.coordinator.publish.mockRejectedValueOnce(new DeviceDatabaseReleasedError('lucidos-interactive-delivery'));
+    activeInlineForm.value = { id: 'form' } as never;
+    await vi.waitFor(() => expect(mocks.coordinator.publish).toHaveBeenCalledTimes(2));
+    expect(mocks.toast).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event('pageshow'));
+    await vi.waitFor(() => expect(mocks.coordinator.reconsider).toHaveBeenCalledTimes(2));
+  } finally {
+    stop();
+    await vi.waitFor(() => expect(mocks.coordinator.stop).toHaveBeenCalledOnce());
+    vi.restoreAllMocks();
+  }
+});
+
+it('dismisses the uncertain-request warning toast when Retry succeeds', async () => {
+  const stop = installInteractiveDelivery();
+  try {
+    await vi.waitFor(() => expect(mocks.create).toHaveBeenCalledOnce());
+    const createOpts = mocks.create.mock.calls[0][0];
+    createOpts.uncertain({ id: 'req-1' });
+    const retry = mocks.toast.mock.calls[mocks.toast.mock.calls.length - 1]![2].action.onClick as () => void;
+    retry();
+    await vi.waitFor(() => expect(mocks.coordinator.retry).toHaveBeenCalledWith('req-1'));
+    await vi.waitFor(() => expect(mocks.removeToast).toHaveBeenCalledWith('interactive-uncertain-req-1'));
+  } finally { stop(); await vi.waitFor(() => expect(mocks.coordinator.stop).toHaveBeenCalledOnce()); }
+});
+
+it('keeps a genuine busy-state publish error toast until Retry succeeds', async () => {
+  mocks.coordinator.publish.mockRejectedValueOnce(new Error('Quota exceeded'));
+  const stop = installInteractiveDelivery();
+  try {
+    await vi.waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'Interactive request delivery failed: Quota exceeded',
+      'error',
+      expect.objectContaining({ key: 'interactive-delivery-error' }),
+    ));
+    await vi.waitFor(() => expect(mocks.coordinator.reconsider).toHaveBeenCalledOnce());
+    expect(mocks.removeToast).not.toHaveBeenCalledWith('interactive-delivery-error');
+
+    const retry = mocks.toast.mock.calls[mocks.toast.mock.calls.length - 1]![2].action.onClick as () => void;
+    retry();
+    await vi.waitFor(() => expect(mocks.removeToast).toHaveBeenCalledWith('interactive-delivery-error'));
+  } finally { stop(); await vi.waitFor(() => expect(mocks.coordinator.stop).toHaveBeenCalledOnce()); }
 });

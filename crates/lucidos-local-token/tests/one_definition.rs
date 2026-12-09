@@ -5,8 +5,8 @@ const GUARDED: &[(&str, &[&str])] = &[
         "danger_accept_invalid_certs",
         &[
             "crates/lucidos-local-token/src/client.rs",
-            "crates/lucidos-agents-api/src/api/proxy.rs",
-            "crates/lucidos-agents-api/src/api/settings.rs",
+            "crates/lucidos-api-proxy/src/api/proxy.rs",
+            "crates/lucidos-api/src/api/settings.rs",
         ],
     ),
     (

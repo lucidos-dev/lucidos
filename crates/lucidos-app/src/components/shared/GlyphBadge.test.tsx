@@ -61,4 +61,13 @@ describe('GlyphBadge', () => {
     expect(badge().getAttribute('aria-hidden')).toBe('true');
     expect(badge().hasAttribute('data-shown')).toBe(true);
   });
+
+  it('marks single-character text badges so round badges drop inline padding', () => {
+    render(<GlyphBadge class="badge">1</GlyphBadge>, host);
+    expect(badge().hasAttribute('data-badge-single')).toBe(true);
+    render(<GlyphBadge class="badge">12</GlyphBadge>, host);
+    expect(badge().hasAttribute('data-badge-single')).toBe(false);
+    render(<GlyphBadge class="badge"><svg /></GlyphBadge>, host);
+    expect(badge().hasAttribute('data-badge-single')).toBe(false);
+  });
 });

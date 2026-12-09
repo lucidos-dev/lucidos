@@ -63,6 +63,7 @@ const CONSUMER_EXEMPT: Record<string, Exemption> = {
   'components/widgets/WidgetPickerItems.tsx': { tag: 'structure-first', why: 'anchored menu rows; a hidden note holds a line until the widgets land' },
   'components/widgets/OptionWidgetFrame.tsx': { tag: 'structure-first', why: "an option's frame box holds its room until the manifest says how it reveals" },
   'components/shared/AppIcon.tsx': { tag: 'single-value', why: 'an icon slot shows the monogram tile until the apps list lands' },
+  'components/credentials/RawAccessList.tsx': { tag: 'single-value', why: 'a group inside a credential row, absent until the grants load; the credential list draws the skeleton' },
   'components/plugins/PluginInstallPanel.tsx': { tag: 'structure-first', why: "the receipt's Open buttons name the app by id until the apps list lands" },
 };
 

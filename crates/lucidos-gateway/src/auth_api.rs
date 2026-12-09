@@ -460,8 +460,8 @@ async fn pairing_code(
         .mint_pairing(crate::pairing::PairingIntent {
             label,
             user_id,
-            grants: Default::default(),
             minter: crate::pairing_requests::minter(device.as_ref()),
+            ..Default::default()
         })
         .map_err(ApiError::internal)?;
     let code = minted
@@ -747,7 +747,7 @@ mod tests {
         let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("the gateway crate sits in crates/")
-            .join("lucidos-agents-api/src/api/browser_origin.rs");
+            .join("lucidos-engine/src/api_shared/browser_origin.rs");
         let source = std::fs::read_to_string(&engine)
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", engine.display()));
         let body = source

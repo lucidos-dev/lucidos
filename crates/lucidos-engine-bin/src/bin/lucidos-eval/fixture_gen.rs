@@ -97,7 +97,7 @@ pub fn generate(fixture_dir: &Path) -> Fallible<()> {
 }
 
 fn resolve_model(id: &str) -> Fallible<fastembed::EmbeddingModel> {
-    lucidos_engine::memory::fastembed::resolve_model(id)
+    lucidos_memory::memory::fastembed::resolve_model(id)
         .map(|(model, _dimensions)| model)
         .map_err(|e| format!("memory-seed.toml: {e}").into())
 }

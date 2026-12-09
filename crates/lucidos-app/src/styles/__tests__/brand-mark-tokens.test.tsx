@@ -24,7 +24,7 @@ interface CatalogToken {
   derive?: unknown;
 }
 const catalog: { tokens: CatalogToken[] } = JSON.parse(
-  readFileSync(resolve(repo, 'crates/lucidos-core/src/core/themes/theme-tokens.json'), 'utf-8'),
+  readFileSync(resolve(repo, 'crates/lucidos-content/src/core/themes/theme-tokens.json'), 'utf-8'),
 );
 const defaultOf = (name: string): string => {
   const token = catalog.tokens.find(t => t.name === name);

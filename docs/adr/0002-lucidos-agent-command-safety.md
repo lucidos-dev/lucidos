@@ -648,8 +648,8 @@ gone, and on disk the drop requires the target to resolve to the root.
 in the guard, so the judge default stays Gemini 3.1 Flash-Lite.
 
 Implementation: `engine/command_guard.rs` (`without_root_cd`,
-`grant_covers_command`), `engine/command_permission.rs` (`grant_source`,
-`grant_head`), `ThreadEvent::CommandPermissionRequested`, `PermissionCard.tsx`
+`grant_covers_command`, `grant_command`), `engine/command_permission.rs` (`grant_head`),
+`ThreadEvent::CommandPermissionRequested`, `PermissionCard.tsx`
 (`commandGrantHead`). Plan:
 `docs/plans/2026-10-22-command-guard-drops-a-workspace-root-cd.md`.
 
@@ -1003,3 +1003,19 @@ and coding-agent gate.
 It defines the shared corpus, sandbox ownership, combined threshold, private paths, program grants
 and native trigger write confinement. Static scope cards still precede execution. An observed
 sandbox refusal may offer a folder grant and a new run.
+
+## Addendum: proven in-workspace `cd` can share a program grant
+
+A trigger can start a command with `cd data` and then run a program that needs
+permission. A grant for `cd` does not cover that program. Chat, triggers and
+coding agents now use `grant_head` to name the first segment that needs a grant.
+The allow matcher still checks the whole command before a card offers a pattern.
+A trigger that cannot offer a covering pattern explains why it opened no card.
+
+Only the Bash tools pass launch evidence for a move below the workspace root.
+The grant reader checks the original syntax, the effective launch environment
+and each possible directory on disk. Unproven moves get no Safe credit.
+Literal in-workspace moves and a plain stdin-only `tail` can count as covered;
+writes and other programs still need a grant. This proof does not change
+static classification, the existing root `cd` rule or the precedence of hard
+refusals and standing denies.

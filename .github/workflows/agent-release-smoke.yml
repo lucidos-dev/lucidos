@@ -1,0 +1,105 @@
+name: Agent release macOS launch check
+run-name: macOS launch check (${{ inputs.agent }} ${{ inputs.version }})${{ inputs.correlation_id != '' && format(' [{0}]', inputs.correlation_id) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: Coding agent to check
+        required: true
+        type: choice
+        options:
+          - claude-code
+          - codex
+          - pi
+      version:
+        description: Exact upstream semver version
+        required: true
+        type: string
+      artifact_url:
+        description: Official upstream macOS arm64 artifact URL
+        required: true
+        type: string
+      sha256:
+        description: Expected 64-hex SHA-256 of the artifact
+        required: true
+        type: string
+      correlation_id:
+        description: Optional opaque correlation token to match the dispatched run
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  macos-launch-check:
+    name: macOS arm64 launch check (${{ inputs.agent }} ${{ inputs.version }})
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate upstream artifact URL and inputs
+        env:
+          SMOKE_AGENT: ${{ inputs.agent }}
+          SMOKE_VERSION: ${{ inputs.version }}
+          SMOKE_URL: ${{ inputs.artifact_url }}
+          SMOKE_SHA256: ${{ inputs.sha256 }}
+        run: |
+          node scripts/lib/agent_release_smoke.mjs validate \
+            "$SMOKE_AGENT" "$SMOKE_VERSION" "$SMOKE_URL" "$SMOKE_SHA256"
+
+      - name: Download, verify SHA-256, and run keyless launch check
+        env:
+          SMOKE_AGENT: ${{ inputs.agent }}
+          SMOKE_VERSION: ${{ inputs.version }}
+          SMOKE_URL: ${{ inputs.artifact_url }}
+          SMOKE_SHA256: ${{ inputs.sha256 }}
+        run: |
+          set -euo pipefail
+          SCRATCH="$(mktemp -d "${RUNNER_TEMP}/agent-smoke.XXXXXX")"
+          trap 'rm -rf "$SCRATCH"' EXIT
+
+          ARTIFACT="$SCRATCH/artifact"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' \
+            --max-time 120 --output "$ARTIFACT" "$SMOKE_URL"
+
+          ACTUAL="$(shasum -a 256 "$ARTIFACT" | awk '{print $1}')"
+          EXPECTED="$(printf '%s' "$SMOKE_SHA256" | tr '[:upper:]' '[:lower:]')"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "ERROR: SHA-256 mismatch: expected $EXPECTED, got $ACTUAL" >&2
+            exit 1
+          fi
+
+          case "$SMOKE_AGENT" in
+            claude-code)
+              chmod 0755 "$ARTIFACT"
+              "$ARTIFACT" --version
+              ;;
+            codex)
+              EXTRACT="$SCRATCH/codex"
+              mkdir -p "$EXTRACT"
+              tar -xzf "$ARTIFACT" -C "$EXTRACT"
+              test -f "$EXTRACT/codex-package.json"
+              for bin in bin/codex bin/codex-code-mode-host bin/codex-exec-server; do
+                test -x "$EXTRACT/$bin"
+              done
+              node scripts/lib/agent_release_smoke.mjs codex-init "$EXTRACT/bin/codex"
+              ;;
+            pi)
+              EXTRACT="$SCRATCH/pi"
+              mkdir -p "$EXTRACT"
+              tar -xzf "$ARTIFACT" -C "$EXTRACT"
+              PI_BIN="$(find "$EXTRACT" -type f -name pi -perm -u+x | head -n 1)"
+              test -n "$PI_BIN"
+              ./scripts/pi-contract/run.sh --pi "$PI_BIN"
+              ;;
+            *)
+              echo "ERROR: unsupported agent: $SMOKE_AGENT" >&2
+              exit 1
+              ;;
+          esac

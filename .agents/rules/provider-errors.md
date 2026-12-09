@@ -1,6 +1,6 @@
 ---
 paths:
-  - "crates/lucidos-core/src/llm/**"
+  - "crates/lucidos-llm/src/llm/**"
   - "crates/lucidos-llm-providers/src/llm/**"
 ---
 

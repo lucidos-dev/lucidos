@@ -9,9 +9,8 @@ import { exitItems, threadBlocker } from '../../store/actions/threadBlockers';
 import type { ThreadState } from '../../store/thread-events';
 import { viewThreadCcDiff } from '../../store/actions/repositories';
 import { ToggleIconButton } from '../shared/ToggleIconButton';
-import { ArchiveIcon, CheckIcon, DiffIcon, InFlightIcon, MoreIcon, HoldIcon, StandingApplyIcon, TrashIcon } from '../shared/icons';
-import { renderMenuAction, type HeaderActionSpec } from '../layout/headerActions';
-import { OverflowMenu } from '../shared/OverflowMenu';
+import { ArchiveIcon, CheckIcon, DiffIcon, InFlightIcon, HoldIcon, StandingApplyIcon, TrashIcon } from '../shared/icons';
+import type { HeaderActionSpec } from '../layout/headerActions';
 import { useTouchActivated } from '../../hooks/useTouchActivated';
 import { blurPromptInputIfFocused } from './promptFocus';
 import { tooltipWithShortcut } from '../../store/actions/keybindings';
@@ -24,11 +23,6 @@ const DIFF_TOOLTIP = 'Show what this thread changed';
 
 const DIFF_KEY = 'thread-diff';
 const STANDING_APPLY_KEY = 'standing-apply';
-
-export const DIFF_APPLY_MERGE = {
-  keys: [DIFF_KEY, STANDING_APPLY_KEY],
-  foldKey: 'diff-and-standing-apply',
-} as const;
 
 const BANNER_CLOSE_KINDS: ReadonlySet<string> = new Set(['discard', 'apply', 'hold', 'archive']);
 
@@ -143,8 +137,14 @@ export function getBannerActions(state: BannerState): BannerActions {
   if (state.type === 'discarding') return alone(busyAction('discarding', 'Discard', 'danger', 'Discarding'));
   if (state.isArchiving) return alone(busyAction('archiving', 'Archive', 'neutral', 'Archiving'));
 
+  const hasApply = state.actions.some((action) => action.kind === 'apply');
   return {
-    situational: state.showDiff ? [diffAction(state.threadId)] : [],
+    situational: threadSituationalActions(
+      state.threadId,
+      state.showDiff,
+      !hasApply || standingApplyThreadIds.value.has(state.threadId),
+      !hasApply,
+    ),
     slot: closeSlot(state),
   };
 }
@@ -218,20 +218,33 @@ function busyAction(key: string, label: string, tone: SlotTone, name: string): S
 export function getStandaloneActions(): HeaderActionSpec[] {
   const focused = focusedThreadId.value;
   if (!focused) return [];
-  const members: HeaderActionSpec[] = [];
   const thread = threadMap.value.get(focused);
-  if (thread && hasCcDiff(thread)) members.push(diffAction(focused));
-  const standing = resolveThreadActions(focused).find((a) => a.kind === 'apply_when_settled');
+  return threadSituationalActions(focused, !!thread && hasCcDiff(thread), true, true);
+}
+
+function threadSituationalActions(
+  threadId: string,
+  showDiff: boolean,
+  offerStanding: boolean,
+  standingShortcut: boolean,
+): HeaderActionSpec[] {
+  const members = showDiff ? [diffAction(threadId)] : [];
+  const standing = offerStanding && resolveThreadActions(threadId).find((a) => a.kind === 'apply_when_settled');
   if (standing) {
     members.push({
       key: STANDING_APPLY_KEY,
       dataRole: 'standing-apply',
       label: standing.label,
       tooltip: standing.tooltip,
-      active: standingApplyThreadIds.value.has(focused),
-      icon: () => <StandingApplyIcon armed={standingApplyThreadIds.value.has(focused)} />,
+      active: standingApplyThreadIds.value.has(threadId),
+      icon: () => <StandingApplyIcon armed={standingApplyThreadIds.value.has(threadId)} />,
       render: (attrs) => (
-        <StandingApplyButton threadId={focused} action={standing} attrs={attrs} />
+        <StandingApplyButton
+          threadId={threadId}
+          action={standing}
+          attrs={attrs}
+          showShortcut={standingShortcut}
+        />
       ),
       onClick: () => void standing.invoke(),
     });
@@ -286,10 +299,12 @@ export function showFocusedThreadDiff(): void {
 export function applyFocusedThreadChange(): void {
   const banner = focusedComposerBannerState();
   if (banner) {
-    if (banner.type === 'actions' && !banner.isArchiving) {
-      void banner.actions.find((a) => a.kind === 'apply')?.invoke();
+    if (banner.type !== 'actions' || banner.isArchiving) return;
+    const apply = banner.actions.find((a) => a.kind === 'apply');
+    if (apply) {
+      void apply.invoke();
+      return;
     }
-    return;
   }
   const id = focusedThreadId.value;
   if (!id || armingStandingApplyThreadIds.value.has(id)) return;
@@ -317,30 +332,20 @@ export function DiffButton({ threadId, attrs }: { threadId: string; attrs?: Reco
   );
 }
 
-export function DiffApplyMenu({ members, attrs }: { members: readonly HeaderActionSpec[]; attrs: Record<string, string> }) {
-  const armed = members.some((m) => m.key === STANDING_APPLY_KEY && m.active);
-  const label = armed ? 'Diff and standing apply (armed)' : 'Diff and standing apply';
-  return (
-    <OverflowMenu
-      ariaLabel={label}
-      triggerAttrs={{ ...attrs, 'data-role': 'diff-apply-menu', ...(armed ? { 'data-tone': 'armed', 'aria-pressed': 'true' } : {}) }}
-      face={{ class: 'icon-btn header-icon', label, children: <MoreIcon /> }}
-      items={(ctx) => members.map((a) => renderMenuAction(a, ctx))}
-    />
-  );
-}
-
 export function StandingApplyButton({
   threadId,
   action,
   attrs,
+  showShortcut = true,
 }: {
   threadId: string;
   action: TaggedAction;
   attrs?: Record<string, string>;
+  showShortcut?: boolean;
 }) {
   const busy = armingStandingApplyThreadIds.value.has(threadId);
   const armed = standingApplyThreadIds.value.has(threadId);
+  const baseTooltip = action.tooltip ?? action.label;
   return (
     <ToggleIconButton
       {...attrs}
@@ -349,7 +354,7 @@ export function StandingApplyButton({
       class="header-icon"
       data-role="standing-apply"
       aria-label={action.label}
-      data-tooltip={tooltipWithShortcut(action.tooltip ?? action.label, 'applyChange')}
+      data-tooltip={showShortcut ? tooltipWithShortcut(baseTooltip, 'applyChange') : baseTooltip}
       data-tooltip-longpress=""
       onClick={() => {
         if (busy) return;

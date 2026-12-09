@@ -1,7 +1,7 @@
 ---
 name: Workspace audit: plugins
 description: The plugins audit section: the engine requirement on installed plugins and on plugin trees the workspace authors, and the setup_revision fields of those trees.
-sources: ["system-knowhow/plugins.md", "system-knowhow/plugins/*.md", "crates/lucidos-agents-api/src/engine/tools/plugins/*", "crates/lucidos-core/src/core/plugins.rs", "crates/lucidos-agents-api/src/api/plugins.rs"]
+sources: ["system-knowhow/plugins.md", "system-knowhow/plugins/*.md", "crates/lucidos-tools/src/engine/tools/plugins/*", "crates/lucidos-content/src/core/plugins.rs", "crates/lucidos-api/src/api/plugins.rs"]
 ---
 
 # Workspace audit section: plugins
@@ -40,6 +40,9 @@ receipts="$receipts| plugin-manifests | $n |\n"
 
 ## Checks
 
+- **Plugin setup reading raw credentials.** Apply `cross-cutting`'s credentials check to setup scripts and installed code.
+  Reference `system-knowhow/plugins/shipping-widgets.md`; a plugin declaration creates no raw credential grant. Report that assumption as **broken**.
+
 - **Misclassifying plugin artifacts as trigger output.** Check against `system-knowhow/plugins/shipping-widgets.md` § Artifact provenance.
   A user-confirmed update backup and an engine-prepared upstream patch remain eligible for workspace memory.
   Their attribution requires no plugin manifest migration.
@@ -56,7 +59,7 @@ Two surfaces, read differently. Per `system-knowhow/plugins/when-a-plugin-is-the
 **a. Installed plugins: not a grep, a tool call.** Call `plugins(action="check_updates")` (no `id`) once, every pass, and add a `plugins-engine` row with the count checked to the receipts. Per installed plugin, it reports `installed_version`, `latest_version`, `changed`, `source`, and the **latest** version's `engine_requirement` / `engine_compatible` / `engine_incompatible_reason`.
 
 `engine_requirement` describes the remote manifest.
-`crates/lucidos-agents-api/src/engine/tools/plugins/registry.rs::check_plugin_updates_impl`
+`crates/lucidos-tools/src/engine/tools/plugins/registry.rs::check_plugin_updates_impl`
 reads that freshly fetched manifest.
 
 For the installed declaration, query `events` with `event_type="PluginInstalled"`.
@@ -72,6 +75,8 @@ For each installed plugin whose own `engine` is absent:
 - The same `PluginInstalled` event has no `source` either (an archive install): finding. Fix: ask whoever shared the plugin for an updated archive that declares `engine`. Severity: **nit**. Check this before the `error` row below, where a sourceless plugin also shows up, less specifically.
 - No newer version declares one (no update exists, or the latest manifest also lacks `engine`): finding. Fix: set `engine` to the first Lucidos release shipping every platform feature the plugin uses. `system-knowhow/plugins/when-a-plugin-is-the-right-artifact.md` § "The `engine` requirement" says how to find it. If `source` is a repo the user can push to, add the floor there; otherwise use "Proposing your patch upstream" in `system-knowhow/plugins.md`. Severity: **nit**.
 - A `check_updates` entry carries any other `error` (a fetch failure, not the sourceless case): report "could not check `<id>`'s update, `<error text>`", never skip it. Severity: **smell** (the audit's coverage of this plugin is incomplete, not necessarily the plugin).
+
+A staging refusal or an open confirmation panel does not change the installed version. Re-read the install record before reporting an update as complete.
 
 **Never edit an installed plugin's files under `data/` to add `engine`.** `manifest.toml` never lands under `data/`, and the floor is read from the fetched source. See `system-knowhow/plugins/when-a-plugin-is-the-right-artifact.md` § "The `engine` requirement".
 

@@ -2,7 +2,7 @@
 import { beforeAll, describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render } from 'preact';
 import { bumpThreadEvents, flushThreadEventsBumpsNow } from '../../../store/threadActivity';
-import estimates from '../../../../../lucidos-core/src/llm/rung_estimates.json';
+import estimates from '../../../../../lucidos-events/src/llm/rung_estimates.json';
 import type { ChatSettingsPick, SwitchEstimate } from '../../../api/client';
 import type { IntelligenceLadder, ModelInfo, ServedIntelligenceRung } from '../../../api/types';
 
@@ -58,10 +58,11 @@ const { RungControl } = await import('../RungControl');
 const { ConfirmDialog } = await import('../../shared/ConfirmDialog');
 const { controlMenuParts } = await import('../controlMenuParts');
 const {
-  confirmState, settleConfirm, threadMap, toasts, currentModel, chatModels, chatLadder, preferences,
+  confirmState, settleConfirm, threadMap, toasts, currentModel, chatModels, chatLadder, preferences, configuredProviders,
 } = await import('../../../store/store');
 const { ApiError } = await import('../../../api/client');
-const { getComposeSelectionOverride, clearComposeSelection } = await import('../../../store/composeSelections');
+const { rememberProvider } = await import('../../../store/actions/models');
+const { getComposeSelectionOverride, clearComposeSelection, patchComposeSelection } = await import('../../../store/composeSelections');
 const { makeThreadState } = await import('../../../store/actions/threads-test-helpers');
 const { MODELS } = await import('../../../store/models');
 const { OFF_LADDER_NOTE } = await import('../rungRows');
@@ -360,6 +361,40 @@ describe('a started thread while a turn runs', () => {
     expect(host.querySelector('.rung-next-turn')).toBeNull();
     expect(host.querySelector('.rung-effort')!.textContent).toContain('high');
   });
+
+  it('keeps the newly picked model without an asterisk when sending a new message after an ended turn', async () => {
+    const thread = threadMap.value.get('t1')!;
+    const events = new Map(thread.events);
+    events.set(1, { type: 'MessageReceived', text: 'first', model: OPUS, reasoning_effort: 'medium' } as never);
+    events.set(2, { type: 'ChatTurnSettingsResolved', model: OPUS, reasoning_effort: 'medium', request_event_id: 'm1' } as never);
+    events.set(3, { type: 'ChatSettingsChanged', model: HAIKU, reasoning_effort: 'low' });
+    events.set(4, { type: 'ResponseCanceled', cause: 'user_stop' } as never);
+    threadMap.value = new Map([['t1', { ...thread, events, meta: { ...thread.meta, status: 'idle' } }]]);
+    renderControl({ threadId: 't1', composeContext: false });
+    await settle();
+    expect(host.querySelector('.rung-name')!.textContent).toContain('Haiku 5.5');
+    expect(host.querySelector('.rung-next-turn')).toBeNull();
+
+    threadMap.value = new Map([['t1', {
+      ...threadMap.value.get('t1')!,
+      pendingUserMessages: [{ text: 'second', eventId: 'm2', created: new Date().toISOString() }],
+    }]]);
+    await settle();
+    expect(host.querySelector('.rung-name')!.textContent).toContain('Haiku 5.5');
+    expect(host.querySelector('.rung-next-turn')).toBeNull();
+
+    const startedEvents = new Map(events);
+    startedEvents.set(5, { type: 'MessageReceived', text: 'second', model: HAIKU, reasoning_effort: 'low' } as never);
+    threadMap.value = new Map([['t1', {
+      ...threadMap.value.get('t1')!,
+      events: startedEvents,
+      pendingUserMessages: [],
+      meta: { ...thread.meta, status: 'running' },
+    }]]);
+    await settle();
+    expect(host.querySelector('.rung-name')!.textContent).toContain('Haiku 5.5');
+    expect(host.querySelector('.rung-next-turn')).toBeNull();
+  });
 });
 
 const ALL_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -380,6 +415,7 @@ const registryRow = (id: string, label: string, providers = ['vertex']): ModelIn
 
 describe('the chat rows', () => {
   beforeEach(() => {
+    configuredProviders.value = ['vertex', 'anthropic'];
     chatModels.value = {
       status: 'loaded',
       data: [
@@ -392,8 +428,16 @@ describe('the chat rows', () => {
   });
 
   afterEach(() => {
-    chatModels.value = { status: 'not-loaded' };
+    configuredProviders.value = null;
   });
+
+  function setRememberedRoute(id: string, label: string) {
+    const models = chatModels.value;
+    if (models.status !== 'loaded') throw new Error('Expected registry data');
+    chatModels.value = { status: 'loaded', data: models.data.map((row) => row.id !== id ? row : {
+      ...registryRow(id, label, ['vertex', 'anthropic']), preferred_provider: 'anthropic',
+    }) };
+  }
 
   it('list the chat ladder\'s on rungs and the Intelligence link, last, on a draft', async () => {
     renderControl({ threadId: 'd1', composeContext: true });
@@ -494,7 +538,91 @@ describe('the chat rows', () => {
     expect(getComposeSelectionOverride('d1')).toMatchObject({ model: 'claude-opus-5-5[1m]', reasoningEffort: 'high' });
   });
 
-  it('open the preferred-provider step for a rung with a choice of backend', async () => {
+  it('commits directly when the model already has a remembered provider', async () => {
+    setRememberedRoute(HAIKU, 'Haiku 5.5');
+    renderControl({ threadId: 'd1', composeContext: true });
+    await settle();
+    await openList();
+    const row = document.querySelector(`[data-value="${HAIKU}|low"]`)!;
+    expect(row.querySelector('.control-option-more')).toBeNull();
+    click('.control-option', 'Haiku 5.5 · low');
+    await settle();
+    expect(getComposeSelectionOverride('d1')).toMatchObject({ model: HAIKU, reasoningEffort: 'low' });
+    expect(getComposeSelectionOverride('d1').provider).toBeUndefined();
+    expect(rememberProvider).not.toHaveBeenCalled();
+  });
+
+  it.each(['picker', 'step'])('preserves a draft pin on an effort change from the %s', async (via) => {
+    setRememberedRoute(OPUS, 'Opus 5.5');
+    patchComposeSelection('d1', { model: OPUS, reasoningEffort: 'medium', provider: 'vertex' });
+    renderControl({ threadId: 'd1', composeContext: true });
+    await settle();
+    if (via === 'picker') {
+      await openList();
+      const list = document.querySelector('.control-list')!;
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      await settle();
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    } else {
+      click('.rung-step[aria-label="Next model and effort"]');
+    }
+    await settle();
+    expect(getComposeSelectionOverride('d1')).toMatchObject({ model: OPUS, reasoningEffort: 'high', provider: 'vertex' });
+    expect(rememberProvider).not.toHaveBeenCalled();
+  });
+
+  it('keeps a started thread on its pin instead of the remembered provider', async () => {
+    setRememberedRoute(OPUS, 'Opus 5.5');
+    const thread = threadMap.value.get('t1')!;
+    thread.events.set(1, { type: 'ChatSettingsChanged', model: OPUS, reasoning_effort: 'medium', provider: 'vertex' });
+    fetchSwitchEstimate.mockResolvedValue(KEEPS_CACHE);
+    renderControl({ threadId: 't1', composeContext: false });
+    await settle();
+    await openList();
+    click('.control-option', 'Opus 5.5 · high');
+    await settle();
+    expect(recordChatSettings).toHaveBeenCalledWith('t1', { model: OPUS, reasoningEffort: 'high', provider: 'vertex' });
+    expect(rememberProvider).not.toHaveBeenCalled();
+  });
+
+  it('does not re-save a draft pin after its route was removed from the model', async () => {
+    setRememberedRoute(OPUS, 'Opus 5.5');
+    patchComposeSelection('d1', { model: OPUS, reasoningEffort: 'medium', provider: 'openrouter' });
+    renderControl({ threadId: 'd1', composeContext: true });
+    await settle();
+    await openList();
+    click('.control-option', 'Opus 5.5 · high');
+    await settle();
+    expect(getComposeSelectionOverride('d1')).toMatchObject({ model: OPUS, reasoningEffort: 'high' });
+    expect(getComposeSelectionOverride('d1').provider).toBeUndefined();
+    expect(rememberProvider).not.toHaveBeenCalled();
+  });
+
+  it('keeps a parked preferred provider recoverable rather than choosing another route', async () => {
+    setRememberedRoute(HAIKU, 'Haiku 5.5');
+    configuredProviders.value = ['vertex'];
+    renderControl({ threadId: 'd1', composeContext: true });
+    await settle();
+    await pickHaiku();
+    expect(getComposeSelectionOverride('d1').model).toBeUndefined();
+    expect(rowNote('Anthropic (direct)')).toBe('Not set up');
+    click('.control-option', 'Vertex');
+    await settle();
+    expect(getComposeSelectionOverride('d1').provider).toBe('vertex');
+    expect(rememberProvider).toHaveBeenCalledWith(HAIKU, 'vertex');
+  });
+
+  it('commits directly without a pin when only one route is configured', async () => {
+    configuredProviders.value = ['vertex'];
+    renderControl({ threadId: 'd1', composeContext: true });
+    await settle();
+    await pickHaiku();
+    expect(getComposeSelectionOverride('d1')).toMatchObject({ model: HAIKU, reasoningEffort: 'low' });
+    expect(getComposeSelectionOverride('d1').provider).toBeUndefined();
+    expect(rememberProvider).not.toHaveBeenCalled();
+  });
+
+  it('opens the provider step for a first choice between two configured backends', async () => {
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
     await openList();
@@ -507,6 +635,7 @@ describe('the chat rows', () => {
     expect(getComposeSelectionOverride('d1')).toMatchObject({
       model: HAIKU, reasoningEffort: 'low', provider: 'anthropic',
     });
+    expect(rememberProvider).toHaveBeenCalledWith(HAIKU, 'anthropic');
   });
 
   it('step one rung from the pill, quietly', async () => {

@@ -181,7 +181,7 @@ satisfies clause (a).
 
 **One doctest.** The doc run reports `1 passed; 0 failed; 0 ignored`.
 It is a ```` ```compile_fail ```` example on `Pref` in
-`crates/lucidos-core/src/core/preference_catalog.rs`. It proves that a
+`crates/lucidos-store/src/core/preference_catalog.rs`. It proves that a
 flag handle on a text spec does not compile, so it is a real type-level
 guard, not a skip. If the doctest count changes, update this line.
 

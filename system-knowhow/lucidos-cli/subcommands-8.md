@@ -328,3 +328,9 @@ Revoking an ended permission answers `{ "revoked": false, "reason": "already_end
 There is no chat tool for this. The Lucidos Agent runs the CLI from its shell
 tool. An app frame cannot reach `/api/v1/permissions`.
 
+### `lucidos permissions grant --pattern <rule> --workspace <name>`
+
+Add one standing coding-agent tool grant, such as `Bash(python3:*)`, in a
+workspace you created (`system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created). Rules already there stay. In your own workspace
+only the owner grants, from a card or Settings.
+

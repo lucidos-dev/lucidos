@@ -820,6 +820,7 @@ function turnEndedBy(state: GroupFoldState, current: Exchange | null, event: Sto
 
 function takeTurnFromQueue(state: GroupFoldState, message: Exchange): Exchange {
   reanchorAboveSpeechAndQueue(state.exchanges, message);
+  message.continuationMoved = false;
   return message;
 }
 
@@ -866,20 +867,37 @@ function overtakesQuestion(event: { type: string }, questionToolUseId: string | 
     || (questionToolUseId !== '' && toolUseIdOf(event) === questionToolUseId);
 }
 
-function markOvertakenQuestionDividers(exchanges: Exchange[]): void {
-  for (const exchange of exchanges) {
-    markOvertakenForExchange(exchange);
+function recordQuestionProgress(state: GroupFoldState, events: SequencedEvent[]): boolean {
+  let advanced = false;
+  for (const { seq, event } of events) {
+    if (QUESTION_OVERTAKEN_STEP_TYPES.has(event.type)) {
+      if (seq <= state.lastQuestionProgressSeq) continue;
+      state.lastQuestionProgressSeq = seq;
+    } else if (event.type === 'CodingAgentToolResult') {
+      const id = toolUseIdOf(event);
+      if (!id || seq <= (state.questionResultSeqs.get(id) ?? -Infinity)) continue;
+      state.questionResultSeqs.set(id, seq);
+    } else {
+      continue;
+    }
+    advanced = true;
   }
+  return advanced;
 }
 
-function markOvertakenForExchange(exchange: Exchange): void {
-  if (exchange.userEvent.type !== 'UserQuestionAsked') return;
-  const toolUseId = exchange.userEvent.tool_use_id;
-  if (findQuestionAnswer(exchange, toolUseId) || isEngineRaisedCard(exchange.userEvent)) {
-    exchange.questionOvertaken = false;
-    return;
+function markOvertakenQuestionDividers(state: GroupFoldState, events: SequencedEvent[], touched?: Set<Exchange>): void {
+  const advanced = recordQuestionProgress(state, events);
+  for (const exchange of advanced || !touched ? state.exchanges : touched) {
+    const card = exchange.userEvent;
+    if (card.type !== 'UserQuestionAsked') continue;
+    const overtaken = !isEngineRaisedCard(card)
+      && !findQuestionAnswer(exchange, card.tool_use_id)
+      && (state.lastQuestionProgressSeq > exchange.userSeq
+        || (state.questionResultSeqs.get(card.tool_use_id) ?? -Infinity) > exchange.userSeq);
+    if (exchange.questionOvertaken === overtaken) continue;
+    exchange.questionOvertaken = overtaken;
+    touched?.add(exchange);
   }
-  exchange.questionOvertaken = exchange.steps.some(s => overtakesQuestion(s.event, toolUseId));
 }
 
 interface GroupFoldState {
@@ -888,6 +906,8 @@ interface GroupFoldState {
   toolCallOwners: Map<string, Exchange>;
   chatToolCallOwners: Map<string, Exchange>;
   questionDividerOwners: Map<string, Exchange>;
+  lastQuestionProgressSeq: number;
+  questionResultSeqs: Map<string, number>;
   permissionDividerOwners: Map<string, Exchange>;
   lastDelegationHost: Exchange | null;
   turnDividers: Map<string, Exchange>;
@@ -913,6 +933,8 @@ function newFoldState(paged: boolean): GroupFoldState {
     toolCallOwners: new Map(),
     chatToolCallOwners: new Map(),
     questionDividerOwners: new Map(),
+    lastQuestionProgressSeq: -Infinity,
+    questionResultSeqs: new Map(),
     permissionDividerOwners: new Map(),
     lastDelegationHost: null,
     turnDividers: new Map(),
@@ -1099,8 +1121,8 @@ function groupIntoExchangesCached(events: Map<number, StoredEvent>, paged: boole
       event.type === 'ResponseAborted' && !!reqId && cache.fold.resolvedReqIds.has(reqId);
     foldEvent(cache.fold, seq, event, superseded, touched);
   }
+  markOvertakenQuestionDividers(cache.fold, appended, touched);
   for (const exchange of touched) {
-    markOvertakenForExchange(exchange);
     exchange.revision = (exchange.revision ?? 0) + 1;
   }
   cache.processedCount = events.size;
@@ -1128,8 +1150,23 @@ function foldSorted(sorted: SequencedEvent[], paged: boolean): GroupFoldState {
   for (const { seq, event } of sorted) {
     foldEvent(state, seq, event, legacySupersededAbortSeqs.has(seq), null);
   }
-  markOvertakenQuestionDividers(state.exchanges);
+  markOvertakenQuestionDividers(state, sorted);
   return state;
+}
+
+function hasWorkStep(exchange: Exchange): boolean {
+  return exchange.steps.some(({ event }) =>
+    !isChildNote(event) && event.type !== 'EventWaitDelivered' && event.type !== 'EventWaitExpired'
+  );
+}
+
+export function isQueuedEventWaitWake(exchange: Exchange): boolean {
+  const anchor = exchange.userEvent;
+  return anchor.type === 'PromptInjected'
+    && anchor.origin?.kind === 'engine'
+    && anchor.origin.reason.kind === 'event_wait'
+    && !exchange.inputRead
+    && !hasWorkStep(exchange);
 }
 
 function reanchorAboveSpeechAndQueue(exchanges: Exchange[], exchange: Exchange): void {
@@ -1138,13 +1175,7 @@ function reanchorAboveSpeechAndQueue(exchanges: Exchange[], exchange: Exchange):
   let wall = exchanges.length;
   for (let i = from + 1; i < exchanges.length; i++) {
     const next = exchanges[i];
-    const anchor = next.userEvent;
-    const queuedWake = anchor.type === 'PromptInjected'
-      && anchor.origin?.kind === 'engine'
-      && anchor.origin.reason.kind === 'event_wait'
-      && !next.inputRead
-      && !hasNonChildStep(next);
-    if (isCallerUtterance(anchor) || next.awaitingRead || queuedWake) {
+    if (isCallerUtterance(next.userEvent) || next.awaitingRead || isQueuedEventWaitWake(next)) {
       wall = i;
       break;
     }
@@ -1345,24 +1376,24 @@ function foldEvent(
     }
     if (event.type === 'CodingAgentInputRead') {
       const read = exchanges.find(ex => ex.userEvent._eventId === event.input_event_id);
-      const firstRead = !!read && !read.inputRead;
-      if (firstRead) {
+      if (!read) return;
+      const readBefore = !!read.inputRead;
+      if (!readBefore) {
         read.inputRead = event;
         touched?.add(read);
       }
-      const at = read ? state.unreadMessages.indexOf(read) : -1;
-      if (read && at !== -1) {
+      const at = state.unreadMessages.indexOf(read);
+      if (at !== -1) {
         for (const message of state.unreadMessages.splice(0, at + 1)) {
           message.awaitingRead = undefined;
           touched?.add(message);
         }
       }
-      if (read && (at !== -1 || (firstRead && current !== read))) {
-        if (current && current !== read && hasNonChildStep(current) && stillRunning(current)) {
-          handOverTheTurn(state, current, read, touched);
-        }
-        current = takeTurnFromQueue(state, read);
+      if (read === current || hasWorkStep(read) || (readBefore && at === -1)) return;
+      if (current && hasWorkStep(current) && stillRunning(current)) {
+        handOverTheTurn(state, current, read, touched);
       }
+      current = takeTurnFromQueue(state, read);
       return;
     }
     if (event.type === 'QueuedMessageRemoved') {

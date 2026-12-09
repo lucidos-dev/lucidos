@@ -25,22 +25,42 @@ CODEGEN_INPUT_ROOTS=(
     packages/lucidos-sdk/src/index.ts
     crates/lucidos-agent-claude-code
     crates/lucidos-agent-codex
+    crates/lucidos-agent-loop
     crates/lucidos-agent-pi
     crates/lucidos-agent-sandbox
-    crates/lucidos-agents-api
+    crates/lucidos-agent-session
+    crates/lucidos-agent-verdicts
+    crates/lucidos-api
+    crates/lucidos-api-proxy
+    crates/lucidos-api-threads
     crates/lucidos-build-slot
     crates/lucidos-capabilities
+    crates/lucidos-chat
     crates/lucidos-claude-code-managed
+    crates/lucidos-content
     crates/lucidos-core/Cargo.toml
-    crates/lucidos-core/build.rs
     crates/lucidos-core/src
     crates/lucidos-diagnostic-log
     crates/lucidos-diagnostic-log-macros
     crates/lucidos-engine
     crates/lucidos-engine-bin
     crates/lucidos-engine-boot
+    crates/lucidos-event-wait
+    crates/lucidos-events
+    crates/lucidos-git
+    crates/lucidos-guard
+    crates/lucidos-landing
+    crates/lucidos-llm
     crates/lucidos-llm-providers
+    crates/lucidos-memory
     crates/lucidos-runtime
+    crates/lucidos-scheduler
+    crates/lucidos-snapshot
+    crates/lucidos-store/Cargo.toml
+    crates/lucidos-store/build.rs
+    crates/lucidos-store/src
+    crates/lucidos-tools
+    crates/lucidos-voice
     crates/lucidos-cli
     crates/lucidos-installs
     crates/lucidos-update-channel
@@ -74,7 +94,7 @@ CODEGEN_RENDERER_PACKAGES=(lucidos-engine-bin lucidos-engine-boot lucidos-cli)
 CODEGEN_COMPILE_ONLY=(
     crates/crate-tiers.tsv
     crates/engine_crate_paths.rs
-    crates/lucidos-core/migrations
+    crates/lucidos-store/migrations
     eval/command-guard/cases.toml
     crates/lucidos-app/VERSION
     .gitattributes
@@ -408,8 +428,10 @@ codegen_undeclared_inputs() { # <root> <dep-info>
 # covers, one directory per line. This reads `cargo metadata` (JSON on stdin),
 # so it needs no compile. A cache hit never compiles the renderer, so
 # `codegen_check_inputs` alone would miss a new crate until the next miss.
-# `crates/lucidos-core` is covered by its own file entries. Paths are relative
-# to cargo's `workspace_root`, since cargo resolves symlinks in every path.
+# A crate may be covered either as a whole directory or by its `Cargo.toml`
+# and `src` entries (for crates with embedded migrations outside the codegen
+# fingerprint). Paths are relative to cargo's `workspace_root`, since cargo
+# resolves symlinks in every path.
 codegen_uncovered_crates_in() { # metadata on stdin
     CODEGEN_COVERED=$(printf '%s\n' "${CODEGEN_INPUT_ROOTS[@]}") \
         CODEGEN_RENDERERS=$(printf '%s\n' "${CODEGEN_RENDERER_PACKAGES[@]}") python3 -c '
@@ -417,6 +439,7 @@ import json, os, sys
 meta = json.load(sys.stdin)
 root = meta["workspace_root"]
 covered = [c for c in os.environ["CODEGEN_COVERED"].split("\n") if c]
+covered_set = set(covered)
 renderers = set(os.environ["CODEGEN_RENDERERS"].split("\n"))
 packages = {p["id"]: p for p in meta["packages"]}
 deps = {n["id"]: [d["pkg"] for d in n["deps"]] for n in meta["resolve"]["nodes"]}
@@ -429,7 +452,9 @@ while todo:
         todo.extend(deps[pid])
 dirs = {os.path.relpath(os.path.dirname(packages[i]["manifest_path"]), root) for i in seen if packages[i]["source"] is None}
 for d in sorted(dirs):
-    if d != "crates/lucidos-core" and not any(d == c or d.startswith(c + "/") for c in covered):
+    if f"{d}/Cargo.toml" in covered_set and f"{d}/src" in covered_set:
+        continue
+    if not any(d == c or d.startswith(c + "/") for c in covered):
         print(d)
 '
 }

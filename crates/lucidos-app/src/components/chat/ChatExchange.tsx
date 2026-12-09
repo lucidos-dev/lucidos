@@ -105,7 +105,7 @@ const NO_EVENTS: readonly ResponseEvent[] = [];
 const TAKE_BACK_STEERED: Record<CodingAgent, boolean> = {
   'claude-code': true,
   codex: false,
-  pi: false,
+  pi: true,
 };
 
 function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMarker, threadId, hasPriorActive, priorModel, priorEffort, isContinuableAbort, threadIsCC, sessionCodingAgent, threadIdle, threadRunning, threadAwaitingAnswer, behindOpenQuestion, threadCanceling, rowsHidden = 0, proposedChangeDesc, proposedChangeFileCount, proposedChangeSummary, matchedEventType, matchedEventId, matchedPayloadJson, pausedBy, sideQuestions = NO_SIDE_QUESTIONS, cacheCards }: ImplProps) {
@@ -266,8 +266,9 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const isInitiatorCollapsed = canCollapseInitiator
     && collapsedInitiators.value.has(`${threadId}:${exchange.userSeq}`);
   const changeId = exchangeChangeId(exchange, threadIsCC);
-  const isQueuedUserMessage = !!isQueued && isUserMessageBubble;
-  const panelHeld = isQueuedUserMessage && threadAwaitingAnswer ? {}
+  const isQueuedMessage = !!isQueued && isUserBubbleEvent(exchange.userEvent);
+  const isQueuedUserMessage = isQueuedMessage && isUserMessageBubble;
+  const panelHeld = isQueuedMessage && threadAwaitingAnswer ? {}
     : heldNote && !initiator.heldNoteInCard ? { note: heldNote } : undefined;
   const canTakeBack = !threadIsCC || (sessionCodingAgent && TAKE_BACK_STEERED[sessionCodingAgent]) || exchange.userEvent.queued_for_permission;
   const queuedMessageId = isQueuedUserMessage && canTakeBack ? exchange.userEvent._eventId : undefined;
@@ -315,13 +316,13 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
       )}
     </Disclosure>
   );
-  const readStatus = readMarker && !isQueuedUserMessage && (
+  const readStatus = readMarker && !isQueuedMessage && (
     <span class={`exchange-status-label exchange-status-${readMarker}`}>
       {readMarker === 'read' ? 'Read' : 'Sent'}
     </span>
   );
-  const initiatorStatus = isQueuedUserMessage || readStatus
-    ? <>{initiator.status}{isQueuedUserMessage && queuedStatus}{readStatus}</>
+  const initiatorStatus = isQueuedMessage || readStatus
+    ? <>{initiator.status}{isQueuedMessage && queuedStatus}{readStatus}</>
     : undefined;
   const isAbortPanel = exchange.userEvent.type === 'ResponseAborted';
   const isCancelPanel = exchange.userEvent.type === 'ResponseCanceled';
@@ -333,7 +334,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
     || exchange.userEvent.type === 'AgentSignInRequested';
   const isTurnlessPanel = isTurnlessBoundary(exchange.userEvent) && !isSignInPanel;
   const speechOnlyHasWords = !isSpeechOnly || canCollapse;
-  const showResponsePanel = status !== 'held' && (isResume || (!isChangePanel || isChangeContinuation) && (!isAbortPanel || isTerminatedContinuation) && (!isCancelPanel || isTerminatedContinuation) && !isTurnlessPanel && !isUnansweredDivider && !isEmptyContinued && !isQueuedUserMessage && !isLiveRow && speechOnlyHasWords && (hasResponse || hasEvents || showStatus));
+  const showResponsePanel = status !== 'held' && (isResume || (!isChangePanel || isChangeContinuation) && (!isAbortPanel || isTerminatedContinuation) && (!isCancelPanel || isTerminatedContinuation) && !isTurnlessPanel && !isUnansweredDivider && !isEmptyContinued && !isQueuedMessage && !isLiveRow && speechOnlyHasWords && (hasResponse || hasEvents || showStatus));
   const bodyTakesCards = showResponsePanel && canCollapse && !bodyFolded;
   const executor = describeExecutor(threadIsCC, sessionCodingAgent);
   const streamedReply = (
@@ -1010,6 +1011,7 @@ export function describeInitiator(
             eventId={exchangeStarterId(exchange)}
             toolUseId={ev.tool_use_id}
             question={ev.question}
+            batch={ev.batch}
             options={ev.options?.length ? ev.options : ev.hook_input ? [
               ...ev.hook_input.choices.map((choice, index) => ({
                 id: `hook-choice-${index}`, label: choice.label, description: choice.description,

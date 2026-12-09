@@ -4,7 +4,7 @@ import { changes, appliedChanges, changeIsReady, changesHasMore, changesLoadingM
 import { applyPhaseOf, isBatchMember } from '../../store/actions/applyProgress';
 import { LANE_PLACE_LABEL, LANE_THREAD_TIP, LANE_WAITING_FOR_LANDER_LABEL } from '../../store/actions/landingLane';
 import { removeFromLandingLane } from '../../store/actions/laneControls';
-import { applySingleChange, discardSingleChange, applyAllChanges, discardAllChanges, revertChange, loadMoreChanges, armStandingApply, disarmStandingApply, armStandingApplies, disarmStandingApplies, refreshChangesState, APPLY_NEW_VERSION_TOOLTIP } from '../../store/actions/chat-changes';
+import { applySingleChange, discardSingleChange, applyAllChanges, discardAllChanges, revertChange, loadMoreChanges, armStandingApply, disarmStandingApply, armStandingApplies, disarmStandingApplies, standingApplyTooltip, refreshChangesState, APPLY_NEW_VERSION_TOOLTIP } from '../../store/actions/chat-changes';
 import { viewChangeDiff } from '../../store/actions/repositories';
 import { focusThreadOrBootstrap } from '../../store/actions/threads';
 import type { Change } from '../../api/client';
@@ -58,7 +58,7 @@ interface ChangeRowProps {
 }
 
 export const THREAD_UNSETTLED_TIP =
-  'The coding agent has not finished with this thread. It is working, or waiting for something that will wake it, so wait for it to settle';
+  'The coding agent has not finished with this thread. It may be working or waiting for input.';
 
 export function applyBlockedReason(change: Change): string | null {
   if (change.thread_unsettled) return THREAD_UNSETTLED_TIP;
@@ -71,21 +71,27 @@ export type ChangeRowAction =
   | { kind: 'discard' }
   | { kind: 'apply'; label: string; tooltip?: string };
 
+function canArmChange(change: Change): boolean {
+  return !!change.thread_id && !!change.thread_unsettled && !change.resolving_conflict && change.file_count > 0;
+}
+
 export function changeRowActions(change: Change, armed: boolean): ChangeRowAction[] {
   if (change.thread_unsettled) {
-    if (!change.thread_settling || change.resolving_conflict) return [];
+    if (!canArmChange(change)) return [];
     return [
       {
         kind: 'standing',
         label: armed ? '✓ Applying on settle' : 'Apply on settle',
-        tooltip: armed
-          ? 'Armed. This change applies when its thread finishes, and drops with a report if the thread stops on a question or fails. Click to cancel.'
-          : `${THREAD_UNSETTLED_TIP}. Arm this and it applies the moment the thread finishes.`,
+        tooltip: standingApplyTooltip(armed),
       },
     ];
   }
-  if (change.file_count === 0) return [{ kind: 'discard' }];
+  const armedAction: ChangeRowAction[] = armed
+    ? [{ kind: 'standing', label: '✓ Applying on settle', tooltip: standingApplyTooltip(true) }]
+    : [];
+  if (change.file_count === 0) return [...armedAction, { kind: 'discard' }];
   return [
+    ...armedAction,
     { kind: 'discard' },
     {
       kind: 'apply',
@@ -292,7 +298,7 @@ export function pendingSections(
   const ready = waiting.filter(changeIsReady);
   const notFinished = waiting.filter((c) => !changeIsReady(c));
   const canApplyNow = ready.some((c) => !applyBlockedReason(c));
-  const armable = notFinished.filter((c) => c.thread_settling && !c.resolving_conflict && c.thread_id);
+  const armable = notFinished.filter(canArmChange);
   return {
     applying,
     ready,

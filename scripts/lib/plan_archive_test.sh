@@ -38,8 +38,10 @@ SETTLED_EPOCH=$((NOW - 48 * 3600))  # 48 hours ago (outside 24h settle window)
 new_test_repo() {
     local dir="$1"
     mkdir -p "$dir/docs/plans/rung-estimate-inputs" \
+             "$dir/docs/plans/2026-10-01-event-landed" \
              "$dir/docs/plans/2026-10-01-event-landed-mockups" \
              "$dir/docs/plans/2026-10-02-open-marker-mockups" \
+             "$dir/docs/plans/2026-10-03-open-change" \
              "$dir/src"
     git -C "$dir" init -q -b main
     git -C "$dir" config user.email "test@example.com"
@@ -69,13 +71,18 @@ new_test_repo() {
     printf '# Plans README\n' > "$dir/docs/plans/README.md"
     printf '{"model":"test"}\n' > "$dir/docs/plans/rung-estimate-inputs/sample.json"
     printf '# Event Landed\n- **Status**: Approved\n' > "$dir/docs/plans/2026-10-01-event-landed.md"
+    printf '# Verification\n' > "$dir/docs/plans/2026-10-01-event-landed/verification.md"
     printf '# Separate V2 Plan\n' > "$dir/docs/plans/2026-10-01-event-landed.v2.md"
+    printf '<html>v2 viz</html>\n' > "$dir/docs/plans/2026-10-01-event-landed.v2.viz.html"
     printf '<html>viz</html>\n' > "$dir/docs/plans/2026-10-01-event-landed.viz.html"
     printf 'png-bytes\n' > "$dir/docs/plans/2026-10-01-event-landed-mockups/card.png"
+    printf '<svg/>\n' > "$dir/docs/plans/2026-10-01-event-landed-mockups/plan-only.svg"
     printf '# Applied Change Landed\n' > "$dir/docs/plans/2026-10-01-change-landed.md"
     printf '# Open Marker\n' > "$dir/docs/plans/2026-10-02-open-marker.md"
     printf 'png-bytes\n' > "$dir/docs/plans/2026-10-02-open-marker-mockups/card.png"
     printf '# Open Change\n' > "$dir/docs/plans/2026-10-03-open-change.md"
+    printf '# Open Verification\n' > "$dir/docs/plans/2026-10-03-open-change/verification.md"
+    printf 'col\tval\n' > "$dir/docs/plans/2026-10-03-open-change.layout.tsv"
     printf '# Unlanded Approval\n' > "$dir/docs/plans/2026-10-04-unlanded-approval.md"
     printf '# Plan Only DB\n' > "$dir/docs/plans/2026-10-05-plan-only-db.md"
     printf '# Living Plan\n- **Status**: Living\n' > "$dir/docs/plans/2026-10-06-living.md"
@@ -109,9 +116,13 @@ cat > "$DB_TSV" <<EOF
 docs/plans/README.md	0	0	1	0	1	0	$SETTLED_EPOCH	
 docs/plans/rung-estimate-inputs/sample.json	0	0	1	0	1	0	$SETTLED_EPOCH	
 docs/plans/2026-10-01-event-landed.md	0	0	1	0	0	0	$SETTLED_EPOCH	
+docs/plans/2026-10-01-event-landed/verification.md	0	0	0	0	0	1	0	
+docs/plans/2026-10-01-event-landed-mockups/plan-only.svg	0	0	0	0	0	1	0	
 docs/plans/2026-10-01-change-landed.md	0	0	0	0	1	0	$SETTLED_EPOCH	
 docs/plans/2026-10-02-open-marker.md	1	0	1	0	1	0	$SETTLED_EPOCH	
 docs/plans/2026-10-03-open-change.md	0	1	1	0	1	0	$SETTLED_EPOCH	
+docs/plans/2026-10-03-open-change/verification.md	0	0	0	0	1	0	$SETTLED_EPOCH	
+docs/plans/2026-10-03-open-change.layout.tsv	0	0	0	0	1	0	$SETTLED_EPOCH	
 docs/plans/2026-10-04-unlanded-approval.md	0	0	0	1	0	0	0	
 docs/plans/2026-10-05-plan-only-db.md	0	0	0	0	0	1	0	
 docs/plans/2026-10-06-living.md	0	0	1	0	1	0	$SETTLED_EPOCH	
@@ -126,13 +137,18 @@ plan_archive_classify "$REPO1" HEAD "$DB_TSV" 24 0 "$NOW" "$OUT1"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/README.md")" "keep:protected" "README.md is protected"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/rung-estimate-inputs/sample.json")" "keep:protected" "rung-estimate-inputs is protected"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-01-event-landed.md")" "archive:event_backed" "event-backed plan is archived"
+assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-01-event-landed/verification.md")" "archive:companion" "subdir .md companion moves with archived plan"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-01-event-landed.v2.md")" "keep:unknown" "separate .v2.md plan is not archived as companion"
+assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-01-event-landed.v2.viz.html")" "keep:unknown" "dotted-stem companion of kept v2 plan is not grabbed by archived base stem"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-01-event-landed.viz.html")" "archive:companion" "companion .viz.html moves with archived plan"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-01-event-landed-mockups/card.png")" "archive:companion" "companion -mockups/ moves with archived plan"
+assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-01-event-landed-mockups/plan-only.svg")" "archive:companion" "plan-only companion in -mockups/ moves with archived plan"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-01-change-landed.md")" "archive:applied_change_backed" "applied-change-backed plan is archived"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-02-open-marker.md")" "keep:open_marker" "open marker plan stays open"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-02-open-marker-mockups/card.png")" "keep:unknown" "companion of kept plan stays open"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-03-open-change.md")" "keep:open_change" "open change plan stays open"
+assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-03-open-change/verification.md")" "keep:companion_kept" "applied subdir .md companion of kept plan stays open"
+assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-03-open-change.layout.tsv")" "keep:companion_kept" "applied companion of kept plan stays open"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-04-unlanded-approval.md")" "keep:unlanded_approval" "unlanded PlanApproved stays open"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-05-plan-only-db.md")" "keep:plan_only" "plan-only landing stays open"
 assert_eq "$(verdict_for "$OUT1" "docs/plans/2026-10-06-living.md")" "keep:living" "Living plan stays open even if DB says landed"

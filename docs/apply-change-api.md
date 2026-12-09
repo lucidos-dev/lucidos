@@ -68,6 +68,11 @@ interface ApplyChangeResult {
 
 `version_build` reports the build request made by this Apply: `started` means started or joined; `deferred` means held by active coding threads. `none` means Apply requested no version build, including non-applied results. Older engines can omit these fields.
 
+An Apply that starts a source build reports `building` during the quiet window.
+The engine waits up to two minutes for 20 seconds of stable checkout HEAD
+before launching the build. Applies arriving during the wait join it.
+Explicit Rebuild and Retry skip the quiet window.
+
 With `defer_version_builds=while-coding`, a held Apply still returns `status: "applied"`. Its `message` reads, for example, "Applied. The new version waits for 2 coding threads to finish." `deferred_coding_threads` gives the count from the same request that held the build. `lucidos changes apply` preserves this JSON and message without a new flag. Apply does not switch versions.
 
 `GET /api/v1/engine/version-status` reports `build_state: "deferred"` while held. `build_deferred` carries `coding_threads`, `threads` (up to three `{id, title, state}` entries), and `deferred_ms`. It also appears beside `build_state: "ready"` when a finished version can switch while a newer build waits. **Build now** calls the explicit rebuild endpoint and overrides the hold. Build-slot waiting remains `build_queued`.
@@ -283,8 +288,8 @@ worked example.
 
 The apply endpoint refuses to silently apply a change with declared files
 when the branch ref has no commits — see `recover_no_commits_branch()` in
-`crates/lucidos-engine/src/engine/git_ops.rs`, called from
-`crates/lucidos-engine/src/engine/change_ops.rs` around the
+`crates/lucidos-core/src/engine/git_ops/`, called from
+`crates/lucidos-landing/src/engine/change_ops/apply.rs` around the
 `!has_branch_commits(...)` check. Before that fix, an
 empty branch could mark a change "applied" while uncommitted CC work in
 the worktree was silently discarded.
@@ -302,9 +307,9 @@ happened.
   completes. Payload includes `commits` (subjects, oldest first) and
   `requires_restart`. Defined in
   `crates/lucidos-engine/src/engine/thread_events.rs`.
-- Engine method: `LucidosEngine::apply_change` in
-  `crates/lucidos-engine/src/engine/change_ops.rs` — the underlying logic
-  that the HTTP handler delegates to. Returns `ApplyResult` (defined in
+- Engine method: `LucidosEngine::apply_change` delegates to
+  `crates/lucidos-landing/src/engine/change_ops/apply.rs` for the underlying
+  logic that the HTTP handler calls. Returns `ApplyResult` (defined in
   `crates/lucidos-engine/src/engine/types.rs`).
 - TypeScript client: `applyChange()` in
   `crates/lucidos-app/src/api/client.ts` — typed wrapper. The

@@ -2,6 +2,9 @@
 
 - **Status**: Accepted
 - **Date**: 2026-09-26
+- **Amended by**: [0877: A standing apply waits through recoverable pauses](0877-standing-apply-waits-until-terminal.md).
+  Clause 3's standing apply now waits through a parked question. Apply Now
+  still refuses it.
 
 ## Context
 

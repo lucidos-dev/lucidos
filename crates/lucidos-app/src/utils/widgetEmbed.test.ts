@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import fixture from '../../../lucidos-core/src/engine/widget_embeds.fixture.json';
+import fixture from '../../../lucidos-events/src/engine/widget_embeds.fixture.json';
 import { scanWidgetEmbeds, withoutWidgetEmbeds } from './widgetEmbed';
 
 interface FixtureEmbed {

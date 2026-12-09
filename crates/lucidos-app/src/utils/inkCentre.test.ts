@@ -1,23 +1,27 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { drawnInkShift, inkFont, measureInkShift } from './inkCentre';
+import { drawnInkShift, inkFont, measureInkShift, measureSizePx } from './inkCentre';
 
-function stubCanvas(inkLeft: number, inkRight: number) {
+function stubCanvas(inkLeft: number, inkRight: number, advance = 60) {
   const drawn: string[] = [];
   class FakeOffscreenCanvas {
     constructor(readonly width: number, readonly height: number) {}
     getContext() {
       let origin = 0;
+      let scale = 1;
       const canvas = this;
       return {
         font: '10px sans-serif',
-        measureText: () => ({ width: 60 }),
+        scale(sx: number) { scale = sx; },
+        measureText: () => ({ width: advance }),
         fillText(text: string, x: number) {
           drawn.push(`${this.font}|${text}`);
           origin = x;
         },
         getImageData: () => {
           const data = new Uint8ClampedArray(canvas.width * canvas.height * 4);
-          for (let x = origin + inkLeft; x < origin + inkRight; x++) data[(10 * canvas.width + x) * 4 + 3] = 255;
+          const start = Math.round((origin + inkLeft) * scale);
+          const end = Math.round((origin + inkRight) * scale);
+          for (let x = start; x < end; x++) data[(10 * canvas.width + x) * 4 + 3] = 255;
           return { data };
         },
       };
@@ -54,11 +58,24 @@ describe('drawnInkShift', () => {
     stubCanvas(0, 0);
     expect(drawnInkShift({ text: ' ', font: '700 100px X', px: 100 })).toBeNull();
   });
+
+  it('supersamples small badge sizes so optical-size fonts measure at their real size', () => {
+    stubCanvas(1, 5, 6.25);
+    expect(drawnInkShift({ text: '1', font: '700 12.5px X', px: 12.5 })).toBeCloseTo(0.01);
+  });
 });
 
 describe('inkFont', () => {
   it('states weight and family at the measuring size', () => {
     expect(inkFont(BOLD)).toBe('700 100px "Fira Code", monospace');
+    expect(inkFont({ ...BOLD, fontSize: '12.375px' })).toBe('700 12.375px "Fira Code", monospace');
+  });
+
+  it('falls back to MEASURE_PX when fontSize is missing or invalid, and caps huge sizes', () => {
+    expect(measureSizePx(undefined)).toBe(100);
+    expect(measureSizePx('0px')).toBe(100);
+    expect(measureSizePx('11.25px')).toBe(11.25);
+    expect(measureSizePx('2048px')).toBe(100);
   });
 
   it('keeps italic and drops what the canvas shorthand cannot parse', () => {

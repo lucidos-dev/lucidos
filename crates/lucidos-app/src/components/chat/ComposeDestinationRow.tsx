@@ -29,6 +29,15 @@ import { focusPromptNow } from './promptFocus';
 const PILLS_TRANSITION_MS = 200;
 const PILLS_TRANSITION_SLACK_MS = 50;
 
+function availableRowWidth(row: HTMLElement): number {
+  const parent = row.parentElement;
+  if (!parent) return row.clientWidth;
+  const style = getComputedStyle(parent);
+  return parent.clientWidth
+    - (parseFloat(style.paddingLeft) || 0)
+    - (parseFloat(style.paddingRight) || 0);
+}
+
 type DestinationSelectionDeps = {
   apply: typeof applyDestination;
   focusPrompt: () => void;
@@ -140,9 +149,14 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
     isReducedMotion() ? 0 : scaledDurationMs(PILLS_TRANSITION_MS) + PILLS_TRANSITION_SLACK_MS,
   );
   const pillsLeaving = !coding && pillsMounted;
+  const rowRef = useRef<HTMLDivElement>(null);
   const pillsRef = useRef<HTMLDivElement>(null);
   const prevPillsMountedRef = useRef(pillsMounted);
   const [pillsEntering, setPillsEntering] = useState(false);
+  const [stacked, setStacked] = useState(false);
+  const wrappedAtWidthRef = useRef(0);
+  const wrappedPillsWidthRef = useRef(0);
+  const pendingFocusRef = useRef<HTMLElement | null>(null);
   const justArrived = pillsMounted && !prevPillsMountedRef.current && !isReducedMotion();
 
   useLayoutEffect(() => {
@@ -159,58 +173,145 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
     setPillsEntering(false);
   }, [pillsMounted]);
 
+  useLayoutEffect(() => {
+    wrappedAtWidthRef.current = 0;
+    wrappedPillsWidthRef.current = 0;
+  }, [options.length, agentOptions.length, value, piUnavailable]);
+
+  useLayoutEffect(() => {
+    const target = pendingFocusRef.current;
+    pendingFocusRef.current = null;
+    if (target && document.activeElement !== target && rowRef.current?.contains(target)) {
+      target.focus({ preventScroll: true });
+    }
+  }, [stacked]);
+
+  useLayoutEffect(() => {
+    if (!pillsMounted) {
+      wrappedAtWidthRef.current = 0;
+      wrappedPillsWidthRef.current = 0;
+      if (stacked) setStacked(false);
+      return;
+    }
+    const row = rowRef.current;
+    const pills = pillsRef.current;
+    const picker = row?.querySelector<HTMLElement>('.compose-destination-picker') ?? null;
+    if (!row || !pills || !picker) return;
+
+    const rememberFocus = () => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && row.contains(active)) {
+        pendingFocusRef.current = active;
+      }
+    };
+
+    const measure = () => {
+      if (pillsLeaving) return;
+      const pillsBox = (pills.firstElementChild as HTMLElement | null) ?? pills;
+      const pickerRect = picker.getBoundingClientRect();
+      const pillsRect = pillsBox.getBoundingClientRect();
+      if (pickerRect.height <= 0 || pillsRect.height <= 0) return;
+
+      const avail = availableRowWidth(row);
+      if (!stacked) {
+        if (pillsRect.bottom <= pickerRect.top + 1) {
+          wrappedAtWidthRef.current = avail;
+          wrappedPillsWidthRef.current = pillsRect.width;
+          rememberFocus();
+          setStacked(true);
+        } else {
+          wrappedAtWidthRef.current = 0;
+          wrappedPillsWidthRef.current = 0;
+        }
+        return;
+      }
+
+      const gap = parseFloat(getComputedStyle(row).columnGap) || 0;
+      const pickerStretched = avail > 0 && pickerRect.width >= avail - 1;
+      const fitsSideBySide = pickerRect.width > 0 && pillsRect.width > 0
+        && pickerRect.width + gap + pillsRect.width <= avail - 1;
+      const pillsShrank = wrappedPillsWidthRef.current > 0
+        && pillsRect.width < wrappedPillsWidthRef.current - 0.5;
+      if (fitsSideBySide || (pickerStretched && (avail > wrappedAtWidthRef.current || pillsShrank))) {
+        rememberFocus();
+        setStacked(false);
+      }
+    };
+
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    if (row.parentElement) observer.observe(row.parentElement);
+    observer.observe(row);
+    observer.observe(picker);
+    observer.observe(pills);
+    return () => observer.disconnect();
+  }, [pillsMounted, pillsLeaving, pillsEntering, stacked, value, options.length, agentOptions.length, piUnavailable]);
+
   const pillsClass = `compose-coding-agent-pills${pillsLeaving ? ' leaving' : (pillsEntering || justArrived) ? ' entering' : ''}`;
+
+  const pickerNode = (
+    <Dropdown
+      key="picker"
+      options={options}
+      value={value}
+      placeholder="…"
+      onChange={(v) => {
+        handleComposeDestinationSelection(threadId, v);
+      }}
+      class="compose-destination-picker"
+      onOpen={() => {
+        retryFailedDestinationLists();
+        if (coding) recheckPi();
+      }}
+      restoreFocusOnSelect={false}
+      markCurrent={false}
+    />
+  );
+
+  const pillsNode = pillsMounted ? (
+    <div
+      key="pills"
+      ref={pillsRef}
+      class={pillsClass}
+      role="group"
+      aria-label="Coding agent"
+      aria-hidden={pillsLeaving ? 'true' : undefined}
+      inert={pillsLeaving}
+    >
+      <div class="segmented-control">
+        {agentOptions.map((option) => (
+          <CodingAgentPill
+            key={option.value}
+            agent={option.value}
+            label={option.label}
+            active={agent === option.value}
+            onMouseDown={keepFocusOnPress}
+            onClick={() => { handleComposeCodingAgentSelection(threadId, option.value); }}
+          />
+        ))}
+        {piUnavailable && (
+          <CodingAgentPill
+            agent="pi"
+            label="Pi unavailable"
+            active
+            disabled
+          />
+        )}
+      </div>
+    </div>
+  ) : null;
 
   return (
     <>
       <div class="compose-destination-caption">{destinationCaption(dest, { appName, repoName, userName })}</div>
-      <div class="compose-destination-row">
-        <Dropdown
-          options={options}
-          value={value}
-          placeholder="…"
-          onChange={(v) => {
-            handleComposeDestinationSelection(threadId, v);
-          }}
-          class="compose-destination-picker"
-          onOpen={() => {
-            retryFailedDestinationLists();
-            if (coding) recheckPi();
-          }}
-          restoreFocusOnSelect={false}
-          markCurrent={false}
-        />
-        {pillsMounted && (
-          <div
-            ref={pillsRef}
-            class={pillsClass}
-            role="group"
-            aria-label="Coding agent"
-            aria-hidden={pillsLeaving ? 'true' : undefined}
-            inert={pillsLeaving}
-          >
-            <div class="segmented-control">
-              {agentOptions.map((option) => (
-                <CodingAgentPill
-                  key={option.value}
-                  agent={option.value}
-                  label={option.label}
-                  active={agent === option.value}
-                  onMouseDown={keepFocusOnPress}
-                  onClick={() => { handleComposeCodingAgentSelection(threadId, option.value); }}
-                />
-              ))}
-              {piUnavailable && (
-                <CodingAgentPill
-                  agent="pi"
-                  label="Pi unavailable"
-                  active
-                  disabled
-                />
-              )}
-            </div>
-          </div>
-        )}
+      <div
+        ref={rowRef}
+        class="compose-destination-row"
+        data-stacked={stacked ? 'true' : undefined}
+      >
+        {stacked ? pillsNode : pickerNode}
+        {stacked ? pickerNode : pillsNode}
       </div>
     </>
   );

@@ -98,9 +98,21 @@ describe('changeRowActions: never a disabled change action', () => {
     expect(action).toMatchObject({ kind: 'standing', label: '✓ Applying on settle' });
   });
 
-  it('offers nothing on a change whose thread is parked on a question', () => {
+  it('can arm and disarm a change whose thread is parked on a question', () => {
     const parked = makeChange({ thread_unsettled: true, apply_ready: false, thread_settling: false });
-    expect(changeRowActions(parked, false)).toEqual([]);
+    expect(changeRowActions(parked, false)).toEqual([expect.objectContaining({ kind: 'standing', label: 'Apply on settle' })]);
+    expect(changeRowActions(parked, true)).toEqual([expect.objectContaining({ kind: 'standing', label: '✓ Applying on settle' })]);
+  });
+
+  it('keeps an armed standing apply disarmable even when immediate Apply is offered', () => {
+    const settled = makeChange({ thread_unsettled: false, apply_ready: true, thread_settling: false });
+    const actions = changeRowActions(settled, true);
+    expect(actions.map((a) => a.kind)).toEqual(['standing', 'discard', 'apply']);
+    const layout = rowActionLayout(actions);
+    expect(layout.kind).toBe('split');
+    if (layout.kind === 'split') {
+      expect(layout.menu.map((a) => a.kind)).toEqual(['standing', 'discard']);
+    }
   });
 
   it('offers nothing on a change whose apply is resolving merge conflicts', () => {
@@ -200,8 +212,8 @@ describe('pendingSections: Ready, then Not finished', () => {
     expect(s.showDiscardAll).toBe(false);
   });
 
-  it('arms only the settling changes, never a parked or resolving one', () => {
-    expect(pendingSections([settling, parked, resolving], none).armable.map((c) => c.id)).toEqual(['b']);
+  it('arms settling and parked changes, but not resolving ones', () => {
+    expect(pendingSections([settling, parked, resolving], none).armable.map((c) => c.id)).toEqual(['b', 'c']);
   });
 
   it('wears the cancel face only once every armable change is armed', () => {

@@ -225,7 +225,7 @@ lucidos.notifications.markAllRead(): Promise<void>
 
 `NavigateTarget` and `SettingsViewTarget` are **generated from the engine's
 `navigate_ui` tool**. The source is the `NAVIGATE_TARGETS` / `NAVIGABLE_SETTINGS_VIEWS` consts in
-`crates/lucidos-core/src/llm/tools/misc.rs`, so the SDK and the LLM tool
+`crates/lucidos-llm/src/llm/tools/misc.rs`, so the SDK and the LLM tool
 schema cannot drift. To change the set, edit those Rust consts.
 
 ```ts

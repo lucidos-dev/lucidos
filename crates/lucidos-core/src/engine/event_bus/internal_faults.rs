@@ -9,6 +9,7 @@ impl EventBus {
         id: Uuid,
         kind: FaultKind,
     ) -> Result<Option<EmitResult>, Box<dyn std::error::Error + Send + Sync>> {
+        let kind = crate::internal_faults::to_wire_fault_kind(kind);
         self.append_diagnostic_signal(id, SystemEvent::InternalFaultRecorded { kind }, 0, None)
             .await
     }

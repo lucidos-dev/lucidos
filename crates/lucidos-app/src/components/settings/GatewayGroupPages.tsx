@@ -16,7 +16,12 @@ function ThisGatewayOnly({ page, children }: { page: string; children: Component
 }
 
 export function GatewayAccessPage() {
-  return <ThisGatewayOnly page="Access"><MobileAccessPage /></ThisGatewayOnly>;
+  return (
+    <>
+      <SettingsGatewaySwitcher />
+      <MobileAccessPage gateway={settingsGateway.value} />
+    </>
+  );
 }
 
 export function GatewayUpdatesPage() {

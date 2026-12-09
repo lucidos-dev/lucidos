@@ -2,6 +2,8 @@
 
 - **Status**: Accepted, amended by [0465](0465-integrated-sub-threads.md)
 - **Date**: 2026-10-10
+- **Amended by**: [0877: A standing apply waits through recoverable pauses](0877-standing-apply-waits-until-terminal.md).
+  Work held for hardening still cannot be proposed, but it keeps its standing apply.
 
 ## Context
 
@@ -62,6 +64,11 @@ instead of the agent meeting it at turn end.
 - A standing apply drops on work held for hardening, and tells the owner why.
   Waiting there would break ADR 0168's promise that an arm always ends, since
   nothing guarantees the hardening runs. The owner re-arms, or presses Harden.
+- A resting non-integrated child thread whose work waits on hardening stays in
+  Blocked. Its parent report opens with a note that the work is held,
+  unproposed, for missing hardening, keeping `success` status and normal
+  delivery. That lets the parent ask the child to run `/harden` instead of
+  leaving the hold to the owner alone.
 
 ## Alternatives considered
 

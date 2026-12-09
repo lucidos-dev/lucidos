@@ -149,6 +149,7 @@ test.describe('A widget cannot lock a phone out of the app', () => {
 
     await expect(toast).not.toHaveAttribute('data-toast-tap');
     await toast.getByRole('button', { name: 'Open thread' }).click();
+    await expect(toast).toBeHidden();
     await expect(page.locator('.chat-exchange:visible', { hasText: MESSAGE_TEXT }).first()).toBeVisible();
     await expect.poll(() => page.evaluate(() => localStorage.getItem('lucidos-restore-guard')?.split(' ')[0]))
       .toBe(threadId);
