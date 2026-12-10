@@ -114,6 +114,58 @@ pub fn device_is_stamped(headers: &axum::http::HeaderMap, device_id: &str) -> bo
     stamped_by(AUTHORITY.get(), headers, device_id)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerApprovalVerification {
+    Verified { approval_key_id: String },
+    Missing,
+    Invalid,
+}
+
+pub fn verify_owner_approval(
+    headers: &axum::http::HeaderMap,
+    device_id: &str,
+    binding: &lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding<'_>,
+) -> OwnerApprovalVerification {
+    verify_owner_approval_by(AUTHORITY.get(), headers, device_id, binding, checked_at())
+}
+
+fn verify_owner_approval_by(
+    authority: Option<&StampAuthority>,
+    headers: &axum::http::HeaderMap,
+    device_id: &str,
+    binding: &lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding<'_>,
+    now_unix: u64,
+) -> OwnerApprovalVerification {
+    use lucidos_gateway_stamp::owner_approval::{
+        is_valid_approval_key_id, HEADER_OWNER_APPROVAL_KEY_ID, HEADER_OWNER_APPROVAL_STAMP,
+    };
+    let stamp = header(headers, HEADER_OWNER_APPROVAL_STAMP);
+    let key_id = header(headers, HEADER_OWNER_APPROVAL_KEY_ID);
+    if stamp.is_none() && key_id.is_none() {
+        return OwnerApprovalVerification::Missing;
+    }
+    let (Some(authority), Some(stamp), Some(approval_key_id)) = (authority, stamp, key_id) else {
+        return OwnerApprovalVerification::Invalid;
+    };
+    if !is_valid_approval_key_id(approval_key_id) {
+        return OwnerApprovalVerification::Invalid;
+    }
+    let binding_digest = binding.digest();
+    let claim = Claim::OwnerApproval {
+        workspace_id: &authority.workspace_id,
+        device_id,
+        approval_key_id,
+        binding_digest: &binding_digest,
+    };
+    if authority.key.verify(stamp, claim, now_unix) {
+        OwnerApprovalVerification::Verified {
+            approval_key_id: approval_key_id.to_string(),
+        }
+    } else {
+        OwnerApprovalVerification::Invalid
+    }
+}
+
 fn stamped_by(
     authority: Option<&StampAuthority>,
     headers: &axum::http::HeaderMap,
@@ -151,6 +203,23 @@ pub fn diagnostic_delivery(
             delivery.claim(&authority.workspace_id),
         )
         .then_some(delivery)
+}
+
+pub fn diagnostic_send_source() -> Option<&'static str> {
+    AUTHORITY
+        .get()
+        .map(|authority| authority.workspace_id.as_str())
+}
+
+/// INVARIANT: Only sign the exact report whose once permission the engine just spent.
+pub fn sign_diagnostic_send(permission: Uuid, body: &[u8]) -> Option<String> {
+    use lucidos_gateway_stamp::diagnostic_send;
+    let authority = AUTHORITY.get()?;
+    Some(authority.key.sign_now(diagnostic_send::claim(
+        &authority.workspace_id,
+        &permission.to_string(),
+        &diagnostic_send::digest(body),
+    )))
 }
 
 pub struct SignedWorkspaceCall {
@@ -426,6 +495,43 @@ pub mod test_support {
         headers
     }
 
+    pub fn insert_owner_approval_stamp(
+        headers: &mut axum::http::HeaderMap,
+        device_id: &str,
+        approval_key_id: &str,
+        binding: &lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding<'_>,
+    ) {
+        use lucidos_gateway_stamp::owner_approval::{
+            HEADER_OWNER_APPROVAL_KEY_ID, HEADER_OWNER_APPROVAL_STAMP,
+        };
+        let authority = authority();
+        let binding_digest = binding.digest();
+        let stamp = authority.key.sign_now(Claim::OwnerApproval {
+            workspace_id: &authority.workspace_id,
+            device_id,
+            approval_key_id,
+            binding_digest: &binding_digest,
+        });
+        headers.insert(
+            HEADER_OWNER_APPROVAL_KEY_ID,
+            approval_key_id.parse().expect("a header-safe key id"),
+        );
+        headers.insert(
+            HEADER_OWNER_APPROVAL_STAMP,
+            stamp.parse().expect("a header-safe stamp"),
+        );
+    }
+
+    pub fn stamped_owner_approval_headers(
+        device_id: &str,
+        approval_key_id: &str,
+        binding: &lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding<'_>,
+    ) -> axum::http::HeaderMap {
+        let mut headers = stamped_device_headers(device_id);
+        insert_owner_approval_stamp(&mut headers, device_id, approval_key_id, binding);
+        headers
+    }
+
     pub fn stamped_workspace_call_headers(
         caller_workspace: &str,
         caller_thread_id: Option<Uuid>,
@@ -455,6 +561,45 @@ pub mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn owner_approval_verification_checks_missing_valid_and_mismatched_claims() {
+        use lucidos_gateway_stamp::owner_approval::{OwnerApprovalBinding, OwnerApprovalCardKind};
+        let binding = OwnerApprovalBinding {
+            card_kind: OwnerApprovalCardKind::CommandPermission,
+            thread_id: "11111111-1111-1111-1111-111111111111",
+            card_or_request_id: "req-1",
+            decision: "allow",
+            persist_scope: "narrow",
+            always_deny: false,
+        };
+
+        let cookie_only = stamped_device_headers("device-1");
+        assert_eq!(
+            verify_owner_approval(&cookie_only, "device-1", &binding),
+            OwnerApprovalVerification::Missing
+        );
+
+        let valid = stamped_owner_approval_headers("device-1", "ak_1", &binding);
+        assert_eq!(
+            verify_owner_approval(&valid, "device-1", &binding),
+            OwnerApprovalVerification::Verified {
+                approval_key_id: "ak_1".to_string()
+            }
+        );
+
+        assert_eq!(
+            verify_owner_approval(&valid, "device-2", &binding),
+            OwnerApprovalVerification::Invalid
+        );
+
+        let mut mutated = binding.clone();
+        mutated.decision = "deny";
+        assert_eq!(
+            verify_owner_approval(&valid, "device-1", &mutated),
+            OwnerApprovalVerification::Invalid
+        );
+    }
 
     #[test]
     fn typed_operations_are_target_bound_and_single_use() {

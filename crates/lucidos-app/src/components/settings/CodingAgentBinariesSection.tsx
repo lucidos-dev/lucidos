@@ -1,6 +1,5 @@
 import { AGENT_CATALOG, type AgentCatalogEntry } from '@lucidos/agent-catalog';
 import { AgentBinaryPath } from './AgentBinaryPath';
-import { PiBinaryRow } from './PiBinaryRow';
 import { useEffect, useState } from 'preact/hooks';
 import { getCodingAgentBinaries, setPreference } from '../../api/client';
 import { checkCodingAgentUpdates } from '../../api/client/settings';
@@ -150,11 +149,10 @@ export function CodingAgentBinariesSection() {
             <AgentRow key={agent.id} agent={agent} status={unmanaged.data?.[agent.statusKey as UnmanagedBinaryKey]}
               onChanged={() => reviseUnmanaged((n) => n + 1)} />,
           )}
-          {managed.status === 'loaded' && MANAGED_BINARY_AGENTS.map((agent) => {
-            if (agent.id === 'pi') return <PiBinaryRow key={agent.id} agent={agent} refresh={unmanagedRevision} />;
-            return <ManagedAgentBinaryRow key={agent.id} agent={agent}
-              status={managed.data.find((status) => status.agent === agent.id)} />;
-          })}
+          {managed.status === 'loaded' && MANAGED_BINARY_AGENTS.map((agent) => (
+            <ManagedAgentBinaryRow key={agent.id} agent={agent}
+              status={managed.data.find((status) => status.agent === agent.id)} />
+          ))}
         </div>
       </LoadingFade>
       <div class="settings-row">
@@ -172,7 +170,7 @@ export function CodingAgentBinariesSection() {
           <span class="toggle-slider" />
         </label>
       </div>
-      <div class="list-row-actions pi-binary-actions">
+      <div class="list-row-actions managed-binary-actions">
         <button class="action-btn" disabled={waiting !== null} onClick={() => void check()}>
           {waiting === 'check' ? 'Checking…' : 'Check for updates'}
         </button>

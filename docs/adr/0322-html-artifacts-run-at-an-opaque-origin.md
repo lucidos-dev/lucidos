@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-09-29
+- **Amended by**: [0882](0882-app-popouts-use-isolated-workspace-frames.md) serves app documents under enforcing opaque CSP too.
 
 ## Context
 

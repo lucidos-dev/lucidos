@@ -12,6 +12,7 @@ import { useLoadableFetch } from '../../hooks/useLoadableFetch';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { loadTriggers, navigateToTrigger } from '../../store/actions/triggers';
 import { CHAT_LADDER_PREF, LADDER_PREFS, LONG_PROMPT_SHARE_PREF } from '../../store/intelligenceLadderPrefs';
+import { displayAgentEffort } from '../../store/copilotFusion';
 import { intelligenceLadderVersion, showConfirm, showToast, triggers } from '../../store/store';
 import { errorDetail } from '../../utils/errorDetail';
 import { Disclosure } from '../shared/Disclosure';
@@ -368,7 +369,8 @@ export function offLadderDefault(ladder: IntelligenceLadder): string | null {
   const pair = ladder.default_rung;
   if (!pair || ladder.rungs.some((r) => r.on && r.is_default)) return null;
   const label = ladder.rungs.find((r) => r.model === pair.model)?.label ?? pair.model;
-  return `Default: ${label} · ${pair.effort}, not on the ladder.`;
+  const effort = displayAgentEffort(ladder.surface === 'copilot' ? 'copilot' : null, pair.model, pair.effort);
+  return `Default: ${label} · ${effort}, not on the ladder.`;
 }
 
 function LadderBlock({
@@ -455,6 +457,7 @@ function LadderBlock({
         {ladder.rungs.map((rung, i) => (rung.on || showOff) && (
           <LadderRow
             key={`${rung.model}=${rung.effort}`}
+            surface={surface}
             rung={rung}
             index={i}
             dragProps={rung.on && !starring ? rowProps : undefined}
@@ -535,6 +538,7 @@ function CopyFromChatButton({ agent, name }: { agent: CodingAgentLadderSurface; 
 }
 
 function LadderRow({
+  surface,
   rung,
   index,
   dragProps,
@@ -545,6 +549,7 @@ function LadderRow({
   onMove,
   onToggle,
 }: {
+  surface?: DisplayedLadderSurface;
   rung?: ServedIntelligenceRung;
   index?: number;
   dragProps?: ReturnType<typeof useRowDrag>['rowProps'];
@@ -556,7 +561,8 @@ function LadderRow({
   onToggle?: () => void;
 }) {
   const sk = useSkeleton();
-  const name = rung ? `${rung.label} at ${rung.effort}` : '';
+  const effort = rung ? displayAgentEffort(surface === 'copilot' ? 'copilot' : null, rung.model, rung.effort) : '';
+  const name = rung ? `${rung.label} at ${effort}` : '';
   const up = onMove?.(-1) ?? null;
   const down = onMove?.(1) ?? null;
   return (
@@ -570,7 +576,7 @@ function LadderRow({
         <span class={`ladder-grip${gripProps ? ' ladder-grip-live' : ''}`} {...gripProps}>
           {(sk || gripProps) && <SkBlock w="0.75rem" h="1rem"><GripIcon /></SkBlock>}
         </span>
-        <SkText class="title" w="9rem">{rung && `${rung.label} · ${rung.effort}`}</SkText>
+        <SkText class="title" w="9rem">{rung && `${rung.label} · ${effort}`}</SkText>
         <BandCell label="Intelligence" band={rung?.intelligence} loaded={!!rung} />
         <BandCell label="Cost" band={rung?.cost} loaded={!!rung} />
         <BandCell label="Time" band={rung?.time} loaded={!!rung} />

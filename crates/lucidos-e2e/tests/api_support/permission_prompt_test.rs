@@ -1,5 +1,6 @@
 use crate::support::{
     as_stamped_device, base_url, db_url, register_device, seed_cc_thread_summary, user_client,
+    with_owner_approval_stamp, E2E_DEVICE_ID,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -93,12 +94,42 @@ async fn permission_prompt_resolves_when_consent_posted() {
     let request_id =
         wait_for_permission_request(&pool, thread_id, std::time::Duration::from_secs(10)).await;
 
-    let consent = client
+    let thread_str = thread_id.to_string();
+    let cookie_only = client
         .post(format!("{}/api/v1/mcp/consent", base_url()))
         .json(&json!({ "request_id": request_id, "allowed": true }))
         .send()
         .await
-        .expect("consent request failed");
+        .expect("cookie-only consent request failed");
+    assert_eq!(
+        cookie_only.status().as_u16(),
+        403,
+        "cookie-only consent without owner-approval claim must 403"
+    );
+    let refusal: serde_json::Value = cookie_only.json().await.expect("refusal JSON");
+    assert_eq!(
+        refusal["reason"],
+        lucidos_gateway_stamp::owner_approval::REASON_APPROVAL_ATTESTATION_REQUIRED
+    );
+
+    let binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+        card_kind:
+            lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::CodingAgentPermission,
+        thread_id: &thread_str,
+        card_or_request_id: &request_id,
+        decision: "allow",
+        persist_scope: "",
+        always_deny: false,
+    };
+    let consent = with_owner_approval_stamp(
+        client.post(format!("{}/api/v1/mcp/consent", base_url())),
+        E2E_DEVICE_ID,
+        &binding,
+    )
+    .json(&json!({ "request_id": request_id, "allowed": true }))
+    .send()
+    .await
+    .expect("consent request failed");
     assert_eq!(consent.status().as_u16(), 200, "consent should 200");
 
     let body = prompt_task.await.expect("prompt task panicked");
@@ -171,12 +202,25 @@ async fn permission_prompt_deduplicates_concurrent_identical_requests() {
          (got {request_count}); duplicates flood the user with cards"
     );
 
-    let consent = client
-        .post(format!("{}/api/v1/mcp/consent", base_url()))
-        .json(&json!({ "request_id": request_id, "allowed": true }))
-        .send()
-        .await
-        .expect("consent request failed");
+    let thread_str = thread_id.to_string();
+    let binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+        card_kind:
+            lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::CodingAgentPermission,
+        thread_id: &thread_str,
+        card_or_request_id: &request_id,
+        decision: "allow",
+        persist_scope: "",
+        always_deny: false,
+    };
+    let consent = with_owner_approval_stamp(
+        client.post(format!("{}/api/v1/mcp/consent", base_url())),
+        E2E_DEVICE_ID,
+        &binding,
+    )
+    .json(&json!({ "request_id": request_id, "allowed": true }))
+    .send()
+    .await
+    .expect("consent request failed");
     assert_eq!(consent.status().as_u16(), 200, "consent should 200");
 
     for task in tasks {
@@ -367,12 +411,25 @@ async fn permission_prompt_narrow_grant_binds_the_same_session() {
     };
     let request_id =
         wait_for_permission_request(&pool, ungranted, std::time::Duration::from_secs(10)).await;
-    client
-        .post(format!("{}/api/v1/mcp/consent", base_url()))
-        .json(&json!({ "request_id": request_id, "allowed": false }))
-        .send()
-        .await
-        .expect("consent request failed");
+    let ungranted_str = ungranted.to_string();
+    let binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+        card_kind:
+            lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::CodingAgentPermission,
+        thread_id: &ungranted_str,
+        card_or_request_id: &request_id,
+        decision: "deny",
+        persist_scope: "",
+        always_deny: false,
+    };
+    with_owner_approval_stamp(
+        client.post(format!("{}/api/v1/mcp/consent", base_url())),
+        E2E_DEVICE_ID,
+        &binding,
+    )
+    .json(&json!({ "request_id": request_id, "allowed": false }))
+    .send()
+    .await
+    .expect("consent request failed");
     let _ = waiter.await.expect("waiter task panicked");
 }
 
@@ -500,12 +557,25 @@ async fn permission_prompt_without_persist_scope_keeps_standing_grants() {
     let request_id =
         wait_for_permission_request(&pool, thread_id, std::time::Duration::from_secs(10)).await;
 
-    let consent = client
-        .post(format!("{}/api/v1/mcp/consent", base_url()))
-        .json(&json!({ "request_id": request_id, "allowed": true }))
-        .send()
-        .await
-        .expect("consent request failed");
+    let thread_str = thread_id.to_string();
+    let binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+        card_kind:
+            lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::CodingAgentPermission,
+        thread_id: &thread_str,
+        card_or_request_id: &request_id,
+        decision: "allow",
+        persist_scope: "",
+        always_deny: false,
+    };
+    let consent = with_owner_approval_stamp(
+        client.post(format!("{}/api/v1/mcp/consent", base_url())),
+        E2E_DEVICE_ID,
+        &binding,
+    )
+    .json(&json!({ "request_id": request_id, "allowed": true }))
+    .send()
+    .await
+    .expect("consent request failed");
     assert_eq!(consent.status().as_u16(), 200);
     let _ = prompt_task.await.expect("prompt task panicked");
 
@@ -680,16 +750,29 @@ async fn persist_via_consent(
     let request_id =
         wait_for_permission_request(pool, thread_id, std::time::Duration::from_secs(10)).await;
 
-    let consent = client
-        .post(format!("{}/api/v1/mcp/consent", base_url()))
-        .json(&json!({
-            "request_id": request_id,
-            "allowed": true,
-            "persist_scope": scope,
-        }))
-        .send()
-        .await
-        .expect("consent request failed");
+    let thread_str = thread_id.to_string();
+    let binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+        card_kind:
+            lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::CodingAgentPermission,
+        thread_id: &thread_str,
+        card_or_request_id: &request_id,
+        decision: "allow",
+        persist_scope: scope,
+        always_deny: false,
+    };
+    let consent = with_owner_approval_stamp(
+        client.post(format!("{}/api/v1/mcp/consent", base_url())),
+        E2E_DEVICE_ID,
+        &binding,
+    )
+    .json(&json!({
+        "request_id": request_id,
+        "allowed": true,
+        "persist_scope": scope,
+    }))
+    .send()
+    .await
+    .expect("consent request failed");
     assert_eq!(
         consent.status().as_u16(),
         200,

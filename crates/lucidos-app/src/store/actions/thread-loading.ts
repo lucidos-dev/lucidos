@@ -293,13 +293,30 @@ async function loadAllThreadsInner(): Promise<void> {
   }
 }
 
+async function ensureAncestorsInMap(threadId: string): Promise<void> {
+  const visited = new Set<string>([threadId]);
+  let parentId = threadMap.value.get(threadId)?.meta.parentThreadId;
+  while (parentId && !visited.has(parentId)) {
+    visited.add(parentId);
+    if (!threadMap.value.has(parentId)) {
+      const loaded = await ensureThreadByIdInMap(parentId).catch(() => false);
+      if (!loaded) break;
+    }
+    parentId = threadMap.value.get(parentId)?.meta.parentThreadId;
+  }
+}
+
 export async function ensureThreadInMap(info: ThreadSummary): Promise<void> {
   const map = threadMap.value;
   if (!map.has(info.thread_id)) {
-    upsertThread(map, info, false);
+    upsertThread(map, info, info.saved === true);
+    familyExtensionIds.add(info.thread_id);
     threadMap.value = new Map(map);
   }
-  await loadThreadEvents(info.thread_id);
+  await Promise.all([
+    ensureAncestorsInMap(info.thread_id),
+    loadThreadEvents(info.thread_id),
+  ]);
 }
 
 const prefetchedEvents = new Map<string, Promise<ThreadEventsSnapshot | null>>();
@@ -325,6 +342,9 @@ export async function ensureThreadByIdInMap(threadId: string): Promise<boolean> 
   const info = (preloaded ? await preloaded : null) ?? await fetchThreadById(threadId);
   if (!info) return false;
   const map = threadMap.value;
+  if (!map.has(info.thread_id)) {
+    familyExtensionIds.add(info.thread_id);
+  }
   upsertThread(map, info, info.saved === true);
   threadMap.value = new Map(map);
   return true;

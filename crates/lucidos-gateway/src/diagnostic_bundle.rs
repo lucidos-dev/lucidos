@@ -4,7 +4,9 @@ use lucidos_diagnostic_log::bundle::{
     MAX_EXPANDED_BYTES,
 };
 use lucidos_diagnostic_log::{
-    snapshot::{Snapshot, FAILURE_WINDOW_DAYS, MAX_FAILURE_EVENTS},
+    snapshot::{
+        Snapshot, SnapshotRequest, ThreadTimeline, FAILURE_WINDOW_DAYS, MAX_FAILURE_EVENTS,
+    },
     writer::{Record, FILE_NAME, ROTATED_FILE_NAME, SEGMENT_MAX_BYTES},
     Destination, CLIENT_LOG_DIR, CLIENT_RELAUNCH_LOG_DIR,
 };
@@ -20,11 +22,19 @@ const MAX_LINE_BYTES: u64 = 128 * 1024;
 
 pub struct Sources {
     logs: Vec<(Source, Option<PathBuf>)>,
-    workspace: PathBuf,
+    workspace: Option<PathBuf>,
     pub boot_failure: Option<lucidos_diagnostic_log::Line>,
 }
 impl Sources {
     pub fn new(workspace: &Path, gateway_data: &Path, client_data: Option<PathBuf>) -> Self {
+        Self::for_scope(Some(workspace), gateway_data, client_data)
+    }
+
+    pub fn for_scope(
+        workspace: Option<&Path>,
+        gateway_data: &Path,
+        client_data: Option<PathBuf>,
+    ) -> Self {
         let (client, relaunch) = client_data
             .as_deref()
             .map(|path| {
@@ -38,7 +48,7 @@ impl Sources {
             logs: vec![
                 (
                     Source::Engine,
-                    Some(workspace.join(".lucidos/diagnostic-log")),
+                    workspace.map(|workspace| workspace.join(".lucidos/diagnostic-log")),
                 ),
                 (
                     Source::Gateway,
@@ -47,7 +57,7 @@ impl Sources {
                 (Source::Client, client),
                 (Source::ClientRelaunch, relaunch),
             ],
-            workspace: workspace.into(),
+            workspace: workspace.map(Path::to_path_buf),
             boot_failure: None,
         }
     }
@@ -182,12 +192,45 @@ fn collect_log(bundle: &mut Bundle, source: Source, dir: Option<&Path>, destinat
     }
 }
 
-pub fn build(
+pub(crate) struct BuiltReport {
+    pub bytes: Vec<u8>,
+    pub sources: Vec<Source>,
+}
+
+#[cfg(test)]
+fn build(
     sources: &Sources,
     snapshot: Option<Snapshot>,
     destination: Destination,
     cap: usize,
 ) -> Result<Vec<u8>, crate::BoxError> {
+    Ok(build_report(
+        sources,
+        snapshot,
+        destination,
+        SnapshotRequest::default(),
+        cap,
+    )?
+    .bytes)
+}
+
+pub(crate) fn build_report(
+    sources: &Sources,
+    mut snapshot: Option<Snapshot>,
+    destination: Destination,
+    options: SnapshotRequest,
+    cap: usize,
+) -> Result<BuiltReport, crate::BoxError> {
+    let note = if options.note.is_some() {
+        Some(
+            snapshot
+                .as_mut()
+                .and_then(|snapshot| snapshot.note.take())
+                .ok_or("Note masking unavailable")?,
+        )
+    } else {
+        None
+    };
     let mut bundle = Bundle {
         manifest: Manifest {
             format_version: 1,
@@ -207,6 +250,8 @@ pub fn build(
             failure_row_limit: MAX_FAILURE_EVENTS,
             configured: BTreeMap::new(),
             engine_healthy: None,
+            note,
+            context: options.context,
         },
         timeline: Vec::new(),
     };
@@ -227,6 +272,28 @@ pub fn build(
             },
         );
     }
+    if options.context.is_some() {
+        let timeline = snapshot
+            .as_mut()
+            .and_then(|snapshot| snapshot.thread_timeline.take());
+        let missing = match timeline {
+            Some(ThreadTimeline::Available(records)) => {
+                for record in records {
+                    push_record(&mut bundle, Source::ThreadTimeline, record, destination);
+                }
+                None
+            }
+            Some(ThreadTimeline::Missing(reason)) => Some(reason),
+            None if snapshot.is_some() => Some(Missing::NotRecorded),
+            None => Some(Missing::EngineUnavailable),
+        };
+        bundle
+            .manifest
+            .sources
+            .entry(Source::ThreadTimeline)
+            .or_default()
+            .missing = missing;
+    }
     if let Some(snapshot) = snapshot {
         for record in snapshot.events {
             push_record(&mut bundle, Source::Events, record, destination);
@@ -246,7 +313,17 @@ pub fn build(
                 .insert(version.into(), Missing::EngineUnavailable);
         }
     }
-    collect_death(&mut bundle, &sources.workspace, destination);
+    if let Some(workspace) = &sources.workspace {
+        collect_death(&mut bundle, workspace, destination);
+    } else {
+        bundle.manifest.sources.insert(
+            Source::LastDeath,
+            SourceStatus {
+                missing: Some(Missing::NotPresent),
+                ..Default::default()
+            },
+        );
+    }
     let boot = sources.boot_failure.as_ref();
     bundle.manifest.sources.insert(
         Source::BootFailure,
@@ -272,11 +349,16 @@ pub fn build(
     bundle
         .timeline
         .sort_by(|a, b| a.ts.cmp(&b.ts).then(a.source.cmp(&b.source)));
-    compress_to_cap(bundle, cap.min(MAX_COMPRESSED_BYTES))
-}
-
-fn compress_to_cap(bundle: Bundle, cap: usize) -> Result<Vec<u8>, crate::BoxError> {
-    compress_to_limits(bundle, cap, MAX_EXPANDED_BYTES)
+    let sources = bundle
+        .manifest
+        .sources
+        .iter()
+        .filter_map(|(&source, status)| {
+            (status.missing.is_none() || status.lines > 0).then_some(source)
+        })
+        .collect();
+    let bytes = compress_to_limits(bundle, cap.min(MAX_COMPRESSED_BYTES), MAX_EXPANDED_BYTES)?;
+    Ok(BuiltReport { bytes, sources })
 }
 
 fn compress_to_limits(
@@ -369,16 +451,18 @@ fn collect_death(bundle: &mut Bundle, workspace: &Path, destination: Destination
 #[path = "diagnostic_bundle_tests.rs"]
 mod tests;
 
-#[allow(dead_code)]
-pub async fn collect(
+pub(crate) async fn collect(
     state: &crate::server::GatewayState,
     workspace: &crate::registry::Workspace,
     destination: Destination,
-) -> Result<Vec<u8>, crate::BoxError> {
+    options: SnapshotRequest,
+) -> Result<BuiltReport, crate::BoxError> {
+    let client = client_data_dir()
+        .filter(|_| state.has_desktop_client() && state.allows_client_diagnostics());
     let mut sources = Sources::new(
         &workspace.resolve_dir(state.app_data()),
         state.app_data(),
-        client_data_dir(),
+        client,
     );
     if let Some(failure) = state.boot_failure(&workspace.id) {
         sources.boot_failure = Some(lucidos_diagnostic_log::line!(
@@ -387,30 +471,36 @@ pub async fn collect(
             lucidos_diagnostic_log::private(failure.message())
         ));
     }
-    let address = state.engine_address(&workspace.id);
-    let snapshot = match address {
-        Some(address) => request_snapshot(&address, state.local_token()).await,
+    let snapshot = match state.engine_address(&workspace.id) {
+        Some(address) => request_snapshot(&address, state.local_token(), &options).await,
         None => None,
     };
-    tokio::task::spawn_blocking(move || {
-        build(&sources, snapshot, destination, MAX_COMPRESSED_BYTES)
-    })
-    .await?
+    let cap = match destination {
+        Destination::Maintainer => crate::diagnostic_drop::MAINTAINER_PAYLOAD_CAP,
+        Destination::Owner => MAX_COMPRESSED_BYTES,
+    };
+    tokio::task::spawn_blocking(move || build_report(&sources, snapshot, destination, options, cap))
+        .await?
 }
 
 async fn request_snapshot(
     address: &crate::engine_hop::EngineAddress,
     token: &str,
+    options: &SnapshotRequest,
 ) -> Option<Snapshot> {
     use axum::{
         body::{to_bytes, Body},
         http::Request,
     };
     let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let request = Request::builder()
-            .uri("/api/v1/engine/diagnostic-snapshot")
-            .body(Body::empty())
-            .expect("static snapshot request");
+        let mut request = Request::builder().uri("/api/v1/engine/diagnostic-snapshot");
+        let body = if options.note.is_some() || options.context.is_some() {
+            request = request.method(axum::http::Method::POST);
+            Body::from(serde_json::to_vec(options)?)
+        } else {
+            Body::empty()
+        };
+        let request = request.body(body)?;
         let response = crate::engine_hop::send(
             address,
             request,

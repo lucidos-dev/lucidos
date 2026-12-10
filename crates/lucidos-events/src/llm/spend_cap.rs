@@ -97,6 +97,8 @@ pub enum SpendCapFallback {
     Codex,
     #[serde(rename = "Pi")]
     Pi,
+    #[serde(rename = "Copilot")]
+    Copilot,
 }
 
 /// INVARIANT: A failed-turn notice; coding-agent notices never start engine holds.
@@ -351,5 +353,19 @@ mod hold_tests {
             .expire(now() + chrono::Duration::minutes(59))
             .is_empty());
         assert_eq!(holds.expire(now() + chrono::Duration::hours(1)).len(), 1);
+    }
+
+    #[test]
+    fn copilot_spend_cap_fallback_roundtrips_with_display_name() {
+        let json = serde_json::to_value(SpendCapFallback::Copilot).unwrap();
+        assert_eq!(json, serde_json::json!("Copilot"));
+        let back: SpendCapFallback = serde_json::from_value(json).unwrap();
+        assert_eq!(back, SpendCapFallback::Copilot);
+        let notice =
+            SpendCapNotice::from_text(SpendCapFallback::Copilot, "402 Payment Required").unwrap();
+        assert_eq!(
+            notice.provider,
+            SpendCapSource::Fallback(SpendCapFallback::Copilot)
+        );
     }
 }

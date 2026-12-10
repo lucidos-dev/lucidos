@@ -57,8 +57,9 @@ pub(crate) fn parse_family_wire(raw: &str) -> Result<&'static str, BoxError> {
         "claude_code" | "claude-code" | "claude" => Ok("claude_code"),
         "codex" => Ok("codex"),
         "pi" => Ok("pi"),
+        "copilot" => Ok("copilot"),
         other => Err(format!(
-            "Unknown coding-agent family '{other}'. Expected one of: claude-code, codex, pi."
+            "Unknown coding-agent family '{other}'. Expected one of: claude-code, pi, copilot."
         )
         .into()),
     }
@@ -192,10 +193,14 @@ mod tests {
 
     #[test]
     fn parse_families_accepts_kebab_snake_and_comma_lists() {
-        let parsed = parse_families(&["claude-code,pi".to_string(), "codex".to_string()])
-            .unwrap()
-            .unwrap();
-        assert_eq!(parsed, vec!["claude_code", "pi", "codex"]);
+        let parsed = parse_families(&[
+            "claude-code,pi".to_string(),
+            "copilot".to_string(),
+            "codex".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed, vec!["claude_code", "pi", "copilot", "codex"]);
         assert!(parse_families(&["unknown".to_string()]).is_err());
     }
 

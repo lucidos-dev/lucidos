@@ -1,3 +1,9 @@
+// @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
+import { readFileSync } from 'node:fs';
+// @ts-expect-error: same
+import { dirname, resolve } from 'node:path';
+// @ts-expect-error: same
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   armCancelSettle,
@@ -5,6 +11,9 @@ import {
   computePromptEscapeAction,
   CANCEL_SETTLE_MS,
 } from '../prompt-input-helpers';
+
+const here: string = dirname(fileURLToPath(import.meta.url));
+const promptInputSource = readFileSync(resolve(here, '../PromptInput.tsx'), 'utf8');
 
 describe('post-submit cancel settle window', () => {
   beforeEach(() => { vi.useFakeTimers(); });
@@ -37,25 +46,17 @@ describe('post-submit cancel settle window', () => {
 });
 
 describe('what Escape does in the prompt', () => {
-  it('cancels when there is a live turn or a pending card to cancel', () => {
-    expect(computePromptEscapeAction(true, false, false)).toBe('cancel');
+  it('blurs by default and never cancels a running turn or pending question', () => {
+    expect(computePromptEscapeAction(false)).toBe('blur');
   });
 
-  it('blurs when there is nothing to cancel, as it always did', () => {
-    expect(computePromptEscapeAction(false, false, false)).toBe('blur');
+  it('leaves side-question mode when active', () => {
+    expect(computePromptEscapeAction(true)).toBe('leave-side-question');
   });
 
-  it('does nothing during the settle window, so Enter then Escape cannot abort the new turn', () => {
-    expect(computePromptEscapeAction(true, true, false)).toBe('ignore');
-  });
-
-  it('still blurs during the settle window when there is nothing to cancel', () => {
-    expect(computePromptEscapeAction(false, true, false)).toBe('blur');
-  });
-
-  it('leaves side-question mode first, before it would stop a turn', () => {
-    expect(computePromptEscapeAction(true, false, true)).toBe('leave-side-question');
-    expect(computePromptEscapeAction(true, true, true)).toBe('leave-side-question');
-    expect(computePromptEscapeAction(false, false, true)).toBe('leave-side-question');
+  it('PromptInput Escape handler never calls cancelExchangeForTarget', () => {
+    const escapeBlock = promptInputSource.match(/if\s*\(e\.key === 'Escape'\)\s*\{[\s\S]*?return;\s*\}/);
+    expect(escapeBlock).not.toBeNull();
+    expect(escapeBlock?.[0]).not.toContain('cancelExchangeForTarget');
   });
 });

@@ -697,6 +697,19 @@ fn startup_status(app: tauri::AppHandle) -> desktop::StartupReport {
         .report(&app.state::<loopback_trust::LoopbackTrust>())
 }
 
+#[tauri::command]
+async fn startup_diagnostics(webview: tauri::Webview) -> Result<(), String> {
+    let splash = webview
+        .url()
+        .is_ok_and(|url| url.scheme() == "tauri" && url.host_str() == Some("localhost"));
+    if !splash {
+        return Err(
+            "Startup diagnostics are available only from the bundled startup screen.".into(),
+        );
+    }
+    desktop::send_startup_diagnostics(webview.app_handle().clone()).await
+}
+
 /// Show a native macOS notification and route a tap to the page.
 ///
 /// `link` is the service-worker message shape plus the calling page's
@@ -1042,6 +1055,7 @@ pub fn run() {
             panel_preview::__panel_content_report,
             crash_watchdog::heartbeat,
             startup_status,
+            startup_diagnostics,
             restart_app,
             restart_service,
             dev_window::follow_engine_switch,
@@ -1077,6 +1091,7 @@ pub fn run() {
             device_id_store::previous_device_id,
             device_id_store::remember_device_id,
             pairing::mint_pairing_code,
+            pairing::attest_approval_key,
             outbox_handoff::store_outbox_handoff,
             outbox_handoff::take_outbox_handoff,
             outbox_handoff::acknowledge_outbox_handoff,

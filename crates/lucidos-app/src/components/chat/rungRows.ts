@@ -64,12 +64,14 @@ export interface RungListInput {
   model: string | null;
   effort: string | null;
   modelLabel: (model: string) => string;
+  effortLabel?: (model: string, effort: string) => string;
   defaultPair: { model: string; effort: string | null } | null;
   opensStep?: (model: string) => boolean;
 }
 
 export function rungListRows(input: RungListInput): { rows: ControlOption[]; current: string } {
   const { rungs, options } = input;
+  const formatEffort = input.effortLabel ?? ((_model: string, effort: string) => effort);
   const picked = input.model === null || input.model === 'default' ? null : input.model;
   const inForce = picked === null ? input.defaultPair : { model: picked, effort: input.effort };
   const onLadder = inForce === null
@@ -78,7 +80,7 @@ export function rungListRows(input: RungListInput): { rows: ControlOption[]; cur
   const opensStep = input.opensStep ?? (() => false);
   const rungRow = (rung: CodingAgentLadderRung, section: string): ControlOption => ({
     value: encodePair(rung.model, rung.effort),
-    label: `${rung.label} · ${rung.effort}`,
+    label: `${rung.label} · ${formatEffort(rung.model, rung.effort)}`,
     description: bandsLine(rung),
     drilldown: opensStep(rung.model) || undefined,
     section,
@@ -92,7 +94,7 @@ export function rungListRows(input: RungListInput): { rows: ControlOption[]; cur
     const name = input.modelLabel(inForce.model);
     rows.push({
       value: current,
-      label: inForce.effort ? `${name} · ${inForce.effort}` : name,
+      label: inForce.effort ? `${name} · ${formatEffort(inForce.model, inForce.effort)}` : name,
       description: OFF_LADDER_NOTE,
       drilldown: opensStep(inForce.model) || undefined,
       section: RUNG_SECTION,

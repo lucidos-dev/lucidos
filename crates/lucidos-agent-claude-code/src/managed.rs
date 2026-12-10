@@ -32,6 +32,8 @@ pub static SPEC: UpstreamSpec = UpstreamSpec {
     },
     root_path: lucidos_home::managed_claude_code_dir_in,
     source_host: HOST,
+    remove_subdirectory: None,
+    fixture_subpath: None,
     platform: platform(),
     supported_platforms: SUPPORTED_PLATFORMS,
     latest: || Box::pin(latest()),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Run the pi contract suite: what Lucidos's Pi driver assumes about the pinned
+# Run the pi contract suite: what Lucidos's Pi driver assumes about an upstream
 # pi, checked against a real pi executable and a scripted model endpoint on
 # loopback. It makes no paid call and no network call.
 #
@@ -8,7 +8,7 @@
 #   ./scripts/pi-contract/run.sh --pi /path/to/pi/pi
 #   PI_CONTRACT_BIN=/path/to/pi/pi ./scripts/pi-contract/run.sh
 #
-# scripts/bump-pi.sh runs it before a new pi pin is kept (ADR 0831).
+# lucidos-agent-verdicts runs it before recording a verified Pi release.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -50,7 +50,7 @@ import { clearStackedMark, placeStackedMark } from './agentMarkLift';
 import { isMobile } from '../../utils/viewport';
 import { scrollBehavior } from '../../utils/motion';
 import type { ThreadSearchResult } from '../../api/threads';
-import { FolderIcon, PinIcon, CurrentIcon, HoldIcon, ArchiveIcon, DraftsIcon, BlockedIcon, ReviewIcon, InFlightIcon, SearchIcon, ChevronRightIcon, ClaudeIcon, CodexIcon, PiIcon } from '../shared/icons';
+import { FolderIcon, PinIcon, CurrentIcon, HoldIcon, ArchiveIcon, DraftsIcon, BlockedIcon, ReviewIcon, InFlightIcon, SearchIcon, ChevronRightIcon, ClaudeIcon, CodexIcon, CopilotIcon, PiIcon } from '../shared/icons';
 import { CategoryIcon } from '../shared/CategoryIcon';
 import type { ComponentType, VNode } from 'preact';
 import { customFolderSectionKey, knownFolderOf, splitByCustomFolder, threadFolders, type CustomFolderSectionKey, type ThreadFolder } from '../../store/threadFolders';
@@ -1063,12 +1063,13 @@ function RowActions({ children }: { children: ComponentChildren }) {
     return <span class="thread-row-actions-line"><span class="thread-row-actions">{children}</span></span>;
 }
 
-type AgentGlyph = 'claude' | 'codex' | 'pi' | 'trigger' | 'lucidos';
+type AgentGlyph = 'claude' | 'codex' | 'pi' | 'copilot' | 'trigger' | 'lucidos';
 
 const AGENT_GLYPHS: Record<AgentGlyph, () => VNode> = {
     claude: () => <ClaudeIcon />,
     codex: () => <CodexIcon />,
     pi: () => <PiIcon />,
+    copilot: () => <CopilotIcon />,
     trigger: () => <CategoryIcon category="triggers" />,
     lucidos: () => <LucidosGlyph />,
 };
@@ -1081,6 +1082,7 @@ const CODING_AGENT_GLYPH: Record<CodingAgent, AgentGlyph | null> = {
     'claude-code': 'claude',
     codex: 'codex',
     pi: 'pi',
+    copilot: 'copilot',
 };
 
 function agentGlyph(channel: string, codingAgent?: CodingAgent): AgentGlyph | null {
@@ -1694,6 +1696,28 @@ function SearchResults() {
     );
 }
 
+function hasMissingAncestor(threadId: string, fallbackParentId?: string | null): boolean {
+    const visited = new Set<string>([threadId]);
+    let parentId = threadMap.value.get(threadId)?.meta.parentThreadId ?? fallbackParentId;
+    while (parentId && !visited.has(parentId)) {
+        visited.add(parentId);
+        const parent = threadMap.value.get(parentId);
+        if (!parent) return true;
+        parentId = parent.meta.parentThreadId;
+    }
+    return false;
+}
+
+function showSearchResultInFolders(result: ThreadSearchResult): void {
+    const ready = ensureThreadInMap(result);
+    if (hasMissingAncestor(result.thread_id, result.parent_thread_id)) {
+        void Promise.resolve(ready).catch(() => {}).then(() => revealThreadInFolders(result.thread_id));
+    } else {
+        void ready;
+        revealThreadInFolders(result.thread_id);
+    }
+}
+
 function SearchResultRow({ result }: { result: ThreadSearchResult }) {
     const liveThread = threadMap.value.get(result.thread_id);
     const status: ThreadStatus = liveThread ? effectiveThreadStatus(liveThread) : result.status;
@@ -1701,6 +1725,8 @@ function SearchResultRow({ result }: { result: ThreadSearchResult }) {
         ? visualStatusFor(status, liveThread.meta)
         : resolveVisualStatus(status, false, false, false, false, result.hold != null);
     const section = liveThread?.meta.section ?? result.section;
+    const isHome = liveThread?.meta.home === true || result.home === true;
+    const isComposing = (liveThread?.meta.state ?? result.state) === 'composing';
     const isFocused = focusedThreadId.value === result.thread_id;
     const isHighlighted = highlightedKey.value === result.thread_id;
     const ctxFields: ThreadContextFields = liveThread?.meta ?? {
@@ -1724,9 +1750,11 @@ function SearchResultRow({ result }: { result: ThreadSearchResult }) {
             totalChildren={liveThread?.meta.totalChildrenCount ?? 0}
             needsReview={section === 'inbox' && status !== 'running'}
             hasDraft={threadHasUnsentDraft(liveThread)}
-            isSaved={liveThread?.meta.saved ?? false}
+            isSaved={liveThread?.meta.saved ?? result.saved ?? false}
+            isHome={isHome}
             isFocused={isFocused}
             isHighlighted={isHighlighted}
+            onShowInFolders={!isHome && !isComposing ? () => showSearchResultInFolders(result) : undefined}
             onClick={() => { void ensureThreadInMap(result); focusThread(result.thread_id); }}
         />
     );

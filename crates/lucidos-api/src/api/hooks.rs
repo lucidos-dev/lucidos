@@ -75,7 +75,7 @@ struct HookRow {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum Folder {
-    Listed(HookListing),
+    Listed(Box<HookListing>),
     Missing(MissingFolder),
 }
 
@@ -94,7 +94,7 @@ impl HookRow {
         asked: &[&str],
     ) -> Self {
         let listing = match &folder {
-            Folder::Listed(listing) => Some(listing),
+            Folder::Listed(listing) => Some(listing.as_ref()),
             Folder::Missing(_) => None,
         };
         let arm_state = ArmState::of(armed.as_ref(), listing);
@@ -132,14 +132,16 @@ impl HookRow {
     /// says why the owner cannot arm it now.
     fn armable(&self, asked: &[&str]) -> Result<(&str, &str), String> {
         let (definition, content_hash) = match &self.folder {
-            Folder::Listed(HookListing::Valid {
-                definition,
-                content_hash,
-                ..
-            }) => (definition, content_hash),
-            Folder::Listed(HookListing::Invalid { .. }) => {
-                return Err("Fix the problems listed first.".to_string())
-            }
+            Folder::Listed(listing) => match listing.as_ref() {
+                HookListing::Valid {
+                    definition,
+                    content_hash,
+                    ..
+                } => (definition, content_hash),
+                HookListing::Invalid { .. } => {
+                    return Err("Fix the problems listed first.".to_string())
+                }
+            },
             Folder::Missing(_) => {
                 return Err(format!("Its folder is gone from data/{HOOKS_DIR}/."))
             }
@@ -171,7 +173,12 @@ fn rows(
                 .iter()
                 .position(|a| a.slug == listing.slug())
                 .map(|i| armed.swap_remove(i));
-            HookRow::new(Folder::Listed(listing), arming, remove_refusal, asked)
+            HookRow::new(
+                Folder::Listed(Box::new(listing)),
+                arming,
+                remove_refusal,
+                asked,
+            )
         })
         .collect();
     rows.extend(armed.into_iter().map(|arming| {

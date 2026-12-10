@@ -1,6 +1,9 @@
 use crate::support::{
     base_url, count_events_of_type, db_url, local_process_client, seed_cc_thread_summary,
-    user_client,
+    user_client, with_owner_approval_stamp, E2E_DEVICE_ID,
+};
+use lucidos_gateway_stamp::owner_approval::{
+    OwnerApprovalBinding, OwnerApprovalCardKind, REASON_APPROVAL_ATTESTATION_REQUIRED,
 };
 use uuid::Uuid;
 
@@ -93,13 +96,35 @@ async fn only_the_owners_device_answers_a_permission_request() {
         "a refused answer leaves the card live"
     );
 
-    let accepted = user_client()
-        .await
+    let client = user_client().await;
+    let cookie_only = client
         .post(answer_question_url(thread_id))
         .json(&body)
         .send()
         .await
         .expect("request failed");
+    assert_eq!(cookie_only.status().as_u16(), 403);
+    let refusal: serde_json::Value = cookie_only.json().await.expect("refusal JSON");
+    assert_eq!(refusal["reason"], REASON_APPROVAL_ATTESTATION_REQUIRED);
+
+    let thread_str = thread_id.to_string();
+    let binding = OwnerApprovalBinding {
+        card_kind: OwnerApprovalCardKind::AnswerQuestion,
+        thread_id: &thread_str,
+        card_or_request_id: &tool_use_id,
+        decision: "canceled",
+        persist_scope: "",
+        always_deny: false,
+    };
+    let accepted = with_owner_approval_stamp(
+        client.post(answer_question_url(thread_id)),
+        E2E_DEVICE_ID,
+        &binding,
+    )
+    .json(&body)
+    .send()
+    .await
+    .expect("request failed");
     assert_eq!(accepted.status().as_u16(), 200);
     assert_eq!(
         count_events_of_type(&pool, thread_id, "UserQuestionAnswered").await,

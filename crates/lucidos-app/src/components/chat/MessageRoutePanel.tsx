@@ -1,3 +1,4 @@
+import { COPILOT_FUSION_MODEL_ID, displayAgentEffort } from '../../store/copilotFusion';
 import { openSettingsSubview } from '../../store/actions/menu';
 import { useRef } from 'preact/hooks';
 import { UNTITLED_THREAD } from '../../utils/threadTitle';
@@ -667,7 +668,7 @@ export function renderExecutorSection(
       {effort && (
         <div class="route-row">
           <strong>Effort</strong>
-          <span>{displayReasoningEffort(effort)}</span>
+          <span>{displayReasoningEffort(displayAgentEffort(model === COPILOT_FUSION_MODEL_ID ? 'copilot' : undefined, model, effort))}</span>
         </div>
       )}
       {typeof extras.contextTokens === 'number' && (

@@ -38,6 +38,10 @@ pub struct ApiUsage {
     /// nothing. The router sets it only for a route probes showed honours it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_requested_ttl: Option<crate::llm::cache_lifetime::CacheLifetime>,
+    /// INVARIANT: Provider-reported fallback cost in micro-USD (1 USD = 1_000_000).
+    /// Used by `usd_on` only when the price table has no card for the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_micro_usd: Option<u64>,
 }
 
 impl ApiUsage {
@@ -49,7 +53,11 @@ impl ApiUsage {
 
     pub fn usd_on(&self, model: &str, day: chrono::NaiveDate) -> Option<f64> {
         let table = crate::llm::model_prices::price_table();
-        let card = table.card_on(model, day)?;
+        let Some(card) = table.card_on(model, day) else {
+            return self
+                .reported_cost_micro_usd
+                .map(|micro_usd| micro_usd as f64 / 1_000_000.0);
+        };
         let prompt = u64::from(self.input_tokens);
         let rates = match card.long {
             Some(long)
@@ -243,5 +251,68 @@ mod tests {
         assert_eq!(json["modality"]["output_audio_tokens"], 44);
         let back: ApiUsage = serde_json::from_value(json).unwrap();
         assert_eq!(back.modality.unwrap().cache_read_audio_tokens, 924);
+    }
+
+    #[test]
+    fn registered_model_ignores_reported_cost_fallback() {
+        let today = crate::llm::model_prices::today();
+        let mut call = usage(1_000, 100, 0, 0, 0);
+        let list_price = call.usd_on("claude-opus-5-5", today).expect("priced");
+        call.reported_cost_micro_usd = Some(99_000_000);
+        let priced = call.usd_on("claude-opus-5-5", today).expect("priced");
+        assert!((priced - list_price).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unregistered_model_uses_reported_cost_fallback() {
+        let today = crate::llm::model_prices::today();
+        let call = ApiUsage {
+            input_tokens: 500,
+            output_tokens: 100,
+            reported_cost_micro_usd: Some(25_000),
+            ..Default::default()
+        };
+        let cost = call.usd_on("MAI-Code-2", today).expect("fallback cost");
+        assert!((cost - 0.025).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unregistered_model_handles_zero_and_missing_fallback() {
+        let today = crate::llm::model_prices::today();
+        let zero = ApiUsage {
+            input_tokens: 500,
+            reported_cost_micro_usd: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(zero.usd_on("MAI-Code-2", today), Some(0.0));
+        let none = ApiUsage {
+            input_tokens: 500,
+            reported_cost_micro_usd: None,
+            ..Default::default()
+        };
+        assert_eq!(none.usd_on("MAI-Code-2", today), None);
+    }
+
+    #[test]
+    fn reported_cost_micro_usd_serde_backwards_compatible() {
+        let legacy = serde_json::json!({
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0
+        });
+        let decoded: ApiUsage = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.reported_cost_micro_usd, None);
+
+        let with_cost = ApiUsage {
+            input_tokens: 500,
+            output_tokens: 100,
+            reported_cost_micro_usd: Some(10_000),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(with_cost).unwrap();
+        assert_eq!(encoded["reported_cost_micro_usd"], 10_000);
+        let roundtrip: ApiUsage = serde_json::from_value(encoded).unwrap();
+        assert_eq!(roundtrip, with_cost);
     }
 }

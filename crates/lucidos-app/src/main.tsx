@@ -3,7 +3,8 @@ import './utils/pageHealthLog.install';
 import { render, type ComponentChildren } from 'preact';
 import { lazyComponent, lazyModule } from './utils/lazyComponent';
 import { provideMarkdownEngine } from './utils/renderMarkdown';
-import { IS_PICKER, REMOTE_GATEWAY, WORKSPACE_ID, baseContextIsValid, clearRemotePreflightQuery, parseWorkspaceRoute } from './utils/basePath';
+import { IS_PICKER, REMOTE_GATEWAY, WORKSPACE_ID, baseContextIsValid, clearRemotePreflightQuery, parseWorkspaceRoute, BASE_PATH } from './utils/basePath';
+import { parseStandaloneAppId } from './components/apps/standaloneAppPath';
 import { rememberLastWorkspace } from './utils/lastWorkspace';
 import { showToast, updateAvailable } from './store/store';
 import { installActionBtnBlurListener } from './components/chat/promptFocus';
@@ -55,6 +56,8 @@ import.meta.hot?.dispose(() => {
   for (const stop of hmrTeardowns.splice(0)) stop();
 });
 
+const STANDALONE_APP_ID = IS_PICKER ? null : parseStandaloneAppId(location.pathname, BASE_PATH);
+
 const App = lazyComponent(() =>
   import('./App').then((m) => {
     hmrTeardowns.push(m.startShell());
@@ -62,8 +65,14 @@ const App = lazyComponent(() =>
     return m.App;
   }),
 );
+const StandaloneAppHost = lazyComponent<{ appId: string }>(() =>
+  import('./App').then((m) => {
+    handOverBootOwnership();
+    return m.StandaloneAppHost;
+  }),
+);
 const markdownEngine = lazyModule(() => import('./utils/markdownEngine'));
-if (!IS_PICKER && !isTauriPreGatewayEntry()) {
+if (!IS_PICKER && !isTauriPreGatewayEntry() && STANDALONE_APP_ID === null) {
   void App.preload();
   void markdownEngine.preload().then(async (loaded) => {
     if (loaded && await markdownEngine.get().loadMarkdownLibraries()) {
@@ -187,7 +196,7 @@ async function boot() {
       rememberLastWorkspace(WORKSPACE_ID);
       if (!isTauri()) launch.lucidosRememberPwaWorkspace?.(WORKSPACE_ID);
     }
-    if (!IS_PICKER) {
+    if (!IS_PICKER && STANDALONE_APP_ID === null) {
       import('./utils/perfProbe')
         .then(({ startPerfProbe }) => startPerfProbe())
         .catch((e: unknown) => console.warn('[perf] probe chunk failed to load', e));
@@ -199,6 +208,8 @@ async function boot() {
         <PairingGate>
           <WorkspacePicker />
         </PairingGate>
+      ) : STANDALONE_APP_ID !== null ? (
+        <StandaloneAppHost appId={STANDALONE_APP_ID} />
       ) : (
         <App />
       ),

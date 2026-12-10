@@ -1,7 +1,7 @@
 import { Fragment } from 'preact';
 import { useSignal, useSignalEffect, signal, untracked } from '@preact/signals';
 import { useEffect, useRef } from 'preact/hooks';
-import { showToast, codingAgentSessionVersion, scopeToRepoId, engineRestarting } from '../../store/store';
+import { showToast, removeToast, codingAgentSessionVersion, connectionStatus, scopeToRepoId, engineRestarting } from '../../store/store';
 import { resolveScope } from '../../store/composeSelections';
 import { sendMessage } from '../../store/actions/chat';
 import { hasCommandMenu, skillInvocationFor } from './promptToggleMode';
@@ -29,6 +29,9 @@ import { visibleMoreTrigger } from './promptFocus';
 import { usePendingOpen } from '../../hooks/usePendingOpen';
 import { loadFrontendPreview } from '../../store/actions/frontend-preview';
 import { failedIfFresh, loadedOr, setLoadingIfFresh, type Loadable } from '../../store/types';
+import {
+  CODING_AGENT_COMMANDS_TOAST_KEY, isOfflineStatus, reportCommandsLoadFailure, shouldDeferCommandsLoad,
+} from './codingAgentCommandsErrors';
 
 
 export function menuTakesFocus(opts: { coarsePointer: boolean; typed: boolean; keyboard: boolean }): boolean {
@@ -104,14 +107,15 @@ function KnownCodingAgentControlMenu({
 
   function loadCommandsNow() {
     clearRetryTimer();
-    if (engineRestarting.value) return;
+    const seq = ++loadSeqRef.current;
+    if (shouldDeferCommandsLoad()) return;
     const repoId = threadId ? undefined : (scopeToRepoId(resolveScope(composeThreadId)) ?? '');
     const requestCodingAgent = threadId ? undefined : resolvedCodingAgent;
-    const seq = ++loadSeqRef.current;
     setLoadingIfFresh(commandCache);
     fetchCodingAgentCommands(threadId, repoId, requestCodingAgent)
       .then((res: CodingAgentCommandsResponse) => {
         if (seq !== loadSeqRef.current) return;
+        removeToast(CODING_AGENT_COMMANDS_TOAST_KEY);
         const slashReady = hasAnyCommands(res.builtin_commands, res.skill_commands);
         const willRetry = !slashReady && supportsCommandMenu && Boolean(threadId) && retryCountRef.current < MAX_EMPTY_RETRIES;
         if (!willRetry) {
@@ -137,12 +141,18 @@ function KnownCodingAgentControlMenu({
       })
       .catch((err: unknown) => {
         if (seq !== loadSeqRef.current) return;
+        if (shouldDeferCommandsLoad()) return;
         if (retryCountRef.current < MAX_EMPTY_RETRIES) {
           retryCountRef.current++;
           retryTimerRef.current = window.setTimeout(loadCommands, RETRY_DELAY_MS);
         } else {
           commandCache.value = failedIfFresh(commandCache.value, err);
-          showToast(`Failed to load coding-agent commands: ${errorDetail(err)}`, 'error');
+          reportCommandsLoadFailure(
+            CODING_AGENT_COMMANDS_TOAST_KEY,
+            'Failed to load coding-agent commands',
+            'CodingAgentCommands',
+            err,
+          );
         }
       });
   }
@@ -205,6 +215,7 @@ function KnownCodingAgentControlMenu({
   }, [lit]);
   useEffect(() => () => {
     loadSeqRef.current++;
+    removeToast(CODING_AGENT_COMMANDS_TOAST_KEY);
     codingAgentCommandsReady.value = false;
     codingAgentMenuLit.value = false;
   }, []);
@@ -234,6 +245,20 @@ function KnownCodingAgentControlMenu({
     const transitionedToReady = wasRestartingRef.current && !restarting;
     wasRestartingRef.current = restarting;
     if (transitionedToReady && !threadId) {
+      retryCountRef.current = 0;
+      loadCommands();
+    }
+  });
+
+  const wasOfflineRef = useRef(isOfflineStatus(connectionStatus.peek()));
+  useSignalEffect(() => {
+    const status = connectionStatus.value;
+    const offline = isOfflineStatus(status);
+    const reconnected = wasOfflineRef.current && status === 'connected';
+    wasOfflineRef.current = offline;
+    if (offline) {
+      clearRetryTimer();
+    } else if (reconnected) {
       retryCountRef.current = 0;
       loadCommands();
     }

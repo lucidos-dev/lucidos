@@ -7,6 +7,8 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LOCKDOWN_ARGS } from '../../../../scripts/pi-contract/pi-rpc.mjs';
 
+const FIXTURE_VERSION = '1.2.3';
+
 export const PROOF_KEY = 'lucidos-gate';
 export const NONCE_ENV = 'LUCIDOS_PI_GATE_NONCE';
 export const COMMAND_ENV = 'LUCIDOS_PI_GATE_COMMAND';
@@ -37,14 +39,6 @@ const models = {
 };
 
 const NO_TOOLS = '--no-tools';
-const PIN = new URL('../../../lucidos-agent-pi/src/install_pin.rs', import.meta.url);
-
-function pinnedVersion() {
-  const pinned = readFileSync(PIN, 'utf8').match(/^pub const VERSION: &str = "([^"]+)";$/m);
-  if (!pinned) throw new Error(`No version in the pi pin: ${PIN.pathname}`);
-  return pinned[1];
-}
-
 const usage = { input: 11, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 18,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const send = (record) => process.stdout.write(JSON.stringify(record) + '\n');
@@ -151,7 +145,7 @@ async function executeTool(call, command, signal, blocked) {
 
 async function run(argv) {
   if (argv.length === 1 && argv[0] === '--version') {
-    console.log(pinnedVersion());
+    console.log(FIXTURE_VERSION);
     return;
   }
   const options = parseArgs(argv);

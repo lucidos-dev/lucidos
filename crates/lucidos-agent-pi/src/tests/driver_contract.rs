@@ -11,7 +11,7 @@ fn pi_driver_preserves_registry_metadata_and_its_managed_binary() {
     let registry = AgentRegistry::new(vec![driver.clone()], id.clone()).unwrap();
     assert_eq!(driver.id(), &id);
     assert_eq!(driver.review_thread_title(), "Review (Pi)");
-    assert_eq!(driver.binary_name(), crate::install_pin::BINARY_NAME);
+    assert_eq!(driver.binary_name(), crate::managed::BINARY_NAME);
     assert_eq!(
         driver.binary_path_pref_key(),
         prefs::CODING_AGENT_PI_PATH.key()
@@ -25,8 +25,11 @@ fn pi_driver_preserves_registry_metadata_and_its_managed_binary() {
     );
     assert!(capabilities.supports_managed_install);
     assert!(capabilities.supports_side_questions);
-    let spec = driver.managed_install_spec().unwrap();
-    assert_eq!(spec.version, crate::install_pin::VERSION);
+    let spec = driver.upstream_install_spec().unwrap();
+    assert_eq!(
+        driver.protocol_revision(),
+        Some(crate::managed::PROTOCOL_REVISION)
+    );
     assert_eq!(spec.layout.executable, driver.binary_name());
     assert_eq!(
         registry.mutating_gate_exempt_routes(),

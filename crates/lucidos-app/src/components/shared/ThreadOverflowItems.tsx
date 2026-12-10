@@ -4,7 +4,8 @@ import { Disclosure } from './Disclosure';
 import type { ComponentChildren } from 'preact';
 import type { OverflowMenuContext } from './OverflowMenu';
 import { FolderPinItems } from './FolderPinItems';
-import { ChevronRightIcon, FolderIcon, CopyIcon, DownloadIcon, ArchiveIcon, CheckIcon, EditIcon, EyeIcon, CurrentIcon, LocateIcon, MoveToTopIcon, PinIcon, SearchIcon, HoldIcon, StandingApplyIcon, TerminalIcon, TrashIcon } from './icons';
+import { ChevronRightIcon, FolderIcon, CopyIcon, DownloadIcon, ArchiveIcon, CheckIcon, EditIcon, EyeIcon, CurrentIcon, LocateIcon, MoveToTopIcon, PinIcon, SearchIcon, HoldIcon, StandingApplyIcon, TerminalIcon, TrashIcon, WarningIcon } from './icons';
+import { openDiagnosticDialog } from '../../store/diagnostics';
 import { openAppById } from '../../store/actions/apps';
 import { pushNavState } from '../../store/actions/navigation';
 import { openThreadTerminal } from '../../store/actions/terminal';
@@ -59,10 +60,11 @@ const CHANGE_ACTION_ICON: Partial<Record<ThreadAction, (armed: boolean) => Compo
   discard: () => <TrashIcon />,
 };
 
-export function ThreadOverflowItems({ threadId, title, run, onShowInFolders, onFindInThread }: {
+export function ThreadOverflowItems({ threadId, title, run, anchor = null, onShowInFolders, onFindInThread }: {
   threadId: string;
   title: string;
   run: OverflowMenuContext['run'];
+  anchor?: OverflowMenuContext['anchor'];
   onShowInFolders?: () => void;
   onFindInThread?: () => void;
 }) {
@@ -129,6 +131,10 @@ export function ThreadOverflowItems({ threadId, title, run, onShowInFolders, onF
       <button type="button" class="thread-overflow-item" role="menuitem" onClick={run(() => { void exportThread(threadId, title); })}>
         <DownloadIcon />
         Download thread
+      </button>
+      <button type="button" class="thread-overflow-item" role="menuitem" onClick={run(() => openDiagnosticDialog(anchor, { thread_id: threadId }, title))}>
+        <WarningIcon />
+        Report a problem…
       </button>
       <button type="button" class="thread-overflow-item" role="menuitem" onClick={run(() => openThreadTerminal(threadId))}>
         <TerminalIcon />

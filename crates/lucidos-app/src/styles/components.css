@@ -1312,6 +1312,7 @@
 :root:is([data-agent-icon-colors="theme"], [data-agent-icon-colors="muted"]) :is(.thread-row-agent, .response-executor-icon, .initiator-icon, .nav-history-icon, .coding-agent-pill) {
     --claude-mark: var(--agent-icon-flat);
     --codex-mark: var(--agent-icon-flat);
+    --copilot-mark: var(--agent-icon-flat);
 }
 
 :root:is([data-agent-icon-colors="theme"], [data-agent-icon-colors="muted"]) .lucidos-agent-flat {

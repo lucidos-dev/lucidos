@@ -1,6 +1,6 @@
 # 0635: The build wrapper prunes stale cargo incremental crate dirs
 
-- **Status**: Accepted
+- **Status**: Accepted. [ADR 0884](0884-bound-build-and-release-retention.md) also sweeps the checkout's default build dir and stale outputs under `deps/`.
 - **Date**: 2026-11-09
 
 ## Context

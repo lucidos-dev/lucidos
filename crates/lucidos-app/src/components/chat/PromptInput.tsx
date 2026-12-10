@@ -362,14 +362,11 @@ export function PromptInput() {
       return;
     }
     if (e.key === 'Escape') {
-      const action = computePromptEscapeAction(cancelTargetId !== null, isCancelSettling(), sideQuestionMode);
+      const action = computePromptEscapeAction(sideQuestionMode);
       if (action === 'leave-side-question') {
         e.preventDefault();
         setSideQuestionMode(false);
-      } else if (action === 'cancel') {
-        e.preventDefault();
-        cancelExchangeForTarget();
-      } else if (action === 'blur') {
+      } else {
         inputRef.current?.blur();
       }
       return;

@@ -1,3 +1,4 @@
+import { COPILOT_FUSION_MODEL_ID } from '../copilotFusion';
 import { MODELS, REASONING_LEVELS } from '../models';
 import { chatModels } from '../store';
 import { ENGINE_LABEL, RESPONSE_CANCELED_SUMMARY, continuationStartedSummary, isChildNote, responseAbortedSummary } from './thread-event-types';
@@ -227,6 +228,7 @@ export function sessionCodingAgents(
 
 const STATIC_MODEL_LABELS: Record<string, string> = Object.fromEntries([
   ...MODELS.map(m => [m.value, m.label]),
+  [COPILOT_FUSION_MODEL_ID, 'Copilot Fusion'],
   ['claude-opus-4-8@default', 'Opus 4.8'],
   ['claude-opus-4-8@default[1m]', 'Opus 4.8 (1M)'],
   ['claude-opus-4-7', 'Opus 4.7'],

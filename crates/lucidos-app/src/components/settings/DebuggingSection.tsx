@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { currentAutocorrect, currentCaptureContext, setAutocorrect, setCaptureContext } from '../../store/actions/preferences';
 import { clearPerfOptIn, isPerfEnabled, setPerfEnabled } from '../../utils/perfQueue';
 import { isIOS } from '../../utils/platform';
@@ -9,14 +9,30 @@ import { openSettingsSubview } from '../../store/actions/menu';
 import { restartControlHome } from './restartControl';
 import { Explainer } from '../shared/Explainer';
 import { LoadableToggle } from '../shared/LoadableToggle';
+import { LoadableError } from '../shared/LoadableError';
+import { useVersionedRefresh } from '../../hooks/useVersionedRefresh';
+import { diagnosticFaults, diagnosticFaultVersion, loadDiagnosticFaults, openDiagnosticDialog } from '../../store/diagnostics';
 
 export function DebuggingSection() {
   const [perfOn, setPerfOn] = useState(() => isPerfEnabled());
   const packaged = enginePackaged.value;
+  const faults = diagnosticFaults.value;
+  useEffect(() => { void loadDiagnosticFaults(); }, []);
+  useVersionedRefresh(diagnosticFaultVersion.value, false, loadDiagnosticFaults);
 
   return (
     <div class="settings-section">
       <div class="settings-section-title">Debugging</div>
+      <div class="settings-row" data-search-anchor="debugging:send-diagnostics">
+        <span class="settings-row-label">Send diagnostics</span>
+        <button type="button" class="action-btn" aria-label="Send diagnostics" onClick={(e) => openDiagnosticDialog(e.currentTarget)}>Send…</button>
+      </div>
+      {faults.status === 'loaded' && faults.data > 0 && (
+        <p class="settings-row-note" role="status">
+          {faults.data} {faults.data === 1 ? 'problem' : 'problems'} since your last report.
+        </p>
+      )}
+      {faults.status === 'failed' && <LoadableError error={faults.error} noun="diagnostic fault count" onRetry={() => void loadDiagnosticFaults()} />}
       <div class="settings-row" data-search-anchor="debugging:capture-context">
         <span class="settings-row-label">
           Capture context per step

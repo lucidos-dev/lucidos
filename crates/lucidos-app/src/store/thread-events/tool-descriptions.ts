@@ -12,6 +12,105 @@ function basename(p: string): string {
   return p.split('/').pop() || p;
 }
 
+function dirBasename(p: string): string {
+  const trimmed = p.replace(/\/+$/, '');
+  return trimmed ? basename(trimmed) : '/';
+}
+
+const FILE_PATH_KEYS = ['file_path', 'path', 'filePath', 'target_file', 'fileName'] as const;
+const COMMAND_KEYS = ['command', 'cmd', 'fullCommandText'] as const;
+const PATCH_BODY_KEYS = ['patch', 'input', 'diff', 'content'] as const;
+const DIR_PATH_KEYS = ['path', 'file_path', 'filePath', 'dir', 'directory'] as const;
+
+function firstNonEmptyString(a: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const k of keys) {
+    const v = a[k];
+    if (typeof v === 'string' && v.trim().length > 0) return v;
+  }
+  return undefined;
+}
+
+function filePathArg(a: Record<string, unknown>): string | undefined {
+  return firstNonEmptyString(a, FILE_PATH_KEYS);
+}
+
+function commandArg(a: Record<string, unknown>): string | undefined {
+  return firstNonEmptyString(a, COMMAND_KEYS);
+}
+
+function stripDiffPathPrefix(candidate: string, prefix: string): string | undefined {
+  const unquoted = candidate.startsWith('"') && candidate.endsWith('"') && candidate.length >= 2
+    ? candidate.slice(1, -1)
+    : candidate;
+  return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : undefined;
+}
+
+function patchFileChanges(a: Record<string, unknown>): { verb: string; path: string }[] {
+  const changes: { verb: string; path: string }[] = [];
+  for (const key of PATCH_BODY_KEYS) {
+    const body = a[key];
+    if (typeof body !== 'string') continue;
+    let pendingOld: string | undefined;
+    for (const rawLine of body.split('\n')) {
+      const line = rawLine.replace(/\r$/, '');
+      if (line.startsWith('--- ')) {
+        const candidate = line.slice(4).split('\t')[0] ?? '';
+        pendingOld = (candidate === '/dev/null' || stripDiffPathPrefix(candidate, 'a/') !== undefined)
+          ? candidate
+          : undefined;
+        continue;
+      }
+      let verb: string | undefined;
+      let path: string | undefined;
+      if (line.startsWith('+++ ')) {
+        const candidate = line.slice(4).split('\t')[0] ?? '';
+        const old = pendingOld;
+        pendingOld = undefined;
+        const addedPath = old === '/dev/null' ? stripDiffPathPrefix(candidate, 'b/') : undefined;
+        const deletedPath = old && candidate === '/dev/null' ? stripDiffPathPrefix(old, 'a/') : undefined;
+        const editedPath = stripDiffPathPrefix(candidate, 'b/');
+        if (addedPath !== undefined) {
+          verb = 'Write';
+          path = addedPath;
+        } else if (deletedPath !== undefined) {
+          verb = 'Delete';
+          path = deletedPath;
+        } else if (editedPath !== undefined) {
+          verb = 'Edit';
+          path = editedPath;
+        }
+      } else {
+        pendingOld = undefined;
+        if (line.startsWith('*** Add File: ')) {
+          verb = 'Write';
+          path = line.slice('*** Add File: '.length);
+        } else if (line.startsWith('*** Update File: ')) {
+          verb = 'Edit';
+          path = line.slice('*** Update File: '.length);
+        } else if (line.startsWith('*** Delete File: ')) {
+          verb = 'Delete';
+          path = line.slice('*** Delete File: '.length);
+        }
+      }
+      if (verb && path && path !== '/dev/null') {
+        changes.push({ verb, path });
+      }
+    }
+  }
+  return changes;
+}
+
+function formatFileChangesLabel(changes: { verb: string; path: string }[], fallback: string): string {
+  if (changes.length === 0) return fallback;
+  const verb = changes.every(c => c.verb === changes[0].verb)
+    ? changes[0].verb
+    : DEFAULT_CODEX_CHANGE_VERB;
+  if (changes.length === 1) {
+    return changes[0].path ? `${verb} ${basename(changes[0].path)}` : `${verb} 1 file`;
+  }
+  return `${verb} ${changes.length} files`;
+}
+
 export const WRAPPER_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish']);
 
 export function shellScriptBody(cmd: string): string {
@@ -79,15 +178,7 @@ function codexFileChanges(args: unknown): { verb: string; path: string }[] {
 }
 
 function codexFileChangeLabel(args: unknown): string {
-  const changes = codexFileChanges(args);
-  if (changes.length === 0) return 'Apply file changes';
-  const verb = changes.every(c => c.verb === changes[0].verb)
-    ? changes[0].verb
-    : DEFAULT_CODEX_CHANGE_VERB;
-  if (changes.length === 1) {
-    return changes[0].path ? `${verb} ${basename(changes[0].path)}` : `${verb} 1 file`;
-  }
-  return `${verb} ${changes.length} files`;
+  return formatFileChangesLabel(codexFileChanges(args), 'Apply file changes');
 }
 
 function mcpToolSuffix(name: string): string | undefined {
@@ -122,6 +213,25 @@ export function fullCommandForEngineTool(name: string, args: unknown): string | 
   }
 }
 
+function formatTodoWriteList(todos: unknown): string | undefined {
+  if (!Array.isArray(todos) || todos.length === 0) return undefined;
+  const MARKERS: Record<string, string> = { completed: '[x]', in_progress: '[~]', pending: '[ ]' };
+  return todos.map((t) => {
+    const { content, activeForm, status } = (t ?? {}) as { content?: string; activeForm?: string; status?: string };
+    const marker = MARKERS[status ?? ''] ?? '[?]';
+    const text = (status === 'in_progress' && activeForm) ? activeForm : (content ?? '');
+    return `${marker} ${text}`;
+  }).join('\n');
+}
+
+function formatTodoItemsList(items: unknown): string | undefined {
+  if (!Array.isArray(items) || items.length === 0) return undefined;
+  return items.map((t) => {
+    const { text, completed } = (t ?? {}) as { text?: string; completed?: boolean };
+    return `${completed ? '[x]' : '[ ]'} ${text ?? ''}`;
+  }).join('\n');
+}
+
 export function fullCommandForCCTool(name: string, args: unknown): string | undefined {
   const a = args as Record<string, unknown> | null | undefined;
   if (!a) return undefined;
@@ -129,36 +239,46 @@ export function fullCommandForCCTool(name: string, args: unknown): string | unde
 
   switch (name) {
     case 'Read':
+    case 'view':
+    case 'read':
     case 'Edit':
     case 'MultiEdit':
+    case 'edit':
     case 'Write':
-    case 'NotebookEdit': return s('file_path');
-    case 'Bash': return s('command');
-    case 'WebFetch': return s('url');
+    case 'create':
+    case 'write':
+    case 'NotebookEdit':
+    case 'str_replace_editor': return filePathArg(a);
+    case 'list_dir': return firstNonEmptyString(a, DIR_PATH_KEYS);
+    case 'apply_patch': {
+      const changes = patchFileChanges(a);
+      if (changes.length > 0) return changes.map(c => `${c.verb} ${c.path}`).join('\n');
+      return filePathArg(a);
+    }
+    case 'Bash':
+    case 'bash':
+    case 'shell':
+    case 'run_shell_command':
+    case 'powershell': return commandArg(a);
+    case 'WebFetch':
+    case 'web_fetch': return s('url');
     case 'Glob':
-    case 'Grep': return s('pattern');
-    case 'WebSearch': return s('query');
-    case 'Agent': return s('prompt');
-    case 'Skill': return s('skill');
-    case 'TodoWrite': {
-      const todos = a.todos;
-      if (!Array.isArray(todos) || todos.length === 0) return undefined;
-      const MARKERS: Record<string, string> = { completed: '[x]', in_progress: '[~]', pending: '[ ]' };
-      return todos.map((t) => {
-        const { content, activeForm, status } = (t ?? {}) as { content?: string; activeForm?: string; status?: string };
-        const marker = MARKERS[status ?? ''] ?? '[?]';
-        const text = (status === 'in_progress' && activeForm) ? activeForm : (content ?? '');
-        return `${marker} ${text}`;
-      }).join('\n');
-    }
-    case 'todo_list': {
-      const items = a.items;
-      if (!Array.isArray(items) || items.length === 0) return undefined;
-      return items.map((t) => {
-        const { text, completed } = (t ?? {}) as { text?: string; completed?: boolean };
-        return `${completed ? '[x]' : '[ ]'} ${text ?? ''}`;
-      }).join('\n');
-    }
+    case 'glob': return s('pattern');
+    case 'Grep':
+    case 'grep':
+    case 'rg': return s('pattern') ?? s('query');
+    case 'WebSearch':
+    case 'web_search': return s('query');
+    case 'Agent':
+    case 'task': return s('prompt');
+    case 'Skill':
+    case 'skill': return s('skill') ?? s('name');
+    case 'TodoWrite': return formatTodoWriteList(a.todos);
+    case 'todo_list': return formatTodoItemsList(a.items);
+    case 'update_todo': return formatTodoWriteList(a.todos) ?? formatTodoItemsList(a.items) ?? s('content');
+    case 'report_intent': return s('intent');
+    case 'sql': return s('query');
+    case 'ask_user': return s('question');
     case 'command_execution': {
       const cmd = s('command');
       return cmd ? shellScriptBody(cmd) : undefined;
@@ -168,7 +288,6 @@ export function fullCommandForCCTool(name: string, args: unknown): string | unde
       if (changes.length === 0 || changes.some(c => !c.path)) return undefined;
       return changes.map(c => `${c.verb} ${c.path}`).join('\n');
     }
-    case 'web_search': return s('query');
     default: return undefined;
   }
 }
@@ -329,22 +448,78 @@ export function describeCCTool(name: string, args: unknown): string {
   const str = (key: string) => (a && typeof a[key] === 'string' ? a[key] as string : '');
 
   switch (name) {
-    case 'Read': return str('file_path') ? `Read ${basename(str('file_path'))}` : 'Read file';
-    case 'Edit': return str('file_path') ? `Edit ${basename(str('file_path'))}` : 'Edit file';
-    case 'Write': return str('file_path') ? `Write ${basename(str('file_path'))}` : 'Write file';
-    case 'MultiEdit': return str('file_path') ? `Edit ${basename(str('file_path'))}` : 'Edit file';
-    case 'Glob': return str('pattern') ? `Find ${str('pattern')}` : 'Find files';
-    case 'Grep': return str('pattern') ? `Search '${str('pattern')}'` : 'Search code';
-    case 'Bash': return str('command') ? describeRun(str('command')) : 'Run command';
-    case 'WebFetch': return str('url') ? `Fetch ${str('url').split('/').slice(0, 3).join('/')}` : 'Fetch URL';
-    case 'WebSearch': return str('query') ? `Search '${str('query')}'` : 'Web search';
-    case 'Agent': return str('description') || 'Run agent';
-    case 'Skill': return str('skill') ? `Run skill: ${str('skill')}` : 'Run skill';
-    case 'NotebookEdit': return str('file_path') ? `Edit ${basename(str('file_path'))}` : 'Edit notebook';
-    case 'TodoWrite': return 'Update plan';
+    case 'Read':
+    case 'view':
+    case 'read': {
+      const p = a ? filePathArg(a) : undefined;
+      return p ? `Read ${basename(p)}` : 'Read file';
+    }
+    case 'Edit':
+    case 'MultiEdit':
+    case 'edit': {
+      const p = a ? filePathArg(a) : undefined;
+      return p ? `Edit ${basename(p)}` : 'Edit file';
+    }
+    case 'str_replace_editor': {
+      const p = a ? filePathArg(a) : undefined;
+      const cmd = str('command');
+      const verb = cmd === 'view' ? 'Read' : cmd === 'create' ? 'Write' : 'Edit';
+      return p ? `${verb} ${basename(p)}` : `${verb} file`;
+    }
+    case 'Write':
+    case 'create':
+    case 'write': {
+      const p = a ? filePathArg(a) : undefined;
+      return p ? `Write ${basename(p)}` : 'Write file';
+    }
+    case 'apply_patch': {
+      const changes = a ? patchFileChanges(a) : [];
+      if (changes.length > 0) return formatFileChangesLabel(changes, 'Apply file changes');
+      const p = a ? filePathArg(a) : undefined;
+      return p ? `Edit ${basename(p)}` : 'Apply file changes';
+    }
+    case 'list_dir': {
+      const p = a ? firstNonEmptyString(a, DIR_PATH_KEYS) : undefined;
+      return p ? `List ${dirBasename(p)}` : 'List directory';
+    }
+    case 'Glob':
+    case 'glob': return str('pattern') ? `Find ${str('pattern')}` : 'Find files';
+    case 'Grep':
+    case 'grep':
+    case 'rg': {
+      const pat = str('pattern') || str('query');
+      return pat ? `Search '${pat}'` : 'Search code';
+    }
+    case 'Bash':
+    case 'bash':
+    case 'shell':
+    case 'run_shell_command':
+    case 'powershell': {
+      const cmd = a ? commandArg(a) : undefined;
+      return cmd ? describeRun(cmd) : 'Run command';
+    }
+    case 'WebFetch':
+    case 'web_fetch': return str('url') ? `Fetch ${str('url').split('/').slice(0, 3).join('/')}` : 'Fetch URL';
+    case 'WebSearch':
+    case 'web_search': return str('query') ? `Search '${str('query')}'` : 'Web search';
+    case 'Agent':
+    case 'task': return str('description') || 'Run agent';
+    case 'Skill':
+    case 'skill': {
+      const sk = str('skill') || str('name');
+      return sk ? `Run skill: ${sk}` : 'Run skill';
+    }
+    case 'NotebookEdit': {
+      const p = a ? filePathArg(a) : undefined;
+      return p ? `Edit ${basename(p)}` : 'Edit notebook';
+    }
+    case 'TodoWrite':
+    case 'todo_list':
+    case 'update_todo': return 'Update plan';
     case 'ExitPlanMode': return 'Present plan for approval';
     case 'ask_user_question':
-    case 'AskUserQuestion': {
+    case 'AskUserQuestion':
+    case 'ask_user': {
       const direct = str('question').trim().split('\n')[0]?.trim() ?? '';
       if (direct) return `Ask: ${direct.slice(0, 60)}`;
       const questions = Array.isArray(a?.questions) ? a.questions : null;
@@ -360,10 +535,18 @@ export function describeCCTool(name: string, args: unknown): string {
       return 'Ask user';
     }
     case 'submit_review_verdict': return 'Submit review verdict';
+    case 'report_intent': {
+      const intent = str('intent').trim().split('\n')[0]?.trim() ?? '';
+      return intent ? intent.slice(0, 60) : 'Report intent';
+    }
+    case 'sql': {
+      const desc = str('description').trim();
+      if (desc) return desc;
+      const q = str('query').trim().split('\n')[0]?.trim() ?? '';
+      return q ? `SQL: ${q.slice(0, 60)}` : 'Run SQL';
+    }
     case 'command_execution': return describeRun(shellScriptBody(str('command')));
     case 'file_change': return codexFileChangeLabel(a);
-    case 'web_search': return str('query') ? `Search '${str('query')}'` : 'Web search';
-    case 'todo_list': return 'Update plan';
     default:
       if (name.startsWith('mcp__')) return `MCP: ${mcpToolSuffix(name) ?? name}`;
       if (name.includes('_') || name.includes('-')) {

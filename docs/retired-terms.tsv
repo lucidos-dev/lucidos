@@ -45,3 +45,5 @@ Settings\s*(?:→|->|>|,)\s*People\b	Settings → Users	docs/adr/0655-user-renam
 \bintegrated[-_]heads\b	reviewed-heads (`lucidos hardened reviewed-heads`)	docs/adr/0829-lane-members-certified-heads.md
 \bgrandfathered\s+grants?\b	raw credential grant, given explicitly by the owner	docs/adr/0698-agent-credentials-go-through-the-proxy-by-default.md
 \bsecret\s+mention\s+injection\b	credential proxy or mail broker (naming a credential never injects it)	docs/adr/0698-agent-credentials-go-through-the-proxy-by-default.md
+\bPi\s+pin\b	upstream release metadata	docs/adr/0885-unified-managed-coding-agent-updates.md
+\bCopilot\s+pin\b	upstream release metadata	docs/adr/0885-unified-managed-coding-agent-updates.md

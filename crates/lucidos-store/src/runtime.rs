@@ -179,8 +179,7 @@ pub enum AgentEvent {
         output_tokens: u32,
         cache_read_tokens: u32,
         cache_creation_tokens: u32,
-        /// The 1-hour part of `cache_creation_tokens`. `None` when the usage
-        /// block did not split the write by lifetime.
+        /// The 1-hour part of `cache_creation_tokens`, when split by lifetime.
         cache_creation_1h_tokens: Option<u32>,
         /// The sub-agent call this came from. `None` for the session's own work.
         parent_tool_use_id: Option<String>,
@@ -192,6 +191,10 @@ pub enum AgentEvent {
         /// The effort the driver sent with this call's turn. `None` when none
         /// was sent per turn.
         reasoning_effort: Option<String>,
+        /// Provider-reported fallback cost in micro-USD when no price card exists.
+        reported_cost_micro_usd: Option<u64>,
+        /// Backend-reported context window limit; `None` falls back to catalog.
+        context_window: Option<usize>,
     },
     /// The backend compacted the session's context.
     /// `trigger` is the backend's word, `auto` or `manual`.

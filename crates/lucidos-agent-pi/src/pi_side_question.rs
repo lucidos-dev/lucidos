@@ -44,7 +44,7 @@ impl Drop for CopyFolders {
     }
 }
 
-/// INVARIANT: The copy runs the installed pi as it is. Only a turn moves pi to the pin.
+/// INVARIANT: The copy resolves its binary on disk.
 pub async fn ask_side_question(
     args: SpawnArgs<'_>,
     keys: &PiSessionKeys,
@@ -61,12 +61,9 @@ pub async fn ask_side_question(
         .model
         .map(|model| resolve_pi_wire_family(model_registry, configured_providers, model))
         .unwrap_or(PiWireFamily::Vertex);
-    let spec = managed::spec();
-    let root = spec.root().map_err(|error| spec.error_message(&error))?;
-    let binary = spec
-        .resolve_installed(&root, args.binary_override)
-        .map_err(|error| spec.error_message(&error))?
-        .ok_or("Pi is not installed. Install it in Settings, then ask again.")?;
+    let root = managed::root().map_err(|error| error.describe("Pi"))?;
+    let binary = managed::resolve_for_turn(&root, args.binary_override)
+        .map_err(|error| error.describe("Pi"))?;
     let source = session_file(args.workspace_path, args.thread_id, session)?
         .ok_or("Pi no longer has this thread's session file")?;
     let (key, captures) = keys.mint_side_question(args.thread_id);

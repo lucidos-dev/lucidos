@@ -8,6 +8,7 @@ paths:
   - "crates/lucidos-core/**/*.rs"
   - "crates/lucidos-engine/**/*.rs"
   - "crates/lucidos-api/**/*.rs"
+  - "crates/lucidos-api-diagnostics/**/*.rs"
   - "crates/lucidos-api-proxy/**/*.rs"
   - "crates/lucidos-api-threads/**/*.rs"
   - "crates/lucidos-tools/**/*.rs"
@@ -70,7 +71,7 @@ paths:
   - `runtime_helpers::make_terminal_event`, the factory the helpers use.
 - **A mutating endpoint identifies its caller BEFORE it mutates.** Resolve at the top of the handler with `api::actor::require_user_actor(&headers, &pool, None).await?`, then emit with `emit_or_log(BusEvent::System(SystemEvent::X { …, actor: Some(actor) }), "[Module] EventName")`. A handler returning a bare `Response` uses `require_user_actor_response`.
   - **Never resolve the actor at emit time.** The emit runs after the write, so a refusal there is a mutation already recorded under nobody. `EventBus::emit_user_system` did that and was deleted.
-  - **A caller presenting no credential is refused, not stamped as the user** (ADR 0169). `user_actor` keeps the `Option` for a read path. Cross-workspace handlers use `build_message_origin` with a `CallerOrigin`. Per-device handlers pass the body's device id as the override. Engine-internal emits (state machine, scheduler tick, recovery) pass `None` and call `emit_or_log`.
+  - **A caller presenting no credential is refused, not stamped as the user** (ADR 0169). `user_actor` keeps the `Option` for a read path. Cross-workspace handlers use `build_message_origin` with a `CallerOrigin`. Per-device handlers pass the body's device id as the override. Engine-internal emits (state machine, scheduler, recovery) pass `None` and call `emit_or_log`.
   - **`api::mutating_gate` already refuses every mutating method under `/api/v1`.** A new handler resolves with `user_actor` and treats the `Option` as `Some`. A route nobody can identify itself on goes in its exemption list, with a reason.
   - **A device actor carries the id only** (`MessageOrigin::Device { device_id }`). A display resolves the name through `DeviceStore::friendly_name`. A new `ThreadEvent` variant uses `EventMeta::with_actor(actor)`. A `SystemEvent` variant adds `actor: Option<MessageOrigin>` as a `#[serde(default, skip_serializing_if = "Option::is_none")]` field.
 - **What the AGENT wrote names which agent.** An agent's own output stamps `EventMeta::authored_by(AgentParticipant::…)` (ADR 0150). Stamp the AUTHORED event only, never the turn's shared request meta, or a user's Stop click is attributed to the agent.

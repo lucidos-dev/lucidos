@@ -371,6 +371,8 @@ pub(crate) struct ReportedUsage {
     api_call_id: Option<String>,
     duration_ms: Option<u64>,
     reasoning_effort: Option<String>,
+    reported_cost_micro_usd: Option<u64>,
+    context_window: Option<usize>,
 }
 
 impl ReportedUsage {
@@ -393,9 +395,209 @@ impl ReportedUsage {
             api_call_id: None,
             duration_ms: None,
             reasoning_effort: None,
+            reported_cost_micro_usd: None,
+            context_window: None,
             restored: Some(snapshot),
         }
     }
+}
+
+struct InBandQuestionSpec {
+    id: String,
+    question: String,
+    options: Vec<crate::runtime::AgentQuestionOption>,
+    multi_select: bool,
+}
+
+fn build_in_band_question_value(spec: &InBandQuestionSpec) -> serde_json::Value {
+    let mut q = serde_json::Map::new();
+    q.insert(
+        "question".to_string(),
+        serde_json::Value::String(spec.question.clone()),
+    );
+    if !spec.options.is_empty() {
+        let options = spec
+            .options
+            .iter()
+            .map(|opt| {
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "label".to_string(),
+                    serde_json::Value::String(opt.label.clone()),
+                );
+                if let Some(desc) = &opt.description {
+                    obj.insert(
+                        "description".to_string(),
+                        serde_json::Value::String(desc.clone()),
+                    );
+                }
+                serde_json::Value::Object(obj)
+            })
+            .collect();
+        q.insert("options".to_string(), serde_json::Value::Array(options));
+    }
+    if spec.multi_select {
+        q.insert("multiSelect".to_string(), serde_json::Value::Bool(true));
+    }
+    serde_json::Value::Array(vec![serde_json::Value::Object(q)])
+}
+
+fn question_outcome_to_reply(
+    outcome: &crate::engine::agent_question::QuestionWalkOutcome,
+    questions: &serde_json::Value,
+    workspace_path: &std::path::Path,
+) -> crate::runtime::AgentQuestionReply {
+    use crate::engine::agent_question::{build_hook_answers, AnswerImages};
+    use crate::runtime::AgentQuestionReply;
+
+    let Some(answer_kind) = outcome.answer_kinds.first() else {
+        return AgentQuestionReply::Canceled;
+    };
+    let kind = answer_kind
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if matches!(kind, "Canceled" | "Superseded") {
+        return AgentQuestionReply::Canceled;
+    }
+
+    let answers = build_hook_answers(
+        &outcome.answer_kinds,
+        questions,
+        AnswerImages::BlobPaths(workspace_path),
+    );
+    let answer = answers
+        .as_object()
+        .and_then(|map| map.values().next())
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let was_freeform = match kind {
+        "Selected" => false,
+        "MultiSelected" => !answer_kind
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        _ => true,
+    };
+
+    AgentQuestionReply::Answered {
+        answer,
+        was_freeform,
+    }
+}
+
+async fn resolve_agent_question_request(
+    engine: &LucidosEngine,
+    thread_id: Uuid,
+    session_id: String,
+    spec: &InBandQuestionSpec,
+) -> crate::runtime::AgentQuestionReply {
+    use crate::engine::agent_question::QuestionAsker;
+    use crate::engine::integrated::read_thread_is_integrated;
+    use crate::engine::permission::prepare::{prepared_ask, PreparedAsk};
+    use crate::engine::thread_events::EventChannel;
+    use crate::runtime::AgentQuestionReply;
+
+    let asked = build_in_band_question_value(spec);
+    let (questions, permission_request) = match prepared_ask(engine.pool(), thread_id, &asked).await
+    {
+        Ok(PreparedAsk::Ordinary) => {
+            match read_thread_is_integrated(engine.pool(), thread_id).await {
+                Ok(false) => (asked.clone(), None),
+                Ok(true) => {
+                    return AgentQuestionReply::Refused(
+                        "An integrated sub-thread reports decisions to its parent. Run \
+                             `lucidos wake-parent yes`, then end your turn with the decision and \
+                             options in your report. Your parent can answer by messaging this \
+                             thread."
+                            .to_string(),
+                    );
+                }
+                Err(e) => {
+                    log_legacy!(
+                        "[AgentSession] integration lookup for in-band question {thread_id}: {e}"
+                    );
+                    return AgentQuestionReply::Refused(
+                        "Could not check whether this thread is integrated. Retry the question \
+                             tool."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Ok(PreparedAsk::Request { request, questions }) => (questions, Some(request)),
+        Err(refusal) => return AgentQuestionReply::Refused(refusal),
+    };
+
+    if let Some(chat) = engine.chat_port() {
+        if let Some(refusal) = chat
+            .refuse_card(engine.pool(), thread_id, &spec.id, &asked, None, None)
+            .await
+        {
+            log_legacy!(
+                "[AgentSession] refused in-band question {thread_id}/{}: {refusal:?}",
+                spec.id
+            );
+            return AgentQuestionReply::Refused(refusal.text());
+        }
+    }
+
+    match engine
+        .walk_question_batch(
+            thread_id,
+            &spec.id,
+            &questions,
+            None,
+            QuestionAsker {
+                cc_session_id: session_id,
+                channel: EventChannel::CODING_AGENT,
+                permission_request,
+            },
+        )
+        .await
+    {
+        Ok(outcome) => question_outcome_to_reply(&outcome, &questions, engine.workspace_path()),
+        Err(e) => {
+            log_legacy!(
+                "[AgentSession] in-band question walk failed for {thread_id}/{}: {e}",
+                spec.id
+            );
+            AgentQuestionReply::Refused(e.to_string())
+        }
+    }
+}
+
+fn spawn_in_band_question_task<F>(
+    tools: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    cancel: tokio_util::sync::CancellationToken,
+    mut respond: tokio::sync::oneshot::Sender<crate::runtime::AgentQuestionReply>,
+    thread_id: Uuid,
+    resolve: F,
+) where
+    F: std::future::Future<Output = crate::runtime::AgentQuestionReply> + Send + 'static,
+{
+    tools.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tokio::spawn(async move {
+        tokio::select! {
+            reply = resolve => {
+                let _ = respond.send(reply);
+            }
+            _ = respond.closed() => {
+                log_legacy!(
+                    "[AgentSession] agent died with question card pending for thread {}: abandoning waiter",
+                    thread_id
+                );
+            }
+            _ = cancel.cancelled() => {
+                let _ = respond.send(crate::runtime::AgentQuestionReply::Canceled);
+            }
+        }
+        release_tool_slot(&tools);
+    });
 }
 
 /// INVARIANT: Bound the stop-time usage drain. An agent can still emit a usage
@@ -432,6 +634,8 @@ async fn usage_flushed_at_stop(
                 api_call_id,
                 duration_ms,
                 reasoning_effort,
+                reported_cost_micro_usd,
+                context_window,
             }) => flushed.push((
                 model,
                 ReportedUsage {
@@ -446,6 +650,8 @@ async fn usage_flushed_at_stop(
                     api_call_id,
                     duration_ms,
                     reasoning_effort,
+                    reported_cost_micro_usd,
+                    context_window,
                 },
             )),
             Some(AgentEvent::UsageRestored { snapshot }) => {
@@ -526,6 +732,7 @@ fn coding_agent_capture(
         cache_creation_30m_tokens: None,
         cache_creation_12h_tokens: None,
         cache_creation_requested_ttl: None,
+        reported_cost_micro_usd: reported.reported_cost_micro_usd,
     };
     crate::engine::thread_events::ThreadEvent::ContextCaptured {
         producer: crate::engine::ContextProducer::from_coding_agent(coding_agent),
@@ -723,9 +930,13 @@ pub(crate) impl LucidosEngine {
                 reasoning_effort.as_deref(),
             );
         }
-        let context_window = self
-            .agent_registry()
-            .context_window(&coding_agent.agent_id(), &models.model)
+        let context_window = reported
+            .context_window
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                self.agent_registry()
+                    .context_window(&coding_agent.agent_id(), &models.model)
+            })
             .unwrap_or_else(|| self.context_window_for(&models.model, None));
         let mut capture = coding_agent_capture(
             coding_agent,
@@ -1602,7 +1813,17 @@ pub(crate) impl LucidosEngine {
                         .flatten(),
                 );
                 sign_in_context = Some(context);
-                spawn_or_resume(self, coding_agent, args, agent_cancel.clone()).await
+                let cancel_bridge = {
+                    let startup_cancel = startup_cancel.clone();
+                    let agent_cancel = agent_cancel.clone();
+                    tokio::spawn(async move {
+                        startup_cancel.cancelled().await;
+                        agent_cancel.cancel();
+                    })
+                };
+                let result = spawn_or_resume(self, coding_agent, args, agent_cancel.clone()).await;
+                cancel_bridge.abort();
+                result
             }
             Err(e) => Err(e),
         };
@@ -1617,15 +1838,15 @@ pub(crate) impl LucidosEngine {
                     branch_created,
                 )
                 .await;
+                if startup_cancel.is_cancelled() {
+                    return Ok(self.settle_canceled_startup(claim, request_id, &meta).await);
+                }
                 if let Some(outcome) = is_review
                     .then(|| {
                         crate::engine::agent_session::start_failure::unavailable_review(e.as_ref())
                     })
                     .flatten()
                 {
-                    if startup_cancel.is_cancelled() {
-                        return Ok(self.settle_canceled_startup(claim, request_id, &meta).await);
-                    }
                     let response = self
                         .settle_unavailable_review_start(
                             thread_id,
@@ -1665,6 +1886,7 @@ pub(crate) impl LucidosEngine {
             withdraw_tx: agent_withdraw_tx,
             kind: _,
             permission_rx: mut agent_permission_rx,
+            question_rx: mut agent_question_rx,
         } = runtime;
 
         let images = user_images.map(|imgs| imgs.to_vec()).unwrap_or_default();
@@ -1710,6 +1932,10 @@ pub(crate) impl LucidosEngine {
                 branch_created,
             )
             .await;
+            if startup_cancel.is_cancelled() {
+                await_process_teardown(&mut events_rx, thread_id, "a Stop during startup").await;
+                return Ok(self.settle_canceled_startup(claim, request_id, &meta).await);
+            }
             let death = drain_startup_death(&mut events_rx);
             probe_agent_sign_in(
                 self,
@@ -2545,6 +2771,8 @@ pub(crate) impl LucidosEngine {
                             api_call_id,
                             duration_ms,
                             reasoning_effort,
+                            reported_cost_micro_usd,
+                            context_window,
                         } => {
                             let main_capture = parent_tool_use_id.is_none();
                             api_calls_seen = api_calls_seen.saturating_add(1);
@@ -2571,6 +2799,8 @@ pub(crate) impl LucidosEngine {
                                     api_call_id,
                                     duration_ms,
                                     reasoning_effort,
+                                    reported_cost_micro_usd,
+                                    context_window,
                                 },
                                 cc_reasoning_effort.as_deref(),
                                 billing_launch_id,
@@ -3192,6 +3422,65 @@ pub(crate) impl LucidosEngine {
                         }
                         None => {
                             agent_permission_rx = None;
+                        }
+                    }
+                }
+
+                question_req = async {
+                    match agent_question_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match question_req {
+                        Some(req) => {
+                            self.flush_coding_agent_thought(
+                                thread_id,
+                                &claude_thought_buf,
+                                &mut last_thought_persisted_len,
+                                coding_agent,
+                                &meta,
+                            )
+                            .await;
+                            claude_text_buf
+                                .flush(
+                                    &self.event_bus,
+                                    thread_id,
+                                    coding_agent,
+                                    &meta,
+                                    "[AgentSession] CodingAgentTextStreamed (pre-question flush)",
+                                )
+                                .await;
+                            claude_text_buf.break_paragraph();
+                            let Some(engine) = self.try_clone_arc() else {
+                                let _ = req.respond.send(crate::runtime::AgentQuestionReply::Canceled);
+                                continue;
+                            };
+                            let session_id = init_session_id
+                                .clone()
+                                .or_else(|| resume_session_id.clone())
+                                .unwrap_or_default();
+                            let spec = InBandQuestionSpec {
+                                id: req.id,
+                                question: req.question,
+                                options: req.options,
+                                multi_select: req.multi_select,
+                            };
+                            spawn_in_band_question_task(
+                                tools_in_flight.clone(),
+                                agent_cancel.clone(),
+                                req.respond,
+                                thread_id,
+                                async move {
+                                    resolve_agent_question_request(
+                                        &engine, thread_id, session_id, &spec,
+                                    )
+                                    .await
+                                },
+                            );
+                        }
+                        None => {
+                            agent_question_rx = None;
                         }
                     }
                 }
@@ -4698,6 +4987,8 @@ mod usage_flushed_at_stop_tests {
             api_call_id: None,
             duration_ms: None,
             reasoning_effort: None,
+            reported_cost_micro_usd: None,
+            context_window: None,
         }
     }
 
@@ -4773,6 +5064,8 @@ mod usage_flushed_at_stop_tests {
             api_call_id: None,
             duration_ms: None,
             reasoning_effort: None,
+            reported_cost_micro_usd: None,
+            context_window: None,
         })
         .expect("send");
         drop(tx);
@@ -5210,6 +5503,8 @@ mod coding_agent_capture_tests {
                     api_call_id: None,
                     duration_ms: None,
                     reasoning_effort: None,
+                    reported_cost_micro_usd: None,
+                    context_window: None,
                 })
                 .unwrap();
             }
@@ -5315,6 +5610,58 @@ mod coding_agent_capture_tests {
         teardown_test_db(&db).await;
     }
 
+    #[tokio::test]
+    async fn a_coding_agent_capture_prefers_live_reported_context_window() {
+        use crate::engine::thread_events::EventMeta;
+        use crate::test_support::{
+            boot_mock_engine, in_engine_child, setup_test_db, start_cc_session, teardown_test_db,
+        };
+        use std::sync::atomic::AtomicBool;
+        use uuid::Uuid;
+        let name = concat!(
+            module_path!(),
+            "::a_coding_agent_capture_prefers_live_reported_context_window"
+        );
+        if !in_engine_child(name.split_once("::").unwrap().1).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let thread = Uuid::new_v4();
+        start_cc_session(&engine.event_bus, thread, "test/live-window", None).await;
+        let token = AtomicBool::new(false);
+        let mut usage = reported();
+        usage.context_window = Some(272_000);
+        engine
+            .record_coding_agent_usage(
+                thread,
+                &token,
+                &EventMeta::NONE,
+                CodingAgent::Copilot,
+                CallModels::of(Some("gpt-6.1-terra"), Some("gpt-6.1-terra")),
+                usage,
+                None,
+                Uuid::new_v4(),
+            )
+            .await;
+        let events = engine
+            .event_store
+            .get_thread_events(&thread.to_string())
+            .await
+            .unwrap();
+        let capture = events
+            .iter()
+            .find(|row| row.event_type == "ContextCaptured")
+            .expect("the call was captured");
+        assert_eq!(
+            capture.payload["context_window"], 272_000,
+            "live backend-reported token limit must override the 400k gpt-5+ prefix fallback"
+        );
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
     fn reported() -> ReportedUsage {
         ReportedUsage {
             billing: super::BillingAttribution::default(),
@@ -5328,6 +5675,8 @@ mod coding_agent_capture_tests {
             api_call_id: None,
             duration_ms: None,
             reasoning_effort: None,
+            reported_cost_micro_usd: None,
+            context_window: None,
         }
     }
 
@@ -5659,5 +6008,227 @@ mod loop_rule_tests {
         };
         assert!(gate.receives());
         assert!(!gate.forwards());
+    }
+
+    #[test]
+    fn reported_cost_micro_usd_flows_into_context_captured() {
+        let usage = ReportedUsage {
+            billing: super::BillingAttribution::default(),
+            restored: None,
+            input_tokens: 2,
+            output_tokens: 4,
+            cache_read_tokens: 8,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: None,
+            parent_tool_use_id: None,
+            api_call_id: None,
+            duration_ms: None,
+            reasoning_effort: None,
+            reported_cost_micro_usd: Some(15_000),
+            context_window: None,
+        };
+        let event = coding_agent_capture(
+            CodingAgent::Copilot,
+            CallModels::of(Some("MAI-Code-2"), Some("MAI-Code-2")),
+            200_000,
+            usage,
+            None,
+        );
+        let payload = serde_json::to_value(event).unwrap();
+        assert_eq!(payload["producer"], "copilot");
+        assert_eq!(payload["usage"]["reported_cost_micro_usd"], 15_000);
+    }
+
+    #[test]
+    fn in_band_question_value_builds_options_and_multi_select() {
+        let spec = InBandQuestionSpec {
+            id: "q-1".into(),
+            question: "Pick a target".into(),
+            options: vec![
+                crate::runtime::AgentQuestionOption {
+                    label: "Staging".into(),
+                    description: Some("Deploy to staging".into()),
+                },
+                crate::runtime::AgentQuestionOption {
+                    label: "Prod".into(),
+                    description: None,
+                },
+            ],
+            multi_select: true,
+        };
+        let value = build_in_band_question_value(&spec);
+        assert_eq!(
+            value,
+            serde_json::json!([{
+                "question": "Pick a target",
+                "options": [
+                    { "label": "Staging", "description": "Deploy to staging" },
+                    { "label": "Prod" }
+                ],
+                "multiSelect": true
+            }])
+        );
+    }
+
+    #[test]
+    fn in_band_question_outcome_maps_selected_multi_freetext_and_canceled() {
+        use crate::engine::agent_question::QuestionWalkOutcome;
+        use crate::runtime::AgentQuestionReply;
+        use std::path::Path;
+
+        let questions = serde_json::json!([{
+            "question": "Pick one",
+            "options": [
+                { "label": "Alpha" },
+                { "label": "Beta" }
+            ],
+            "multiSelect": true
+        }]);
+        let ws = Path::new("/tmp");
+
+        let selected = QuestionWalkOutcome {
+            answer_kinds: vec![serde_json::json!({ "kind": "Selected", "option_id": "opt-1" })],
+            quiet: false,
+            quiet_reply: None,
+        };
+        assert_eq!(
+            question_outcome_to_reply(&selected, &questions, ws),
+            AgentQuestionReply::Answered {
+                answer: "Beta".into(),
+                was_freeform: false,
+            }
+        );
+
+        let multi = QuestionWalkOutcome {
+            answer_kinds: vec![serde_json::json!({
+                "kind": "MultiSelected",
+                "option_ids": ["opt-0", "opt-1"]
+            })],
+            quiet: false,
+            quiet_reply: None,
+        };
+        assert_eq!(
+            question_outcome_to_reply(&multi, &questions, ws),
+            AgentQuestionReply::Answered {
+                answer: "Alpha, Beta".into(),
+                was_freeform: false,
+            }
+        );
+
+        let multi_with_text = QuestionWalkOutcome {
+            answer_kinds: vec![serde_json::json!({
+                "kind": "MultiSelected",
+                "option_ids": ["opt-0"],
+                "text": "extra note"
+            })],
+            quiet: false,
+            quiet_reply: None,
+        };
+        assert_eq!(
+            question_outcome_to_reply(&multi_with_text, &questions, ws),
+            AgentQuestionReply::Answered {
+                answer: "Alpha, extra note".into(),
+                was_freeform: true,
+            }
+        );
+
+        let freeform = QuestionWalkOutcome {
+            answer_kinds: vec![serde_json::json!({ "kind": "FreeText", "text": "custom reply" })],
+            quiet: false,
+            quiet_reply: None,
+        };
+        match question_outcome_to_reply(&freeform, &questions, ws) {
+            AgentQuestionReply::Answered {
+                answer,
+                was_freeform,
+            } => {
+                assert!(was_freeform);
+                assert!(answer.starts_with("custom reply"));
+            }
+            other => panic!("expected freeform answer, got {other:?}"),
+        }
+
+        for kind in ["Canceled", "Superseded"] {
+            let outcome = QuestionWalkOutcome {
+                answer_kinds: vec![serde_json::json!({ "kind": kind })],
+                quiet: false,
+                quiet_reply: None,
+            };
+            assert_eq!(
+                question_outcome_to_reply(&outcome, &questions, ws),
+                AgentQuestionReply::Canceled
+            );
+        }
+
+        let empty = QuestionWalkOutcome {
+            answer_kinds: vec![],
+            quiet: false,
+            quiet_reply: None,
+        };
+        assert_eq!(
+            question_outcome_to_reply(&empty, &questions, ws),
+            AgentQuestionReply::Canceled
+        );
+    }
+
+    #[tokio::test]
+    async fn in_band_question_task_resolves_cancels_and_handles_dropped_receiver() {
+        use crate::runtime::AgentQuestionReply;
+        use std::sync::atomic::{AtomicI32, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::oneshot;
+        use tokio_util::sync::CancellationToken;
+
+        let thread_id = Uuid::new_v4();
+
+        // 1. Normal answer resolution.
+        let tools = Arc::new(AtomicI32::new(0));
+        let cancel = CancellationToken::new();
+        let (tx, rx) = oneshot::channel();
+        spawn_in_band_question_task(tools.clone(), cancel, tx, thread_id, async {
+            AgentQuestionReply::Answered {
+                answer: "Approve".into(),
+                was_freeform: false,
+            }
+        });
+        assert_eq!(
+            rx.await.unwrap(),
+            AgentQuestionReply::Answered {
+                answer: "Approve".into(),
+                was_freeform: false,
+            }
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(tools.load(Ordering::Relaxed), 0);
+
+        // 2. Session cancellation replies Canceled and releases the tool slot.
+        let tools = Arc::new(AtomicI32::new(0));
+        let cancel = CancellationToken::new();
+        let (tx, rx) = oneshot::channel();
+        spawn_in_band_question_task(tools.clone(), cancel.clone(), tx, thread_id, async {
+            std::future::pending::<AgentQuestionReply>().await
+        });
+        assert_eq!(tools.load(Ordering::Relaxed), 1);
+        cancel.cancel();
+        assert_eq!(rx.await.unwrap(), AgentQuestionReply::Canceled);
+        tokio::task::yield_now().await;
+        assert_eq!(tools.load(Ordering::Relaxed), 0);
+
+        // 3. Dropped driver receiver abandons the waiter and releases the tool slot.
+        let tools = Arc::new(AtomicI32::new(0));
+        let cancel = CancellationToken::new();
+        let (tx, rx) = oneshot::channel();
+        spawn_in_band_question_task(tools.clone(), cancel, tx, thread_id, async {
+            std::future::pending::<AgentQuestionReply>().await
+        });
+        assert_eq!(tools.load(Ordering::Relaxed), 1);
+        drop(rx);
+        for _ in 0..10 {
+            if tools.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tools.load(Ordering::Relaxed), 0);
     }
 }

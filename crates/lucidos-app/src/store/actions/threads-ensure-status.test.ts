@@ -100,6 +100,7 @@ describe('ensureThreadInMap', () => {
       last_activity: '2026-03-15T18:00:00Z',
       created_at: '2026-03-15T18:00:00Z',
       message_count: 3,
+      saved: true,
       section: 'archived',
       active_children_count: 0,
       awaited_children_count: 2,
@@ -120,6 +121,7 @@ describe('ensureThreadInMap', () => {
     expect(thread!.meta.title).toBe('Search Result Thread');
     expect(thread!.meta.channel).toBe('chat');
     expect(thread!.meta.messageCount).toBe(3);
+    expect(thread!.meta.saved).toBe(true);
     expect(thread!.meta.awaitedChildrenCount).toBe(2);
     expect(thread!.eventsLoaded).toBe(true);
   });
@@ -157,6 +159,66 @@ describe('ensureThreadInMap', () => {
     const thread = threadMap.value.get('t1')!;
     expect(thread.meta.title).toBe('Existing Title');
     expect(thread.meta.saved).toBe(true);
+  });
+
+  it('loads missing ancestors into threadMap when ensuring a sub-thread', async () => {
+    threadsLoaded.value = true;
+    const { fetchThreadEvents } = await import('../../api/threads');
+    (fetchThreadEvents as any).mockResolvedValue({ events: [], currentAggregate: null });
+    (fetchThreadById as any).mockImplementation(async (id: string) => {
+      if (id === 'parent-1') {
+        return {
+          thread_id: 'parent-1', title: 'Parent', channel: 'chat', initiator: 'user',
+          last_activity: '2026-03-14T18:00:00Z', created_at: '2026-03-14T18:00:00Z',
+          message_count: 1, section: 'archived', parent_thread_id: 'root-1',
+          active_children_count: 0, total_children_count: 1, blocking_descendant_count: 0,
+          attention_descendant_count: 0, archivable_sub_thread_count: 0, live_event_wait_count: 0,
+          status: 'idle', summary_version: 0, coding_agent_change_state: { kind: 'none' },
+          coding_agent_is_external_repo: false, last_revived_at: null, state: 'active',
+          compose_text: '', compose_images: [],
+        };
+      }
+      if (id === 'root-1') {
+        return {
+          thread_id: 'root-1', title: 'Root', channel: 'chat', initiator: 'user',
+          last_activity: '2026-03-13T18:00:00Z', created_at: '2026-03-13T18:00:00Z',
+          message_count: 1, section: 'inbox', parent_thread_id: null,
+          active_children_count: 0, total_children_count: 2, blocking_descendant_count: 0,
+          attention_descendant_count: 0, archivable_sub_thread_count: 0, live_event_wait_count: 0,
+          status: 'idle', summary_version: 0, coding_agent_change_state: { kind: 'none' },
+          coding_agent_is_external_repo: false, last_revived_at: null, state: 'active',
+          compose_text: '', compose_images: [],
+        };
+      }
+      return null;
+    });
+
+    await ensureThreadInMap({
+      thread_id: 'child-1',
+      title: 'Child',
+      channel: 'chat',
+      initiator: 'user',
+      last_activity: '2026-03-15T18:00:00Z',
+      created_at: '2026-03-15T18:00:00Z',
+      message_count: 1,
+      section: 'archived',
+      parent_thread_id: 'parent-1',
+      active_children_count: 0,
+      total_children_count: 0,
+      blocking_descendant_count: 0, attention_descendant_count: 0, archivable_sub_thread_count: 0, live_event_wait_count: 0,
+      status: 'idle',
+      summary_version: 0,
+      coding_agent_change_state: { kind: 'none' },
+      coding_agent_is_external_repo: false,
+      last_revived_at: null,
+      state: 'active',
+      compose_text: '',
+      compose_images: [],
+    });
+
+    expect(threadMap.value.has('child-1')).toBe(true);
+    expect(threadMap.value.has('parent-1')).toBe(true);
+    expect(threadMap.value.has('root-1')).toBe(true);
   });
 });
 

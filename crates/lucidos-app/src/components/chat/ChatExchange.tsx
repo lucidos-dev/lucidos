@@ -1,5 +1,6 @@
-import { openPiSettings } from '../../store/actions/menu';
+import { openCopilotSettings, openPiSettings } from '../../store/actions/menu';
 import { turnDeviceName } from '../../store/actions/devices';
+import { reportFailedReply } from '../../store/diagnostics';
 import { spendCapResetLabel } from '../../utils/spendCap';
 import { providerLabel } from '../../store/modelProviders';
 import { Fragment, type ComponentChildren } from 'preact';
@@ -34,7 +35,6 @@ import { drawsResponseRow, liveStepInBody, responseBody, type BodyRow } from '..
 import { Disclosure } from '../shared/Disclosure';
 import { HELD_CALLBACK_NOTE, QUEUED_BEHIND_CARD_LABEL, statusLabel as getStatusLabel, isActive as isStatusActive, isTerminated } from '../../store/exchange-status';
 import type { ExchangeStatus } from '../../store/exchange-status';
-import { piInstallProgress } from '../../store/piInstall';
 import { formatMessageTimestamp } from '../../utils/formatTime';
 import { markdownEngine, renderMarkdown } from '../../utils/renderMarkdown';
 import { linkifyPaths } from '../../utils/linkifyPaths';
@@ -106,6 +106,7 @@ const TAKE_BACK_STEERED: Record<CodingAgent, boolean> = {
   'claude-code': true,
   codex: false,
   pi: true,
+  copilot: true,
 };
 
 function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMarker, threadId, hasPriorActive, priorModel, priorEffort, isContinuableAbort, threadIsCC, sessionCodingAgent, threadIdle, threadRunning, threadAwaitingAnswer, behindOpenQuestion, threadCanceling, rowsHidden = 0, proposedChangeDesc, proposedChangeFileCount, proposedChangeSummary, matchedEventType, matchedEventId, matchedPayloadJson, pausedBy, sideQuestions = NO_SIDE_QUESTIONS, cacheCards }: ImplProps) {
@@ -133,6 +134,10 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const unsentEventId = unsentMessageOf(exchange);
   const unsent = unsentEventId ? unsentMessages.value.get(unsentEventId) : undefined;
   const unsentText = unsent?.body.message.trim();
+  const reportProblem = error && !unsentEventId && !error.spendCap && (
+    <button type="button" class="action-btn action-btn-secondary"
+      onClick={(e) => reportFailedReply(e.currentTarget, threadId, error.eventId)}>Report problem</button>
+  );
 
   const engineLimitDetail = !streamingBuffer ? exchangeEngineLimitDetail(exchange) : '';
   const isEngineLimit = !!engineLimitDetail;
@@ -170,7 +175,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const isCanceling = exchangeActive && threadCanceling;
   const sl = isCanceling
     ? { label: 'Canceling', className: 'working' }
-    : getStatusLabel(status, hasSteps, sessionCodingAgent === 'pi' && piInstallProgress.value?.updating ? 'Pi' : undefined);
+    : getStatusLabel(status, hasSteps);
   const statusLabelText = sl.label;
   const statusClass = sl.className;
   const showStatus = exchangeActive || hasResponse || hasEvents || status === 'queued' || status === 'interrupted' || status === 'canceled' || status === 'error' || status === 'aborted';
@@ -524,7 +529,9 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
                   <p class="exchange-error-output">{error.message}</p>
                   {error.providerError?.detail && <blockquote class="exchange-error-quote">{error.providerError.detail}</blockquote>}
                   <p class="exchange-error-reason">{providerBlockCard.reason}</p>
-                  {isLast && <ProviderBlockActions threadId={threadId} sessionCodingAgent={sessionCodingAgent} />}
+                  {isLast
+                    ? <ProviderBlockActions threadId={threadId} sessionCodingAgent={sessionCodingAgent}>{reportProblem}</ProviderBlockActions>
+                    : <div class="exchange-error-actions">{reportProblem}</div>}
                 </>
               )
             : agentExitCard
@@ -532,14 +539,16 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
                 <>
                   <p class="exchange-error-output">{error.message}</p>
                   <p class="exchange-error-reason">{agentExitCard.reason}</p>
-                  {isLast && (
-                    <div class="exchange-error-actions">
-                      <ContinueButton threadId={threadId} label="Try again" />
-                      {sessionCodingAgent === 'pi' && error.agentExit?.stage === 'startup' && (
-                        <button class="action-btn" onClick={openPiSettings}>Open Pi settings</button>
-                      )}
-                    </div>
-                  )}
+                  <div class="exchange-error-actions">
+                    {reportProblem}
+                    {isLast && <ContinueButton threadId={threadId} label="Try again" />}
+                    {isLast && sessionCodingAgent === 'pi' && error.agentExit?.stage === 'startup' && (
+                      <button class="action-btn" onClick={openPiSettings}>Open Pi settings</button>
+                    )}
+                    {isLast && sessionCodingAgent === 'copilot' && error.agentExit?.stage === 'startup' && (
+                      <button class="action-btn" onClick={openCopilotSettings}>Open Copilot settings</button>
+                    )}
+                  </div>
                 </>
               )
               : (
@@ -547,6 +556,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
                   <p>{error.message}</p>
                   {providerCode && <p class="exchange-error-reason">{providerCode}</p>}
                   <p>Send a message to try again.</p>
+                  <div class="exchange-error-actions">{reportProblem}</div>
                 </>
               )}
         </div>
@@ -1039,6 +1049,7 @@ export function describeInitiator(
         status: dividerStatus(!!resolvedStep, permissionResolvedLabel(resolved), 'Unresolved', responseTerminated ? 'dropped' : null, { picks: pendingVerdicts.map, id: ev.request_id }),
         details: (
           <PermissionBody
+            threadId={threadId}
             event={{
               request_id: ev.request_id,
               tool_use_id: ev.tool_use_id,
@@ -1064,6 +1075,7 @@ export function describeInitiator(
         status: dividerStatus(!!resolvedStep, permissionResolvedLabel(resolved), 'Unresolved', responseTerminated ? 'dropped' : null, { picks: pendingVerdicts.map, id: ev.request_id }),
         details: (
           <CommandPermissionBody
+            threadId={threadId}
             event={{
               request_id: ev.request_id,
               tool_use_id: ev.tool_use_id,
@@ -1090,6 +1102,7 @@ export function describeInitiator(
         status: dividerStatus(!!resolvedStep, permissionResolvedLabel(resolved), 'Unresolved', responseTerminated ? 'dropped' : null, { picks: pendingVerdicts.map, id: ev.request_id }),
         details: (
           <McpPermissionBody
+            threadId={threadId}
             event={{
               request_id: ev.request_id,
               tool_use_id: ev.tool_use_id,

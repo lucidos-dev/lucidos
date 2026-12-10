@@ -60,6 +60,9 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
   Use the owner-approved transfer flow in `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-log prepare-host-transfer`; keep only metadata and integrity status.
   For local troubleshooting, run `lucidos diagnostic-log query` before asking for a transfer.
 
+- **Diagnostic bundles copied into artifact storage.** Flag recipes copying private inbox contents into tracked artifacts as **broken**.
+  Inspect receipt metadata through `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`, without moving the bundle.
+
 - **Saved update status treated as live channel availability.** A gateway status export is a snapshot.
   Check current availability with `lucidos update-channel list`; see `system-knowhow/lucidos-cli/subcommands-14.md` § `lucidos update-channel`.
   Flag a saved Local directory treated as proof of a usable feed as **stale**.

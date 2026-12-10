@@ -44,6 +44,70 @@ pub fn sign_contract(credential: &str, claim: &str, binding: &str) -> String {
     sign(credential, &format!("{claim}{CONTRACT_BINDING}{binding}"))
 }
 
+pub const HEADER_RELAY_OWNER_APPROVAL: &str = "x-lucidos-relay-owner-approval";
+pub const HEADER_RELAY_OWNER_APPROVAL_KEY_ID: &str = "x-lucidos-relay-owner-approval-key-id";
+pub const HEADER_RELAY_OWNER_APPROVAL_DIGEST: &str = "x-lucidos-relay-owner-approval-digest";
+pub const HEADER_RELAY_OWNER_APPROVAL_NONCE: &str = "x-lucidos-relay-owner-approval-nonce";
+const OWNER_APPROVAL_BINDING: &str = "|owner-approval|";
+
+pub const RELAY_OWNER_APPROVAL_HEADERS: [&str; 4] = [
+    HEADER_RELAY_OWNER_APPROVAL,
+    HEADER_RELAY_OWNER_APPROVAL_KEY_ID,
+    HEADER_RELAY_OWNER_APPROVAL_DIGEST,
+    HEADER_RELAY_OWNER_APPROVAL_NONCE,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayedOwnerApproval {
+    pub approval_key_id: String,
+    pub binding_digest: String,
+    pub nonce: String,
+    pub claim_issued_at: i64,
+}
+
+pub fn sign_owner_approval(
+    credential: &str,
+    claim: &str,
+    key_id: &str,
+    binding_digest: &str,
+    nonce: &str,
+) -> String {
+    sign(
+        credential,
+        &format!("{claim}{OWNER_APPROVAL_BINDING}{key_id}|{binding_digest}|{nonce}"),
+    )
+}
+
+fn signed_owner_approval(
+    headers: &HeaderMap,
+    credential: &str,
+    claim_issued_at: i64,
+) -> Option<RelayedOwnerApproval> {
+    let read = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let (Some(claim), Some(stamp), Some(key_id), Some(digest), Some(nonce)) = (
+        read(HEADER_RELAY_CLAIM),
+        read(HEADER_RELAY_OWNER_APPROVAL),
+        read(HEADER_RELAY_OWNER_APPROVAL_KEY_ID),
+        read(HEADER_RELAY_OWNER_APPROVAL_DIGEST),
+        read(HEADER_RELAY_OWNER_APPROVAL_NONCE),
+    ) else {
+        return None;
+    };
+    if !lucidos_gateway_stamp::owner_approval::is_valid_approval_key_id(key_id)
+        || digest.is_empty()
+        || !lucidos_gateway_stamp::owner_approval::is_valid_approval_nonce(nonce)
+    {
+        return None;
+    }
+    let expected = sign_owner_approval(credential, claim, key_id, digest, nonce);
+    auth::ct_eq(&expected, stamp).then(|| RelayedOwnerApproval {
+        approval_key_id: key_id.to_string(),
+        binding_digest: digest.to_string(),
+        nonce: nonce.to_string(),
+        claim_issued_at,
+    })
+}
+
 /// The pair a gateway older than the user rename sends and reads, signed with
 /// [`LEGACY_OPERATOR_BINDING`]. A still sends it and B still reads it, because
 /// two machines never update at once (docs/temporary-measures.md, "Old relay
@@ -437,6 +501,25 @@ async fn relay_timed(
         clock.kind = Label("shell");
         return target.serve_shell(&verdict, from_cache, rest, req).await;
     }
+    let standalone_app_doc = (req.method() == axum::http::Method::GET
+        || req.method() == axum::http::Method::HEAD)
+        && req
+            .headers()
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("document"))
+        && crate::remote_browser::is_standalone_app_entry_path(data_path);
+    if standalone_app_doc {
+        clock.kind = Label("shell");
+        let mut response = target.serve_shell(&verdict, from_cache, "/", req).await;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("sec-fetch-dest"));
+        return response;
+    }
     clock.kind = Label("data");
     let cors_resource = crate::auth_api::is_public_app_asset(req.uri().path())
         || carries_a_remote_frame_capability(&req);
@@ -801,6 +884,15 @@ impl Peer<'_> {
         let audience = MismatchAudience::for_request(&req, navigation);
         let (parts, body) = req.into_parts();
         let device = parts.extensions.get::<AuthenticatedDevice>().cloned();
+        let (body, verified_approval) = crate::proxy::verify_client_owner_approval(
+            &parts.method,
+            rest,
+            &parts.headers,
+            device.as_ref(),
+            Some(state.approval_keys()),
+            body,
+        )
+        .await?;
         let Some((claim, claim_headers)) =
             signed_claim_headers(state, &remote.credential, format!("{route}/"), device)
         else {
@@ -818,9 +910,20 @@ impl Peer<'_> {
         let path = format!("{GATEWAY_API_PREFIX}{RELAY_PATH}/{slug}{rest}");
         let mut headers = HeaderMap::new();
         for (header_name, value) in &parts.headers {
+            let is_client_approval_sig =
+                header_name.as_str().eq_ignore_ascii_case(
+                    lucidos_gateway_stamp::owner_approval::HEADER_APPROVAL_KEY_ID,
+                ) || header_name.as_str().eq_ignore_ascii_case(
+                    lucidos_gateway_stamp::owner_approval::HEADER_APPROVAL_NONCE,
+                ) || header_name.as_str().eq_ignore_ascii_case(
+                    lucidos_gateway_stamp::owner_approval::HEADER_APPROVAL_TIMESTAMP,
+                ) || header_name.as_str().eq_ignore_ascii_case(
+                    lucidos_gateway_stamp::owner_approval::HEADER_APPROVAL_SIGNATURE,
+                );
             let consumed = header_name == header::ORIGIN
                 || header_name == header::COOKIE
                 || header_name == "sec-fetch-site"
+                || is_client_approval_sig
                 || drop.contains(header_name);
             if !consumed && !crate::proxy::gateway_owns_header(header_name, upgrade) {
                 headers.append(header_name.clone(), value.clone());
@@ -830,6 +933,34 @@ impl Peer<'_> {
             headers.remove(name.as_str());
         }
         headers.extend(claim_headers);
+        if let crate::proxy::VerifiedOwnerApproval::Verified {
+            key_id,
+            binding_digest,
+            ..
+        } = verified_approval
+        {
+            let relay_nonce = crate::approval_keys::random_relay_nonce().map_err(|_| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "entropy unavailable").into_response()
+            })?;
+            let sig = sign_owner_approval(
+                &remote.credential,
+                &claim,
+                &key_id,
+                &binding_digest,
+                &relay_nonce,
+            );
+            if let (Ok(sig_val), Ok(key_val), Ok(digest_val), Ok(nonce_val)) = (
+                HeaderValue::from_str(&sig),
+                HeaderValue::from_str(&key_id),
+                HeaderValue::from_str(&binding_digest),
+                HeaderValue::from_str(&relay_nonce),
+            ) {
+                headers.insert(HEADER_RELAY_OWNER_APPROVAL, sig_val);
+                headers.insert(HEADER_RELAY_OWNER_APPROVAL_KEY_ID, key_val);
+                headers.insert(HEADER_RELAY_OWNER_APPROVAL_DIGEST, digest_val);
+                headers.insert(HEADER_RELAY_OWNER_APPROVAL_NONCE, nonce_val);
+            }
+        }
         if let Some(stamp) = local_browser.and_then(|s| HeaderValue::from_str(&s).ok()) {
             headers.insert(HEADER_RELAY_LOCAL_BROWSER, stamp);
         }
@@ -1476,6 +1607,7 @@ pub async fn receive(
         None => target_path,
     };
     let local_browser = stamped_local_browser(req.headers(), credential);
+    let relayed_approval = signed_owner_approval(req.headers(), credential, claim.issued_at);
     let user = signed_user(req.headers(), credential);
     let (mut parts, body) = req.into_parts();
     let Ok(uri) = local_path.parse() else {
@@ -1486,8 +1618,12 @@ pub async fn receive(
     parts
         .extensions
         .remove::<crate::oauth_callback::LocalBrowser>();
+    parts.extensions.remove::<RelayedOwnerApproval>();
     if local_browser {
         parts.extensions.insert(crate::oauth_callback::LocalBrowser);
+    }
+    if let Some(approval) = relayed_approval {
+        parts.extensions.insert(approval);
     }
     let device = claim.device.map(|d| AuthenticatedDevice {
         id: namespaced_device_id(&gateway.pairing_id, &d.id),

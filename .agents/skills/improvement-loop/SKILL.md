@@ -83,6 +83,12 @@ windows. Name the distinct changes and repeat visits behind each result.
 Use each part's own sample count. The split measures recorded Apply wait,
 not why the user waited. Do not treat the rest as engine or agent time.
 
+When comparing the frontend refresh breakdown, cite both windows' coverage
+lines for each path. Name the sample count, distinct proof events and largest
+shared group. Use each activation interval's own count. Pending engine
+changes are evidence of what was pending at Apply, not why activation proved
+first live. Do not call the interval after the activated build a user wait.
+
 Numbers from this host describe this host. Never compare hosts.
 
 ## Kept-list fallback

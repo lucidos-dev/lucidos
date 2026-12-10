@@ -733,6 +733,7 @@ async fn browser_shell_requires_trusted_retirement_entry_and_validates_its_desti
         "/local/",
         "/~/",
         "/dev@cloud/api/v1/private",
+        "/dev@cloud/app/notes_2/assets/main.js",
         "/dev@cloud/../local/",
     ] {
         let response = p
@@ -743,6 +744,13 @@ async fn browser_shell_requires_trusted_retirement_entry_and_validates_its_desti
             .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{target}");
     }
+    let app_target_response = p
+        .device_get(
+            "/~/remote-client?target=%2Fdev%40cloud%2Fapp%2Fnotes_2%2F",
+            &[],
+        )
+        .await;
+    assert_eq!(app_target_response.status(), StatusCode::OK);
     let response = p
         .device_get(
             "/~/remote-client?target=%2Fdev%40cloud%2F%3Fthread%3Dexample",

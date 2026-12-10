@@ -16,8 +16,7 @@ use crate::core::{
 };
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::managed_binary::{
-    lock_named, newer_than, operation_status, InstallError, InstallEvent, InstallSpec, State,
-    UpstreamSpec,
+    lock_named, newer_than, operation_status, InstallError, InstallEvent, State, UpstreamSpec,
 };
 use crate::engine::thread_events::MessageOrigin;
 use crate::runtime::agent_driver::CodingAgentDriver;
@@ -31,6 +30,8 @@ const STARTUP_DELAY: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const SHARED_STATE_INTERVAL: Duration = Duration::from_secs(5);
+const PROVIDER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROVIDER_WARMUP_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentVersion {
@@ -51,6 +52,7 @@ pub struct AgentUpdateStatus {
     pub update_pending: bool,
     pub skipped: bool,
     pub last_error: Option<String>,
+    pub provider_missing: bool,
     pub check_error: Option<String>,
 }
 
@@ -67,40 +69,59 @@ struct ReleaseHint {
     version: Option<String>,
     size_bytes: Option<u64>,
     error: Option<String>,
+    #[serde(default)]
+    unavailable: bool,
 }
 
-#[derive(Clone, Copy)]
-enum Source {
-    Pinned(&'static InstallSpec),
-    Upstream(&'static UpstreamSpec),
-}
-
-impl Source {
-    fn for_driver(driver: &dyn CodingAgentDriver) -> Option<Self> {
-        driver
-            .managed_install_spec()
-            .map(Self::Pinned)
-            .or_else(|| driver.upstream_install_spec().map(Self::Upstream))
-    }
-
-    fn root(self) -> Result<PathBuf, InstallError> {
-        match self {
-            Self::Pinned(spec) => spec.root(),
-            Self::Upstream(spec) => spec.root(),
+impl ReleaseHint {
+    fn failed(error: InstallError, name: &str) -> Self {
+        Self {
+            unavailable: matches!(error, InstallError::UnavailablePlatform),
+            error: Some(error.describe(name)),
+            ..Self::default()
         }
     }
 }
 
-pub fn supported(engine: &LucidosEngine, id: &str) -> bool {
-    driver_and_source(engine, id).is_some()
+fn install_state(
+    active: bool,
+    installed: bool,
+    supported: bool,
+    hint: Option<&ReleaseHint>,
+) -> State {
+    if active {
+        State::Installing
+    } else if installed {
+        State::Installed
+    } else if !supported || hint.is_some_and(|hint| hint.unavailable) {
+        State::UnavailableOnThisPlatform
+    } else {
+        State::NotInstalled
+    }
 }
 
-fn driver_and_source<'a>(
+async fn probe_provider(
+    probe: impl std::future::Future<Output = bool> + Send + 'static,
+) -> Option<bool> {
+    // Let a slow provider populate its own cache after the status request returns.
+    let task = tokio::spawn(tokio::time::timeout(PROVIDER_WARMUP_TIMEOUT, probe));
+    tokio::time::timeout(PROVIDER_PROBE_TIMEOUT, task)
+        .await
+        .ok()?
+        .ok()?
+        .ok()
+}
+
+pub fn supported(engine: &LucidosEngine, id: &str) -> bool {
+    driver_and_spec(engine, id).is_some()
+}
+
+fn driver_and_spec<'a>(
     engine: &'a LucidosEngine,
     id: &str,
-) -> Option<(&'a dyn CodingAgentDriver, Source)> {
+) -> Option<(&'a dyn CodingAgentDriver, &'static UpstreamSpec)> {
     let driver = engine.agent_registry().get_by_str(id)?.as_ref();
-    Some((driver, Source::for_driver(driver)?))
+    Some((driver, driver.upstream_install_spec()?))
 }
 
 pub async fn statuses(engine: &LucidosEngine) -> Result<Vec<AgentUpdateStatus>, Error> {
@@ -117,9 +138,9 @@ pub async fn statuses(engine: &LucidosEngine) -> Result<Vec<AgentUpdateStatus>, 
             .drivers()
             .iter()
             .filter_map(|driver| {
-                let source = Source::for_driver(driver.as_ref())?;
+                let spec = driver.upstream_install_spec()?;
                 let hint = cache.hints.get(driver.id().as_str());
-                Some(status_for(engine, driver.as_ref(), source, hint, &skipped))
+                Some(status_for(engine, driver, spec, hint, &skipped))
             }),
     )
     .await
@@ -129,82 +150,38 @@ pub async fn statuses(engine: &LucidosEngine) -> Result<Vec<AgentUpdateStatus>, 
 
 async fn status_for(
     engine: &LucidosEngine,
-    driver: &dyn CodingAgentDriver,
-    source: Source,
+    driver: &Arc<dyn CodingAgentDriver>,
+    spec: &UpstreamSpec,
     hint: Option<&ReleaseHint>,
     skipped: &Skipped,
 ) -> Result<AgentUpdateStatus, Error> {
     let id = driver.id().as_str();
     let override_path =
         try_read_pref_optional(engine.pool(), driver.binary_path_pref_key()).await?;
-    let root = source.root();
-    let (state, origin, path, installed, latest, size, host, error) = match source {
-        Source::Pinned(spec) => {
-            let root = root?;
-            let provider = driver
-                .managed_install_usable(&root, &engine.model_routes())
-                .await;
-            let status = spec.status(
-                &root,
-                override_path.as_deref(),
-                provider,
-                spec.archive.is_some(),
-            );
-            let (origin, installed) = if override_path.is_some() {
-                ("override", None)
-            } else {
-                let origin = if status.installed_version.is_some() {
-                    "managed"
-                } else {
-                    "not-found"
-                };
-                (origin, status.installed_version)
-            };
-            (
-                status.state,
-                origin,
-                status.path,
-                installed,
-                spec.archive.as_ref().map(|_| spec.version.to_owned()),
-                status.archive_size_bytes,
-                status.source_host,
-                status.last_error,
-            )
-        }
-        Source::Upstream(spec) => {
-            let binary = engine
-                .detect_coding_agent_binary(driver, override_path.as_deref(), false)
-                .await;
-            let (active, error) = match &root {
-                Ok(root) => operation_status(root, driver.display_name()),
-                Err(error) => (false, Some(error.to_string())),
-            };
-            let state = if active {
-                State::Installing
-            } else if binary.valid {
-                State::Installed
-            } else if !spec.supported() {
-                State::UnavailableOnThisPlatform
-            } else {
-                State::NotInstalled
-            };
-            (
-                state,
-                binary.source,
-                binary.path.map(PathBuf::from),
-                binary.version,
-                hint.and_then(|hint| hint.version.clone()),
-                hint.and_then(|hint| hint.size_bytes),
-                spec.source_host.to_owned(),
-                binary.error.or(error),
-            )
-        }
+    let root = spec.root();
+    let provider_root = root.as_ref().ok().cloned();
+    let provider_driver = Arc::clone(driver);
+    let routes = engine.model_routes();
+    let (binary, provider_available) = tokio::join!(
+        engine.detect_coding_agent_binary(driver.as_ref(), override_path.as_deref(), true),
+        probe_provider(async move {
+            match provider_root {
+                Some(root) => provider_driver.managed_install_usable(&root, &routes).await,
+                None => false,
+            }
+        }),
+    );
+    let (active, error) = match root {
+        Ok(root) => operation_status(&root, driver.display_name()),
+        Err(error) => (false, Some(error.describe(driver.display_name()))),
     };
+    let state = install_state(active, binary.valid, spec.supported(), hint);
+    let latest = hint.and_then(|hint| hint.version.clone());
     let update_pending = state == State::Installed
-        && origin != "override"
+        && binary.source != "override"
         && latest
             .as_deref()
-            .zip(installed.as_deref())
+            .zip(binary.version.as_deref())
             .is_some_and(|(latest, installed)| newer_than(latest, installed));
     let skipped = latest
         .as_deref()
@@ -214,16 +191,24 @@ async fn status_for(
     Ok(AgentUpdateStatus {
         agent: id.to_owned(),
         state,
-        source: origin,
-        path,
-        installed_version: installed,
+        source: binary.source,
+        path: binary.path.map(PathBuf::from),
+        installed_version: binary.version,
         latest_version: latest,
-        archive_size_bytes: size,
-        source_host: host,
+        archive_size_bytes: hint.and_then(|hint| hint.size_bytes),
+        source_host: spec.source_host.to_owned(),
         update_pending,
         skipped,
-        last_error: error,
-        check_error: hint.and_then(|hint| hint.error.clone()),
+        last_error: binary.error.or(error),
+        provider_missing: provider_available != Some(true),
+        check_error: hint.and_then(|hint| hint.error.clone()).or_else(|| {
+            provider_available.is_none().then(|| {
+                format!(
+                    "Checking {} provider readiness timed out",
+                    driver.display_name()
+                )
+            })
+        }),
     })
 }
 
@@ -286,20 +271,22 @@ pub async fn check(engine: &LucidosEngine, force: bool) -> Result<(), Error> {
 
     let hints = futures::future::join_all(engine.agent_registry().drivers().iter().filter_map(
         |driver| {
-            let spec = driver
-                .upstream_install_spec()
-                .filter(|spec| spec.supported())?;
+            let spec = driver.upstream_install_spec()?;
+            if !spec.supported() {
+                return None;
+            }
             Some(async move {
-                let hint = match (spec.latest)().await {
+                let release = match spec.root() {
+                    Ok(root) => spec.resolve_release(&root, None).await,
+                    Err(error) => Err(error),
+                };
+                let hint = match release {
                     Ok(release) => ReleaseHint {
                         version: Some(release.version().to_string()),
                         size_bytes: Some(release.size_bytes()),
-                        error: None,
-                    },
-                    Err(error) => ReleaseHint {
-                        error: Some(error.describe(driver.display_name())),
                         ..ReleaseHint::default()
                     },
+                    Err(error) => ReleaseHint::failed(error, driver.display_name()),
                 };
                 (driver.id().to_string(), hint)
             })
@@ -327,7 +314,7 @@ pub async fn install(
     expected: Option<&semver::Version>,
     actor: Option<MessageOrigin>,
 ) -> Result<(), InstallError> {
-    let Some((driver, source)) = driver_and_source(engine, agent) else {
+    let Some((driver, spec)) = driver_and_spec(engine, agent) else {
         return Err(InstallError::InvalidInstall(
             "unknown managed coding agent".into(),
         ));
@@ -347,47 +334,23 @@ pub async fn install(
         ));
     }
 
-    let root = source.root()?;
-    let emitter = |version: String| InstallEmitter {
+    if !spec.supported() {
+        return Err(InstallError::UnavailablePlatform);
+    }
+    let root = spec.root()?;
+    let release = spec.resolve_release(&root, expected).await?;
+    let version = release.version().to_string();
+    check_target(expected, &version)?;
+    let events = InstallEmitter {
         engine,
         driver,
         version,
         actor,
     };
-    match source {
-        Source::Pinned(spec) => {
-            if spec.archive.is_none() {
-                return Err(InstallError::UnavailablePlatform);
-            }
-            check_target(expected, spec.version)?;
-            let events = emitter(spec.version.to_owned());
-            let base = spec.download_source(&root);
-            if automatic {
-                spec.install_newer(&root, &base, |event| events.emit(event))
-                    .await?;
-            } else {
-                spec.install(&root, &base, false, |event| events.emit(event))
-                    .await?;
-            }
-        }
-        Source::Upstream(spec) => {
-            if !spec.supported() {
-                return Err(InstallError::UnavailablePlatform);
-            }
-            let release = match expected {
-                Some(version) => (spec.release)(version.clone()).await?,
-                None => (spec.latest)().await?,
-            };
-            let version = release.version().to_string();
-            check_target(expected, &version)?;
-            let events = emitter(version);
-            spec.install(&root, &release, automatic, driver.display_name(), |event| {
-                events.emit(event)
-            })
-            .await?;
-        }
-    }
-    Ok(())
+    spec.install(&root, &release, automatic, driver.display_name(), |event| {
+        events.emit(event)
+    })
+    .await
 }
 
 fn check_target(expected: Option<&semver::Version>, current: &str) -> Result<(), InstallError> {
@@ -404,16 +367,13 @@ pub async fn remove(
     agent: &str,
     actor: MessageOrigin,
 ) -> Result<(), InstallError> {
-    let Some((_, source)) = driver_and_source(engine, agent) else {
+    let Some((_, spec)) = driver_and_spec(engine, agent) else {
         return Err(InstallError::InvalidInstall(
             "unknown managed coding agent".into(),
         ));
     };
-    let root = source.root()?;
-    match source {
-        Source::Pinned(spec) => spec.remove(&root)?,
-        Source::Upstream(spec) => spec.remove(&root)?,
-    }
+    let root = spec.root()?;
+    spec.remove(&root)?;
     emit(
         engine,
         SystemEvent::CodingAgentRemoved {
@@ -434,9 +394,6 @@ struct InstallEmitter<'a> {
 
 impl InstallEmitter<'_> {
     async fn emit(&self, event: InstallEvent) {
-        if let Some(legacy) = self.driver.pinned_install_event(&event, self.actor.clone()) {
-            emit(self.engine, legacy).await;
-        }
         let agent = self.driver.id().to_string();
         let actor = self.actor.clone();
         let event = match event {
@@ -527,8 +484,9 @@ fn disk_state(engine: &LucidosEngine) -> Vec<Option<std::time::SystemTime>> {
         paths.push(lucidos_home::coding_agent_updates_cache_path_in(&home));
     }
     for driver in engine.agent_registry().drivers() {
-        if let Some(root) =
-            Source::for_driver(driver.as_ref()).and_then(|source| source.root().ok())
+        if let Some(root) = driver
+            .upstream_install_spec()
+            .and_then(|spec| spec.root().ok())
         {
             paths.extend([root.join("current"), root.join("attempt.json")]);
         }
@@ -596,6 +554,49 @@ pub fn start(engine: &SharedEngine) {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn an_unresponsive_provider_returns_before_the_settings_request_times_out() {
+        let start = tokio::time::Instant::now();
+        let (ready, warmed) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            probe_provider(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                ready.send(()).unwrap();
+                true
+            })
+            .await,
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+        warmed.await.unwrap();
+        assert_eq!(probe_provider(std::future::ready(true)).await, Some(true));
+    }
+
+    #[test]
+    fn a_missing_host_asset_preserves_installed_and_installing_states() {
+        let hint = ReleaseHint::failed(InstallError::UnavailablePlatform, "Pi");
+        assert_eq!(
+            install_state(false, false, true, Some(&hint)),
+            State::UnavailableOnThisPlatform
+        );
+        assert_eq!(
+            install_state(false, true, true, Some(&hint)),
+            State::Installed
+        );
+        assert_eq!(
+            install_state(true, false, true, Some(&hint)),
+            State::Installing
+        );
+        let hint = ReleaseHint::failed(
+            InstallError::InvalidInstall("temporary failure".into()),
+            "Pi",
+        );
+        assert_eq!(
+            install_state(false, false, true, Some(&hint)),
+            State::NotInstalled
+        );
+    }
+
     #[test]
     fn auto_update_requires_a_managed_copy_and_an_unskipped_newer_release() {
         let mut status = AgentUpdateStatus {
@@ -611,6 +612,7 @@ mod tests {
             skipped: false,
             last_error: None,
             check_error: None,
+            provider_missing: false,
         };
         assert!(may_auto_update(&status));
         for source in ["path", "detected", "override", "not-found"] {

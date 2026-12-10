@@ -708,6 +708,8 @@ impl AppServerTracker {
             api_call_id: None,
             duration_ms: None,
             reasoning_effort,
+            reported_cost_micro_usd: None,
+            context_window: None,
         }]
     }
 

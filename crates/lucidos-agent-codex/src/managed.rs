@@ -30,6 +30,8 @@ pub static SPEC: UpstreamSpec = UpstreamSpec {
     },
     root_path: lucidos_home::managed_codex_dir_in,
     source_host: HOST,
+    remove_subdirectory: None,
+    fixture_subpath: None,
     platform: target(),
     supported_platforms: SUPPORTED_PLATFORMS,
     latest: || Box::pin(latest()),

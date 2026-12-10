@@ -341,7 +341,7 @@ test.describe('CC AskUserQuestion — interactive answer flow', () => {
     }
   });
 
-  test('Escape in the prompt cancels the pending question', async ({ page }) => {
+  test('Escape in the prompt blurs without canceling the pending question', async ({ page }) => {
     await assertHealthy(page);
 
     const suffix = randomUUID().slice(0, 8);
@@ -377,14 +377,24 @@ test.describe('CC AskUserQuestion — interactive answer flow', () => {
         .first();
       await expect(panel).toBeVisible({ timeout: 10_000 });
 
+      const cancelRequests: string[] = [];
+      page.on('request', (req) => {
+        if (req.method() === 'POST' && /\/api\/v1\/.*(stop|cancel|answer)/i.test(req.url())) {
+          cancelRequests.push(req.url());
+        }
+      });
+
       const promptInput = page.locator('[data-role="prompt-input"]:visible').first();
       await promptInput.focus();
       await promptInput.press('Escape');
 
-      await expect.poll(
-        () => psql(`SELECT payload->'answer'->>'kind' FROM events WHERE thread_id = '${threadId}' AND event_type = 'UserQuestionAnswered' AND payload->>'tool_use_id' = '${toolUseId}'`),
-        { intervals: [400], timeout: 10_000 },
-      ).toBe('Canceled');
+      await expect(promptInput).not.toBeFocused();
+      await expect(panel).toBeVisible();
+      await page.waitForTimeout(200);
+      expect(cancelRequests).toEqual([]);
+      expect(
+        psql(`SELECT count(*) FROM events WHERE thread_id = '${threadId}' AND event_type = 'UserQuestionAnswered' AND payload->>'tool_use_id' = '${toolUseId}'`),
+      ).toBe('0');
     } finally {
       psql([
         `DELETE FROM events WHERE aggregate_id = '${threadId}'`,

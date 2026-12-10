@@ -175,6 +175,7 @@ async fn new_coding_test_engine(
                 Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
                 Arc::new(lucidos_agent_codex::CodexDriver::new()),
                 Arc::new(lucidos_agent_pi::PiDriver::new()),
+                Arc::new(lucidos_agent_copilot::CopilotDriver::new()),
             ],
             None,
             None,

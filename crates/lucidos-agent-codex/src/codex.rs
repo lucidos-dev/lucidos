@@ -219,6 +219,7 @@ impl AgentRuntime for CodexRuntime {
             input_tx,
             control_tx,
             permission_rx,
+            question_rx: None,
             withdraw_tx,
         })
     }

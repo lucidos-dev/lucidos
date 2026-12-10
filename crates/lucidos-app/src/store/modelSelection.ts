@@ -18,6 +18,7 @@ export interface ModelChoice {
   section?: string;
   defaultProvider?: string;
   recommendedEffort?: string;
+  tierLabel?: (effort: string, fallback: string) => string;
 }
 
 export interface TierChoice {
@@ -84,6 +85,17 @@ export function showsProviderStep(model: ModelChoice, provider: string | null): 
   return configured >= 2 || providers.find((p) => p.value === provider)?.configured === false;
 }
 
+function formatTiers(
+  offered: readonly string[],
+  vocabulary: readonly TierChoice[],
+  recommended: string | undefined,
+  tierLabel?: (effort: string, fallback: string) => string,
+): TierChoice[] {
+  const tiers = markRecommended(tierOptions(offered, vocabulary), recommended);
+  if (!tierLabel) return tiers;
+  return tiers.map((tier) => ({ ...tier, label: tierLabel(tier.value, tier.label) }));
+}
+
 export function modelRows(
   models: readonly ModelChoice[],
   vocabulary: readonly TierChoice[],
@@ -96,9 +108,11 @@ export function modelRows(
       value: model.value,
       label: model.label,
       description: [model.description, onProvider?.label].filter(Boolean).join(' · ') || undefined,
-      tiers: markRecommended(
-        tierOptions(onProvider?.reasoningEfforts ?? model.reasoningEfforts, vocabulary),
+      tiers: formatTiers(
+        onProvider?.reasoningEfforts ?? model.reasoningEfforts,
+        vocabulary,
         model.recommendedEffort,
+        model.tierLabel,
       ),
       provider,
       providerLabel: onProvider?.label ?? null,
@@ -107,7 +121,7 @@ export function modelRows(
             value: p.value,
             label: p.label,
             configured: p.configured,
-            tiers: markRecommended(tierOptions(p.reasoningEfforts, vocabulary), model.recommendedEffort),
+            tiers: formatTiers(p.reasoningEfforts, vocabulary, model.recommendedEffort, model.tierLabel),
           }))
         : [],
       section: model.section,

@@ -26,6 +26,11 @@ identity after the payload's 90-day expiry, so re-fetch cannot resurrect it.
 An arrival is ingress, including fetch by a cron trigger: it carries no emitting
 trigger id and can wake the receiving workspace's own trigger.
 
+`DiagnosticBundleDeleted` records the receipt id and actor in the same
+transaction that removes the payload. It does not remove the original receipt.
+A delivery retried after deletion still deduplicates to that receipt and does
+not restore the payload.
+
 ## Live transaction mutations
 
 Thread plan lifecycle commands use `EventBus::emit_with_mutation` to commit
@@ -93,6 +98,7 @@ event history until the background fill commits its completion marker.
 - **Set aside (ADR 0328).** `ChangeSetAside` and `ChangeBroughtBack` move `changes.status` between `pending` and `set_aside` and leave `resolved_at` NULL. `ChangeProposed { set_aside: true }` inserts straight into `set_aside` and leaves an archived thread archived. The projection rebuild replays all three.
 - **Landing lane queue (ADR 0463).** `ChangeQueued` and `ChangeUnqueued` never move `changes.status`. A pending change whose latest of the two is `ChangeQueued` is in the lane (`landing_lane::queued_changes`). The `reason` is `discarded`, `set_aside`, `removed`, `batch_failed` or `landing_failed`. `ChangeApplied.landing_merge_sha` names the change's own landing merge, which Revert undoes.
 - **Withheld and withdrawn work (ADR 0400).** `ProposalWithheld` records that a turn end left branch work and proposed none. It writes `coding_agent_unproposed_reason`, leaves a `proposed` row alone and touches no `changes` row. `ChangeWithdrawn` sets `changes.status = 'withdrawn'` and stamps `resolved_at`. `sync_thread_proposal` then lands the thread on `unproposed` and moves it to the inbox. Both are classed `Metadata`.
+- **Clearing `coding_agent_unproposed_reason`.** Turn-start events and parent wakes clear it once a new turn starts. Queued permission messages and `waiting_for_user_answer` wakes preserve it.
 - **Background bash.** `BackgroundBashStarted` and `BackgroundBashCompleted` are the durable record behind `bash_output`. It falls back to `BackgroundBashCompleted` after the in-memory registry evicts a finished task.
 
 ## Operations events
@@ -365,22 +371,6 @@ Reasons are `call_failed`, `unreadable_reply` and `timed_out`.
 An empty facts array is a successful answer and emits no failure.
 Non-artifact sources keep the existing raw-text fallback; artifacts skip it.
 
-### Managed Pi installation
-
-All five events use aggregate `pi_install`. `PiInstallStarted` persists the pinned
-`version`, `updating` (a pin move before a turn), and the initiating `actor`.
-`PiDownloadProgressed` carries `downloaded_bytes` and optional `total_bytes`. It is a transient event broadcast over SSE, with no event store row.
-
-`PiInstalled` persists the verified `version` and `actor`. `PiInstallFailed`
-persists `error` and `actor`. `PiRemoved` persists `actor` after removal.
-The optional `actor` is omitted from automatic updates. Install and Remove accept only the owner.
-
-Settings reads `GET /api/v1/coding-agents/pi/status`; the owner's controls call
-`POST /api/v1/coding-agents/pi/install` and `POST /api/v1/coding-agents/pi/remove`.
-Status comes from disk and OS locks, rather than replaying progress. After an
-interrupted install releases its lock, status offers a retry. Remove preserves
-the lock files so concurrent engines continue locking the same inodes.
-
 ### Managed coding agent updates
 
 The `coding_agent_update` aggregate covers managed operations from the Updates
@@ -392,5 +382,10 @@ carry the target version, resulting version, or error.
 
 `CodingAgentDownloadProgressed` is transient and carries the agent id and byte
 counts. `CodingAgentUpdatesChanged` tells clients to reread
-`GET /api/v1/coding-agents/updates` for disk and preference state. Pi also
-uses its original events for its existing routes and turn-time pin update.
+`GET /api/v1/coding-agents/updates` for disk and preference state. Claude Code,
+Codex, Pi, and Copilot share these events. The Pi and Copilot install event
+descriptors are retained for historical rows under `pi_install` and
+`copilot_install`.
+
+After an interrupted install releases its lock, status offers a retry. Remove
+preserves the lock files so concurrent engines keep locking the same inodes.

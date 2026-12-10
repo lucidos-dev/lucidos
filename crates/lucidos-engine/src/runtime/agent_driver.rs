@@ -33,24 +33,10 @@ pub use lucidos_core::ports::guard::{
 };
 use lucidos_core::runtime::{AgentCapabilities, AgentCatalogEntry, AgentId, NotesVisibility};
 
-type OwnerAttestation =
-    fn(&axum::http::HeaderMap, &'static str) -> Result<(), Box<axum::response::Response>>;
-
-type OwnerActor = dyn Fn(
-        axum::http::HeaderMap,
-        &'static str,
-    ) -> futures::future::BoxFuture<
-        'static,
-        Result<crate::engine::thread_events::MessageOrigin, axum::response::Response>,
-    > + Send
-    + Sync;
-
 #[derive(Clone)]
 pub struct AgentRouteContext {
     pub engine: crate::engine::types::SharedEngine,
     pub pool: PgPool,
-    pub attest_owner: OwnerAttestation,
-    pub owner_actor: Arc<OwnerActor>,
     pub vertex_fallback_cache: crate::llm::vertex_auth::TokenCache,
 }
 
@@ -75,10 +61,6 @@ pub trait CodingAgentDriver: Send + Sync {
         axum::Router::new()
     }
 
-    fn managed_install_spec(&self) -> Option<&'static crate::engine::managed_binary::InstallSpec> {
-        None
-    }
-
     fn upstream_install_spec(
         &self,
     ) -> Option<&'static crate::engine::managed_binary::UpstreamSpec> {
@@ -86,14 +68,6 @@ pub trait CodingAgentDriver: Send + Sync {
     }
 
     fn protocol_revision(&self) -> Option<u32> {
-        None
-    }
-
-    fn pinned_install_event(
-        &self,
-        _event: &crate::engine::managed_binary::InstallEvent,
-        _actor: Option<crate::engine::thread_events::MessageOrigin>,
-    ) -> Option<crate::engine::event_bus::SystemEvent> {
         None
     }
 
@@ -110,21 +84,22 @@ pub trait CodingAgentDriver: Send + Sync {
         pool: &PgPool,
         routes: &super::intelligence_ladder::ModelRoutes,
     ) -> bool {
-        if let Some(spec) = self.managed_install_spec() {
-            let Ok(path) =
-                crate::core::preferences::try_read_pref_optional(pool, self.binary_path_pref_key())
-                    .await
-            else {
-                return false;
-            };
-            let Ok(root) = spec.root() else { return false };
-            return spec
-                .resolve_installed(&root, path.as_deref())
-                .is_ok_and(|binary| binary.is_some())
-                && self.managed_install_usable(&root, routes).await;
+        let Ok(path) =
+            crate::core::preferences::try_read_pref_optional(pool, self.binary_path_pref_key())
+                .await
+        else {
+            return false;
+        };
+        if !self.is_binary_installed(path.as_deref()).await {
+            return false;
         }
-        let path = read_pref_optional(pool, self.binary_path_pref_key()).await;
-        self.is_binary_installed(path.as_deref()).await
+        match self.upstream_install_spec() {
+            Some(spec) => match spec.root() {
+                Ok(root) => self.managed_install_usable(&root, routes).await,
+                Err(_) => false,
+            },
+            None => true,
+        }
     }
 
     async fn is_binary_installed(&self, override_path: Option<&str>) -> bool {

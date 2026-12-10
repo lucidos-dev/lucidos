@@ -110,6 +110,22 @@ pub async fn resolve_answer(
     if request.lines.is_some() {
         return Ok(Resolution::Ignored);
     }
+    // INVARIANT: Sending diagnostics requires a direct tap on an exact once grant.
+    if request.action == Action::SendDiagnosticBundle
+        && matches!(choice, Some(PermissionChoice::Grant { .. }))
+        && (!matches!(picked_by, PickedBy::Tap)
+            || request.breadth.is_none()
+            || !matches!(
+                choice,
+                Some(PermissionChoice::Grant {
+                    lifetime: Lifetime::Once,
+                    holder: Holder::Thread { thread_id: holder },
+                    breadth: GrantBreadth::Asked,
+                }) if *holder == thread_id
+            ))
+    {
+        return Ok(Resolution::Ignored);
+    }
     match choice {
         Some(PermissionChoice::Grant {
             lifetime,

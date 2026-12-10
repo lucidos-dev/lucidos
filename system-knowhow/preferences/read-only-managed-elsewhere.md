@@ -95,9 +95,11 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
   failed call grants nothing, and a tap still works. It decides who may grant
   a permission, so only the user sets it.
 - `model_claude_code`, `reasoning_claude_code`, `model_codex`,
-  `reasoning_codex`, `model_pi`, and `reasoning_pi`: the *default implementer*
-  pairs. Claude Code ships with `claude-opus-5-5`, Codex with `gpt-6.2-sol`, and
-  Pi with `gemini-4-neon`, all at `medium`. Lucidos pins the pair at spawn when
+  `reasoning_codex`, `model_pi`, `reasoning_pi`, `model_copilot`, and
+  `reasoning_copilot`: the *default implementer*
+  pairs. Claude Code ships with `claude-opus-5-5`, Codex with `gpt-6.2-sol`,
+  Pi with `gemini-4-neon`, and Copilot with `fusion`, all at `medium`. Lucidos
+  pins the pair at spawn when
   nobody picks one. A model-only pick runs at that model's default effort.
   Only the owner sets these pairs, with the star in Settings → Coding Agents.
 - `intelligence_ladder_chat`: the owner's *intelligence ladder* for the
@@ -115,8 +117,8 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
   behind that permission. A
   workspace upgraded from the old per-model on switch starts with the models it
   had on. `lucidos intelligence-ladder --surface chat` prints the effective one.
-- `intelligence_ladder_claude_code`, `intelligence_ladder_codex`, and
-  `intelligence_ladder_pi`: the owner's
+- `intelligence_ladder_claude_code`, `intelligence_ladder_codex`,
+  `intelligence_ladder_pi`, and `intelligence_ladder_copilot`: the owner's
   *intelligence ladder* for each backend, as ordered `model=effort` rungs, least
   to most intelligent. Unset means the shipped ladder's rungs that are on. Set
   means exactly that list, minus pairs the backend no longer offers. Lucidos

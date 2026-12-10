@@ -7,7 +7,7 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::preference_catalog::PrefSpec;
-use crate::engine::managed_binary::InstallSpec;
+use crate::engine::managed_binary::UpstreamSpec;
 use crate::engine::types::{CcCommandsInfo, ChatImage};
 use crate::llm::coding_agent_models::CcMenuOption;
 use crate::llm::intelligence_rungs::{LadderSurface, SurfacePair};
@@ -72,7 +72,7 @@ impl CodingAgentDriver for PiDriver {
     }
 
     fn binary_name(&self) -> &str {
-        crate::install_pin::BINARY_NAME
+        managed::BINARY_NAME
     }
 
     fn capabilities(&self) -> AgentCapabilities {
@@ -116,16 +116,12 @@ impl CodingAgentDriver for PiDriver {
         crate::prefs::INTELLIGENCE_LADDER_PI.key()
     }
 
-    fn managed_install_spec(&self) -> Option<&'static InstallSpec> {
-        Some(managed::spec())
+    fn upstream_install_spec(&self) -> Option<&'static UpstreamSpec> {
+        Some(&managed::UPSTREAM)
     }
 
-    fn pinned_install_event(
-        &self,
-        event: &crate::engine::managed_binary::InstallEvent,
-        actor: Option<crate::engine::thread_events::MessageOrigin>,
-    ) -> Option<crate::engine::event_bus::SystemEvent> {
-        Some(managed::pinned_install_event(event, actor))
+    fn protocol_revision(&self) -> Option<u32> {
+        Some(managed::PROTOCOL_REVISION)
     }
 
     async fn managed_install_usable(&self, root: &Path, routes: &ModelRoutes) -> bool {
@@ -133,8 +129,7 @@ impl CodingAgentDriver for PiDriver {
     }
 
     fn extra_routes(&self, context: AgentRouteContext) -> Router {
-        crate::pi_model_route::router(context.clone(), self.keys.clone())
-            .merge(crate::pi_install::router(context))
+        crate::pi_model_route::router(context, self.keys.clone())
     }
 
     fn mutating_gate_exempt_routes(&self) -> &'static [&'static str] {
@@ -148,7 +143,6 @@ impl CodingAgentDriver for PiDriver {
     ) -> Result<RunningAgent, Box<dyn std::error::Error + Send + Sync>> {
         let context = self.context()?;
         PiRuntime::new(
-            context.event_bus.clone(),
             self.keys.clone(),
             context.model_registry.clone(),
             context.llm.clone(),
@@ -158,7 +152,11 @@ impl CodingAgentDriver for PiDriver {
     }
 
     async fn detect_binary(&self, override_path: Option<&str>) -> AgentBinaryStatus {
-        detect_binary(override_path)
+        managed::UPSTREAM.detect_binary(
+            override_path,
+            self.display_name(),
+            self.binary_path_pref_key(),
+        )
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {
@@ -259,40 +257,5 @@ impl CodingAgentDriver for PiDriver {
             deadline,
         )
         .await
-    }
-}
-
-fn detect_binary(override_path: Option<&str>) -> AgentBinaryStatus {
-    let spec = managed::spec();
-    let source = if override_path.is_some() {
-        "override"
-    } else {
-        "managed"
-    };
-    match spec
-        .root()
-        .and_then(|root| spec.resolve(&root, override_path))
-    {
-        Ok(Some(binary)) => AgentBinaryStatus {
-            valid: true,
-            path: Some(binary.path.display().to_string()),
-            source,
-            version: binary.version,
-            error: None,
-        },
-        Ok(None) => AgentBinaryStatus {
-            valid: false,
-            path: None,
-            source,
-            version: None,
-            error: None,
-        },
-        Err(error) => AgentBinaryStatus {
-            valid: false,
-            path: override_path.map(str::to_owned),
-            source,
-            version: None,
-            error: Some(spec.error_message(&error)),
-        },
     }
 }

@@ -113,5 +113,19 @@ pub fn chat_tail_tools(caps: &ToolCapabilities) -> Vec<ToolDefinition> {
     offered(CHAT_TAIL, caps)
 }
 
+pub fn is_built_in_tool_name(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            let caps = ToolCapabilities::default();
+            FAMILIES
+                .iter()
+                .chain(CHAT_TAIL)
+                .flat_map(|(_, build)| build.render(&caps))
+                .map(|tool| tool.name)
+                .collect()
+        });
+    NAMES.contains(name)
+}
+
 #[cfg(test)]
 mod tests;

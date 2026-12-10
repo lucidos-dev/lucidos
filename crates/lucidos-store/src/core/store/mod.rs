@@ -26,8 +26,9 @@ pub use threads::{
     ComposeReport, ComposeReportRow, ComposeRestoration, DraftSummary, EventWaitSummary,
     FilterFacet, FilterFacets, LegacyInitiator, MessageMatch, StatusFilter, ThreadAggregate,
     ThreadSearchResult, ThreadSummary, ThreadSummaryFilters, COMPOSE_REPORT_COLS,
-    FALLBACK_TITLE_MAX_CHARS, HAS_DRAFT_SQL, MAX_COMPOSE_IMAGES, MAX_COMPOSE_SELECTION_BYTES,
-    MAX_COMPOSE_TEXT_BYTES, PREVIEW_CHARS, UNTITLED_THREAD,
+    EXACT_TITLE_BOOST, FALLBACK_TITLE_MAX_CHARS, HAS_DRAFT_SQL, MAX_COMPOSE_IMAGES,
+    MAX_COMPOSE_SELECTION_BYTES, MAX_COMPOSE_TEXT_BYTES, PREVIEW_CHARS, RECENCY_DECAY_DAYS,
+    RECENCY_FLOOR, TEXT_MATCH_DAMPEN_THRESHOLD, UNTITLED_THREAD,
 };
 pub use types::*;
 use uuid::Uuid;

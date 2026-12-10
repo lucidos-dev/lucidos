@@ -130,30 +130,57 @@ pub(super) async fn serve_file(
     }
 }
 
-pub(super) use crate::api_shared::{is_active_document, DOCUMENT_SANDBOX_CSP};
+pub(super) use crate::api_shared::{
+    is_active_document, APP_DOCUMENT_SANDBOX_CSP, DOCUMENT_SANDBOX_CSP,
+};
 
 /// INVARIANT: Sandbox a workspace file response when it is an active document.
 ///
-/// Every mount that serves `data/` files inline passes its response through
-/// here: `/data/*`, `GET /api/v1/data/*path` and `/app/:id/artifacts/*path`.
-/// Anything else keeps its exact headers.
+/// Inline workspace files and app documents pass through here. Non-document
+/// responses retain their headers.
 ///
 /// `path_type` is the type the file's name implies, read only when the response
 /// carries none. A `304` from `ServeDir` has no `Content-Type`, and a browser
 /// merges a `304`'s headers into the copy it cached. Without the fallback, a
 /// page cached before the sandbox existed would keep running unsandboxed.
 pub(super) fn sandbox_documents(mut response: Response, path_type: &str) -> Response {
-    let active = is_active_document(
+    if is_active_response(&response, path_type) {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(DOCUMENT_SANDBOX_CSP),
+        );
+    }
+    response
+}
+
+fn is_active_response(response: &Response, path_type: &str) -> bool {
+    is_active_document(
         response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or(path_type),
-    );
-    if active {
-        response.headers_mut().insert(
+    )
+}
+
+/// INVARIANT: Sandbox direct app HTML/SVG/XML responses (ADR 0883).
+///
+/// Covers `serve_app_ui` and active files under `serve_app_file` on both `200`
+/// and `304`, so no app document ever runs with the workspace shell's origin.
+pub(super) fn sandbox_app_document(mut response: Response, path_type: &str) -> Response {
+    if is_active_response(&response, path_type) {
+        let headers = response.headers_mut();
+        headers.insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(DOCUMENT_SANDBOX_CSP),
+            HeaderValue::from_static(APP_DOCUMENT_SANDBOX_CSP),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
         );
     }
     response

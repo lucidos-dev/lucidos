@@ -82,7 +82,7 @@ pub(super) fn exec_tools() -> Vec<ToolDefinition> {
             description: format!(
                 "Run system commands (curl, wget, git, jq, system tools). NOT for creating or editing files in data/: use run_python, and git add plus git commit to commit what bash changed. \
                 Stdout and stderr come back truncated to 100KB. Timeout {DEFAULT_TIMEOUT_SECS}s by default, {MAX_TIMEOUT_SECS}s max: bump `timeout_secs` to the max for a build, a full-repo grep, or anything over 30s, or the default kills it mid-stream. \
-                The repeated-call guard buckets consecutive calls by the FIRST WHITESPACE TOKEN of `command`, so `sleep 60 && check` buckets under `sleep`. To WAIT on a background task use `bash_output(task_id, wait_secs=N)`. \
+                To WAIT on a background task use `bash_output(task_id, wait_secs=N)` instead of a `sleep` command. \
                 Never detach with `&` or `nohup`: the chain backgrounds as one subshell still holding this call's pipes, so you get a detached-process note and nothing after it. Use run_bash_background. \
                 Same env-var injection as run_python."
             ),
@@ -134,7 +134,7 @@ pub(super) fn exec_tools() -> Vec<ToolDefinition> {
                 "Drain stdout and stderr from a background task, returning only what was emitted since the previous call, so call repeatedly to follow a stream. It finishes with the final tail and finished=true, even if your drain lands at the moment it completes. \
                 STOP polling once you see finished=true. Nothing new can arrive, and a repeat eventually replays the FULL final output, wasting context. \
                 SUCCESS TEST: exit_code == 0, nothing weaker; a null exit_code is NEVER success. Read and quote `status`, which renders exit code, signal and watchdog kill as one phrase. \
-                Pass `wait_secs: N` (1 to {max}) to BLOCK server-side for the FULL N seconds unless the task finishes first, INSTEAD OF a `time.sleep(N)` poll in a fresh run_python, which spends two calls per wait and trips the repeated-call guard. New output does not end the wait early; a user message does. Default 0 is a non-blocking drain. \
+                Pass `wait_secs: N` (1 to {max}) to BLOCK server-side for up to N seconds unless the task finishes first. Prefer this over a `time.sleep(N)` poll in run_python, which wastes two calls per wait. New output does not end the wait early; a user message does. Default 0 is a non-blocking drain. \
                 load_knowhow('system-knowhow/running-python') for the status table, what pipefail and SIGPIPE do to exit_code, and how an oversized window is truncated.",
                 max = BASH_OUTPUT_MAX_WAIT_SECS
             ),

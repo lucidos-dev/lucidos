@@ -1,7 +1,6 @@
 import { AGENT_CATALOG } from '@lucidos/agent-catalog';
 import { codingAgentUpdatesRevision, handleCodingAgentInstallEvent } from '../codingAgentUpdates';
-import { PREF_CODING_AGENT_PI_PATH } from '@lucidos/preference-catalog';
-import { piInstallProgress, piInstallRevision } from '../piInstall';
+import { diagnosticFaultVersion } from '../diagnostics';
 import { submitInteractiveRequest } from '../interactiveDeliveryService';
 
 import { flushUndeliveredComposeDrafts } from './compose';
@@ -459,28 +458,6 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       codingAgentUpdatesRevision.value++;
       break;
 
-    case 'PiInstallStarted':
-      piInstallProgress.value = { downloaded: 0, total: null, updating: data.updating === true };
-      break;
-
-    case 'PiDownloadProgressed':
-      if (typeof data.downloaded_bytes === 'number') {
-        piInstallProgress.value = {
-          updating: piInstallProgress.peek()?.updating,
-          downloaded: data.downloaded_bytes,
-          total: typeof data.total_bytes === 'number' ? data.total_bytes : null,
-        };
-      }
-      break;
-
-    case 'PiInstalled':
-    case 'PiInstallFailed':
-    case 'PiRemoved':
-      piInstallProgress.value = null;
-      piInstallRevision.value++;
-      codingAgentUpdatesRevision.value++;
-      break;
-
     case 'NotificationCreated':
       if (typeof data.id === 'string') noteArrivalWhilePresent(data.id);
       handleNotificationSSE();
@@ -523,7 +500,6 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
 
     case 'PreferencesChanged':
       promptFootprintVersion.value++;
-      if (data.key === PREF_CODING_AGENT_PI_PATH.key) piInstallRevision.value++;
       if (AGENT_CATALOG.some((agent) => agent.prefs.binaryPath === data.key)) {
         codingAgentUpdatesRevision.value++;
       }
@@ -812,6 +788,11 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       recommendedCleanupProgress.value = null;
       showToast(`Cleanup failed: ${String(data.error ?? 'Unknown error')}`, 'error');
       diskUsageVersion.value++;
+      break;
+
+    case 'InternalFaultRecorded':
+    case 'DiagnosticBundleSent':
+      diagnosticFaultVersion.value++;
       break;
 
     case 'ModelNotServedObserved':

@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import {
-  apiRequest, assertHealthy, composerControl, navigateToApp, newThread,
+  apiRequest, assertHealthy, composerControl, disableMobileDynamicBars, navigateToApp, newThread,
   pickComposeDestination, ensureSlashCommandsReported,
 } from './helpers';
 import { clearAllThreads } from './db-helpers';
@@ -16,6 +16,7 @@ test.describe('the composer command menu on a short phone viewport', () => {
       data: { value: 'claude-code' },
     });
     expect(prefReset.ok()).toBeTruthy();
+    await disableMobileDynamicBars(page);
   });
 
   test('paints its head over the header', async ({ page }) => {

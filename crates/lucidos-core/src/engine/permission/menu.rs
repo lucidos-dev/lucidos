@@ -44,6 +44,7 @@ pub fn menu(action: Action) -> Option<Menu> {
         | Action::GrantDeviceSession
         | Action::RestoreSnapshot
         | Action::TransferHostLogs
+        | Action::SendDiagnosticBundle
         | Action::ControlGateway
         | Action::ArmEventHook
         | Action::DisarmEventHook
@@ -189,6 +190,7 @@ mod tests {
             Action::UseMcpTool,
             Action::RunConfinementTests,
             Action::TransferHostLogs,
+            Action::SendDiagnosticBundle,
             Action::ControlGateway,
             Action::ArmEventHook,
             Action::DisarmEventHook,
@@ -239,6 +241,7 @@ mod tests {
                 | Action::UseMcpTool
                 | Action::RunConfinementTests
                 | Action::TransferHostLogs
+                | Action::SendDiagnosticBundle
                 | Action::ControlGateway
                 | Action::ArmEventHook
                 | Action::DisarmEventHook
@@ -308,6 +311,7 @@ mod tests {
                 | Action::GrantDeviceSession
                 | Action::RestoreSnapshot
                 | Action::TransferHostLogs
+                | Action::SendDiagnosticBundle
                 | Action::ControlGateway
                 | Action::ArmEventHook
                 | Action::DisarmEventHook
@@ -363,10 +367,11 @@ mod tests {
     }
 
     #[test]
-    fn gateway_control_is_once_only_and_cannot_be_proposed_generically() {
-        let action = Action::ControlGateway;
-        assert_eq!(labels(action), vec![ALLOW_ONCE_LABEL, DONT_ALLOW_LABEL]);
-        assert!(!action.proposable());
-        assert!(action.needs_own_tap());
+    fn gateway_control_and_diagnostic_send_need_an_explicit_once_only_tap() {
+        for action in [Action::ControlGateway, Action::SendDiagnosticBundle] {
+            assert_eq!(labels(action), vec![ALLOW_ONCE_LABEL, DONT_ALLOW_LABEL]);
+            assert!(!action.proposable());
+            assert!(action.needs_own_tap());
+        }
     }
 }

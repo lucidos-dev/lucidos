@@ -4,6 +4,7 @@ pub(crate) fn key(handle: &str) -> &'static str {
         include_str!("../../lucidos-agent-claude-code/src/prefs.rs"),
         include_str!("../../lucidos-agent-codex/src/prefs.rs"),
         include_str!("../../lucidos-agent-pi/src/prefs.rs"),
+        include_str!("../../lucidos-agent-copilot/src/prefs.rs"),
     ];
     let declaration = format!("pub const {handle}: Pref<");
     let rest = sources

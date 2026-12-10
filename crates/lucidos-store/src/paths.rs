@@ -10,6 +10,9 @@ pub use lucidos_home::WORKTREES_SUBPATH;
 /// Where a thread's pi sessions and scratch files live, inside the workspace.
 pub const PI_SESSIONS_SUBPATH: &str = ".lucidos/pi-sessions";
 
+/// Where a thread's Copilot sessions and scratch files live, inside the workspace.
+pub const COPILOT_SESSIONS_SUBPATH: &str = ".lucidos/copilot-sessions";
+
 /// INVARIANT: Does `path` lie inside a coding-agent worktree — one of the
 /// `<workspace>/.lucidos/worktrees/<thread>/` copies the engine creates per
 /// coding-agent thread?

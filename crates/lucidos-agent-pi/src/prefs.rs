@@ -13,7 +13,7 @@ pub const CODING_AGENT_PI_PATH: Pref<Optional> = Pref::optional(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Text,
     default: PrefDefault::Unset("managed pi"),
-    description: "Absolute path to your own `pi` executable. Leave unset to use the pinned managed pi installed in Settings. A set path that is invalid fails the spawn naming this setting and never falls back. An override is unmanaged and is never replaced by Lucidos.",
+    description: "Absolute path to your own `pi` executable. Leave unset to use the managed copy from Settings or the executable on PATH. A set path that is invalid fails the spawn naming this setting and never falls back. An override is unmanaged and is never replaced by Lucidos.",
     side_effect: PrefSideEffect::None,
 });
 

@@ -39,6 +39,7 @@ function makeStatus(overrides: Partial<CodingAgentUpdateStatus>): CodingAgentUpd
     source_host: 'storage.googleapis.com',
     update_pending: true,
     skipped: false,
+    provider_missing: false,
     last_error: null,
     check_error: null,
     ...overrides,
@@ -61,6 +62,21 @@ describe('codingAgentUpdates progress state', () => {
     clearRecentlyInstalled();
     updateAgentProgress('claude-code', null);
     updateAgentProgress('codex', null);
+  });
+
+  it.each(['pi', 'copilot'] as const)('tracks the shared update events for %s', (agent) => {
+    const row = makeStatus({ agent, provider_missing: true });
+    codingAgentUpdates.value = { status: 'loaded', data: [row] };
+    handleCodingAgentInstallEvent('CodingAgentInstallStarted', { agent, updating: true });
+    handleCodingAgentInstallEvent('CodingAgentDownloadProgressed', {
+      agent, downloaded_bytes: 50, total_bytes: 100,
+    });
+    expect(agentProgressView(row)).toEqual({ label: 'Updating', percent: 50, indeterminate: false });
+    handleCodingAgentInstallEvent('CodingAgentInstalled', { agent, version: row.latest_version });
+    expect(codingAgentUpdates.value).toEqual({
+      status: 'loaded', data: [{ ...row, installed_version: row.latest_version, update_pending: false }],
+    });
+    expect(agentInstalling({ ...row, update_pending: false })).toBe(false);
   });
 
   it('formats connecting, determinate percent, verifying, and unknown-total phases', () => {

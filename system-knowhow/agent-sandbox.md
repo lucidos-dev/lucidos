@@ -76,10 +76,10 @@ The shared policy is defined in `crates/lucidos-store/src/core/agent_sandbox.rs`
 | Paths listed in Settings → Permissions → Private paths | hidden for newly started processes |
 | Each gateway's data dir | hidden; only the active, verified legacy workspace can reopen inside it |
 | `~/.lucidos/workspaces/` | outside private gateway data; normal workspace access rules apply |
-| `~/.lucidos/claude-code/`, `~/.lucidos/codex/`, `~/.lucidos/pi/` | read-only: agents can read and execute the managed binaries |
-| `~/.lucidos/pi/profiles/` | hidden, except a Pi session's own profile, which it can read but not write |
+| `~/.lucidos/claude-code/`, `~/.lucidos/codex/`, `~/.lucidos/pi/`, `~/.lucidos/copilot/` | read-only: agents can read and execute the managed binaries |
+| `~/.lucidos/pi/profiles/`, `~/.lucidos/copilot/profiles/` | hidden, except a session's own profile, which it can read but not write |
 | A workspace's `.lucidos/` | read-only |
-| A workspace's `.lucidos/worktrees`, `pi-sessions`, `runtime`, `tmp`, `exhaust` and `staging` | writable |
+| A workspace's `.lucidos/worktrees`, `pi-sessions`, `copilot-sessions`, `runtime`, `tmp`, `exhaust` and `staging` | writable |
 | A workspace's `.lucidos/frontend-preview` | read-only for agents; writable only for the frontend preview process |
 
 The legacy exception applies to subprocesses and in-process file tools. In-process

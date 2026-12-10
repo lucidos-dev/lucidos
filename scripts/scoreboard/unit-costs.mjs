@@ -1,7 +1,9 @@
 import { deriveChanges, dropReemits, mergeEvidence, unionLength, USER_WAITS } from './stage-rules.mjs';
 import { LUCIDOS_STAGE_MAP } from './lucidos-stage-map.mjs';
+import { frontendRefreshBreakdown } from './frontend-refresh.mjs';
+import { countBy, summarize, TOO_FEW_BELOW } from './statistics.mjs';
 
-export const TOO_FEW_BELOW = 5;
+export { summarize, TOO_FEW_BELOW };
 export const ENGINE_BUILD_LABEL = 'engine build';
 export const FRESH_ENGINE_BUILD_LABEL = `fresh ${ENGINE_BUILD_LABEL}`;
 const ENGINE_BUILD_LEASE_LABEL = new RegExp(`^${ENGINE_BUILD_LABEL} \\([\\w-]+\\)$`);
@@ -28,20 +30,6 @@ const NOT_FAILED_EXITS = new Set([0, 72, 75]);
 
 function landsCode(row) {
   return row.change.landedAt != null && row.change.content !== 'plan-only';
-}
-
-export function summarize(values) {
-  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
-  const n = sorted.length;
-  if (n < TOO_FEW_BELOW) return { n, tooFew: true };
-  return { n, p50: percentile(sorted, 0.5), p90: percentile(sorted, 0.9) };
-}
-
-function percentile(sorted, q) {
-  const rank = q * (sorted.length - 1);
-  const lo = Math.floor(rank);
-  const hi = Math.ceil(rank);
-  return sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo);
 }
 
 export function buildScoreboard(events, { observedAt, days, crates = null }) {
@@ -76,6 +64,7 @@ export function buildScoreboard(events, { observedAt, days, crates = null }) {
         changes: engineChangeBreakdown(inWindow, distinct, { now }),
       },
       frontend_refresh: summarize(rows.filter((r) => r.scope === 'frontend' && r.change.liveAt != null).map((r) => r.change.liveAt - r.change.landedAt)),
+      frontend_refresh_breakdown: frontendRefreshBreakdown(landedCode, changes, distinct),
     },
     rework: {
       reverted: distinct.filter((e) => e.type === 'ChangeReverted' && after(e)).length,
@@ -734,12 +723,6 @@ export function suiteTimings(events, { observedAt, days, cargoSuites, slotLabels
         .map((suite) => [suite, { run_s: summarize(perSuite[suite].runs), wait_s: summarize(perSuite[suite].waits), failed: perSuite[suite].failed }]),
     ),
   };
-}
-
-function countBy(values) {
-  const counts = {};
-  for (const v of values) counts[v] = (counts[v] || 0) + 1;
-  return counts;
 }
 
 function lastEvent(events, type) {

@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use crate::core::store::{
+    EXACT_TITLE_BOOST, RECENCY_DECAY_DAYS, RECENCY_FLOOR, TEXT_MATCH_DAMPEN_THRESHOLD,
+};
 use crate::engine::title_match::{title_match, TitleMatch};
 use crate::engine::LucidosEngine;
 use crate::memory::{
@@ -13,8 +16,6 @@ use crate::memory::{
 /// keeping pure-semantic noise from outranking legitimate keyword hits.
 const SEMANTIC_WEIGHT: f64 = 0.5;
 
-pub(super) const TEXT_MATCH_DAMPEN_THRESHOLD: i64 = 100;
-
 /// INVARIANT: Upper bound on how many memory events the semantic search returns before
 /// thread-level aggregation. Multilingual-e5 has a ~0.85 cosine noise floor
 /// so a top-N of 20 fills with full-concept matches and crowds out partial
@@ -26,8 +27,9 @@ const SEMANTIC_CANDIDATE_LIMIT: usize = 200;
 pub fn recency_boost(score: f64, last_activity: Option<chrono::DateTime<chrono::Utc>>) -> f64 {
     match last_activity {
         Some(ts) => {
-            let age_days = (chrono::Utc::now() - ts).num_seconds() as f64 / 86400.0;
-            score * (0.5 + 0.5 * (-age_days / 14.0).exp())
+            let age_days = ((chrono::Utc::now() - ts).num_seconds() as f64 / 86400.0).max(0.0);
+            let span = 1.0 - RECENCY_FLOOR;
+            score * (RECENCY_FLOOR + span * (-age_days / RECENCY_DECAY_DAYS).exp())
         }
         None => score,
     }
@@ -40,8 +42,33 @@ pub(super) fn text_hit_score(score: f64, message_count: i64, title: TitleMatch) 
     }
 }
 
+/// INVARIANT: Declared weakest first. `Exact` and `WordStart` share the top tier
+/// so recency lifts a fresh word-start title over a stale exact title. Mid-word
+/// `Phrase` hits (e.g. "search" in "Research") and body hits stay in lower tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TitleTier {
+    None,
+    Phrase,
+    WordAligned,
+}
+
+pub(super) fn title_tier(title: TitleMatch) -> TitleTier {
+    match title {
+        TitleMatch::None => TitleTier::None,
+        TitleMatch::Phrase => TitleTier::Phrase,
+        TitleMatch::WordStart | TitleMatch::Exact => TitleTier::WordAligned,
+    }
+}
+
+pub(super) fn title_boost(score: f64, title: TitleMatch) -> f64 {
+    match title {
+        TitleMatch::Exact => score * EXACT_TITLE_BOOST,
+        TitleMatch::None | TitleMatch::Phrase | TitleMatch::WordStart => score,
+    }
+}
+
 pub(super) struct RankKey {
-    pub(super) title: TitleMatch,
+    pub(super) title: TitleTier,
     /// INVARIANT: The text arm found it. Recency must never lift a meaning-only hit over
     /// a real word match, the promise `SEMANTIC_WEIGHT` exists to keep.
     pub(super) text_hit: bool,
@@ -172,9 +199,10 @@ pub async fn combined_thread_search(
         .into_iter()
         .enumerate()
         .map(|(idx, mut r)| {
-            r.score = recency_boost(r.score, Some(r.info.last_activity));
+            let title = title_match(&r.info.title, q);
+            r.score = recency_boost(title_boost(r.score, title), Some(r.info.last_activity));
             let key = RankKey {
-                title: title_match(&r.info.title, q),
+                title: title_tier(title),
                 text_hit: idx < text_hit_count,
                 score: r.score,
                 last_activity: r.info.last_activity,

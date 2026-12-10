@@ -31,8 +31,9 @@ pub use agent_driver::StubAgentDriver;
 pub use agent_registry::AgentRegistry;
 pub use agent_runtime::{
     AccountPin, AgentBinaryStatus, AgentEvent, AgentExitFacts, AgentInput, AgentPermissionRequest,
-    AgentRuntime, CodingAgent, ControlRequest, InputWithdrawal, RunningAgent, SessionContextBlock,
-    SessionCopyAsk, SessionCopyReply, SpawnArgs, WithdrawRequest, CC_MCP_ASK_USER_QUESTION_TOOL,
+    AgentQuestionOption, AgentQuestionReply, AgentQuestionRequest, AgentRuntime, CodingAgent,
+    ControlRequest, InputWithdrawal, RunningAgent, SessionContextBlock, SessionCopyAsk,
+    SessionCopyReply, SpawnArgs, WithdrawRequest, CC_MCP_ASK_USER_QUESTION_TOOL,
     CC_NATIVE_ASK_USER_QUESTION_TOOL, CC_PERMISSION_PROMPT_TOOL, MCP_ASK_USER_QUESTION_TOOL,
     UNREQUESTED_INTERRUPT_ERROR, USER_ANSWER_WAIT_SECS,
 };
@@ -64,12 +65,16 @@ pub fn is_user_question_tool(name: &str) -> bool {
 }
 
 pub const AGENT_ASK_USER_QUESTION_TOOL: &str = "ask_user_question";
+pub const COPILOT_ASK_USER_TOOL: &str = "ask_user";
+/// Sentinel answer returned to coding agents when the user dismisses a question card.
+pub const USER_QUESTION_CANCELED_ANSWER: &str = "(canceled)";
 
-pub const USER_QUESTION_TOOLS: [&str; 4] = [
+pub const USER_QUESTION_TOOLS: [&str; 5] = [
     CC_NATIVE_ASK_USER_QUESTION_TOOL,
     CC_MCP_ASK_USER_QUESTION_TOOL,
     MCP_ASK_USER_QUESTION_TOOL,
     AGENT_ASK_USER_QUESTION_TOOL,
+    COPILOT_ASK_USER_TOOL,
 ];
 
 /// INVARIANT: Whether the engine is running inside a packaged build (the macOS `.app` /

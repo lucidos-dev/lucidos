@@ -434,6 +434,7 @@ fn usage() -> ApiUsage {
         cache_creation_30m_tokens: None,
         cache_creation_12h_tokens: None,
         cache_creation_requested_ttl: None,
+        reported_cost_micro_usd: None,
     }
 }
 

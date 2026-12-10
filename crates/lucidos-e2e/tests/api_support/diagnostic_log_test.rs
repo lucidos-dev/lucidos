@@ -2,6 +2,24 @@ use crate::support::{base_url, http_client};
 
 const AGENT_ONLY: &str = "diagnostic_log_agent_only";
 
+#[test]
+fn diagnostic_bundle_cli_send_stops_at_the_rollout_hold() {
+    let out = crate::lucidos_cli_test::lucidos_cmd()
+        .args(["diagnostic-bundle", "send", "--to", "maintainer"])
+        .output()
+        .expect("lucidos diagnostic-bundle send runs");
+    assert!(!out.status.success());
+    let refusal = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        refusal.contains("Diagnostic export is not yet available"),
+        "{refusal}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "no approval request must be returned"
+    );
+}
+
 #[tokio::test]
 async fn the_diagnostic_log_refuses_a_caller_without_an_origin_token() {
     let url = format!("{}/api/v1/engine/diagnostic-log", base_url());

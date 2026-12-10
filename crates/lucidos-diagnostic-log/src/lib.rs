@@ -1,10 +1,12 @@
 extern crate self as lucidos_diagnostic_log;
 
 pub mod bundle;
+pub mod diagnostic_drop;
 pub mod fault;
 pub mod query;
 pub mod redaction;
 pub mod sanitize;
+pub mod sent;
 pub mod snapshot;
 pub mod stderr;
 mod values;
@@ -37,12 +39,19 @@ pub enum Fragment {
     Literal { text: String },
     Shareable { text: String },
     Private { text: String, chars: usize },
+    PrivateToolName { text: String },
 }
 
 impl Fragment {
     pub fn literal(text: &'static str) -> Self {
         Self::Literal {
             text: sanitize::for_write(text, false),
+        }
+    }
+
+    pub fn private_tool_name(name: &str) -> Self {
+        Self::PrivateToolName {
+            text: sanitize::for_write(name, false),
         }
     }
 
@@ -99,7 +108,8 @@ impl Line {
                     let text = match &fragment {
                         Fragment::Literal { text }
                         | Fragment::Shareable { text }
-                        | Fragment::Private { text, .. } => text,
+                        | Fragment::Private { text, .. }
+                        | Fragment::PrivateToolName { text } => text,
                     };
                     let cost = text.len().saturating_add(64);
                     if cost > remaining {
@@ -133,9 +143,15 @@ impl Line {
                         {
                             format!("<text {chars} chars>")
                         }
+                        Fragment::PrivateToolName { .. }
+                            if destination == Destination::Maintainer =>
+                        {
+                            "<tool>".into()
+                        }
                         Fragment::Literal { text }
                         | Fragment::Shareable { text }
-                        | Fragment::Private { text, .. } => text.clone(),
+                        | Fragment::Private { text, .. }
+                        | Fragment::PrivateToolName { text } => text.clone(),
                     })
                     .collect::<String>(),
             ),

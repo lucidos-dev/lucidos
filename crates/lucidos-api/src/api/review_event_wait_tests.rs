@@ -202,6 +202,7 @@ pub async fn review_spawn_resolves_external_repo_commits_and_reports_roster(
         "tier": "deep",
     });
     let resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -226,17 +227,22 @@ pub async fn review_spawn_resolves_external_repo_commits_and_reports_roster(
         parsed.repo_id.as_deref(),
         Some(repo.id.to_string().as_str())
     );
+    // Permanently disabled review families (Codex) are omitted from the default
+    // roster instead of being called or reported as unavailable on every run.
     assert_eq!(
         parsed.spawned.len() + parsed.unavailable.len(),
-        CodingAgent::ALL.len()
+        CodingAgent::ALL.len() - 1
     );
-    assert_eq!(
-        parsed
-            .unavailable
+    assert!(
+        !parsed
+            .spawned
             .iter()
-            .find(|reviewer| reviewer.coding_agent == CodingAgent::Codex)
-            .map(|reviewer| reviewer.reason.as_str()),
-        Some(crate::runtime::review_roster::CODEX_REVIEW_UNAVAILABLE)
+            .any(|reviewer| reviewer.coding_agent == CodingAgent::Codex)
+            && !parsed
+                .unavailable
+                .iter()
+                .any(|reviewer| reviewer.coding_agent == CodingAgent::Codex),
+        "default review roster must omit disabled Codex family"
     );
     for item in &parsed.spawned {
         assert!(
@@ -245,6 +251,40 @@ pub async fn review_spawn_resolves_external_repo_commits_and_reports_roster(
             item.title
         );
     }
+
+    // Explicitly requesting Codex still reports it unavailable with guidance
+    // to use an OpenAI model with Pi instead.
+    let explicit_body = serde_json::json!({
+        "parent_thread_id": parent_id.to_string(),
+        "base": base,
+        "head": head,
+        "families": ["codex"],
+    });
+    let explicit_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/review/spawn")
+                .header("content-type", "application/json")
+                .body(Body::from(explicit_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_resp.status(), StatusCode::OK);
+    let explicit_bytes = axum::body::to_bytes(explicit_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let explicit_parsed: ReviewSpawnResponse = serde_json::from_slice(&explicit_bytes).unwrap();
+    assert!(explicit_parsed.spawned.is_empty());
+    assert_eq!(
+        explicit_parsed
+            .unavailable
+            .iter()
+            .find(|reviewer| reviewer.coding_agent == CodingAgent::Codex)
+            .map(|reviewer| reviewer.reason.as_str()),
+        Some(crate::runtime::review_roster::CODEX_REVIEW_UNAVAILABLE)
+    );
 }
 
 pub async fn review_spawn_enforces_tier_floor_upward_override_and_clean_delta_skip(

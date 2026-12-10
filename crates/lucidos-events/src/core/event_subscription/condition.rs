@@ -859,9 +859,11 @@ mod tests {
                 {"$or": [{"workflow_run.conclusion": "timed_out"}]},
             ],
         });
+        let mut paths = field_paths(&cond);
+        paths.sort_unstable();
         assert_eq!(
-            field_paths(&cond),
-            ["workflow_run.conclusion", "action"],
+            paths,
+            ["action", "workflow_run.conclusion"],
             "deduped, and no $or"
         );
     }

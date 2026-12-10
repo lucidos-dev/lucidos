@@ -4,9 +4,9 @@ use crate::support::{
 };
 use axum::{http::StatusCode, routing::get, Router};
 use lucidos_engine::engine::managed_binary::{ArtifactFormat, BinaryLayout};
-#[path = "../../../lucidos-agent-pi/src/install_pin.rs"]
-mod pin;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
 use std::{fs, io, path::PathBuf, process::Command, time::Duration};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 
@@ -17,13 +17,14 @@ fn endpoint(action: &str) -> String {
 }
 
 async fn fetch_status() -> reqwest::Result<Value> {
-    http_client()
-        .get(endpoint("status"))
+    let rows: Vec<Value> = http_client()
+        .get(format!("{}/api/v1/coding-agents/updates", base_url()))
         .send()
         .await?
         .error_for_status()?
         .json()
-        .await
+        .await?;
+    Ok(rows.into_iter().find(|row| row["agent"] == "pi").unwrap())
 }
 
 async fn status() -> Value {
@@ -51,20 +52,34 @@ impl Fixture {
         fixture
     }
 
-    async fn stub(&mut self, status: StatusCode, body: &'static str) {
+    async fn stub(&mut self, status: StatusCode, body: &'static str, size_bytes: usize) {
+        self.serve(status, body.as_bytes().to_vec(), "0".repeat(64), size_bytes)
+            .await;
+    }
+
+    async fn serve(
+        &mut self,
+        status: StatusCode,
+        body: Vec<u8>,
+        sha256: String,
+        size_bytes: usize,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let archive = pin::for_target().unwrap().file_name;
-        let app = Router::new().route(
-            &format!("/{archive}"),
-            get(move || async move { (status, body) }),
-        );
+        let body = bytes::Bytes::from(body);
+        let app = Router::new().route("/fixture", get(move || async move { (status, body) }));
         self.server = Some(tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         }));
         fs::write(
             self.root.join("fixture-source"),
-            format!("http://{address}"),
+            json!({
+                "url": format!("http://{address}/fixture"),
+                "version": "1.2.3",
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+            })
+            .to_string(),
         )
         .unwrap();
     }
@@ -72,8 +87,8 @@ impl Fixture {
     fn assert_no_install(&self) {
         assert!((BinaryLayout {
             format: ArtifactFormat::PackageTree,
-            archive_root: pin::BINARY_NAME,
-            executable: pin::BINARY_NAME
+            archive_root: "pi",
+            executable: "pi"
         })
         .installed(&self.root)
         .unwrap()
@@ -93,19 +108,14 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
-async fn pi_settings_reports_the_pin_when_not_installed() {
+async fn pi_settings_reports_disk_status_when_not_installed() {
     let _lock = PI_SETTINGS.lock().await;
     let _fixture = Fixture::new(true);
     let status = status().await;
     assert_eq!(status["state"], "not-installed", "{status}");
-    assert_eq!(status["pinned_version"], pin::VERSION);
-    assert_eq!(
-        status["archive_size_bytes"],
-        pin::for_target().unwrap().size_bytes
-    );
-    let source = reqwest::Url::parse(&pin::download_base_url()).unwrap();
-    assert_eq!(status["source_host"], source.host_str().unwrap());
-    assert_eq!(status["unmanaged"], false);
+    assert_eq!(status["source"], "not-found");
+    assert_eq!(status["provider_missing"], false);
+    assert_eq!(status["source_host"], "api.github.com");
 }
 
 #[tokio::test]
@@ -113,7 +123,8 @@ async fn pi_settings_reports_missing_provider() {
     let _lock = PI_SETTINGS.lock().await;
     let _fixture = Fixture::new(false);
     let status = status().await;
-    assert_eq!(status["state"], "provider-missing", "{status}");
+    assert_eq!(status["state"], "not-installed", "{status}");
+    assert_eq!(status["provider_missing"], true);
 }
 
 async fn require_fixture_ready() {
@@ -143,7 +154,7 @@ async fn rejected_install(client: &reqwest::Client, expected: &str) {
 async fn pi_settings_reports_download_failure_and_allows_retry() {
     let _lock = PI_SETTINGS.lock().await;
     let mut fixture = Fixture::new(true);
-    fixture.stub(StatusCode::SERVICE_UNAVAILABLE, "").await;
+    fixture.stub(StatusCode::SERVICE_UNAVAILABLE, "", 1).await;
     let client = user_client().await;
     rejected_install(&client, "503").await;
     rejected_install(&client, "503").await;
@@ -154,9 +165,69 @@ async fn pi_settings_reports_download_failure_and_allows_retry() {
 async fn pi_settings_refuses_a_wrong_hash_before_unpacking() {
     let _lock = PI_SETTINGS.lock().await;
     let mut fixture = Fixture::new(true);
-    fixture.stub(StatusCode::OK, "wrong archive").await;
+    fixture
+        .stub(StatusCode::OK, "wrong archive", "wrong archive".len())
+        .await;
     rejected_install(&user_client().await, "SHA-256 mismatch").await;
     fixture.assert_no_install();
+}
+
+#[tokio::test]
+async fn pi_settings_installs_a_verified_release_without_a_provider() {
+    let _lock = PI_SETTINGS.lock().await;
+    let mut fixture = Fixture::new(false);
+    let payload = tempfile::tempdir_in(&fixture.root).unwrap();
+    fs::create_dir(payload.path().join("pi")).unwrap();
+    let executable = payload.path().join("pi/pi");
+    fs::write(&executable, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        payload.path().join("pi/package.json"),
+        r#"{"version":"1.2.3"}"#,
+    )
+    .unwrap();
+    let archive = Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
+        .args(["-czf", "-", "-C"])
+        .arg(payload.path())
+        .arg("pi")
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    drop(payload);
+    let digest = format!("{:x}", Sha256::digest(&archive.stdout));
+    let size = archive.stdout.len();
+    fixture
+        .serve(StatusCode::OK, archive.stdout, digest, size)
+        .await;
+
+    let client = user_client().await;
+    let stale = client
+        .post(endpoint("install"))
+        .json(&json!({ "version": "1.2.2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+    fixture.assert_no_install();
+
+    let response = client
+        .post(endpoint("install"))
+        .json(&json!({ "version": "1.2.3" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::NO_CONTENT,
+        "{}",
+        response.text().await.unwrap()
+    );
+    let installed = status().await;
+    assert_eq!(installed["state"], "installed", "{installed}");
+    assert_eq!(installed["source"], "managed", "{installed}");
+    assert_eq!(installed["installed_version"], "1.2.3", "{installed}");
+    assert_eq!(installed["provider_missing"], true, "{installed}");
 }
 
 #[tokio::test]
@@ -190,7 +261,7 @@ async fn pi_settings_marks_an_override_as_unmanaged() {
         .unwrap();
     let status = status.unwrap();
     assert_eq!(status["state"], "installed", "{status}");
-    assert_eq!(status["unmanaged"], true);
+    assert_eq!(status["source"], "override");
     assert_eq!(status["path"], json!(fake));
     assert_eq!(status["installed_version"], version);
 }
@@ -211,20 +282,18 @@ async fn pi_settings_recovers_an_interrupted_install_and_remove_clears_it() {
         .as_str()
         .unwrap()
         .contains("interrupted"));
-    let removed: Value = user_client()
+    let response = user_client()
         .await
         .post(endpoint("remove"))
         .send()
         .await
         .unwrap()
         .error_for_status()
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let removed = status().await;
     assert_eq!(removed["state"], "not-installed", "{removed}");
     assert!(removed["last_error"].is_null(), "{removed}");
-    assert_eq!(status().await, removed);
     assert!(!fixture.root.join("profiles").exists());
     fixture.assert_no_install();
 }
@@ -333,14 +402,12 @@ staged.replace(path)
     assert_eq!(created["success"], true, "{created}");
     assert!(event.status().is_success());
     let results = verdict.expect("the script did not report its origin probe");
-    for (index, result) in results.as_array().unwrap().iter().enumerate() {
+    for result in results.as_array().unwrap() {
         assert_eq!(result[0], 403, "{result}");
-        let message = if index < 2 {
-            "An agent cannot do this"
-        } else {
-            "Only the owner can"
-        };
-        assert!(result[1].as_str().unwrap().contains(message), "{result}");
+        assert!(
+            result[1].as_str().unwrap().contains("Only the owner can"),
+            "{result}"
+        );
     }
     assert_eq!(results.as_array().unwrap().len(), 7);
     assert!(!fixture.root.join("attempt.json").exists());

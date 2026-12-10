@@ -17,8 +17,7 @@ mod command_checkpoint;
 mod command_permission;
 pub(crate) mod credential_reveal;
 mod data_api;
-mod diagnostic_bundles;
-mod diagnostic_snapshot;
+mod diagnostic_send;
 pub(crate) mod diff;
 mod disk_usage;
 pub mod engine_socket;
@@ -725,22 +724,35 @@ async fn serve_frontend(static_dir: PathBuf, req: axum::extract::Request) -> Res
     }
 
     if path == "/" || path == "/index.html" {
-        return serve_shell(&static_dir, &prefix);
+        return serve_shell(&static_dir, &prefix, BaseHref::WhenPrefixed);
     }
 
     let service = ServeDir::new(&static_dir);
     match service.oneshot(req).await {
         Ok(resp) if resp.status() != StatusCode::NOT_FOUND => resp.map(axum::body::Body::new),
         _ if path.starts_with("/assets/") => StatusCode::NOT_FOUND.into_response(),
-        _ => serve_shell(&static_dir, &prefix),
+        _ => serve_shell(&static_dir, &prefix, BaseHref::WhenPrefixed),
     }
 }
 
-fn serve_shell(static_dir: &std::path::Path, prefix: &str) -> Response {
+#[derive(Clone, Copy)]
+pub(super) enum BaseHref {
+    WhenPrefixed,
+    Always,
+}
+
+pub(super) fn serve_shell(
+    static_dir: &std::path::Path,
+    prefix: &str,
+    base_href: BaseHref,
+) -> Response {
     let index = static_dir.join("index.html");
     match std::fs::read_to_string(&index) {
         Ok(html) => {
-            let stamped = base_path::inject_base_href(&html, prefix);
+            let stamped = match base_href {
+                BaseHref::WhenPrefixed => base_path::inject_base_href(&html, prefix),
+                BaseHref::Always => base_path::inject_base_href_always(&html, prefix),
+            };
             let stamped =
                 base_path::inject_gateway_port(&stamped, base_path::gateway_port().as_deref());
             let stamped =
@@ -759,30 +771,10 @@ pub(crate) const API_BODY_LIMIT: usize = 100 * 1024 * 1024;
 
 fn driver_routes(state: &AppState) -> Router<AppState> {
     use crate::runtime::agent_driver::AgentRouteContext;
-    use axum::response::IntoResponse;
 
-    fn attest_owner(
-        headers: &axum::http::HeaderMap,
-        message: &'static str,
-    ) -> Result<(), Box<axum::response::Response>> {
-        actor::require_attested_owner(headers, message)
-            .map_err(|error| Box::new(error.into_response()))
-    }
-
-    let pool = state.pool.clone();
     let context = AgentRouteContext {
         engine: state.engine.clone(),
         pool: state.pool.clone(),
-        attest_owner,
-        owner_actor: std::sync::Arc::new(move |headers, message| {
-            let pool = pool.clone();
-            Box::pin(async move {
-                attest_owner(&headers, message).map_err(|response| *response)?;
-                actor::require_user_actor(&headers, &pool, None)
-                    .await
-                    .map_err(IntoResponse::into_response)
-            })
-        }),
         vertex_fallback_cache: crate::api_shared::PROXY_VERTEX_TOKEN_CACHE.clone(),
     };
     state
@@ -895,8 +887,7 @@ fn api_routes_with_extra(state: &AppState, extra_api_routes: Router<AppState>) -
         .merge(users::router())
         .merge(workspace_calls::router())
         .merge(workspace_operations::router())
-        .merge(diagnostic_bundles::router())
-        .merge(diagnostic_snapshot::router())
+        .merge(diagnostic_send::router())
         .merge(workspace_label::router())
         .merge(workspace_list::router())
         .merge(workspace_broker::router())

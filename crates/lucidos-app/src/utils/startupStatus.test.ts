@@ -81,6 +81,27 @@ describe('startStartupStatusPolling', () => {
     expect(h.setAction.mock.lastCall?.[0]?.label).toBe('Try again');
   });
 
+  it('runs the native diagnostic flow once while the crash-loop action is busy', async () => {
+    let finish!: () => void;
+    const waiting = new Promise<void>((resolve) => { finish = resolve; });
+    const invoke = vi.fn(async (cmd: StartupCommand) => cmd === 'startup_diagnostics' ? waiting : {
+      ...report('The background service is not starting.'), diagnosticButton: 'Send diagnostics',
+    });
+    const h = harness(invoke);
+    await settle();
+    const action = h.setAction.mock.lastCall?.[0];
+    expect(action?.label).toBe('Send diagnostics');
+    action?.onPress();
+    action?.onPress();
+    h.tick();
+    await settle();
+    expect(h.setAction).toHaveBeenLastCalledWith(null);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'startup_diagnostics')).toHaveLength(1);
+    finish();
+    await settle();
+    expect(h.setAction.mock.lastCall?.[0]?.label).toBe('Send diagnostics');
+  });
+
   it('leaves the splash alone when the bridge fails, and keeps polling', async () => {
     const invoke = vi.fn().mockRejectedValue(new Error('Command not allowed by ACL'));
     const h = harness(invoke);

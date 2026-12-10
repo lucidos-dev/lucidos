@@ -1,5 +1,130 @@
 mod failure_breaker_tests {
-    use super::super::{generic_breaker_action, next_failure_streak, BreakerAction};
+    use super::super::{
+        failure_retry_fingerprint, generic_breaker_action, next_failure_streak, BreakerAction,
+    };
+    use crate::llm::tool_names as tn;
+    use serde_json::{json, Value};
+
+    fn failed_retry_actions(tool: &str, attempts: &[&Value]) -> Vec<BreakerAction> {
+        let mut last = None;
+        let mut streak = 0;
+        attempts
+            .iter()
+            .map(|args| {
+                let fingerprint = failure_retry_fingerprint(tool, args);
+                streak = next_failure_streak(last.as_ref() == Some(&fingerprint), true, streak);
+                last = Some(fingerprint);
+                generic_breaker_action(streak)
+            })
+            .collect()
+    }
+
+    fn assert_edit_resets_streak(tool: &str, before: Value, after: Value) {
+        use BreakerAction::{None, Warn};
+        assert_eq!(
+            failed_retry_actions(tool, &[&before, &before, &after, &after, &after]),
+            [None, None, None, None, Warn],
+            "{tool} must run the edited call"
+        );
+    }
+
+    #[test]
+    fn identical_failed_calls_warn_then_break() {
+        use BreakerAction::{Break, None, Warn};
+        for (tool, args) in [
+            (tn::RUN_PYTHON, json!({"code": "print(missing)"})),
+            (tn::RUN_BASH, json!({"command": "cargo build"})),
+            (tn::EDIT_FILE, json!({"path": "main.py", "old_string": "x"})),
+        ] {
+            assert_eq!(
+                failed_retry_actions(tool, &[&args; 5]),
+                [None, None, Warn, Warn, Break],
+                "{tool} must stop unchanged retries"
+            );
+        }
+    }
+
+    #[test]
+    fn python_edit_with_the_same_first_line_resets_the_streak() {
+        for tool in [tn::RUN_PYTHON, tn::RUN_PYTHON_BACKGROUND] {
+            assert_edit_resets_streak(
+                tool,
+                json!({"code": "rows = load_rows()\nprint(rows['total'])"}),
+                json!({"code": "rows = load_rows()\nprint(rows[0]['total'])"}),
+            );
+        }
+    }
+
+    #[test]
+    fn shell_edit_with_the_same_first_word_resets_the_streak() {
+        for tool in [tn::RUN_BASH, tn::RUN_BASH_BACKGROUND] {
+            assert_edit_resets_streak(
+                tool,
+                json!({"command": "cargo build"}),
+                json!({"command": "cargo test"}),
+            );
+        }
+    }
+
+    #[test]
+    fn edit_file_with_a_corrected_old_string_resets_the_streak() {
+        assert_edit_resets_streak(
+            tn::EDIT_FILE,
+            json!({"path": "main.py", "old_string": "x", "new_string": "z"}),
+            json!({"path": "main.py", "old_string": "y", "new_string": "z"}),
+        );
+    }
+
+    #[test]
+    fn python_indent_and_multiline_string_edits_reset_the_streak() {
+        for (before, after) in [
+            (
+                "if ready:\n    run()\n    finish()",
+                "if ready:\n    run()\nfinish()",
+            ),
+            ("text = '''header\n# line\n'''", "text = '''header\n'''"),
+        ] {
+            assert_edit_resets_streak(
+                tn::RUN_PYTHON,
+                json!({"code": before}),
+                json!({"code": after}),
+            );
+        }
+    }
+
+    #[test]
+    fn bash_quoted_spaces_and_command_separators_reset_the_streak() {
+        for (before, after) in [
+            ("printf '%s' 'a  b'", "printf '%s' 'a b'"),
+            ("echo first\necho second", "echo first echo second"),
+        ] {
+            assert_edit_resets_streak(
+                tn::RUN_BASH,
+                json!({"command": before}),
+                json!({"command": after}),
+            );
+        }
+    }
+
+    #[test]
+    fn object_key_order_does_not_reset_the_streak() {
+        use BreakerAction::{None, Warn};
+        let before: Value = serde_json::from_str(r#"{"z":[{"b":2,"a":1}],"a":"x"}"#).unwrap();
+        let after: Value = serde_json::from_str(r#"{"a":"x","z":[{"a":1,"b":2}]}"#).unwrap();
+        assert_eq!(
+            failed_retry_actions(tn::EDIT_FILE, &[&before, &before, &after]),
+            [None, None, Warn]
+        );
+    }
+
+    #[test]
+    fn fingerprint_includes_the_tool_name() {
+        let args = json!({"code": "print(missing)"});
+        assert_ne!(
+            failure_retry_fingerprint(tn::RUN_PYTHON, &args),
+            failure_retry_fingerprint(tn::RUN_PYTHON_BACKGROUND, &args)
+        );
+    }
 
     fn run_same_key(outcomes: &[bool]) -> Vec<BreakerAction> {
         let mut streak = 0usize;

@@ -1178,6 +1178,7 @@ async fn undo_parent_wake_restores_the_previous_status_and_fences_on_a_revive() 
         prev_status: "idle".into(),
         prev_revived_at: None,
         revived_at,
+        prev_unproposed_reason: None,
     };
     EventBus::undo_parent_wake(&pool, parent_id, Some(&stale)).await;
     assert_eq!(
@@ -1192,6 +1193,7 @@ async fn undo_parent_wake_restores_the_previous_status_and_fences_on_a_revive() 
         prev_status: "idle".into(),
         prev_revived_at: None,
         revived_at: current_stamp,
+        prev_unproposed_reason: None,
     };
     EventBus::undo_parent_wake(&pool, parent_id, Some(&fresh)).await;
     assert_eq!(
@@ -1243,6 +1245,190 @@ async fn a_wake_reports_the_status_it_replaced() {
         Some("running"),
         "and the row itself is now awake"
     );
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn parent_wake_clears_stale_unproposed_reason_and_rollback_restores_it() {
+    use crate::engine::thread_events::UnproposedReason;
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _callback_rx) = EventBus::new(pool.clone());
+
+    let parent_id = crate::test_support::seed_coding_thread(&bus, None).await;
+    let read_reason = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT coding_agent_unproposed_reason FROM thread_summaries WHERE thread_id = $1",
+        )
+        .bind(parent_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    bus.emit(BusEvent::Thread {
+        thread_id: parent_id,
+        event: ThreadEvent::ProposalWithheld {
+            agent_returns: false,
+            branch_name: "feature/hold".into(),
+            files: vec!["src/main.rs".into()],
+            reason: UnproposedReason::HardeningMissing,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    bus.emit(BusEvent::Thread {
+        thread_id: parent_id,
+        event: ThreadEvent::ResponseGenerated {
+            text: "waiting on review children".into(),
+            images: vec![],
+            model: None,
+            reasoning_effort: None,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    assert_eq!(read_status(&pool, parent_id).await.as_deref(), Some("idle"));
+    assert_eq!(
+        read_reason(pool.clone()).await.as_deref(),
+        Some("hardening_missing")
+    );
+
+    let wake = bus
+        .update_parent_after_child_terminal(parent_id)
+        .await
+        .expect("wake lands");
+    assert_eq!(
+        wake.prev_unproposed_reason.as_deref(),
+        Some("hardening_missing")
+    );
+    assert_eq!(
+        read_status(&pool, parent_id).await.as_deref(),
+        Some("running")
+    );
+    assert_eq!(
+        read_reason(pool.clone()).await,
+        None,
+        "waking the parent clears the prior turn's stale hardening_missing reason"
+    );
+
+    // Rolling back a failed wake restores both status and the prior unproposed reason.
+    EventBus::undo_parent_wake(&pool, parent_id, Some(&wake)).await;
+    assert_eq!(read_status(&pool, parent_id).await.as_deref(), Some("idle"));
+    assert_eq!(
+        read_reason(pool.clone()).await.as_deref(),
+        Some("hardening_missing")
+    );
+
+    // A wake that proceeds to ResponseGenerated before ChangeProposed must not blink Blocked.
+    let _wake2 = bus
+        .update_parent_after_child_terminal(parent_id)
+        .await
+        .expect("second wake lands");
+    bus.emit(BusEvent::Thread {
+        thread_id: parent_id,
+        event: ThreadEvent::ResponseGenerated {
+            text: "Hardening complete.".into(),
+            images: vec![],
+            model: None,
+            reasoning_effort: None,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    assert_eq!(read_status(&pool, parent_id).await.as_deref(), Some("idle"));
+    assert_eq!(read_reason(pool.clone()).await, None);
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn undo_parent_wake_handles_concurrent_change_state_and_newer_hold() {
+    use crate::engine::thread_events::UnproposedReason;
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _callback_rx) = EventBus::new(pool.clone());
+
+    let parent_id = crate::test_support::seed_coding_thread(&bus, None).await;
+    let read_reason = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT coding_agent_unproposed_reason FROM thread_summaries WHERE thread_id = $1",
+        )
+        .bind(parent_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Case 1: prev_unproposed_reason was None, then a newer ProposalWithheld lands before rollback.
+    bus.emit(BusEvent::Thread {
+        thread_id: parent_id,
+        event: ThreadEvent::ResponseGenerated {
+            text: "turn done".into(),
+            images: vec![],
+            model: None,
+            reasoning_effort: None,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    let wake_before_hold = bus
+        .update_parent_after_child_terminal(parent_id)
+        .await
+        .expect("wake lands");
+    assert_eq!(wake_before_hold.prev_unproposed_reason, None);
+
+    bus.emit(BusEvent::Thread {
+        thread_id: parent_id,
+        event: ThreadEvent::ProposalWithheld {
+            agent_returns: false,
+            branch_name: "feature/hold".into(),
+            files: vec!["src/main.rs".into()],
+            reason: UnproposedReason::HardeningMissing,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    EventBus::undo_parent_wake(&pool, parent_id, Some(&wake_before_hold)).await;
+    assert_eq!(read_status(&pool, parent_id).await.as_deref(), Some("idle"));
+    assert_eq!(
+        read_reason(pool.clone()).await.as_deref(),
+        Some("hardening_missing"),
+        "rollback with prev_unproposed_reason = None must not erase a newer ProposalWithheld"
+    );
+
+    // Case 2: coding_agent_change_state leaves 'unproposed' before rollback.
+    let wake_with_hold = bus
+        .update_parent_after_child_terminal(parent_id)
+        .await
+        .expect("second wake lands");
+    assert_eq!(
+        wake_with_hold.prev_unproposed_reason.as_deref(),
+        Some("hardening_missing")
+    );
+    sqlx::query(
+        "UPDATE thread_summaries \
+         SET coding_agent_change_state = 'proposed', coding_agent_unproposed_reason = NULL \
+         WHERE thread_id = $1",
+    )
+    .bind(parent_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    EventBus::undo_parent_wake(&pool, parent_id, Some(&wake_with_hold)).await;
+    assert_eq!(
+        read_status(&pool, parent_id).await.as_deref(),
+        Some("idle"),
+        "rollback must still restore status instead of failing the unproposed-reason CHECK constraint"
+    );
+    assert_eq!(read_reason(pool.clone()).await, None);
 
     pool.close().await;
     teardown_test_db(&db_name).await;

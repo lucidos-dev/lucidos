@@ -183,6 +183,7 @@ pub fn merge(a: ApiUsage, b: ApiUsage) -> ApiUsage {
         cache_creation_requested_ttl: b
             .cache_creation_requested_ttl
             .or(a.cache_creation_requested_ttl),
+        reported_cost_micro_usd: a.reported_cost_micro_usd.max(b.reported_cost_micro_usd),
     }
 }
 

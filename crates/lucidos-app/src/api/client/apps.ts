@@ -1,4 +1,4 @@
-import { API, API_BASE, json, mutatingFetch, retryTransient, throwIfNotOk, throwIfRefused } from './_core';
+import { API, API_BASE, json, mutatingFetch, retryTransient, text, throwIfNotOk, throwIfRefused } from './_core';
 import { readDeviceId } from '../../utils/deviceIdHeader';
 import { lucidos, WIDGET_PARAMS_QUERY } from '@lucidos/sdk';
 import { canonicalWidgetParams, hasWidgetParams, type WidgetParams } from '../../utils/widgetParams';
@@ -172,6 +172,10 @@ export function appUrl(
   const query = params.toString();
   const withQuery = query ? `${base}?${query}` : base;
   return fragment ? `${withQuery}#${fragment}` : withQuery;
+}
+
+export async function verifyAppPreviewApi(appId: string, threadId: string): Promise<void> {
+  await text(appUrl(appId, threadId), { method: 'HEAD' });
 }
 
 export function appFileUrl(appId: string, path: string): string {

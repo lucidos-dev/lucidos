@@ -232,6 +232,41 @@ pub struct AgentBinaryStatus {
     pub version: Option<String>,
 }
 
+/// One selectable choice on an in-band [`AgentQuestionRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentQuestionOption {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// Resolution returned over [`AgentQuestionRequest::respond`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentQuestionReply {
+    /// The user answered by picking an option or typing free text.
+    Answered { answer: String, was_freeform: bool },
+    /// The question was canceled, superseded, or the session stopped first.
+    Canceled,
+    /// The engine refused to show the card.
+    Refused(String),
+}
+
+/// An in-band question raised by the agent's own protocol. The run loop reads
+/// these from `RunningAgent::question_rx`, emits canonical `UserQuestionAsked`
+/// cards, and replies via `respond`.
+#[derive(Debug)]
+pub struct AgentQuestionRequest {
+    /// Identifier for the request. Becomes `UserQuestionAsked.tool_use_id`.
+    pub id: String,
+    /// Question prompt shown on the card.
+    pub question: String,
+    /// Selectable choices. Empty means free-text only.
+    pub options: Vec<AgentQuestionOption>,
+    /// True when the user may select multiple options.
+    pub multi_select: bool,
+    /// One-shot answer channel. Dropping the receiver abandons the waiter.
+    pub respond: tokio::sync::oneshot::Sender<AgentQuestionReply>,
+}
+
 /// A spawned agent. The runtime owns the child process and an internal driver
 /// task; the engine consumes from `events_rx` and produces on the senders.
 ///
@@ -248,6 +283,9 @@ pub struct RunningAgent {
     /// for backends whose permissions flow out-of-band (hook/MCP HTTP path or
     /// sandbox-only mode).
     pub permission_rx: Option<mpsc::UnboundedReceiver<AgentPermissionRequest>>,
+    /// In-band user question requests (see [`AgentQuestionRequest`]). `None`
+    /// for backends whose questions arrive out-of-band over HTTP.
+    pub question_rx: Option<mpsc::UnboundedReceiver<AgentQuestionRequest>>,
     /// Withdraws (see [`WithdrawRequest`]).
     pub withdraw_tx: mpsc::UnboundedSender<WithdrawRequest>,
 }

@@ -1946,7 +1946,6 @@ test_stale_publish_compiles_once() (
     # PROJECT_DIR is this checkout, which must never get a launch tree here.
     launch_tree_wanted() { return 1; }
     run_launch_cargo_builds() { count=$((count+1)); }
-    prune_stale_debug_objects() { :; }
     publish_after_preflight() { published=$((published+1)); }
     published_build_state() { echo stale; }
     build_or_find_engine > "$SANDBOX/stale-output" 2>&1 || rc=$?

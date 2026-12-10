@@ -89,19 +89,22 @@ pub struct Manifest {
     pub restore_id: Option<Uuid>,
 }
 
-pub fn canonical_json(value: &serde_json::Value) -> Result<Vec<u8>, BoxError> {
-    fn sorted(value: &serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(map) => {
-                let entries: BTreeMap<_, _> =
-                    map.iter().map(|(k, v)| (k.clone(), sorted(v))).collect();
-                serde_json::Value::Object(entries.into_iter().collect())
-            }
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(sorted).collect())
-            }
-            other => other.clone(),
+pub fn sorted_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let entries: BTreeMap<_, _> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), sorted_json(v)))
+                .collect();
+            serde_json::Value::Object(entries.into_iter().collect())
         }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sorted_json).collect())
+        }
+        other => other.clone(),
     }
-    Ok(serde_json::to_vec(&sorted(value))?)
+}
+
+pub fn canonical_json(value: &serde_json::Value) -> Result<Vec<u8>, BoxError> {
+    Ok(serde_json::to_vec(&sorted_json(value))?)
 }

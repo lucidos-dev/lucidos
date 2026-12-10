@@ -1,6 +1,6 @@
 # 0668: An engine build compiles a pinned snapshot in a launch tree, once
 
-- **Status**: Accepted
+- **Status**: Accepted. [ADR 0884](0884-bound-build-and-release-retention.md) now prunes stale outputs from the sibling build dir.
 - **Date**: 2026-11-12
 - **Amends**: [0412](0412-apply-joins-the-running-engine-build.md)
 

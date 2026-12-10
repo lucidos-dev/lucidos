@@ -28,6 +28,7 @@ E2E_GITHUB_REPO="lucidos-dev/lucidos"
 E2E_GITHUB_REMOTE="lucidos"
 E2E_GITHUB_WORKFLOW="e2e.yml"
 E2E_GITHUB_BRANCH_PREFIX="e2e/"
+E2E_GITHUB_RUN_ID_PATTERN='^[0-9]{8}-[0-9]{6}-[0-9a-f]+$'
 E2E_GITHUB_REQUEST_PATH=".github/e2e-request.json"
 E2E_GITHUB_AUTHOR_NAME="Lucidos e2e"
 E2E_GITHUB_AUTHOR_EMAIL="lucidos-e2e@users.noreply.github.com"
@@ -289,7 +290,7 @@ e2e_github_branch() { printf '%s%s\n' "$E2E_GITHUB_BRANCH_PREFIX" "$1"; }
 
 e2e_github_is_run_branch() {
     case "$1" in
-        "$E2E_GITHUB_BRANCH_PREFIX"*) [[ "${1#"$E2E_GITHUB_BRANCH_PREFIX"}" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]+$ ]] ;;
+        "$E2E_GITHUB_BRANCH_PREFIX"*) [[ "${1#"$E2E_GITHUB_BRANCH_PREFIX"}" =~ $E2E_GITHUB_RUN_ID_PATTERN ]] ;;
         *) return 1 ;;
     esac
 }

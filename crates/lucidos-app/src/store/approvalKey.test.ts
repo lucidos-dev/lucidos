@@ -1,0 +1,530 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { hmacSha256 } from '../utils/hmacSha256';
+import { generateP256KeyPair, signP256 } from '../utils/p256Fallback';
+import {
+  HEADER_APPROVAL_KEY_ID,
+  HEADER_APPROVAL_NONCE,
+  HEADER_APPROVAL_SIGNATURE,
+  HEADER_APPROVAL_THREAD_ID,
+  HEADER_APPROVAL_TIMESTAMP,
+  REASON_APPROVAL_ATTESTATION_REQUIRED,
+  approvalOobPrompt,
+  canonicalAnswerDecision,
+  confirmApprovalOobCode,
+  encodeCanonicalApprovalPayload,
+  ensureAttestedApprovalKey,
+  fetchWithOwnerApproval,
+  getActiveApprovalKeyForTest,
+  resetApprovalKeyForTest,
+  signOwnerApprovalHeaders,
+} from './approvalKey';
+import { DEVICE_ID_KEY } from '../utils/deviceIdKey';
+
+function fromB64Url(s: string): Uint8Array<ArrayBuffer> {
+  const padded = s.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = (4 - (padded.length % 4)) % 4;
+  const bin = atob(padded + '='.repeat(pad));
+  const buf = new ArrayBuffer(bin.length);
+  const out = new Uint8Array(buf);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+describe('approvalKey', () => {
+  const originalTauri = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    resetApprovalKeyForTest();
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    resetApprovalKeyForTest();
+    if (originalTauri === undefined) {
+      delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    } else {
+      (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = originalTauri;
+    }
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it('encodes canonical payload with UTF-8 byte lengths matching Rust', () => {
+    const payload = encodeCanonicalApprovalPayload(
+      {
+        cardKind: 'command-permission',
+        threadId: '11111111-1111-1111-1111-111111111111',
+        cardOrRequestId: 'req-1',
+        decision: 'allow',
+        persistScope: 'narrow',
+        alwaysDeny: false,
+      },
+      'nonce-aaaaaaaaaaaaaaaa',
+      1_700_000_000,
+    );
+    const decoded = new TextDecoder().decode(payload);
+    expect(decoded).toBe(
+      [
+        '25:lucidos/owner-approval/v1',
+        '18:command-permission',
+        '36:11111111-1111-1111-1111-111111111111',
+        '5:req-1',
+        '5:allow',
+        '6:narrow',
+        '5:false',
+        '22:nonce-aaaaaaaaaaaaaaaa',
+        '10:1700000000',
+        '',
+      ].join('\n'),
+    );
+
+    const utf8Payload = encodeCanonicalApprovalPayload(
+      {
+        cardKind: 'answer-question',
+        threadId: 't1',
+        cardOrRequestId: 'tu1',
+        decision: canonicalAnswerDecision({ kind: 'FreeText', text: 'café', image_hashes: [] }),
+      },
+      'nonce-bbbbbbbbbbbbbbbb',
+      1_700_000_001,
+    );
+    const utf8Text = new TextDecoder().decode(utf8Payload);
+    expect(utf8Text).toContain('15:free-text:café\n');
+  });
+
+  it('formats canonical answer decisions for all AnswerKind variants', () => {
+    expect(canonicalAnswerDecision({ kind: 'Selected', option_id: 'allow' })).toBe('selected:allow');
+    expect(canonicalAnswerDecision({ kind: 'FreeText', text: 'yes', image_hashes: [] })).toBe('free-text:yes');
+    expect(
+      canonicalAnswerDecision({ kind: 'MultiSelected', option_ids: ['a', 'b'], text: 'note', image_hashes: [] }),
+    ).toBe('multi-selected:a,b:note');
+    expect(canonicalAnswerDecision({ kind: 'HookInput', value: 'v', create: true })).toBe('hook-input:true:v');
+    expect(canonicalAnswerDecision({ kind: 'Canceled' })).toBe('canceled');
+    expect(canonicalAnswerDecision({ kind: 'Superseded' })).toBe('superseded');
+  });
+
+  it('generates a non-extractable ECDSA P-256 key in memory with zero browser storage writes', async () => {
+    localStorage.setItem(DEVICE_ID_KEY, 'dev-tauri-1');
+    const localSetSpy = vi.spyOn(localStorage, 'setItem');
+    const sessionSetSpy = vi.spyOn(sessionStorage, 'setItem');
+    const generateSpy = vi.spyOn(crypto.subtle, 'generateKey');
+    const invokeMock = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => ({
+      approval_key_id: String(args?.approvalKeyId ?? ''),
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    }));
+    (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    const key = await ensureAttestedApprovalKey();
+    expect(key.attested).toBe(true);
+    expect(key.backend).toBe('webcrypto');
+    if (key.backend !== 'webcrypto') throw new Error('expected webcrypto key');
+    expect(key.keyPair.privateKey.extractable).toBe(false);
+    expect(generateSpy).toHaveBeenCalledWith(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign', 'verify'],
+    );
+    expect(localSetSpy).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith(
+      'attest_approval_key',
+      expect.objectContaining({
+        deviceId: 'dev-tauri-1',
+        approvalKeyId: key.id,
+        publicKeySpki: key.publicKeySpki,
+      }),
+    );
+
+    const binding = {
+      cardKind: 'command-permission' as const,
+      threadId: 'thread-abc',
+      cardOrRequestId: 'req-42',
+      decision: 'allow',
+      persistScope: 'session',
+      alwaysDeny: false,
+    };
+    const headers = await signOwnerApprovalHeaders(binding);
+    expect(headers[HEADER_APPROVAL_KEY_ID]).toBe(key.id);
+    expect(headers[HEADER_APPROVAL_NONCE].length).toBeGreaterThanOrEqual(16);
+    expect(headers[HEADER_APPROVAL_THREAD_ID]).toBe('thread-abc');
+    expect(localSetSpy).not.toHaveBeenCalled();
+    expect(sessionSetSpy).not.toHaveBeenCalled();
+
+    const importedPub = await crypto.subtle.importKey(
+      'spki',
+      fromB64Url(key.publicKeySpki),
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify'],
+    );
+    const payload = encodeCanonicalApprovalPayload(
+      binding,
+      headers[HEADER_APPROVAL_NONCE],
+      Number(headers[HEADER_APPROVAL_TIMESTAMP]),
+    );
+    const valid = await crypto.subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      importedPub,
+      fromB64Url(headers[HEADER_APPROVAL_SIGNATURE]),
+      payload as BufferSource,
+    );
+    expect(valid).toBe(true);
+  });
+
+  it('does not attest on ordinary 200 answer-question responses', async () => {
+    const generateSpy = vi.spyOn(crypto.subtle, 'generateKey');
+    const doFetch = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+
+    const res = await fetchWithOwnerApproval(
+      {
+        cardKind: 'answer-question',
+        threadId: 't-1',
+        cardOrRequestId: 'tu-1',
+        decision: 'selected:opt-a',
+      },
+      doFetch,
+    );
+
+    expect(res.status).toBe(200);
+    expect(doFetch).toHaveBeenCalledTimes(1);
+    expect(doFetch).toHaveBeenCalledWith({});
+    expect(generateSpy).not.toHaveBeenCalled();
+    expect(getActiveApprovalKeyForTest()).toBeNull();
+  });
+
+  it('lazily attests and retries once on 403 approval_attestation_required', async () => {
+    localStorage.setItem(DEVICE_ID_KEY, 'dev-tauri-2');
+    const invokeMock = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => ({
+      approval_key_id: String(args?.approvalKeyId ?? ''),
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    }));
+    (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    const seenHeaders: Array<Record<string, string>> = [];
+    const doFetch = vi.fn(async (headers: Record<string, string>) => {
+      seenHeaders.push(headers);
+      if (seenHeaders.length === 1) {
+        return new Response(
+          JSON.stringify({
+            error: 'attestation required',
+            reason: REASON_APPROVAL_ATTESTATION_REQUIRED,
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const res = await fetchWithOwnerApproval(
+      {
+        cardKind: 'mcp-permission',
+        threadId: 'thread-99',
+        cardOrRequestId: 'req-99',
+        decision: 'allow',
+        persistScope: 'narrow',
+      },
+      doFetch,
+    );
+
+    expect(res.status).toBe(200);
+    expect(doFetch).toHaveBeenCalledTimes(2);
+    expect(seenHeaders[0][HEADER_APPROVAL_SIGNATURE]).toBeUndefined();
+    expect(seenHeaders[0][HEADER_APPROVAL_THREAD_ID]).toBe('thread-99');
+    expect(seenHeaders[1][HEADER_APPROVAL_KEY_ID]).toMatch(/^ak_/);
+    expect(seenHeaders[1][HEADER_APPROVAL_SIGNATURE]).toBeTruthy();
+    expect(seenHeaders[1][HEADER_APPROVAL_THREAD_ID]).toBe('thread-99');
+  });
+
+  it('falls back to OOB modal and resolves once confirmed when WebAuthn is unavailable', async () => {
+    vi.useFakeTimers();
+    try {
+      let pollCount = 0;
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/oob/request')) {
+          return new Response(
+            JSON.stringify({
+              confirmation_id: 'oob_123',
+              code: '1234-5678',
+              expires_in_secs: 300,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/oob/status/oob_123')) {
+          pollCount++;
+          return new Response(
+            JSON.stringify(
+              pollCount >= 2
+                ? { status: 'confirmed', approval_key_id: 'ak_x', expires_at: Math.floor(Date.now() / 1000) + 3600 }
+                : { status: 'pending' },
+            ),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const attestPromise = ensureAttestedApprovalKey(true);
+      await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('1234-5678'));
+
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(approvalOobPrompt.value?.code).toBe('1234-5678');
+
+      await vi.advanceTimersByTimeAsync(1500);
+      const key = await attestPromise;
+      expect(key.attested).toBe(true);
+      expect(approvalOobPrompt.value).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('generates and signs ECDSA P-256 without crypto.subtle, never transmitting secrets', async () => {
+    const toHex = (bytes: Uint8Array) =>
+      Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    const keyBytes = new TextEncoder().encode('Jefe');
+    const msgBytes = new TextEncoder().encode('what do ya want for nothing?');
+    expect(toHex(hmacSha256(keyBytes, msgBytes))).toBe(
+      '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843',
+    );
+
+    const directPair = generateP256KeyPair();
+    const directMsg = new TextEncoder().encode('direct-p256-check');
+    const directSig = signP256(directPair.privateKey, directMsg);
+    const directImported = await crypto.subtle.importKey(
+      'spki',
+      directPair.publicKeySpki as BufferSource,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify'],
+    );
+    expect(
+      await crypto.subtle.verify(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        directImported,
+        directSig as BufferSource,
+        directMsg as BufferSource,
+      ),
+    ).toBe(true);
+
+    vi.useFakeTimers();
+    const origSubtle = crypto.subtle;
+    Object.defineProperty(crypto, 'subtle', { value: undefined, configurable: true });
+    try {
+      let capturedBody: Record<string, unknown> | null = null;
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/oob/request')) {
+          capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              confirmation_id: 'oob_lan',
+              code: '8765-4321',
+              expires_in_secs: 300,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/oob/status/oob_lan')) {
+          return new Response(
+            JSON.stringify({
+              status: 'confirmed',
+              approval_key_id: String(capturedBody?.approval_key_id ?? ''),
+              expires_at: Math.floor(Date.now() / 1000) + 3600,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const attestPromise = ensureAttestedApprovalKey(true);
+      await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('8765-4321'));
+      await vi.advanceTimersByTimeAsync(1500);
+      const key = await attestPromise;
+      expect(key.backend).toBe('p256-fallback');
+      expect(key.attested).toBe(true);
+      expect(capturedBody).toEqual({
+        approval_key_id: key.id,
+        public_key_spki: key.publicKeySpki,
+      });
+
+      const binding = {
+        cardKind: 'command-permission' as const,
+        threadId: 'thread-lan',
+        cardOrRequestId: 'req-lan',
+        decision: 'allow',
+        persistScope: 'narrow',
+      };
+      const headers = await signOwnerApprovalHeaders(binding);
+      expect(headers[HEADER_APPROVAL_KEY_ID]).toBe(key.id);
+      expect(headers[HEADER_APPROVAL_SIGNATURE]).toBeTruthy();
+
+      const payload = encodeCanonicalApprovalPayload(
+        binding,
+        headers[HEADER_APPROVAL_NONCE],
+        Number(headers[HEADER_APPROVAL_TIMESTAMP]),
+      );
+      const subtleKey = await origSubtle.importKey(
+        'spki',
+        fromB64Url(key.publicKeySpki),
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        false,
+        ['verify'],
+      );
+      const verified = await origSubtle.verify(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        subtleKey,
+        fromB64Url(headers[HEADER_APPROVAL_SIGNATURE]),
+        payload as BufferSource,
+      );
+      expect(verified).toBe(true);
+    } finally {
+      Object.defineProperty(crypto, 'subtle', { value: origSubtle, configurable: true });
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not fall through to a second OOB prompt when WebAuthn enrollment OOB is cancelled', async () => {
+    const origSecureContext = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    const origCredentials = Object.getOwnPropertyDescriptor(navigator, 'credentials');
+    const origPublicKeyCredential = globalThis.PublicKeyCredential;
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+    Object.defineProperty(navigator, 'credentials', {
+      value: {
+        create: vi.fn(async () => ({
+          rawId: new Uint8Array([1, 2, 3, 4]).buffer,
+          response: {
+            clientDataJSON: new Uint8Array([5, 6]).buffer,
+            attestationObject: new Uint8Array([7, 8]).buffer,
+          },
+        })),
+      },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'PublicKeyCredential', {
+      value: function PublicKeyCredential() {},
+      configurable: true,
+    });
+    const oobRequestCalls: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/status')) {
+        return new Response(
+          JSON.stringify({ enrolled: false, credential_ids: [], active_key_count: 0 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/webauthn/enroll/options')) {
+        return new Response(
+          JSON.stringify({
+            challenge_id: 'we_1',
+            challenge: 'AQIDBA',
+            rp_id: 'localhost',
+            user_id: 'dXNlcg',
+            user_name: 'owner',
+            exclude_credentials: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/webauthn/enroll/finish')) {
+        return new Response(
+          JSON.stringify({
+            enrolled: false,
+            credential_id: 'AQIDBA',
+            pending_oob: {
+              confirmation_id: 'oob_webauthn_1',
+              code: '1111-2222',
+              expires_in_secs: 300,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/oob/request')) {
+        oobRequestCalls.push(url);
+        return new Response(
+          JSON.stringify({ confirmation_id: 'oob_extra', code: '9999-8888', expires_in_secs: 300 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const attestPromise = ensureAttestedApprovalKey(true);
+      await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('1111-2222'));
+      approvalOobPrompt.value?.cancel();
+      await expect(attestPromise).rejects.toThrow('cancelled');
+      expect(oobRequestCalls).toHaveLength(0);
+      expect(approvalOobPrompt.value).toBeNull();
+    } finally {
+      if (origSecureContext) Object.defineProperty(window, 'isSecureContext', origSecureContext);
+      if (origCredentials) Object.defineProperty(navigator, 'credentials', origCredentials);
+      Object.defineProperty(globalThis, 'PublicKeyCredential', {
+        value: origPublicKeyCredential,
+        configurable: true,
+      });
+    }
+  });
+
+  it('signs confirmApprovalOobCode with the active approval key', async () => {
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {
+      invoke: vi.fn(async (_cmd: string, args: Record<string, unknown>) => ({
+        approval_key_id: String(args?.approvalKeyId ?? ''),
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+      })),
+    };
+    localStorage.setItem(DEVICE_ID_KEY, 'dev-confirmer');
+
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody: Record<string, unknown> | null = null;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/oob/confirm')) {
+        capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ confirmed: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    await confirmApprovalOobCode('1234-5678');
+    const key = getActiveApprovalKeyForTest();
+    expect(key?.attested).toBe(true);
+    expect(capturedBody).toEqual({ code: '1234-5678' });
+    expect(capturedHeaders[HEADER_APPROVAL_KEY_ID]).toBe(key?.id);
+    expect(capturedHeaders[HEADER_APPROVAL_SIGNATURE]).toBeTruthy();
+
+    const payload = new TextEncoder().encode(
+      `lucidos-oob-confirm-v1\n12345678\n${capturedHeaders[HEADER_APPROVAL_NONCE]}\n${capturedHeaders[HEADER_APPROVAL_TIMESTAMP]}`,
+    );
+    const subtleKey = await crypto.subtle.importKey(
+      'spki',
+      fromB64Url(key!.publicKeySpki),
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify'],
+    );
+    expect(
+      await crypto.subtle.verify(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        subtleKey,
+        fromB64Url(capturedHeaders[HEADER_APPROVAL_SIGNATURE]),
+        payload as BufferSource,
+      ),
+    ).toBe(true);
+  });
+});

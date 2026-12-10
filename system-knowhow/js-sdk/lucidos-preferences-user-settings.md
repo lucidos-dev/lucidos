@@ -23,11 +23,8 @@ Status indicators stay unchanged.
 A read naming no
 device gets only the global rows. The device id is per-workspace, and an app
 never handles it. An app frame names its device, and the host substitutes the
-id. A standalone app tab reads the id itself.
-
-A popped-out tab follows the shell it left, named by the `?device=` in its URL,
-so it keeps that shell's theme. Otherwise the tab reads the workspace-scoped
-`ws:<slug>:lucidos-device-id`. Pass `null` to fetch only global preferences.
+id. A popped-out app uses the device and appearance of the workspace shell
+that contains its frame. Pass `null` to fetch only global preferences.
 
 A remote workspace's popout is a shell tab with no `?device=` (ADR 0726). It
 uses the browser's own device for that workspace. From the desktop client, that
@@ -38,11 +35,11 @@ can differ from the shell it left.
 `model_permission_answer`. Those are security settings the user changes in
 Settings. It also refuses the keys
 that choose what a coding-agent session spawns (`coding_agent_claude_path`,
-`coding_agent_codex_path`, `coding_agent_pi_path`, `coding_agent_claude_permission_mode`), and
+`coding_agent_codex_path`, `coding_agent_copilot_path`, `coding_agent_pi_path`, `coding_agent_claude_permission_mode`), and
 `opencode_free_enabled`, which sends chat to an anonymous third-party relay.
 
-The generated preference catalog includes `intelligence_ladder_pi` as an
-owner-managed key. Use the intelligence ladder commands to request edits.
+The generated preference catalog includes `intelligence_ladder_copilot` and
+`intelligence_ladder_pi` as owner-managed keys. Use the intelligence ladder commands to request edits.
 
 Engine bookkeeping, such as the last backup's outcome in `backup_last_run`, is
 not a setting: `get()` leaves it out, and `set()` refuses it.
@@ -170,7 +167,7 @@ decides which app a frame is, and nothing the app sends can name another.
 **Await `ready` before the first read.** The frame cannot read the shell's
 storage directly, so the SDK fetches this app's values once at load. Reads are
 synchronous after that. A read before `ready` resolves sees nothing stored, and
-the console says so once. `ready` resolves at once in a standalone app tab.
+the console says so once. Popped-out apps use the same storage bridge.
 
 ```js
 await lucidos.storage.ready;
@@ -265,7 +262,7 @@ interface NavigateUi {
   /** Only with `target: 'new-chat'`: the compose text to prefill. */
   prompt?: string;
   /** Only with `target: 'new-chat'`: the coding agent backend to preselect. */
-  coding_agent?: 'claude-code' | 'codex' | 'pi';
+  coding_agent?: 'claude-code' | 'codex' | 'copilot' | 'pi';
   /** Only with `target: 'new-chat'`: the coding target to preselect. A registered
    *  repository (name or id) or `data/apps/<id>`. */
   folder?: string;
@@ -319,7 +316,7 @@ interface NotificationListResult {
 
 ### Tap shapes: examples
 
-The SDK exposes `list` / `markRead` / `markAllRead` for reading the inbox. Create a notification with `lucidos.request('/notifications', …)`. Each `body` below is the wire shape the `lucidos notify` CLI and the `send_notification` LLM tool also take. The examples run from an app frame or a standalone app tab.
+The SDK exposes `list` / `markRead` / `markAllRead` for reading the inbox. Create a notification with `lucidos.request('/notifications', …)`. Each `body` below is the wire shape the `lucidos notify` CLI and the `send_notification` LLM tool also take. The examples run from an app frame, including an app popout.
 
 ```js
 // Default: open the inbox detail showing the message body. Use this for any

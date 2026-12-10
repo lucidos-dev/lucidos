@@ -552,8 +552,8 @@ fn check_effort_fits_model(
 ) -> Result<(), BoxError> {
     let menu = match agent {
         Some(crate::CliCodingAgent::Codex) => CODEX_MENU,
-        // Pi uses Vertex capabilities from the engine registry.
-        Some(crate::CliCodingAgent::Pi) => return Ok(()),
+        // Pi and Copilot query capabilities from the engine registry.
+        Some(crate::CliCodingAgent::Pi | crate::CliCodingAgent::Copilot) => return Ok(()),
         _ => CC_MENU,
     };
     let Some(allowed) = models_offering(menu, effort) else {
@@ -887,6 +887,9 @@ mod tests {
         );
         assert!(check_effort_fits_model(None, Some("opus"), "max").is_ok());
         assert!(check_effort_fits_model(Some(CliCodingAgent::Codex), None, "high").is_ok());
+        assert!(
+            check_effort_fits_model(Some(CliCodingAgent::Copilot), Some("fusion"), "max").is_ok()
+        );
     }
 
     #[test]

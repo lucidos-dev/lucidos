@@ -24,6 +24,7 @@ pub fn router() -> Router<GatewayState> {
         .merge(crate::users_api::legacy_routes())
         .merge(crate::device_names_api::import_routes())
         .merge(crate::pairing_requests::routes())
+        .merge(crate::approval_keys::routes())
         .route_layer(middleware::from_fn(crate::control::control_authz))
         .route("/session", get(session))
         .route("/pair", post(pair))

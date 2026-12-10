@@ -18,8 +18,27 @@ pub struct Batch {
 
 pub fn items_digest(items: &[BatchItem]) -> Result<String, serde_json::Error> {
     use sha2::{Digest, Sha256};
+    let canonical: Vec<BatchItem> = items
+        .iter()
+        .map(|item| match item {
+            BatchItem::TriggerFolderGrant {
+                trigger_id,
+                definition_digest,
+                grant,
+                queue_entry_id,
+                run_thread_id,
+            } => BatchItem::TriggerFolderGrant {
+                trigger_id: trigger_id.clone(),
+                definition_digest: definition_digest.clone(),
+                grant: crate::core::snapshot::manifest::sorted_json(grant),
+                queue_entry_id: *queue_entry_id,
+                run_thread_id: *run_thread_id,
+            },
+            other => other.clone(),
+        })
+        .collect();
     Ok(crate::core::hex::hex_lower(&Sha256::digest(
-        serde_json::to_vec(items)?,
+        serde_json::to_vec(&canonical)?,
     )))
 }
 
@@ -238,5 +257,27 @@ mod review_selection_tests {
             option_id: "opt-0".into(),
         };
         assert!(items[0].review_selection(&allow).is_none());
+    }
+
+    #[test]
+    fn items_digest_is_invariant_to_trigger_folder_grant_key_order() {
+        let run_thread_id = Uuid::nil();
+        let make = |grant: serde_json::Value| {
+            vec![BatchItem::TriggerFolderGrant {
+                trigger_id: "t1".into(),
+                definition_digest: "def".into(),
+                grant,
+                queue_entry_id: None,
+                run_thread_id,
+            }]
+        };
+        let a: serde_json::Value =
+            serde_json::from_str(r#"{"path":"/tmp","mode":"read"}"#).unwrap();
+        let b: serde_json::Value =
+            serde_json::from_str(r#"{"mode":"read","path":"/tmp"}"#).unwrap();
+        assert_eq!(
+            items_digest(&make(a)).unwrap(),
+            items_digest(&make(b)).unwrap()
+        );
     }
 }

@@ -5,6 +5,11 @@ use std::path::PathBuf;
 
 const MOUNTED_ELSEWHERE: &[(&str, &str, &str)] = &[
     (
+        "diagnostic_drop.rs",
+        "fetch_and_import_share_a_receipt_without_exposing_credentials",
+        "an inline test's own router",
+    ),
+    (
         "internal_faults.rs",
         "internal_faults_middleware_records_only_our_response_and_preserves_bodies",
         "an inline test's own router",
@@ -18,6 +23,11 @@ const MOUNTED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "apps.rs",
         "ui_router",
         "nested at /app, outside /api/v1, so the hatch cannot address it",
+    ),
+    (
+        "apps.rs",
+        "service_worker_requests_under_app_paths_are_refused",
+        "an inline test's own router",
     ),
     (
         "frame_file_cors.rs",
@@ -513,6 +523,7 @@ mod guard_tests {
         let crates_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let proxy_api_dir = crates_dir.join("lucidos-api-proxy/src/api");
         let threads_api_dir = crates_dir.join("lucidos-api-threads/src/api");
+        let diagnostics_api_dir = crates_dir.join("lucidos-api-diagnostics/src/api");
         let mod_src =
             std::fs::read_to_string(api_dir.join("mod.rs")).expect("api/mod.rs is readable");
         let proxy_mod_src = std::fs::read_to_string(proxy_api_dir.join("mod.rs"))
@@ -526,6 +537,12 @@ mod guard_tests {
             crates_dir.join("lucidos-engine-bin/src/wiring/api_threads.rs"),
         )
         .expect("wiring/api_threads.rs is readable");
+        let diagnostics_mod_src = std::fs::read_to_string(diagnostics_api_dir.join("mod.rs"))
+            .expect("lucidos-api-diagnostics api/mod.rs is readable");
+        let diagnostics_wiring_src = std::fs::read_to_string(
+            crates_dir.join("lucidos-engine-bin/src/wiring/api_diagnostics.rs"),
+        )
+        .expect("wiring/api_diagnostics.rs is readable");
         let main_src = std::fs::read_to_string(crates_dir.join("lucidos-engine-bin/src/main.rs"))
             .expect("engine-bin main.rs is readable");
         let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -552,8 +569,16 @@ mod guard_tests {
                 && threads_mod_src.contains(&format!(".merge({module}::router())"))
                 && threads_wiring_src.contains("lucidos_api_threads::thread_routes()")
                 && main_src.contains("wiring::api_threads::routes()");
+            let mounted_in_diagnostics_crate = hit.source_path.starts_with(&diagnostics_api_dir)
+                && hit.func == "router"
+                && diagnostics_mod_src.contains(&format!(".merge({module}::router())"))
+                && diagnostics_wiring_src.contains("lucidos_api_diagnostics::diagnostic_routes()")
+                && main_src.contains("wiring::api_diagnostics::routes()");
             assert!(
-                mounted_in_mod || mounted_in_proxy_crate || mounted_in_threads_crate,
+                mounted_in_mod
+                    || mounted_in_proxy_crate
+                    || mounted_in_threads_crate
+                    || mounted_in_diagnostics_crate,
                 "{}::{} registers a route and nothing says where it is mounted. Merge it \
              into create_router, or declare it in MOUNTED_ELSEWHERE.",
                 hit.file,

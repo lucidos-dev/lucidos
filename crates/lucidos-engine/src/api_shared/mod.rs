@@ -405,6 +405,9 @@ pub fn split_repo_locator(file_path: &str) -> Option<(&str, &str, &str)> {
 pub const DOCUMENT_SANDBOX_CSP: &str =
     "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads";
 
+pub const APP_DOCUMENT_SANDBOX_CSP: &str =
+    "sandbox allow-scripts allow-forms allow-downloads allow-modals allow-popups allow-popups-to-escape-sandbox; object-src 'none'";
+
 pub fn is_active_document(content_type: &str) -> bool {
     let essence = content_type
         .split(';')

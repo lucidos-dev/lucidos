@@ -5,6 +5,7 @@
 - **Amends**: [0861](0861-managed-coding-agent-installs-and-updates.md):
   the update target for automatic and default manual updates.
 - **Relates to**: 0031, 0388, 0715, 0831.
+- **Amended by**: [0885](0885-unified-managed-coding-agent-updates.md) unifies managed updates for all four coding agents.
 
 ## Context
 

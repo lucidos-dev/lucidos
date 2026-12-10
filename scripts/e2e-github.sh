@@ -52,6 +52,8 @@ source "$SCRIPT_DIR/lib/e2e.sh"
 source "$SCRIPT_DIR/lib/e2e_github.sh"
 # shellcheck source=scripts/lib/github_auth.sh
 source "$SCRIPT_DIR/lib/github_auth.sh"
+# shellcheck source=scripts/lib/prune_old_entries.sh
+source "$SCRIPT_DIR/lib/prune_old_entries.sh"
 
 suites=()
 api_args=()
@@ -227,8 +229,26 @@ else
     run_id="$(e2e_github_run_id)"
     branch="$(e2e_github_branch "$run_id")"
 fi
-out_dir="$PROJECT_DIR/test-results/github/$run_id"
-mkdir -p "$out_dir"
+results_dir="$PROJECT_DIR/test-results/github"
+out_dir="$results_dir/$run_id"
+mkdir -p "$results_dir"
+# Reattaching can reuse an old directory without adding a directory entry.
+# Refresh an existing directory immediately so a sweep already holding the
+# exclusive lock sees the new mtime before removing it, then coordinate under
+# the shared lock while ensuring the directory exists.
+if [ -d "$out_dir" ] && [ ! -L "$out_dir" ]; then
+    touch -cm "$out_dir" 2>/dev/null || true
+fi
+if [ ! -L "$results_dir" ]; then
+    (
+        flock_open 9 "$(prune_old_entries_lock_path "$results_dir")" sh >/dev/null 2>&1 || true
+        mkdir -p "$out_dir"
+        if [ ! -L "$out_dir" ]; then touch -cm "$out_dir"; fi
+    )
+else
+    mkdir -p "$out_dir"
+    if [ ! -L "$out_dir" ]; then touch -cm "$out_dir"; fi
+fi
 request="$out_dir/e2e-request.json"
 
 remote_suites=()
@@ -261,6 +281,7 @@ json.dump({
     "browser": {"projects": projects.split(), "specs": specs.split(), "pw_args": rest[split + 1:]},
 }, open(path, "w"), indent=2)
 PY
+prune_old_entries "$results_dir" "$run_id" d "$E2E_GITHUB_RUN_ID_PATTERN"
 
 echo "[e2e-github] run $run_id: remote ${remote_suites[*]:-nothing}; local Claude Code specs: ${#local_specs[@]}"
 

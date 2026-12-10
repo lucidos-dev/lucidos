@@ -1912,3 +1912,49 @@ fn the_mcp_ask_tool_mints_the_prefix_the_gate_counts() {
         "the CLI's question id must start with {MCP_ASK_ID_PREFIX:?}"
     );
 }
+
+#[tokio::test]
+async fn copilot_ask_user_is_not_work_and_its_forwarded_refusal_unblocks_retry() {
+    let (pool, db) = setup_test_db().await;
+    let t = Uuid::new_v4();
+    insert(
+        &pool,
+        t,
+        "MessageReceived",
+        json!({ "text": "or do we have smth that could run?", "mode": "human" }),
+    )
+    .await;
+    // Even if an `ask_user` tool-call row is present, it is a question tool, not work.
+    cc_tool(&pool, t, crate::runtime::COPILOT_ASK_USER_TOOL).await;
+    assert_eq!(
+        refuse_card(&pool, t, "copilot-q-1", &json!([]), None, None).await,
+        None,
+        "Copilot's ask_user must not count itself as unreported tool work"
+    );
+
+    // Real unreported tool work still refuses on the first ask, and the
+    // Copilot-formatted forwarded refusal unlocks the second try.
+    cc_tool(&pool, t, "bash").await;
+    let first = refuse_card(&pool, t, "copilot-q-2", &json!([]), None, None)
+        .await
+        .expect("real tool work with no prose must refuse on the first ask");
+    let formatted_copilot_result = format!("User responded: {}", first.text());
+    insert(
+        &pool,
+        t,
+        "CodingAgentToolResult",
+        json!({
+            "name": crate::runtime::COPILOT_ASK_USER_TOOL,
+            "result": formatted_copilot_result,
+            "success": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        refuse_card(&pool, t, "copilot-q-3", &json!([]), None, None).await,
+        None,
+        "Copilot's forwarded refusal keeps REFUSAL_MARKER inside the window so retry passes"
+    );
+
+    teardown_test_db(&db).await;
+}

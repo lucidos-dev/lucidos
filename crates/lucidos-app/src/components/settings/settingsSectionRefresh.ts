@@ -12,8 +12,10 @@ import { loadGatewayUsers } from '../../store/actions/gatewayUsers';
 import { reloadRemoteGatewayLists } from '../../store/actions/remoteGatewayManage';
 import { loadOAuthAccounts } from '../../store/actions/oauth';
 import { refreshRepositories } from '../../store/actions/repositoriesLoader';
+import { loadDiagnosticFaults } from '../../store/diagnostics';
 
 export const SETTINGS_SECTION_REFRESH: Partial<Record<SettingsSubview, PanelRefreshAction>> = {
+  debugging: loadDiagnosticFaults,
   models: () => Promise.all([
     loadPreferences(),
     loadChatModels(),

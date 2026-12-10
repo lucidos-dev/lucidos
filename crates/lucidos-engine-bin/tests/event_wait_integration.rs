@@ -597,6 +597,10 @@ async fn a_parked_hook_accepts_a_positioned_composer_reply() {
     .unwrap();
     assert_eq!(shown, ("Search is slow".into(), true));
     let answer_path = format!("/threads/{thread}/answer-question");
+    let answer = lucidos_engine::engine::thread_events::AnswerKind::FreeText {
+        text: "Platform".into(),
+        image_hashes: vec![],
+    };
     let reply = json!({
         "tool_use_id": card, "answer": { "kind": "FreeText", "text": "Platform" },
         "event_id": Uuid::new_v4(), "input_chain": chain, "input_seq": 2, "compose_epoch": epoch,
@@ -606,7 +610,36 @@ async fn a_parked_hook_accepts_a_positioned_composer_reply() {
     let (status, body) =
         send_with_headers(&app, "POST", &answer_path, reply.clone(), app_headers).await;
     assert_eq!(status, 403, "{body}");
-    let (status, body) = send(&app, "POST", &answer_path, reply).await;
+    let (status, body) = send(&app, "POST", &answer_path, reply.clone()).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        body.get("reason").and_then(|v| v.as_str()),
+        Some(
+            lucidos_api::test_support::lucidos_gateway_stamp::owner_approval::REASON_APPROVAL_ATTESTATION_REQUIRED
+        ),
+        "{body}"
+    );
+    let thread_str = thread.to_string();
+    let card_str = card.to_string();
+    let decision = answer.canonical_approval_decision();
+    let binding =
+        lucidos_api::test_support::lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+            card_kind:
+                lucidos_api::test_support::lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::AnswerQuestion,
+            thread_id: &thread_str,
+            card_or_request_id: &card_str,
+            decision: &decision,
+            persist_scope: "",
+            always_deny: false,
+        };
+    let mut owner_headers = axum::http::HeaderMap::new();
+    lucidos_api::api::gateway_stamp::test_support::insert_owner_approval_stamp(
+        &mut owner_headers,
+        "device-abc",
+        "ak_hook_test",
+        &binding,
+    );
+    let (status, body) = send_with_headers(&app, "POST", &answer_path, reply, owner_headers).await;
     assert_eq!(status, 200, "{body}");
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {

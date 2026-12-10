@@ -224,6 +224,7 @@ pub(crate) impl LucidosEngine {
         let mut explicit_image_idxs: Vec<usize> = Vec::new();
         let mut images: Vec<String> = Vec::new();
         let mut last_tool_call: Option<(String, String)> = None;
+        let mut last_failure_retry_fingerprint = None;
         let mut failed_lookup: Option<FailedLookup> = None;
         let mut consecutive_same_call = 0;
         let mut consecutive_failing_call = 0usize;
@@ -1517,15 +1518,17 @@ pub(crate) impl LucidosEngine {
                 let call_key = derive_call_key(current_tool, current_args);
 
                 let current_call = (current_tool.clone(), call_key.clone());
-                let is_repeat = Some(&current_call) == last_tool_call.as_ref();
-                if is_repeat {
+                if Some(&current_call) == last_tool_call.as_ref() {
                     consecutive_same_call += 1;
                 } else {
                     consecutive_same_call = 1;
                     last_tool_call = Some(current_call);
                 }
+                let fingerprint = failure_retry_fingerprint(current_tool, current_args);
+                let is_retry =
+                    last_failure_retry_fingerprint.replace(fingerprint) == Some(fingerprint);
                 consecutive_failing_call =
-                    next_failure_streak(is_repeat, last_call_was_error, consecutive_failing_call);
+                    next_failure_streak(is_retry, last_call_was_error, consecutive_failing_call);
 
                 if current_tool == tn::LIST_FILES && consecutive_same_call >= 2 {
                     if let Some(ref cached) = cached_list_files {
@@ -1686,7 +1689,7 @@ pub(crate) impl LucidosEngine {
                         target
                     );
                     let stop_msg = format!(
-                        "STOP: Your call to {} on '{}' failed earlier. This identical retry will not run. Use the results you already have, or resolve the underlying error before retrying.",
+                        "STOP: The same call to {} on '{}' with the same arguments failed earlier. This retry will not run. Change the call to address the error, or use the results you have.",
                         current_tool, target
                     );
                     push_circuit_breaker(messages, &response, &stop_msg);
@@ -1695,6 +1698,7 @@ pub(crate) impl LucidosEngine {
             } else {
                 consecutive_same_call = 0;
                 last_tool_call = None;
+                last_failure_retry_fingerprint = None;
                 consecutive_failing_call = 0;
                 last_call_was_error = false;
             }

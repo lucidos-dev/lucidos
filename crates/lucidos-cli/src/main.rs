@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
+mod approvals;
 mod ask_user_question_hook;
 mod await_event;
 mod background_task;
@@ -25,6 +26,7 @@ mod credentials;
 mod data;
 mod data_store;
 mod devices;
+mod diagnostic_bundle;
 mod diagnostic_log;
 mod event_waits;
 mod events;
@@ -107,6 +109,11 @@ enum Command {
     DataStore {
         #[command(subcommand)]
         action: DataStoreCmd,
+    },
+    /// Request an owner-approved diagnostic send or manage the diagnostic inbox.
+    DiagnosticBundle {
+        #[command(subcommand)]
+        action: diagnostic_bundle::Action,
     },
     /// Query sanitized engine, gateway and desktop client logs (agents only).
     #[command(name = "diagnostic-log")]
@@ -286,6 +293,15 @@ enum Command {
         #[arg(long, requires = "gateway")]
         admin: bool,
     },
+    /// Confirm an out-of-band approval session key for a browser on
+    /// plain-HTTP LAN or without a platform authenticator.
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalsAction,
+        /// Gateway port, when it is not on 5252 (packaged) or 5251 (dev).
+        #[arg(long, global = true)]
+        port: Option<u16>,
+    },
     /// List or revoke the devices paired with this machine's gateway.
     ///
     /// While any device is paired, a code from `lucidos pair` waits for a
@@ -392,14 +408,15 @@ enum Command {
     /// Decide whether the user should read this thread's latest reply.
     ///
     /// Every turn ends with this read decision, run before your final message.
-    /// `yes` ONLY for info to learn or act on outside this thread (no
-    /// continuation here), or when they said they would read it later: once
-    /// your turn ends, the thread is listed under Review until they have seen
-    /// it. With no ready change, NEVER end on `yes` when there is a way forward
-    /// in this thread (proposed fixes, recommendations, next steps): use your
-    /// question tool instead. `no` for an acknowledgement, a plain "done", or a
-    /// change ready to apply, which Review lists already. It does not notify.
-    /// Acts on `$LUCIDOS_THREAD_ID` and takes no thread argument.
+    /// `yes` for a standalone answer, lookup, report, or outside-thread info
+    /// (no continuation here), or when asked to read later. Once your turn
+    /// ends, the thread stays under Review until they have seen it.
+    ///
+    /// With no ready change, NEVER end on `yes` when a way forward remains here
+    /// (fixes, recommendations, next steps): use your question tool instead. `no` for an acknowledgement, a
+    /// plain "done", or a change ready to apply, which Review lists already. It
+    /// does not notify. Acts on `$LUCIDOS_THREAD_ID` and takes no thread
+    /// argument.
     #[command(name = "request-read")]
     RequestRead {
         /// `yes` or `no`. Required: there is no default.
@@ -1556,8 +1573,9 @@ enum ConfinementTestsCmd {
 #[derive(Subcommand)]
 enum ReviewCmd {
     /// Fan out parallel read-only review sub-threads across installed and
-    /// servable coding-agent families (`claude-code`, `codex`, `pi`) with
-    /// `wake-when-all-done`.
+    /// servable coding-agent families (`claude-code`, `pi`, `copilot`) with
+    /// `wake-when-all-done`. Codex reviews are disabled (ADR 0858); use an
+    /// OpenAI model with Pi instead.
     Spawn {
         /// Base git ref or commit SHA for the review diff (`<base>...<head>`).
         #[arg(long)]
@@ -1575,7 +1593,8 @@ enum ReviewCmd {
         /// Path to a file containing the custom review prompt.
         #[arg(long = "prompt-file", conflicts_with = "prompt")]
         prompt_file: Option<std::path::PathBuf>,
-        /// Optional subset of coding-agent families (`claude-code`, `codex`, `pi`).
+        /// Optional subset of coding-agent families (`claude-code`, `pi`, `copilot`).
+        /// Codex reviews are disabled (ADR 0858); use an OpenAI model with Pi instead.
         #[arg(long)]
         families: Vec<String>,
         /// Review scope: `full` (Round 1 tiered review) or `delta` (Round 2+
@@ -1891,6 +1910,15 @@ enum ExternalAddressAction {
 }
 
 #[derive(Subcommand)]
+enum ApprovalsAction {
+    /// Confirm an 8-digit approval-key code shown in a browser session.
+    Confirm {
+        /// The 8-digit confirmation code (with or without hyphen).
+        code: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum DevicesAction {
     /// Print each paired device: its id, its name and when it was last seen.
     List,
@@ -2086,6 +2114,7 @@ pub(crate) enum CliCodingAgent {
     ClaudeCode,
     Codex,
     Pi,
+    Copilot,
 }
 
 impl CliCodingAgent {
@@ -2094,6 +2123,7 @@ impl CliCodingAgent {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Pi => "pi",
+            Self::Copilot => "copilot",
         }
     }
 }
@@ -2106,6 +2136,7 @@ pub(crate) enum CliLadderSurface {
     ClaudeCode,
     Codex,
     Pi,
+    Copilot,
 }
 
 impl CliLadderSurface {
@@ -2115,6 +2146,7 @@ impl CliLadderSurface {
             Self::ClaudeCode => CliCodingAgent::ClaudeCode.as_wire(),
             Self::Codex => CliCodingAgent::Codex.as_wire(),
             Self::Pi => CliCodingAgent::Pi.as_wire(),
+            Self::Copilot => CliCodingAgent::Copilot.as_wire(),
         }
     }
 }
@@ -2651,6 +2683,10 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                 Ok(0)
             }
         },
+        Command::DiagnosticBundle { action } => {
+            diagnostic_bundle::run(&resolve_from_env()?, action)?;
+            Ok(0)
+        }
         Command::DiagnosticLog { action } => {
             let ws = resolve_from_env()?;
             match action {
@@ -3053,6 +3089,12 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                 qr: qr || host.is_some(),
                 host: host.as_deref(),
             })?;
+            Ok(0)
+        }
+        Command::Approvals { action, port } => {
+            match action {
+                ApprovalsAction::Confirm { code } => approvals::cmd_confirm(&code, port)?,
+            }
             Ok(0)
         }
         Command::Devices { action, port } => {
@@ -3864,6 +3906,35 @@ mod tests {
         assert_eq!(args.coding_agent_model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(args.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(args.message, "- work");
+    }
+
+    #[test]
+    fn spawn_thread_accepts_copilot_coding_agent() {
+        let cli = Cli::try_parse_from([
+            "lucidos",
+            "spawn-thread",
+            "--to",
+            "dev",
+            "--message",
+            "work",
+            "--coding-agent",
+            "copilot",
+            "--coding-agent-model",
+            "fusion",
+            "--reasoning-effort",
+            "high",
+        ])
+        .unwrap();
+        let Command::SpawnThread(args) = cli.command else {
+            panic!("expected spawn-thread");
+        };
+        assert_eq!(
+            args.coding_agent.map(CliCodingAgent::as_wire),
+            Some("copilot")
+        );
+        assert_eq!(args.coding_agent_model.as_deref(), Some("fusion"));
+        assert_eq!(args.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(CliLadderSurface::Copilot.as_wire(), "copilot");
     }
 
     #[test]

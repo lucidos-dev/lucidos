@@ -245,8 +245,9 @@ describe('describeContinuationReason', () => {
 });
 
 describe('describeCancelCause', () => {
-  it('mentions the Cancel button for user_stop', () => {
-    expect(describeCancelCause('user_stop')).toMatch(/cancel/i);
+  it('describes user_stop without claiming the user pressed Cancel', () => {
+    const text = describeCancelCause('user_stop');
+    expect(text).toBe('You stopped the reply while it was running.');
   });
   it('mentions apply/discard/archive for user_action', () => {
     expect(describeCancelCause('user_action')).toMatch(/appl|discard|archiv/i);

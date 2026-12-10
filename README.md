@@ -145,7 +145,7 @@ from other devices:
   `lucidos pair --gateway`. On the opening machine, **Add a remote gateway**
   takes the HTTPS address and the secret. The workspaces then list as
   `<slug>@<name>` for every device paired with the opening gateway.
-  See [`Paired gateways`](system-knowhow/remote-access/settings-access-2.md#paired-gateways).
+  See [`Paired gateways`](https://github.com/lucidos-dev/lucidos/blob/main/system-knowhow/remote-access/settings-access-2.md#paired-gateways).
 
 **Always-on service & multiple gateways.** The default install registers a
 **user-level service** named after the instance. On macOS a launchd LaunchAgent

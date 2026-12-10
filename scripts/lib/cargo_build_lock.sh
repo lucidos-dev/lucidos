@@ -39,9 +39,7 @@ _cargo_build_lock_holder() {
 # Takes cargo's lock on profile directory $2 exclusively on descriptor $1,
 # without waiting, so no cargo starts there until the caller closes it. A cargo
 # that tries meanwhile prints "Blocking waiting for file lock" and waits.
-# Returns 1 when another process holds it. With no perl it takes nothing and
-# returns 0: the caller's `_cargo_build_lock_holder` check is all it has.
+# Returns nonzero on contention or if the host cannot take the lock.
 cargo_build_lock_take() { # <fd> <profile-dir>
-    command -v perl >/dev/null 2>&1 || return 0
     flock_try "$1" "$2/.cargo-lock" ex
 }

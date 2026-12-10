@@ -66,6 +66,12 @@ pub(crate) fn gateway_owns_header(name: &HeaderName, keep_handover: bool) -> boo
         || n.eq_ignore_ascii_case(crate::stack::HEADER_DEVICE_LABEL)
         || n.eq_ignore_ascii_case(lucidos_gateway_stamp::HEADER_GATEWAY_STAMP)
         || n.eq_ignore_ascii_case(lucidos_gateway_stamp::HEADER_DEVICE_SESSION)
+        || n.eq_ignore_ascii_case(
+            lucidos_gateway_stamp::owner_approval::HEADER_OWNER_APPROVAL_STAMP,
+        )
+        || n.eq_ignore_ascii_case(
+            lucidos_gateway_stamp::owner_approval::HEADER_OWNER_APPROVAL_KEY_ID,
+        )
         || n.eq_ignore_ascii_case(lucidos_gateway_stamp::HEADER_CALLER_WORKSPACE)
         || n.eq_ignore_ascii_case(lucidos_gateway_stamp::HEADER_CALLER_THREAD)
         || n.eq_ignore_ascii_case(lucidos_gateway_stamp::HEADER_CALLER_VERDICT)
@@ -80,6 +86,9 @@ pub(crate) fn gateway_owns_header(name: &HeaderName, keep_handover: bool) -> boo
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_CONTRACT)
         || n.eq_ignore_ascii_case(crate::relay_navigation::WAIT_HEADER)
         || crate::relay::RELAY_USER_HEADERS
+            .iter()
+            .any(|h| n.eq_ignore_ascii_case(h))
+        || crate::relay::RELAY_OWNER_APPROVAL_HEADERS
             .iter()
             .any(|h| n.eq_ignore_ascii_case(h))
         || n.eq_ignore_ascii_case(crate::oauth_callback::HEADER_LOCAL_BROWSER)
@@ -173,6 +182,455 @@ fn strip_frame_capability(path_and_query: &str) -> Cow<'_, str> {
     }
 }
 
+const MAX_APPROVAL_BODY_BYTES: usize = 256 * 1024;
+
+enum ApprovalRoute<'a> {
+    AnswerQuestion { thread_id: &'a str },
+    CommandPermission,
+    McpPermission,
+    CodingAgentPermission,
+}
+
+fn match_owner_approval_route(rest: &str) -> Option<ApprovalRoute<'_>> {
+    let path = rest.split('?').next().unwrap_or(rest);
+    if path == "/api/v1/command-permission/consent" {
+        return Some(ApprovalRoute::CommandPermission);
+    }
+    if path == "/api/v1/mcp-permission/consent" {
+        return Some(ApprovalRoute::McpPermission);
+    }
+    if path == "/api/v1/mcp/consent" {
+        return Some(ApprovalRoute::CodingAgentPermission);
+    }
+    let after = path.strip_prefix("/api/v1/threads/")?;
+    let thread_id = after.strip_suffix("/answer-question")?;
+    if !thread_id.is_empty() && !thread_id.contains('/') {
+        return Some(ApprovalRoute::AnswerQuestion { thread_id });
+    }
+    None
+}
+
+fn has_approval_signature_headers(headers: &HeaderMap) -> bool {
+    use lucidos_gateway_stamp::owner_approval::{
+        HEADER_APPROVAL_KEY_ID, HEADER_APPROVAL_NONCE, HEADER_APPROVAL_SIGNATURE,
+        HEADER_APPROVAL_TIMESTAMP,
+    };
+    headers.contains_key(HEADER_APPROVAL_KEY_ID)
+        || headers.contains_key(HEADER_APPROVAL_NONCE)
+        || headers.contains_key(HEADER_APPROVAL_TIMESTAMP)
+        || headers.contains_key(HEADER_APPROVAL_SIGNATURE)
+}
+
+fn approval_error_response(reason: &str, message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": message,
+            "reason": reason,
+        })),
+    )
+        .into_response()
+}
+
+struct OwnedApprovalBinding {
+    card_kind: lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind,
+    thread_id: String,
+    card_or_request_id: String,
+    decision: String,
+    persist_scope: String,
+    always_deny: bool,
+}
+
+impl OwnedApprovalBinding {
+    fn as_ref(&self) -> lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding<'_> {
+        lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+            card_kind: self.card_kind,
+            thread_id: &self.thread_id,
+            card_or_request_id: &self.card_or_request_id,
+            decision: &self.decision,
+            persist_scope: &self.persist_scope,
+            always_deny: self.always_deny,
+        }
+    }
+}
+
+fn extract_owner_approval_binding(
+    route: ApprovalRoute<'_>,
+    headers: &HeaderMap,
+    body_bytes: &[u8],
+) -> Result<OwnedApprovalBinding, String> {
+    use lucidos_gateway_stamp::owner_approval::{OwnerApprovalCardKind, HEADER_APPROVAL_THREAD_ID};
+
+    let json: serde_json::Value = serde_json::from_slice(body_bytes)
+        .map_err(|_| "malformed approval JSON body".to_string())?;
+    let header_thread_id = headers
+        .get(HEADER_APPROVAL_THREAD_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    match route {
+        ApprovalRoute::AnswerQuestion { thread_id } => {
+            let tool_use_id = json
+                .get("tool_use_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing tool_use_id".to_string())?;
+            let answer = json
+                .get("answer")
+                .ok_or_else(|| "missing answer".to_string())?;
+            let decision = canonical_answer_decision(answer)?;
+            Ok(OwnedApprovalBinding {
+                card_kind: OwnerApprovalCardKind::AnswerQuestion,
+                thread_id: thread_id.to_string(),
+                card_or_request_id: tool_use_id.to_string(),
+                decision,
+                persist_scope: String::new(),
+                always_deny: false,
+            })
+        }
+        ApprovalRoute::CommandPermission
+        | ApprovalRoute::McpPermission
+        | ApprovalRoute::CodingAgentPermission => {
+            let request_id = json
+                .get("request_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing request_id".to_string())?;
+            let allowed = json
+                .get("allowed")
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| "missing allowed boolean".to_string())?;
+            let persist_scope = json
+                .get("persist_scope")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let raw_always_deny = json
+                .get("always_deny")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (card_kind, always_deny) = match route {
+                ApprovalRoute::CommandPermission => (
+                    OwnerApprovalCardKind::CommandPermission,
+                    raw_always_deny && !allowed,
+                ),
+                ApprovalRoute::McpPermission => (OwnerApprovalCardKind::McpPermission, false),
+                ApprovalRoute::CodingAgentPermission => (
+                    OwnerApprovalCardKind::CodingAgentPermission,
+                    raw_always_deny && !allowed,
+                ),
+                ApprovalRoute::AnswerQuestion { .. } => unreachable!(),
+            };
+            Ok(OwnedApprovalBinding {
+                card_kind,
+                thread_id: header_thread_id,
+                card_or_request_id: request_id.to_string(),
+                decision: if allowed { "allow" } else { "deny" }.to_string(),
+                persist_scope,
+                always_deny,
+            })
+        }
+    }
+}
+
+fn canonical_answer_decision(answer: &serde_json::Value) -> Result<String, String> {
+    let kind = answer
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing answer.kind".to_string())?;
+    match kind {
+        "Selected" => {
+            let option_id = answer
+                .get("option_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing answer.option_id".to_string())?;
+            Ok(format!("selected:{option_id}"))
+        }
+        "FreeText" => {
+            let text = answer
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing answer.text".to_string())?;
+            Ok(format!("free-text:{text}"))
+        }
+        "MultiSelected" => {
+            let ids: Vec<&str> = answer
+                .get("option_ids")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing answer.option_ids".to_string())?
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            let text = answer.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(format!("multi-selected:{}:{text}", ids.join(",")))
+        }
+        "HookInput" => {
+            let value = answer.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            let create = answer
+                .get("create")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(format!("hook-input:{create}:{value}"))
+        }
+        "Canceled" => Ok("canceled".to_string()),
+        "Superseded" => Ok("superseded".to_string()),
+        _ => Err(format!("unknown answer.kind: {kind}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) enum VerifiedOwnerApproval {
+    None,
+    Verified {
+        key_id: String,
+        binding_digest: String,
+        now: u64,
+    },
+}
+
+pub(crate) async fn verify_client_owner_approval(
+    method: &axum::http::Method,
+    rest: &str,
+    headers: &HeaderMap,
+    device: Option<&crate::auth::AuthenticatedDevice>,
+    approval_keys: Option<&std::sync::Arc<crate::approval_keys::ApprovalKeyRegistry>>,
+    body: Body,
+) -> Result<(Body, VerifiedOwnerApproval), Response> {
+    use lucidos_gateway_stamp::owner_approval::{
+        HEADER_APPROVAL_KEY_ID, HEADER_APPROVAL_NONCE, HEADER_APPROVAL_SIGNATURE,
+        HEADER_APPROVAL_TIMESTAMP, REASON_APPROVAL_ATTESTATION_REQUIRED,
+        REASON_APPROVAL_SIGNATURE_INVALID,
+    };
+
+    if method != axum::http::Method::POST {
+        return Ok((body, VerifiedOwnerApproval::None));
+    }
+    let Some(route) = match_owner_approval_route(rest) else {
+        return Ok((body, VerifiedOwnerApproval::None));
+    };
+    if !has_approval_signature_headers(headers) {
+        return Ok((body, VerifiedOwnerApproval::None));
+    }
+
+    let is_answer_question = matches!(route, ApprovalRoute::AnswerQuestion { .. });
+
+    let Some(device) = device else {
+        if is_answer_question {
+            return Ok((body, VerifiedOwnerApproval::None));
+        }
+        return Err(approval_error_response(
+            REASON_APPROVAL_ATTESTATION_REQUIRED,
+            "permission verification requires a paired device session",
+        ));
+    };
+    let Some(approval_keys) = approval_keys else {
+        if is_answer_question {
+            return Ok((body, VerifiedOwnerApproval::None));
+        }
+        return Err(approval_error_response(
+            REASON_APPROVAL_ATTESTATION_REQUIRED,
+            "gateway owner-approval verification is unavailable",
+        ));
+    };
+
+    let header_str = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let (Some(key_id), Some(nonce), Some(ts_str), Some(signature)) = (
+        header_str(HEADER_APPROVAL_KEY_ID),
+        header_str(HEADER_APPROVAL_NONCE),
+        header_str(HEADER_APPROVAL_TIMESTAMP),
+        header_str(HEADER_APPROVAL_SIGNATURE),
+    ) else {
+        return Err(approval_error_response(
+            REASON_APPROVAL_SIGNATURE_INVALID,
+            "incomplete owner-approval signature headers",
+        ));
+    };
+    let timestamp = ts_str.parse::<u64>().map_err(|_| {
+        approval_error_response(
+            REASON_APPROVAL_SIGNATURE_INVALID,
+            "invalid owner-approval timestamp header",
+        )
+    })?;
+
+    let bytes = axum::body::to_bytes(body, MAX_APPROVAL_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            approval_error_response(
+                REASON_APPROVAL_SIGNATURE_INVALID,
+                "could not read approval request body",
+            )
+        })?;
+    let binding = extract_owner_approval_binding(route, headers, &bytes)
+        .map_err(|msg| approval_error_response(REASON_APPROVAL_SIGNATURE_INVALID, &msg))?;
+
+    let now = chrono::Utc::now().timestamp();
+    let binding_ref = binding.as_ref();
+    let digest =
+        match approval_keys.verify_approval_signature(&crate::approval_keys::VerifyApprovalInput {
+            device_id: &device.id,
+            key_id,
+            nonce,
+            timestamp,
+            signature_b64: signature,
+            binding: &binding_ref,
+            now,
+        }) {
+            Ok(digest) => digest,
+            Err(crate::approval_keys::ApprovalVerifyError::AttestationRequired(_))
+                if is_answer_question =>
+            {
+                // Forward unstamped so the engine's is_engine_card check admits
+                // ordinary questions without forcing re-attestation after restart.
+                return Ok((Body::from(bytes), VerifiedOwnerApproval::None));
+            }
+            Err(err) => return Err(approval_error_response(err.reason(), err.message())),
+        };
+
+    Ok((
+        Body::from(bytes),
+        VerifiedOwnerApproval::Verified {
+            key_id: key_id.to_string(),
+            binding_digest: digest,
+            now: u64::try_from(now.max(0)).unwrap_or(0),
+        },
+    ))
+}
+
+struct OwnerApprovalProxyInput<'a> {
+    method: &'a axum::http::Method,
+    rest: &'a str,
+    headers: &'a HeaderMap,
+    device: Option<&'a crate::auth::AuthenticatedDevice>,
+    relayed: Option<&'a crate::relay::RelayedOwnerApproval>,
+    slug: &'a str,
+    stamp_key: Option<&'a StampKey>,
+    approval_keys: Option<&'a std::sync::Arc<crate::approval_keys::ApprovalKeyRegistry>>,
+}
+
+async fn maybe_verify_owner_approval(
+    input: &OwnerApprovalProxyInput<'_>,
+    body: Body,
+) -> Result<(Body, Vec<(&'static str, String)>), Response> {
+    use lucidos_gateway_stamp::owner_approval::{
+        HEADER_OWNER_APPROVAL_KEY_ID, HEADER_OWNER_APPROVAL_STAMP,
+        REASON_APPROVAL_ATTESTATION_REQUIRED, REASON_APPROVAL_SIGNATURE_INVALID,
+    };
+
+    if input.method != axum::http::Method::POST {
+        return Ok((body, Vec::new()));
+    }
+    let Some(route) = match_owner_approval_route(input.rest) else {
+        return Ok((body, Vec::new()));
+    };
+
+    if let Some(relayed) = input.relayed {
+        let Some(device) = input.device else {
+            return Err(approval_error_response(
+                REASON_APPROVAL_ATTESTATION_REQUIRED,
+                "permission verification requires a paired device session",
+            ));
+        };
+        let Some(stamp_key) = input.stamp_key else {
+            return Err(approval_error_response(
+                REASON_APPROVAL_ATTESTATION_REQUIRED,
+                "gateway owner-approval verification is unavailable",
+            ));
+        };
+        let Some(approval_keys) = input.approval_keys else {
+            return Err(approval_error_response(
+                REASON_APPROVAL_ATTESTATION_REQUIRED,
+                "gateway owner-approval verification is unavailable",
+            ));
+        };
+        let bytes = axum::body::to_bytes(body, MAX_APPROVAL_BODY_BYTES)
+            .await
+            .map_err(|_| {
+                approval_error_response(
+                    REASON_APPROVAL_SIGNATURE_INVALID,
+                    "could not read approval request body",
+                )
+            })?;
+        let binding = extract_owner_approval_binding(route, input.headers, &bytes)
+            .map_err(|msg| approval_error_response(REASON_APPROVAL_SIGNATURE_INVALID, &msg))?;
+        let actual_digest = binding.as_ref().digest();
+        if !crate::auth::ct_eq(&actual_digest, &relayed.binding_digest) {
+            return Err(approval_error_response(
+                REASON_APPROVAL_SIGNATURE_INVALID,
+                "relayed approval binding does not match request body",
+            ));
+        }
+        let now_i64 = chrono::Utc::now().timestamp();
+        approval_keys
+            .consume_relayed_nonce(&device.id, &relayed.nonce, relayed.claim_issued_at, now_i64)
+            .map_err(|err| approval_error_response(err.reason(), err.message()))?;
+        let now = u64::try_from(now_i64.max(0)).unwrap_or(0);
+        let claim = lucidos_gateway_stamp::Claim::OwnerApproval {
+            workspace_id: input.slug,
+            device_id: &device.id,
+            approval_key_id: &relayed.approval_key_id,
+            binding_digest: &actual_digest,
+        };
+        let stamp = stamp_key.sign(claim, now);
+        return Ok((
+            Body::from(bytes),
+            vec![
+                (HEADER_OWNER_APPROVAL_STAMP, stamp),
+                (
+                    HEADER_OWNER_APPROVAL_KEY_ID,
+                    relayed.approval_key_id.clone(),
+                ),
+            ],
+        ));
+    }
+
+    let (body, verified) = verify_client_owner_approval(
+        input.method,
+        input.rest,
+        input.headers,
+        input.device,
+        input.approval_keys,
+        body,
+    )
+    .await?;
+
+    let VerifiedOwnerApproval::Verified {
+        key_id,
+        binding_digest,
+        now,
+    } = verified
+    else {
+        return Ok((body, Vec::new()));
+    };
+
+    let (Some(device), Some(stamp_key)) = (input.device, input.stamp_key) else {
+        return Err(approval_error_response(
+            REASON_APPROVAL_ATTESTATION_REQUIRED,
+            "gateway owner-approval verification is unavailable",
+        ));
+    };
+
+    let claim = lucidos_gateway_stamp::Claim::OwnerApproval {
+        workspace_id: input.slug,
+        device_id: &device.id,
+        approval_key_id: &key_id,
+        binding_digest: &binding_digest,
+    };
+    let stamp = stamp_key.sign(claim, now);
+    Ok((
+        body,
+        vec![
+            (HEADER_OWNER_APPROVAL_STAMP, stamp),
+            (HEADER_OWNER_APPROVAL_KEY_ID, key_id),
+        ],
+    ))
+}
+
 /// What the gateway brings to one engine hop: its credentials, and where an
 /// upgrade registers its splice under the authenticated device.
 pub struct Hop<'a> {
@@ -180,6 +638,7 @@ pub struct Hop<'a> {
     pub stamp_key: Option<&'a StampKey>,
     pub splices: &'a std::sync::Arc<crate::device_splices::DeviceSplices>,
     pub still_paired: &'a (dyn Fn(&str) -> bool + Sync),
+    pub approval_keys: Option<&'a std::sync::Arc<crate::approval_keys::ApprovalKeyRegistry>>,
 }
 
 pub async fn proxy(
@@ -193,6 +652,7 @@ pub async fn proxy(
     let Hop {
         local_token,
         stamp_key,
+        approval_keys,
         ..
     } = *hop;
     let path_and_query = req
@@ -217,6 +677,24 @@ pub async fn proxy(
     }
 
     let (parts, body) = req.into_parts();
+    let (body, approval_stamp_headers) = match maybe_verify_owner_approval(
+        &OwnerApprovalProxyInput {
+            method: &parts.method,
+            rest,
+            headers: &parts.headers,
+            device: parts.extensions.get::<crate::auth::AuthenticatedDevice>(),
+            relayed: parts.extensions.get::<crate::relay::RelayedOwnerApproval>(),
+            slug,
+            stamp_key,
+            approval_keys,
+        },
+        body,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
     let origin_vouched = vouches_for_origin(&parts.headers);
     let mut upstream = Request::builder().method(parts.method).uri(rest);
     upstream = upstream.header(
@@ -241,6 +719,9 @@ pub async fn proxy(
         for (name, value) in device.forwarded_headers(slug, stamp_key) {
             upstream = upstream.header(name, value);
         }
+    }
+    for (name, value) in approval_stamp_headers {
+        upstream = upstream.header(name, value);
     }
     if let Some(call) = parts
         .extensions
@@ -506,6 +987,13 @@ pub fn failed_page(message: &str) -> Response {
     )
 }
 
+pub(crate) fn boot_failure_page(message: &str, source: &str) -> Response {
+    boot_splash_response(
+        render_splash(message, None, true, Splash::BootFailure { source }),
+        FAILED_RETRY_AFTER_SECS,
+    )
+}
+
 pub fn stalled_page() -> Response {
     boot_splash_response(
         splash_page_html(
@@ -564,12 +1052,18 @@ fn splash_page_html(label: &str, refresh_secs: Option<u32>, escape: bool) -> Str
     render_splash(label, refresh_secs, escape, Splash::Boot)
 }
 
-enum Splash {
+enum Splash<'a> {
     Boot,
+    BootFailure { source: &'a str },
     RemoteOpening { quiet: bool },
 }
 
-fn render_splash(label: &str, refresh_secs: Option<u32>, escape: bool, splash: Splash) -> String {
+fn render_splash(
+    label: &str,
+    refresh_secs: Option<u32>,
+    escape: bool,
+    splash: Splash<'_>,
+) -> String {
     const HEAD_A: &str = r##"><head><meta charset="utf-8">
 "##;
     const HEAD_B: &str = r##"
@@ -626,6 +1120,22 @@ sheet and would otherwise put a name back on the animation it silences there.
     const ESCAPE_LINK: &str =
         r##"<a class="boot-splash-escape" href="/~/?pick">Back to workspaces</a>"##;
     let escape_html = if escape { ESCAPE_LINK } else { "" };
+    let (diagnostic_link, diagnostics) = if let Splash::BootFailure { source } = splash {
+        (
+            format!(
+                r##"<a class="boot-splash-escape" href="#send-diagnostics" data-diagnostic-source="{}">Send diagnostics</a>"##,
+                escape_html_text(source)
+            ),
+            concat!(
+                include_str!("diagnostic_splash.html"),
+                "<script>",
+                include_str!("diagnostic_splash.js"),
+                "</script>"
+            ),
+        )
+    } else {
+        (String::new(), "")
+    };
     let (refresh_html, poll_attrs) = match refresh_secs {
         Some(secs) => (
             format!(r#"<noscript><meta http-equiv="refresh" content="{secs}"></noscript>"#),
@@ -673,7 +1183,7 @@ sheet and would otherwise put a name back on the animation it silences there.
         "<!doctype html><html{root_attr}{HEAD_A}{refresh_html}\n{device_meta}{HEAD_B}{title}{STYLE_OPEN}{css}{GATEWAY_CSS_AND_BODY}\
          <div class=\"boot-splash{cover_class}\"{poll_attrs}>\n{mark}\n<div class=\"boot-splash-foot\">\n\
          <div class=\"boot-splash-status boot-splash-status-shown{status_class}\" role=\"status\" aria-live=\"polite\">{label}</div>\n\
-         {escape_html}{noscript}\n</div>\n</div>\n{handover}\n{poller}\n</body></html>"
+         {escape_html}{diagnostic_link}{noscript}\n</div>\n</div>\n{handover}\n{poller}\n{diagnostics}\n</body></html>"
     )
 }
 
@@ -762,6 +1272,7 @@ fn test_hop(stamp_key: Option<&StampKey>) -> Hop<'_> {
         stamp_key,
         splices: &SPLICES,
         still_paired: &always_paired,
+        approval_keys: None,
     }
 }
 
@@ -1048,6 +1559,23 @@ mod tests {
                 .map(|v| v.to_str().unwrap()),
             Some("1")
         );
+    }
+
+    #[test]
+    fn terminal_boot_splash_offers_a_gateway_only_diagnostic_dialog() {
+        let html = render_splash(
+            "Could not start",
+            None,
+            true,
+            Splash::BootFailure {
+                source: "workspace-a",
+            },
+        );
+        assert!(html.contains(r#"data-diagnostic-source="workspace-a""#));
+        assert!(html.contains("Back to workspaces"));
+        assert!(html.contains("/~/api/v1/diagnostic-bundles"));
+        assert!(html.contains("data-diagnostic-dialog"));
+        assert!(!splash_page_html("Starting", Some(2), false).contains("data-diagnostic-dialog"));
     }
 
     #[test]
@@ -1901,6 +2429,7 @@ mod upgrade_tests {
                     stamp_key: None,
                     splices: &splices,
                     still_paired: &still_paired,
+                    approval_keys: None,
                 };
                 proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &hop, req).await
             }
@@ -2202,5 +2731,206 @@ mod upgrade_tests {
             request_path_for_log("/demo/api/v1/health"),
             "/demo/api/v1/health"
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_verifies_and_stamps_owner_approval_and_rejects_replay() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use lucidos_gateway_stamp::owner_approval::{
+            OwnerApprovalBinding, OwnerApprovalCardKind, HEADER_APPROVAL_KEY_ID,
+            HEADER_APPROVAL_NONCE, HEADER_APPROVAL_SIGNATURE, HEADER_APPROVAL_THREAD_ID,
+            HEADER_APPROVAL_TIMESTAMP, HEADER_OWNER_APPROVAL_KEY_ID, HEADER_OWNER_APPROVAL_STAMP,
+        };
+        use p256::ecdsa::signature::Signer;
+        use p256::ecdsa::{Signature, SigningKey};
+        use p256::pkcs8::EncodePublicKey;
+
+        let stamp_key = StampKey::generate().unwrap();
+        let registry =
+            std::sync::Arc::new(crate::approval_keys::ApprovalKeyRegistry::new_ephemeral());
+        let sk = SigningKey::from_bytes(&[42u8; 32].into()).unwrap();
+        let spki =
+            URL_SAFE_NO_PAD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+        let now = chrono::Utc::now().timestamp();
+        registry
+            .register_local("dev-proxy", "ak_proxy_1", &spki, now)
+            .unwrap();
+
+        let thread_id = "11111111-1111-1111-1111-111111111111";
+        let body_bytes = serde_json::json!({
+            "request_id": "req-42",
+            "allowed": true,
+            "persist_scope": "narrow",
+            "always_deny": false
+        })
+        .to_string()
+        .into_bytes();
+        let binding = OwnerApprovalBinding {
+            card_kind: OwnerApprovalCardKind::CommandPermission,
+            thread_id,
+            card_or_request_id: "req-42",
+            decision: "allow",
+            persist_scope: "narrow",
+            always_deny: false,
+        };
+        let nonce = "nonce_proxy_0123456789";
+        let ts = u64::try_from(now).unwrap();
+        let sig: Signature = sk.sign(&binding.canonical_client_payload(nonce, ts));
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_APPROVAL_KEY_ID, "ak_proxy_1".parse().unwrap());
+        headers.insert(HEADER_APPROVAL_NONCE, nonce.parse().unwrap());
+        headers.insert(HEADER_APPROVAL_TIMESTAMP, ts.to_string().parse().unwrap());
+        headers.insert(HEADER_APPROVAL_SIGNATURE, sig_b64.parse().unwrap());
+        headers.insert(HEADER_APPROVAL_THREAD_ID, thread_id.parse().unwrap());
+
+        let device = test_device("dev-proxy");
+
+        // First call succeeds and mints a verified OwnerApproval stamp.
+        let (_, stamped_headers) = maybe_verify_owner_approval(
+            &OwnerApprovalProxyInput {
+                method: &axum::http::Method::POST,
+                rest: "/api/v1/command-permission/consent",
+                headers: &headers,
+                device: Some(&device),
+                relayed: None,
+                slug: "dev",
+                stamp_key: Some(&stamp_key),
+                approval_keys: Some(&registry),
+            },
+            Body::from(body_bytes.clone()),
+        )
+        .await
+        .expect("valid signed approval should succeed");
+        let stamp_val = stamped_headers
+            .iter()
+            .find(|(k, _)| *k == HEADER_OWNER_APPROVAL_STAMP)
+            .map(|(_, v)| v.as_str())
+            .expect("permission stamp header");
+        let key_hdr = stamped_headers
+            .iter()
+            .find(|(k, _)| *k == HEADER_OWNER_APPROVAL_KEY_ID)
+            .map(|(_, v)| v.as_str())
+            .expect("permission key id header");
+        assert_eq!(key_hdr, "ak_proxy_1");
+        let expected_digest = binding.digest();
+        assert!(stamp_key.verify(
+            stamp_val,
+            lucidos_gateway_stamp::Claim::OwnerApproval {
+                workspace_id: "dev",
+                device_id: "dev-proxy",
+                approval_key_id: "ak_proxy_1",
+                binding_digest: &expected_digest,
+            },
+            ts,
+        ));
+
+        // Replaying the same nonce is refused with 403 approval_signature_invalid.
+        let replay = maybe_verify_owner_approval(
+            &OwnerApprovalProxyInput {
+                method: &axum::http::Method::POST,
+                rest: "/api/v1/command-permission/consent",
+                headers: &headers,
+                device: Some(&device),
+                relayed: None,
+                slug: "dev",
+                stamp_key: Some(&stamp_key),
+                approval_keys: Some(&registry),
+            },
+            Body::from(body_bytes.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+        // Relayed permission attestation with matching body digest mints a local stamp once.
+        let relayed_claim = crate::relay::RelayedOwnerApproval {
+            approval_key_id: "ak_remote_1".into(),
+            binding_digest: expected_digest.clone(),
+            nonce: "rn_0123456789abcdef".into(),
+            claim_issued_at: chrono::Utc::now().timestamp(),
+        };
+        let (_, relayed_headers) = maybe_verify_owner_approval(
+            &OwnerApprovalProxyInput {
+                method: &axum::http::Method::POST,
+                rest: "/api/v1/command-permission/consent",
+                headers: &headers,
+                device: Some(&device),
+                relayed: Some(&relayed_claim),
+                slug: "dev",
+                stamp_key: Some(&stamp_key),
+                approval_keys: Some(&registry),
+            },
+            Body::from(body_bytes.clone()),
+        )
+        .await
+        .expect("relayed approval with matching body should succeed");
+        assert!(relayed_headers
+            .iter()
+            .any(|(k, v)| *k == HEADER_OWNER_APPROVAL_KEY_ID && v == "ak_remote_1"));
+
+        // Replaying the same relayed approval nonce on the receiving gateway returns 403.
+        let relayed_replay = maybe_verify_owner_approval(
+            &OwnerApprovalProxyInput {
+                method: &axum::http::Method::POST,
+                rest: "/api/v1/command-permission/consent",
+                headers: &headers,
+                device: Some(&device),
+                relayed: Some(&relayed_claim),
+                slug: "dev",
+                stamp_key: Some(&stamp_key),
+                approval_keys: Some(&registry),
+            },
+            Body::from(body_bytes.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(relayed_replay.status(), StatusCode::FORBIDDEN);
+
+        // Revoking the device immediately returns 403 on consent routes.
+        registry.revoke_device("dev-proxy");
+        let after_revoke = maybe_verify_owner_approval(
+            &OwnerApprovalProxyInput {
+                method: &axum::http::Method::POST,
+                rest: "/api/v1/command-permission/consent",
+                headers: &headers,
+                device: Some(&device),
+                relayed: None,
+                slug: "dev",
+                stamp_key: Some(&stamp_key),
+                approval_keys: Some(&registry),
+            },
+            Body::from(body_bytes),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(after_revoke.status(), StatusCode::FORBIDDEN);
+
+        // On answer-question, a missing/expired key after gateway restart is
+        // forwarded unstamped so ordinary questions still succeed at the engine.
+        let q_body = serde_json::json!({
+            "tool_use_id": "tu_plain",
+            "answer": { "kind": "Selected", "option_id": "yes" }
+        })
+        .to_string()
+        .into_bytes();
+        let (_, unstamped) = maybe_verify_owner_approval(
+            &OwnerApprovalProxyInput {
+                method: &axum::http::Method::POST,
+                rest: "/api/v1/threads/11111111-1111-1111-1111-111111111111/answer-question",
+                headers: &headers,
+                device: Some(&device),
+                relayed: None,
+                slug: "dev",
+                stamp_key: Some(&stamp_key),
+                approval_keys: Some(&registry),
+            },
+            Body::from(q_body),
+        )
+        .await
+        .expect("stale key on answer-question should pass through unstamped");
+        assert!(unstamped.is_empty());
     }
 }

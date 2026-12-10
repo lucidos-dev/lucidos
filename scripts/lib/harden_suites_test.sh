@@ -755,6 +755,23 @@ expect_eq "every filter matched" "" "$(hs_dead_filters "$TMP/filtered.log" alpha
 expect_eq "an ignored or failed test is no match" "beta_skipped gamma" \
     "$(hs_dead_filters "$TMP/filtered.log" alpha beta_skipped gamma)"
 
+echo "guard tests expected"
+mkdir -p "$TMP/guard-root/crates/guarded/src" "$TMP/guard-root/crates/bare/src"
+printf 'mod guard_tests;\n' > "$TMP/guard-root/crates/guarded/src/lib.rs"
+printf 'mod tests;\n' > "$TMP/guard-root/crates/bare/src/lib.rs"
+printf 'guarded\tcrates/guarded\t\nbare\tcrates/bare\t\n' > "$TMP/guard-graph"
+guard_expected() {
+    if hs_runs_guard_tests "$TMP/guard-root" "$TMP/guard-graph" "$1"; then echo yes; else echo no; fi
+}
+expect_eq "an unscoped run expects guard tests" yes "$(guard_expected './scripts/test-engine.sh -- -- guard_tests')"
+expect_eq "an upper run expects guard tests" yes "$(guard_expected './scripts/test-engine.sh --upper -- -- guard_tests')"
+expect_eq "a run of a guarded crate expects guard tests" yes \
+    "$(guard_expected './scripts/test-engine.sh --package bare --package guarded -- -- guard_tests')"
+expect_eq "a run of crates without guard tests expects none" no \
+    "$(guard_expected './scripts/test-engine.sh --package bare -- -- guard_tests runner')"
+expect_eq "a crate the graph cannot place expects guard tests" yes \
+    "$(guard_expected './scripts/test-engine.sh --package unknown -- -- guard_tests')"
+
 echo "suite commands"
 # A run's state directory, as `start` leaves it.
 CMD_STATE="$TMP/cmd-state"

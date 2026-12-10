@@ -11,6 +11,8 @@ const ENGINE: &[&str] = &["workspace-api-v1"];
 pub const LOOPBACK_TLS: &str = "loopback-tls";
 pub const CLAIM_BOUND_CONTRACT: &str = "claim-bound-contract";
 pub const PEER_SERVED_CLIENT: &str = "peer-served-client";
+pub const OWNER_APPROVAL_SIGNING: &str = "owner-approval-signing";
+pub const OWNER_APPROVAL_ENFORCING: &str = "owner-approval-enforcing";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientContract {
@@ -32,16 +34,37 @@ impl ClientContract {
         let mut contract = Self::new(GATEWAY);
         contract.capabilities.push(CLAIM_BOUND_CONTRACT.into());
         contract.capabilities.push(PEER_SERVED_CLIENT.into());
+        contract.capabilities.push(OWNER_APPROVAL_SIGNING.into());
         contract
     }
     pub fn engine() -> Self {
+        Self::engine_with_owner_approval(true)
+    }
+
+    pub fn engine_with_owner_approval(enforcing: bool) -> Self {
         let mut contract = Self::new(ENGINE);
         contract.capabilities.push(LOOPBACK_TLS.into());
+        contract.capabilities.push(OWNER_APPROVAL_SIGNING.into());
+        if enforcing {
+            contract.capabilities.push(OWNER_APPROVAL_ENFORCING.into());
+        }
         contract
     }
 
     pub fn has(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|c| c == capability)
+    }
+
+    pub fn supports_owner_approval_signing(&self) -> bool {
+        self.has(OWNER_APPROVAL_SIGNING)
+    }
+
+    pub fn enforces_owner_approval(&self) -> bool {
+        self.has(OWNER_APPROVAL_ENFORCING)
+    }
+
+    pub fn requires_owner_approval_upgrade(&self, engine_enforces: bool) -> bool {
+        engine_enforces && !self.supports_owner_approval_signing()
     }
 
     fn supports(&self, required: &[&str], min: u32, max: u32) -> bool {
@@ -58,6 +81,7 @@ impl ClientContract {
 
     pub fn supports_engine_with_gateway(&self, gateway: &Self) -> bool {
         gateway.supports_gateway()
+            && !gateway.requires_owner_approval_upgrade(self.enforces_owner_approval())
             && self.supports(
                 ENGINE,
                 MIN_SUPPORTED_VERSION.max(gateway.min),
@@ -133,5 +157,35 @@ mod tests {
         c.max = VERSION;
         c.capabilities.clear();
         assert!(!c.supports_engine());
+    }
+
+    #[test]
+    fn owner_approval_signing_negotiates_without_silent_downgrade() {
+        let current_gateway = ClientContract::gateway();
+        let current_engine = ClientContract::engine();
+        assert!(current_gateway.supports_owner_approval_signing());
+        assert!(current_engine.supports_owner_approval_signing());
+        assert!(!current_gateway.requires_owner_approval_upgrade(true));
+
+        let mut older_gateway = ClientContract::gateway();
+        older_gateway
+            .capabilities
+            .retain(|c| c != OWNER_APPROVAL_SIGNING);
+        assert!(older_gateway.supports_gateway());
+        assert!(!older_gateway.supports_owner_approval_signing());
+        assert!(!older_gateway.requires_owner_approval_upgrade(false));
+        assert!(older_gateway.requires_owner_approval_upgrade(true));
+        assert!(!current_engine.supports_engine_with_gateway(&older_gateway));
+        let mut older_engine = ClientContract::engine();
+        older_engine
+            .capabilities
+            .retain(|c| c != OWNER_APPROVAL_SIGNING && c != OWNER_APPROVAL_ENFORCING);
+        assert!(older_engine.supports_engine_with_gateway(&older_gateway));
+        assert!(current_engine.supports_engine_with_gateway(&current_gateway));
+
+        let dual_support_engine = ClientContract::engine_with_owner_approval(false);
+        assert!(dual_support_engine.supports_owner_approval_signing());
+        assert!(!dual_support_engine.enforces_owner_approval());
+        assert!(dual_support_engine.supports_engine_with_gateway(&older_gateway));
     }
 }

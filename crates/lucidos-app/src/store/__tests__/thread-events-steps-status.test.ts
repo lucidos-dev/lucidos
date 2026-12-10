@@ -997,6 +997,68 @@ describe('tool description from event', () => {
     expect(describeCCTool('AskUserQuestion', { questions: [{ question: 'Deploy now?' }] })).toBe('Ask: Deploy now?');
   });
 
+  it('fullCommandForCCTool gives Copilot steps the same un-elided detail as other coding agents', () => {
+    expect(fullCommandForCCTool('view', { path: '/repo/src/main.rs', view_range: [1, 140] })).toBe('/repo/src/main.rs');
+    expect(fullCommandForCCTool('read', { filePath: '/repo/README.md' })).toBe('/repo/README.md');
+    expect(fullCommandForCCTool('edit', { path: '/repo/src/lib.rs' })).toBe('/repo/src/lib.rs');
+    expect(fullCommandForCCTool('create', { path: '/repo/new.ts' })).toBe('/repo/new.ts');
+    expect(fullCommandForCCTool('write', { path: '/repo/out.txt' })).toBe('/repo/out.txt');
+    expect(fullCommandForCCTool('str_replace_editor', { command: 'str_replace', path: '/repo/a.rs' })).toBe('/repo/a.rs');
+    expect(fullCommandForCCTool('list_dir', { path: '/repo/crates' })).toBe('/repo/crates');
+    expect(fullCommandForCCTool('apply_patch', {
+      patch: '*** Begin Patch\n*** Add File: src/a.ts\n*** Update File: src/b.ts\n*** End Patch',
+    })).toBe('Write src/a.ts\nEdit src/b.ts');
+    expect(fullCommandForCCTool('apply_patch', {
+      patch: '*** Begin Patch\n*** Update File: docs/guide.md\n@@\n *** Delete File: example.txt\n+updated\n*** End Patch',
+    })).toBe('Edit docs/guide.md');
+    expect(fullCommandForCCTool('apply_patch', {
+      diff: '--- /dev/null\n+++ b/src/new.rs\n--- a/src/old.rs\n+++ /dev/null',
+    })).toBe('Write src/new.rs\nDelete src/old.rs');
+    expect(fullCommandForCCTool('Read', { file_path: '/repo/notes.txt ' })).toBe('/repo/notes.txt ');
+    expect(fullCommandForCCTool('bash', { command: 'git diff --stat' })).toBe('git diff --stat');
+    expect(fullCommandForCCTool('shell', { cmd: 'cargo test' })).toBe('cargo test');
+    expect(fullCommandForCCTool('run_shell_command', { command: 'ls -la' })).toBe('ls -la');
+    expect(fullCommandForCCTool('powershell', { command: 'Get-ChildItem' })).toBe('Get-ChildItem');
+    expect(fullCommandForCCTool('glob', { pattern: '**/*.tsx' })).toBe('**/*.tsx');
+    expect(fullCommandForCCTool('rg', { pattern: 'StepDetailModal' })).toBe('StepDetailModal');
+    expect(fullCommandForCCTool('grep', { pattern: 'TODO' })).toBe('TODO');
+    expect(fullCommandForCCTool('web_fetch', { url: 'https://example.com/docs' })).toBe('https://example.com/docs');
+    expect(fullCommandForCCTool('skill', { name: 'harden' })).toBe('harden');
+    expect(fullCommandForCCTool('task', { description: 'short', prompt: 'full task prompt' })).toBe('full task prompt');
+    expect(fullCommandForCCTool('ask_user', { question: 'Which option?' })).toBe('Which option?');
+    expect(fullCommandForCCTool('update_todo', { items: [{ text: 'First', completed: true }] })).toBe('[x] First');
+    expect(fullCommandForCCTool('report_intent', { intent: 'Checking step rendering' })).toBe('Checking step rendering');
+    expect(fullCommandForCCTool('sql', { query: 'SELECT * FROM todos' })).toBe('SELECT * FROM todos');
+  });
+
+  it('describeCCTool labels Copilot tools like Rust does', () => {
+    expect(describeCCTool('view', { path: '/repo/src/main.rs' })).toBe('Read main.rs');
+    expect(describeCCTool('view', {})).toBe('Read file');
+    expect(describeCCTool('edit', { path: '/repo/src/lib.rs' })).toBe('Edit lib.rs');
+    expect(describeCCTool('create', { path: '/repo/notes.md' })).toBe('Write notes.md');
+    expect(describeCCTool('str_replace_editor', { command: 'view', path: '/repo/a.rs' })).toBe('Read a.rs');
+    expect(describeCCTool('apply_patch', { patch: '*** Update File: src/lib.rs' })).toBe('Edit lib.rs');
+    expect(describeCCTool('apply_patch', {
+      patch: '*** Begin Patch\n*** Update File: docs/guide.md\n@@\n *** Delete File: example.txt\n+updated\n*** End Patch',
+    })).toBe('Edit guide.md');
+    expect(describeCCTool('apply_patch', { diff: '--- /dev/null\n+++ b/src/new.rs' })).toBe('Write new.rs');
+    expect(describeCCTool('apply_patch', { diff: '--- a/src/old.rs\n+++ /dev/null' })).toBe('Delete old.rs');
+    expect(describeCCTool('apply_patch', {
+      diff: '--- /dev/null\n+++ b/src/new.rs\n--- a/src/old.rs\n+++ /dev/null',
+    })).toBe('Change 2 files');
+    expect(describeCCTool('list_dir', { path: '/repo/crates/' })).toBe('List crates');
+    expect(describeCCTool('glob', { pattern: '**/*.rs' })).toBe('Find **/*.rs');
+    expect(describeCCTool('rg', { pattern: 'TODO' })).toBe("Search 'TODO'");
+    expect(describeCCTool('bash', { command: 'git status' })).toBe('Run git status');
+    expect(describeCCTool('web_fetch', { url: 'https://example.com/docs' })).toBe('Fetch https://example.com');
+    expect(describeCCTool('skill', { name: 'harden' })).toBe('Run skill: harden');
+    expect(describeCCTool('task', { description: 'Inspect diff' })).toBe('Inspect diff');
+    expect(describeCCTool('ask_user', { question: 'Proceed?' })).toBe('Ask: Proceed?');
+    expect(describeCCTool('update_todo', {})).toBe('Update plan');
+    expect(describeCCTool('report_intent', { intent: 'Tracing icon usage' })).toBe('Tracing icon usage');
+    expect(describeCCTool('sql', { query: 'SELECT 1' })).toBe('SQL: SELECT 1');
+  });
+
   it('re-describes stored CodingAgentToolCalled steps whose description echoed the raw tool name', () => {
     const thread = makeThreadState();
     thread.meta.channel = 'claude_code';

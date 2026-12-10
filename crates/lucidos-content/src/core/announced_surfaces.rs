@@ -139,11 +139,18 @@ pub const TABLES: &[TableRule] = &[
         table: "diagnostic_bundles",
         owners: &["engine/event_bus/diagnostic_bundles.rs"],
         announcement: Announcement::Announced {
-            events: &["DiagnosticBundleReceived"],
+            events: &["DiagnosticBundleReceived", "DiagnosticBundleDeleted"],
             exempt: &[ExemptWriter {
                 function: "expire_diagnostic_bundles",
                 why: "Previously announced inbox arrivals expire after the fixed 90-day retention window; immutable receipt events remain for deduplication.",
             }],
+        },
+    },
+    TableRule {
+        table: "diagnostic_drop_cursor",
+        owners: &["api/diagnostic_drop.rs"],
+        announcement: Announcement::Silent {
+            reason: "Internal per-identity drop pagination cursor; imported reports announce DiagnosticBundleReceived.",
         },
     },
     TableRule {

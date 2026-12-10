@@ -664,6 +664,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             // CC permissions flow out-of-band: its MCP permission-prompt
             // subprocess POSTs /api/v1/internal/permission-prompt directly.
             permission_rx: None,
+            question_rx: None,
             withdraw_tx,
         })
     }

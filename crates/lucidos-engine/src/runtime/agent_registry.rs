@@ -744,6 +744,46 @@ impl AgentRegistry {
                     })
                     .with_broad_grant_policy(|tool| !FILE_TOOL_NO_BROAD.contains(&tool)),
             ),
+            Arc::new(
+                StubAgentDriver::new(CodingAgent::Copilot.as_str())
+                    .with_capabilities(AgentCapabilities {
+                        sign_in_kind: SignInKind::None,
+                        mcp_sign_in_trigger: McpSignInTrigger::None,
+                        supports_side_questions: true,
+                        supports_session_copy: false,
+                        supports_cache_keep_alive: false,
+                        supports_plan_gate: true,
+                        supports_account_pin: false,
+                        supports_model_discovery: true,
+                        supports_managed_install: true,
+                        supports_mid_turn_queueing: true,
+                        permission_model: PermissionModel::SandboxApproval,
+                        skill_invocation: SkillInvocation::Slash,
+                    })
+                    .with_protected_path_markers(&[".copilot/"])
+                    .with_tool_canonicalizer(|raw| match raw {
+                        "bash" | "shell" | "run_shell_command" | "powershell"
+                        | "command_execution" => CanonicalTool::Command {
+                            persisted_name: "Bash",
+                            auto_allow_safe_without_opt_in: true,
+                        },
+                        "edit" | "create" | "write" | "apply_patch" | "str_replace_editor" => {
+                            CanonicalTool::FileWrite
+                        }
+                        "view" | "read" | "grep" | "glob" | "rg" | "list_dir" => {
+                            CanonicalTool::FileRead
+                        }
+                        "skill" => CanonicalTool::Skill,
+                        _ => canonicalize_standard_file_tool(raw),
+                    })
+                    .with_broad_grant_policy(|tool| {
+                        !FILE_TOOL_NO_BROAD.contains(&tool)
+                            && !matches!(
+                                tool,
+                                "edit" | "create" | "write" | "apply_patch" | "str_replace_editor"
+                            )
+                    }),
+            ),
         ];
         Self::new(drivers, CodingAgent::LEGACY_DEFAULT.agent_id())
             .expect("built-in test registry must be valid")
@@ -1000,6 +1040,7 @@ mod tests {
         assert_eq!(registry.parse_agent("claude_code"), None);
         assert_eq!(registry.parse_agent("codex"), Some(CodingAgent::Codex));
         assert_eq!(registry.parse_agent("pi"), Some(CodingAgent::Pi));
+        assert_eq!(registry.parse_agent("copilot"), Some(CodingAgent::Copilot));
         assert_eq!(registry.parse_agent("unknown"), None);
 
         assert_eq!(
@@ -1010,12 +1051,21 @@ mod tests {
             registry.parse_stored_agent(Some("codex")),
             Ok(CodingAgent::Codex)
         );
+        assert_eq!(
+            registry.parse_stored_agent(Some("copilot")),
+            Ok(CodingAgent::Copilot)
+        );
         assert!(registry.parse_stored_agent(Some("unknown")).is_err());
 
         assert_eq!(registry.default_coding_agent(), CodingAgent::ClaudeCode);
         assert_eq!(
             registry.registered_coding_agents(),
-            vec![CodingAgent::ClaudeCode, CodingAgent::Codex, CodingAgent::Pi]
+            vec![
+                CodingAgent::ClaudeCode,
+                CodingAgent::Codex,
+                CodingAgent::Pi,
+                CodingAgent::Copilot,
+            ]
         );
     }
 }

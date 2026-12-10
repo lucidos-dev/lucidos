@@ -65,6 +65,31 @@ pub enum SystemEvent {
         actor: Option<MessageOrigin>,
     },
 
+    CopilotInstallStarted {
+        version: String,
+        updating: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    CopilotDownloadProgressed {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    CopilotInstalled {
+        version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    CopilotInstallFailed {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    CopilotRemoved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+
     CodingAgentInstallStarted {
         agent: String,
         version: String,
@@ -114,6 +139,11 @@ pub enum SystemEvent {
         origin: String,
         digest: String,
         size_bytes: u64,
+    },
+    DiagnosticBundleDeleted {
+        bundle_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
     },
     NotificationCreated {
         id: String,
@@ -1776,6 +1806,7 @@ impl SystemEvent {
     }
 
     pub const PERSISTED_TYPE_NAMES: &'static [&'static str] = &[
+        "DiagnosticBundleDeleted",
         "CodingAgentInstallStarted",
         "CodingAgentInstalled",
         "CodingAgentInstallFailed",
@@ -1784,6 +1815,10 @@ impl SystemEvent {
         "PiInstalled",
         "PiInstallFailed",
         "PiRemoved",
+        "CopilotInstallStarted",
+        "CopilotInstalled",
+        "CopilotInstallFailed",
+        "CopilotRemoved",
         "EngineBuildCompleted",
         "EngineBootCompleted",
         "EngineVersionActivated",
@@ -1996,6 +2031,11 @@ impl SystemEvent {
             Self::PiInstalled { .. } => "PiInstalled",
             Self::PiInstallFailed { .. } => "PiInstallFailed",
             Self::PiRemoved { .. } => "PiRemoved",
+            Self::CopilotInstallStarted { .. } => "CopilotInstallStarted",
+            Self::CopilotDownloadProgressed { .. } => "CopilotDownloadProgressed",
+            Self::CopilotInstalled { .. } => "CopilotInstalled",
+            Self::CopilotInstallFailed { .. } => "CopilotInstallFailed",
+            Self::CopilotRemoved { .. } => "CopilotRemoved",
             Self::MemoryRebuildProgress { .. } => "MemoryRebuildProgress",
             Self::EmbeddingModelStatusChanged { .. } => "EmbeddingModelStatusChanged",
             Self::TreeBackfillProgressed { .. } => "TreeBackfillProgressed",
@@ -2182,6 +2222,7 @@ impl SystemEvent {
             Self::InternalFaultRecorded { .. } => "InternalFaultRecorded",
             Self::DiagnosticBundleSent { .. } => "DiagnosticBundleSent",
             Self::DiagnosticBundleReceived { .. } => "DiagnosticBundleReceived",
+            Self::DiagnosticBundleDeleted { .. } => "DiagnosticBundleDeleted",
             Self::EngineSupervisorRespawned { .. } => "EngineSupervisorRespawned",
             Self::EmailMailboxChanged { .. } => "EmailMailboxChanged",
             Self::EmailSent { .. } => "EmailSent",
@@ -2229,6 +2270,7 @@ impl SystemEvent {
     /// `SystemEvent` enum — the `reserved_type_names_match_event_type`
     /// test catches drift.
     pub const RESERVED_TYPE_NAMES: &'static [&'static str] = &[
+        "DiagnosticBundleDeleted",
         "NotificationCreated",
         "NotificationRead",
         "NotificationsAllRead",
@@ -2245,6 +2287,11 @@ impl SystemEvent {
         "PiInstalled",
         "PiInstallFailed",
         "PiRemoved",
+        "CopilotInstallStarted",
+        "CopilotDownloadProgressed",
+        "CopilotInstalled",
+        "CopilotInstallFailed",
+        "CopilotRemoved",
         "MemoryRebuildProgress",
         "EmbeddingModelStatusChanged",
         "TreeBackfillProgressed",
@@ -2470,7 +2517,14 @@ impl SystemEvent {
             | Self::PiInstalled { .. }
             | Self::PiInstallFailed { .. }
             | Self::PiRemoved { .. } => "pi_install",
-            Self::DiagnosticBundleReceived { .. } => "diagnostic_bundle",
+            Self::CopilotInstallStarted { .. }
+            | Self::CopilotDownloadProgressed { .. }
+            | Self::CopilotInstalled { .. }
+            | Self::CopilotInstallFailed { .. }
+            | Self::CopilotRemoved { .. } => "copilot_install",
+            Self::DiagnosticBundleReceived { .. } | Self::DiagnosticBundleDeleted { .. } => {
+                "diagnostic_bundle"
+            }
             Self::NotificationCreated { .. }
             | Self::NotificationRead { .. }
             | Self::NotificationsAllRead { .. }
@@ -2682,7 +2736,8 @@ impl SystemEvent {
 
     pub fn aggregate_id(&self) -> String {
         match self {
-            Self::DiagnosticBundleReceived { bundle_id, .. } => bundle_id.to_string(),
+            Self::DiagnosticBundleReceived { bundle_id, .. }
+            | Self::DiagnosticBundleDeleted { bundle_id, .. } => bundle_id.to_string(),
             Self::SnapshotProgress { handle, .. }
             | Self::SnapshotRestoreRequested { handle, .. }
             | Self::WorkspaceRestored { handle, .. }

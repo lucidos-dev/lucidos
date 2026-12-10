@@ -501,3 +501,38 @@ fn pi_install_events_persist_outcomes_and_only_broadcast_progress() {
     assert!(!progress.is_persisted());
     assert_eq!(progress.aggregate(), "pi_install");
 }
+
+#[test]
+fn copilot_install_events_persist_outcomes_and_only_broadcast_progress() {
+    let events = [
+        SystemEvent::CopilotInstallStarted {
+            version: "test".into(),
+            updating: true,
+            actor: Some(device_actor()),
+        },
+        SystemEvent::CopilotInstalled {
+            version: "test".into(),
+            actor: Some(device_actor()),
+        },
+        SystemEvent::CopilotInstallFailed {
+            error: "hash mismatch".into(),
+            actor: Some(device_actor()),
+        },
+        SystemEvent::CopilotRemoved {
+            actor: Some(device_actor()),
+        },
+    ];
+    for event in events {
+        assert!(event.is_persisted());
+        assert_eq!(event.aggregate(), "copilot_install");
+        assert!(SystemEvent::is_reserved_type_name(event.event_type()));
+        assert_eq!(event.to_payload()["data"]["actor"]["device_id"], "dev-1");
+    }
+    let progress = SystemEvent::CopilotDownloadProgressed {
+        downloaded_bytes: 1,
+        total_bytes: Some(2),
+    };
+    assert!(!progress.is_persisted());
+    assert_eq!(progress.aggregate(), "copilot_install");
+    assert!(SystemEvent::is_reserved_type_name(progress.event_type()));
+}

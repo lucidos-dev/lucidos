@@ -48,8 +48,10 @@ has a verified path that meets the conditions above.
 
 ## Consequences
 
-- Codex review sub-threads report unavailability on macOS and Linux, including
-  remote workspaces. Claude Code and Pi remain eligible under their existing
+- Default review rosters omit Codex instead of calling it or reporting it as
+  unavailable on every run. Explicit `--families codex` requests and direct
+  Codex review starts still refuse and instruct using an OpenAI model with Pi
+  instead. Claude Code, Pi, and Copilot remain eligible under their existing
   review rules, and hardening retains its inline fallback.
 - Ordinary Codex sessions and side questions keep their existing launch and
   billing paths. Historical captures are unchanged.

@@ -41,10 +41,9 @@ Each looks reasonable alone, fails the same way every time, and wastes a turn:
 
 1. **Sleep-poll**: `run_python(code="time.sleep(N)")` to wait for a background task.
    Use `bash_output(task_id, wait_secs=N)` instead.
-   The repeated-call guard covers both Python tools and groups calls by their
-   first actionable code line. After two failed executions, identical attempts
-   three and four warn without executing; attempt five forces a break.
-   A success or a different call resets the streak.
+   The repeated-call guard compares the tool and all argument values, including the full script.
+   After two identical failed calls, attempts three and four warn without running.
+   Attempt five ends the turn. A success or a changed call resets the streak.
 2. **`os.chdir` + `sys.path.insert(0, ".")`** for importing app scripts. Use the absolute path via `$LUCIDOS_WORKSPACE` once. Don't try four variants.
 3. **`subprocess.run(["python", "-c", code])`** from inside `run_python` to get a "fresh interpreter". You already are one. The subprocess won't see the venv's site-packages.
 4. **Re-spawning a background task to read its result** instead of calling `bash_output(task_id)`. The task is still running with a known id; drain it.

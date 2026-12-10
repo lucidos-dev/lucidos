@@ -195,7 +195,8 @@ LLM tool for it, so measuring the prompt adds nothing to it (ADR 0413).
 ### `lucidos review spawn --base <ref> --head <ref> [--repo <name>] [--prompt <text> | --prompt-file <path>] [--families <list>] [--scope full|delta] [--tier light|standard|deep] [--max-rounds <n>]`
 
 Spawn parallel read-only *review sub-threads* across installed coding-agent
-families (Claude Code, Codex, Pi) for a git commit range. Works on both Lucidos
+families (Claude Code, Pi, Copilot) for a git commit range. Codex reviews are
+disabled (ADR 0858); use an OpenAI model with Pi instead. Works on both Lucidos
 and external registered *repositories*, and refuses app folders.
 
 ```bash

@@ -21,7 +21,7 @@ use super::intelligence_ladder::{
 };
 
 pub const CODEX_REVIEW_UNAVAILABLE: &str =
-    "Codex reviews require a verified tool-free native sign-in runner.";
+    "Codex reviews are disabled (ADR 0858). Use an OpenAI model with Pi instead.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -449,19 +449,26 @@ pub async fn resolve_review_roster(
             continue;
         };
 
-        let unavailable_reason = if let Some(reason) = driver.review_unavailable_reason() {
-            Some(reason)
-        } else if !driver.installed_and_usable(pool, routes).await {
-            Some("not installed or not servable")
-        } else {
-            None
-        };
-        if let Some(reason) = unavailable_reason {
+        if let Some(reason) = driver.review_unavailable_reason() {
+            // Skip permanently disabled review drivers on default rosters so
+            // they are neither called nor reported as unavailable every run.
+            // Still report the reason when the caller explicitly requests them.
+            if explicit_families {
+                unavailable.push(UnavailableReviewFamily {
+                    coding_agent: agent,
+                    agent_id: driver.id().as_str().to_string(),
+                    display_name: driver.display_name().to_string(),
+                    reason: reason.to_string(),
+                });
+            }
+            continue;
+        }
+        if !driver.installed_and_usable(pool, routes).await {
             unavailable.push(UnavailableReviewFamily {
                 coding_agent: agent,
                 agent_id: driver.id().as_str().to_string(),
                 display_name: driver.display_name().to_string(),
-                reason: reason.to_string(),
+                reason: "not installed or not servable".to_string(),
             });
             continue;
         }

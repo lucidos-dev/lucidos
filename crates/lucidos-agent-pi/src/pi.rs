@@ -29,7 +29,6 @@ use super::spawn_env::{
     graceful_kill_child_process_group, spawn_below_engine, StderrTail,
 };
 use super::spawn_env::{format_exit_status, EXIT_AFTER_STDOUT_EOF_GRACE, GROUP_TEARDOWN_GRACE};
-use crate::engine::event_bus::EventBus;
 use crate::engine::start_failure::AgentStartFailure;
 use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::llm::model_registry::{ModelRegistry, ProviderKind};
@@ -66,21 +65,14 @@ fn skills_dir(
 }
 
 pub struct PiRuntime {
-    bus: EventBus,
     keys: PiSessionKeys,
     registry: ModelRegistry,
     llm: LlmHandle,
 }
 
 impl PiRuntime {
-    pub fn new(
-        bus: EventBus,
-        keys: PiSessionKeys,
-        registry: ModelRegistry,
-        llm: LlmHandle,
-    ) -> Self {
+    pub fn new(keys: PiSessionKeys, registry: ModelRegistry, llm: LlmHandle) -> Self {
         Self {
-            bus,
             keys,
             registry,
             llm,
@@ -108,11 +100,9 @@ impl AgentRuntime for PiRuntime {
                  alongside the engine",
             )
         })?;
-        let root = managed::root()
-            .map_err(|e| AgentStartFailure::startup(managed::spec().error_message(&e)))?;
-        let binary = managed::ensure_pinned_before_turn(&root, args.binary_override, &self.bus)
-            .await
-            .map_err(|e| AgentStartFailure::startup(managed::spec().error_message(&e)))?;
+        let root = managed::root().map_err(|e| AgentStartFailure::startup(e.describe("Pi")))?;
+        let binary = managed::resolve_for_turn(&root, args.binary_override)
+            .map_err(|e| AgentStartFailure::startup(e.describe("Pi")))?;
         place_lucidos_cli_skill(
             args.worktree_path,
             args.coding_agent_kind,
@@ -213,6 +203,7 @@ impl AgentRuntime for PiRuntime {
             input_tx,
             control_tx,
             permission_rx: None,
+            question_rx: None,
             withdraw_tx,
         })
     }
@@ -419,6 +410,8 @@ pub(super) fn usage_event(
         api_call_id: Some(api_call_id),
         duration_ms: Some(call.duration_ms),
         reasoning_effort,
+        reported_cost_micro_usd: call.usage.reported_cost_micro_usd,
+        context_window: None,
     }
 }
 

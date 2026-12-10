@@ -4,10 +4,12 @@ import {
   fetchThreadContext, declineSuccessorOffer, withdrawCeilingHandoff,
   type CeilingHandoff, type SuccessorImplementer, type ThreadContext,
 } from '../../api/client';
+import type { CodingAgent } from '../../api/types';
 import {
   effectiveThreadStatus, focusedThreadId, showToast, successorCardPick, successorCardThreadId, successorOffer,
   threadMap, type SuccessorOffer,
 } from '../../store/store';
+import { displayAgentEffort } from '../../store/copilotFusion';
 import { getThreadEventsBump } from '../../store/threadActivity';
 import { draftPresentThreadIds } from '../../store/composeDrafts';
 import { continueInSuccessor } from '../../store/actions/successor';
@@ -67,8 +69,8 @@ function aimedImplementer(model: string | null, effort: string | null): Successo
   return { ...(model && { coding_agent_model: model }), ...(effort && { reasoning_effort: effort }) };
 }
 
-function aimedLabel(model: string | null, effort: string | null): string | null {
-  const parts = [model && displayModelName(model), effort].filter(Boolean);
+function aimedLabel(agent: CodingAgent | undefined, model: string | null, effort: string | null): string | null {
+  const parts = [model && displayModelName(model), effort && displayAgentEffort(agent, model, effort)].filter(Boolean);
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
@@ -148,7 +150,7 @@ export function SuccessorCard({ onSend }: { onSend: () => void }) {
   const pick = successorCardPick.value;
   const model = pick && pick.threadId === threadId ? pick.model : null;
   const effort = pick && pick.threadId === threadId ? pick.effort : null;
-  const aimed = aimedLabel(model, effort);
+  const aimed = aimedLabel(thread?.meta.codingAgent, model, effort);
 
   async function choose(target: string, choice: Choice): Promise<void> {
     setBusy(choice);

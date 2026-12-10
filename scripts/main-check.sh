@@ -24,6 +24,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 # shellcheck source=scripts/lib/main_check.sh
 source "$SCRIPT_DIR/lib/main_check.sh"
+# shellcheck source=scripts/lib/prune_old_entries.sh
+source "$SCRIPT_DIR/lib/prune_old_entries.sh"
 
 # The driver and the log directory are seams for scripts/lib/main_check_test.sh,
 # which never reaches GitHub.
@@ -40,7 +42,9 @@ case "$#:${2:-}" in
 esac
 mkdir -p "$log_dir"
 log="$log_dir/$(date -u +%Y%m%d-%H%M%S)-${sha:0:12}.log"
-: >"$log"
+if : >"$log"; then
+    prune_old_entries "$log_dir" "${log##*/}" f '^[0-9]{8}-[0-9]{6}-([0-9a-f]{12})?\.log$'
+fi
 
 # Engine shutdown signals the whole group: SIGUSR2 to detach, SIGTERM to
 # cancel. A trap, unlike an ignore, leaves the driver free to act on it, and

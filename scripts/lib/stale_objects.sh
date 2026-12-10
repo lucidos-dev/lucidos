@@ -7,9 +7,6 @@
 # whole directory on each proc-macro load, so a large one stalls every rustc
 # (ADR 0408). Temporary measure: docs/temporary-measures.md.
 
-# shellcheck source=scripts/lib/cargo_build_lock.sh
-source "$(dirname "${BASH_SOURCE[0]}")/cargo_build_lock.sh"
-
 # The linked generation plus the newest other one, so an engine still running
 # from the last build usually keeps its line numbers until the user switches.
 STALE_OBJECT_GENERATIONS_KEPT=2
@@ -94,42 +91,11 @@ _select_stale_debug_objects() {
         }'
 }
 
-# Never fails: a prune problem prints a warning and the build goes on.
-prune_stale_debug_objects() {
-    local deps="$1" work count holder
-    if [ ! -d "$deps" ]; then
-        echo "Stale debug objects: no $deps, nothing to prune."
-        return 0
-    fi
-    holder="$(_cargo_build_lock_holder "$deps/..")"
-    if [ -n "$holder" ]; then
-        echo "Stale debug objects: $holder; left for the next build."
-        return 0
-    fi
-    if ! work="$(mktemp -d "${TMPDIR:-/tmp}/stale-debug-objects.XXXXXX")"; then
-        echo "WARNING: no temp directory for the stale debug object prune; skipped it."
-        return 0
-    fi
-    if ! (cd "$deps" && _list_debug_objects > "$work/objects" &&
-        _crowded_debug_artifacts < "$work/objects" | _linked_debug_generations > "$work/linked" &&
-        _select_stale_debug_objects "$work/linked" < "$work/objects" > "$work/stale") 2>/dev/null; then
-        echo "WARNING: could not list the debug objects in $deps; skipped the prune."
-        rm -rf "$work"
-        return 0
-    fi
-    # Reading the binaries takes seconds, long enough for another cargo to start.
-    # One that starts after this check writes new generation names and links
-    # from the incremental cache, so it never needs a name on this list.
-    holder="$(_cargo_build_lock_holder "$deps/..")"
-    if [ -n "$holder" ]; then
-        echo "Stale debug objects: $holder; left for the next build."
-        rm -rf "$work"
-        return 0
-    fi
-    count="$(wc -l < "$work/stale" | tr -d ' ')"
-    if [ "$count" -gt 0 ] && ! (cd "$deps" && xargs rm -f -- < "$work/stale"); then
-        echo "WARNING: could not delete every stale debug object in $deps."
-    fi
-    rm -rf "$work"
-    echo "Pruned $count stale debug objects from $deps."
-}
+# Lists names from the caller's locked profile. The caller owns the scratch dir.
+list_stale_debug_objects() (
+    set -o pipefail
+    cd "$1" || return 1
+    _list_debug_objects > "$2/objects" &&
+        _crowded_debug_artifacts < "$2/objects" | _linked_debug_generations > "$2/linked" &&
+        _select_stale_debug_objects "$2/linked" < "$2/objects"
+)

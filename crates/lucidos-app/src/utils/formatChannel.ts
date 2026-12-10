@@ -4,6 +4,7 @@ export const CODING_AGENT_NAME: Record<CodingAgent, string> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
   pi: 'Pi',
+  copilot: 'Copilot',
 };
 
 export const CODING_AGENT_LABEL = 'Coding agent';

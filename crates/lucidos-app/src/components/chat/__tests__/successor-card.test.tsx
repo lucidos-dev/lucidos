@@ -194,6 +194,15 @@ describe('SuccessorCard', () => {
     expect(continueInSuccessor).toHaveBeenCalledWith('t1', { coding_agent_model: 'claude-opus-5-6', reasoning_effort: 'high' });
   });
 
+  it('names the Copilot Fusion tier and sends its wire value', async () => {
+    successorCardPick.value = { threadId: 't1', model: 'fusion', effort: 'medium' };
+    const host = await mount({ codingAgent: 'copilot' });
+    const button = option(host, 'Continue with context');
+    expect(button.textContent).toContain('Copilot Fusion · Standard');
+    await act(async () => { button.click(); });
+    expect(continueInSuccessor).toHaveBeenCalledWith('t1', { coding_agent_model: 'fusion', reasoning_effort: 'medium' });
+  });
+
   it('shows a spinner on Continue while the engine answers, and locks the card', async () => {
     let finish!: () => void;
     vi.mocked(continueInSuccessor).mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));

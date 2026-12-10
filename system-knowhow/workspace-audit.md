@@ -35,7 +35,7 @@ Thread-progress assessments in the audit need current liveness, rather than earl
 
 ## When to run this
 
-User says "audit the workspace", "check for drift", "what's stale", "is everything still using the right pattern", "scan my apps/triggers", "is my prompt getting big". Or after a major SDK / CLI / system prompt change, where existing content might silently use the old shape.
+User says "audit the workspace", "check for drift", "what's stale", "scan my apps/triggers", or "is my prompt getting big". Run after a major SDK, CLI or prompt change.
 
 The user's words pick one of three shapes:
 
@@ -333,15 +333,16 @@ suggested fixes".
 
 ## Out of scope
 
-- **No edits or deletes during the sweep.** Suggested fixes only; see § Remediation for the ask-first fix path.
+- **No edits or deletes during the sweep.** Suggest fixes only; see § Remediation.
 - **No code-style linting.** That is `cargo fmt` / `prettier`.
-- **No `.lucidos/` or `data/postgres/`** (Lucidos-owned; not inspected by this audit).
+- **No `.lucidos/` or `data/postgres/`** (Lucidos-owned; not audited).
+- **No export of diagnostic evidence.** Use diagnostic commands only to investigate, not to attach host logs or bundles to the report.
 - **No per-file artifact enumeration.** Structural rules only.
-- **No codebase audit** (`crates/`, `cli/`, `scripts/`). This audits the workspace's *use* of those surfaces, not the surfaces themselves.
+- **No codebase audit** (`crates/`, `cli/`, `scripts/`). Audit workspace use of those surfaces, not the surfaces themselves.
 
 ## Idempotency
 
-Each run gets its own timestamped directory. Don't overwrite previous reports: diffing them shows whether drift is being addressed. On a same-minute collision, append a counter.
+Each run gets its own timestamped directory; don't overwrite prior reports so diffs track progress. Add a counter on same-minute collisions.
 
 ## Maintenance
 

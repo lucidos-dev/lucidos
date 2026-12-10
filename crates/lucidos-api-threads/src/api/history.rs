@@ -239,7 +239,10 @@ pub(super) async fn health(State(state): State<AppState>) -> (StatusCode, Json<s
     let agent_sandbox_unavailable = crate::runtime::agent_sandbox::unavailable_reason().await;
     let body = Json(serde_json::json!({
         "status": status,
-        "workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::engine(),
+        "workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::engine_with_owner_approval(
+            crate::api::actor::owner_approval_mode()
+                == crate::api::actor::OwnerApprovalMode::Enforcing,
+        ),
         "workspace": workspace_name,
         "workspace_path": state.workspace_path.to_string_lossy(),
         "started_at": state.started_at.to_rfc3339(),

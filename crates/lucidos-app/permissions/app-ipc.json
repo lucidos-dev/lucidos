@@ -16,6 +16,7 @@
           "webview_get_content",
           "heartbeat",
           "startup_status",
+          "startup_diagnostics",
           "restart_app",
           "restart_service",
           "follow_engine_switch",
@@ -51,6 +52,7 @@
           "previous_device_id",
           "remember_device_id",
           "mint_pairing_code",
+          "attest_approval_key",
           "take_outbox_handoff",
           "acknowledge_outbox_handoff",
           "trust_loopback_ca"

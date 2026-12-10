@@ -14,6 +14,7 @@ Live inspection of GitHub's published terms (`docs.github.com`, 2026-11-28) and 
    Individual seats follow GitHub Terms of Service Section J (*AI Features*) and Section H (*API Terms*), which lets GitHub suspend access at its discretion.
    Business and Enterprise seats follow the *GitHub Generative AI Services Terms* or Microsoft Product Terms, and GitHub's Acceptable Use Policies ban impersonation.
 2. Third-party harnesses (including pinned pi 1.7.0) run GitHub's OAuth device flow with VS Code Copilot Chat's client ID (`Iv1.b507a08c87ecfe98`).
+   This is standard practice across third-party coding harnesses, for example OpenCode and Neovim's `copilot.lua`, because GitHub offers no official third-party inference API (fact 1).
    They exchange the GitHub token at `https://api.<domain>/copilot_internal/v2/token` for a short-lived Copilot session token carrying a `proxy-ep` claim.
    Inference uses Copilot client headers and speaks three wire APIs: `anthropic-messages` (Claude), `openai-responses` (GPT, Grok), and `openai-completions` (Gemini).
 3. Proxying those three wire APIs beside `google-vertex` covers every configured Lucidos provider: Vertex, GitHub Copilot, Anthropic, Claude Gateway, OpenAI, ChatGPT Plan, OpenRouter, xAI, Local, and OpenCode Free.
@@ -46,6 +47,9 @@ Generalizing Pi's model route by native wire family unlocks Pi for every workspa
 - Only models already registered in Lucidos's model registry get `GitHubCopilot` routes; new models wait for `update-lucidos-models`.
 - Unconfigured-model errors still name the primary API route, not Copilot.
 - We accept the shared ToS and breakage risk of calling `copilot_internal/v2/token` with Copilot headers: GitHub can change headers, rotate client IDs, or restrict access without notice.
+  The shared industry precedent is part of why we accept it.
+  Many third-party harnesses already use VS Code Copilot Chat's client ID because no official alternative exists, so Lucidos adds no new kind of exposure.
+  The precedent lowers the risk of singling out Lucidos. It does not remove the risk: GitHub can still act against that client ID for every harness at once.
 
 ## Alternatives considered
 

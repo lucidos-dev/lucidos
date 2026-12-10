@@ -740,6 +740,18 @@ describe('index.html inline boot splash', () => {
     }
   });
 
+  it('offers the escape from a direct app host wrapper, whose base is /', () => {
+    vi.useFakeTimers();
+    try {
+      const watchdog = runInlineWatchdog(true, { ...GATEWAY, workspaceId: 'myws', base: '/' });
+      watchdog.fireEntryModuleError();
+      expect(watchdog.escape.href).toBe('https://example.com:5251/myws/');
+      expect(watchdog.escape.hidden).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('falls back to the workspace list when the shell predates the id stamp', () => {
     vi.useFakeTimers();
     try {

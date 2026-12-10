@@ -73,7 +73,10 @@ struct CrashLoop {
 pub struct StartupReport {
     pub label: String,
     pub trust_button: Option<&'static str>,
+    pub diagnostic_button: Option<&'static str>,
 }
+
+const CRASH_DIAGNOSTIC_BUTTON: &str = "Send diagnostics";
 
 impl Default for StartupStatus {
     fn default() -> Self {
@@ -119,22 +122,36 @@ impl StartupStatus {
     }
 
     pub fn report(&self, trust: &crate::loopback_trust::LoopbackTrust) -> StartupReport {
-        trust.prompt().unwrap_or_else(|| StartupReport {
-            label: self.label(),
-            trust_button: None,
-        })
+        trust.prompt().unwrap_or_else(|| self.service_report())
     }
 
-    fn label(&self) -> String {
-        match self.inner.lock() {
-            Ok(p) => startup_label(
-                p.phase,
-                p.began.elapsed(),
-                p.detail.as_deref(),
-                p.crash.as_ref(),
-            ),
-            Err(_) => STARTING_LABEL.to_string(),
+    fn service_report(&self) -> StartupReport {
+        let mut report = StartupReport {
+            label: STARTING_LABEL.into(),
+            trust_button: None,
+            diagnostic_button: None,
+        };
+        if let Ok(progress) = self.inner.lock() {
+            let elapsed = progress.began.elapsed();
+            report.label = startup_label(
+                progress.phase,
+                elapsed,
+                progress.detail.as_deref(),
+                progress.crash.as_ref(),
+            );
+            if cfg!(target_os = "macos")
+                && elapsed >= STARTUP_QUIET_PERIOD
+                && progress.crash.is_some()
+            {
+                report.diagnostic_button = Some(CRASH_DIAGNOSTIC_BUTTON);
+            }
         }
+        report
+    }
+
+    #[cfg(test)]
+    fn label(&self) -> String {
+        self.service_report().label
     }
 }
 
@@ -620,6 +637,50 @@ pub fn app_data_dir_from_env() -> io::Result<PathBuf> {
     Ok(PathBuf::from(home)
         .join("Library/Application Support")
         .join(BUNDLE_IDENTIFIER))
+}
+
+pub async fn send_startup_diagnostics(app: AppHandle) -> Result<(), String> {
+    use lucidos_diagnostic_log::bundle::{MAINTAINER_KEYS, MAINTAINER_UNAVAILABLE};
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    static REPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if app
+        .state::<StartupStatus>()
+        .service_report()
+        .diagnostic_button
+        .is_none()
+    {
+        return Err(
+            "Diagnostics from startup are only available during a service crash loop.".into(),
+        );
+    }
+    let outcome = tauri::async_runtime::spawn_blocking(|| {
+        let _permit = REPORT
+            .try_lock()
+            .map_err(|_| io::Error::other("A diagnostic report is already open"))?;
+        let resources = resource_dir_from_exe()?;
+        Command::new(bundled_resources(&resources).gateway_bin)
+            .arg("diagnostic-bundle")
+            .arg(app_data_dir_from_env()?)
+            .output()
+    })
+    .await
+    .map_err(|_| "Could not start the diagnostic reporter")?;
+    let (message, kind) = match outcome {
+        Ok(output) if output.status.success() => (
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            MessageDialogKind::Info,
+        ),
+        _ if MAINTAINER_KEYS.is_empty() => (MAINTAINER_UNAVAILABLE.into(), MessageDialogKind::Info),
+        _ => ("The diagnostic report could not be sent or saved. If you chose Send, check the recipient before retrying.".into(), MessageDialogKind::Error),
+    };
+    if !message.is_empty() {
+        app.dialog()
+            .message(message)
+            .title(CRASH_DIAGNOSTIC_BUTTON)
+            .kind(kind)
+            .show(|_| {});
+    }
+    Ok(())
 }
 
 fn resolve_engine_port(app_data: &Path) -> u16 {

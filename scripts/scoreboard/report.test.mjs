@@ -145,6 +145,32 @@ test('the ready-to-land report shows zero coverage and dashes in an empty window
   assert.match(text, /Visits at or above p90: - \(too few closed visits\)/);
 });
 
+test('frontend refresh coverage names paths, proof events and independent intervals', () => {
+  const events = [
+    ['ServedFrontendCommitChanged', { source_commit: '0000000000' }],
+    ['ChangeApplied', { change_id: 'frontend', content: 'code', client_update: true, landing_merge_sha: 'aaaaaaaaaa' }, 'thread-a'],
+    ['EngineBuildCompleted', { outcome: 'succeeded', duration_ms: 60_000, built_head: 'aaaaaaaaaa' }],
+    ['EngineVersionActivated', { build_id: 'bbbbbbbbbb-test', frontend_source_commit: 'aaaaaaaaaa' }],
+  ].map(([type, data, thread = null], i) => ({ seq: i + 1, at: `2026-11-02T10:0${i}:00Z`, type, data, thread }));
+  const report = buildScoreboard(events, { observedAt: fixture.observed_at, days: 7 });
+  const text = formatBuildReport(report).split('Frontend refresh breakdown (minutes)')[1]?.split('build slot by label')[0];
+  assert.ok(text);
+  assert.match(text, /ServedFrontendCommitChanged: none on record/);
+  assert.match(text, /EngineVersionActivated: too few \(n=1\); proof events 1; largest shared group 1; unknown: no-activated-build 1/);
+  assert.match(text, /Apply to covering build\s+too few \(n=1\)/);
+  assert.match(text, /Covering build to activated build\s+none on record/);
+  assert.match(text, /After activated build\s+none on record/);
+  assert.match(text, /Engine change pending at Apply: 0\/0 with known status/);
+  assert.doesNotMatch(text, /user wait|switch wait|deferr/i);
+});
+
+test('frontend refresh lists both paths in an empty window', () => {
+  const report = buildScoreboard([], { observedAt: fixture.observed_at, days: 7 });
+  const text = formatBuildReport(report);
+  assert.match(text, /ServedFrontendCommitChanged: none on record/);
+  assert.match(text, /EngineVersionActivated: none on record/);
+});
+
 function formatBuildReport(report) {
   return formatText({
     ...report,

@@ -1,4 +1,7 @@
-use crate::support::{base_url, db_url, unique_marker, user_client, workspace_path};
+use crate::support::{
+    base_url, db_url, unique_marker, user_client, with_owner_approval_stamp, workspace_path,
+    E2E_DEVICE_ID,
+};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -109,13 +112,27 @@ async fn allow_open_cards(pool: &sqlx::PgPool, thread_id: uuid::Uuid) {
     .fetch_all(pool)
     .await
     .expect("DB query failed");
+    let thread_str = thread_id.to_string();
     for request_id in open {
-        let _ = user_client()
-            .await
-            .post(format!("{}/api/v1/command-permission/consent", base_url()))
-            .json(&json!({ "request_id": request_id, "allowed": true }))
-            .send()
-            .await;
+        let binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+            card_kind:
+                lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::CommandPermission,
+            thread_id: &thread_str,
+            card_or_request_id: &request_id,
+            decision: "allow",
+            persist_scope: "",
+            always_deny: false,
+        };
+        let _ = with_owner_approval_stamp(
+            user_client()
+                .await
+                .post(format!("{}/api/v1/command-permission/consent", base_url())),
+            E2E_DEVICE_ID,
+            &binding,
+        )
+        .json(&json!({ "request_id": request_id, "allowed": true }))
+        .send()
+        .await;
     }
 }
 

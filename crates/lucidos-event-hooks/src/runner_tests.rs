@@ -536,10 +536,9 @@ async fn choices_script_reads_the_query_and_returns_labeled_values() {
         "choices.sh",
         r#"input="$(cat)"
            case "$input" in *private-credential*) exit 1 ;; esac
-           case "$input" in
-             *'"context":'*'"event_type":"MessageReceived"'*'"query":"login"'*) echo '[{"value":"TK-42","label":"Login timeout"}]' ;;
-             *) exit 1 ;;
-           esac"#,
+           case "$input" in *'"query":"login"'*) ;; *) exit 1 ;; esac
+           case "$input" in *'"event_type":"MessageReceived"'*) ;; *) exit 1 ;; esac
+           echo '[{"value":"TK-42","label":"Login timeout"}]'"#,
         None,
     );
     let confinement = Confinement {

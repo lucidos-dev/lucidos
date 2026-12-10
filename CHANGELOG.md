@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.66.0 — 2026-12-10
+
+### Added
+
+- **GitHub Copilot coding agent.** Run GitHub Copilot as a coding agent alongside Claude Code, Codex, and Pi, with managed install and updates, live model and Fusion-tier entitlement discovery, in-band questions, side questions, and sandbox confinement.
+- **Owner-only permission approvals and isolated standalone app tabs.** Standalone app tabs run in isolated opaque frames, and permission approvals are signed with an in-memory approval keypair attested via WebAuthn, the desktop app, or out-of-band confirmation.
+
+### Changed
+
+- **Unified managed coding-agent updates.** Pi and GitHub Copilot share the same managed install, checksum verification, and update flow as Claude Code and Codex in Settings > Coding agents and the Updates popover.
+- **Non-destructive Escape in the composer.** Pressing Escape in the composer no longer stops a running turn or cancels a question card.
+- **Thread drawer search and navigation.** Search result rows include **Show in Folders**, revealing a search result loads missing parent threads without disrupting the archive cursor, and title search blends exact and word-start matches with recency.
+- **Agent review and error guidance.** Default review rosters omit disabled Codex and route OpenAI reviews through Pi. Interactive agents propose a way forward on unresolved tool errors and mark standalone answers, lookups, and reports for review.
+- **Quieter inline error step marks.** Inline tool-error indicators in step rows render as a bare muted `!`, while expanded step detail headers keep the red error accent.
+
+### Fixed
+
+- **Default coding model efforts and Copilot Fusion tiers.** The model picker exposes available reasoning efforts for the default coding model, and Copilot Fusion tiers preserve eligibility, ordering, and labels across response and successor cards.
+- **Coding-agent command controls.** Transient command-list timeouts no longer show error toasts, offline retries pause until reconnected, and unmounted views clear stale error toasts.
+- **Repeated-call guard.** Retries with edited arguments no longer trip the repeated-call guard alongside identical failed calls.
+- **MCP tool labels.** MCP tool names stay separate from built-in coding-agent tool labels.
+- **Direct-engine app assets.** Standalone app host wrappers set a base href so direct engines load app assets cleanly.
 ## v0.65.3 — 2026-12-09
 
 ### Added
@@ -60,6 +82,7 @@
 - Managed coding-agent updates keep progress bars smooth, show a checkmark and green bar when complete, and do not mark failed installs of uninstalled agents as pending updates.
 - Claude Code token accounting records final output tokens for native subagents.
 - ChatGPT plan web search accumulates streamed output reliably, preserves citations and usage across parse errors, and fails cleanly instead of returning empty results.
+
 ## v0.64.1 — 2026-12-04
 
 ### Changed

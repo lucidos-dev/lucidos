@@ -154,7 +154,6 @@ make_engine 1
     unset RELEASE
     lsof() { return 1; }
     run_engine_cargo_build() { echo build >> "$LOG"; }
-    prune_stale_debug_objects() { :; }
     publish_launch_binaries() { echo publish-launch >> "$LOG"; }
     published_build_state() { echo current; }
     BUILD=1

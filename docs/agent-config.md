@@ -1,7 +1,6 @@
 # Agent configuration
 
-How this repo's Claude Code, Codex and Pi configuration is put together, what each
-layer costs, and the gate that keeps it honest.
+This page covers how Claude Code, Codex, Pi and Copilot get their configuration, what each layer costs, and how hardening checks it.
 
 **This page is for maintainers.** It explains where instructions live and how they load. Put instructions in the working agreement, a rule, or a skill instead.
 
@@ -258,6 +257,14 @@ The driver waits for the extension’s handshake before sending the first prompt
 The driver disables Pi's own skill discovery and passes the `.claude/skills/` adapter with `--skill`.
 The Pi driver supplies its prompt rules through `extra_prompt_rules`.
 See [ADR 0831](adr/0831-pi-as-third-coding-agent.md).
+
+### Copilot tool checks
+
+Copilot runs the GitHub Copilot CLI in a Lucidos-managed profile with config discovery off. It leaves the user's `~/.copilot/` untouched.
+Lucidos installs [managed copilot](glossary.md#managed-copilot) under `~/.lucidos/copilot/` unless the user supplies a binary path.
+
+Lucidos checks Copilot tool calls through its unified permission core. Narrow grants do not cover writes to the protected `.copilot/` path.
+Copilot sends user input requests to Lucidos question cards.
 
 ### Claude Code hooks
 

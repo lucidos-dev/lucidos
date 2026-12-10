@@ -981,8 +981,8 @@
         var base = document.querySelector('base');
         var baseHref = base && base.getAttribute('href');
         // Slug only: `baseHref` itself stays raw, because revealGatewayEscape
-        // below keys on its mere PRESENCE ("direct" is exactly "no base
-        // element"). Absolute base href normalized to its pathname, as the two
+        // below reads it to tell a direct shell (no base, or `/`) from a
+        // routed one. Absolute base href normalized to its pathname, as the two
         // wsKey copies above do; see the FOUC one for why.
         var slugHref = baseHref;
         if (slugHref && /^https?:\/\//i.test(slugHref)) {
@@ -1047,8 +1047,8 @@
            route reaches it. A document already behind the gateway (base
            `/<slug>/`), the picker (`/~/`), and an engine with no gateway at all
            (no port meta) each have nothing to offer here, and keep the plain
-           retry. `inject_base_href` is a no-op for `/`, so "direct" is exactly
-           "no base element".
+           retry. A direct shell has no base element, or base `/` on the app
+           host wrapper (`BaseHref::Always`), so both count as direct.
 
            Prefers `/<slug>/`, whose navigation is what makes the gateway
            lazy-start the workspace. A shell cached before the id stamp existed
@@ -1057,7 +1057,7 @@
            Returns the revealed anchor, or null when there is nothing to offer. */
         function revealGatewayEscape() {
           var splash = document.querySelector('.boot-splash');
-          if (!splash || baseHref) return null;
+          if (!splash || (baseHref && baseHref !== '/')) return null;
           var port = metaContent('lucidos-gateway-port');
           if (!port) return null;
           var link = splash.querySelector('.boot-splash-escape');

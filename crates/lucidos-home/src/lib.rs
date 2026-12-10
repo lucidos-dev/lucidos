@@ -63,11 +63,16 @@ pub fn managed_codex_dir_in(lucidos_home: &Path) -> PathBuf {
     lucidos_home.join("codex")
 }
 
-pub fn managed_agent_dirs_in(lucidos_home: &Path) -> [PathBuf; 3] {
+pub fn managed_copilot_dir_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join("copilot")
+}
+
+pub fn managed_agent_dirs_in(lucidos_home: &Path) -> [PathBuf; 4] {
     [
         managed_pi_dir_in(lucidos_home),
         managed_claude_code_dir_in(lucidos_home),
         managed_codex_dir_in(lucidos_home),
+        managed_copilot_dir_in(lucidos_home),
     ]
 }
 
@@ -84,6 +89,15 @@ pub const MANAGED_PI_PROFILES_DIR: &str = "profiles";
 /// a pi process is shown its own profile and no other.
 pub fn managed_pi_profiles_dir_in(lucidos_home: &Path) -> PathBuf {
     managed_pi_dir_in(lucidos_home).join(MANAGED_PI_PROFILES_DIR)
+}
+
+/// The folder in a managed copilot tree that holds one profile per session.
+pub const MANAGED_COPILOT_PROFILES_DIR: &str = "profiles";
+
+/// Every copilot session's profile. Hidden from agents: each process sees only
+/// its own profile.
+pub fn managed_copilot_profiles_dir_in(lucidos_home: &Path) -> PathBuf {
+    managed_copilot_dir_in(lucidos_home).join(MANAGED_COPILOT_PROFILES_DIR)
 }
 
 pub fn private_entry(name: &str) -> Option<PathBuf> {
@@ -392,6 +406,28 @@ mod tests {
         assert!(
             err.to_string().contains(&root.display().to_string()),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn managed_copilot_helpers_sit_under_lucidos_home() {
+        let home = Path::new("/home/u/.lucidos");
+        assert_eq!(
+            managed_copilot_dir_in(home),
+            PathBuf::from("/home/u/.lucidos/copilot")
+        );
+        assert_eq!(
+            managed_copilot_profiles_dir_in(home),
+            PathBuf::from("/home/u/.lucidos/copilot/profiles")
+        );
+        assert_eq!(
+            managed_agent_dirs_in(home),
+            [
+                PathBuf::from("/home/u/.lucidos/pi"),
+                PathBuf::from("/home/u/.lucidos/claude-code"),
+                PathBuf::from("/home/u/.lucidos/codex"),
+                PathBuf::from("/home/u/.lucidos/copilot"),
+            ]
         );
     }
 }

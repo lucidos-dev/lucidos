@@ -218,6 +218,7 @@ async fn full_constructor_completes_restore_in_isolated_process() {
             std::sync::Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
             std::sync::Arc::new(lucidos_agent_codex::CodexDriver::new()),
             std::sync::Arc::new(lucidos_agent_pi::PiDriver::new()),
+            std::sync::Arc::new(lucidos_agent_copilot::CopilotDriver::new()),
         ],
         Some(verified),
         None,

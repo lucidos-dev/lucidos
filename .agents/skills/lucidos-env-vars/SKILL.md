@@ -107,8 +107,7 @@ tool unreachable.
   CLI's `apikey` login in `${CODEX_HOME:-~/.codex}/auth.json`.
   OAuth logins are ignored. The engine reads the detected key at provider-build
   time and never persists it. See `crates/lucidos-llm/src/llm/openai_cli_auth.rs`.
-  Codex review sub-threads separately require this key in the engine environment:
-  the isolated review profile does not reuse the owner's shared Codex sign-in.
+  Codex reviews are disabled (ADR 0858); OpenAI-model reviews run through Pi.
 - `ANTHROPIC_API_KEY` supplies the direct `anthropic` provider when no stored
   credential exists. The engine sends it via `x-api-key` and ignores Claude Code logins.
   `resolve_anthropic_auth` serves the provider, Anthropic web search and the
@@ -159,7 +158,9 @@ tool unreachable.
   - `LUCIDOS_BUILD_SLOT_CLASS`: `ordinary` by default, `priority` for the engine's Apply rebuild, or `background` for automatic main repairs. Priority waiters win freed slots; background waiters yield to all chosen work. Nice defaults are 10, 0 and 15 respectively. Unknown values remain ordinary.
 
     Older engines' `LUCIDOS_BUILD_SLOT_PRIORITY=1` remains a compatibility alias only when the class is unset. The broker strips both inputs from the build tree it admits. The repair's durable start event controls every resume, successor and child spawn; Fix now remains ordinary.
-  - `RUSTC_WRAPPER`, `SCCACHE_SERVER_PORT`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE`: not Lucidos's, but the engine sets them on every coding-agent session and agent background task (`runtime::spawn_env::agent_compile_env`, ADR 0343). With `sccache` on PATH, agent builds go to their own daemon on port 4227, caching up to 50 GiB in `${XDG_CACHE_HOME:-$HOME/.cache}/lucidos/sccache-agents`. That daemon inherits the agent's lower priority, and the default daemon on 4226 stays the Apply rebuild's. Without `sccache`, `RUSTC_WRAPPER` is empty, never unset, which overrides `.cargo/config.toml`. These engine values override a user's own for agent sessions.
+  - `RUSTC_WRAPPER`, `SCCACHE_SERVER_PORT`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE`: the engine sets these for coding-agent sessions and agent background tasks (`runtime::spawn_env::agent_compile_env`). With `sccache` on PATH, unsandboxed agents use port 4227 (`sccache-agents`) and sandboxed agents use port 4228 (`sccache-agents-sandboxed`), both under `${XDG_CACHE_HOME:-$HOME/.cache}/lucidos/`. Each daemon reads its 25 GiB cap at startup (ADR 0884) and inherits the agent's lower priority.
+
+    The daily sweep removes an agent cache only after 14 days without writes and a refused loopback connection. The default daemon on 4226 still serves Apply. Without `sccache`, an empty `RUSTC_WRAPPER` overrides `.cargo/config.toml`. These engine values override a user's own for agent sessions.
   - `OPENSSL_NO_VENDOR`, `OPENSSL_DIR`, `OPENSSL_STATIC`: not Lucidos's either. The same env adds them in a Lucidos source tree whose *compile mode* links the shared prebuilt OpenSSL under `${XDG_CACHE_HOME:-$HOME/.cache}/lucidos/openssl/` (`runtime::compile_mode`, ADR 0392). The mode is pinned in `target/.lucidos-compile-mode`, so every build in a worktree agrees. External-repo and app worktrees, Apply and release builds never get them.
   - `CARGO_BUILD_JOBS`: not Lucidos's, but the broker sets it on a granted build. The share is the host's cores divided by the slots held, never below the fixed `cores / capacity` share and never below 1. A value the caller already set always wins, which is how `scripts/lib/e2e.sh` keeps its release cap.
 - **Build memory gate** (`scripts/build-memory-gate.sh`, ADR 0351). Run before every build through `with-build-slot.sh` and before every `/harden` cargo suite.
@@ -204,3 +205,8 @@ tool unreachable.
     CLI. So this variable affects only **Settings → Access**'s Sign in and
     Expose buttons (`tailscale up` / `tailscale serve`). Neither detection nor
     this override can change what a process binds to.
+- `LUCIDOS_ENFORCE_OWNER_APPROVAL` (engine only, temporary rollback toggle; see
+  `docs/temporary-measures.md`). Controls whether permission-card routes enforce
+  gateway-stamped approval claims (ADR 0883). Unset or any value other than
+  `0`, `false`, or `off` enforces (`OwnerApprovalMode::Enforcing`). Setting `0`,
+  `false`, or `off` enables `DualSupport` telemetry mode during rollout.

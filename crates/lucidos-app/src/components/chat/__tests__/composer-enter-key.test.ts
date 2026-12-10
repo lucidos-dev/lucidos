@@ -116,7 +116,7 @@ describe.each(BOTH_MODES)('in mode %s', (mode) => {
   });
 });
 
-it('lets the IME handle Escape before the composer can stop a turn', () => {
+it('lets the IME handle Escape before the composer handles Escape', () => {
   expect(promptSource).toMatch(/function handleKeyDown\(e: KeyboardEvent\)\s*\{\s*if \(isImeComposingKey\(e\)\) return;/);
 });
 

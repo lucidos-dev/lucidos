@@ -56,6 +56,7 @@ export type Action =
   | 'use-mcp-tool'
   | 'run-confinement-tests'
   | 'transfer-host-logs'
+  | 'send-diagnostic-bundle'
   | 'control-gateway'
   | 'arm-event-hook'
   | 'disarm-event-hook'
@@ -162,6 +163,9 @@ export interface ApiUsage {
   /** INVARIANT: The cache lifetime the request asked for, where the response split
    *  nothing. The router sets it only for a route probes showed honours it. */
   cache_creation_requested_ttl?: CacheLifetime;
+  /** INVARIANT: Provider-reported fallback cost in micro-USD (1 USD = 1_000_000).
+   *  Used by `usd_on` only when the price table has no card for the model. */
+  reported_cost_micro_usd?: number;
 }
 
 export type ApplyNowOutcome =
@@ -314,6 +318,7 @@ export type BillingEvidenceSource =
   | 'codex-account'
   | 'claude-initialize'
   | 'pi-model-route'
+  | 'copilot-account'
   | 'unavailable'
   | 'unknown';
 
@@ -596,7 +601,8 @@ export type ClassifiedOrigin =
 export type CodingAgent =
   | 'claude-code'
   | 'codex'
-  | 'pi';
+  | 'pi'
+  | 'copilot';
 
 export interface CodingAgentExit {
   stage: CodingAgentExitStage;
@@ -1457,7 +1463,8 @@ export type SpendCapFallback =
   | 'Coding agent'
   | 'Claude Code'
   | 'Codex'
-  | 'Pi';
+  | 'Pi'
+  | 'Copilot';
 
 /** INVARIANT: A failed-turn notice; coding-agent notices never start engine holds. */
 export interface SpendCapNotice {

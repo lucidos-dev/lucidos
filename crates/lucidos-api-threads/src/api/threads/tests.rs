@@ -733,6 +733,35 @@ fn a_coding_agent_call_is_described_by_the_coding_agent_describer() {
 }
 
 #[test]
+fn strip_tool_call_args_re_describes_when_description_echoes_raw_tool_name() {
+    let mut raw_name = row(
+        "CodingAgentToolCalled",
+        json!({
+            "name": "view",
+            "description": "view",
+            "args": { "path": "/repo/README.md" },
+        }),
+    );
+    strip_tool_call_args(&mut raw_name);
+    assert_eq!(raw_name.payload["description"], json!("Read README.md"));
+    assert_eq!(raw_name.payload["args_stripped"], json!(true));
+    assert!(raw_name.payload.get("args").is_none());
+
+    let mut humanized = row(
+        "CodingAgentToolCalled",
+        json!({
+            "name": "list_dir",
+            "description": "List dir",
+            "args": { "path": "/repo/crates" },
+        }),
+    );
+    strip_tool_call_args(&mut humanized);
+    assert_eq!(humanized.payload["description"], json!("List crates"));
+    assert_eq!(humanized.payload["args_stripped"], json!(true));
+    assert!(humanized.payload.get("args").is_none());
+}
+
+#[test]
 fn the_image_prompt_survives_the_args_strip() {
     let mut row = row(
         "ToolCalled",

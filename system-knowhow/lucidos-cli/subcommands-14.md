@@ -189,6 +189,23 @@ waits, as on a fresh install.
 Nothing you run from a coding-agent session, a trigger or a script needs this.
 Those already prove they are local, and the CLI attaches that proof itself.
 
+### `lucidos approvals confirm <code> [--port <P>]`
+
+Confirms an out-of-band approval session key for a browser without a platform
+authenticator, such as a plain-HTTP LAN tab.
+
+```bash
+lucidos approvals confirm 1234-5678
+lucidos approvals confirm 12345678 --port 5251
+```
+
+- **Local only.** It calls `POST /~/api/v1/auth/approval-keys/oob/confirm` with
+  the machine-local token. Run it on the gateway's machine.
+- **Single-use code.** The browser shows an 8-digit code when it needs to
+  confirm a permission session key. Spaces and hyphens are ignored.
+- **Two gateways.** Pass `--port` to pick which gateway issued the code when
+  both 5252 and 5251 answer.
+
 ### `lucidos devices list | revoke <id> | revoke --all`
 
 Lists or revokes the devices paired with this machine's gateway, through the

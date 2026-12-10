@@ -10,6 +10,10 @@ One *audit section* of `system-knowhow/workspace-audit`. The root says how to
 run it alone or in a full pass, how to merge its receipts, and how to write
 the report. This file carries its scan, its checks and its fixes.
 
+Permission-card routes require a verified approval key from the Lucidos shell.
+Standalone app tabs run sandboxed without shell permission authority.
+Use `lucidos approvals confirm` when a browser needs out-of-band confirmation.
+
 ## Parts
 
 This section is split into parts so each one fits a coding agent's tool output. To run the section, load every part below, in order.

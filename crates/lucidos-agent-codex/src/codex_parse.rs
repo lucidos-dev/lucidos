@@ -347,6 +347,8 @@ impl TurnTracker {
                         api_call_id: None,
                         duration_ms: None,
                         reasoning_effort: self.turn_effort.clone(),
+                        reported_cost_micro_usd: None,
+                        context_window: None,
                     });
                 }
                 events.push(AgentEvent::Result {

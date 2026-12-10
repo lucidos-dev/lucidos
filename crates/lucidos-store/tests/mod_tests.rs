@@ -1443,6 +1443,183 @@ fn describe_cc_tool_only_claims_one_verb_when_the_whole_patch_agrees() {
 }
 
 #[test]
+fn describe_cc_tool_labels_copilot_tools_like_other_coding_agents() {
+    assert_eq!(
+        describe_cc_tool("view", &serde_json::json!({"path": "/repo/src/main.rs"})),
+        describe_cc_tool(
+            "Read",
+            &serde_json::json!({"file_path": "/repo/src/main.rs"})
+        )
+    );
+    assert_eq!(
+        describe_cc_tool("view", &serde_json::json!({})),
+        "Read file"
+    );
+    assert_eq!(
+        describe_cc_tool("read", &serde_json::json!({"filePath": "/repo/README.md"})),
+        "Read README.md"
+    );
+    assert_eq!(
+        describe_cc_tool("edit", &serde_json::json!({"path": "/repo/src/lib.rs"})),
+        "Edit lib.rs"
+    );
+    assert_eq!(
+        describe_cc_tool("create", &serde_json::json!({"path": "/repo/notes.md"})),
+        "Write notes.md"
+    );
+    assert_eq!(
+        describe_cc_tool("write", &serde_json::json!({"path": "/repo/out.txt"})),
+        "Write out.txt"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "str_replace_editor",
+            &serde_json::json!({"command": "view", "path": "/repo/a.rs"})
+        ),
+        "Read a.rs"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "str_replace_editor",
+            &serde_json::json!({"command": "create", "path": "/repo/b.rs"})
+        ),
+        "Write b.rs"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "str_replace_editor",
+            &serde_json::json!({"command": "str_replace", "path": "/repo/c.rs"})
+        ),
+        "Edit c.rs"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "apply_patch",
+            &serde_json::json!({"patch": "*** Begin Patch\n*** Update File: src/lib.rs\n*** End Patch"})
+        ),
+        "Edit lib.rs"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "apply_patch",
+            &serde_json::json!({"patch": "*** Add File: a.rs\n*** Delete File: b.rs"})
+        ),
+        "Change 2 files"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "apply_patch",
+            &serde_json::json!({"patch": "*** Begin Patch\n*** Update File: guides/guide.md\n@@\n *** Delete File: example.txt\n+updated\n*** End Patch"})
+        ),
+        "Edit guide.md"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "apply_patch",
+            &serde_json::json!({"diff": "--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+fn main() {}"})
+        ),
+        "Write new.rs"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "apply_patch",
+            &serde_json::json!({"diff": "--- a/src/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-fn old() {}"})
+        ),
+        "Delete old.rs"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "apply_patch",
+            &serde_json::json!({"diff": "--- /dev/null\n+++ b/src/new.rs\n--- a/src/old.rs\n+++ /dev/null"})
+        ),
+        "Change 2 files"
+    );
+    assert_eq!(
+        describe_cc_tool("apply_patch", &serde_json::json!({})),
+        "Apply file changes"
+    );
+    assert_eq!(
+        describe_cc_tool("list_dir", &serde_json::json!({"path": "/repo/crates/"})),
+        "List crates"
+    );
+    assert_eq!(
+        describe_cc_tool("list_dir", &serde_json::json!({})),
+        "List directory"
+    );
+    assert_eq!(
+        describe_cc_tool("glob", &serde_json::json!({"pattern": "**/*.tsx"})),
+        describe_cc_tool("Glob", &serde_json::json!({"pattern": "**/*.tsx"}))
+    );
+    assert_eq!(
+        describe_cc_tool("rg", &serde_json::json!({"pattern": "StepDetailModal"})),
+        describe_cc_tool("Grep", &serde_json::json!({"pattern": "StepDetailModal"}))
+    );
+    assert_eq!(
+        describe_cc_tool("grep", &serde_json::json!({"pattern": "TODO"})),
+        "Search 'TODO'"
+    );
+    assert_eq!(
+        describe_cc_tool("bash", &serde_json::json!({"command": "git status"})),
+        describe_cc_tool("Bash", &serde_json::json!({"command": "git status"}))
+    );
+    assert_eq!(
+        describe_cc_tool("shell", &serde_json::json!({"cmd": "cargo test"})),
+        "Run cargo test"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "run_shell_command",
+            &serde_json::json!({"command": "ls -la"})
+        ),
+        "Run ls -la"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "powershell",
+            &serde_json::json!({"command": "Get-ChildItem"})
+        ),
+        "Run Get-ChildItem"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "web_fetch",
+            &serde_json::json!({"url": "https://example.com/docs/page"})
+        ),
+        "Fetch https://example.com"
+    );
+    assert_eq!(
+        describe_cc_tool("skill", &serde_json::json!({"name": "harden"})),
+        "Run skill: harden"
+    );
+    assert_eq!(
+        describe_cc_tool("task", &serde_json::json!({"description": "Inspect diff"})),
+        "Inspect diff"
+    );
+    assert_eq!(
+        describe_cc_tool("ask_user", &serde_json::json!({"question": "Proceed?"})),
+        "Ask: Proceed?"
+    );
+    assert_eq!(
+        describe_cc_tool("update_todo", &serde_json::json!({})),
+        "Update plan"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "report_intent",
+            &serde_json::json!({"intent": "Tracing icon usage"})
+        ),
+        "Tracing icon usage"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "sql",
+            &serde_json::json!({"query": "SELECT count(*) FROM todos"})
+        ),
+        "SQL: SELECT count(*) FROM todos"
+    );
+}
+
+#[test]
 fn migrate_top_level_prompts_to_triggers() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
@@ -2163,4 +2340,201 @@ fn an_artifacts_prefix_is_the_data_root_once() {
         artifact_relative_path("artifactsx/a.png"),
         "artifactsx/a.png"
     );
+}
+
+#[tokio::test]
+async fn search_threads_by_text_sql_cut_matches_word_aligned_and_exact_boost() {
+    let (pool, db_name) = common::setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+
+    let insert = |title: &str, age_days: i32| {
+        let pool = pool.clone();
+        let title = title.to_string();
+        async move {
+            let id = uuid::Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO thread_summaries \
+                 (thread_id, title, source, last_activity, message_count) \
+                 VALUES ($1, $2, 'chat', NOW() - make_interval(days => $3), 1)",
+            )
+            .bind(id)
+            .bind(&title)
+            .bind(age_days)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    insert("Search", 2).await;
+    insert("Searchable index", 0).await;
+    insert("Web search guide", 21).await;
+    insert("Research notes", 0).await;
+
+    let top_one = store.search_threads_by_text("search", 1).await.unwrap();
+    assert_eq!(top_one[0].info.title, "Search");
+
+    let top_three = store.search_threads_by_text("search", 3).await.unwrap();
+    let titles: Vec<&str> = top_three.iter().map(|h| h.info.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec!["Search", "Searchable index", "Web search guide"]
+    );
+
+    common::teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn search_threads_by_text_sql_cut_matches_fallback_title_and_blended_score() {
+    let (pool, db_name) = common::setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+
+    let insert_untitled = |first_message: &str, age_days: i32| {
+        let pool = pool.clone();
+        let msg = first_message.to_string();
+        async move {
+            let id = uuid::Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO thread_summaries \
+                 (thread_id, title, first_message, source, last_activity, message_count) \
+                 VALUES ($1, NULL, $2, 'chat', NOW() - make_interval(days => $3), 1)",
+            )
+            .bind(id)
+            .bind(&msg)
+            .bind(age_days)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO events (id, event_type, payload, thread_id, aggregate, aggregate_id) \
+                 VALUES ($1, 'MessageReceived', $2, $3, 'thread', $3::text)",
+            )
+            .bind(uuid::Uuid::new_v4())
+            .bind(serde_json::json!({ "text": msg }))
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    let insert_titled = |title: &str, age_days: i32| {
+        let pool = pool.clone();
+        let title = title.to_string();
+        async move {
+            sqlx::query(
+                "INSERT INTO thread_summaries \
+                 (thread_id, title, source, last_activity, message_count) \
+                 VALUES ($1, $2, 'chat', NOW() - make_interval(days => $3), 1)",
+            )
+            .bind(uuid::Uuid::new_v4())
+            .bind(&title)
+            .bind(age_days)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // Case 1: query past the 40-char fallback cutoff stays out of title tiers.
+    insert_untitled(
+        "A long opening message with plenty of filler words before search appears later",
+        0,
+    )
+    .await;
+    insert_titled("Research notes", 0).await;
+
+    let top_one = store.search_threads_by_text("search", 1).await.unwrap();
+    assert_eq!(top_one[0].info.title, "Research notes");
+
+    // Case 2: fresh untitled exact fallback (0.7 * 1.25) beats stale titled word-start (1.0 * ~0.56).
+    insert_titled("Searchable index", 30).await;
+    insert_untitled("Search", 0).await;
+
+    let top_one = store.search_threads_by_text("search", 1).await.unwrap();
+    assert_eq!(top_one[0].info.title, "Search");
+
+    // Case 3: long body-only thread is dampened by message_count in the no-title tier.
+    let long_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO thread_summaries \
+         (thread_id, title, source, last_activity, message_count) \
+         VALUES ($1, 'Chatter', 'chat', NOW(), 1000)",
+    )
+    .bind(long_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, event_type, payload, thread_id, aggregate, aggregate_id) \
+         VALUES ($1, 'MessageReceived', $2, $3, 'thread', $3::text)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(serde_json::json!({ "text": "alpha beta notes" }))
+    .bind(long_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    insert_titled("Beta for alpha", 30).await;
+
+    let top_one = store.search_threads_by_text("alpha beta", 1).await.unwrap();
+    assert_eq!(top_one[0].info.title, "Beta for alpha");
+
+    common::teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn search_threads_by_text_cuts_by_title_tier_before_recency() {
+    let (pool, db_name) = common::setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+
+    let insert = |title: &str, age_days: i32| {
+        let pool = pool.clone();
+        let title = title.to_string();
+        async move {
+            sqlx::query(
+                "INSERT INTO thread_summaries \
+                 (thread_id, title, source, last_activity, message_count) \
+                 VALUES ($1, $2, 'chat', NOW() - make_interval(days => $3), 1)",
+            )
+            .bind(uuid::Uuid::new_v4())
+            .bind(&title)
+            .bind(age_days)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    insert("Search  Ranking", 90).await;
+    insert("Notes on search ranking", 60).await;
+    for title in [
+        "Search ranking v2",
+        "Ranking the search box",
+        "Ranking of search",
+        "Search: the ranking",
+    ] {
+        insert(title, 0).await;
+    }
+
+    let hits = store
+        .search_threads_by_text("search ranking", 3)
+        .await
+        .unwrap();
+    let titles: Vec<&str> = hits.iter().map(|h| h.info.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "Search ranking v2",
+            "Search  Ranking",
+            "Notes on search ranking"
+        ]
+    );
+    let top_one = store
+        .search_threads_by_text("search ranking", 1)
+        .await
+        .unwrap();
+    assert_eq!(top_one[0].info.title, "Search ranking v2");
+
+    common::teardown_test_db(&db_name).await;
 }

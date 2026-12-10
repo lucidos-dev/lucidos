@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-09-19
+- **Amended by**: [0882](0882-app-popouts-use-isolated-workspace-frames.md) replaces the standalone app tab with an isolated workspace frame.
 
 ## Context
 

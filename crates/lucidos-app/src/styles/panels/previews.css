@@ -1,4 +1,12 @@
 
+.standalone-app-host {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-primary);
+}
+
 .app-ui-inline {
     display: flex;
     flex-direction: column;

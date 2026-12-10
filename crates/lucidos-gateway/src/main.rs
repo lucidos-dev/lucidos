@@ -17,9 +17,13 @@ macro_rules! log_legacy {
 mod device_names_api;
 mod device_splices;
 mod diagnostic_bundle;
+mod diagnostic_drop;
 mod diagnostic_log;
+mod diagnostic_once;
+mod diagnostic_report;
 mod diagnostic_transport;
 
+mod approval_keys;
 mod atomic_file;
 mod auth;
 mod auth_api;
@@ -136,6 +140,13 @@ fn main() -> std::process::ExitCode {
 fn boot() -> Result<server::RunOutcome, BoxError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [command, rest @ ..] if command == "diagnostic-bundle" => {
+            let [data] = rest else {
+                return Err("expected a single diagnostic gateway data directory".into());
+            };
+            diagnostic_once::run(std::path::Path::new(data))?;
+            return Ok(server::RunOutcome::Stopped);
+        }
         [query, capability] if query == "--build-id" && capability == "--workspace-storage" => {
             diagnostic_log::probe(format_args!("workspace-storage"));
             return Ok(server::RunOutcome::Stopped);

@@ -7,8 +7,11 @@ export function resolveCodingAgentPermission(
   allowed: boolean,
   persist?: AllowScope,
   alwaysDeny?: boolean,
+  threadId?: string,
 ): Promise<void> {
-  return postMcpConsent(requestId, allowed, persist, alwaysDeny);
+  return threadId !== undefined
+    ? postMcpConsent(requestId, allowed, persist, alwaysDeny, threadId)
+    : postMcpConsent(requestId, allowed, persist, alwaysDeny);
 }
 
 export function resolveCommandPermission(
@@ -16,14 +19,20 @@ export function resolveCommandPermission(
   allowed: boolean,
   persist?: AllowScope,
   alwaysDeny?: boolean,
+  threadId?: string,
 ): Promise<void> {
-  return postCommandConsent(requestId, allowed, persist, alwaysDeny);
+  return threadId !== undefined
+    ? postCommandConsent(requestId, allowed, persist, alwaysDeny, threadId)
+    : postCommandConsent(requestId, allowed, persist, alwaysDeny);
 }
 
 export function resolveMcpPermission(
   requestId: string,
   allowed: boolean,
   persist?: AllowScope,
+  threadId?: string,
 ): Promise<void> {
-  return postMcpPermissionConsent(requestId, allowed, persist);
+  return threadId !== undefined
+    ? postMcpPermissionConsent(requestId, allowed, persist, threadId)
+    : postMcpPermissionConsent(requestId, allowed, persist);
 }

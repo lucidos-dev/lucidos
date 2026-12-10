@@ -1,4 +1,4 @@
-//! Producer CLI for coding-agent drift verification, verdict feed updates, and Pi contract checks.
+//! Producer CLI for coding-agent drift verification, contract checks and verdict feed updates.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,11 +9,10 @@ use std::time::Duration;
 use chrono::Utc;
 use lucidos_agent_claude_code::ClaudeCodeDriver;
 use lucidos_agent_codex::CodexDriver;
+use lucidos_agent_copilot::CopilotDriver;
 use lucidos_agent_pi::PiDriver;
 use lucidos_agent_verdicts::{ArtifactDigest, Feed, Verdict, Withdrawal, SCHEMA};
-use lucidos_engine::engine::managed_binary::{
-    fetch_release_metadata, ResolvedRelease, UpstreamSpec,
-};
+use lucidos_engine::engine::managed_binary::{ResolvedRelease, UpstreamSpec, DARWIN_ARM64};
 use lucidos_engine::runtime::agent_driver::CodingAgentDriver;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -22,8 +21,6 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const DEFAULT_GH_REPO: &str = "lucidos-dev/lucidos";
 const SMOKE_WORKFLOW: &str = "agent-release-smoke.yml";
-const PI_RELEASES_API: &str = "https://api.github.com/repos/earendil-works/pi/releases";
-const PI_DOWNLOAD_BASE: &str = "https://github.com/earendil-works/pi/releases/download";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DriftOutcome {
@@ -55,48 +52,44 @@ struct CheckReport {
     detail: Option<String>,
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum PiCheckStatus {
-    UpToDate,
-    BumpReady,
-    ContractFailed,
-}
-
-#[derive(Debug, Serialize)]
-struct PiCheckReport {
-    status: PiCheckStatus,
-    pinned_version: String,
-    latest_version: String,
-    notice: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fake_drift_ok: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
-}
-
 struct AgentTarget {
     id: String,
     spec: &'static UpstreamSpec,
     protocol_revision: u32,
     macos_arm64_target: &'static str,
-    drift_script_rel: &'static str,
+    verification_script: &'static str,
+    binary_flag: &'static str,
 }
 
 fn agent_target(agent: &str) -> Result<AgentTarget, Error> {
     let claude = ClaudeCodeDriver::new();
     let codex = CodexDriver::new();
-    let (driver, macos_arm64_target, drift_script_rel): (&dyn CodingAgentDriver, _, _) = match agent
-    {
+    let pi = PiDriver::new();
+    let copilot = CopilotDriver::new();
+    let (driver, macos_arm64_target, verification_script, binary_flag): (
+        &dyn CodingAgentDriver,
+        _,
+        _,
+        _,
+    ) = match agent {
         "claude-code" => (
             &claude,
-            "darwin-arm64",
+            DARWIN_ARM64,
             "crates/lucidos-app/e2e/fake-claude-code/drift-check.mjs",
+            "--real",
         ),
         "codex" => (
             &codex,
             "aarch64-apple-darwin",
             "crates/lucidos-app/e2e/fake-codex/drift-check.mjs",
+            "--real",
+        ),
+        "pi" => (&pi, DARWIN_ARM64, "scripts/pi-contract/run.sh", "--pi"),
+        "copilot" => (
+            &copilot,
+            DARWIN_ARM64,
+            "scripts/copilot-contract/run.sh",
+            "--copilot",
         ),
         other => return Err(format!("unsupported agent for verdict feed: {other}").into()),
     };
@@ -111,7 +104,8 @@ fn agent_target(agent: &str) -> Result<AgentTarget, Error> {
         spec,
         protocol_revision,
         macos_arm64_target,
-        drift_script_rel,
+        verification_script,
+        binary_flag,
     })
 }
 
@@ -159,19 +153,27 @@ fn git_rev_parse(repo: &Path, rev: &str) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn run_drift_script(script: &Path, real_binary: &Path) -> Result<(DriftOutcome, String), Error> {
-    let output = Command::new("node")
-        .arg(script)
-        .arg("--real")
-        .arg(real_binary)
-        .output()?;
+fn run_verification(
+    target: &AgentTarget,
+    repo: &Path,
+    real_binary: &Path,
+) -> Result<(DriftOutcome, String), Error> {
+    let script = repo.join(target.verification_script);
+    let mut command = if script.extension().is_some_and(|ext| ext == "mjs") {
+        let mut node = Command::new("node");
+        node.arg(script);
+        node
+    } else {
+        Command::new(script)
+    };
+    let output = command.arg(target.binary_flag).arg(real_binary).output()?;
     let combined = combine_output(&output.stdout, &output.stderr);
     match output.status.code() {
         Some(0) => Ok((DriftOutcome::InStep, combined)),
         Some(1) => Ok((DriftOutcome::Drift, combined)),
         Some(2) => Ok((DriftOutcome::Unknown, combined)),
         other => {
-            Err(format!("drift check exited with unexpected status {other:?}: {combined}").into())
+            Err(format!("verification exited with unexpected status {other:?}: {combined}").into())
         }
     }
 }
@@ -631,8 +633,15 @@ async fn run_check_command(
         .layout
         .install_resolved(scratch.path(), &host_release, |_| {})
         .await?;
-    let drift_script = repo.join(target.drift_script_rel);
     let binary = installed.binary;
+    if host_platform != target.macos_arm64_target {
+        let macos_scratch = tempfile::tempdir()?;
+        target
+            .spec
+            .layout
+            .install_resolved(macos_scratch.path(), &macos_release, |_| {})
+            .await?;
+    }
     let macos_url = macos_release.url().to_string();
     let macos_sha = macos_release.sha256().to_owned();
 
@@ -646,7 +655,7 @@ async fn run_check_command(
             artifacts,
         },
         force,
-        || run_drift_script(&drift_script, &binary),
+        || run_verification(&target, repo, &binary),
         || run_macos_smoke_on_github(gh_repo, &target.id, &version, &macos_url, &macos_sha),
     )
 }
@@ -663,182 +672,6 @@ fn artifacts_map(resolved: &BTreeMap<String, ResolvedRelease>) -> BTreeMap<Strin
             )
         })
         .collect()
-}
-
-#[derive(Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    assets: Vec<GithubAsset>,
-}
-
-#[derive(Deserialize)]
-struct GithubAsset {
-    name: String,
-    size: u64,
-}
-
-fn pi_host_archive_name() -> Option<&'static str> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some("pi-darwin-arm64.tar.gz")
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Some("pi-darwin-x64.tar.gz")
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some("pi-linux-arm64.tar.gz")
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some("pi-linux-x64.tar.gz")
-    } else {
-        None
-    }
-}
-
-fn parse_sha256sums(raw: &[u8], file_name: &str) -> Result<String, Error> {
-    let text = std::str::from_utf8(raw)?;
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else {
-            continue;
-        };
-        let Some(name) = parts.next() else {
-            continue;
-        };
-        if name.trim_start_matches('*') == file_name {
-            return Ok(hash.to_ascii_lowercase());
-        }
-    }
-    Err(format!("SHA256SUMS has no entry for {file_name}").into())
-}
-
-fn evaluate_pi_contract<F>(
-    pinned: &Version,
-    latest: &Version,
-    explicit_version: bool,
-    fake_drift_ok: Option<bool>,
-    run_contract: F,
-) -> Result<PiCheckReport, Error>
-where
-    F: FnOnce() -> Result<(bool, String), Error>,
-{
-    if !explicit_version && latest <= pinned {
-        return Ok(PiCheckReport {
-            status: PiCheckStatus::UpToDate,
-            pinned_version: pinned.to_string(),
-            latest_version: latest.to_string(),
-            notice: format!("Pi v{latest} is already pinned (v{pinned})"),
-            fake_drift_ok,
-            detail: None,
-        });
-    }
-    let (passed, detail) = run_contract()?;
-    if passed {
-        let (status, notice) = if latest > pinned {
-            (
-                PiCheckStatus::BumpReady,
-                format!("Pi v{latest} is ready for a pin bump"),
-            )
-        } else {
-            (
-                PiCheckStatus::UpToDate,
-                format!("Pi v{latest} passed the contract suite (pinned v{pinned})"),
-            )
-        };
-        Ok(PiCheckReport {
-            status,
-            pinned_version: pinned.to_string(),
-            latest_version: latest.to_string(),
-            notice,
-            fake_drift_ok,
-            detail: None,
-        })
-    } else {
-        Ok(PiCheckReport {
-            status: PiCheckStatus::ContractFailed,
-            pinned_version: pinned.to_string(),
-            latest_version: latest.to_string(),
-            notice: format!("Pi v{latest} failed the contract suite"),
-            fake_drift_ok,
-            detail: Some(detail),
-        })
-    }
-}
-
-async fn run_check_pi_command(
-    repo: &Path,
-    version_arg: Option<Version>,
-    check_fake: bool,
-) -> Result<PiCheckReport, Error> {
-    let pi_driver = PiDriver::new();
-    let pi_spec = pi_driver
-        .managed_install_spec()
-        .ok_or("Pi driver has no managed install spec")?;
-    let pinned = Version::parse(pi_spec.version)?;
-
-    let fake_drift_ok = if check_fake {
-        let output = Command::new("node")
-            .arg(repo.join("crates/lucidos-app/e2e/fake-pi/drift-check.mjs"))
-            .output()?;
-        Some(output.status.success())
-    } else {
-        None
-    };
-
-    let explicit_version = version_arg.is_some();
-    let route = match &version_arg {
-        Some(v) => format!("tags/v{v}"),
-        None => "latest".into(),
-    };
-    let meta =
-        fetch_release_metadata(&format!("{PI_RELEASES_API}/{route}"), 2 * 1024 * 1024).await?;
-    let release: GithubRelease = serde_json::from_slice(&meta)?;
-    let latest = Version::parse(
-        release
-            .tag_name
-            .strip_prefix('v')
-            .ok_or("unexpected Pi release tag")?,
-    )?;
-    if !explicit_version && latest <= pinned {
-        return evaluate_pi_contract(&pinned, &latest, false, fake_drift_ok, || {
-            Ok((true, String::new()))
-        });
-    }
-
-    let archive = pi_host_archive_name().ok_or("unsupported host for Pi archive")?;
-    let size = release
-        .assets
-        .iter()
-        .find(|asset| asset.name == archive)
-        .map(|asset| asset.size)
-        .ok_or_else(|| format!("Pi release v{latest} lacks archive {archive}"))?;
-    let sums = fetch_release_metadata(
-        &format!("{PI_DOWNLOAD_BASE}/v{latest}/SHA256SUMS"),
-        64 * 1024,
-    )
-    .await?;
-    let sha256 = parse_sha256sums(&sums, archive)?;
-    let resolved = ResolvedRelease::new(
-        latest.clone(),
-        &format!("{PI_DOWNLOAD_BASE}/v{latest}/{archive}"),
-        &sha256,
-        size,
-    )?;
-
-    let scratch = tempfile::tempdir()?;
-    let installed = pi_spec
-        .layout
-        .install_resolved(scratch.path(), &resolved, |_| {})
-        .await?;
-    let contract_script = repo.join("scripts/pi-contract/run.sh");
-    let pi_bin = installed.binary;
-
-    evaluate_pi_contract(&pinned, &latest, explicit_version, fake_drift_ok, || {
-        let output = Command::new(&contract_script)
-            .arg("--pi")
-            .arg(&pi_bin)
-            .output()?;
-        Ok((
-            output.status.success(),
-            combine_output(&output.stdout, &output.stderr),
-        ))
-    })
 }
 
 fn parse_flag(args: &[String], index: &mut usize, name: &str) -> Result<String, Error> {
@@ -863,7 +696,7 @@ async fn main() -> ExitCode {
 async fn run() -> Result<ExitCode, Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(subcommand) = args.first().map(String::as_str) else {
-        return Err("usage: lucidos-agent-verdicts <check|withdraw|check-pi> ...".into());
+        return Err("usage: lucidos-agent-verdicts <check|withdraw> ...".into());
     };
     match subcommand {
         "check" => {
@@ -908,6 +741,7 @@ async fn run() -> Result<ExitCode, Error> {
             let mut version = None;
             let mut reason = None;
             let mut feed = None;
+            let mut repo = PathBuf::from(".");
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -918,6 +752,7 @@ async fn run() -> Result<ExitCode, Error> {
                     }
                     "--reason" => reason = Some(parse_flag(&args, &mut i, "--reason")?),
                     "--feed" => feed = Some(PathBuf::from(parse_flag(&args, &mut i, "--feed")?)),
+                    "--repo" => repo = PathBuf::from(parse_flag(&args, &mut i, "--repo")?),
                     other => return Err(format!("unknown flag: {other}").into()),
                 }
                 i += 1;
@@ -926,6 +761,7 @@ async fn run() -> Result<ExitCode, Error> {
             let version = version.ok_or("--version is required")?;
             let reason = reason.ok_or("--reason is required")?;
             let feed = feed.ok_or("--feed is required")?;
+            verify_clean_origin_main(&repo)?;
             let target = agent_target(&agent)?;
             let serial = record_withdrawal(&feed, &target.id, version.clone(), reason)?;
             // INVARIANT: Structured JSON output parsed by release tooling.
@@ -934,31 +770,6 @@ async fn run() -> Result<ExitCode, Error> {
                 serde_json::json!({"status": "withdrawn", "agent": target.id, "version": version.to_string(), "serial": serial})
             );
             Ok(ExitCode::SUCCESS)
-        }
-        "check-pi" => {
-            let mut repo = PathBuf::from(".");
-            let mut version = None;
-            let mut check_fake = false;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--repo" => repo = PathBuf::from(parse_flag(&args, &mut i, "--repo")?),
-                    "--version" => {
-                        let raw = parse_flag(&args, &mut i, "--version")?;
-                        version = Some(Version::parse(&raw)?);
-                    }
-                    "--check-fake" => check_fake = true,
-                    other => return Err(format!("unknown flag: {other}").into()),
-                }
-                i += 1;
-            }
-            let report = run_check_pi_command(&repo, version, check_fake).await?;
-            // INVARIANT: Structured JSON output parsed by the cloud Pi trigger.
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(match report.status {
-                PiCheckStatus::UpToDate | PiCheckStatus::BumpReady => ExitCode::SUCCESS,
-                PiCheckStatus::ContractFailed => ExitCode::from(1),
-            })
         }
         other => Err(format!("unknown subcommand: {other}").into()),
     }
@@ -1169,52 +980,6 @@ mod tests {
     }
 
     #[test]
-    fn pi_mode_emits_bump_ready_or_contract_failure_and_never_touches_checkout() {
-        let (_tmp, repo) = make_clean_checkout();
-        let pinned = Version::new(1, 7, 0);
-        let newer = Version::new(1, 8, 0);
-
-        let ready = evaluate_pi_contract(&pinned, &newer, false, Some(true), || {
-            Ok((true, String::new()))
-        })
-        .unwrap();
-        assert_eq!(ready.status, PiCheckStatus::BumpReady);
-        assert!(ready.notice.contains("ready for a pin bump"));
-
-        let failed = evaluate_pi_contract(&pinned, &newer, false, Some(true), || {
-            Ok((false, "rpc bash failed".into()))
-        })
-        .unwrap();
-        assert_eq!(failed.status, PiCheckStatus::ContractFailed);
-        assert_eq!(failed.detail.as_deref(), Some("rpc bash failed"));
-
-        let skipped = evaluate_pi_contract(&pinned, &pinned, false, None, || {
-            panic!("implicit latest <= pinned must not run contract")
-        })
-        .unwrap();
-        assert_eq!(skipped.status, PiCheckStatus::UpToDate);
-
-        let mut explicit_ran = false;
-        let explicit_pass = evaluate_pi_contract(&pinned, &pinned, true, None, || {
-            explicit_ran = true;
-            Ok((true, String::new()))
-        })
-        .unwrap();
-        assert!(explicit_ran);
-        assert_eq!(explicit_pass.status, PiCheckStatus::UpToDate);
-        assert!(explicit_pass.notice.contains("passed the contract suite"));
-
-        let explicit_fail = evaluate_pi_contract(&pinned, &pinned, true, None, || {
-            Ok((false, "rpc regression".into()))
-        })
-        .unwrap();
-        assert_eq!(explicit_fail.status, PiCheckStatus::ContractFailed);
-        assert_eq!(explicit_fail.detail.as_deref(), Some("rpc regression"));
-
-        assert!(verify_clean_origin_main(&repo).is_ok());
-    }
-
-    #[test]
     fn dispatched_smoke_run_matching_requires_exact_correlation_title() {
         let now = Utc::now();
         let started_at = now - chrono::Duration::seconds(5);
@@ -1262,16 +1027,25 @@ mod tests {
     }
 
     #[test]
-    fn driver_targets_read_protocol_revision_from_the_drivers() {
-        let claude = agent_target("claude-code").unwrap();
-        let codex = agent_target("codex").unwrap();
-        assert_eq!(
-            claude.protocol_revision,
-            lucidos_agent_claude_code::driver::PROTOCOL_REVISION
-        );
-        assert_eq!(
-            codex.protocol_revision,
-            lucidos_agent_codex::driver::PROTOCOL_REVISION
-        );
+    fn all_four_driver_targets_have_protocol_revisions_and_macos_assets() {
+        for (id, binary_flag) in [
+            ("claude-code", "--real"),
+            ("codex", "--real"),
+            ("pi", "--pi"),
+            ("copilot", "--copilot"),
+        ] {
+            let target = agent_target(id).unwrap();
+            assert_eq!(target.id, id);
+            assert!(target.protocol_revision > 0);
+            assert_eq!(target.binary_flag, binary_flag);
+            assert!(target
+                .spec
+                .supported_platforms
+                .contains(&target.macos_arm64_target));
+            assert!(Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(target.verification_script)
+                .is_file());
+        }
     }
 }

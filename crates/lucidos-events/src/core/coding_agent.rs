@@ -95,6 +95,7 @@ pub enum CodingAgent {
     ClaudeCode,
     Codex,
     Pi,
+    Copilot,
 }
 
 /// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
@@ -106,13 +107,14 @@ impl Default for CodingAgent {
 }
 
 impl CodingAgent {
-    pub const ALL: [Self; 3] = [Self::ClaudeCode, Self::Codex, Self::Pi];
+    pub const ALL: [Self; 4] = [Self::ClaudeCode, Self::Codex, Self::Pi, Self::Copilot];
 
     /// The wire value of each backend, in the order of [`Self::ALL`].
-    pub const WIRE_VALUES: [&'static str; 3] = [
+    pub const WIRE_VALUES: [&'static str; 4] = [
         Self::ClaudeCode.as_str(),
         Self::Codex.as_str(),
         Self::Pi.as_str(),
+        Self::Copilot.as_str(),
     ];
 
     pub const LEGACY_DEFAULT: Self = Self::ClaudeCode;
@@ -123,6 +125,7 @@ impl CodingAgent {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Pi => "pi",
+            Self::Copilot => "copilot",
         }
     }
 
@@ -131,6 +134,7 @@ impl CodingAgent {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
             Self::Pi => "Pi",
+            Self::Copilot => "Copilot",
         }
     }
 
@@ -183,6 +187,7 @@ impl From<CodingAgent> for crate::llm::spend_cap::SpendCapFallback {
             CodingAgent::ClaudeCode => Self::ClaudeCode,
             CodingAgent::Codex => Self::Codex,
             CodingAgent::Pi => Self::Pi,
+            CodingAgent::Copilot => Self::Copilot,
         }
     }
 }
@@ -220,16 +225,35 @@ mod tests {
         for agent in CodingAgent::ALL {
             assert_eq!(CodingAgent::parse(agent.as_str()), Some(agent));
         }
+        assert_eq!(CodingAgent::parse("copilot"), Some(CodingAgent::Copilot));
+        assert_eq!(CodingAgent::Copilot.display_name(), "Copilot");
+        assert_eq!(
+            crate::llm::spend_cap::SpendCapFallback::from(CodingAgent::Copilot),
+            crate::llm::spend_cap::SpendCapFallback::Copilot
+        );
+        assert_eq!(CodingAgent::parse("Copilot"), None);
+        assert_eq!(CodingAgent::parse("github-copilot"), None);
         assert_eq!(CodingAgent::parse("pi-next"), None);
         assert_eq!(CodingAgent::parse(""), None);
         assert_eq!(CodingAgent::parse_stored(None), Ok(CodingAgent::ClaudeCode));
+        assert_eq!(
+            CodingAgent::parse_stored(Some("copilot")),
+            Ok(CodingAgent::Copilot)
+        );
         assert!(CodingAgent::parse_stored(Some("")).is_err());
         assert!(CodingAgent::parse_stored(Some("pi-next")).is_err());
     }
 
     #[test]
     fn agent_id_accepts_valid_kebab_case_and_preserves_wire_format() {
-        for valid in ["claude-code", "codex", "pi", "stub-agent", "agent-2"] {
+        for valid in [
+            "claude-code",
+            "codex",
+            "pi",
+            "copilot",
+            "stub-agent",
+            "agent-2",
+        ] {
             let id = AgentId::new(valid).expect("valid kebab-case id");
             assert_eq!(id.as_str(), valid);
             assert_eq!(id.to_string(), valid);

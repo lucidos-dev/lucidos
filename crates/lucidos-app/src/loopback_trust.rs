@@ -82,16 +82,19 @@ pub fn trust_prompt(gate: &TrustGate) -> Option<StartupReport> {
         TrustGate::NeedsTrust { detail: None } => Some(StartupReport {
             label: TRUST_LABEL.to_string(),
             trust_button: Some(TRUST_BUTTON),
+            diagnostic_button: None,
         }),
         TrustGate::NeedsTrust {
             detail: Some(detail),
         } => Some(StartupReport {
             label: format!("{detail}\nLucidos opens once its local certificate is trusted."),
             trust_button: Some(RETRY_BUTTON),
+            diagnostic_button: None,
         }),
         TrustGate::Trusting => Some(StartupReport {
             label: TRUSTING_LABEL.to_string(),
             trust_button: None,
+            diagnostic_button: None,
         }),
     }
 }

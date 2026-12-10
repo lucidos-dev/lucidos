@@ -113,7 +113,11 @@ export function deriveChanges(events, { map, observedAt }) {
   }
   const observedBuilds = global.filter((e) => e.type === 'EngineBuildCompleted' && toMs(e.at) <= now);
   return units
-    .map(({ unit, armed, applied, repo }) => deriveUnit(unit, { map, now, armed, global, applied, observedBuilds, landings: landingsByRepo.get(repo) ?? [] }))
+    .map(({ unit, armed, applied, repo }) => ({
+      ...deriveUnit(unit, { map, now, armed, global, applied, observedBuilds, landings: landingsByRepo.get(repo) ?? [] }),
+      applied,
+      repo,
+    }))
     .sort((a, b) => a.events[0].seq - b.events[0].seq);
 }
 
@@ -280,6 +284,7 @@ function deriveUnit(unit, { map, now, armed, global, applied, observedBuilds, la
     engineBuild: rollsOut && applied.data.requires_restart ? buildCoverage(applied, observedBuilds, landings) : null,
     firstObservedLiveAt: live?.observedAt ?? null,
     liveAt: live?.provenAt ?? null,
+    liveProof: live?.proof ?? null,
     leadTime: leadTime({ firstPlan, applied, content, live, conditions }),
   };
 }
@@ -379,9 +384,10 @@ function findLive(applied, global, landings, revert) {
     const observedAt = toMs(event.at);
     if (!baseline || unresolved) return { observedAt, provenAt: null };
     const provenAt = observedAt;
-    if (!engine) return { observedAt, provenAt };
+    const proof = { seq: event.seq, type: event.type };
+    if (!engine) return { observedAt, provenAt, proof };
     const built = coveringBuild(applied, global, landings, event.seq);
-    return { observedAt, provenAt, switchWait: { kind: 'switch', start: built ? toMs(built.at) : null, end: provenAt } };
+    return { observedAt, provenAt, proof, switchWait: { kind: 'switch', start: built ? toMs(built.at) : null, end: provenAt } };
   }
   return revert ? { observedAt: null, provenAt: null } : null;
 }
@@ -397,6 +403,12 @@ export function coveringBuild(applied, global, landings, beforeSeq = Infinity) {
 function landingCoverage(applied, landings) {
   return (commit) => matchesLanding(commit, applied) ||
     landings.some((e) => e.seq > applied.seq && matchesLanding(commit, e));
+}
+
+export function matchesActivatedBuild(activation, build) {
+  const commit = engineCommit(activation.data.build_id);
+  const head = build.data.built_head;
+  return isCommit(commit) && isCommit(head) && matchesCommit(commit, head);
 }
 
 function engineCommit(buildId) {
@@ -459,6 +471,6 @@ export function unionLength(intervals) {
   return total;
 }
 
-function toMs(at) {
+export function toMs(at) {
   return typeof at === 'number' ? at : Date.parse(at);
 }

@@ -440,3 +440,39 @@ fn the_served_type_outranks_the_path() {
     let response = sandbox_documents(typed("text/plain"), "text/html");
     assert_eq!(header_of(&response, header::CONTENT_SECURITY_POLICY), None);
 }
+
+#[test]
+fn app_documents_get_enforcing_sandbox_nosniff_and_no_referrer_on_200_and_304() {
+    for content_type in ["text/html", "image/svg+xml", "application/xhtml+xml"] {
+        let ok = sandbox_app_document(typed(content_type), "application/octet-stream");
+        let csp = header_of(&ok, header::CONTENT_SECURITY_POLICY).expect("csp on 200");
+        assert_eq!(csp, APP_DOCUMENT_SANDBOX_CSP);
+        assert!(!csp.contains("allow-same-origin"));
+        assert_eq!(
+            header_of(&ok, header::X_CONTENT_TYPE_OPTIONS).as_deref(),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_of(&ok, header::REFERRER_POLICY).as_deref(),
+            Some("no-referrer")
+        );
+
+        let not_modified =
+            sandbox_app_document(StatusCode::NOT_MODIFIED.into_response(), content_type);
+        assert_eq!(
+            header_of(&not_modified, header::CONTENT_SECURITY_POLICY).as_deref(),
+            Some(APP_DOCUMENT_SANDBOX_CSP)
+        );
+        assert_eq!(
+            header_of(&not_modified, header::X_CONTENT_TYPE_OPTIONS).as_deref(),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_of(&not_modified, header::REFERRER_POLICY).as_deref(),
+            Some("no-referrer")
+        );
+    }
+
+    let plain = sandbox_app_document(typed("application/javascript"), "application/javascript");
+    assert_eq!(header_of(&plain, header::CONTENT_SECURITY_POLICY), None);
+}

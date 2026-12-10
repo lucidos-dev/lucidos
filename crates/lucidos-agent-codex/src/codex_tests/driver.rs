@@ -77,6 +77,7 @@ fn stub_driver_prompted(
             input_tx,
             control_tx,
             permission_rx: None,
+            question_rx: None,
             withdraw_tx,
         },
         cancel,
@@ -683,6 +684,7 @@ async fn a_turn_that_cannot_spawn_rejects_its_input() {
         input_tx,
         control_tx,
         permission_rx: None,
+        question_rx: None,
         withdraw_tx,
     };
     let ping = uuid::Uuid::new_v4();

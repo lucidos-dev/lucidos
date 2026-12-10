@@ -395,7 +395,7 @@ async fn revised_variants_require_a_direct_plan_card_and_never_override_batch_bi
                     lines: None,
                     holds_a_turn: false,
                     wakes_thread: false,
-                    batch: Some(Batch {
+                    batch: Some(Box::new(Batch {
                         items: vec![BatchItem::CardAnswer {
                             thread_id: owned.thread,
                             tool_use_id: card,
@@ -405,7 +405,7 @@ async fn revised_variants_require_a_direct_plan_card_and_never_override_batch_bi
                             plan: Some(binding),
                         }],
                         digest: "batch".into(),
-                    }),
+                    })),
                 }),
             },
             meta: EventMeta::NONE,

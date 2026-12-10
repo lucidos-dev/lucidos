@@ -187,7 +187,7 @@ fn expanded_cap_trims_repetitive_lines_even_when_compressed_size_fits() {
 #[test]
 fn snapshot_records_and_crash_leftovers_are_rendered_without_raw_fields() {
     let (_dir, sources) = roots();
-    let root = sources.workspace.join(".lucidos");
+    let root = sources.workspace.as_ref().unwrap().join(".lucidos");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("engine.last-death.json"), r#"{"old_pid":7,"exit_code":139,"died_at":"2026-11-16T00:00:00Z","supervisor_pid":9,"unknown":"DEATH_PRIVATE_MARKER"}"#).unwrap();
     let snapshot = Snapshot {
@@ -208,6 +208,75 @@ fn snapshot_records_and_crash_leftovers_are_rendered_without_raw_fields() {
     assert_eq!(bundle.timeline.len(), 3);
     assert_eq!(bundle.manifest.sources[&Source::LastDeath].lines, 1);
     assert_eq!(bundle.manifest.sources[&Source::Events].missing, None);
+}
+
+#[test]
+fn context_note_and_timeline_are_rendered_for_the_destination() {
+    use lucidos_diagnostic_log::bundle::{Note, ReportContext};
+    let (_dir, sources) = roots();
+    let context = ReportContext {
+        thread_id: "11111111-2222-3333-4444-555555555555".parse().unwrap(),
+        failed_event_id: None,
+    };
+    let secret = "registered-bundle-note-value";
+    lucidos_diagnostic_log::sanitize::register_secret_values([secret.into()]);
+    let note = Note::new(&format!("  OWNER_NOTE_MARKER\n{secret}\n")).unwrap();
+    let options = || SnapshotRequest {
+        context: Some(context),
+        note: Some(note.clone()),
+    };
+    for destination in [Destination::Maintainer, Destination::Owner] {
+        let snapshot = Snapshot {
+            thread_timeline: Some(ThreadTimeline::Available(vec![record(
+                "2026-11-16T00:00:00Z",
+                "THREAD_PRIVATE_MARKER",
+            )])),
+            note: Some(note.clone()),
+            ..Default::default()
+        };
+        let report = build_report(
+            &sources,
+            Some(snapshot),
+            destination,
+            options(),
+            MAX_COMPRESSED_BYTES,
+        )
+        .unwrap();
+        let bundle = unpack(&report.bytes);
+        assert_eq!(bundle.manifest.context, Some(context));
+        assert_eq!(
+            bundle.manifest.note.unwrap().as_str(),
+            "  OWNER_NOTE_MARKER\n[REDACTED]\n"
+        );
+        assert_eq!(bundle.timeline[0].source, Source::ThreadTimeline);
+        assert_eq!(
+            bundle.timeline[0].message.contains("THREAD_PRIVATE_MARKER"),
+            destination == Destination::Owner
+        );
+    }
+    assert!(build_report(
+        &sources,
+        None,
+        Destination::Maintainer,
+        options(),
+        MAX_COMPRESSED_BYTES,
+    )
+    .is_err());
+    let report = build_report(
+        &sources,
+        None,
+        Destination::Maintainer,
+        SnapshotRequest {
+            context: Some(context),
+            note: None,
+        },
+        MAX_COMPRESSED_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        unpack(&report.bytes).manifest.sources[&Source::ThreadTimeline].missing,
+        Some(Missing::EngineUnavailable)
+    );
 }
 
 #[test]
@@ -254,7 +323,10 @@ async fn socket_snapshot_and_engine_down_fallback() {
             }),
         ),
     );
-    let response = request_snapshot(&address, "test-token").await.unwrap();
+    let options = SnapshotRequest::default();
+    let response = request_snapshot(&address, "test-token", &options)
+        .await
+        .unwrap();
     assert_eq!(response.events.len(), 1);
     let (_dir, sources) = roots();
     let bytes = build(
@@ -267,5 +339,7 @@ async fn socket_snapshot_and_engine_down_fallback() {
     let text = String::from_utf8(zstd::stream::decode_all(bytes.as_slice()).unwrap()).unwrap();
     assert!(!text.contains("SOCKET_PRIVATE_MARKER"));
     let down = crate::engine_hop::test_engine::unreachable(&dir);
-    assert!(request_snapshot(&down, "test-token").await.is_none());
+    assert!(request_snapshot(&down, "test-token", &options)
+        .await
+        .is_none());
 }

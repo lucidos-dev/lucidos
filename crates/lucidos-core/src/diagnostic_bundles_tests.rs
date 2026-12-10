@@ -15,10 +15,12 @@ fn bytes() -> Vec<u8> {
             release: "test".into(),
             versions: BTreeMap::new(),
             missing_versions: BTreeMap::new(),
-            failure_window_days: 7,
-            failure_row_limit: 2000,
+            failure_window_days: lucidos_diagnostic_log::snapshot::FAILURE_WINDOW_DAYS,
+            failure_row_limit: lucidos_diagnostic_log::snapshot::MAX_FAILURE_EVENTS,
             configured: BTreeMap::new(),
             engine_healthy: None,
+            note: None,
+            context: None,
         },
         timeline: (0..3000)
             .map(|i| TimelineLine {

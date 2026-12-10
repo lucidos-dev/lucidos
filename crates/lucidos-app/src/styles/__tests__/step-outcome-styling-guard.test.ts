@@ -36,6 +36,15 @@ describe('step outcome styling', () => {
     expect(steps).not.toContain('.inline-step.pending .step-icon {');
   });
 
+  it('keeps inline error rows muted while the detail head stays red', () => {
+    const inlineErrorRule = steps.match(/\.inline-step\.error\s+\.step-icon[^{]*\{[^}]*\}/);
+    expect(inlineErrorRule?.[0]).toContain('var(--text-muted)');
+    expect(inlineErrorRule?.[0]).not.toContain('var(--accent-red)');
+
+    const detailErrorRule = steps.match(/\.step-detail-icon\.error[^{]*\{[^}]*\}/);
+    expect(detailErrorRule?.[0]).toContain('var(--accent-red)');
+  });
+
   it.each(ALL)('no stylesheet styles a bare .%s class', (outcome) => {
     const bare = new RegExp(`(?:^|[{},])\\s*\\.${outcome}\\s*(?=[,{:])`, 'm');
     const hits = cssFiles(resolve(here, '..')).filter(f => bare.test(readFileSync(f, 'utf8')));

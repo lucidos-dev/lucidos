@@ -19,7 +19,20 @@ const DISPATCHERS = [
 ];
 const DISPATCHER_FILES = DISPATCHERS.map((d) => d.file).join(' or ');
 
+const HISTORICAL_AGENT_INSTALL_EVENT =
+  'Retained for historical events. CodingAgent install events drive Settings for all four agents.';
+
 const NO_UI_STATE: Record<string, string> = {
+  PiInstallStarted: HISTORICAL_AGENT_INSTALL_EVENT,
+  PiDownloadProgressed: HISTORICAL_AGENT_INSTALL_EVENT,
+  PiInstalled: HISTORICAL_AGENT_INSTALL_EVENT,
+  PiInstallFailed: HISTORICAL_AGENT_INSTALL_EVENT,
+  PiRemoved: HISTORICAL_AGENT_INSTALL_EVENT,
+  CopilotInstallStarted: HISTORICAL_AGENT_INSTALL_EVENT,
+  CopilotDownloadProgressed: HISTORICAL_AGENT_INSTALL_EVENT,
+  CopilotInstalled: HISTORICAL_AGENT_INSTALL_EVENT,
+  CopilotInstallFailed: HISTORICAL_AGENT_INSTALL_EVENT,
+  CopilotRemoved: HISTORICAL_AGENT_INSTALL_EVENT,
   HardenCertificateCarried:
     'The lander updates the lane certificate for a disjoint catch-up. The UI reads the lane snapshot in ChangesUpdated.',
   EngineBuildCompleted:
@@ -113,13 +126,10 @@ const NO_UI_STATE: Record<string, string> = {
   EventHookRefused:
     'an audit record of a stopped event. The person sees the refusal as a toast, the '
     + 'not-ready strip or the scheduler notice; no surface lists refusals yet',
-  // Temporary measure: docs/temporary-measures.md, Diagnostic fault UI adoption.
-  InternalFaultRecorded:
-    'the engine persists the fault count for diagnostic snapshots; the shell has no fault-count state yet',
   DiagnosticBundleReceived:
     'the private diagnostic inbox is queried through the CLI; no client inbox state exists',
-  DiagnosticBundleSent:
-    'the engine resets the persisted fault count; the shell has no diagnostic-report state yet',
+  DiagnosticBundleDeleted:
+    'the private diagnostic inbox is queried through the CLI; no client inbox state exists',
   EngineSupervisorRespawned:
     'emitted at boot, for the timeline. Every client reconnecting after that '
     + 'boot re-reads its state anyway',

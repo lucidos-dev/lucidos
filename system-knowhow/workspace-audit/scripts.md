@@ -26,8 +26,8 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 
 - **A pipeline's output mistaken for success.** `run_bash` can return stdout with a failed status. Check the outcome before reporting a completed run. A background task needs its final exit status, not just its start receipt. See `system-knowhow/running-python/pick-the-right-tool.md`.
 
-- **A Pi spawn read as a started session.** The spawn's reply does not say whether pi started. Pi needs a Vertex provider and a usable pi binary in the destination workspace.
-  Flag a script that reports success on the reply to `lucidos spawn-thread --coding-agent pi` alone as **stale**.
+- **A Pi or Copilot spawn read as a started session.** The spawn reply does not say whether the agent started. Pi needs Vertex; Copilot needs GitHub Copilot auth and a usable binary in the destination workspace.
+  Flag a script that reports success on the reply to `lucidos spawn-thread --coding-agent pi` or `copilot` alone as **stale**.
   The target thread's `SessionStarted` or `ResponseFailed` is the evidence. See `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`.
 - **An arming report read only through its first page.** A `lucidos await-event`
   script can receive `pending_cards.next_after`. Check that it follows the
@@ -200,6 +200,8 @@ Three rules the rewrite has to follow:
 Run `lucidos diagnostic-log query` to investigate script failures that appear in Lucidos logs.
 See [Agent Sandbox](../agent-sandbox.md) for the access rules.
 A maintainer bundle omits legacy log text; its absence does not establish an audit finding.
+For inbox operations, use `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`.
+Flag direct writes to `diagnostic_bundles` or `diagnostic_drop_cursor` as **broken**. The engine owns both tables.
 
 - **Agent-started frontend preview processes.** Use `lucidos frontend-preview start` so the engine supervises the process beyond the agent turn.
   Flag procedures starting Vite directly as **broken** when they promise a preview that outlives that turn.

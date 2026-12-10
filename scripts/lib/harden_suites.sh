@@ -217,6 +217,21 @@ hs_dead_filters() { # <log> <filter>...
     printf '%s' "${dead# }"
 }
 
+# True unless the engine test command names only packages without a
+# guard_tests module. An unscoped or --upper run reaches crates that hold one.
+# A package the crate graph cannot place counts as holding one: fail closed.
+hs_runs_guard_tests() { # <root> <crate-graph> <command>
+    local crate dir named=0
+    for crate in $(printf '%s\n' "$3" | grep -oE -- '--package [^ ]+' | cut -d' ' -f2 | sort -u); do
+        named=1
+        dir="$(awk -F'\t' -v c="$crate" '$1 == c { print $2 }' "$2")"
+        if [ -z "$dir" ] || grep -rqs 'mod guard_tests' "$1/$dir/src"; then
+            return 0
+        fi
+    done
+    [ "$named" = 0 ]
+}
+
 # A file matching this can reach a repo file: it anchors a path at the checkout.
 HS_ANCHOR_RE='CARGO_MANIFEST_DIR|repo_root\(|include_str!|include_bytes!|__dirname|import\.meta\.url'
 
@@ -535,7 +550,10 @@ crates/lucidos-agent-loop/src crates/lucidos-engine
 crates/lucidos-agent-loop/src crates/lucidos-api
 crates/lucidos-api-threads/src crates/lucidos-core
 crates/lucidos-api-threads/src crates/lucidos-engine
-crates/lucidos-api-threads/src crates/lucidos-api'
+crates/lucidos-api-threads/src crates/lucidos-api
+crates/lucidos-api-diagnostics/src crates/lucidos-core
+crates/lucidos-api-diagnostics/src crates/lucidos-engine
+crates/lucidos-api-diagnostics/src crates/lucidos-api'
 
 # Print "<path><TAB><crate dir>" for each path that a member's build compiles
 # in from outside its own directory. A dep-info file belongs to the members
@@ -1378,7 +1396,7 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
         first-paint) echo "cd crates/lucidos-app && node first-paint-growth.mjs check" ;;
         e2e-touched | e2e-touched-webkit) hs_touched_suite_command "$suite" "$state" ;;
         install) echo "bash scripts/lib/install_test.sh" ;;
-        release) hs_fixture_command scripts/lib/release_draft_test.sh scripts/lib/release_rc_gate_test.sh scripts/lib/local_channel_test.sh scripts/lib/release_channel_test.sh scripts/lib/update_channel_feed_test.sh scripts/lib/release_tree_push_test.sh scripts/lib/release_abandon_test.sh ;;
+        release) hs_fixture_command scripts/lib/release_draft_test.sh scripts/lib/release_rc_gate_test.sh scripts/lib/local_channel_test.sh scripts/lib/release_channel_test.sh scripts/lib/update_channel_feed_test.sh scripts/lib/release_tree_push_test.sh scripts/lib/release_abandon_test.sh scripts/lib/release_prune_test.sh ;;
         harden-suites) hs_fixture_command scripts/lib/harden_suites_test.sh scripts/lib/touched_specs_test.sh scripts/lib/harden_suites_commands_test.sh ;;
         harden-scope) echo "bash scripts/lib/harden_scope_test.sh" ;;
         # A suite runs while the agent polls, and any later step on the thread

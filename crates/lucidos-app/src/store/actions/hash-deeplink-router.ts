@@ -1,7 +1,8 @@
 import { focusThreadOrBootstrapResult } from './threads';
 import { switchMenuItem } from './menu';
 import { THREAD_HASH_RE } from './threadHash';
-import { parseAppLandingHash } from './appHash';
+import { parseAppLandingHash, type AppLanding } from './appHash';
+import { verifyAppPreviewApi } from '../../api/client';
 import { openAppById } from './apps';
 import {
   parseDeepLinkFromUrl,
@@ -11,8 +12,7 @@ import {
 import { dispatchDeepLink } from './in-app-notification-toast';
 import { postClientLog } from '../../utils/liveness';
 import { markBoot } from '../../utils/bootTiming';
-import { appPseudoFullscreen, showToast, wipPreviewThreadId } from '../store';
-import { replaceNavState } from './navigation';
+import { appPseudoFullscreen, showToast } from '../store';
 import { errorDetail } from '../../utils/errorDetail';
 
 const THREAD_HASH_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 3000, 5000];
@@ -66,29 +66,34 @@ async function landThreadHash(threadId: string): Promise<void> {
 
 const NOTIFICATIONS_HASH_RE = /^#notifications$/;
 
-export function handleHashLocation(): void {
-  if (NOTIFICATIONS_HASH_RE.test(window.location.hash)) {
-    postClientLog('deeplink', 'route_notifications_hash', {});
-    switchMenuItem('notifications');
-    stripConsumedHash();
-    return;
+async function landApp({ appId, fragment, previewThreadId, params }: AppLanding): Promise<void> {
+  if (previewThreadId) {
+    await verifyAppPreviewApi(appId, previewThreadId);
+    const focus = await focusThreadOrBootstrapResult(previewThreadId, { revealPane: false });
+    if (focus.kind === 'failed') throw focus.error;
+    if (focus.kind !== 'focused') throw new Error('The app preview thread is no longer available');
   }
+  const opened = await openAppById(appId, 'a popout link', fragment, undefined, {
+    params,
+    previewThreadId: previewThreadId ?? null,
+  });
+  if (opened) appPseudoFullscreen.value = true;
+}
+
+export function handleHashLocation(): void {
   const appLanding = parseAppLandingHash(window.location.hash);
   if (appLanding) {
     postClientLog('deeplink', 'route_app_hash', { app: appLanding.appId });
     stripConsumedHash();
-    void openAppById(appLanding.appId, 'a popout link', appLanding.fragment)
-      .then(opened => {
-        if (!opened) return;
-        if (wipPreviewThreadId.value !== null) {
-          wipPreviewThreadId.value = null;
-          replaceNavState();
-        }
-        appPseudoFullscreen.value = true;
-      })
-      .catch(err => {
-        showToast(`Failed to open app "${appLanding.appId}": ${errorDetail(err)}`, 'error');
-      });
+    void landApp(appLanding).catch(err => {
+      showToast(`Failed to open app "${appLanding.appId}": ${errorDetail(err)}`, 'error');
+    });
+    return;
+  }
+  if (NOTIFICATIONS_HASH_RE.test(window.location.hash)) {
+    postClientLog('deeplink', 'route_notifications_hash', {});
+    switchMenuItem('notifications');
+    stripConsumedHash();
     return;
   }
   const hashMatch = THREAD_HASH_RE.exec(window.location.hash);

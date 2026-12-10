@@ -72,15 +72,25 @@ TARGET = ROOT / "crates/lucidos-events/src/llm/rung_estimates.json"
 PRICE_TABLE = TARGET.with_name("model_prices.json")
 PI_MENU = ROOT / "crates/lucidos-agent-pi/src/pi_menu_options.json"
 PREFERENCES = ROOT / "crates/lucidos-agent-pi/src/prefs.rs"
+COPILOT_MENU = ROOT / "crates/lucidos-agent-copilot/src/copilot_menu_options.json"
+COPILOT_PREFERENCES = ROOT / "crates/lucidos-agent-copilot/src/prefs.rs"
 
 
-def pi_default():
-    catalog = PREFERENCES.read_text()
+def agent_default(path, model_const, effort_const):
+    catalog = path.read_text()
     defaults = []
-    for name in ("MODEL_PI", "REASONING_PI"):
+    for name in (model_const, effort_const):
         spec = catalog.split(f"pub const {name}:", 1)[1].split("\n});", 1)[0]
         defaults.append(re.search(r'PrefDefault::Value\("([^"]+)"\)', spec)[1])
     return tuple(defaults)
+
+
+def pi_default():
+    return agent_default(PREFERENCES, "MODEL_PI", "REASONING_PI")
+
+
+def copilot_default():
+    return agent_default(COPILOT_PREFERENCES, "MODEL_COPILOT", "REASONING_COPILOT")
 
 SOURCE = (
     "Lucidos estimate from Artificial Analysis (artificialanalysis.ai): its "
@@ -99,6 +109,7 @@ SHIPPED_DEFAULTS = {
     "claude_code": REFERENCE,
     "codex": ("gpt-6.2-sol", "medium"),
     "pi": pi_default(),
+    "copilot": copilot_default(),
 }
 # Models whose coding index rows are ignored: the index measured them at one
 # effort only, so they take general, and max reads as xhigh. docs/temporary-measures.md.
@@ -150,7 +161,21 @@ for row in json.loads(PI_MENU.read_text()):
     if entry is not None and "chat" in entry[1]:
         entry[1]["pi"] = entry[1]["chat"]
 
-SURFACES = {"chat": "general", "claude_code": "coding", "codex": "coding", "pi": "coding"}
+# Curated Copilot single-model rows with rung estimates inherit their chat
+# coding efforts (excluding `none`, which coding agents do not take). Copilot
+# Fusion has no AA benchmark observation or list price card and stays unbanded.
+for row in json.loads(COPILOT_MENU.read_text()):
+    entry = MODELS.get(row["value"])
+    if entry is not None and "chat" in entry[1]:
+        entry[1]["copilot"] = [e for e in entry[1]["chat"] if e in CODING_EFFORTS]
+
+SURFACES = {
+    "chat": "general",
+    "claude_code": "coding",
+    "codex": "coding",
+    "pi": "coding",
+    "copilot": "coding",
+}
 
 # The models the independent view fits against: AA's current index measures
 # each at every coding effort.

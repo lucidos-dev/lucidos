@@ -12,6 +12,7 @@ on:
           - claude-code
           - codex
           - pi
+          - copilot
       version:
         description: Exact upstream semver version
         required: true
@@ -97,6 +98,13 @@ jobs:
               PI_BIN="$(find "$EXTRACT" -type f -name pi -perm -u+x | head -n 1)"
               test -n "$PI_BIN"
               ./scripts/pi-contract/run.sh --pi "$PI_BIN"
+              ;;
+            copilot)
+              EXTRACT="$SCRATCH/copilot"
+              mkdir -p "$EXTRACT"
+              tar -xzf "$ARTIFACT" -C "$EXTRACT"
+              test -x "$EXTRACT/copilot"
+              node scripts/lib/agent_release_smoke.mjs copilot-ping "$EXTRACT/copilot"
               ;;
             *)
               echo "ERROR: unsupported agent: $SMOKE_AGENT" >&2

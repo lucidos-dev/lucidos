@@ -9,6 +9,13 @@ const MESSAGE_TEXT: &str =
 const IS_MESSAGE: &str =
     "e.event_type IN ('MessageReceived', 'ResponseGenerated') AND e.thread_id IS NOT NULL";
 
+/// INVARIANT: Single definition for thread-search recency decay and exact-title boost,
+/// shared between the SQL candidate cut and the engine ranker.
+pub const EXACT_TITLE_BOOST: f64 = 1.25;
+pub const RECENCY_FLOOR: f64 = 0.5;
+pub const RECENCY_DECAY_DAYS: f64 = 14.0;
+pub const TEXT_MATCH_DAMPEN_THRESHOLD: i64 = 100;
+
 /// INVARIANT: A trigram index needs 3 characters to narrow a search. A shorter token
 /// would make Postgres recheck every message.
 const MIN_INDEXED_TOKEN_CHARS: usize = 3;
@@ -22,9 +29,19 @@ fn contains_pattern(token: &str) -> String {
 }
 
 pub(super) fn text_search_sql(with_entities: bool) -> String {
-    let shown_title =
-        "btrim(regexp_replace(COALESCE(s.title, s.first_message, ''), '\\s+', ' ', 'g'))";
     let thread_cols_prefixed = thread_cols("s");
+    let min_word_break_pos = FALLBACK_TITLE_MIN_WORD_BREAK + 1;
+    let fallback_hard_cut = FALLBACK_TITLE_MAX_CHARS - 1;
+    let recency_span = 1.0 - RECENCY_FLOOR;
+    let exact_boost =
+        format!("CASE WHEN shown.title ILIKE $6 THEN {EXACT_TITLE_BOOST} ELSE 1.0 END");
+    let dampen_factor = format!(
+        "CASE WHEN NOT (shown.title ILIKE $3) AND s.message_count > {TEXT_MATCH_DAMPEN_THRESHOLD} \
+         THEN {TEXT_MATCH_DAMPEN_THRESHOLD}.0 / s.message_count::float8 ELSE 1.0 END"
+    );
+    let age_days = "GREATEST(EXTRACT(EPOCH FROM (NOW() - s.last_activity)) / 86400.0, 0.0)";
+    let recency_factor =
+        format!("({RECENCY_FLOOR} + {recency_span} * EXP(-{age_days} / {RECENCY_DECAY_DAYS}))");
     let (entity_cte, entity_arm) = if with_entities {
         (
             format!(
@@ -56,14 +73,14 @@ pub(super) fn text_search_sql(with_entities: bool) -> String {
             SELECT thread_id, 1.0::float8 AS match_score FROM thread_summaries WHERE title ILIKE ALL($1::text[])\
         ), long_token_threads AS (\
             SELECT e.thread_id \
-            FROM events e CROSS JOIN unnest($5::text[]) AS t(pattern) \
+            FROM events e CROSS JOIN unnest($4::text[]) AS t(pattern) \
             WHERE {IS_MESSAGE} AND {MESSAGE_TEXT} ILIKE t.pattern \
             GROUP BY e.thread_id \
-            HAVING COUNT(DISTINCT t.pattern) = cardinality($5::text[])\
+            HAVING COUNT(DISTINCT t.pattern) = cardinality($4::text[])\
         ), content_matches AS (\
             SELECT c.thread_id, 0.7::float8 AS match_score FROM long_token_threads c \
             WHERE NOT EXISTS (\
-                SELECT 1 FROM unnest($6::text[]) AS t(pattern) \
+                SELECT 1 FROM unnest($5::text[]) AS t(pattern) \
                 WHERE NOT EXISTS (\
                     SELECT 1 FROM events e \
                     WHERE e.thread_id = c.thread_id AND {IS_MESSAGE} AND {MESSAGE_TEXT} ILIKE t.pattern\
@@ -83,9 +100,21 @@ pub(super) fn text_search_sql(with_entities: bool) -> String {
             SELECT thread_id, MAX(match_score) AS score FROM scored GROUP BY thread_id\
         ) \
         SELECT {thread_cols_prefixed}, b.score \
-        FROM best_scores b JOIN thread_summaries s ON s.thread_id = b.thread_id \
-        ORDER BY {shown_title} ILIKE $4 DESC, {shown_title} ILIKE $3 DESC, \
-                 b.score DESC, s.last_activity DESC LIMIT $2",
+        FROM best_scores b \
+        JOIN thread_summaries s ON s.thread_id = b.thread_id \
+        CROSS JOIN LATERAL (\
+            SELECT CASE \
+                WHEN s.title IS NOT NULL THEN btrim(regexp_replace(s.title, '[\\s\\u00A0]+', ' ', 'g')) \
+                WHEN char_length(f.norm) <= {FALLBACK_TITLE_MAX_CHARS} THEN f.norm \
+                WHEN position(' ' IN substr(LEFT(f.norm, {FALLBACK_TITLE_MAX_CHARS}), {min_word_break_pos})) > 0 \
+                    THEN regexp_replace(LEFT(f.norm, {FALLBACK_TITLE_MAX_CHARS}), ' [^ ]*$', '') || '…' \
+                ELSE LEFT(f.norm, {fallback_hard_cut}) || '…' \
+            END AS title \
+            FROM (SELECT btrim(regexp_replace(COALESCE(s.first_message, ''), '[\\s\\u00A0]+', ' ', 'g')) AS norm) f\
+        ) shown \
+        ORDER BY (shown.title ~* $7) DESC, (shown.title ILIKE $3) DESC, \
+                 (b.score * {dampen_factor} * {exact_boost} * {recency_factor}) DESC, \
+                 s.last_activity DESC LIMIT $2",
     )
 }
 
@@ -119,8 +148,10 @@ impl EventStore {
         let (long, short): (Vec<&str>, Vec<&str>) = distinct.iter().partition(|t| is_indexable(t));
         let long_patterns: Vec<String> = long.iter().map(|t| contains_pattern(t)).collect();
         let short_patterns: Vec<String> = short.iter().map(|t| contains_pattern(t)).collect();
-        let exact_pattern = super::super::escape_like(&tokens.join(" "));
+        let exact_raw = tokens.join(" ");
+        let exact_pattern = super::super::escape_like(&exact_raw);
         let phrase_pattern = format!("%{exact_pattern}%");
+        let word_start_regex = format!(r"(^|[^[:alnum:]]){}", regex::escape(&exact_raw));
 
         #[derive(sqlx::FromRow)]
         struct SearchRow {
@@ -134,9 +165,10 @@ impl EventStore {
             .bind(&patterns)
             .bind(limit)
             .bind(&phrase_pattern)
-            .bind(&exact_pattern)
             .bind(&long_patterns)
             .bind(&short_patterns)
+            .bind(&exact_pattern)
+            .bind(&word_start_regex)
             .fetch_all(&self.pool)
             .await?;
 

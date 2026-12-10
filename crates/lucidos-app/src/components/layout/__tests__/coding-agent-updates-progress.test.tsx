@@ -10,11 +10,15 @@ const {
   installCodingAgentUpdatesMock,
   skipCodingAgentUpdatesMock,
   openSettingsSubviewMock,
+  openProviderSettingsMock,
+  openProviderBlockMock,
 } = vi.hoisted(() => ({
   getCodingAgentUpdatesMock: vi.fn().mockResolvedValue([]),
   installCodingAgentUpdatesMock: vi.fn().mockResolvedValue(undefined),
   skipCodingAgentUpdatesMock: vi.fn().mockResolvedValue(undefined),
   openSettingsSubviewMock: vi.fn(),
+  openProviderSettingsMock: vi.fn(),
+  openProviderBlockMock: vi.fn(),
 }));
 
 vi.mock('../../../api/client/settings', async (importOriginal) => {
@@ -31,6 +35,8 @@ vi.mock('../../../api/client/settings', async (importOriginal) => {
 
 vi.mock('../../../store/actions/menu', () => ({
   openSettingsSubview: openSettingsSubviewMock,
+  openProviderSettings: openProviderSettingsMock,
+  openProviderBlock: openProviderBlockMock,
 }));
 
 import {
@@ -56,6 +62,7 @@ function makeStatus(overrides: Partial<CodingAgentUpdateStatus>): CodingAgentUpd
     source_host: 'storage.googleapis.com',
     update_pending: true,
     skipped: false,
+    provider_missing: false,
     last_error: null,
     check_error: null,
     ...overrides,
@@ -88,6 +95,23 @@ afterEach(() => {
 });
 
 describe('managed coding agent progress UI', () => {
+  it.each([
+    { id: 'pi', label: 'Set up a provider', hint: 'Pi needs a configured provider', open: openProviderSettingsMock },
+    { id: 'copilot', label: 'Sign in to GitHub Copilot', hint: 'Copilot needs GitHub Copilot sign-in', open: openProviderBlockMock },
+  ] as const)('keeps install available while $id needs a provider', ({ id, label, hint, open }) => {
+    const agent = AGENT_CATALOG.find((entry) => entry.id === id)!;
+    render(<ManagedAgentBinaryRow agent={agent} status={makeStatus({
+      agent: id, state: 'not-installed', source: 'not-found', installed_version: null,
+      update_pending: false, provider_missing: true,
+    })} />, host);
+    expect(host.textContent).toContain('Not installed');
+    expect(host.textContent).toContain(hint);
+    const buttons = [...host.querySelectorAll('button')];
+    expect(buttons.some((button) => button.textContent === 'Install')).toBe(true);
+    buttons.find((button) => button.textContent === label)!.click();
+    expect(open).toHaveBeenCalledOnce();
+  });
+
   it('hides the numeric badge on the header button while updates are running', () => {
     const cc = makeStatus({ agent: 'claude-code' });
     codingAgentUpdates.value = { status: 'loaded', data: [cc] };
@@ -218,7 +242,7 @@ describe('managed coding agent progress UI', () => {
     expect(host.textContent).toContain('Updating');
     expect(host.textContent).toContain('42%');
     expect(host.querySelector('.progress-bar-fill')?.getAttribute('style')).toContain('42%');
-    expect(host.querySelector('.pi-binary-actions')).toBeNull();
+    expect(host.querySelector('.managed-binary-actions')).toBeNull();
 
     act(() => {
       handleCodingAgentInstallEvent('CodingAgentDownloadProgressed', {

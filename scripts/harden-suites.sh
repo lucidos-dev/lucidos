@@ -861,11 +861,14 @@ allowlist_off_note() { # <path>
 }
 
 # The filters that matched no test in <suite>'s log: the engine-filtered
-# table's, and for engine-touched the guard tests too. A module filter may
-# match nothing, since not every module has tests.
+# table's, and for engine-touched the guard tests when its crates hold any.
+# A module filter may match nothing, since not every module has tests.
 engine_dead_filters() { # <suite>
     local guard=""
-    [ "$1" = engine-touched ] && guard=guard_tests
+    if [ "$1" = engine-touched ] &&
+        hs_runs_guard_tests "$ROOT" "$STATE/crate-graph" "$(hs_engine_touched_command "$STATE")"; then
+        guard=guard_tests
+    fi
     # shellcheck disable=SC2046 # one argument per filter
     hs_dead_filters "$STATE/$1.log" $guard $(hs_engine_filters "$STATE/test-inputs" < "$STATE/paths")
 }

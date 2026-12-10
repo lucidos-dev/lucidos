@@ -9,7 +9,7 @@ import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { LucidosMark } from '../../components/shared/LucidosMark';
-import { CodexIcon, PiIcon } from '../../components/shared/icons';
+import { CodexIcon, CopilotIcon, PiIcon } from '../../components/shared/icons';
 import { cssRules, styleSheetPaths } from './css-rule-helpers';
 
 const here: string = dirname(fileURLToPath(import.meta.url));
@@ -105,6 +105,16 @@ describe('the Codex mark', () => {
   });
 });
 
+describe('the Copilot mark', () => {
+  it('fills --copilot-mark with --text-primary fallback through a presentation attribute', () => {
+    const host = document.createElement('div');
+    render(<CopilotIcon />, host);
+    const svg = host.querySelector('svg')!;
+    expect(svg.getAttribute('fill')).toBe('var(--copilot-mark, var(--text-primary))');
+    expect(svg.getAttribute('style')).toBeNull();
+  });
+});
+
 describe('the Claude mark', () => {
   const sheets: { file: string; css: string }[] = styleSheetPaths(styles)
     .map(path => ({ file: relative(styles, path), css: readFileSync(path, 'utf-8') }));
@@ -144,10 +154,11 @@ describe('the agent icon colors setting', () => {
     expect(props(`:root[data-agent-icon-colors="muted"] ${flatTargets}`).get('--agent-icon-flat')).toBe('var(--agent-icon-muted)');
   });
 
-  it('recolors Claude and Codex in every agent icon slot under a flat look', () => {
+  it('recolors Claude, Codex and Copilot in every agent icon slot under a flat look', () => {
     const slots = props(flatLooks + iconSlots);
     expect(slots.get('--claude-mark')).toBe('var(--agent-icon-flat)');
     expect(slots.get('--codex-mark')).toBe('var(--agent-icon-flat)');
+    expect(slots.get('--copilot-mark')).toBe('var(--agent-icon-flat)');
   });
 
   it('swaps the Lucidos tile for the flat mark under a flat look only', () => {

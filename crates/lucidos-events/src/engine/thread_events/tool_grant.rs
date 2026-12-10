@@ -6,6 +6,16 @@ pub enum AllowScope {
     Session,
 }
 
+impl AllowScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Narrow => "narrow",
+            Self::Broad => "broad",
+            Self::Session => "session",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GrantOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]

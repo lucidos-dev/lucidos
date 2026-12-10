@@ -27,9 +27,13 @@ trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$TMP/scripts/lib" "$TMP/bin"
 cp "$REAL" "$TMP/scripts/with-build-slot.sh"
-cp "$SCRIPT_DIR/stale_incremental.sh" "$SCRIPT_DIR/cargo_build_lock.sh" "$SCRIPT_DIR/flock.sh" "$TMP/scripts/lib/"
-printf '#!/bin/bash\nexit 1\n' > "$TMP/bin/lsof"
-chmod +x "$TMP/bin/lsof"
+for lib in stale_dep_groups stale_incremental stale_objects cargo_build_lock flock; do
+    cp "$SCRIPT_DIR/$lib.sh" "$TMP/scripts/lib/"
+done
+for tool in lsof cargo; do
+    printf '#!/bin/bash\nexit 1\n' > "$TMP/bin/$tool"
+    chmod +x "$TMP/bin/$tool"
+done
 # The stub gate exits with the code in gate.rc and records its label.
 cat > "$TMP/scripts/build-memory-gate.sh" << 'EOF'
 #!/bin/bash
@@ -106,9 +110,9 @@ else
 fi
 
 echo "a prune that fails or cannot load still lets the build run"
-for broken in 'prune_stale_incremental() { return 7; }' 'prune_stale_incremental( {'; do
+for broken in 'prune_stale_cargo_builds() { return 7; }' 'prune_stale_cargo_builds( {'; do
     seed_stale_crate_dir
-    printf '%s\n' "$broken" > "$TMP/scripts/lib/stale_incremental.sh"
+    printf '%s\n' "$broken" > "$TMP/scripts/lib/stale_dep_groups.sh"
     run_slot "make lint" > "$TMP/out" 2>&1
     expect_eq "exit 0 with [$broken]" 0 "$?"
     if [ -f "$TMP/build.ran" ]; then pass "the build ran"; else fail "the build did not run"; fi
@@ -160,7 +164,7 @@ test_lease_runs_the_memory_gate_once() {
         *) pass "the leased build inherited the pass timestamp" ;;
     esac
 }
-rm -f "$TMP/scripts/lib/stale_incremental.sh"
+rm -f "$TMP/scripts/lib/stale_dep_groups.sh"
 unset LUCIDOS_BUILD_SLOT_HELD LUCIDOS_BUILD_SLOT_LEASE_NICE
 test_an_old_broker_falls_back_to_per_step_slots
 test_no_broker_runs_the_body_unleased

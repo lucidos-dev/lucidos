@@ -4,6 +4,7 @@
 - **Date**: 2026-12-04
 - **Amended by**: [0863](0863-drift-gated-managed-agent-updates.md) governs
   version selection for automatic and default manual updates.
+- **Amended by**: [0885](0885-unified-managed-coding-agent-updates.md) unifies managed updates for all four coding agents.
 
 ## Context
 

@@ -25,8 +25,8 @@ export function ThreadOverflowMenu({ threadId, title, onShowInFolders, onFindInT
       tabIndex={tabIndex}
       {...opening}
       itemsChunk={ThreadOverflowItemsChunk}
-      items={({ run }) => (
-        <ThreadOverflowItemsChunk threadId={threadId} title={title} run={run}
+      items={({ run, anchor }) => (
+        <ThreadOverflowItemsChunk threadId={threadId} title={title} run={run} anchor={anchor}
           onShowInFolders={onShowInFolders} onFindInThread={onFindInThread} />
       )}
     />

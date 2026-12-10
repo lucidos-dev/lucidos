@@ -1,7 +1,8 @@
 
-import { useEffect } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { GatewaySwitcher } from '../picker/GatewaySwitcher';
 import { Disclosure } from '../shared/Disclosure';
+import { confirmApprovalOobCode } from '../../store/approvalKey';
 import { GatewayError, revokePairedDevice, type PairedDevice } from '../../api/client/control';
 import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
@@ -213,31 +214,89 @@ export function RemoteGatewayPageNotice({ gateway, page }: { gateway: string; pa
   );
 }
 
+function ConfirmApprovalCodeSection() {
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const onConfirm = async () => {
+    const digits = code.replace(/\D/g, '');
+    if (digits.length !== 8 || busy) return;
+    setBusy(true);
+    try {
+      await confirmApprovalOobCode(code);
+      setCode('');
+      showToast('Approval session confirmed', 'success');
+    } catch (e) {
+      showToast(`Couldn't confirm approval session: ${errorDetail(e)}`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="settings-section">
+      <div class="settings-section-title">Confirm another device&apos;s approval session</div>
+      <div class="list-rows">
+        <div class="list-row">
+          <div class="list-row-info">
+            <div class="list-row-details list-row-details-prose">
+              Enter the 8-digit code shown on another paired browser to let it answer permission
+              requests.
+            </div>
+          </div>
+          <div class="list-row-actions">
+            <input
+              type="text"
+              class="settings-input"
+              placeholder="1234-5678"
+              value={code}
+              disabled={busy}
+              aria-label="8-digit approval confirmation code"
+              onInput={(e) => setCode((e.currentTarget as HTMLInputElement).value)}
+            />
+            <button
+              type="button"
+              class="action-btn action-btn-primary"
+              disabled={busy || code.replace(/\D/g, '').length !== 8}
+              onClick={() => void onConfirm()}
+            >
+              {busy ? 'Confirming…' : 'Confirm'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ThisGatewayDevicesSection() {
   const { paired: list, selfId, reload } = usePairedDevices();
   const showLoading = useDelayedLoading(list);
   const data = pairedRows(list);
   return (
-    <div class="settings-section">
-      <div class="settings-section-title">On this gateway</div>
-      <div class="list-rows">
-        {list.status === 'failed' && <LoadableError noun="devices on this gateway" error={list.error} />}
-        <LoadingFade
-          showSkeleton={showLoading}
-          skeleton={<ListSkeletonOf row={() => <DeviceListRow />} count={2} />}
-        >
-          {data !== null && (data.length === 0
-            ? <div class="settings-section-desc">No device is paired with this gateway.</div>
-            : data.map((device) => (
-              <DeviceListRow
-                key={device.id}
-                device={device}
-                picker={<DeviceUserPicker deviceId={device.id} />}
-                onRevoke={() => void revokePaired(device, { name: device.label, selfId, count: data.length, reload })}
-              />
-            )))}
-        </LoadingFade>
+    <>
+      <div class="settings-section">
+        <div class="settings-section-title">On this gateway</div>
+        <div class="list-rows">
+          {list.status === 'failed' && <LoadableError noun="devices on this gateway" error={list.error} />}
+          <LoadingFade
+            showSkeleton={showLoading}
+            skeleton={<ListSkeletonOf row={() => <DeviceListRow />} count={2} />}
+          >
+            {data !== null && (data.length === 0
+              ? <div class="settings-section-desc">No device is paired with this gateway.</div>
+              : data.map((device) => (
+                <DeviceListRow
+                  key={device.id}
+                  device={device}
+                  picker={<DeviceUserPicker deviceId={device.id} />}
+                  onRevoke={() => void revokePaired(device, { name: device.label, selfId, count: data.length, reload })}
+                />
+              )))}
+          </LoadingFade>
+        </div>
       </div>
-    </div>
+      <ConfirmApprovalCodeSection />
+    </>
   );
 }

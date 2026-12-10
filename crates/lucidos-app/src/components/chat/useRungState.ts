@@ -1,7 +1,7 @@
 import { useSignal, useSignalEffect, untracked } from '@preact/signals';
 import { useEffect, useRef } from 'preact/hooks';
 import {
-  showToast, codingAgentSessionVersion, engineRestarting, threadMap,
+  showToast, removeToast, codingAgentSessionVersion, connectionStatus, engineRestarting, threadMap,
   effectiveThreadStatus, successorCardThreadId, successorCardPick,
 } from '../../store/store';
 import { getComposeSelectionOverride } from '../../store/composeSelections';
@@ -17,6 +17,7 @@ import type { CodingAgent } from '../../api/types';
 import { errorDetail } from '../../utils/errorDetail';
 import { failedIfFresh, loadedOr, type Loadable } from '../../store/types';
 import { useModelSelection, type ModelSelectionPatch } from '../../hooks/useModelSelection';
+import { copilotTierLabel, displayAgentEffort } from '../../store/copilotFusion';
 import { decodePair, type ModelChoice, type TierChoice } from '../../store/modelSelection';
 import { openIntelligenceLadder } from '../../store/actions/menu';
 import { displayModelName } from '../../store/thread-events/exchange';
@@ -25,6 +26,9 @@ import { rungSizerNames, shownRung, stepTargets, type ShownRung } from './rungCo
 import { CODING_AGENT_NAME } from './agentExitCopy';
 import { askRungSwitch, registerSendGate } from './rungSwitch';
 import { continueInSuccessor } from '../../store/actions/successor';
+import {
+  CODING_AGENT_MODEL_LIST_TOAST_KEY, isOfflineStatus, reportCommandsLoadFailure, shouldDeferCommandsLoad,
+} from './codingAgentCommandsErrors';
 
 const MAX_RETRIES = 10;
 const RETRY_DELAY_MS = 1000;
@@ -65,7 +69,7 @@ function toRungData(res: CodingAgentCommandsResponse): RungData {
 }
 
 function warmComposeAgents(activeAgent: CodingAgent): void {
-  if (engineRestarting.value) return;
+  if (shouldDeferCommandsLoad()) return;
   for (const candidate of Object.keys(CODING_AGENT_NAME) as CodingAgent[]) {
     if (candidate === activeAgent) continue;
     const key = `compose:${candidate}`;
@@ -181,6 +185,9 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     label: o.label,
     description: o.description,
     reasoningEfforts: o.reasoning_efforts ?? [],
+    tierLabel: agent === 'copilot'
+      ? (effort, fallback) => copilotTierLabel(agent, o.value, effort, fallback)
+      : undefined,
   }));
   const selection = useModelSelection({
     models: modelChoices,
@@ -216,10 +223,10 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
 
   function loadNow() {
     clearRetryTimer();
-    if (engineRestarting.value) return;
+    const seq = ++loadSeqRef.current;
+    if (shouldDeferCommandsLoad()) return;
     const repoId = threadId ? undefined : '';
     const requestAgent = threadId ? undefined : agent;
-    const seq = ++loadSeqRef.current;
     const current = read.value.key === requestKey ? read.value.loadable : cachedRead(requestKey);
     if (current.status === 'not-loaded') {
       read.value = { key: requestKey, loadable: { status: 'loading' }, fresh: false };
@@ -232,17 +239,24 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
       .then((res) => {
         if (seq !== loadSeqRef.current) return;
         setLoaded(requestKey, toRungData(res));
+        removeToast(CODING_AGENT_MODEL_LIST_TOAST_KEY);
         retryCountRef.current = 0;
       })
       .catch((err: unknown) => {
         if (seq !== loadSeqRef.current) return;
+        if (shouldDeferCommandsLoad()) return;
         if (retryCountRef.current < MAX_RETRIES) {
           retryCountRef.current++;
           retryTimerRef.current = window.setTimeout(load, RETRY_DELAY_MS);
         } else {
           const prev = read.value.key === requestKey ? read.value.loadable : cachedRead(requestKey);
           read.value = { key: requestKey, loadable: failedIfFresh(prev, err), fresh: false };
-          showToast(`Failed to load the model list: ${errorDetail(err)}`, 'error');
+          reportCommandsLoadFailure(
+            CODING_AGENT_MODEL_LIST_TOAST_KEY,
+            'Failed to load the model list',
+            'RungState',
+            err,
+          );
         }
       });
   }
@@ -254,6 +268,11 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     if (inCompose) untracked(() => warmComposeAgents(agent));
     return clearRetryTimer;
   }, [requestKey]);
+
+  useEffect(() => () => {
+    loadSeqRef.current++;
+    removeToast(CODING_AGENT_MODEL_LIST_TOAST_KEY);
+  }, []);
 
   useSignalEffect(() => {
     if (codingAgentSessionVersion.value > 0) {
@@ -273,9 +292,25 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     }
   });
 
+  const wasOfflineRef = useRef(isOfflineStatus(connectionStatus.peek()));
+  useSignalEffect(() => {
+    const status = connectionStatus.value;
+    const offline = isOfflineStatus(status);
+    const reconnected = wasOfflineRef.current && status === 'connected';
+    wasOfflineRef.current = offline;
+    if (offline) {
+      clearRetryTimer();
+    } else if (reconnected) {
+      retryCountRef.current = 0;
+      load();
+    }
+  });
+
   const defaultPair = defaultImplementer
     ? { model: defaultImplementer.model, effort: effectiveEffort ?? defaultImplementer.effort }
     : null;
+
+  const effortLabel = (model: string, effort: string) => displayAgentEffort(agent, model, effort);
 
   const rungList = rungListRows({
     rungs: ladderRungs,
@@ -283,6 +318,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     model: hasPending ? (pendingModel ?? effectiveModel) : effectiveModel,
     effort: hasPending ? pendingEffort : selection.effort,
     modelLabel: displayModelName,
+    effortLabel,
     defaultPair,
   });
 
@@ -295,6 +331,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     defaultPair,
     agentName: CODING_AGENT_NAME[agent],
     modelLabel: displayModelName,
+    effortLabel,
   });
   if (shown && hasPending) {
     const nextModel = pendingModel ?? effectiveModel;
@@ -302,7 +339,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
       const nextLabel = ladderRungs.find(r => r.model === nextModel)?.label
         ?? modelOptions.find(o => o.value === nextModel || o.resolved_model === nextModel)?.label
         ?? displayModelName(nextModel);
-      shown.nextTurn = [nextLabel, pendingEffort].filter(Boolean).join(' · ');
+      shown.nextTurn = [nextLabel, pendingEffort ? effortLabel(nextModel, pendingEffort) : null].filter(Boolean).join(' · ');
     }
   }
 
@@ -383,7 +420,10 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     const held = heldCardPick();
     if (!held) return true;
     const pair = { model: held.model, effort: held.effort };
-    const label = [displayModelName(pair.model), pair.effort].filter(Boolean).join(' · ');
+    const label = [
+      displayModelName(pair.model),
+      pair.effort ? effortLabel(pair.model, pair.effort) : null,
+    ].filter(Boolean).join(' · ');
     if (!await switchProceeds(sendThreadId, pair, label, true)) return false;
     if (!await recordPick(sendThreadId, pair)) return false;
     successorCardPick.value = null;

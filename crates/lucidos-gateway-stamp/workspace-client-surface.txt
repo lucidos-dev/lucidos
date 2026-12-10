@@ -44,11 +44,8 @@ route /coding-agent/intelligence-ladder get
 route /coding-agents/:agent/install post
 route /coding-agents/:agent/remove post
 route /coding-agents/pi/anthropic/v1/messages post
-route /coding-agents/pi/install post
 route /coding-agents/pi/openai-completions/chat/completions post
 route /coding-agents/pi/openai-responses/responses post
-route /coding-agents/pi/remove post
-route /coding-agents/pi/status get
 route /coding-agents/pi/vertex/publishers/google/models/:call post
 route /coding-agents/updates get
 route /coding-agents/updates/check post
@@ -78,7 +75,14 @@ route /devices/caller get
 route /devices/hand-over post
 route /devices/register post
 route /diagnostic-bundles post
+route /diagnostic-bundles/:id delete
 route /diagnostic-bundles/:id/query get
+route /diagnostic-bundles/fault-count get
+route /diagnostic-bundles/fetch post
+route /diagnostic-bundles/import post
+route /diagnostic-bundles/inbox get
+route /diagnostic-bundles/send post
+route /diagnostic-bundles/sent post
 route /disk-usage/cleanup post
 route /disk-usage/summary get
 route /disk-usage/worktrees get
@@ -91,7 +95,7 @@ route /email/send post
 route /engine/build-log get
 route /engine/changelog get
 route /engine/diagnostic-log get
-route /engine/diagnostic-snapshot get
+route /engine/diagnostic-snapshot get,post
 route /engine/gateway-control post
 route /engine/host-log-transfer/:id/execute post
 route /engine/host-log-transfer/:id/status post
@@ -444,6 +448,11 @@ event system CodingAgentInstallStarted
 event system CodingAgentInstalled
 event system CodingAgentRemoved
 event system CodingAgentUpdatesChanged
+event system CopilotDownloadProgressed
+event system CopilotInstallFailed
+event system CopilotInstallStarted
+event system CopilotInstalled
+event system CopilotRemoved
 event system CredentialCreated
 event system CredentialDeleted
 event system CredentialRevealed
@@ -462,6 +471,7 @@ event system DevicePushChanged
 event system DeviceRegistered
 event system DeviceRenamed
 event system DeviceVisible
+event system DiagnosticBundleDeleted
 event system DiagnosticBundleReceived
 event system DiagnosticBundleSent
 event system DomainEvent
@@ -817,5 +827,5 @@ event thread WidgetUnpinned
 event thread WorkDelegated
 event thread WorkingUnderstandingWritten
 event thread WorktreeCleaned
-wire crates/lucidos-app/src/generated/thread-event-wire.ts 776bcf7178a3820fc04b76590f3472a5abadbdb2c43864873c0c5b8ddee080cd
+wire crates/lucidos-app/src/generated/thread-event-wire.ts 696ffdc37c049fe8cbd408814893827558efc91fbdd8a45e775d659ac81d47ae
 wire crates/lucidos-app/src/generated/thread-lifecycle.ts 916566717fbffa040af216dca8a8e173ec77f412cc17417cb1635d09370772ae

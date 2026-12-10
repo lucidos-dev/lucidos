@@ -41,7 +41,7 @@ ceiling preferences.
 ## Checks
 
 Build-deferral settings control build admission, not footprint ceilings.
-Use the footprint ceilings above when auditing a workspace with a custom coding agent ladder or automatic coding agent updates.
+Use the footprint ceilings above even when a workspace sets custom coding agent paths, a custom coding agent ladder or automatic updates.
 The system prompt footprint includes the held-build reading; use the measured report rather than reconstructing its text.
 
 Background extraction settings, including `reasoning_memory`, do not control this footprint.

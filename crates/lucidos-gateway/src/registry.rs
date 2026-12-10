@@ -6,6 +6,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub use lucidos_gateway_constants::{slugify, SIGIL};
 
+pub(crate) fn registry_path(app_data: &Path) -> PathBuf {
+    app_data.join("config/workspaces.json")
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceOrigin {

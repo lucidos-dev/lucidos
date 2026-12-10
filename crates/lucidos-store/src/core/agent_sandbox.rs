@@ -834,8 +834,8 @@ fn topology_policy(data_dirs: &[PathBuf], workspace: &Path) -> Policy {
     policy
 }
 
-/// INVARIANT: Managed executables are read-only to agents. Each pi profile holds
-/// a live session key, so only [`Sandbox::opening_read_only`] shows one.
+/// INVARIANT: Managed executables are read-only to agents. Per-session pi and
+/// Copilot profiles stay hidden until [`Sandbox::opening_read_only`] opens one.
 fn guard_managed_agents(policy: &mut Policy, lucidos_home: &Path) {
     policy
         .read_only
@@ -844,9 +844,10 @@ fn guard_managed_agents(policy: &mut Policy, lucidos_home: &Path) {
         lucidos_home::coding_agent_updates_cache_path_in(lucidos_home),
         lucidos_home.join(lucidos_home::CODING_AGENT_UPDATES_LOCK),
     ]);
-    policy
-        .hidden
-        .push(lucidos_home::managed_pi_profiles_dir_in(lucidos_home));
+    policy.hidden.extend([
+        lucidos_home::managed_pi_profiles_dir_in(lucidos_home),
+        lucidos_home::managed_copilot_profiles_dir_in(lucidos_home),
+    ]);
 }
 
 /// Resolved sandbox policy for in-process file reads and writes.
@@ -891,11 +892,12 @@ pub fn private_file_write_check(workspace: &Path) -> impl Fn(&Path) -> Result<()
     move |path| access.check_write(path)
 }
 
-/// What an agent writes inside a workspace's `.lucidos/`: its worktrees, pi's
-/// sessions, the python venv (`runtime/`), and the scratch trees its tools run in.
-pub const AGENT_WRITABLE_SUBPATHS: [&str; 6] = [
+/// Writable folders inside a workspace's `.lucidos/`: worktrees, pi and Copilot
+/// sessions, the python venv (`runtime/`), and tool scratch trees.
+pub const AGENT_WRITABLE_SUBPATHS: [&str; 7] = [
     crate::paths::WORKTREES_SUBPATH,
     crate::paths::PI_SESSIONS_SUBPATH,
+    crate::paths::COPILOT_SESSIONS_SUBPATH,
     ".lucidos/runtime",
     ".lucidos/tmp",
     ".lucidos/exhaust",
@@ -956,8 +958,8 @@ pub struct PolicyInputs {
 
 /// The policy over `inputs`:
 ///
-/// - **Hidden:** the private subtree, each private entry an older home keeps
-///   at its old path, every gateway data dir, and the managed pi's profiles.
+/// - **Hidden:** the private subtree, legacy private entries, every gateway data
+///   dir, and managed pi and Copilot profiles.
 /// - **No compatibility exception:** this policy has no verified active workspace.
 /// - **Read-only:** the machine-wide managed agents and each workspace's `.lucidos/`,
 ///   which holds its grant files,

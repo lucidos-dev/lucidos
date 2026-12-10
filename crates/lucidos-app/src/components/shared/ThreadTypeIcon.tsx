@@ -1,5 +1,5 @@
 import type { CodingAgent } from '../../api/types';
-import { ClaudeIcon, CodexIcon, PiIcon } from './icons';
+import { ClaudeIcon, CodexIcon, CopilotIcon, PiIcon } from './icons';
 import { LucidosGlyph } from './LucidosMark';
 import { CategoryIcon } from './CategoryIcon';
 import type { ComponentChild } from 'preact';
@@ -8,6 +8,7 @@ const AGENT_ICONS: Record<CodingAgent, () => ComponentChild> = {
   'claude-code': () => <ClaudeIcon />,
   codex: () => <CodexIcon />,
   pi: () => <PiIcon />,
+  copilot: () => <CopilotIcon />,
 };
 
 export function codingAgentIcon(agent: CodingAgent): ComponentChild {

@@ -26,9 +26,8 @@
 # when it never does (ADR 0351). It is GO on a host it cannot read, so a clone
 # on Linux builds unchanged. A build waiting on memory holds no slot.
 #
-# The PRUNE of stale cargo incremental dirs runs after the memory gate and
-# before the slot, once a day per build dir (scripts/lib/stale_incremental.sh).
-# It never fails or delays the build: the delete runs in the background.
+# The cargo prune runs after the memory gate and before the slot, once a day
+# per build dir. Deletion runs in the background.
 #
 # Resolution order for the broker:
 #   1. `lucidos` on PATH. The engine puts it there for every spawned session.
@@ -144,11 +143,11 @@ if [ -z "${LUCIDOS_BUILD_SLOT_HELD:-}" ] || [ -z "${LUCIDOS_BUILD_SLOT_LEASE_NIC
 fi
 
 # A subshell tested with `||`, so nothing in the prune can stop the build.
-if [ -r "$SCRIPT_DIR/lib/stale_incremental.sh" ]; then
+if [ -r "$SCRIPT_DIR/lib/stale_dep_groups.sh" ]; then
     (
-        # shellcheck source=scripts/lib/stale_incremental.sh
-        source "$SCRIPT_DIR/lib/stale_incremental.sh" && prune_stale_incremental "$PROJECT_DIR"
-    ) >&"$LOG_FD" || echo "with-build-slot.sh: the stale incremental prune failed, building anyway" >&2
+        # shellcheck source=scripts/lib/stale_dep_groups.sh
+        source "$SCRIPT_DIR/lib/stale_dep_groups.sh" && prune_stale_cargo_builds "$PROJECT_DIR"
+    ) >&"$LOG_FD" || echo "with-build-slot.sh: the cargo prune failed, building anyway" >&2
 fi
 
 # The broker starts this command after admission. A refusal releases the slot

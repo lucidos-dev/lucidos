@@ -128,11 +128,16 @@ impl ContractMismatch<'_> {
             )
                 .into_response();
         }
-        let engine_ahead_of_peer = self
-            .gateway
-            .as_ref()
-            .zip(self.engine.as_ref())
-            .is_some_and(|(gateway, engine)| engine.supports_engine() && gateway.max < engine.min);
+        let engine_ahead_of_peer =
+            self.gateway
+                .as_ref()
+                .zip(self.engine.as_ref())
+                .is_some_and(|(gateway, engine)| {
+                    engine.supports_engine()
+                        && (gateway.max < engine.min
+                            || gateway
+                                .requires_owner_approval_upgrade(engine.enforces_owner_approval()))
+                });
         let (side, theirs) = match self.gateway.as_ref() {
             Some(gateway) if gateway.supports_gateway() && !engine_ahead_of_peer => {
                 ("remote-engine", self.engine.as_ref())
@@ -227,6 +232,18 @@ pub fn is_data_path(path: &str) -> bool {
         .any(|prefix| path.starts_with(prefix))
 }
 
+pub fn is_standalone_app_entry_path(path: &str) -> bool {
+    let trimmed = path.trim_start_matches('/').trim_end_matches('/');
+    let Some(app_id) = trimmed.strip_prefix("app/") else {
+        return false;
+    };
+    !app_id.is_empty()
+        && !app_id.contains('/')
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub fn foreign_private_request(req: &Request) -> bool {
     let headers = req.headers();
     let shell_path = req
@@ -242,7 +259,7 @@ pub fn foreign_private_request(req: &Request) -> bool {
             .get("sec-fetch-dest")
             .is_some_and(|value| value == "document")
         && shell_path.is_some_and(|(workspace, rest)| {
-            (rest.is_empty() || rest == "index.html")
+            (rest.is_empty() || rest == "index.html" || is_standalone_app_entry_path(rest))
                 && (crate::registry::is_valid_id(workspace)
                     || crate::relay::remote_route(workspace).is_some())
         })
@@ -357,9 +374,7 @@ pub fn data_response(
     }
     headers.insert(
         "content-security-policy",
-        HeaderValue::from_static(
-            "sandbox allow-scripts allow-forms allow-downloads allow-modals allow-popups; object-src 'none'",
-        ),
+        HeaderValue::from_static(relay_sandbox_csp(request, route)),
     );
     for policy in remote_csp {
         headers.append(header::CONTENT_SECURITY_POLICY, policy);
@@ -379,6 +394,43 @@ pub fn data_response(
         }
     }
     out
+}
+
+fn relay_sandbox_csp(request: &str, route: &str) -> &'static str {
+    const DATA_SANDBOX_CSP: &str =
+        "sandbox allow-scripts allow-forms allow-downloads allow-modals allow-popups; object-src 'none'";
+    const APP_SANDBOX_CSP: &str =
+        "sandbox allow-scripts allow-forms allow-downloads allow-modals allow-popups allow-popups-to-escape-sandbox; object-src 'none'";
+    if is_app_document_path(request, route) {
+        APP_SANDBOX_CSP
+    } else {
+        DATA_SANDBOX_CSP
+    }
+}
+
+fn is_app_document_path(request: &str, route: &str) -> bool {
+    let path = request.split('?').next().unwrap_or_default();
+    let Some(scoped) = path.strip_prefix(route) else {
+        return false;
+    };
+    let unwrapped = lucidos_frame_capability::split(scoped)
+        .map(|(_, inner)| inner)
+        .unwrap_or(scoped);
+    let Some(rest) = unwrapped.strip_prefix("/app/") else {
+        return false;
+    };
+    if rest.contains("..")
+        || rest.contains('\\')
+        || rest.contains("%2f")
+        || rest.contains("%2F")
+        || rest.contains("%5c")
+        || rest.contains("%5C")
+    {
+        return false;
+    }
+    !rest
+        .split_once('/')
+        .is_some_and(|(_, tail)| tail == "artifacts" || tail.starts_with("artifacts/"))
 }
 
 pub fn worker_request(headers: &HeaderMap) -> bool {
@@ -514,6 +566,37 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["behind"], "remote-gateway");
         assert_eq!(body["theirs"], "3-3");
+
+        let mut older_gateway = contract();
+        older_gateway
+            .capabilities
+            .retain(|c| c != lucidos_gateway_stamp::workspace_client::OWNER_APPROVAL_SIGNING);
+        let mismatch_cap = ContractMismatch {
+            slug: "dev",
+            remote: "cloud",
+            gateway: Some(older_gateway),
+            engine: Some(ClientContract::engine()),
+            binding_changed: false,
+        };
+        let cap_response = mismatch_cap.response(MismatchAudience::Data);
+        let cap_body = axum::body::to_bytes(cap_response.into_body(), 4096)
+            .await
+            .unwrap();
+        let cap_body: serde_json::Value = serde_json::from_slice(&cap_body).unwrap();
+        assert_eq!(cap_body["behind"], "remote-gateway");
+    }
+
+    #[test]
+    fn standalone_app_entry_path_matches_only_app_root() {
+        assert!(is_standalone_app_entry_path("/app/my-app"));
+        assert!(is_standalone_app_entry_path("/app/my-app/"));
+        assert!(is_standalone_app_entry_path("/app/notes_2/"));
+        assert!(is_standalone_app_entry_path("/app/MyApp_1"));
+        assert!(!is_standalone_app_entry_path("/app/my-app/index.html"));
+        assert!(!is_standalone_app_entry_path("/app/my-app/assets/main.js"));
+        assert!(!is_standalone_app_entry_path("/app/../secret/"));
+        assert!(!is_standalone_app_entry_path("/app/"));
+        assert!(!is_standalone_app_entry_path("/api/v1/apps"));
     }
 
     #[test]
@@ -572,6 +655,34 @@ mod tests {
                 refused,
                 "{site} {origin}"
             );
+        }
+    }
+
+    #[test]
+    fn relayed_app_documents_preserve_popup_escape_while_data_and_artifacts_do_not() {
+        let route = "/demo@remote";
+        for path in [
+            "/demo@remote/app/my-app/",
+            "/demo@remote/app/my-app/index.html?params=%7B%7D",
+            "/demo@remote/app/my%20app/page.html",
+            "/demo@remote/~cap/tok/app/my-app/page.html",
+        ] {
+            let csp = relay_sandbox_csp(path, route);
+            assert!(csp.contains("allow-popups-to-escape-sandbox"), "{path}");
+            assert!(!csp.contains("allow-same-origin"), "{path}");
+        }
+        for path in [
+            "/demo@remote/app/my-app/artifacts/note.html",
+            "/demo@remote/app/my-app/artifacts",
+            "/demo@remote/~cap/tok/app/my-app/artifacts/note.html",
+            "/demo@remote/~cap/tok/data/file.html",
+            "/demo@remote/app/my-app/../data/page.html",
+            "/demo@remote/data/file.html",
+            "/demo@remote/api/v1/files/page.html",
+            "/~preview/key/demo/app/my-app/index.html",
+        ] {
+            let csp = relay_sandbox_csp(path, route);
+            assert!(!csp.contains("allow-popups-to-escape-sandbox"), "{path}");
         }
     }
 }

@@ -154,7 +154,12 @@ async fn snapshot_barrier_uses_the_only_worker_and_propagates_drain_errors() {
     let root = tempfile::tempdir().unwrap();
     let inbox = Inbox::new(root.path());
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let worker = tokio::spawn(run_worker(inbox.clone(), bus.clone(), rx));
+    let worker = tokio::spawn(run_worker(
+        inbox.clone(),
+        SentReports::new(root.path()),
+        bus.clone(),
+        rx,
+    ));
     inbox.record(FaultKind::Panic).unwrap();
     let (reply, result) = tokio::sync::oneshot::channel();
     tx.send(reply).await.unwrap();
@@ -169,5 +174,55 @@ async fn snapshot_barrier_uses_the_only_worker_and_propagates_drain_errors() {
     assert_eq!(inbox.pending().unwrap().len(), 1);
     drop(tx);
     worker.await.unwrap();
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn diagnostic_sent_receipt_drains_faults_before_reset_and_replay_does_not_reset_again() {
+    use lucidos_diagnostic_log::{bundle::Source, sent::SentReport};
+    let (pool, db) = setup_test_db().await;
+    let (bus, _) = EventBus::new(pool.clone());
+    let root = tempfile::tempdir().unwrap();
+    let inbox = Inbox::new(root.path());
+    let reports = SentReports::new(root.path());
+    let report = SentReport {
+        id: SentReport::new_id(),
+        destination: "maintainer".into(),
+        report_code: None,
+        size_bytes: 5,
+        sources: vec![Source::Engine],
+        device_id: Some("example-device".into()),
+    };
+    reports.record(&report).unwrap();
+    let bad_id = SentReport::new_id();
+    let receipts = root.path().join(".lucidos/sent-diagnostic-reports");
+    std::fs::write(receipts.join(bad_id.to_string()), "invalid receipt").unwrap();
+    inbox.record(FaultKind::BootFailure).unwrap();
+    drain_diagnostics(&inbox, &reports, &bus).await.unwrap();
+    assert_eq!(count(&bus).await.unwrap(), 0);
+    assert!(reports
+        .pending(|id| panic!("Unexpected quarantine: {id}"))
+        .unwrap()
+        .is_empty());
+    assert!(!receipts.join(bad_id.to_string()).exists());
+    let quarantined = std::fs::read_dir(&receipts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(quarantined.path()).unwrap(),
+        "invalid receipt"
+    );
+    reports.record(&report).unwrap();
+    inbox.record(FaultKind::EngineCrash).unwrap();
+    drain_diagnostics(&inbox, &reports, &bus).await.unwrap();
+    assert_eq!(count(&bus).await.unwrap(), 1);
+    let sent: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_type = 'DiagnosticBundleSent'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sent, 1);
     teardown_test_db(&db).await;
 }

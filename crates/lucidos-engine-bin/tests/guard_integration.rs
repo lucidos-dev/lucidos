@@ -786,3 +786,51 @@ async fn unregistered_guard_facades_fail_closed() {
     pool.close().await;
     teardown_test_db(&db).await;
 }
+
+#[test]
+fn a_copilot_bash_call_maps_to_stored_bash_grants_and_protects_copilot_dir() {
+    let registry = AgentRegistry::new(
+        vec![Arc::new(lucidos_agent_copilot::CopilotDriver::new())],
+        lucidos_engine::runtime::CodingAgent::Copilot.agent_id(),
+    )
+    .unwrap();
+    let input = json!({ "command": "git push origin main" });
+    for (scope, stored) in [
+        (AllowScope::Narrow, "Bash(git:*)"),
+        (AllowScope::Broad, "Bash"),
+    ] {
+        assert_eq!(
+            derive_allow_pattern_with_registry(
+                &registry,
+                "bash",
+                &input,
+                scope,
+                &TrustedHeads::NONE,
+            )
+            .as_deref(),
+            Some(stored)
+        );
+    }
+    assert_eq!(
+        derive_allow_pattern_with_registry(
+            &registry,
+            "bash",
+            &json!({ "command": "echo x > .copilot/config.json" }),
+            AllowScope::Narrow,
+            &TrustedHeads::NONE,
+        ),
+        None,
+        "narrow grant must not cover writes under .copilot/"
+    );
+    assert_eq!(
+        derive_allow_pattern_with_registry(
+            &registry,
+            "edit",
+            &json!({ "file_path": "/repo/src/lib.rs" }),
+            AllowScope::Broad,
+            &TrustedHeads::NONE,
+        ),
+        None,
+        "Copilot file write tools must not allow broad grants"
+    );
+}

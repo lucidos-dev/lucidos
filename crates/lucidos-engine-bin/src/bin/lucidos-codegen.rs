@@ -11,6 +11,7 @@ fn build_codegen_registry() -> AgentRegistry {
         Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
         Arc::new(lucidos_agent_codex::CodexDriver::new()),
         Arc::new(lucidos_agent_pi::PiDriver::new()),
+        Arc::new(lucidos_agent_copilot::CopilotDriver::new()),
     ];
     let default_id = drivers[0].id().clone();
     AgentRegistry::new(drivers, default_id).expect("built-in agent drivers form a valid registry")

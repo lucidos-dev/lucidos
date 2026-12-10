@@ -1,0 +1,33 @@
+<dialog data-diagnostic-dialog aria-label="Send diagnostics">
+  <h2>Send diagnostics</h2>
+  <form data-diagnostic-form>
+    <label>Send to <select name="destination" disabled></select></label>
+    <label>What went wrong? (optional) <textarea name="note" rows="3"></textarea></label>
+    <p data-diagnostic-consent></p>
+    <p data-diagnostic-status role="status"></p>
+    <div class="diagnostic-actions">
+      <button type="button" data-diagnostic-save disabled>Save to file</button>
+      <button type="button" data-diagnostic-close>Cancel</button>
+      <button type="submit" data-diagnostic-send disabled>Send</button>
+      <button type="button" data-diagnostic-copy hidden>Copy code</button>
+    </div>
+  </form>
+</dialog>
+<style>
+[data-diagnostic-dialog] {
+  color: CanvasText;
+  background: Canvas;
+  border: 1px solid GrayText;
+  border-radius: .75rem;
+  width: min(26rem, calc(100% - 2rem));
+  box-sizing: border-box;
+  padding: 1rem;
+  font-size: .8125rem;
+}
+[data-diagnostic-dialog]::backdrop { background: color-mix(in srgb, CanvasText 30%, transparent); }
+[data-diagnostic-dialog] h2 { font-size: 1rem; margin: 0 0 .75rem; }
+[data-diagnostic-dialog] label { display: grid; gap: .25rem; margin-bottom: .75rem; }
+[data-diagnostic-dialog] select, [data-diagnostic-dialog] textarea, [data-diagnostic-dialog] button { font: inherit; }
+[data-diagnostic-dialog] textarea { resize: vertical; }
+[data-diagnostic-dialog] .diagnostic-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .5rem; }
+</style>

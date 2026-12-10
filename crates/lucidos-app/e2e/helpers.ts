@@ -1,4 +1,4 @@
-import { Page, APIResponse, expect, Locator, Request } from '@playwright/test';
+import { Page, Frame, APIResponse, expect, Locator, Request } from '@playwright/test';
 import { HARNESS_DEVICE_ID, ensurePageDeviceRegistered, registerHarnessDevice } from './harnessDevice';
 import { withDeviceStamp } from './harnessStamp';
 import { KEEP_WINDOW_ONCE_KEY } from './fixtures';
@@ -158,6 +158,16 @@ export async function gotoWithRetry(page: Page, url = '/'): Promise<void> {
     }
   }
   throw lastErr;
+}
+
+export const STANDALONE_APP_FRAME = '[data-role="standalone-app-host"] iframe[data-role="app-ui-frame"]';
+
+export async function gotoStandaloneApp(page: Page, url: string): Promise<Frame> {
+  await gotoWithRetry(page, url);
+  const handle = await page.locator(STANDALONE_APP_FRAME).elementHandle({ timeout: 30_000 });
+  const frame = await handle?.contentFrame();
+  if (!frame) throw new Error(`no app frame in the standalone host at ${url}`);
+  return frame;
 }
 
 export async function navigateToApp(page: Page): Promise<void> {

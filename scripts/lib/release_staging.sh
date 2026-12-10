@@ -207,6 +207,8 @@ release_staging_manifest_field() {
 import json, os, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     manifest = json.load(f)
+if not isinstance(manifest, dict):
+    sys.exit("ERROR: manifest.json must be an object")
 field = os.environ["FIELD"]
 if field not in manifest:
     if os.environ.get("OPTIONAL") == "--optional":
@@ -230,17 +232,15 @@ PY
 # composes the "notarization pending" banner from it, and release.sh decides
 # whether the publish leaves the attach inputs in place.
 #
-# Fail-closed in the degenerate direction: a missing manifest reads as NOT
-# notarized, so a corrupt staging errs toward the banner rather than toward a
-# silent unnotarized publish. (Callers run release_staging_verify first anyway,
-# which refuses a missing manifest outright.) The manifest-file test is done in
-# THIS shell so the caller's errexit/ERR trap never sees a non-zero status from
-# inside the command substitution.
+# Keep a missing or unreadable manifest on the pending side. An absent field
+# in an otherwise readable manifest is the legacy, pre-deferred case.
 release_staging_is_notarized() {
     local dir="$1" value
     [ -f "$dir/manifest.json" ] || return 1
-    value="$(release_staging_manifest_field "$dir" notarized --optional 2>/dev/null || true)"
-    [ "$value" != "false" ]
+    # Guard inside the capture so a corrupt or unreadable manifest cannot fire
+    # an inherited `set -E` ERR trap (scripts/release.sh).
+    value="$(release_staging_manifest_field "$dir" notarized --optional 2>/dev/null || printf '__UNREADABLE__')"
+    [[ -z "$value" || "$value" == true ]]
 }
 
 # release_staging_platform_key <dir>: print the recorded latest.json platform key.

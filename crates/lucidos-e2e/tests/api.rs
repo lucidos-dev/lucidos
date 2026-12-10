@@ -367,3 +367,6 @@ mod workspace_snapshots_test;
 
 #[path = "api_support/pi_install_test.rs"]
 mod pi_install_test;
+
+#[path = "api_support/copilot_install_test.rs"]
+mod copilot_install_test;

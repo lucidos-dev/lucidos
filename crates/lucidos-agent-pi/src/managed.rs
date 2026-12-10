@@ -1,110 +1,64 @@
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
-use crate::engine::{
-    event_bus::{BusEvent, EventBus, SystemEvent},
-    managed_binary::{
-        ArtifactFormat, Binary, BinaryLayout, InstallError, InstallEvent, InstallSpec,
-        InstalledBinary, ReleaseArchive,
-    },
-    thread_events::MessageOrigin,
+use crate::engine::managed_binary::{
+    github_archive_platform, ArtifactFormat, Binary, BinaryLayout, GithubChecksumRelease,
+    InstallError, UpstreamSpec, GITHUB_API_HOST, GITHUB_ARCHIVE_PLATFORMS,
 };
-use crate::install_pin as pin;
 use crate::runtime::intelligence_ladder::ModelRoutes;
 
 pub const PROFILES_DIR: &str = lucidos_home::MANAGED_PI_PROFILES_DIR;
 
-pub fn spec() -> &'static InstallSpec {
-    static SPEC: LazyLock<InstallSpec> = LazyLock::new(|| InstallSpec {
-        display_name: "Pi",
-        layout: BinaryLayout {
-            format: ArtifactFormat::PackageTree,
-            archive_root: pin::BINARY_NAME,
-            executable: pin::BINARY_NAME,
-        },
-        version: pin::VERSION,
-        archive: pin::for_target().map(|pin| ReleaseArchive {
-            version: crate::install_pin::VERSION,
-            file_name: pin.file_name,
-            sha256: pin.sha256,
-            size_bytes: pin.size_bytes,
-        }),
-        download_base_url: pin::download_base_url,
-        root_path: lucidos_home::managed_pi_dir_in,
-        fixture_subpath: ".lucidos/e2e-pi-install",
-        remove_subdirectory: Some(PROFILES_DIR),
-        path_pref_key: crate::prefs::CODING_AGENT_PI_PATH.key(),
-        install_first: "Install Pi in Settings → Coding agents before starting a Pi thread",
-    });
-    &SPEC
-}
+pub const BINARY_NAME: &str = "pi";
+pub const PROTOCOL_REVISION: u32 = 1;
+
+static RELEASES: GithubChecksumRelease = GithubChecksumRelease {
+    repo: "earendil-works/pi",
+    archive_prefix: BINARY_NAME,
+    checksum_file: "SHA256SUMS",
+};
+
+pub static UPSTREAM: UpstreamSpec = UpstreamSpec {
+    layout: BinaryLayout {
+        format: ArtifactFormat::PackageTree,
+        archive_root: BINARY_NAME,
+        executable: BINARY_NAME,
+    },
+    root_path: lucidos_home::managed_pi_dir_in,
+    source_host: GITHUB_API_HOST,
+    remove_subdirectory: Some(PROFILES_DIR),
+    fixture_subpath: Some(".lucidos/e2e-pi-install"),
+    platform: github_archive_platform(),
+    supported_platforms: GITHUB_ARCHIVE_PLATFORMS,
+    latest: || Box::pin(RELEASES.host_release(None)),
+    release: |version| Box::pin(RELEASES.host_release(Some(version))),
+    release_artifacts: |version| Box::pin(RELEASES.artifacts(version)),
+};
 
 pub fn root() -> Result<PathBuf, InstallError> {
-    spec().root()
+    UPSTREAM.root()
 }
 
 pub async fn settings_provider_available(root: &Path, routes: &ModelRoutes) -> bool {
-    if let Some(available) = spec().fixture_provider_available(root) {
+    if let Some(available) = UPSTREAM.fixture_provider_available(root) {
         return available;
     }
     provider_available(routes).await
 }
 
-pub async fn install(
-    root: &Path,
-    base: &str,
-    updating: bool,
-    bus: &EventBus,
-    actor: Option<MessageOrigin>,
-) -> Result<InstalledBinary, InstallError> {
-    spec()
-        .install(root, base, updating, |event| {
-            emit(bus, actor.clone(), event)
+pub fn resolve_for_turn(root: &Path, override_path: Option<&str>) -> Result<Binary, InstallError> {
+    UPSTREAM
+        .resolve_binary(
+            root,
+            override_path,
+            std::env::var_os("PATH").as_deref(),
+            "Pi",
+            crate::prefs::CODING_AGENT_PI_PATH.key(),
+        )?
+        .ok_or_else(|| {
+            InstallError::InvalidInstall(
+                "Install Pi in Settings → Coding agents before starting a Pi thread".into(),
+            )
         })
-        .await
-}
-
-pub async fn ensure_pinned_before_turn(
-    root: &Path,
-    override_path: Option<&str>,
-    bus: &EventBus,
-) -> Result<Binary, InstallError> {
-    spec()
-        .ensure_pinned_before_turn(root, override_path, |event| emit(bus, None, event))
-        .await
-}
-
-async fn emit(bus: &EventBus, actor: Option<MessageOrigin>, event: InstallEvent) {
-    bus.emit_or_log(
-        BusEvent::System(pinned_install_event(&event, actor)),
-        "[Pi] managed binary installer",
-    )
-    .await;
-}
-
-pub(crate) fn pinned_install_event(
-    event: &InstallEvent,
-    actor: Option<MessageOrigin>,
-) -> SystemEvent {
-    match event {
-        InstallEvent::Started { updating } => SystemEvent::PiInstallStarted {
-            version: pin::VERSION.into(),
-            updating: *updating,
-            actor,
-        },
-        InstallEvent::Progress(progress) => SystemEvent::PiDownloadProgressed {
-            downloaded_bytes: progress.downloaded_bytes,
-            total_bytes: progress.total_bytes,
-        },
-        InstallEvent::Finished(Ok(version)) => SystemEvent::PiInstalled {
-            version: version.clone(),
-            actor,
-        },
-        InstallEvent::Finished(Err(error)) => SystemEvent::PiInstallFailed {
-            error: error.clone(),
-            actor,
-        },
-    }
 }
 
 /// True when any configured Lucidos provider serves at least one model on Pi's menu
@@ -140,15 +94,6 @@ pub async fn provider_available(routes: &ModelRoutes) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-/// A managed pi older than the pin counts: its next turn fetches the pin.
-pub async fn usable(root: &Path, override_path: Option<&str>, routes: &ModelRoutes) -> bool {
-    spec()
-        .resolve_installed(root, override_path)
-        .is_ok_and(|binary| binary.is_some())
-        && settings_provider_available(root, routes).await
 }
 
 #[cfg(test)]

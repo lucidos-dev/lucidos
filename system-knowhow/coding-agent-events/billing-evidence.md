@@ -8,13 +8,13 @@ One part of `system-knowhow/coding-agent-events`, which lists every part.
 ## Billing evidence
 
 `CodingAgentBillingObserved` records passive metadata, never a turn or usage row.
-Its `coding_agent` is `claude-code`, `codex` or `pi`. The `launch_id` scopes the runtime launch.
+Its `coding_agent` is `claude-code`, `codex`, `copilot` or `pi`. The `launch_id` scopes the runtime launch.
 `attribution` has one of these shapes:
 
 - `{status: "known", provider, source}`
 - `{status: "unresolved", reason, source}`
 
-Sources are `claude-initialize`, `codex-account`, `pi-model-route` and `unavailable`.
+Sources are `claude-initialize`, `codex-account`, `copilot-account`, `pi-model-route` and `unavailable`.
 An unrecognized historical source reads as `unknown`.
 Reasons are `missing-evidence`, `unsupported-backend`, `unknown-auth-method`,
 `unknown-endpoint` and `conflicting-evidence`.
@@ -84,7 +84,7 @@ All fields except `coding_agent` are `#[serde(skip_serializing_if = ...)]`-gated
 | `is_external_repo` | `bool` | `true` for sessions on a repo imported via `RepositoryImported`, not the Lucidos engine repo. Authoritative for the `coding_agent_is_external_repo` column the WaitingBanner reads to swap Apply for Done/Archive. |
 | `requires_restart` | `bool` | `true` iff at least one file in the same filtered list matches `files_require_restart` (Rust source, `Cargo.lock`, certain bundled assets). Informational only: `ChangeProposed.requires_restart` is authoritative for the `requires_restart` on a `proposed` change state. |
 | `cc_session_id` | `Option<String>` | The CC CLI session id at idle. `None` for recovery-emitted idles with no live subprocess (the "no-branch" and "stuck-session" recovery paths). `CodingAgentSettingsChanged` also pins the id at `Init`, so a turn an engine restart interrupts before its first idle stays resumable. `lookup_latest_cc_session_id` reads the newest non-null id across both event types. |
-| `coding_agent` | `CodingAgent` | `"claude-code"`, `"codex"` or `"pi"` (kebab-case wire values). Defaults to `"claude-code"` on legacy DB rows. `#[serde(alias = "agent")]` decodes rows persisted under the older `agent` field name. |
+| `coding_agent` | `CodingAgent` | `"claude-code"`, `"codex"`, `"copilot"` or `"pi"` (kebab-case wire values). Defaults to `"claude-code"` on legacy DB rows. `#[serde(alias = "agent")]` decodes rows persisted under the older `agent` field name. |
 | `reason` | `Option<String>` | **Usually absent.** Recovery stamps `"engine_restart_interrupt"` when a mid-turn-crashed session shows as "interrupted, click to continue" instead of auto-spawning. The frontend reads it to render the continue affordance. A *cache keep-alive* turn stamps `"cache_keep_alive"`: the agent is still waiting, so no event wait, trigger or parent callback treats that idle as the agent finishing, and the idle carries no `worktree_head_sha`. A *ceiling re-entry* turn stamps `"ceiling_reentry"` (ADR 0629): the agent only wrote its handoff, so no event wait or trigger reads that idle either. |
 | `worktree_path` | `Option<String>` | Absolute path of the worktree the agent ran in, set by `run_session.rs` for normal turns. **`None`** on legacy rows, and when the worktree was `worktree remove --force`'d before the idle fired (the "stale session" cleanup path, the no-branch recovery path). |
 | `worktree_head_sha` | `Option<String>` | `git rev-parse HEAD` in the worktree at idle time. The next spawn uses it to detect external user edits between turns. `None` on legacy rows, with no worktree, or when `git rev-parse` fails (e.g. a zero-commit branch). |
@@ -98,10 +98,11 @@ A bounded fallback escalates to the hard stop if CC ignores the interrupt for ~8
 
 ### Side questions are recorded, and hidden from every agent
 
-A *side question* is asked from side-question mode. The question-mark toggle in the composer row, or ⌥↵, turns the mode on, and its round Ask button asks the box. It is answered beside any running turn, from the thread's own context, with no tools. It may carry images. It works in Claude Code, Codex, Pi and Lucidos Agent threads. Each takes one path, text and images alike:
+A *side question* is asked from side-question mode. The question-mark toggle in the composer row, or ⌥↵, turns the mode on, and its round Ask button asks the box. It is answered beside any running turn, from the thread's own context, with no tools. It may carry images. It works in Claude Code, Codex, Copilot, Pi and Lucidos Agent threads. Each takes one path, text and images alike:
 
 - **Claude Code** asks a copy of the session: the session's own command resumed with `--no-session-persistence`, under a settings file whose PreToolUse hook refuses every tool. It keeps the session's tools and appended system prompt, so the prompt cache holds, and it writes nothing to the transcript. Its cost is recorded as `ContextCaptured` with purpose `side_question`. Claude Code's own `side_question` control request is not used, since it carries text only (ADR 0324).
 - **Codex** asks an ephemeral app-server fork of its saved session with a synchronous catch-all PreToolUse denial. Shell, hosted search, image generation, browser, computer, connector, plugin and MCP tool sources are disabled. Before asking, `hooks/list` must verify the exact enabled guard as trusted or managed, without load errors. Approvals are declined and attempts interrupted; declined commands and patches permit retry, while completed or failed tools fail the ask. It never appends to the main session; usage records as `ContextCaptured` with purpose `side_question`, including failures after usage arrives. A CLI without verifiable protection shows update instructions (ADR 0684).
+- **Copilot** forks the saved session directory into a temporary copy and denies every tool call in `preToolUse` and `onPermissionRequest`. The temporary folder is deleted on finish, so nothing reaches the main session. Usage records as `ContextCaptured` with purpose `side_question`.
 - **Pi** asks a copy of its session: pi forks the session file into a profile and a session folder of the copy's own. The copy is offered no tool, and Lucidos refuses any call it makes. Lucidos deletes both folders when the question ends, so nothing reaches the main session. The route records a `ContextCaptured` under `side_question` as each model call finishes, even if the answer later fails. Each capture keeps that call's model, provider, usage and duration. The copy waits for admitted captures to persist before settling and records no aggregate.
 - **Lucidos Agent** makes one model call with a turn's system prompt, tools and history. A tool call is refused, never run. Its cost is recorded as `ContextCaptured` with purpose `side_question`.
 

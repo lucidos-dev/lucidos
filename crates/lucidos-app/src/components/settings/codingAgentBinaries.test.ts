@@ -66,6 +66,12 @@ describe('storedOverride', () => {
 });
 
 describe('AGENT_CATALOG binary partitioning', () => {
+  it('lists all four coding agents in the managed section', () => {
+    expect(MANAGED_BINARY_AGENTS.map((agent) => agent.id)).toEqual(
+      expect.arrayContaining(['claude-code', 'codex', 'pi', 'copilot']),
+    );
+  });
+
   it('partitions every catalog agent into managed or unmanaged by capability', () => {
     const combined = [...UNMANAGED_BINARY_AGENTS, ...MANAGED_BINARY_AGENTS];
     expect(combined.map((a) => a.id).sort()).toEqual(AGENT_CATALOG.map((a) => a.id).sort());

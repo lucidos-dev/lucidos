@@ -1,11 +1,55 @@
 use serde::Serialize;
 
 const PAIRING_CODE_PATH: &str = "/~/api/v1/auth/pairing-code";
+const REGISTER_LOCAL_APPROVAL_KEY_PATH: &str = "/~/api/v1/auth/approval-keys/register-local";
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct MintedCode {
     pub code: String,
     pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct AttestedApprovalKey {
+    pub approval_key_id: String,
+    pub expires_at: i64,
+}
+
+#[tauri::command]
+pub fn attest_approval_key(
+    device_id: String,
+    approval_key_id: String,
+    public_key_spki: String,
+) -> Result<AttestedApprovalKey, String> {
+    let port = crate::desktop::engine_port();
+    let payload = serde_json::json!({
+        "device_id": device_id,
+        "approval_key_id": approval_key_id,
+        "public_key_spki": public_key_spki,
+    })
+    .to_string();
+    let body = crate::desktop::gateway_body(
+        port,
+        "POST",
+        REGISTER_LOCAL_APPROVAL_KEY_PATH,
+        Some(&payload),
+    )
+    .ok_or_else(|| format!("the gateway on port {port} refused approval-key attestation"))?;
+    parse_attested_approval_key(&body)
+        .ok_or_else(|| "the gateway returned no attested approval key".to_string())
+}
+
+fn parse_attested_approval_key(body: &str) -> Option<AttestedApprovalKey> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    let approval_key_id = json.get("approval_key_id")?.as_str()?.trim().to_string();
+    let expires_at = json.get("expires_at")?.as_i64()?;
+    if approval_key_id.is_empty() {
+        return None;
+    }
+    Some(AttestedApprovalKey {
+        approval_key_id,
+        expires_at,
+    })
 }
 
 #[tauri::command]

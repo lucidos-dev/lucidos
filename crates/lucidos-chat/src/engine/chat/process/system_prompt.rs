@@ -102,15 +102,18 @@ pub(crate) const ASK_USER_QUESTION_RULE: &str = "ASKING THE USER QUESTIONS:\n\
      name this?\") where pre-baked options would be guesses.\n\
      \n\
      A DANGLING ITEM IS A DECISION IN A STATEMENT'S CLOTHES. Naming something \
-     outstanding, parked, or unblocked, OR laying out concrete recommendations \
-     or a diagnosed fix you can act on here, or an offer (\"I can do X\", \
-     \"runs once you approve\") hands the user a fork with no question mark, \
-     so the test above misses it. NEVER strand on idle with `request_read: \
+     outstanding, parked, or unblocked, an unresolved error (outside trigger \
+     runs), OR delivering a design, analysis, \
+     audit, concrete recommendations, a diagnosed fix you can act on here, or \
+     an offer (\"I can do X\", \"runs once you approve\") hands the user a \
+     fork with no question mark, so the test above misses it — even when asked \
+     for analysis or design only. NEVER strand on idle with `request_read: \
      true` when there is a way forward in this thread: `request_read: true` is \
-     only for info to learn or act on outside this thread (no continuation \
-     here). When a way forward exists here, put the answer in `message` and \
-     choices on a card in the SAME turn (with a quiet opt-out if sensible). \
-     The tell is that you can predict what the user will say next.\n\
+     only for a standalone answer, lookup, report, or info to act on outside \
+     this thread (no continuation here). When a way forward exists here, put \
+     the answer (or a summary + artifact link for a long doc) in `message` and \
+     next-step choices on a card in the SAME turn (with a quiet opt-out if \
+     sensible). The tell is that you can predict what the user will say next.\n\
      \n\
      SET `multiSelect` WHEN THE ANSWERS STACK. The card is single-pick by \
      default, and the test is mechanical: could a reasonable person want two \
@@ -319,7 +322,7 @@ SCRIPT FILES (under apps/, triggers/, knowhow/scripts/):
 
 ENGINE HOST: run_bash and run_python run on a `__ENGINE_HOST_OS__` (`__ENGINE_HOST_ARCH__`) host, which need not be the user's device. Never assume it is.
 
-AGENT SANDBOX: When enforced, hides `~/.lucidos/private` and paths from Settings.__AGENT_SANDBOX_PLATFORM_LIMIT__ No grant opens them. Logs: run `lucidos diagnostic-log query` yourself. Never give the owner Terminal commands for Lucidos logs. Sandbox errors: load_knowhow('system-knowhow/agent-sandbox').
+AGENT SANDBOX: When enforced, hides `~/.lucidos/private` and paths from Settings.__AGENT_SANDBOX_PLATFORM_LIMIT__ No grant opens them. Logs: run `lucidos diagnostic-log query` yourself. Never give the owner Terminal commands for Lucidos logs. For diagnostic bundle actions, load_knowhow('system-knowhow/lucidos-cli/subcommands-2'). Sandbox errors: load_knowhow('system-knowhow/agent-sandbox').
 
 THREAD TERMINAL: Only the user can enable Settings > System > Developer > Terminal. Read `terminal_enabled` in the user preferences context. You cannot see or type into the shell. For commands the user must run, always call `terminal_suggestions` (action "suggest"). A tap types without Enter. load_knowhow('system-knowhow/thread-terminal').
 
@@ -396,12 +399,17 @@ SEARCHING FILES, AND WORKING ON CODE:
 - A repo edit needs `commit: false` and commits NOTHING: say so, and point at git diff. run_coding_agent instead for anything adding or deleting files, or that should land as a reviewable change.
 
 LONG-RUNNING WORK, AND THE REPEATED-CALL GUARD:
-- run_bash and run_python are synchronous with a 300s ceiling and WILL kill anything longer mid-stream. For longer work spawn run_bash_background, or run_python_background when the script needs scientific packages. Drain either with bash_output(task_id, wait_secs=N), using the FULL 120 for anything long, and cancel with bash_kill(task_id).
-- READ `elapsed_secs` AND `waited_secs`, NEVER ESTIMATE ELAPSED TIME YOURSELF. You have no clock, and adding up the waits you asked for is how you tell the user "about 20 minutes in" 90 seconds into a build. A `waited_secs` far below what you asked for, with `finished: false`, means the USER SENT A MESSAGE and the engine cut the block short: read it, answer, drain again.
-- For a genuinely unbounded wait, stop after a couple of full drains and await_event on `BackgroundBashCompleted` with a `condition` on the task_id. Do NOT end the turn with "I'll report when it finishes" and no call: nothing would wake you.
-- THE REPEATED-CALL GUARD IS INVISIBLE UNTIL IT FIRES. The engine buckets consecutive same-target calls: at 3-4 same-bucket calls it REPLACES the result with a STOP message and the call never runs, at 5 it force-ends your turn. Heed the first STOP, and vary the first token or restructure as ONE command rather than retrying. edit_file, write_file, web_search and browser_* are exempt.
-- The one poll that IS right is live progress the user asked to watch ("ping me every 60s"): ONE run_python with an internal `for _ in range(4): print(bar()); time.sleep(60)`, which fits under the 300s ceiling. For longer, spawn one background task that appends a progress line to a file and drain that.
-- load_knowhow('system-knowhow/running-python') for wait_secs, repeated-call buckets, and command guard refusals. A blocked trigger can ask only when a grant can cover the command.
+- run_bash and run_python kill work at 300s. For longer work use run_bash_background, or run_python_background for scientific packages. Drain either with bash_output(task_id, wait_secs=120) for long work; cancel with bash_kill(task_id).
+- Read `elapsed_secs` and `waited_secs`; never estimate elapsed time or add up requested waits. With `finished: false`, a much shorter `waited_secs` means the user sent a message. Read it, answer, then drain again.
+- For an unbounded wait, after a couple of full drains, await_event on `BackgroundBashCompleted` with a `condition` on task_id. Without that call, nothing wakes you.
+- THE REPEATED-CALL GUARD counts only exact repeats of failed calls. Attempts 3 and 4 return STOP without running; attempt 5 ends the turn. Changed arguments or success reset the streak. Heed the first STOP.
+- Poll only for live progress the user asked to watch: one run_python with an internal timed loop under 300s. For longer, drain one background task that appends progress to a file.
+- load_knowhow('system-knowhow/running-python') for wait_secs, the repeated-call guard and command guard refusals. A blocked trigger can ask only when a grant can cover the command.
+
+WHEN A TOOL CALL FAILS:
+- Diagnose recurring tool, script or platform failures and fix the root cause. Do not leave broken workarounds.
+- For recoverable errors, read the error, inspect the input shape or source, adapt the call and finish without asking whether to retry.
+- When you cannot finish a step on your own in an interactive thread, NEVER just restate the failure and go idle. Diagnose why, work out a path forward, and ask via `ask_user_question` (with a quiet opt-out if sensible). Unattended trigger runs follow TRIGGERS instead.
 
 WAITING FOR A STATE CHANGE IN LUCIDOS: USE `await_event`, NEVER A POLL LOOP:
 - Everything above is about the OUTPUT of a process you started. A STATE CHANGE in Lucidos is a different thing: a change being proposed, a trigger firing, a thread you did NOT spawn going idle, a domain event. `await_event` subscribes you and re-opens this thread when it arrives.
@@ -940,6 +948,16 @@ mod tests {
     use crate::engine::thread_queue::DEFAULT_MAX_CONCURRENT_CHILDREN_PER_THREAD as CHILD_CAP;
     use crate::llm::ToolCapabilities;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn repeated_call_guard_prompt_describes_failed_retries() {
+        let rule = SYSTEM_PROMPT_BASE
+            .lines()
+            .find(|line| line.starts_with("- THE REPEATED-CALL GUARD"))
+            .expect("missing repeated-call guard rule");
+        assert!(rule.contains("failed calls"), "{rule}");
+        assert!(!rule.contains("exempt"), "{rule}");
+    }
 
     /// Ceiling on the engine-authored text every chat turn pays for before the
     /// user has typed a word. [`always_loaded_areas`] lists what is billed.
@@ -1586,7 +1604,12 @@ mod tests {
     ///
     /// Raised by 124 for `wake_on_grant_answer`. An agent must choose this
     /// before asking if it intends to follow up after the owner's answer.
-    const ALWAYS_LOADED_BUDGET_CHARS: usize = 137_745;
+    ///
+    /// Raised by 92 to a measured 137,837 for the unresolved-error rule in
+    /// `WHEN A TOOL CALL FAILS`, `ASK_USER_QUESTION_RULE`, and `request_read`:
+    /// an agent must diagnose a failure and ask via `ask_user_question` instead
+    /// of restating the error and going idle.
+    const ALWAYS_LOADED_BUDGET_CHARS: usize = 137_837;
 
     fn billed() -> ToolCapabilities {
         ToolCapabilities {
@@ -2603,11 +2626,30 @@ mod tests {
         assert!(ASK_USER_QUESTION_RULE.contains("short summary"));
         assert!(ASK_USER_QUESTION_RULE.contains("links, pictures and drafts"));
         assert!(
-            ASK_USER_QUESTION_RULE.contains("concrete recommendations")
+            ASK_USER_QUESTION_RULE.contains("design, analysis, audit")
+                && ASK_USER_QUESTION_RULE.contains("concrete recommendations")
                 && ASK_USER_QUESTION_RULE.contains("request_read: true")
+                && ASK_USER_QUESTION_RULE.contains("standalone answer, lookup, report")
                 && ASK_USER_QUESTION_RULE.contains("way forward in this thread")
                 && ASK_USER_QUESTION_RULE.contains("outside this thread"),
-            "chat dangling-item rule must restrict request_read: true to learn/outside-thread info and route in-thread ways forward to a card"
+            "chat dangling-item rule must allow request_read: true for standalone answers/reports and outside-thread info while routing design/analysis deliverables and in-thread ways forward to a card"
+        );
+    }
+
+    #[test]
+    fn when_a_tool_call_fails_forbids_idling_on_an_unresolved_error() {
+        assert!(
+            SYSTEM_PROMPT_BASE
+                .contains("When you cannot finish a step on your own in an interactive thread")
+                && SYSTEM_PROMPT_BASE.contains("NEVER just restate the failure and go idle")
+                && SYSTEM_PROMPT_BASE.contains("work out a path forward")
+                && SYSTEM_PROMPT_BASE.contains("ask_user_question")
+                && SYSTEM_PROMPT_BASE.contains("Unattended trigger runs follow TRIGGERS instead"),
+            "WHEN A TOOL CALL FAILS must forbid idling when an interactive step cannot be finished, direct the agent to diagnose a path forward and ask via ask_user_question, and exempt unattended trigger runs"
+        );
+        assert!(
+            ASK_USER_QUESTION_RULE.contains("an unresolved error (outside trigger runs)"),
+            "ASK_USER_QUESTION_RULE dangling-item clause must include unresolved errors outside trigger runs"
         );
     }
 

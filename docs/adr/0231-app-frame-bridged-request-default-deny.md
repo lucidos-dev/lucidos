@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-09-20
+- **Amended by**: [0882](0882-app-popouts-use-isolated-workspace-frames.md) routes app popouts through the same bridge.
 
 ## Context
 

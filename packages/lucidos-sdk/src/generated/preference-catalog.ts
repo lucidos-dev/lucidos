@@ -550,7 +550,7 @@ export const PREF_CODING_AGENT_DEFAULT = {
   key: "coding_agent_default",
   scope: "global",
   type: "enum",
-  values: ["claude-code", "codex", "pi"],
+  values: ["claude-code", "codex", "pi", "copilot"],
   fallback: "claude-code",
 } as const;
 
@@ -1121,6 +1121,35 @@ export const PREF_INTELLIGENCE_LADDER_PI = {
   fallback: null,
 } as const;
 
+export const PREF_CODING_AGENT_COPILOT_PATH = {
+  key: "coding_agent_copilot_path",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_MODEL_COPILOT = {
+  key: "model_copilot",
+  scope: "global",
+  type: "coding-agent-model",
+  fallback: "fusion",
+} as const;
+
+export const PREF_REASONING_COPILOT = {
+  key: "reasoning_copilot",
+  scope: "global",
+  type: "enum",
+  values: ["low", "medium", "high", "xhigh", "max"],
+  fallback: "medium",
+} as const;
+
+export const PREF_INTELLIGENCE_LADDER_COPILOT = {
+  key: "intelligence_ladder_copilot",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
 export const PREFERENCE_CATALOG = {
   "webhook_public_url": PREF_WEBHOOK_PUBLIC_URL,
   "language": PREF_LANGUAGE,
@@ -1268,6 +1297,10 @@ export const PREFERENCE_CATALOG = {
   "model_pi": PREF_MODEL_PI,
   "reasoning_pi": PREF_REASONING_PI,
   "intelligence_ladder_pi": PREF_INTELLIGENCE_LADDER_PI,
+  "coding_agent_copilot_path": PREF_CODING_AGENT_COPILOT_PATH,
+  "model_copilot": PREF_MODEL_COPILOT,
+  "reasoning_copilot": PREF_REASONING_COPILOT,
+  "intelligence_ladder_copilot": PREF_INTELLIGENCE_LADDER_COPILOT,
 } as const;
 
 export type PreferenceKey = keyof typeof PREFERENCE_CATALOG;

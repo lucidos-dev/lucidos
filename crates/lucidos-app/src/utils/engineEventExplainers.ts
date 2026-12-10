@@ -21,7 +21,7 @@ import {
 export function describeCancelCause(cause: CancelCause | undefined): string {
   switch (cause) {
     case 'user_stop':
-      return 'You pressed Cancel while the reply was running.';
+      return 'You stopped the reply while it was running.';
     case 'user_action':
       return 'You applied, discarded or archived this thread while the agent was still working, so Lucidos stopped the agent first.';
     case 'superseded_by_followup':

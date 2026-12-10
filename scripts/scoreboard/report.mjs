@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { APP_RESULT, BUILD_RESULT, SAMPLE_COUNT } from './lab.mjs';
 import { perfSamplesSection } from './perf-samples.mjs';
+import { ACTIVATION_PROOF } from './frontend-refresh.mjs';
 import { buildScoreboard, crateGraph, SCOREBOARD_EVIDENCE, suiteTimings, summarize } from './unit-costs.mjs';
 
 export const PAGE_SIZE = 10_000;
@@ -311,6 +312,28 @@ function formatReadyToLandBreakdown({ coverage, parts, longest }) {
   ];
 }
 
+function formatFrontendRefreshBreakdown({ paths, activation, unknown }) {
+  const timing = (summary, unit) => summary.n ? cell(summary, unit) : 'none on record';
+  const out = ['Frontend refresh breakdown (minutes)'];
+  for (const [name, path] of Object.entries(paths)) {
+    out.push(`${name}: ${timing(path.apply_to_live)}; proof events ${path.proof_events}; largest shared group ${path.largest_shared_group}; unknown: ${counts(path.unknown)}`);
+  }
+  out.push(`Without rollout proof: ${counts(unknown)}`);
+  const n = paths[ACTIVATION_PROOF].apply_to_live.n;
+  if (!n) return out;
+
+  const labels = {
+    apply_to_covering_build: 'Apply to covering build',
+    covering_to_activated_build: 'Covering build to activated build',
+    after_activated_build: 'After activated build',
+  };
+  out.push(`Activation build coverage: ${activation.with_covering_build}/${n} with a covering build; ${activation.with_activated_build}/${n} with an activated build`);
+  out.push(`Engine change pending at Apply: ${activation.engine_change_pending_at_apply}/${activation.pending_status_known} with known status`);
+  out.push(table(['Activation interval', 'minutes'], Object.entries(labels).map(([key, label]) => [label, timing(activation.intervals[key])])));
+  out.push(`Successful builds between completions per change: ${timing(activation.successful_builds_between, count)}`);
+  return out;
+}
+
 export function formatText(r) {
   const out = [];
   const section = (title) => out.push('', `== ${title}`);
@@ -352,6 +375,7 @@ export function formatText(r) {
   out.push(`minutes per round: ${cell(u.round_seconds, fromSeconds)} (rounds with no start on record: ${u.round_seconds.without_start})`);
   out.push(`engine build after Apply, minutes: ${Object.entries(u.engine_builds).map(([o, s]) => `${o} ${cell(s)}`).join('; ') || 'none on record'}`);
   out.push(`frontend refresh after Apply, minutes: ${cell(u.frontend_refresh)}`);
+  out.push('', ...formatFrontendRefreshBreakdown(u.frontend_refresh_breakdown), '');
   const slots = Object.entries(u.build_slot).filter(([, s]) => s.wait_ms.n > 0);
   const unrecorded = Object.values(u.build_slot).reduce((n, s) => n + s.unrecorded, 0);
   out.push(`build slot by label, minutes (releases with no wait or hold on record: ${unrecorded}):`);

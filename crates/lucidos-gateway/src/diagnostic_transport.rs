@@ -96,6 +96,125 @@ fn verified_relay(
         .map(AttestedDiagnosticDelivery)
 }
 
+pub(crate) fn delivery(
+    origin: &str,
+    id: &str,
+    bytes: &[u8],
+) -> Result<DiagnosticDelivery, ApiError> {
+    use sha2::{Digest, Sha256};
+    DiagnosticDelivery::new(origin, id, &format!("{:x}", Sha256::digest(bytes)))
+        .ok_or_else(|| ApiError::internal("Invalid diagnostic delivery identity").unchanged())
+}
+
+pub(crate) async fn send_local(
+    state: &GatewayState,
+    target: &str,
+    claim: DiagnosticDelivery,
+    bytes: Vec<u8>,
+) -> Result<(), ApiError> {
+    use crate::engine_hop::{self, Credential};
+    use axum::body::Body;
+    let address = state
+        .engine_address(target)
+        .ok_or_else(|| unavailable("The receiving workspace is not running").unchanged())?;
+    let key = state.stamp_key(target).ok_or_else(|| {
+        unavailable("The receiving workspace cannot verify diagnostic deliveries").unchanged()
+    })?;
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/diagnostic-bundles");
+    for (name, value) in AttestedDiagnosticDelivery(claim).forwarded_headers(target, Some(&key)) {
+        request = request.header(name, value);
+    }
+    let request = request
+        .body(Body::from(bytes))
+        .map_err(|_| ApiError::internal("Invalid diagnostic delivery request").unchanged())?;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        engine_hop::send(&address, request, Credential::None),
+    )
+    .await
+    .map_err(|_| unavailable("The receiving workspace did not answer"))?
+    .map_err(|_| unavailable("The receiving workspace is unreachable"))?;
+    accepted(response.status(), response.headers())
+}
+
+pub(crate) async fn send_paired(
+    state: &GatewayState,
+    remote: &crate::remote_gateways::RemoteGateway,
+    target: &str,
+    claim: DiagnosticDelivery,
+    bytes: Vec<u8>,
+) -> Result<(), ApiError> {
+    use crate::gateway_protocol::GATEWAY_API_PREFIX;
+    use lucidos_gateway_stamp::{is_plain_target, WORKSPACE_CALLS_PATH};
+    if !is_plain_target(target) {
+        return Err(ApiError::bad_request("Invalid paired workspace identifier").unchanged());
+    }
+    if !state.remote_gateways().contains_pairing(remote) {
+        return Err(unavailable("The receiving pairing changed").unchanged());
+    }
+    let path = format!("{GATEWAY_API_PREFIX}{WORKSPACE_CALLS_PATH}/{target}/diagnostic-bundles");
+    let mut request = state
+        .peer_connection()
+        .request(remote, reqwest::Method::POST, &path)
+        .map_err(|_| unavailable("The paired gateway is unavailable").unchanged())?;
+    for (name, value) in relay_headers(
+        &claim,
+        target,
+        &remote.credential,
+        chrono::Utc::now().timestamp(),
+    ) {
+        request = request.header(name, value);
+    }
+    let response = request
+        .timeout(std::time::Duration::from_secs(30))
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|_| unavailable("The paired gateway did not answer"))?;
+    accepted(response.status(), response.headers())
+}
+
+fn relay_headers(
+    claim: &DiagnosticDelivery,
+    target: &str,
+    credential: &str,
+    now: i64,
+) -> Vec<(&'static str, String)> {
+    let mut headers = claim.headers();
+    let mac = crate::relay::sign(credential, &relayed_text(claim, target, now));
+    headers.push((HEADER_SIGNATURE, format!("{now}.{mac}")));
+    headers
+}
+
+fn unavailable(message: &str) -> ApiError {
+    ApiError::bad_gateway(message)
+}
+
+fn accepted(status: StatusCode, headers: &HeaderMap) -> Result<(), ApiError> {
+    if status.is_success() {
+        return Ok(());
+    }
+    if status == StatusCode::SERVICE_UNAVAILABLE
+        && headers
+            .get(crate::server::WORKSPACE_STATE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            == Some(crate::server::WORKSPACE_STOPPED)
+    {
+        return Err(unavailable("The receiving workspace is not running").unchanged());
+    }
+    let error = unavailable(&format!(
+        "The receiving workspace refused diagnostics (HTTP {})",
+        status.as_u16()
+    ));
+    Err(if status.is_client_error() {
+        error.unchanged()
+    } else {
+        error
+    })
+}
+
 pub(crate) async fn receive(
     State(state): State<GatewayState>,
     Extension(gateway): Extension<AuthenticatedGateway>,
@@ -117,17 +236,22 @@ pub(crate) async fn receive(
         return ApiError::unauthorized("The diagnostic delivery signature does not verify")
             .into_response();
     };
-    let Some(id) = state.workspace_call_target(&target) else {
+    // INVARIANT: A report names a registered workspace ID, never a directory alias.
+    if !state
+        .registered_workspaces()
+        .iter()
+        .any(|ws| ws.id == target)
+    {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    let Ok(uri) = format!("/{id}/api/v1/diagnostic-bundles").parse() else {
+    }
+    let Ok(uri) = format!("/{target}/api/v1/diagnostic-bundles").parse() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     *req.uri_mut() = uri;
     req.extensions_mut()
         .remove::<crate::auth::AuthenticatedDevice>();
     req.extensions_mut().insert(delivery);
-    crate::server::serve_workspace(&state, &id, &format!("/{id}/"), req).await
+    crate::server::serve_workspace(&state, &target, &format!("/{target}/"), req).await
 }
 
 #[cfg(test)]
@@ -136,14 +260,9 @@ mod tests {
     fn headers() -> HeaderMap {
         let delivery = DiagnosticDelivery::new("source", "once", &"a".repeat(64)).unwrap();
         let mut headers = HeaderMap::new();
-        for (name, value) in delivery.headers() {
+        for (name, value) in relay_headers(&delivery, "target", "credential", 1000) {
             headers.insert(name, value.parse().unwrap());
         }
-        let signature = crate::relay::sign("credential", &relayed_text(&delivery, "target", 1000));
-        headers.insert(
-            HEADER_SIGNATURE,
-            format!("1000.{signature}").parse().unwrap(),
-        );
         headers
     }
 
@@ -202,5 +321,50 @@ mod tests {
                 verdict: delivery.0.body_digest(),
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn accepted_marks_stopped_paired_and_client_refusals_unchanged() {
+        let mut stopped = HeaderMap::new();
+        stopped.insert(
+            crate::server::WORKSPACE_STATE_HEADER,
+            crate::server::WORKSPACE_STOPPED.parse().unwrap(),
+        );
+        let unchanged = |response: Response| async move {
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            body.get("changed").and_then(serde_json::Value::as_bool)
+        };
+        assert_eq!(
+            unchanged(
+                accepted(StatusCode::SERVICE_UNAVAILABLE, &stopped)
+                    .unwrap_err()
+                    .into_response()
+            )
+            .await,
+            Some(false)
+        );
+        assert_eq!(
+            unchanged(
+                accepted(StatusCode::BAD_REQUEST, &HeaderMap::new())
+                    .unwrap_err()
+                    .into_response()
+            )
+            .await,
+            Some(false)
+        );
+        assert_eq!(
+            unchanged(
+                accepted(StatusCode::SERVICE_UNAVAILABLE, &HeaderMap::new())
+                    .unwrap_err()
+                    .into_response()
+            )
+            .await,
+            None
+        );
     }
 }

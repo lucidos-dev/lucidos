@@ -30,6 +30,7 @@ interface PermissionEvent {
 }
 
 interface PermissionBodyProps {
+  threadId?: string;
   event: PermissionEvent;
   resolved?: { allowed: boolean; reason?: string; persist_scope?: AllowScope; standing_deny?: string };
   terminated?: boolean;
@@ -560,12 +561,15 @@ export function withheldNote(offer: GrantOffer): string | null {
     : null;
 }
 
-export function PermissionBody({ event, resolved, terminated }: PermissionBodyProps) {
+export function PermissionBody({ threadId, event, resolved, terminated }: PermissionBodyProps) {
   const { effective, mark, decide } = usePermissionDecide(
     event.request_id,
     resolved,
     terminated,
-    resolveCodingAgentPermission,
+    (id, allowed, persist, alwaysDeny) =>
+      threadId !== undefined
+        ? resolveCodingAgentPermission(id, allowed, persist, alwaysDeny, threadId)
+        : resolveCodingAgentPermission(id, allowed, persist, alwaysDeny),
     toolText(event.tool_name),
   );
 
@@ -622,6 +626,7 @@ interface CommandPermissionEvent {
 }
 
 interface CommandPermissionBodyProps {
+  threadId?: string;
   event: CommandPermissionEvent;
   resolved?: { allowed: boolean; reason?: string; persist_scope?: AllowScope; standing_deny?: string };
   terminated?: boolean;
@@ -629,12 +634,15 @@ interface CommandPermissionBodyProps {
 
 const BASH_TOOLS: ReadonlySet<string> = new Set(['run_bash', 'run_bash_background']);
 
-export function CommandPermissionBody({ event, resolved, terminated }: CommandPermissionBodyProps) {
+export function CommandPermissionBody({ threadId, event, resolved, terminated }: CommandPermissionBodyProps) {
   const { effective, mark, decide } = usePermissionDecide(
     event.request_id,
     resolved,
     terminated,
-    resolveCommandPermission,
+    (id, allowed, persist, alwaysDeny) =>
+      threadId !== undefined
+        ? resolveCommandPermission(id, allowed, persist, alwaysDeny, threadId)
+        : resolveCommandPermission(id, allowed, persist, alwaysDeny),
     BASH_TOOLS.has(event.tool_name) ? 'Any shell command' : 'Any Python',
   );
 
@@ -700,6 +708,7 @@ interface McpPermissionEvent {
 }
 
 interface McpPermissionBodyProps {
+  threadId?: string;
   event: McpPermissionEvent;
   resolved?: { allowed: boolean; reason?: string; persist_scope?: AllowScope };
   terminated?: boolean;
@@ -718,12 +727,15 @@ const mcpBroadWords = (serverName: string) => (): BroadWords => ({
   aria: `Always allow any tool on ${serverName}`,
 });
 
-export function McpPermissionBody({ event, resolved, terminated }: McpPermissionBodyProps) {
+export function McpPermissionBody({ threadId, event, resolved, terminated }: McpPermissionBodyProps) {
   const { effective, mark, decide } = usePermissionDecide(
     event.request_id,
     resolved,
     terminated,
-    resolveMcpPermission,
+    (id, allowed, persist) =>
+      threadId !== undefined
+        ? resolveMcpPermission(id, allowed, persist, threadId)
+        : resolveMcpPermission(id, allowed, persist),
     `Any tool on ${event.server_name}`,
   );
 

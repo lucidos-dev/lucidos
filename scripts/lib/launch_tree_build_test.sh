@@ -108,7 +108,6 @@ run_build() { # <checkout>
     (
         set -e
         cd "$checkout"
-        prune_stale_debug_objects() { :; }
         sign_engine_binary() { :; }
         publish_after_preflight() {
             echo "$1 ${3:-}" >> "$PUBLISHED"

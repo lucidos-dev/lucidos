@@ -45,7 +45,7 @@ lucidos.sse.onOpen(callback: () => void): () => void
 - **It is a method of its own, not an `on()` type,** so no event can fire it, whatever its name.
 - **It returns an unsubscribe function.** A callback unsubscribed before its first call never runs.
 
-It works the same in an app frame, a widget, and an app in its own tab. The host relays each open of its own stream to the frame.
+It works the same in an embedded app, a widget, and an app popout. The host relays each open of its own stream to the frame.
 
 ```js
 lucidos.sse.onOpen(render);
@@ -60,7 +60,7 @@ The full pattern, with the file events, the resume listeners and your own writes
 
 `connect()` is idempotent, and one connection fans out to every `on()` listener in your app.
 
-The connection is also shared **across documents**. An app frame has an opaque origin and can open neither an `EventSource` nor a `SharedWorker` port. So the host relays every frame off the connection it already holds. A document that is not a frame (the Lucidos shell, or an app in its own tab) attaches to the `SharedWorker` holder directly. Opening more apps opens no more connections.
+The connection is also shared **across documents**. An app frame has an opaque origin and can open neither an `EventSource` nor a `SharedWorker` port. So the host relays every frame off the connection it already holds. The shell attaches to the `SharedWorker` holder directly, including the shell in an app popout. Opening more app frames opens no more connections.
 
 There is nothing to configure. For an app author:
 

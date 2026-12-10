@@ -24,6 +24,7 @@ export interface ShownRungInput {
   defaultPair: { model: string; effort: string | null } | null;
   agentName: string;
   modelLabel: (model: string) => string;
+  effortLabel?: (model: string, effort: string) => string;
 }
 
 export const UNSET_EFFORT_LABEL = 'default';
@@ -35,9 +36,10 @@ export function shownRung(input: ShownRungInput): ShownRung | null {
   if (!pair) return { name: input.agentName, effort: null, position: null, intelligence: null };
   const at = input.rungs.findIndex((r) => isRung(input.options, r, pair.model, pair.effort));
   const offersTiers = (input.options.find((o) => o.value === pair.model)?.reasoning_efforts ?? []).length > 0;
+  const formatEffort = input.effortLabel ?? ((_model: string, effort: string) => effort);
   return {
     name: at === -1 ? input.modelLabel(pair.model) : input.rungs[at].label,
-    effort: pair.effort ?? (offersTiers ? UNSET_EFFORT_LABEL : null),
+    effort: pair.effort ? formatEffort(pair.model, pair.effort) : (offersTiers ? UNSET_EFFORT_LABEL : null),
     position: at === -1 ? null : { at: at + 1, of: input.rungs.length },
     intelligence: at === -1 ? null : rungIntelligence(input.rungs[at]),
   };

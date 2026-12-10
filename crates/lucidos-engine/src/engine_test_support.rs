@@ -147,6 +147,74 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
     fn pi_efforts() -> &'static [&'static str] {
         &["low", "medium", "high", "xhigh"]
     }
+    fn copilot_menu() -> &'static MenuOptionsFile {
+        static FILE: OnceLock<MenuOptionsFile> = OnceLock::new();
+        FILE.get_or_init(|| {
+            let rows: Vec<CcMenuOption> = serde_json::from_str(include_str!(
+                "../../lucidos-agent-copilot/src/copilot_menu_options.json"
+            ))
+            .expect("copilot_menu_options.json");
+            let models: Vec<CcMenuOption> = rows
+                .into_iter()
+                .map(|mut row| {
+                    if row.reasoning_efforts.is_none() {
+                        row.reasoning_efforts = Some(
+                            crate::llm::supported_efforts(
+                                crate::llm::ProviderKind::GitHubCopilot,
+                                &row.value,
+                            )
+                            .iter()
+                            .filter(|tier| CODING_AGENT_EFFORTS.contains(tier))
+                            .map(|tier| tier.to_string())
+                            .collect(),
+                        );
+                    }
+                    row
+                })
+                .collect();
+            let reasoning_efforts = crate::llm::EFFORT_LADDER
+                .iter()
+                .copied()
+                .filter(|tier| CODING_AGENT_EFFORTS.contains(tier))
+                .filter(|tier| {
+                    models.iter().any(|row| {
+                        row.reasoning_efforts
+                            .as_deref()
+                            .is_some_and(|efforts| efforts.iter().any(|e| e == tier))
+                    })
+                })
+                .map(|tier| {
+                    let supported_models: Vec<String> = models
+                        .iter()
+                        .filter(|row| {
+                            row.reasoning_efforts
+                                .as_deref()
+                                .is_some_and(|efforts| efforts.iter().any(|e| e == tier))
+                        })
+                        .map(|row| row.value.clone())
+                        .collect();
+                    CcMenuOption {
+                        value: tier.to_string(),
+                        label: tier.to_string(),
+                        description: String::new(),
+                        supported_models: Some(supported_models),
+                        resolved_model: None,
+                        context_window: None,
+                        reasoning_efforts: None,
+                        default_effort: None,
+                        offered: true,
+                    }
+                })
+                .collect();
+            MenuOptionsFile {
+                models,
+                reasoning_efforts,
+            }
+        })
+    }
+    fn copilot_efforts() -> &'static [&'static str] {
+        CODING_AGENT_EFFORTS
+    }
 
     fn validate_cc_model(value: &str) -> Result<(), String> {
         validate_model_id_against("claude-code", value, cc_offered_models())
@@ -156,6 +224,9 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
     }
     fn validate_pi_model(value: &str) -> Result<(), String> {
         validate_model_id_against("pi", value, pi_menu().models.as_slice())
+    }
+    fn validate_copilot_model(value: &str) -> Result<(), String> {
+        validate_model_id_against("copilot", value, copilot_menu().models.as_slice())
     }
 
     static CC_PATH: PrefSpec = PrefSpec {
@@ -307,6 +378,49 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
         description: "test",
         side_effect: PrefSideEffect::None,
     };
+    static COPILOT_PATH: PrefSpec = PrefSpec {
+        key: "coding_agent_copilot_path",
+        label: "Copilot binary path",
+        access: PrefAccess::Agent,
+        scope: PrefScope::Global,
+        value: PrefValue::Text,
+        default: PrefDefault::Unset("managed copilot"),
+        description: "test",
+        side_effect: PrefSideEffect::None,
+    };
+    static COPILOT_MODEL: PrefSpec = PrefSpec {
+        key: "model_copilot",
+        label: "Copilot default model",
+        access: PrefAccess::Human { hint: "test" },
+        scope: PrefScope::Global,
+        value: PrefValue::AgentModel {
+            validate: validate_copilot_model,
+            allowed_hint: "a model id Copilot offers",
+        },
+        default: PrefDefault::Value("fusion"),
+        description: "test",
+        side_effect: PrefSideEffect::None,
+    };
+    static COPILOT_EFFORT: PrefSpec = PrefSpec {
+        key: "reasoning_copilot",
+        label: "Copilot default effort",
+        access: PrefAccess::Human { hint: "test" },
+        scope: PrefScope::Global,
+        value: PrefValue::DynamicEnum(copilot_efforts),
+        default: PrefDefault::Value("medium"),
+        description: "test",
+        side_effect: PrefSideEffect::None,
+    };
+    static COPILOT_LADDER: PrefSpec = PrefSpec {
+        key: "intelligence_ladder_copilot",
+        label: "Copilot intelligence ladder",
+        access: PrefAccess::Human { hint: "test" },
+        scope: PrefScope::Global,
+        value: PrefValue::IntelligenceLadder(copilot_efforts),
+        default: PrefDefault::Unset("test"),
+        description: "test",
+        side_effect: PrefSideEffect::None,
+    };
 
     struct TestDriver {
         agent: CodingAgent,
@@ -325,6 +439,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
                 CodingAgent::ClaudeCode => cc_menu(),
                 CodingAgent::Codex => codex_menu(),
                 CodingAgent::Pi => pi_menu(),
+                CodingAgent::Copilot => copilot_menu(),
             }
         }
     }
@@ -347,6 +462,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
                 CodingAgent::ClaudeCode => "claude",
                 CodingAgent::Codex => "codex",
                 CodingAgent::Pi => "pi",
+                CodingAgent::Copilot => "copilot",
             }
         }
         fn capabilities(&self) -> crate::runtime::AgentCapabilities {
@@ -427,7 +543,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
                     )
                 }
                 (CodingAgent::Codex, AgentSignInTarget::ModelLogin) => None,
-                (CodingAgent::Pi, _) => None,
+                (CodingAgent::Pi | CodingAgent::Copilot, _) => None,
             }
         }
         fn model_options(&self) -> Arc<[CcMenuOption]> {
@@ -473,6 +589,38 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
                 {
                     return Err(format!("Pi does not offer model '{model}'"));
                 }
+            }
+            if self.agent == CodingAgent::Copilot {
+                let Some(raw) = effort.map(str::trim).filter(|e| !e.is_empty()) else {
+                    return Ok(None);
+                };
+                let model_trimmed = model.map(str::trim).unwrap_or("");
+                let normalized = if raw.eq_ignore_ascii_case("standard")
+                    && (model_trimmed.is_empty() || model_trimmed == "fusion")
+                {
+                    "medium"
+                } else {
+                    raw
+                };
+                if model_trimmed.is_empty() && copilot_efforts().contains(&normalized) {
+                    return Ok(Some(normalized.to_string()));
+                }
+                if !model_trimmed.is_empty()
+                    && crate::llm::coding_agent_models::offered_row(
+                        self.menu().models.as_slice(),
+                        model_trimmed,
+                    )
+                    .is_none()
+                {
+                    return Err(format!("Copilot does not offer model '{model_trimmed}'"));
+                }
+                return validate_effort_against(
+                    self.id.as_str(),
+                    Some(model_trimmed),
+                    Some(normalized),
+                    &self.model_options(),
+                    self.menu().reasoning_efforts.as_slice(),
+                );
             }
             validate_effort_against(
                 self.id.as_str(),
@@ -524,10 +672,12 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
             match self.agent {
                 CodingAgent::ClaudeCode => None,
                 CodingAgent::Codex => Some(scan_repo_commands_and_skills(repo_root)),
-                CodingAgent::Pi => Some(crate::engine::types::CcCommandsInfo {
-                    builtin_commands: scan_repo_commands(repo_root),
-                    skill_commands: Vec::new(),
-                }),
+                CodingAgent::Pi | CodingAgent::Copilot => {
+                    Some(crate::engine::types::CcCommandsInfo {
+                        builtin_commands: scan_repo_commands(repo_root),
+                        skill_commands: Vec::new(),
+                    })
+                }
             }
         }
         fn effort_vocabulary(&self) -> &'static [&'static str] {
@@ -535,6 +685,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
                 CodingAgent::ClaudeCode => cc_efforts(),
                 CodingAgent::Codex => codex_efforts(),
                 CodingAgent::Pi => pi_efforts(),
+                CodingAgent::Copilot => copilot_efforts(),
             }
         }
         fn shipped_ladder_pairs(&self) -> &'static [SurfacePair] {
@@ -646,6 +797,21 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
             model_key: "model_pi",
             effort_key: "reasoning_pi",
             ladder_key: "intelligence_ladder_pi",
+        }),
+        Arc::new(TestDriver {
+            agent: CodingAgent::Copilot,
+            id: CodingAgent::Copilot.agent_id(),
+            specs: vec![
+                &COPILOT_PATH,
+                &COPILOT_MODEL,
+                &COPILOT_EFFORT,
+                &COPILOT_LADDER,
+            ],
+            binary_key: "coding_agent_copilot_path",
+            permission_mode_key: None,
+            model_key: "model_copilot",
+            effort_key: "reasoning_copilot",
+            ladder_key: "intelligence_ladder_copilot",
         }),
     ]
 }

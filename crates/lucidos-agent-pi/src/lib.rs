@@ -6,12 +6,10 @@ use runtime::{agent_runtime, lucidos_cli, spawn_env};
 
 mod billing;
 mod driver;
-mod install_pin;
 mod managed;
 pub mod models;
 mod pi;
 mod pi_gate;
-mod pi_install;
 mod pi_model_route;
 mod pi_parse;
 mod pi_profile;

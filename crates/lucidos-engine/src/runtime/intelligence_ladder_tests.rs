@@ -17,6 +17,10 @@ fn pi_id() -> AgentId {
     AgentId::new("pi").unwrap()
 }
 
+fn copilot_id() -> AgentId {
+    AgentId::new("copilot").unwrap()
+}
+
 fn cc_surface() -> LadderSurface {
     LadderSurface::CodingAgent(cc_id())
 }
@@ -29,12 +33,17 @@ fn pi_surface() -> LadderSurface {
     LadderSurface::CodingAgent(pi_id())
 }
 
-fn all_surfaces() -> [LadderSurface; 4] {
+fn copilot_surface() -> LadderSurface {
+    LadderSurface::CodingAgent(copilot_id())
+}
+
+fn all_surfaces() -> [LadderSurface; 5] {
     [
         LadderSurface::Chat,
         cc_surface(),
         codex_surface(),
         pi_surface(),
+        copilot_surface(),
     ]
 }
 
@@ -185,7 +194,7 @@ pub(crate) fn served(
         surface,
         &offer,
         override_value,
-        Some(default.clone()),
+        Some(default.clone().into()),
         Some(default),
         Some(share_of(share)),
     )
@@ -263,7 +272,7 @@ fn every_shipped_coding_pair_is_an_offered_menu_pair_under_a_dated_source() {
     }
 }
 
-fn surfaces() -> [(String, &'static [SurfacePair]); 4] {
+fn surfaces() -> [(String, &'static [SurfacePair]); 5] {
     all_surfaces().map(|surface| (surface.as_wire().to_string(), surface.shipped_pairs()))
 }
 
@@ -366,6 +375,7 @@ fn the_rung_estimates_ship_integer_bands_only() {
         "claude_code",
         "codex",
         "pi",
+        "copilot",
         "model",
         "effort",
         "general_band",
@@ -1843,7 +1853,7 @@ fn codex_can_count_from_the_claude_code_reference() {
             agent_id: codex,
         },
         None,
-        Some(IntelligenceRung::new("gpt-6.1-sol", "medium")),
+        Some(IntelligenceRung::new("gpt-6.1-sol", "medium").into()),
         Some(reference.clone()),
         Some(share_of(0.0)),
     );
@@ -2195,7 +2205,7 @@ fn customised_ladders_keep_the_offered_default_on() {
             surface.clone(),
             &offer,
             Some(&value),
-            Some(default.clone()),
+            Some(default.clone().into()),
             None,
             None,
         );
@@ -2209,12 +2219,19 @@ fn customised_ladders_keep_the_offered_default_on() {
         surface.clone(),
         &OfferAll::for_surface(&surface),
         Some(&value),
-        Some(unknown.clone()),
+        Some(unknown.clone().into()),
         None,
         None,
     );
     assert_eq!(appended.pairs(), vec![low.clone(), unknown.clone()]);
-    let unavailable = assemble(surface, &offer, Some(&value), Some(unknown), None, None);
+    let unavailable = assemble(
+        surface,
+        &offer,
+        Some(&value),
+        Some(unknown.into()),
+        None,
+        None,
+    );
     assert_eq!(unavailable.pairs(), vec![low]);
 }
 
@@ -2410,7 +2427,7 @@ fn pi_ladder_cost_uses_the_shipped_price_table() {
         surface.clone(),
         &offer,
         None,
-        Some(reference.clone()),
+        Some(reference.clone().into()),
         Some(reference.clone()),
         None,
     );
@@ -2431,4 +2448,173 @@ fn pi_ladder_cost_uses_the_shipped_price_table() {
             Some(&expected)
         );
     }
+}
+
+#[tokio::test]
+async fn the_copilot_ladder_exposes_fusion_default_and_shipped_single_models() {
+    let (pool, db) = crate::test_support::setup_test_db().await;
+    let registry = test_coding_agent_registry();
+    let copilot = copilot_id();
+    let menu = registry.model_options(&copilot);
+    assert!(menu.iter().any(|row| row.value == "fusion"));
+
+    let surface = copilot_surface();
+    let pairs = surface.shipped_pairs();
+    assert!(!pairs.is_empty());
+    for pair in pairs {
+        assert!(menu.iter().any(|row| row.value == pair.model));
+        assert!(
+            crate::llm::supported_efforts(ProviderKind::GitHubCopilot, &pair.model)
+                .contains(&pair.effort.as_str()),
+            "Copilot shipped pair {}={} not in GitHubCopilot supported_efforts",
+            pair.model,
+            pair.effort
+        );
+    }
+
+    let default = default_implementer_with_registry(&pool, &registry, &copilot)
+        .await
+        .unwrap();
+    assert_eq!(default.model, "fusion");
+    assert_eq!(default.effort.as_deref(), Some("medium"));
+
+    let ladder = load_with_registry(
+        &pool,
+        &registry,
+        &seeded_routes(&pool).await,
+        surface.clone(),
+    )
+    .await;
+    assert_eq!(
+        ladder.default_intelligence_rung,
+        Some(IntelligenceRung::new("fusion", "medium"))
+    );
+    assert_eq!(
+        ladder.reference,
+        Some(IntelligenceRung::new("claude-opus-5-5", "medium")),
+        "unbanded Fusion default falls back reference to the banded legacy default"
+    );
+    let mut expected: Vec<IntelligenceRung> = pairs
+        .iter()
+        .filter(|pair| pair.on)
+        .map(|pair| IntelligenceRung::new(&pair.model, &pair.effort))
+        .collect();
+    for effort in ["medium", "high", "max"] {
+        let pair = IntelligenceRung::new("fusion", effort);
+        assert_eq!(ladder.check_pick(&pair), Ok(()));
+        expected.push(pair);
+    }
+    assert_eq!(ladder.pairs(), expected);
+
+    crate::test_support::teardown_test_db(&db).await;
+}
+
+#[test]
+fn copilot_ladder_respects_fusion_entitlements_and_overrides() {
+    struct WithoutFusionMax<'a>(CodingAgentOffer<'a>);
+
+    impl SurfaceOffer for WithoutFusionMax<'_> {
+        fn offers(&self, model: &str, effort: &str) -> bool {
+            (model, effort) != ("fusion", "max") && self.0.offers(model, effort)
+        }
+
+        fn label(&self, model: &str) -> String {
+            self.0.label(model)
+        }
+
+        fn is_free(&self, model: &str) -> bool {
+            self.0.is_free(model)
+        }
+
+        fn effort_vocabulary(&self) -> &'static [&'static str] {
+            self.0.effort_vocabulary()
+        }
+    }
+
+    let registry = test_coding_agent_registry();
+    let offer = CodingAgentOffer {
+        registry: &registry,
+        agent_id: copilot_id(),
+    };
+    let default = IntelligenceRung::new("fusion", "medium");
+    let limited = assemble(
+        copilot_surface(),
+        &WithoutFusionMax(offer),
+        None,
+        Some(DefaultImplementer {
+            model: "fusion".into(),
+            effort: None,
+        }),
+        None,
+        None,
+    );
+    assert_eq!(
+        limited.check_pick(&IntelligenceRung::new("fusion", "high")),
+        Ok(())
+    );
+    assert!(!limited
+        .intelligence_rungs
+        .iter()
+        .any(|pair| { pair.model == "fusion" && pair.effort == "max" }));
+
+    let overridden = assemble(
+        copilot_surface(),
+        &CodingAgentOffer {
+            registry: &registry,
+            agent_id: copilot_id(),
+        },
+        Some("gpt-6.2-sol=medium"),
+        Some(default.clone().into()),
+        None,
+        None,
+    );
+    assert_eq!(
+        overridden.pairs(),
+        vec![IntelligenceRung::new("gpt-6.2-sol", "medium"), default]
+    );
+    for effort in ["high", "max"] {
+        assert!(!served_intelligence_rung(&overridden, "fusion", effort).on);
+    }
+}
+
+#[test]
+fn banded_default_model_does_not_enable_unshipped_efforts() {
+    let surface = codex_surface();
+    let ladder = assemble(
+        surface.clone(),
+        &OfferAll::for_surface(&surface),
+        None,
+        Some(IntelligenceRung::new("gpt-6-sol", "max").into()),
+        None,
+        None,
+    );
+    assert!(ladder
+        .check_pick(&IntelligenceRung::new("gpt-6-sol", "medium"))
+        .is_err());
+}
+
+#[test]
+fn disabled_fusion_tiers_keep_their_position_relative_to_max() {
+    let registry = test_coding_agent_registry();
+    let ladder = assemble(
+        copilot_surface(),
+        &CodingAgentOffer {
+            registry: &registry,
+            agent_id: copilot_id(),
+        },
+        Some("fusion=max"),
+        Some(IntelligenceRung::new("fusion", "max").into()),
+        None,
+        None,
+    );
+    let tiers: Vec<_> = ladder
+        .intelligence_rungs
+        .iter()
+        .filter(|pair| pair.model == "fusion")
+        .map(|pair| (pair.effort.as_str(), pair.on))
+        .collect();
+    assert_eq!(
+        tiers,
+        vec![("medium", false), ("high", false), ("max", true)]
+    );
 }

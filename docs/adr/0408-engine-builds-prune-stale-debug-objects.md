@@ -1,6 +1,6 @@
 # 0408: Engine builds prune stale debug-object generations from target deps; unpacked split-debuginfo stays
 
-- **Status**: Accepted
+- **Status**: Accepted. [ADR 0884](0884-bound-build-and-release-retention.md) moves the debug sweep to the daily build wrapper and extends its coverage.
 - **Date**: 2026-10-10
 
 ## Context

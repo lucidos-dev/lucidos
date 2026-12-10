@@ -63,3 +63,4 @@ Scope is **every `.md` file the registry reads** (per `system-knowhow/intent-reg
 Run `lucidos diagnostic-log query` yourself when debugging an intent.
 See [Agent Sandbox](../agent-sandbox.md) for the access rules.
 A maintainer bundle omits legacy log text; its absence does not establish an audit finding.
+Check intents that promise a diagnostic export against `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`.

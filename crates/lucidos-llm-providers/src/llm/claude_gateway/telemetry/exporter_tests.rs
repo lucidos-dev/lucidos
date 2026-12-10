@@ -110,6 +110,7 @@ impl Fixture {
             cache_creation_30m_tokens: None,
             cache_creation_12h_tokens: None,
             cache_creation_requested_ttl: None,
+            reported_cost_micro_usd: None,
         });
         let mut event =
             auxiliary_capture(ContextPurpose::Title, "claude-opus-5-5", 40, usage, false);
@@ -540,6 +541,7 @@ async fn a_capture_that_commits_late_is_still_sent() {
             cache_creation_30m_tokens: None,
             cache_creation_12h_tokens: None,
             cache_creation_requested_ttl: None,
+            reported_cost_micro_usd: None,
         }),
         false,
     );

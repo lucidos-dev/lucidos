@@ -30,7 +30,7 @@ lucidos successor start --narrative .lucidos/handoff.md \
 
 | Flag | Omitted |
 |---|---|
-| `--coding-agent <claude-code\|codex\|pi>` | this thread's backend |
+| `--coding-agent <claude-code\|codex\|copilot\|pi>` | this thread's backend |
 | `--coding-agent-model <id>` | this thread's model on the same backend, else the backend's default implementer. Naming this thread's model without a `[1m]` suffix keeps its exact id, `[1m]` included, so the session reads the same prompt cache |
 | `--reasoning-effort <low\|medium\|high\|xhigh\|max>` | this thread's effort on the same backend while the new model accepts it, else the backend's default implementer |
 

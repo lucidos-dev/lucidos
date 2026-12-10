@@ -2082,7 +2082,12 @@ mod run_resume {
     async fn a_lane_run_starts_the_pending_handoff_fresh_on_either_backend() {
         let (pool, db_name) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
-        for coding_agent in [CodingAgent::ClaudeCode, CodingAgent::Codex] {
+        for coding_agent in [
+            CodingAgent::ClaudeCode,
+            CodingAgent::Codex,
+            CodingAgent::Pi,
+            CodingAgent::Copilot,
+        ] {
             let thread_id = Uuid::new_v4();
             seed_session_started(&bus, thread_id, "old-session", "lane/batch").await;
             emit(&bus, thread_id, handed_off(coding_agent)).await;
@@ -2143,6 +2148,91 @@ mod run_resume {
         assert_eq!(resume.session_id.as_deref(), Some("old-session"));
         assert!(!resume.records_continuity(RunKind::Resolution));
         assert!(pending_handoff(&pool, thread_id).await.unwrap().is_some());
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_copilot_session_preserves_its_deterministic_session_id_across_restart_recovery() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        let deterministic_id = format!("lucidos-copilot-{thread_id}");
+        emit(
+            &bus,
+            thread_id,
+            ThreadEvent::MessageReceived {
+                provider: None,
+                voice_session_id: None,
+                wake_mode: None,
+                text: "fix the bug".into(),
+                user_image_hashes: vec![],
+                device_id: None,
+                image_description: None,
+                parent_thread_id: None,
+                spawning_event_id: None,
+                mode: ActorMode::Human,
+                model: Some("fusion".into()),
+                reasoning_effort: Some("high".into()),
+                origin: None,
+            },
+        )
+        .await;
+        emit(
+            &bus,
+            thread_id,
+            ThreadEvent::SessionStarted {
+                sandbox: None,
+                coding_agent: CodingAgent::Copilot,
+                session_id: deterministic_id.clone(),
+                branch: "copilot/fix".into(),
+                repo_id: None,
+                coding_agent_kind: Default::default(),
+                coding_agent_folder: String::new(),
+                app_id: None,
+                integrated: false,
+                review: None,
+                auto_compact_window: None,
+                auto_compact_arm: None,
+                continuity: None,
+            },
+        )
+        .await;
+
+        emit(
+            &bus,
+            thread_id,
+            ThreadEvent::CodingAgentIdled {
+                has_changes: false,
+                is_external_repo: false,
+                requires_restart: false,
+                cc_session_id: Some(deterministic_id.clone()),
+                coding_agent: CodingAgent::Copilot,
+                reason: None,
+                worktree_path: None,
+                worktree_head_sha: None,
+                bg_bash_pending: false,
+                turn_end: None,
+            },
+        )
+        .await;
+
+        let resume = resolve_run_resume(
+            bus.pool(),
+            bus.changes_projection(),
+            thread_id,
+            RunKind::Ordinary,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resume.pending_handoff, None);
+        assert_eq!(
+            resume.session_id.as_deref(),
+            Some(deterministic_id.as_str())
+        );
+        assert_eq!(resume.branch.as_deref(), Some("copilot/fix"));
         pool.close().await;
         teardown_test_db(&db_name).await;
     }

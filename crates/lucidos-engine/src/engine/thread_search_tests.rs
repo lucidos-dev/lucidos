@@ -2,8 +2,8 @@ use chrono::{Duration, Utc};
 use std::cmp::Ordering;
 
 use super::{
-    combined_score, dampen_text_score, rank_order, recency_boost, text_hit_score, RankKey,
-    TitleMatch, TEXT_MATCH_DAMPEN_THRESHOLD,
+    combined_score, dampen_text_score, rank_order, recency_boost, text_hit_score, title_boost,
+    title_tier, RankKey, TitleMatch, TEXT_MATCH_DAMPEN_THRESHOLD,
 };
 
 #[test]
@@ -97,9 +97,9 @@ fn a_title_hit_in_a_long_thread_is_not_dampened() {
 fn key(title: TitleMatch, text_hit: bool, score: f64, age_days: i64) -> RankKey {
     let last_activity = Utc::now() - Duration::days(age_days);
     RankKey {
-        title,
+        title: title_tier(title),
         text_hit,
-        score: recency_boost(score, Some(last_activity)),
+        score: recency_boost(title_boost(score, title), Some(last_activity)),
         last_activity,
     }
 }
@@ -131,6 +131,27 @@ fn an_old_exact_title_outranks_a_fresh_content_hit() {
     assert_eq!(rank_order(&exact, &phrase), Ordering::Less);
     assert_eq!(rank_order(&exact, &content), Ordering::Less);
     assert_eq!(rank_order(&phrase, &content), Ordering::Less);
+}
+
+#[test]
+fn a_fresh_word_start_title_outranks_a_stale_exact_title() {
+    let fresh_word_start = key(TitleMatch::WordStart, true, 1.0, 0);
+    let stale_exact = key(TitleMatch::Exact, true, 1.0, 30);
+    assert_eq!(rank_order(&fresh_word_start, &stale_exact), Ordering::Less);
+}
+
+#[test]
+fn a_fresh_exact_title_outranks_a_fresh_word_start_title() {
+    let exact = key(TitleMatch::Exact, true, 1.0, 0);
+    let word_start = key(TitleMatch::WordStart, true, 1.0, 0);
+    assert_eq!(rank_order(&exact, &word_start), Ordering::Less);
+}
+
+#[test]
+fn a_word_start_title_outranks_a_fresh_mid_word_phrase_hit() {
+    let old_word_start = key(TitleMatch::WordStart, true, 1.0, 21);
+    let fresh_mid_word = key(TitleMatch::Phrase, true, 1.0, 0);
+    assert_eq!(rank_order(&old_word_start, &fresh_mid_word), Ordering::Less);
 }
 
 #[test]

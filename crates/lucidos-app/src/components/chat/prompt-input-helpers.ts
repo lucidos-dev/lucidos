@@ -150,16 +150,10 @@ export function isCancelSettling(now: number = Date.now()): boolean {
   return until !== 0 && now < until;
 }
 
-export type PromptEscapeAction = 'leave-side-question' | 'cancel' | 'blur' | 'ignore';
+export type PromptEscapeAction = 'leave-side-question' | 'blur';
 
-export function computePromptEscapeAction(
-  hasCancelTarget: boolean,
-  settling: boolean,
-  sideQuestionMode: boolean,
-): PromptEscapeAction {
-  if (sideQuestionMode) return 'leave-side-question';
-  if (!hasCancelTarget) return 'blur';
-  return settling ? 'ignore' : 'cancel';
+export function computePromptEscapeAction(sideQuestionMode: boolean): PromptEscapeAction {
+  return sideQuestionMode ? 'leave-side-question' : 'blur';
 }
 
 export function composeHasContent(

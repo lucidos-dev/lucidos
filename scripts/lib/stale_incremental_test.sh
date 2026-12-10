@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests prune_stale_incremental (scripts/lib/stale_incremental.sh).
+# Tests the daily incremental prune and sibling build dirs.
 #
 # Hermetic: every file it creates or deletes lives in a mktemp directory,
 # `lsof` and `cargo` are shell functions, and no real process is signalled.
@@ -14,8 +14,8 @@ FAIL=0
 pass() { echo "  ok:   $*"; PASS=$((PASS + 1)); }
 fail() { echo "  FAIL: $*"; FAIL=$((FAIL + 1)); }
 
-# shellcheck source=stale_incremental.sh
-source "$SCRIPT_DIR/stale_incremental.sh"
+# shellcheck source=stale_dep_groups.sh
+source "$SCRIPT_DIR/stale_dep_groups.sh"
 
 SCRATCH="$(mktemp -d)"
 trap 'chmod -R u+rwx "$SCRATCH" 2>/dev/null; rm -rf "$SCRATCH"' EXIT
@@ -191,11 +191,7 @@ echo "test: the entry point deletes the moved dirs and a day-old leftover"
 make_target "$T"
 make_aged "$OLD_TRASH/api-3cccccccccccc.1" $((2 * DAY))
 make_aged "$OLD_TRASH" $((2 * DAY))
-# shellcheck disable=SC2329 # called by prune_stale_incremental
-cargo() { printf '{"packages":[],"target_directory":"%s","version":1}\n' "$T"; }
-OUT="$(prune_stale_incremental "$SCRATCH/checkout")"
-wait
-unset -f cargo
+OUT="$(prune_stale_incremental_at "$T")"
 # The prune ran in a subshell, so its background delete is not ours to wait on.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     [ -n "$(trash_dirs)" ] || break
@@ -211,11 +207,8 @@ fi
 echo "test: another run's fresh trash dir is left to that run, even inside the throttle window"
 make_aged "$OLD_TRASH/api-4dddddddddddd.1" 60
 make_aged "$OLD_TRASH" 60
-# shellcheck disable=SC2329 # called by prune_stale_incremental
-cargo() { printf '{"target_directory":"%s"}\n' "$T"; }
-prune_stale_incremental "$SCRATCH/checkout" > /dev/null
+prune_stale_incremental_at "$T" > /dev/null
 wait
-unset -f cargo
 if present "$OLD_TRASH/api-4dddddddddddd.1"; then
     pass "a running delete's tree untouched"
 else
@@ -241,6 +234,32 @@ if [ "$FROM_BUILD_DIR" = "/fast/disk/build" ] && [ "$FROM_CARGO" = "/somewhere/e
 else
     fail "build dir: $FROM_BUILD_DIR; cargo: $FROM_CARGO; fallback: $FALLBACK; override: $OVERRIDE"
 fi
+
+echo "test: a launch build prunes its own build dir and the checkout target"
+CHECKOUT="$SCRATCH/checkout"
+DEFAULT="$CHECKOUT/target"
+make_target "$T"
+make_target "$DEFAULT"
+for build in "$T" "$DEFAULT"; do
+    mkdir -p "$build/debug/.fingerprint/api-2222222222222222"
+    printf '{"rustc":999,"features":"[]","target":1,"profile":1,"path":1,"compile_kind":0,"rustflags":[]}\n' \
+        > "$build/debug/.fingerprint/api-2222222222222222/lib-api.json"
+    touch -t 202001020304 "$build/debug/deps/libapi-1111111111111111.rlib"
+    touch "$build/debug/deps/libapi-2222222222222222.rlib"
+done
+# shellcheck disable=SC2329 # called by stale_incremental_build_dir
+cargo() { printf '{"build_directory":"%s"}\n' "$T"; }
+OUT="$(prune_stale_cargo_builds "$CHECKOUT")"
+unset -f cargo
+for build in "$T" "$DEFAULT"; do
+    if ! present "$build/debug/incremental/api-28e9f3ts2tj7p" &&
+        ! present "$build/debug/deps/libapi-1111111111111111.rlib" &&
+        present "$build/debug/deps/libapi-2222222222222222.rlib"; then
+        pass "pruned incremental and deps in $build"
+    else
+        fail "did not prune $build: $OUT"
+    fi
+done
 
 echo "test: a missing target dir is not an error for a set -e caller"
 OUT="$(set -e; prune_stale_incremental_build_dir "$SCRATCH/absent"; echo "carried on")"

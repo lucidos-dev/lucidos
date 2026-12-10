@@ -26,6 +26,11 @@ pub(crate) fn scan_api_routes() -> Vec<RouteHit> {
     if threads_api.is_dir() {
         found.extend(scan_routes_in(&threads_api));
     }
+    let diagnostics_api =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lucidos-api-diagnostics/src/api");
+    if diagnostics_api.is_dir() {
+        found.extend(scan_routes_in(&diagnostics_api));
+    }
     found
 }
 

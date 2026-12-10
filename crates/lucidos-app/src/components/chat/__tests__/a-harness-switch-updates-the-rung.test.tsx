@@ -100,6 +100,38 @@ const responses: Record<CodingAgent, CodingAgentCommandsResponse> = {
       { model: 'gemini-4-neon', effort: 'high', label: 'Gemini 4 Neon', estimated: true, intelligence: { multiple: 1.05, label: '1.05×' } },
     ],
   } as unknown as CodingAgentCommandsResponse,
+  copilot: {
+    control_commands: [{
+      subtype: 'set_model',
+      label: 'Model',
+      params: [{
+        key: 'model',
+        options: [
+          { value: 'default', label: 'Default (recommended)', description: '' },
+          { value: 'fusion', label: 'Copilot Fusion', description: '', reasoning_efforts: ['medium', 'high', 'max'] },
+        ],
+      }],
+    }, {
+      subtype: 'set_reasoning_effort',
+      label: 'Reasoning effort',
+      params: [{ key: 'effort', options: [
+        { value: 'medium', label: 'medium', description: '' },
+        { value: 'high', label: 'high', description: '' },
+        { value: 'max', label: 'max', description: '' },
+      ] }],
+    }],
+    builtin_commands: [],
+    skill_commands: [],
+    current_model: null,
+    current_reasoning_effort: null,
+    has_active_session: false,
+    default_implementer: { model: 'fusion', effort: 'medium' },
+    ladder_rungs: [
+      { model: 'fusion', effort: 'medium', label: 'Copilot Fusion', estimated: true, intelligence: { multiple: 1, label: '1.0×' } },
+      { model: 'fusion', effort: 'high', label: 'Copilot Fusion', estimated: true, intelligence: { multiple: 1.1, label: '1.1×' } },
+      { model: 'fusion', effort: 'max', label: 'Copilot Fusion', estimated: true, intelligence: { multiple: 1.2, label: '1.2×' } },
+    ],
+  } as unknown as CodingAgentCommandsResponse,
 };
 
 const { fetchMock } = vi.hoisted(() => ({

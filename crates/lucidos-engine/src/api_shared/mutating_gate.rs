@@ -44,6 +44,8 @@ pub const EXEMPT_ROUTES: &[&str] = &[
     "/devices/register",
     "/devices/hand-over",
     "/diagnostic-bundles",
+    "/diagnostic-bundles/sent",
+    "/engine/diagnostic-snapshot",
     "/webhooks/:id/deliver",
     "/proxy/:name",
     "/proxy/:name/",

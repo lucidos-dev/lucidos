@@ -44,11 +44,13 @@ real-embedder-tests = ["lucidos-api/real-embedder-tests", "lucidos-memory/real-e
 [dependencies]
 lucidos-agent-claude-code = { path = "../lucidos-agent-claude-code" }
 lucidos-agent-codex = { path = "../lucidos-agent-codex" }
+lucidos-agent-copilot = { path = "../lucidos-agent-copilot" }
 lucidos-agent-loop = { path = "../lucidos-agent-loop" }
 lucidos-agent-pi = { path = "../lucidos-agent-pi" }
 lucidos-agent-session = { path = "../lucidos-agent-session" }
 lucidos-agent-verdicts = { path = "../lucidos-agent-verdicts" }
 lucidos-api = { path = "../lucidos-api" }
+lucidos-api-diagnostics = { path = "../lucidos-api-diagnostics" }
 lucidos-api-proxy = { path = "../lucidos-api-proxy" }
 lucidos-api-threads = { path = "../lucidos-api-threads" }
 lucidos-chat = { path = "../lucidos-chat" }

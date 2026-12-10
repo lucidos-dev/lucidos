@@ -18,7 +18,7 @@ The engine runs the PresenceCheck when `max(sse_connections, candidate_count) > 
 
 **A connection owes exactly one pong, and that is a client-side contract.** The count is connections, not documents, so everything sharing a connection answers once. The *shared SSE holder* does that by merging its documents' answers (§ Multi-tab above). Two consequences show up in traces:
 
-- An app frame has **no presence voice**. The shell around it relays its frames off the shell's own connection, and the frame never answers. An app in its own tab attaches to the holder and never answers either. So a workspace with only app tabs open, and no shell anywhere, pongs nothing and takes the OS push.
+- An app frame has **no presence voice**. The shell around it relays its frames off the shell's own connection, and the frame never answers. An app popout has its own shell, which answers under the same rules as other shell tabs.
 - A connection whose documents all decline to answer produces no pong. The engine waits out `DEADLINE_MS` and pushes, which is correct: there was no shell to show a toast.
 
 **Why the SSE gate, not heartbeat freshness alone.** iOS suspends the 30s heartbeat timer while a PWA is foregrounded, and never fires `visibilitychange`. So an active page's `device_presence` row ages past 120s while its EventSource stays open and would pong `shown`. A heartbeat-only gate skipped the PresenceCheck and pushed on top of the active page. The SSE count doesn't depend on the heartbeat, so the active page always gets to pong.

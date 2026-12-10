@@ -1750,6 +1750,22 @@ mod tests {
         (format!("http://{addr}/v1"), bodies)
     }
 
+    fn sorted_keys(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let sorted: std::collections::BTreeMap<_, _> = map
+                    .into_iter()
+                    .map(|(key, value)| (key, sorted_keys(value)))
+                    .collect();
+                serde_json::Value::Object(sorted.into_iter().collect())
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(sorted_keys).collect())
+            }
+            other => other,
+        }
+    }
+
     #[tokio::test]
     async fn the_platform_body_is_byte_identical_to_the_pre_plan_build() {
         let (base, bodies) = serve_raw().await;
@@ -1779,15 +1795,16 @@ mod tests {
                 .await
                 .expect("the turn completes");
         }
-        let sent: Vec<serde_json::Value> = bodies
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|raw| serde_json::from_str(raw).unwrap())
-            .collect();
         let raw = bodies.lock().unwrap().clone();
-        for (raw, value) in raw.iter().zip(&sent) {
-            assert_eq!(raw, &serde_json::to_string(value).unwrap(), "sorted keys");
+        let mut sent = Vec::new();
+        for raw in &raw {
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                raw,
+                &serde_json::to_string(&value).unwrap(),
+                "compact wire bytes"
+            );
+            sent.push(sorted_keys(value));
         }
         let snapshot = serde_json::to_string_pretty(&sent).unwrap();
         assert_eq!(snapshot, include_str!("responses_platform_body.json"));

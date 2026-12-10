@@ -1,7 +1,7 @@
 import type { Frame } from '@playwright/test';
 import { test, expect, type Page } from './fixtures';
 import { appPath, createIframeAppFixture } from './db-helpers';
-import { assertHealthy, ensureMobileView, gotoWithRetry } from './helpers';
+import { assertHealthy, ensureMobileView, gotoStandaloneApp, gotoWithRetry } from './helpers';
 
 const APP_ID = 'e2e-no-horizontal-scroll';
 const WIDTHS = [320, 375, 390, 430];
@@ -70,18 +70,18 @@ test.describe('An app page never scrolls sideways', () => {
   for (const width of WIDTHS) {
     test(`at ${width}px the page fits and only the chip row scrolls`, async ({ page }) => {
       await page.setViewportSize({ width, height: 800 });
-      await gotoWithRetry(page, appPath(APP_ID));
-      await expect(page.locator('#ready')).toBeAttached();
+      const app = await gotoStandaloneApp(page, appPath(APP_ID));
+      await expect(app.locator('#ready')).toBeAttached();
 
-      const m = await measure(page);
+      const m = await measure(app);
       expect(m.scrollWidth, 'the page is no wider than the viewport').toBeLessThanOrEqual(m.clientWidth);
       expect(m.scrollX, 'code cannot scroll the page sideways').toBeLessThanOrEqual(m.scrollbarWidth);
       expect(m.chipsScrollWidth).toBeGreaterThan(m.chipsClientWidth);
       expect(m.chipsScrollLeft, 'the chip row still scrolls inside itself').toBeGreaterThan(0);
       expect(m.bodyOverflowY, 'body is no scroll container').toBe('visible');
 
-      await page.evaluate(() => window.scrollTo(0, 400));
-      expect(await page.evaluate(() => window.scrollY), 'the page still scrolls down').toBeGreaterThan(0);
+      await app.evaluate(() => window.scrollTo(0, 400));
+      expect(await app.evaluate(() => window.scrollY), 'the page still scrolls down').toBeGreaterThan(0);
     });
   }
 

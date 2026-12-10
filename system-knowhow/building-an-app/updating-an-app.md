@@ -48,9 +48,7 @@ While the app coding-agent thread is open, the user can preview the in-flight ap
   - There is no `lucidos.chat` namespace, so `lucidos.chat.send` doesn't exist. Open a chat with the typed `lucidos.ui.startThread({ prompt })`, preferred over the low-level `lucidos.ui.navigate('new-chat', …)`.
   - `lucidos.data.read()` returns a **string**: `JSON.parse` it on read and `JSON.stringify` on write.
 - **Hand-rolling the proxy URL with raw `fetch`.** Both shapes in *External APIs* above are wrong. Use `lucidos.proxy(name).fetch(path, init)` and configure the backend in `data/config/apis.json`.
-- **Calling the engine with your own `fetch`.** Inside the host shell CORS refuses it, as *Use the SDK for everything stateful* explains. Use an SDK method. A standalone app tab does reach the engine, and there the two obvious URLs both 404:
-  - `new URL('api/v1/events/query', document.baseURI)` resolves under the app's own directory, since an app page has no `<base href>`.
-  - `fetch('/api/v1/events/query')` hands the gateway `api` as a workspace name.
+- **Calling the engine with your own `fetch`.** Use an SDK method, as *Use the SDK for everything stateful* explains. Both embedded and popped-out apps run in an opaque frame. Direct workspace requests fail there even if the URL is correct.
 
   Markup is the exception. The engine rewrites `src` / `href` attributes it serves, so `<script src="/api/v1/sdk.js">` works in `index.html`. Nothing rewrites a string JS builds at runtime: **the same path is correct in markup and broken in JS.** Either way it fails *silently*, landing in a `catch` that goes on rendering stale data. See `system-knowhow/js-sdk/lucidos-apiurl.md` § `lucidos.apiUrl`.
 - **Hardcoding credentials in iframe code.** The credential belongs in the engine's credential store, referenced by name from `apis.json`. The SDK never sees the secret.

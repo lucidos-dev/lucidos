@@ -46,12 +46,16 @@ import { DrawerChunk, drawerOpen } from './components/layout/drawerState';
 import { releaseNoticeModalOpen } from './store/releaseNotices';
 import { memoryChoiceOpen } from './store/memoryChoice';
 import { engineBuildLogOpen } from './store/engineBuildLog';
+import { diagnosticDialog } from './store/diagnostics';
 import { viewportIsMobile } from './utils/viewport';
 import { CameraCaptureSlot } from './components/chat/PromptInput';
 import { DashboardRail } from './components/dashboard/DashboardRail';
 import { widgetFitRequests } from './store/widgetFit';
+import { approvalOobPrompt } from './store/approvalKey';
+import { ApprovalOobModal } from './components/shared/ApprovalOobModal';
 
 export { startShell } from './shellStartup';
+export { StandaloneAppHost } from './components/apps/StandaloneAppHost';
 
 const FileSearchModal = lazyComponent(() => import('./components/files/FileSearchModal').then(m => m.FileSearchModal));
 const ImagePopup = lazyComponent(() => import('./components/shared/ImagePopup').then(m => m.ImagePopup));
@@ -66,6 +70,7 @@ const SearchEverywhere = lazyComponent(() => import('./components/search/SearchE
 const FilePreviewModal = lazyComponent(() => import('./components/files/FilePreviewModal').then(m => m.loadFilePreviewModal()));
 const ReleaseNoticeModal = lazyComponent(() => import('./components/shared/ReleaseNoticeModal').then(m => m.ReleaseNoticeModal));
 const MemoryChoice = lazyComponent(() => import('./components/settings/MemoryChoice').then(m => m.MemoryChoice));
+const DiagnosticDialog = lazyComponent(() => import('./components/shared/DiagnosticDialog').then(m => m.DiagnosticDialog));
 const WidgetFitCheck = lazyComponent(() => import('./components/widgets/WidgetFitCheck').then(m => m.WidgetFitCheck));
 const ConfirmAndPromptDialogs = lazyComponent(() => import('./components/shared/ConfirmAndPromptDialogs').then(m => m.ConfirmAndPromptDialogs));
 prefetchWhenIdle(ConfirmAndPromptDialogs);
@@ -83,7 +88,9 @@ function DrawerSlot()            { return drawerOpen.value           ? <DrawerCh
 function FilePreviewModalSlot()  { return filePreviewModal.value     ? <FilePreviewModal />  : null; }
 function ReleaseNoticeSlot()     { return releaseNoticeModalOpen()   ? <ReleaseNoticeModal /> : null; }
 function MemoryChoiceSlot()      { return memoryChoiceOpen()         ? <MemoryChoice />      : null; }
+function DiagnosticDialogSlot()  { return diagnosticDialog.value     ? <DiagnosticDialog />  : null; }
 function WidgetFitCheckSlot()    { return widgetFitRequests.value.length > 0 ? <WidgetFitCheck /> : null; }
+function ApprovalOobModalSlot()  { return approvalOobPrompt.value    ? <ApprovalOobModal />  : null; }
 
 const fileSearchEverOpen = signal(false);
 const searchEverywhereEverOpen = signal(false);
@@ -140,6 +147,7 @@ export function App() {
         <ImagePopupSlot />
         <MessageRoutePanelSlot />
         <ConfirmAndPromptSlot />
+        <DiagnosticDialogSlot />
         <ProgressDialog />
         <StepDetailModalSlot />
         <EngineBuildLogSlot />
@@ -151,6 +159,7 @@ export function App() {
         <ReleaseNoticeSlot />
         <MemoryChoiceSlot />
         <SearchEverywhereSlot />
+        <ApprovalOobModalSlot />
         <CameraCaptureSlot />
       </OverlayLayer>
       <DropZone />

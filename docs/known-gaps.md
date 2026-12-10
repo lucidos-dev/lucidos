@@ -466,23 +466,17 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Why:** Hooks are a Claude Code mechanism. For Pi, the gate runs the plan gate, the guard on a `kill` in a shell command and the permission core.
 - **Status:** Open by design. The review-time check scripts cover what a write-time hook would have caught.
 
-### Old managed pi releases stay on disk until Pi is removed
-- **Where:** `crates/lucidos-engine/src/engine/pi_install/mod.rs` (`install`, `remove`)
-- **Gap:** Each pin move unpacks one more tree under `~/.lucidos/pi/releases/` and repoints `current`. Nothing deletes an earlier tree until the owner removes Pi in Settings.
-- **Why:** A pi process keeps running from the tree it started in, so an update deletes none.
-- **Status:** Open. Remove Pi in Settings → Coding Agents and install it again to reclaim the space.
+### Old managed coding-agent releases stay on disk until the agent is removed
+- **Where:** `crates/lucidos-engine/src/engine/managed_binary/mod.rs` (`install_resolved`, `remove`)
+- **Gap:** An update publishes a new versioned tree and repoints `current`. Older trees stay on disk until the owner removes the managed agent in Settings.
+- **Why:** A running process can still use the tree it started from.
+- **Status:** Open. Remove and reinstall the managed agent in Settings → Coding agents to reclaim the space.
 
-### Stop does not interrupt a pi update that a turn started
-- **Where:** `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`ensure_pinned_before_turn`), `crates/lucidos-runtime/src/runtime/pi.rs` (`PiRuntime::spawn`), `crates/lucidos-agent-session/src/engine/agent_session/run_session/run.rs`
-- **Gap:** The first Pi turn after a pin move downloads the pinned pi before its session starts. A Stop during that download takes effect only when the download ends.
-- **Why:** `ensure_pinned_before_turn` takes no cancel token. The session reads its startup cancel again only after the spawn returns.
-- **Status:** Open. The wait is one archive download.
-
-### Removing Pi does not wait for running Pi sessions
-- **Where:** `crates/lucidos-agent-pi/src/pi_install.rs` (`remove_at`), `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`remove`)
-- **Gap:** Remove in Settings deletes every managed pi tree and every Pi profile at once. It does not look for a running Pi session, so a session can lose its files in the middle of a turn.
-- **Why:** `remove` takes only the install's own locks. Nothing ties a running session to the tree it runs from.
-- **Status:** Open. Stop the running Pi threads before you remove Pi.
+### Removing a managed coding agent does not wait for its running sessions
+- **Where:** `crates/lucidos-engine/src/engine/managed_binary/installer.rs` (`remove`)
+- **Gap:** Remove in Settings deletes every managed release tree and the managed profiles for Pi and Copilot. A running session can fail when it next reads a removed file.
+- **Why:** Remove serializes against installs. Running sessions use the versioned trees directly.
+- **Status:** Open. Stop the agent's running threads before removing its managed copy.
 
 ## Backup & restore
 

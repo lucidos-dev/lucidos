@@ -179,14 +179,16 @@ const ASK_USER_QUESTION_RULE: &str =
      `Request changes` beside it only means \"I will type what I want changed\", which every \
      card already allows. `Approve` stays first beside a fork. Tapping a fork is still an \
      approval: it approves that variant of the plan, and is not a rejection.\n\n\
-     A DANGLING ITEM IS A DECISION IN A STATEMENT'S CLOTHES. Naming something outstanding, \
-     parked, or unblocked, OR listing concrete recommendations, a diagnosed fix, or an offer \
-     (\"I can plan that\", \"ready when you are\") hands the user a fork with no question mark. \
-     Proposed next steps are a real fork, not finished-work confirmation: with no ready change \
-     or parent thread acting on your report, NEVER strand on idle with `request-read yes` \
-     (only for info to learn or act on outside this thread). Put the answer (or a summary / \
-     artifact link for a long report) and ways forward on a card in the SAME turn (with a \
-     `[quiet: <reply>]` opt-out if sensible). The tell: you can predict their next reply.\n\n\
+     A DANGLING ITEM IS A DECISION IN DISGUISE. Naming something outstanding, parked, or \
+     unblocked, an unresolved error, OR delivering a \
+     design, analysis, audit, concrete recommendations, a diagnosed \
+     fix, or an offer (\"I can plan that\") hands the user a fork — even when asked for \"design only\". \
+     Next steps are a real fork, not finished-work confirmation: with no ready change or parent \
+     thread acting on your report, NEVER strand on idle with `request-read yes` (only for \
+     standalone answers/reports or outside-thread info). Write a long design or report to a fresh \
+     `artifacts/<date>-<slug>.md` via `lucidos data write` first (pre-tool prose collapses), \
+     then put summary, link, and next-step options on a card in the SAME turn (with a \
+     `[quiet: <reply>]` park option if sensible).\n\n\
      NEVER AUTHOR AN \"OTHER\" OPTION: do not add an option meaning \"Other\", \"Something \
      else\", \"Let me type it\" or \"I'll write my own answer\". Your tool description says an \
      \"Other\" option is provided automatically. In Lucidos it is NOT: the card renders exactly \
@@ -207,19 +209,14 @@ const ASK_USER_QUESTION_RULE: &str =
      none of that: the turn ends, the thread reads as FINISHED, and the user gets no signal \
      that you are stuck. So a prose question is not a lighter-touch version of the tool. When \
      you actually need an answer, it is silence. Blocked on the user: ask with the tool. \
-     Work finished: do not ask at all, and do not promote a trailing \"does this look good?\" \
-     into a tool call. What is always wrong is ending a turn with an \
+     Change ready or pure lookup finished: do not ask at all, and do not promote a trailing \
+     \"does this look good?\" into a tool call. What is always wrong is ending a turn with an \
      unanswered question sitting in your prose.\n\n\
-     DO NOT ask a confirmation question about work you've ALREADY done or are wrapping up — \
-     \"does this look good?\", \"does this look complete?\", \"did I miss anything?\", \
-     \"want me to tweak the color?\". A held-open question parks the thread in the \
-     waiting-for-answer state, which stalls hand-off — the user can't take your finished \
-     work forward while a question is open. And for a visual or behavioral change the user \
-     often cannot judge the result until it's landed and running. When the work is done, \
-     finish and hand it off, and let the user review the result. If it needs tuning, \
-     they'll tell you in a new message. Ask to DECIDE, never to CONFIRM finished work. Approving \
-     a plan you have not implemented yet is a DECISION and is never covered by this paragraph, \
-     however finished the plan document itself feels.\n\n\
+     DO NOT ask a confirmation question about finished work (\"does this look good?\", \
+     \"does this look complete?\"): an open question stalls hand-off, and users cannot judge \
+     a change until it lands. Finish and hand it off; if it needs tuning, they will reply. \
+     Ask to DECIDE, never to CONFIRM finished work. Approving an unimplemented plan is a \
+     DECISION, never covered here.\n\n\
      NEVER FABRICATE A QUESTION TO STALL: do not call `AskUserQuestion` to keep your turn \
      alive, to hold a background process open, or as a placeholder you expect to be \
      discarded. There is no discard path. Every call is parsed, emitted as a \
@@ -302,12 +299,15 @@ macro_rules! tool_question_rule {
     the thread and stalls hand-off, and the user can't judge a visual result until it's \
     landed and running — finish and hand it off instead so they can review it.\n\n\
     A DANGLING ITEM IS A DECISION IN DISGUISE: naming something outstanding, parked, or \
-    unblocked, OR listing concrete recommendations, a diagnosed fix, or an offer (\"I can plan \
-    that\", \"ready when you are\") hands the user a fork with no question mark. That is a real \
-    fork, not finished-work confirmation: with no ready change or parent thread acting on your \
-    report, NEVER strand on idle with `request-read yes` (only for info to learn or act on \
-    outside this thread). Put the answer (or summary / artifact link) and ways forward on a \
-    card in the same turn (with a `quiet: true` opt-out if sensible).\n\n\
+    unblocked, an unresolved error, OR delivering a \
+    design, analysis, audit, concrete recommendations, a diagnosed \
+    fix, or an offer (\"I can plan that\") hands the user a fork — even when asked for \"design only\". \
+    That is a real fork, not finished-work confirmation: with no ready change or parent thread \
+    acting on your report, NEVER strand on idle with `request-read yes` (only for standalone \
+    answers/reports or outside-thread info). Write a long design or report to a fresh \
+    `artifacts/<date>-<slug>.md` via `lucidos data write` first (pre-tool prose collapses), \
+    then put summary, link, and next-step options on a card in the same turn (with a quiet \
+    park option if sensible).\n\n\
     Approving a plan BEFORE you implement it is the opposite case: a DECISION you cannot \
     proceed without, about work you have NOT done. Always ask for plan approval through this \
     tool, with `Approve` and `Request changes` as the options, never in plain prose. That pair \
@@ -328,13 +328,10 @@ macro_rules! tool_question_rule {
     QUIET OPTIONS: pass `{label, quiet: true, quiet_reply}` when a pick needs no work \
     (\"Not now\"), never if it promises work. It ends your turn and shows the required \
     `quiet_reply` as your final answer. \
-    WHY THE TOOL AND NOT PROSE: the tool call is the ONLY thing that tells Lucidos you are \
-    waiting. It parks the thread in the waiting-for-answer state, which lights the \
-    Blocked badge, keeps the thread in the live working set, and can notify the user. A \
-    question typed into your final message instead ends the turn, so the thread reads as \
-    FINISHED and the user gets no signal that you are stuck. Blocked on the user: ask with this \
-    tool. Work finished: don't ask at all, just hand it off. What is always wrong is ending a \
-    turn with an unanswered question sitting in your prose. \
+    WHY THE TOOL AND NOT PROSE: only the tool call parks the thread as Blocked, keeps it in \
+    the live working set, and can notify the user; a prose question ends the turn as FINISHED. \
+    Blocked: use this tool. Change ready or pure lookup finished: hand off without asking. \
+    Never end a turn with an unanswered prose question. \
     NEVER FABRICATE A QUESTION TO STALL: do not call `ask_user_question` to keep your turn \
     alive, to hold a background process open, or as a placeholder you expect to be discarded. \
     There is no discard path. Every call renders a real card that parks the thread and waits \
@@ -481,10 +478,12 @@ const THREAD_TERMINAL_RULE: &str = "\n\n\
 
 const READ_DECISION_RULE: &str = "\n\n\
     READ DECISION: End every turn asking no question: run `lucidos request-read yes|no` \
-    as a prose-free tool call, then answer once. `yes` is ONLY for info to learn or act on \
-    outside this thread, or a later read. With no ready change, NEVER `yes` for a way forward \
-    here (fixes, recommendations, next steps): use your question tool. Else `no`. No if you \
-    only point at an open card in this workspace: Blocked lists it. \
+    as a prose-free tool call, then answer once. `yes` for a standalone answer, lookup, \
+    report, or info for outside this thread (no continuation here), or when they \
+    asked to read it later. With no ready change, NEVER `yes` when a way forward remains \
+    here (a design, analysis, audit, fixes, recommendations, or next steps): use your \
+    question tool. Else `no` (ready change, \"done\", progress). No if you only \
+    point at an open card in this workspace: Blocked lists it. \
     A SUB-THREAD READ DECISION in your session context replaces this rule.";
 
 const READ_NARROWLY_RULE: &str = "\n\n\
@@ -2797,19 +2796,27 @@ mod tests {
             assert!(rule.contains("A DANGLING ITEM IS A DECISION IN"));
             assert!(
                 rule.contains("outstanding")
+                    && rule.contains("an unresolved error")
+                    && rule.contains("design, analysis, audit")
                     && rule.contains("concrete recommendations")
+                    && rule.contains("artifacts/<date>-<slug>.md")
+                    && rule.contains("lucidos data write")
                     && rule.contains("request-read yes")
                     && rule.contains("not finished-work confirmation")
                     && rule.contains("no ready change or parent thread"),
-                "dangling-item rule must route actionable recommendations away from request-read yes without contradicting finished-work confirmation, ready changes, or parent-acting sub-threads"
+                "dangling-item rule must route design/analysis deliverables and actionable recommendations away from request-read yes, instruct saving long deliverables to a fresh dated artifact path, and preserve finished-work confirmation, ready changes, and parent-acting sub-threads"
             );
         }
         assert!(
-            READ_DECISION_RULE.contains("outside this thread")
+            READ_DECISION_RULE.contains("standalone answer, lookup, report")
+                && READ_DECISION_RULE.contains("outside this thread")
+                && READ_DECISION_RULE.contains("asked to read it later")
                 && READ_DECISION_RULE.contains("no ready change")
-                && READ_DECISION_RULE.contains("way forward here")
-                && READ_DECISION_RULE.contains("question tool"),
-            "READ_DECISION_RULE must restrict `yes` to learn/outside-thread info and steer in-thread ways forward to the question tool without blocking ready changes"
+                && READ_DECISION_RULE.contains("design, analysis, audit")
+                && READ_DECISION_RULE.contains("way forward remains here")
+                && READ_DECISION_RULE.contains("question tool")
+                && READ_DECISION_RULE.contains("ready change, \"done\", progress"),
+            "READ_DECISION_RULE must direct standalone answers/lookups/reports and outside-thread info or explicit later reads to `yes`, steer design/analysis deliverables with an in-thread way forward to the question tool without blocking ready changes, and name canonical `no` cases"
         );
         for (rules, _) in all_backends() {
             let full = append_driver_prompt_rules(external_repo_system_prompt("Acme"), rules);

@@ -1,6 +1,8 @@
+pub mod agent_cache;
 pub mod agent_host;
 pub mod agent_loop;
 pub mod agent_session;
+pub mod api_diagnostics;
 pub mod api_threads;
 pub mod chat;
 pub mod event_wait;

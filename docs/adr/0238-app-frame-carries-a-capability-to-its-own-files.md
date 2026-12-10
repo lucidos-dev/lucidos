@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-09-21
+- **Amended by**: [0882](0882-app-popouts-use-isolated-workspace-frames.md) uses the same frame capability in popouts.
 
 ## Context
 

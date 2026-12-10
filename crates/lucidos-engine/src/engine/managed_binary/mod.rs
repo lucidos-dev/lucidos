@@ -41,6 +41,8 @@ pub struct BinaryLayout {
 pub enum ArtifactFormat {
     PackageTree,
     RawBinary,
+    /// A gzipped tarball holding a standalone executable at archive root with no manifest.
+    FlatBinary,
     FlatPackage {
         manifest: &'static str,
         required_executables: &'static [&'static str],
@@ -125,21 +127,6 @@ fn valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub struct ReleaseArchive<'a> {
-    pub version: &'a str,
-    pub file_name: &'a str,
-    pub sha256: &'a str,
-    pub size_bytes: u64,
-}
-
-impl InstalledBinary {
-    pub fn matches(&self, archive: &ReleaseArchive<'_>) -> bool {
-        self.version == archive.version && self.sha256 == archive.sha256
-    }
-}
-
-/// Callers distinguish a refused archive from network failure and a concurrent
-/// operation, so neither a retry nor a picker can treat a refusal as installed.
 #[derive(Debug)]
 pub enum InstallError {
     UnavailablePlatform,
@@ -252,96 +239,45 @@ impl BinaryLayout {
     }
 
     /// The root belongs exclusively to this installer and must be agent read-only.
-    pub async fn install_release(
-        self,
-        root: &Path,
-        base: &str,
-        archive: &ReleaseArchive<'_>,
-        progress: impl FnMut(DownloadProgress),
-    ) -> Result<InstalledBinary, InstallError> {
-        let file_name = archive.file_name;
-        let url = reqwest::Url::parse(&format!("{}/{file_name}", base.trim_end_matches('/')))
-            .map_err(|_| InstallError::InvalidUrl)?;
-        self.install(
-            root,
-            Download {
-                version: archive.version.to_owned(),
-                url: &url,
-                expected_hash: archive.sha256,
-                max_bytes: archive.size_bytes,
-                exact_size: false,
-            },
-            progress,
-        )
-        .await
-    }
-
     pub async fn install_resolved(
         self,
         root: &Path,
         release: &ResolvedRelease,
         progress: impl FnMut(DownloadProgress),
     ) -> Result<InstalledBinary, InstallError> {
-        self.install(
-            root,
-            Download {
-                version: release.version.to_string(),
-                url: &release.url,
-                expected_hash: &release.sha256,
-                max_bytes: release.size_bytes,
-                exact_size: true,
-            },
-            progress,
-        )
-        .await
-    }
-
-    async fn install(
-        self,
-        root: &Path,
-        download: Download<'_>,
-        progress: impl FnMut(DownloadProgress),
-    ) -> Result<InstalledBinary, InstallError> {
-        if !allowed_url(download.url) {
-            return Err(InstallError::InvalidUrl);
-        }
         let lock = lock_root(root)?;
         clean_staging(root, &self.staging_prefix())?;
-        if download.exact_size {
-            let matching = self.installed(root).ok().flatten().filter(|binary| {
-                binary.version == download.version && binary.sha256 == download.expected_hash
-            });
-            if let Some(binary) = matching {
-                return Ok(binary);
-            }
+        if let Some(binary) = self
+            .installed(root)
+            .ok()
+            .flatten()
+            .filter(|binary| release.matches(binary))
+        {
+            return Ok(binary);
         }
         let stage = tempfile::Builder::new()
             .prefix(&self.staging_prefix())
             .tempdir_in(root)?;
         let artifact = stage.path().join("download");
-        download.verify(&artifact, progress).await?;
+        release.download(&artifact, progress).await?;
 
         // INVARIANT: The complete artifact is verified before it can be unpacked
         // or made executable. Any failure drops the staging directory.
         let tar_path = stage.path().join("archive.tar");
         if !matches!(self.format, ArtifactFormat::RawBinary) {
             let input = tokio::io::BufReader::new(tokio::fs::File::open(&artifact).await?);
-            let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(input);
+            let decoder = async_compression::tokio::bufread::GzipDecoder::new(input);
             let mut tar_file = tokio::fs::File::create(&tar_path).await?;
-            if download.exact_size {
-                let mut bounded = decoder.take(MAX_EXPANDED_TAR_BYTES + 1);
-                if tokio::io::copy(&mut bounded, &mut tar_file).await? > MAX_EXPANDED_TAR_BYTES {
-                    return Err(InstallError::TooLarge {
-                        limit: MAX_EXPANDED_TAR_BYTES,
-                    });
-                }
-            } else {
-                tokio::io::copy(&mut decoder, &mut tar_file).await?;
+            let mut bounded = decoder.take(MAX_EXPANDED_TAR_BYTES + 1);
+            if tokio::io::copy(&mut bounded, &mut tar_file).await? > MAX_EXPANDED_TAR_BYTES {
+                return Err(InstallError::TooLarge {
+                    limit: MAX_EXPANDED_TAR_BYTES,
+                });
             }
             tar_file.flush().await?;
         }
-        let version = download.version;
-        let expected_hash = download.expected_hash.to_owned();
+        let version = release.version.to_string();
+        let expected_hash = release.sha256.clone();
         // Move both guards into the worker: cancelling this future cannot unlock
         // the root while extraction is still using its staging directory.
         let (stage, _lock) = tokio::task::spawn_blocking(move || {
@@ -358,7 +294,7 @@ impl BinaryLayout {
                     fs::rename(artifact, &binary)?;
                     mark_executable(&binary)?;
                 }
-                ArtifactFormat::FlatPackage { .. } => {
+                ArtifactFormat::FlatBinary | ArtifactFormat::FlatPackage { .. } => {
                     fs::create_dir(&tree)?;
                     unpack(&tar_path, &tree, None)?;
                 }
@@ -401,27 +337,15 @@ impl BinaryLayout {
     }
 }
 
-struct Download<'a> {
-    version: String,
-    url: &'a reqwest::Url,
-    expected_hash: &'a str,
-    max_bytes: u64,
-    exact_size: bool,
-}
-
-impl Download<'_> {
-    async fn verify(
+impl ResolvedRelease {
+    async fn download(
         &self,
         path: &Path,
         mut progress: impl FnMut(DownloadProgress),
     ) -> Result<(), InstallError> {
-        let Self {
-            url,
-            expected_hash,
-            max_bytes,
-            exact_size,
-            ..
-        } = *self;
+        let url = &self.url;
+        let expected_hash = &self.sha256;
+        let max_bytes = self.size_bytes;
         let client = release_client(url.scheme() == "https")?;
         let mut response = client.get(url.clone()).send().await?.error_for_status()?;
         let total_bytes = response.content_length();
@@ -449,7 +373,7 @@ impl Download<'_> {
         output.flush().await?;
         drop(output);
 
-        if exact_size && downloaded_bytes != max_bytes {
+        if downloaded_bytes != max_bytes {
             return Err(InstallError::SizeMismatch {
                 expected: max_bytes,
                 actual: downloaded_bytes,
@@ -467,9 +391,9 @@ impl Download<'_> {
             hash.update(&buffer[..count]);
         }
         let actual = format!("{:x}", hash.finalize());
-        if actual != expected_hash {
+        if &actual != expected_hash {
             return Err(InstallError::HashMismatch {
-                expected: expected_hash.into(),
+                expected: expected_hash.clone(),
                 actual,
             });
         }
@@ -629,7 +553,7 @@ impl BinaryLayout {
     fn validate_tree(self, tree: &Path, version: &str) -> Result<(), InstallError> {
         validate_executable(&tree.join(self.executable))?;
         let manifest = match self.format {
-            ArtifactFormat::RawBinary => return Ok(()),
+            ArtifactFormat::RawBinary | ArtifactFormat::FlatBinary => return Ok(()),
             ArtifactFormat::PackageTree => "package.json",
             ArtifactFormat::FlatPackage {
                 manifest,
@@ -810,12 +734,17 @@ fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
     ))
 }
 
+mod github_checksums;
 mod installer;
 mod upstream;
+pub use github_checksums::{
+    github_archive_platform, GithubChecksumRelease, DARWIN_ARM64, GITHUB_API_HOST,
+    GITHUB_ARCHIVE_PLATFORMS,
+};
 #[cfg(any(test, feature = "test-support"))]
-pub use installer::{begin, BUSY_RECHECK};
+pub use installer::begin;
 pub(crate) use installer::{newer_than, operation_status};
-pub use installer::{Binary, InstallEvent, InstallSpec, State, Status};
+pub use installer::{Binary, InstallEvent, State};
 pub use upstream::{fetch_release_metadata, UpstreamSpec};
 
 #[cfg(test)]

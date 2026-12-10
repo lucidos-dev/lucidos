@@ -129,6 +129,21 @@ pub(crate) fn gateway_control_ask(
     })
 }
 
+pub(super) fn diagnostic_send_ask(
+    body: &[u8],
+    destination: &lucidos_diagnostic_log::bundle::ReportDestination,
+) -> Ask {
+    Ask {
+        action: Action::SendDiagnosticBundle,
+        breadth: lucidos_gateway_stamp::diagnostic_send::digest(body),
+        question: PermissionCardText::new("Send diagnostics once?")
+            .paragraph(&destination.consent(false))
+            .finish(None),
+        device_scope: None,
+        declined: "No diagnostic report is sent.",
+    }
+}
+
 pub fn host_log_ask(digest: &str, manifest: &str, reason: &str) -> Result<Ask, ApiError> {
     let reason = checked_reason(reason)?;
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {

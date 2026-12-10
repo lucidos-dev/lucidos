@@ -8,6 +8,7 @@ import {
   openThreadDrawer, ensureOnThreadPane, waitForPaneAtRest, composerControl,
 } from './helpers';
 import { psql, createCCThreadWithChange, cleanupCCThread } from './db-helpers';
+import { waitForComposePut } from './compose-put';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -396,8 +397,7 @@ test.describe('side questions in a Lucidos Agent thread', () => {
     await expect(input).toBeFocused();
     await expect(stop).toBeVisible();
 
-    const saved = page.waitForResponse((res) => res.url().includes('/compose')
-      && res.request().method() === 'PUT' && (res.request().postData() ?? '').includes('"sideQuestionMode":true'));
+    const saved = waitForComposePut(page, { text: 'what', sideQuestionMode: true });
     await page.keyboard.type('what');
     await expect(input).toHaveValue('what');
     expect((await saved).ok()).toBe(true);
@@ -407,8 +407,7 @@ test.describe('side questions in a Lucidos Agent thread', () => {
     await expect(pill).toBeVisible();
     await expect(reloaded).toHaveValue('what');
 
-    const cleared = page.waitForResponse((res) => res.url().includes('/compose')
-      && res.request().method() === 'PUT' && (res.request().postData() ?? '').includes('"sideQuestionMode":false'));
+    const cleared = waitForComposePut(page, { text: 'what', sideQuestionMode: false });
     await pill.getByRole('button', { name: 'Back to a normal message' }).click();
     await expect(pill).toHaveCount(0);
     await expect(reloaded).toHaveValue('what');

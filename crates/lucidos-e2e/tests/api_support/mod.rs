@@ -352,6 +352,40 @@ pub fn as_stamped_device(
     }
 }
 
+pub fn with_owner_approval_stamp(
+    builder: reqwest::RequestBuilder,
+    device_id: &str,
+    binding: &lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding<'_>,
+) -> reqwest::RequestBuilder {
+    let Some((key, workspace_id)) = harness_stamp_key() else {
+        return builder;
+    };
+    let approval_key_id = "ak_e2e_harness";
+    let digest = binding.digest();
+    let stamp = key.sign_now(lucidos_gateway_stamp::Claim::OwnerApproval {
+        workspace_id: &workspace_id,
+        device_id,
+        approval_key_id,
+        binding_digest: &digest,
+    });
+    let mut builder = builder
+        .header(
+            lucidos_gateway_stamp::owner_approval::HEADER_OWNER_APPROVAL_STAMP,
+            stamp,
+        )
+        .header(
+            lucidos_gateway_stamp::owner_approval::HEADER_OWNER_APPROVAL_KEY_ID,
+            approval_key_id,
+        );
+    if !binding.thread_id.is_empty() {
+        builder = builder.header(
+            lucidos_gateway_stamp::owner_approval::HEADER_APPROVAL_THREAD_ID,
+            binding.thread_id,
+        );
+    }
+    builder
+}
+
 pub fn as_stamped_workspace_call(
     builder: reqwest::RequestBuilder,
     caller_workspace: &str,

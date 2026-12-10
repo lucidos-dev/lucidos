@@ -3,18 +3,11 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 
-let mockPiUsable = true;
-let mockPiKnown = true;
-const mockUsePiUsable = vi.fn((_enabled?: boolean) => ({
-  usable: mockPiUsable,
-  known: mockPiKnown,
-  recheck: mockRecheckPi,
-}));
-const mockRecheckPi = vi.fn();
 const mockSelectAgent = vi.fn();
 
-vi.mock('../usePiUsable', () => ({
-  usePiUsable: (enabled?: boolean) => mockUsePiUsable(enabled),
+vi.mock('../../../api/client/settings', async (original) => ({
+  ...(await original<typeof import('../../../api/client/settings')>()),
+  getCodingAgentUpdates: vi.fn(),
 }));
 
 vi.mock('../../../store/actions/compose', async () => {
@@ -29,14 +22,33 @@ import { ComposeDestinationRow } from '../ComposeDestinationRow';
 import { repositories, appsList } from '../../../store/store';
 import { patchComposeSelection, clearComposeSelection } from '../../../store/composeSelections';
 
+import { getCodingAgentUpdates, type CodingAgentUpdateStatus } from '../../../api/client/settings';
+import { codingAgentUpdates } from '../../../store/codingAgentUpdates';
+
+function managedStatus(agent: 'pi' | 'copilot'): CodingAgentUpdateStatus {
+  return {
+    agent,
+    state: 'installed',
+    source: 'managed',
+    provider_missing: false,
+    path: '/opt/agent',
+    installed_version: '1.0.0',
+    latest_version: null,
+    archive_size_bytes: null,
+    source_host: 'api.github.com',
+    update_pending: false,
+    skipped: false,
+    last_error: null,
+    check_error: null,
+  };
+}
+
 const THREAD = 'compose-pills-thread';
 let host: HTMLDivElement;
 
 beforeEach(() => {
-  mockPiUsable = true;
-  mockPiKnown = true;
-  mockUsePiUsable.mockClear();
-  mockRecheckPi.mockReset();
+  vi.mocked(getCodingAgentUpdates).mockReset().mockResolvedValue([managedStatus('pi')]);
+  codingAgentUpdates.value = { status: 'loaded', data: [managedStatus('pi')] };
   mockSelectAgent.mockReset();
   repositories.value = { status: 'loaded', data: [] };
   appsList.value = { status: 'loaded', data: [] };
@@ -87,7 +99,7 @@ describe('ComposeDestinationRow coding-agent pills', () => {
   });
 
   it('shows a disabled Pi unavailable pill when Pi is selected but not installed', async () => {
-    mockPiUsable = false;
+    codingAgentUpdates.value = { status: 'loaded', data: [] };
     patchComposeSelection(THREAD, { codingAgent: 'pi' });
 
     await act(() => {
@@ -101,8 +113,7 @@ describe('ComposeDestinationRow coding-agent pills', () => {
   });
 
   it('keeps the Pi pill at its normal label while install status is still loading', async () => {
-    mockPiUsable = false;
-    mockPiKnown = false;
+    codingAgentUpdates.value = { status: 'loading' };
     patchComposeSelection(THREAD, { codingAgent: 'pi' });
 
     await act(() => {
@@ -115,12 +126,13 @@ describe('ComposeDestinationRow coding-agent pills', () => {
     expect(pills[2].getAttribute('aria-pressed')).toBe('true');
   });
 
-  it('prefetches Pi usability while on Lucidos Agent so switching to coding does not blink', async () => {
+  it('prefetches managed status while on Lucidos Agent', async () => {
+    codingAgentUpdates.value = { status: 'not-loaded' };
     await act(() => {
       render(<ComposeDestinationRow threadId={THREAD} toggleMode="lucidos" fading={false} />, host);
     });
 
-    expect(mockUsePiUsable).toHaveBeenCalledWith(true);
+    expect(getCodingAgentUpdates).toHaveBeenCalledOnce();
   });
 
   it('animates the coding-agent pills in on arrival and lingers with leaving on exit', async () => {
@@ -171,17 +183,30 @@ describe('ComposeDestinationRow coding-agent pills', () => {
     }
   });
 
-  it('rechecks Pi usability when opening the destination picker on a coding target', async () => {
+  it('rechecks both agents with one request when opening the destination picker', async () => {
+    const pi = managedStatus('pi');
+    const copilot = managedStatus('copilot');
+    codingAgentUpdates.value = { status: 'loaded', data: [pi, { ...copilot, provider_missing: true }] };
+    let settle!: (rows: CodingAgentUpdateStatus[]) => void;
+    const refresh = new Promise<CodingAgentUpdateStatus[]>((resolve) => { settle = resolve; });
+    vi.mocked(getCodingAgentUpdates).mockReturnValueOnce(refresh);
     await act(() => {
       render(<ComposeDestinationRow threadId={THREAD} toggleMode="claude_code" fading={false} />, host);
     });
-
     const trigger = host.querySelector<HTMLButtonElement>('.compose-destination-picker .dropdown-trigger');
     expect(trigger).not.toBeNull();
-    await act(() => {
-      trigger!.click();
+    await act(() => { trigger!.click(); });
+    expect(getCodingAgentUpdates).toHaveBeenCalledOnce();
+
+    const pills = () => [...host.querySelectorAll('.compose-coding-agent-pills button')].map((p) => p.textContent?.trim());
+    expect(pills()).toContain('Pi');
+    expect(pills()).not.toContain('Copilot');
+    await act(async () => {
+      settle([{ ...pi, provider_missing: true }, copilot]);
+      await refresh;
     });
-    expect(mockRecheckPi).toHaveBeenCalledTimes(1);
+    expect(pills()).not.toContain('Pi');
+    expect(pills()).toContain('Copilot');
   });
 
   it('cancels mousedown on coding-agent pills so the prompt focus ring does not blink on tap or click', async () => {

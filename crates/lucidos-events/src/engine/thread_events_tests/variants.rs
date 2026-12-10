@@ -116,6 +116,7 @@ fn context_captured_event_type_and_persistence() {
             cache_creation_30m_tokens: None,
             cache_creation_12h_tokens: None,
             cache_creation_requested_ttl: None,
+            reported_cost_micro_usd: None,
         }),
         trimmed: false,
         trim_passes: Vec::new(),
@@ -377,12 +378,13 @@ fn a_model_call_failed_row_carries_facts_and_no_text() {
     assert!(json.get("purpose").is_none(), "a turn writes no purpose");
     assert!(json.get("request_id").is_none(), "absent stays absent");
     assert!(json.get("reasoning_effort").is_none());
-    let strings: Vec<&str> = json
+    let mut strings: Vec<&str> = json
         .as_object()
         .unwrap()
         .iter()
         .filter_map(|(key, value)| value.as_str().map(|_| key.as_str()))
         .collect();
+    strings.sort_unstable();
     assert_eq!(strings, ["failure", "model", "provider", "type"]);
     let ThreadEvent::ModelCallFailed {
         failure, attempts, ..

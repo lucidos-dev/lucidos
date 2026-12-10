@@ -350,7 +350,7 @@ pub(super) async fn write_app_source(
     }
 }
 
-pub(super) async fn serve_app_ui(
+async fn serve_app_ui(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path(app_id): Path<String>,
@@ -370,6 +370,25 @@ pub(super) async fn serve_app_ui(
 
     if !ui_path.exists() {
         return (StatusCode::NOT_FOUND, "App UI not found").into_response();
+    }
+
+    // INVARIANT: Top-level navigations to `/app/<id>/` serve the trusted host
+    // wrapper so app HTML executes only inside an opaque iframe (ADR 0883).
+    let is_remote_prefix = prefix.contains(lucidos_gateway_constants::REMOTE_ROUTE_SEPARATOR);
+    if is_top_level_document_navigation(&headers) && !is_remote_prefix {
+        if let Some(static_dir) = state
+            .engine
+            .served_frontend_dir()
+            .filter(|dir| dir.join("index.html").is_file())
+        {
+            // INVARIANT: The shell's assets are relative, and this URL is two levels deep,
+            // so the base must be stamped even for a direct, unprefixed engine.
+            let mut response = super::serve_shell(&static_dir, &prefix, super::BaseHref::Always);
+            let resp_headers = response.headers_mut();
+            resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp_headers.append(header::VARY, HeaderValue::from_static("sec-fetch-dest"));
+            return response;
+        }
     }
 
     match std::fs::read_to_string(&ui_path) {
@@ -395,17 +414,53 @@ pub(super) async fn serve_app_ui(
                 Some(device) => stamp_prefs_device(&html, device),
                 None => html,
             };
-            (
-                [
-                    (header::CONTENT_TYPE, "text/html"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                html,
-            )
-                .into_response()
+            let mut response = super::file_response::sandbox_app_document(
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/html"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    html,
+                )
+                    .into_response(),
+                "text/html",
+            );
+            response
+                .headers_mut()
+                .append(header::VARY, HeaderValue::from_static("sec-fetch-dest"));
+            response
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+fn is_top_level_document_navigation(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("document"))
+}
+
+pub(super) fn is_service_worker_request(headers: &HeaderMap) -> bool {
+    headers.contains_key("service-worker")
+        || headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("serviceworker"))
+}
+
+async fn refuse_app_service_worker(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if is_service_worker_request(request.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Service workers are not allowed under /app/.",
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 pub(super) async fn serve_app_file(
@@ -440,15 +495,24 @@ async fn app_file_response(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
+    let content_type = content_type_for_ext(ext);
     let mut response =
-        super::file_response::serve_file(full_path, content_type_for_ext(ext), request_headers)
-            .await;
+        super::file_response::serve_file(full_path, content_type, request_headers).await;
     if let Some(value) =
         attachment_disposition(download, file_path).and_then(|d| HeaderValue::from_str(&d).ok())
     {
         response
             .headers_mut()
             .insert(header::CONTENT_DISPOSITION, value);
+    }
+    let mut response = super::file_response::sandbox_app_document(response, content_type);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
     response
 }
@@ -687,6 +751,7 @@ pub(super) fn ui_router() -> Router<AppState> {
         .route("/:app_id/", get(serve_app_ui))
         .route("/:app_id/artifacts/*path", get(serve_app_artifact))
         .route("/:app_id/*path", get(serve_app_file))
+        .layer(axum::middleware::from_fn(refuse_app_service_worker))
 }
 
 #[cfg(test)]
@@ -734,20 +799,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_app_file_revalidates_rather_than_downloading_again() {
+    async fn active_app_files_are_sandboxed_even_on_revalidation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("icon.svg");
-        std::fs::write(&path, "<svg/>").unwrap();
+        for name in [
+            "index.html",
+            "page.htm",
+            "page.xhtml",
+            "page.xml",
+            "icon.svg",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "<test/>").unwrap();
 
-        let first = app_file_response(&path, "icon.svg", None, &HeaderMap::new()).await;
-        assert_eq!(first.status(), StatusCode::OK);
-        assert_eq!(first.headers().get(header::CACHE_CONTROL), None);
-        let etag = first.headers().get(header::ETAG).expect("etag").clone();
+            let first = app_file_response(&path, name, None, &HeaderMap::new()).await;
+            assert_eq!(first.status(), StatusCode::OK);
+            let mut conditional = HeaderMap::new();
+            conditional.insert(header::IF_NONE_MATCH, first.headers()[header::ETAG].clone());
+            let again = app_file_response(&path, name, None, &conditional).await;
+            assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+            for response in [first, again] {
+                let headers = response.headers();
+                assert_eq!(
+                    headers[header::CONTENT_SECURITY_POLICY],
+                    super::file_response::APP_DOCUMENT_SANDBOX_CSP,
+                    "{name}"
+                );
+                assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+                assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+            }
+        }
+    }
 
-        let mut conditional = HeaderMap::new();
-        conditional.insert(header::IF_NONE_MATCH, etag);
-        let again = app_file_response(&path, "icon.svg", None, &conditional).await;
-        assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+    #[test]
+    fn the_app_sandbox_lets_popups_escape_but_never_grants_the_origin() {
+        let policy = super::file_response::APP_DOCUMENT_SANDBOX_CSP;
+        assert!(policy.starts_with("sandbox "));
+        assert!(!policy.contains("allow-same-origin"));
+        assert!(policy.contains("allow-popups-to-escape-sandbox"));
+        assert!(policy.contains("object-src 'none'"));
+    }
+
+    #[tokio::test]
+    async fn passive_app_resources_keep_their_cache_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.js");
+        std::fs::write(&path, "void 0;").unwrap();
+        let response = app_file_response(&path, "app.js", None, &HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+        assert!(!response
+            .headers()
+            .contains_key(header::CONTENT_SECURITY_POLICY));
+    }
+
+    #[tokio::test]
+    async fn service_worker_requests_under_app_paths_are_refused() {
+        use tower::ServiceExt as _;
+
+        let router = Router::new()
+            .route("/demo/sw.js", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(refuse_app_service_worker));
+
+        let sw_header = axum::http::Request::builder()
+            .uri("/demo/sw.js")
+            .header("service-worker", "script")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(sw_header).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let sw_dest = axum::http::Request::builder()
+            .uri("/demo/sw.js")
+            .header("sec-fetch-dest", "serviceworker")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(sw_dest).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let normal = axum::http::Request::builder()
+            .uri("/demo/sw.js")
+            .header("sec-fetch-dest", "script")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.oneshot(normal).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

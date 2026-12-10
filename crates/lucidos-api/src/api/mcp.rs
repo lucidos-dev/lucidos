@@ -61,7 +61,28 @@ pub(super) async fn submit_mcp_consent(
             return e.into_response();
         }
     }
-    let actor = super::actor::user_actor(&headers, None);
+    let thread_id = super::actor::approval_thread_id(card_thread, &headers);
+    let binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+        card_kind:
+            lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::CodingAgentPermission,
+        thread_id: &thread_id,
+        card_or_request_id: &body.request_id,
+        decision: if body.allowed { "allow" } else { "deny" },
+        persist_scope: body.persist_scope.map(AllowScope::as_str).unwrap_or(""),
+        always_deny,
+    };
+    let actor = match super::actor::require_owner_approval(
+        &headers,
+        &state.pool,
+        &state.engine.event_bus,
+        &binding,
+        "answer a coding-agent permission request",
+    )
+    .await
+    {
+        Ok(actor) => Some(actor),
+        Err(e) => return e.into_response(),
+    };
     let answered = resolve_coding_agent_permission(
         &state.engine,
         body.request_id,

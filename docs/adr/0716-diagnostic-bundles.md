@@ -4,7 +4,7 @@
 - **Date**: 2026-11-16
 - **Supersedes**: [ADR 0712](0712-owner-approved-host-log-transfer.md).
 - **Amends**: ADRs 0667, 0108 and 0139.
-- **Amended by**: [ADR 0806](0806-query-gateway-and-client-diagnostic-logs.md).
+- **Amended by**: [ADR 0806](0806-query-gateway-and-client-diagnostic-logs.md) and [ADR 0880](0880-diagnostic-report-notes-and-context.md).
 
 ## Context
 

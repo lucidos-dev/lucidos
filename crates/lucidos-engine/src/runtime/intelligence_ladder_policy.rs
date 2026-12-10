@@ -11,6 +11,7 @@ use crate::llm::intelligence_rungs::{
 use crate::llm::model_preferences::parse_intelligence_ladder;
 use crate::llm::model_prices::{self, ModelPrice};
 use crate::llm::model_registry::{self, ModelRegistry};
+use crate::llm::EFFORT_LADDER;
 use lucidos_core::runtime::AgentId;
 
 pub(crate) fn drops_context_variant(options: &[CcMenuOption], pick: &str, current: &str) -> bool {
@@ -323,6 +324,15 @@ impl Band {
 pub struct DefaultImplementer {
     pub model: String,
     pub effort: Option<String>,
+}
+
+impl From<IntelligenceRung> for DefaultImplementer {
+    fn from(pair: IntelligenceRung) -> Self {
+        Self {
+            model: pair.model,
+            effort: Some(pair.effort),
+        }
+    }
 }
 
 impl DefaultImplementer {
@@ -759,7 +769,7 @@ pub fn assemble(
     surface: LadderSurface,
     offer: &impl SurfaceOffer,
     override_value: Option<&str>,
-    default_intelligence_rung: Option<IntelligenceRung>,
+    default: Option<DefaultImplementer>,
     reference: Option<IntelligenceRung>,
     long_prompt_share: Option<LongPromptShare>,
 ) -> IntelligenceLadder {
@@ -777,19 +787,47 @@ pub fn assemble(
     });
     let available = |model: &str, effort: &str| offer.available(model, effort);
     let mut defaults = shipped_on(&surface, available);
+    let default_intelligence_rung = default
+        .as_ref()
+        .and_then(DefaultImplementer::intelligence_rung);
     let available_default = default_intelligence_rung
         .as_ref()
         .filter(|p| available(&p.model, &p.effort));
-    if let Some(pair) = available_default {
-        if !defaults
-            .iter()
-            .any(|p| same_intelligence_rung(&options, p, pair))
-        {
-            defaults.push(pair.clone());
-            defaults = sorted_by_intelligence(&surface, &options, &defaults);
+    let mut unshipped_default_pairs = Vec::new();
+    if let Some(default) = default.filter(|default| {
+        surface.coding_agent_id().is_some()
+            && !rung_estimates().pairs.iter().any(|pair| {
+                canonical_model(&options, &pair.model) == canonical_model(&options, &default.model)
+            })
+    }) {
+        for (rank, &effort) in EFFORT_LADDER.iter().enumerate() {
+            if !efforts.contains(&effort) || !available(&default.model, effort) {
+                continue;
+            }
+            let pair = IntelligenceRung::new(&default.model, effort);
+            if !surface
+                .shipped_pairs()
+                .iter()
+                .any(|shipped| same_intelligence_rung(&options, &shipped_pair(shipped), &pair))
+            {
+                unshipped_default_pairs.push((rank, pair));
+            }
         }
     }
-    let on = if parsed_override(efforts, override_value).is_some() {
+    let shipped_count = defaults.len();
+    defaults.extend(unshipped_default_pairs.iter().map(|(_, pair)| pair.clone()));
+    if let Some(pair) = available_default.filter(|pair| {
+        !defaults
+            .iter()
+            .any(|p| same_intelligence_rung(&options, p, pair))
+    }) {
+        defaults.push(pair.clone());
+    }
+    if defaults.len() != shipped_count {
+        defaults = sorted_by_intelligence(&surface, &options, &defaults);
+    }
+    let customised = parsed_override(efforts, override_value).is_some();
+    let on = if customised {
         let mut on = effective_ladder(&surface, efforts, override_value, offered);
         if let Some(pair) = available_default
             .filter(|pair| !on.iter().any(|p| same_intelligence_rung(&options, p, pair)))
@@ -809,6 +847,31 @@ pub fn assemble(
     };
     let climbs = climbs(&surface, &options, &on);
     let mut all = with_off_pairs(&surface, &options, on, offered);
+    if customised {
+        for (rank, pair) in unshipped_default_pairs {
+            let model = canonical_model(&options, &pair.model);
+            let siblings = || {
+                all.iter().enumerate().filter_map(|(index, (pair, _))| {
+                    if canonical_model(&options, &pair.model) != model {
+                        return None;
+                    }
+                    let effort = EFFORT_LADDER
+                        .iter()
+                        .position(|&effort| effort == pair.effort)?;
+                    Some((index, effort))
+                })
+            };
+            if siblings().any(|(_, effort)| effort == rank) {
+                continue;
+            }
+            let at = siblings()
+                .find(|&(_, effort)| effort > rank)
+                .map(|(index, _)| index)
+                .or_else(|| siblings().next_back().map(|(index, _)| index + 1))
+                .unwrap_or(all.len());
+            all.insert(at, (pair, false));
+        }
+    }
     for pair in offer.joining_intelligence_rungs() {
         let model = canonical_model(&options, &pair.model);
         if !all
@@ -855,7 +918,7 @@ pub fn assemble(
         coding_agent,
         source: estimates.source.clone(),
         estimated: estimates.estimated.clone(),
-        customised: parsed_override(efforts, override_value).is_some(),
+        customised,
         climbs,
         shipped_intelligence_rungs: defaults,
         default_intelligence_rung,

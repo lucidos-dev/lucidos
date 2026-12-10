@@ -8,6 +8,11 @@ If a needed concept genuinely isn't in either glossary, add it here (if dev-only
 
 ## Terms
 
+### Failure-retry fingerprint
+An in-memory hash of a tool name and its JSON arguments. The Lucidos Agent
+uses it to distinguish an unchanged failed call from an edited retry.
+Object key order does not count. String values compare exactly.
+
 ### Caller class
 A fixed five-value label (`gateway`, `app-client`, `agent-cli`, `trigger`,
 `other`) written to engine `[API]` diagnostic request logs as `caller=<class>`.
@@ -160,17 +165,18 @@ The engine's runtime driver factory, defined by the `AgentBackend` trait
 alongside `PythonBackend` and `BrowserBackend`. The executable supplies one
 instance per workspace. It constructs coding-agent runtimes, Python and browser
 runtimes, side-question runners, model probes, and binary detection. Distinct
-from a thread's coding agent backend (Claude Code, Codex, or Pi), which names
+from a thread's coding agent backend (Claude Code, Codex, Pi, or Copilot), which names
 which agent CLI a session runs.
 
 ### Managed binary installer
 
 The engine component that installs a coding agent binary shared by workspaces
-using the same Lucidos home. It verifies Pi against the compiled pin and
-Claude Code and Codex against their upstream release metadata. It publishes
+using the same Lucidos home. It verifies each of the four binaries against
+upstream release metadata. It publishes
 an immutable versioned path and atomically swaps `current`. The driver
 supplies the release spec and decides whether the binary is usable in the
-workspace. See [ADR 0861](adr/0861-managed-coding-agent-installs-and-updates.md).
+workspace. See [ADR 0861](adr/0861-managed-coding-agent-installs-and-updates.md)
+and [ADR 0885](adr/0885-unified-managed-coding-agent-updates.md).
 
 ### Verdict feed
 
@@ -1872,7 +1878,7 @@ Both share the Codex thread id on the `cc_session_id` plumbing, so a thread can 
 The progressive-close behaviour: each invocation resolves EXACTLY ONE close *layer* for the focused thread — draft (confirm-discard the unsent compose draft) → change (Apply / Discard / Cancel choice) → archive — re-running *resolveThreadActions* each time so resolving one layer surfaces the next (stateless re-eval; no cursor, no "cascade in progress" flag). `nextCloseLayer` picks the front-most layer, `runCloseCascade` invokes it; in-flight apply/discard/archive gate it to a no-op (the async bridge that keeps stateless re-eval honest). Driven by the per-thread buttons (each click resolves its own layer) and the `closeThread` keybinding (default `Ctrl/Cmd+Shift+W`) — a *keybinding registry* entry dispatched generically via `matchShortcut` / `SHORTCUT_ACTIONS` in `useKeyboardShortcuts.ts` and rebindable in Settings → Keyboard Shortcuts. Shift-modified so plain `Cmd/Ctrl+W`, the browser's reserved tab-close, is left alone (sibling of the `Ctrl+Shift+O` new-thread chord). Distinct from *Escape*, which is non-destructive and never triggers it.
 
 ### CodingAgent (enum)
-The Rust enum selecting a session’s *coding agent*. It has three variants: `ClaudeCode`, `Codex` and `Pi`. Their wire and database values are `claude-code`, `codex` and `pi`. `CodingAgent::parse` rejects unknown values. The engine’s `agent_runtimes` registry maps each variant to its runtime.
+The Rust enum that selects a session's *coding agent*. It has four variants: `ClaudeCode`, `Codex`, `Pi` and `Copilot`. Their wire and database values are `claude-code`, `codex`, `pi` and `copilot`, respectively. `CodingAgent::parse` rejects unknown values. The engine's `agent_runtimes` registry maps each variant to its runtime.
 
 A thread's backend is chosen at first send and persisted on `SessionStarted.coding_agent` → `thread_summaries.coding_agent`. Only a successor-session handoff may switch it (ADR 0560): another backend has no session to resume, so nothing flips it mid-thread. The thread reads its newest session's backend, and `thread_summaries.coding_agents` lists every backend it ran on. A turn's header reads the backend of the session it ran in.
 
@@ -2043,13 +2049,9 @@ Host half: `store/actions/app-appearance.ts`. App half: `adoptHostAppearance` in
 
 ### App authority
 
-What an *app UI* can do over `/api/v1`: everything the user can, and by design. ADR 0144 enumerates every lever that was considered against it and why each fails. The **realm** an app holds it in narrowed with ADR 0227, and now depends on where the app is open.
+What an *app UI* can do over `/api/v1`. ADR 0144 describes the original same-origin decision. ADR 0227 isolated app frames, and ADR 0882 uses those same frames for app popouts. An opaque app frame reaches neither the top document nor the shell's storage nor another app. Its engine calls go through the *app bridge* under *route reach*. Raw app documents carry opaque response CSP instead of sharing the shell origin.
 
-Inside the host shell an app frame has an opaque origin. It reaches neither `window.top` nor the shell's storage nor another app. It calls the engine only through the *app bridge*, which carries what *route reach* allows. Opened in its own tab an app is a top-level document on the engine's own origin. There it does share the shell's realm and storage, and no classification binds it. Either way the call lands as the user, which is the authority this term names.
-
-The line this draws is what makes it useful in review. A finding that reduces to "an app can do what the user can do in the workspace" is accepted. What stays a defect is anything converting that authority into **code running on the host** or **a secret leaving to a third party**. Those cross the machine and the network, not the app boundary. ADR 0144 closed one of each: see *handshake script approval* and *credential scope*.
-
-Consequence for anything built later: a gate may not depend on telling an app from the shell. A `Referer` or `Sec-Fetch-Dest` rule is defense in depth at best (ADR 0117). Isolation did not retire that, it narrowed the shape it applies to: a standalone app tab is still same-origin, and `fetch` accepts a same-origin `referrer` of its choosing. Asking whether a caller is a browser AT ALL is a different question and is answerable, because page JavaScript cannot suppress `Sec-Fetch-*`.
+A referrer is not an app principal. An app document that was already running on the shell origin when the software upgraded is not changed by the new response policy. Do not use an opaque origin check to claim that such old documents have lost authority. See the diagnostic export hold in `docs/temporary-measures.md`.
 
 ### App principal
 
@@ -2057,9 +2059,7 @@ The identity a request would carry if the engine could tell which app document s
 
 The reason is a direction, not a list of near-misses. A capability the engine puts only in the app document is **unforgeable upward**: app A cannot present itself as app B, having never held B's capability. Nothing is **unforgeable downward**: an app presents itself as the shell and omits the capability. Every rule this concept is reached for is enforced downward. "An app may not write `config/`" refuses a request that says it is an app, and a hostile app does not say so.
 
-ADR 0227 changed what "downward" costs, without settling this. An isolated app frame can no longer run `window.top.fetch`, and the host knows which frame posted to the *app bridge*. A standalone app tab still shares the origin and needs neither. So the shape ADR 0156 rules out is unchanged; what moved is that one document shape is now identifiable at the host.
-
-**ADR 0231 takes that identification and uses it, for the shell realm only.** The bridge resolves the frame to an app id and stamps it on the call. The id is therefore the host's word, never the app's. Nothing reads it yet: it is plumbing for per-app grants. The tab realm is unchanged, so a rule written as though every app were identifiable is still the mistake this term names.
+ADR 0227 lets the host identify the frame that posted to the *app bridge*. ADR 0231 uses that identity: the bridge resolves the frame to an app id and stamps the call. ADR 0882 routes popouts through that same bridge. This is the host's word for a bridged call, not a general classification of arbitrary browser requests. It does not identify an old same-origin app document still running after an upgrade.
 
 For everything an identity cannot decide the boundary is **egress**, which needs no principal at all. ADR 0156 states the target and its phases; see *app authority* for the line a review draws today.
 
@@ -3794,7 +3794,7 @@ See ADR 0009 and `system-knowhow/thread-events.md` (`ResponseGenerated` / `Respo
 Right for the product, and wrong for an eval task turn. So the *context-handling benchmark* reads it per turn rather than per response, and retries it. See *unrecovered empty completion*.
 
 ### Engine crate tiers
-The `lucidos-core` library owns event types, the EventBus and its projections, the stores, migrations, and model providers. The `lucidos-engine` library orchestrates scheduling, shared runtime facilities, and shared HTTP/port contracts. Tier-6/7 libraries (`lucidos-chat`, `lucidos-agent-session`, `lucidos-agent-loop`, `lucidos-tools`, `lucidos-api-proxy`, `lucidos-api-threads`, and `lucidos-api`) own agent execution and the HTTP API. The `lucidos-engine-bin` executable links the libraries and injects the concrete `AgentHost` and ports at startup. See ADR 0392.
+The `lucidos-core` library owns event types, the EventBus and its projections, the stores, migrations, and model providers. The `lucidos-engine` library orchestrates scheduling, shared runtime facilities, and shared HTTP/port contracts. Tier-6/7 libraries (`lucidos-chat`, `lucidos-agent-session`, `lucidos-agent-loop`, `lucidos-tools`, `lucidos-api-proxy`, `lucidos-api-threads`, `lucidos-api-diagnostics`, and `lucidos-api`) own agent execution and the HTTP API. The `lucidos-engine-bin` executable links the libraries and injects the concrete `AgentHost` and ports at startup. See ADR 0392.
 
 ### Tier map
 
@@ -3875,6 +3875,25 @@ An undelivered executable gets one fresh retry per HEAD in a build attempt, then
 Two *scoreboard* measurements of the source-build path after Apply. Per build completion, it counts slot leases and splits duration into first-lease wait, cargo (including any clean), and other first-lease work. It also separates retries, checks between retries, and time outside the leases. A skipped-locked completion counts without a split. When the lease is known but the cargo step is not, the lease hold stays known and its two parts stay unknown.
 
 Per engine change, the *scoreboard* uses the same commit match as rollout proof to find the first successful covering build. It splits the change's pre-build queue into overlap with earlier builds and the remaining start delay, which can include deferral. A change that lands during its covering build counts only the build time after it landed. One completion can cover several changes, so the build counts once. Each covered change records how many changes shared that build. Missing evidence has a reason and does not contribute a zero to the timing samples.
+
+### Frontend refresh breakdown
+A *scoreboard* measurement of frontend refresh after Apply. It groups each
+frontend-only change by the event that proved first live. The two paths are
+`ServedFrontendCommitChanged` and `EngineVersionActivated`. Each path counts
+changes and distinct proof events, and reports the largest shared group.
+Changes without proof stay outside both paths.
+
+For the activation path, the covering build is the first successful build
+that contains the landing. The activated build is the latest successful build
+before activation that matches the activation's engine commit. The intervals
+end at the covering build, the activated build, and activation, respectively.
+Each interval counts only changes with enough evidence. If the activated
+build predates Apply, the change contributes only Apply to proven live.
+
+An engine change was pending at Apply if it landed earlier in the same
+repository and was not yet proven live. That is evidence, not a cause of the
+frontend refresh. Time after the activated build is elapsed time, not a
+record of what the user did.
 
 ### Ready-to-land breakdown
 A *scoreboard* measurement of how much of each closed Ready to land visit was
@@ -4930,12 +4949,9 @@ It is the mount and not the panel because the panel's own children belong to Pre
 Always DERIVED FROM THE DOM (`resolveOverlayMount`: the mount inside a still-connected fullscreen app panel, else null), never from an element a component captured: a ref goes stale the moment its panel is replaced, and a stale host is indistinguishable from "no host", so it refuses a preview whose modal would have been perfectly visible. Identity, not presence, is the test: an app that calls `requestFullscreen` on its own content makes the *iframe* the fullscreen element, no mount resolves inside it, and `filePreviewBlockedReason` turns that into an honest refusal. A DETACHED fullscreen element is the one exception that does not refuse, since fullscreen is ending there anyway. *Pseudo-fullscreen* never sets it, because that panel is painted in the normal layer and `--z-app-fullscreen` (between the header chrome and the modal layer) already puts the overlays above it.
 
 ### App popout
-The open *app* taken out of the shell into a top-level page of its own. Also the header control that does it: `appPopoutAction` in `components/layout/ContentHeaderActions.tsx`, action key `open-in-tab`, class `app-open-in-tab`. Distinct from *pseudo-fullscreen* and from native fullscreen, which both keep the app inside the shell.
+The open *app* in a new tab of its own, also the header control that opens it: `appPopoutAction` in `components/layout/ContentHeaderActions.tsx`, action key `open-in-tab`, class `app-open-in-tab`.
 
-`appPopoutHref()` (`store/actions/apps.ts`) picks the destination, per workspace:
-
-- **Local**: the bare `/<slug>/app/<id>/` app tab, with no host around it (ADR 0044). So the SDK renders its own preview, toast, confirm and prompt when `window.parent === window`.
-- **Remote**: the workspace shell at an *app popout hash* (ADR 0726). A relayed app document runs under an opaque sandbox (ADR 0723), so alone it has no bridge.
+`appPopoutHref()` (`store/actions/apps.ts`) addresses the local or remote workspace shell at an *app popout hash*. The shell opens the same isolated frame in *pseudo-fullscreen*, with the same SDK bridge (ADRs 0726 and 0882). A top-level navigation to an old entry path gets the standalone app wrapper instead (ADR 0883).
 
 Its shape is per-client, and the shape is the whole of it:
 
@@ -4946,7 +4962,7 @@ Its shape is per-client, and the shape is the whole of it:
 That last branch is not a preference. WKWebView drops a `target="_blank"` navigation unless wry was handed an `on_new_window` delegate. Only the panel-preview webview has one, so the anchor there is a dead click with no error. It deliberately avoids `openUrl`. With the experimental in-app browser on, that mounts the url-preview panel inside the shell, over the very app being popped out.
 
 ### App popout hash
-The `#app=<id>[&fragment=<encoded>]` hash a remote *app popout* opens the workspace shell at (ADR 0726). The hash router opens the app through `openAppById`, enters *pseudo-fullscreen*, and strips the hash after one attempt. `appHash.ts` (`store/actions/`) is its one writer and parser. A frontend-only channel, never a `WorkspaceLanding` member, so no Rust mirror reads it.
+The `#app=<id>` hash a local or remote *app popout* opens the workspace shell at (ADRs 0726 and 0882). Optional `fragment`, `thread_id`, and `params` fields carry the app fragment, WIP preview thread, and widget params. `appHash.ts` (`store/actions/`) is its writer and parser. The shell consumes the hash once, then opens the app in *pseudo-fullscreen*. A missing preview is not replaced by the live app.
 
 ### Panel receipt
 The read-only state a **confirmation panel** enters once the user resolves it: the same content-pane panel, now a record of what actually happened, with Close as the only action. Three exist, and they are one pattern rather than three lookalikes. The **sent receipt** (`EmailSentReceipt`, `components/email/EmailConfirmModal.tsx`) shows the recipients, subject, body and attachments that went out; the **install receipt** and **uninstall receipt** (`PluginInstallReceiptPanel` / `PluginUninstallReceiptPanel`, `components/plugins/`) show the files the engine actually wrote or deleted. All three wear the shared `.panel-receipt-*` chip + timestamp in `styles/pages.css`.
@@ -7190,17 +7206,19 @@ Add it here if it's dev-only: engine plumbing, DB schema, test infrastructure, b
 
 Update this file in the same commit that renames or retires the term — same rule as `system-knowhow/glossary.md`. `/harden` flags drift.
 
+## Copilot runtime
+
+### Managed copilot
+
+The GitHub Copilot CLI binary that Lucidos installs under `~/.lucidos/copilot/` from an official `github/copilot-cli` release.
+The managed binary installer verifies its archive before unpacking it.
+
 ## Pi runtime
-
-### Pi pin
-
-The pi version and each platform’s archive name, byte size and SHA-256 hash compiled into Lucidos.
-`scripts/bump-pi.sh` is the only writer.
 
 ### Pi contract suite
 
-The tests under `scripts/pi-contract/` exercise the real pinned pi binary against a scripted model endpoint on loopback.
-A pin change runs this suite to verify the RPC and extension contracts.
+The tests under `scripts/pi-contract/` exercise a real Pi release against a scripted model endpoint on loopback.
+The verdict producer runs the suite to verify the RPC and extension contracts.
 
 ### Gate extension
 

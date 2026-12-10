@@ -322,12 +322,12 @@ pub async fn require_owner_device(
     device_id_override: Option<&str>,
     act: &str,
 ) -> Result<MessageOrigin, super::error::ApiError> {
-    // An app iframe can borrow the shell's device id from localStorage
-    // (ADR 0117, ADR 0144). Apply the same document check as secret reveal.
-    if !super::secret_reveal::reveal_request_allowed(
-        headers,
-        super::secret_reveal::RefererRule::WhenPresent,
-    ) {
+    if !super::browser_origin::browser_request_allowed(headers)
+        || !super::secret_reveal::reveal_request_allowed(
+            headers,
+            super::secret_reveal::RefererRule::WhenPresent,
+        )
+    {
         crate::log_legacy!(
             "[Actor] Refusing an owner-only action from an app document or device session"
         );
@@ -461,13 +461,169 @@ pub async fn require_user_actor_response(
         .map_err(|e| e.into_response())
 }
 
+// INVARIANT: `DualSupport` and `LUCIDOS_ENFORCE_OWNER_APPROVAL` are a tracked
+// temporary rollback toggle (`docs/temporary-measures.md`,
+// "`LUCIDOS_ENFORCE_OWNER_APPROVAL` dual-support rollback toggle"). Delete both
+// once enforcing mode has held across two production releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerApprovalMode {
+    /// Phase 2 dual-support mode: verify any presented owner-approval claim
+    /// and log telemetry when a cookie-only request arrives without one.
+    DualSupport,
+    /// Enforcing mode: refuse any permission-card answer lacking a valid
+    /// gateway-stamped owner-approval claim.
+    Enforcing,
+}
+
+fn parse_owner_approval_mode(value: Option<&str>) -> OwnerApprovalMode {
+    let disabled = value.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+    });
+    if disabled {
+        OwnerApprovalMode::DualSupport
+    } else {
+        OwnerApprovalMode::Enforcing
+    }
+}
+
+pub fn owner_approval_mode() -> OwnerApprovalMode {
+    let val = std::env::var("LUCIDOS_ENFORCE_OWNER_APPROVAL").ok();
+    parse_owner_approval_mode(val.as_deref())
+}
+
+pub fn approval_thread_id(card_thread: Option<Uuid>, headers: &axum::http::HeaderMap) -> String {
+    if let Some(id) = card_thread {
+        return id.to_string();
+    }
+    headers
+        .get(lucidos_gateway_stamp::owner_approval::HEADER_APPROVAL_THREAD_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+pub async fn require_owner_approval(
+    headers: &axum::http::HeaderMap,
+    pool: &PgPool,
+    event_bus: &crate::engine::event_bus::EventBus,
+    binding: &lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding<'_>,
+    act: &str,
+) -> Result<MessageOrigin, super::error::ApiError> {
+    require_owner_approval_with_mode(
+        headers,
+        pool,
+        event_bus,
+        binding,
+        act,
+        owner_approval_mode(),
+    )
+    .await
+}
+
+pub async fn require_owner_approval_with_mode(
+    headers: &axum::http::HeaderMap,
+    pool: &PgPool,
+    event_bus: &crate::engine::event_bus::EventBus,
+    binding: &lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding<'_>,
+    act: &str,
+    mode: OwnerApprovalMode,
+) -> Result<MessageOrigin, super::error::ApiError> {
+    use super::gateway_stamp::OwnerApprovalVerification;
+    use lucidos_gateway_stamp::owner_approval::{
+        REASON_APPROVAL_ATTESTATION_REQUIRED, REASON_APPROVAL_SIGNATURE_INVALID,
+    };
+
+    let actor = require_owner_device(headers, pool, event_bus, None, act)
+        .await
+        .map_err(|mut refusal| {
+            refusal.status = axum::http::StatusCode::FORBIDDEN;
+            refusal
+        })?;
+    let MessageOrigin::Device { ref device_id } = actor else {
+        return Err(OwnerGateRefusal::NotAPerson.render(act));
+    };
+
+    match super::gateway_stamp::verify_owner_approval(headers, device_id, binding) {
+        OwnerApprovalVerification::Verified { .. } => Ok(actor),
+        OwnerApprovalVerification::Invalid => {
+            crate::log_legacy!(
+                "[Actor] Refusing permission-card '{}' on thread '{}': invalid or mismatched owner-approval claim for device '{}'",
+                binding.card_kind.as_str(),
+                binding.thread_id,
+                device_id
+            );
+            Err(super::error::ApiError::new(
+                axum::http::StatusCode::FORBIDDEN,
+                format!(
+                    "The permission signature could not be verified to {act}. \
+                     Retry from the Lucidos shell."
+                ),
+            )
+            .with_reason(REASON_APPROVAL_SIGNATURE_INVALID))
+        }
+        OwnerApprovalVerification::Missing => match mode {
+            OwnerApprovalMode::Enforcing => {
+                crate::log_legacy!(
+                    "[Actor] Refusing permission-card '{}' on thread '{}' for device '{}': missing owner-approval claim",
+                    binding.card_kind.as_str(),
+                    binding.thread_id,
+                    device_id
+                );
+                Err(super::error::ApiError::new(
+                    axum::http::StatusCode::FORBIDDEN,
+                    format!(
+                        "Permission attestation is required to {act}. \
+                         Confirm your session in the Lucidos shell and retry."
+                    ),
+                )
+                .with_reason(REASON_APPROVAL_ATTESTATION_REQUIRED))
+            }
+            OwnerApprovalMode::DualSupport => {
+                crate::log_legacy!(
+                    "[Actor] Telemetry: permission-card '{}' on thread '{}' answered by device '{}' without owner-approval claim (dual-support mode)",
+                    binding.card_kind.as_str(),
+                    binding.thread_id,
+                    device_id
+                );
+                Ok(actor)
+            }
+        },
+    }
+}
+
 pub async fn answering_actor(
     pool: &PgPool,
     event_bus: &crate::engine::event_bus::EventBus,
     headers: &axum::http::HeaderMap,
     thread_id: Uuid,
     tool_use_id: &str,
+    answer: &crate::engine::thread_events::AnswerKind,
 ) -> Result<Option<MessageOrigin>, super::error::ApiError> {
+    answering_actor_with_mode(
+        pool,
+        event_bus,
+        headers,
+        thread_id,
+        tool_use_id,
+        answer,
+        owner_approval_mode(),
+    )
+    .await
+}
+
+pub async fn answering_actor_with_mode(
+    pool: &PgPool,
+    event_bus: &crate::engine::event_bus::EventBus,
+    headers: &axum::http::HeaderMap,
+    thread_id: Uuid,
+    tool_use_id: &str,
+    answer: &crate::engine::thread_events::AnswerKind,
+    mode: OwnerApprovalMode,
+) -> Result<Option<MessageOrigin>, super::error::ApiError> {
+    use lucidos_gateway_stamp::owner_approval::{OwnerApprovalBinding, OwnerApprovalCardKind};
+
     let engine_card =
         crate::engine::ports::event_wait::is_engine_card(pool, thread_id, tool_use_id)
             .await
@@ -480,19 +636,26 @@ pub async fn answering_actor(
     if !engine_card {
         return Ok(user_actor(headers, None));
     }
-    require_owner_device(
+    let thread_str = thread_id.to_string();
+    let decision = answer.canonical_approval_decision();
+    let binding = OwnerApprovalBinding {
+        card_kind: OwnerApprovalCardKind::AnswerQuestion,
+        thread_id: &thread_str,
+        card_or_request_id: tool_use_id,
+        decision: &decision,
+        persist_scope: "",
+        always_deny: false,
+    };
+    require_owner_approval_with_mode(
         headers,
         pool,
         event_bus,
-        None,
+        &binding,
         "answer a permission request",
+        mode,
     )
     .await
     .map(Some)
-    .map_err(|mut refusal| {
-        refusal.status = axum::http::StatusCode::FORBIDDEN;
-        refusal
-    })
 }
 
 fn header_str(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
@@ -500,4 +663,27 @@ fn header_str(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod owner_approval_mode_tests {
+    use super::{parse_owner_approval_mode, OwnerApprovalMode};
+
+    #[test]
+    fn parses_rollback_values_and_defaults_to_enforcing() {
+        for raw in ["0", "false", "FALSE", "off", "OFF", " off "] {
+            assert_eq!(
+                parse_owner_approval_mode(Some(raw)),
+                OwnerApprovalMode::DualSupport,
+                "expected DualSupport for {raw:?}"
+            );
+        }
+        for raw in [None, Some(""), Some("1"), Some("true"), Some("on")] {
+            assert_eq!(
+                parse_owner_approval_mode(raw),
+                OwnerApprovalMode::Enforcing,
+                "expected Enforcing for {raw:?}"
+            );
+        }
+    }
 }

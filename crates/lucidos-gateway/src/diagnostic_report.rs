@@ -1,0 +1,471 @@
+use crate::{
+    auth::{self, AuthenticatedDevice, AuthenticatedLocalProcess},
+    diagnostic_bundle::{self, BuiltReport},
+    diagnostic_drop::{self, Ciphertext},
+    diagnostic_transport,
+    error::ApiError,
+    registry::Workspace,
+    remote_gateways::RemoteGateway,
+    server::GatewayState,
+};
+use axum::{
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use lucidos_diagnostic_log::{
+    bundle::{
+        Note, Recording, ReportDestination, ReportRequest, SentResult,
+        BROWSER_AND_AGENT_EXPORT_HOLD, MAINTAINER_KEYS, MAINTAINER_UNAVAILABLE, MAX_NOTE_CHARS,
+        NOTE_CONSENT,
+    },
+    sent::{SentReport, SentReports},
+    snapshot::{SnapshotRequest, MAX_REPORT_REQUEST_BYTES},
+};
+use lucidos_gateway_stamp::{diagnostic_send, HEADER_DEVICE_SESSION, HEADER_GATEWAY_STAMP};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+static OPERATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+pub(crate) fn router() -> Router<GatewayState> {
+    export_routes().route_layer(axum::middleware::from_fn(export_availability))
+}
+
+async fn export_availability(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, ApiError> {
+    if let Some(reason) = BROWSER_AND_AGENT_EXPORT_HOLD {
+        return Err(ApiError::with_status(StatusCode::SERVICE_UNAVAILABLE, reason).unchanged());
+    }
+    Ok(next.run(request).await)
+}
+
+fn export_routes() -> Router<GatewayState> {
+    Router::new()
+        .route("/~/api/v1/diagnostic-bundles/options", get(options))
+        .route("/~/api/v1/diagnostic-bundles/send", post(send))
+        .route("/~/api/v1/diagnostic-bundles/download", post(download))
+        .route(diagnostic_send::AGENT_SEND_PATH, post(send_agent))
+        .layer(DefaultBodyLimit::max(MAX_REPORT_REQUEST_BYTES))
+        .layer(axum::middleware::from_fn(crate::control::control_authz))
+}
+
+fn owner_device(
+    state: &GatewayState,
+    device: Option<Extension<AuthenticatedDevice>>,
+    headers: &HeaderMap,
+) -> Result<AuthenticatedDevice, ApiError> {
+    let refusal = || ApiError::forbidden("An owner device must confirm diagnostic reports");
+    let Extension(device) = device.ok_or_else(refusal)?;
+    if headers.contains_key(auth::HEADER_AGENT_ORIGIN_TOKEN)
+        || headers.contains_key(HEADER_DEVICE_SESSION)
+        || !state
+            .paired_devices()
+            .devices
+            .iter()
+            .any(|pair| pair.id == device.id)
+    {
+        return Err(refusal());
+    }
+    Ok(device)
+}
+
+#[derive(Deserialize)]
+struct OptionRequest {
+    source: String,
+    #[serde(default)]
+    contextual: bool,
+}
+
+#[derive(Serialize)]
+struct DestinationOption {
+    destination: ReportDestination,
+    label: String,
+    consent: String,
+    unavailable: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ReportOptions {
+    destinations: Vec<DestinationOption>,
+    unreachable_gateways: Vec<String>,
+    note_max_chars: usize,
+    note_consent: &'static str,
+}
+
+async fn options(
+    State(state): State<GatewayState>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    headers: HeaderMap,
+    Query(request): Query<OptionRequest>,
+) -> Result<Json<ReportOptions>, ApiError> {
+    let device = owner_device(&state, device, &headers)?;
+    let workspaces = state.registered_workspaces();
+    if !workspaces.iter().any(|ws| ws.id == request.source) {
+        return Err(ApiError::not_found(
+            "Open the source workspace directly on its gateway to send diagnostics",
+        ));
+    }
+    let option = |destination: ReportDestination, label, unavailable| DestinationOption {
+        consent: destination.consent(request.contextual),
+        destination,
+        label,
+        unavailable,
+    };
+    let mut destinations = vec![option(
+        ReportDestination::Maintainer,
+        "Lucidos maintainer".into(),
+        MAINTAINER_KEYS.is_empty().then_some(MAINTAINER_UNAVAILABLE),
+    )];
+    destinations.extend(workspaces.into_iter().map(|ws| {
+        option(
+            ReportDestination::Workspace { workspace: ws.id },
+            ws.name,
+            None,
+        )
+    }));
+    let mut unreachable_gateways = Vec::new();
+    for remote in crate::remote_workspaces::list_for_device(&state, Some(&device)).await {
+        match remote.listing {
+            crate::remote_workspaces::Listing::Reachable { workspaces } => {
+                destinations.extend(workspaces.into_iter().map(|ws| {
+                    option(
+                        ReportDestination::PairedWorkspace {
+                            pairing: remote.gateway.clone(),
+                            workspace: ws.id,
+                            pairing_id: remote.pairing_id.clone(),
+                        },
+                        format!("{} @{}", ws.name, remote.gateway),
+                        None,
+                    )
+                }));
+            }
+            crate::remote_workspaces::Listing::Unreachable { .. } => {
+                unreachable_gateways.push(remote.gateway)
+            }
+        }
+    }
+    Ok(Json(ReportOptions {
+        destinations,
+        unreachable_gateways,
+        note_max_chars: MAX_NOTE_CHARS,
+        note_consent: NOTE_CONSENT,
+    }))
+}
+
+struct Report {
+    source: Workspace,
+    destination: ReportDestination,
+    options: SnapshotRequest,
+}
+
+impl Report {
+    fn new(state: &GatewayState, request: ReportRequest) -> Result<Self, ApiError> {
+        let source = state
+            .registered_workspaces()
+            .into_iter()
+            .find(|ws| ws.id == request.source)
+            .ok_or_else(|| ApiError::not_found("The source workspace is not registered"))?;
+        if request.destination == ReportDestination::Maintainer && MAINTAINER_KEYS.is_empty() {
+            return Err(maintainer_unavailable());
+        }
+        let note = request
+            .note
+            .as_deref()
+            .filter(|note| !note.is_empty())
+            .map(Note::new)
+            .transpose()
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+        Ok(Self {
+            source,
+            destination: request.destination,
+            options: SnapshotRequest {
+                note,
+                context: request.context,
+            },
+        })
+    }
+
+    async fn collect(&mut self, state: &GatewayState) -> Result<BuiltReport, ApiError> {
+        diagnostic_bundle::collect(
+            state,
+            &self.source,
+            self.destination.rendering(),
+            std::mem::take(&mut self.options),
+        )
+        .await
+        .map_err(|_| {
+            ApiError::with_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not prepare the diagnostic bundle",
+            )
+            .unchanged()
+        })
+    }
+}
+
+enum Receiver {
+    Maintainer,
+    Local(String),
+    Paired {
+        remote: Box<RemoteGateway>,
+        target: String,
+    },
+}
+
+impl Receiver {
+    fn resolve(state: &GatewayState, destination: &ReportDestination) -> Result<Self, ApiError> {
+        match destination {
+            ReportDestination::Workspace { workspace } => state
+                .registered_workspaces()
+                .into_iter()
+                .find(|entry| entry.id == *workspace)
+                .map(|entry| Self::Local(entry.id))
+                .ok_or_else(|| ApiError::not_found("The receiving workspace is not registered")),
+            ReportDestination::PairedWorkspace {
+                pairing,
+                workspace,
+                pairing_id,
+            } => {
+                if !lucidos_gateway_stamp::is_plain_target(workspace) {
+                    return Err(ApiError::bad_request("Invalid paired workspace identifier"));
+                }
+                let (remote, _) = state
+                    .remote_gateways()
+                    .pairing_snapshot(pairing)
+                    .ok_or_else(|| ApiError::not_found("The receiving gateway is not paired"))?;
+                if remote.pairing_id != *pairing_id {
+                    return Err(ApiError::conflict(
+                        "The receiving pairing changed. Reopen diagnostics to select it again.",
+                    ));
+                }
+                Ok(Self::Paired {
+                    remote: Box::new(remote),
+                    target: workspace.clone(),
+                })
+            }
+            ReportDestination::Maintainer => Ok(Self::Maintainer),
+        }
+    }
+}
+
+async fn send(
+    State(state): State<GatewayState>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    headers: HeaderMap,
+    Json(request): Json<ReportRequest>,
+) -> Result<Json<SentResult>, ApiError> {
+    let device = owner_device(&state, device, &headers)?;
+    send_report(state, request, Consent::Device(device)).await
+}
+
+enum Consent {
+    Device(AuthenticatedDevice),
+    Spent(String),
+}
+
+async fn send_agent(
+    State(state): State<GatewayState>,
+    local: Option<Extension<AuthenticatedLocalProcess>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<SentResult>, ApiError> {
+    let refusal = || {
+        ApiError::forbidden(
+            "An owner-approved diagnostic send must enter through its source engine",
+        )
+    };
+    if local.is_none() {
+        return Err(refusal());
+    }
+    let field = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let permission = field(diagnostic_send::HEADER_APPROVAL).ok_or_else(refusal)?;
+    let stamp = field(HEADER_GATEWAY_STAMP).ok_or_else(refusal)?;
+    let request: ReportRequest = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad_request("Invalid diagnostic request"))?;
+    let key = state.stamp_key(&request.source).ok_or_else(refusal)?;
+    if !key.verify_now(
+        stamp,
+        diagnostic_send::claim(&request.source, permission, &diagnostic_send::digest(&body)),
+    ) {
+        return Err(refusal());
+    }
+    send_report(state, request, Consent::Spent(permission.into())).await
+}
+
+async fn send_report(
+    state: GatewayState,
+    request: ReportRequest,
+    consent: Consent,
+) -> Result<Json<SentResult>, ApiError> {
+    let report = Report::new(&state, request)?;
+    let receiver = Receiver::resolve(&state, &report.destination)?;
+    let permit = OPERATIONS.try_acquire().map_err(|_| busy())?;
+    let device_id = match consent {
+        Consent::Device(device) => Some(device.id),
+        Consent::Spent(permission) => {
+            state
+                .paired_gateways()
+                .accept_operation_nonce(&report.source.id, &permission)
+                .map_err(ApiError::conflict)?;
+            None
+        }
+    };
+    // INVARIANT: A disconnected caller cannot leave a delivered bundle without a receipt attempt.
+    tokio::spawn(async move {
+        let _permit = permit;
+        deliver(state, report, receiver, device_id).await.map(Json)
+    })
+    .await
+    .map_err(|_| ApiError::internal("The diagnostic send did not complete"))?
+}
+
+async fn deliver(
+    state: GatewayState,
+    mut report: Report,
+    receiver: Receiver,
+    device_id: Option<String>,
+) -> Result<SentResult, ApiError> {
+    let BuiltReport { bytes, sources } = report.collect(&state).await?;
+    let id = SentReport::new_id();
+    let claim = || {
+        diagnostic_transport::delivery(
+            &format!("workspace:{}", report.source.id),
+            &id.to_string(),
+            &bytes,
+        )
+    };
+    let plain_size = bytes.len();
+    let (report_code, size_bytes) = match receiver {
+        Receiver::Maintainer => {
+            let ciphertext = encrypt(bytes).await?;
+            let size = ciphertext.len();
+            (
+                Some(String::from(diagnostic_drop::upload(ciphertext).await?)),
+                size,
+            )
+        }
+        Receiver::Local(target) => {
+            diagnostic_transport::send_local(&state, &target, claim()?, bytes).await?;
+            (None, plain_size)
+        }
+        Receiver::Paired { remote, target } => {
+            diagnostic_transport::send_paired(&state, &remote, &target, claim()?, bytes).await?;
+            (None, plain_size)
+        }
+    };
+    let destination = report.destination.label();
+    let receipt = SentReport {
+        id,
+        destination: destination.clone(),
+        report_code: report_code.clone(),
+        size_bytes: size_bytes as u64,
+        sources,
+        device_id,
+    };
+    let recording = record_sent(&state, &report.source, receipt).await;
+    Ok(SentResult {
+        destination,
+        report_code,
+        recording,
+    })
+}
+
+async fn record_sent(state: &GatewayState, workspace: &Workspace, report: SentReport) -> Recording {
+    let dir = workspace.resolve_dir(state.app_data());
+    let saved = tokio::task::spawn_blocking(move || SentReports::new(&dir).record(&report)).await;
+    if !matches!(saved, Ok(Ok(()))) {
+        crate::log!("diagnostic report delivery succeeded but receipt storage failed");
+        return Recording::Unavailable;
+    }
+    let Some(address) = state.engine_address(&workspace.id) else {
+        return Recording::Pending;
+    };
+    let request = axum::http::Request::post("/api/v1/diagnostic-bundles/sent")
+        .body(Body::empty())
+        .expect("static diagnostic receipt request");
+    let result = tokio::time::timeout(
+        Duration::from_secs(12),
+        crate::engine_hop::send(
+            &address,
+            request,
+            crate::engine_hop::Credential::Local(state.local_token()),
+        ),
+    )
+    .await;
+    if matches!(result, Ok(Ok(response)) if response.status().is_success()) {
+        Recording::Recorded
+    } else {
+        Recording::Pending
+    }
+}
+
+fn busy() -> ApiError {
+    ApiError::too_many_requests("Another diagnostic report is being prepared")
+}
+
+fn maintainer_unavailable() -> ApiError {
+    ApiError::with_status(StatusCode::SERVICE_UNAVAILABLE, MAINTAINER_UNAVAILABLE).unchanged()
+}
+
+async fn encrypt(bytes: Vec<u8>) -> Result<Ciphertext, ApiError> {
+    let error =
+        || ApiError::internal("Could not encrypt the maintainer diagnostic bundle").unchanged();
+    tokio::task::spawn_blocking(move || Ciphertext::encrypt(&bytes, MAINTAINER_KEYS))
+        .await
+        .map_err(|_| error())?
+        .map_err(|_| error())
+}
+
+async fn download(
+    State(state): State<GatewayState>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    headers: HeaderMap,
+    Json(request): Json<ReportRequest>,
+) -> Result<Response, ApiError> {
+    owner_device(&state, device, &headers)?;
+    let mut report = Report::new(&state, request)?;
+    Receiver::resolve(&state, &report.destination)?;
+    let permit = OPERATIONS.try_acquire().map_err(|_| busy())?;
+    let maintainer = report.destination == ReportDestination::Maintainer;
+    let bytes = tokio::spawn(async move {
+        let _permit = permit;
+        let bytes = report.collect(&state).await?.bytes;
+        if maintainer {
+            Ok(encrypt(bytes).await?.into_bytes())
+        } else {
+            Ok::<_, ApiError>(bytes)
+        }
+    })
+    .await
+    .map_err(|_| ApiError::internal("The diagnostic download did not complete"))??;
+    let (media, filename) = if maintainer {
+        (
+            "application/octet-stream",
+            "attachment; filename=diagnostics.age",
+        )
+    } else {
+        (
+            "application/zstd",
+            "attachment; filename=diagnostics.json.zst",
+        )
+    };
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, media),
+            (header::CONTENT_DISPOSITION, filename),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+#[path = "diagnostic_report_tests.rs"]
+mod tests;

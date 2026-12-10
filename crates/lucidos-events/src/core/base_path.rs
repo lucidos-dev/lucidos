@@ -2,6 +2,10 @@ pub fn inject_base_href(html: &str, prefix: &str) -> String {
     if prefix == "/" {
         return html.to_string();
     }
+    inject_base_href_always(html, prefix)
+}
+
+pub fn inject_base_href_always(html: &str, prefix: &str) -> String {
     insert_into_head(html, &format!("<base href=\"{}\">", escape_attr(prefix)))
 }
 
@@ -102,6 +106,15 @@ mod tests {
     fn inject_base_href_root_is_noop() {
         let html = "<html><head></head></html>";
         assert_eq!(inject_base_href(html, "/"), html);
+    }
+
+    #[test]
+    fn inject_base_href_always_roots_relative_assets_at_the_prefix() {
+        let html = "<html><head></head></html>";
+        assert_eq!(
+            inject_base_href_always(html, "/"),
+            "<html><head><base href=\"/\"></head></html>"
+        );
     }
 
     #[test]

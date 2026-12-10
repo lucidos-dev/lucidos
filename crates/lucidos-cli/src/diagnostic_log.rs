@@ -33,7 +33,7 @@ pub(crate) fn cmd_query(
     Ok(())
 }
 
-fn build_query_params(filters: &QueryFilters<'_>) -> Vec<(&'static str, String)> {
+pub(crate) fn build_query_params(filters: &QueryFilters<'_>) -> Vec<(&'static str, String)> {
     let mut params: Vec<(&'static str, String)> = Vec::new();
     let mut push = |key, value: Option<String>| {
         if let Some(value) = value {

@@ -122,6 +122,7 @@ for (const [surface, flags, match] of [
     ]);
     assert.equal(change.firstObservedLiveAt, 20 * MIN);
     assert.equal(change.liveAt, null);
+    assert.equal(change.liveProof, null);
     assert.deepEqual(change.leadTime, { unknown: 'live-unproven' });
     assert.deepEqual(change.visits.at(-1), { stage: 'landed', start: 4 * MIN, end: null, endUnknown: true });
   });
@@ -137,8 +138,26 @@ for (const [surface, flags, match] of [
     ]);
     assert.deepEqual(changes.map((c) => c.liveAt), [20 * MIN, 20 * MIN, 20 * MIN]);
     assert.deepEqual(changes.map((c) => c.firstObservedLiveAt), [20 * MIN, 20 * MIN, 20 * MIN]);
+    assert.deepEqual(changes.map((c) => c.liveProof), Array(3).fill({ seq: 20, type: 'EngineVersionActivated' }));
   });
 }
+
+test('frontend proof names the first matching event even when two events share a timestamp', () => {
+  const repo = '/work/example-repo';
+  for (const first of [activate(8, '1111111111', '2222222222'), serve(8, '2222222222')]) {
+    const second = first.type === 'EngineVersionActivated'
+      ? serve(9, '2222222222') : activate(9, '1111111111', '2222222222');
+    const [, change] = rolloutChanges([
+      activate(1, '0000000000', '0000000000'),
+      ...landing(4, '1', repo, { requires_restart: true }),
+      ...landing(7, '2', repo, { client_update: true }),
+      first,
+      { ...second, at: first.at },
+    ]);
+    assert.equal(change.liveAt, first.at);
+    assert.deepEqual(change.liveProof, { seq: first.seq, type: first.type });
+  }
+});
 
 test('an unresolvable activation after Apply leaves the first engine match unproven', () => {
   const [change] = rolloutChanges([
@@ -212,6 +231,7 @@ test('a frontend snapshot with no source commit after Apply makes rollout unprov
     serve(6, '1111111111'),
   ]);
   assert.equal(change.firstObservedLiveAt, 6 * MIN);
+  assert.equal(change.liveProof, null);
   assert.deepEqual(change.leadTime, { unknown: 'live-unproven' });
 });
 
@@ -224,6 +244,7 @@ test('a revert before the matching rollout leaves rollout unknown', () => {
   ]);
   assert.equal(change.liveAt, null);
   assert.deepEqual(change.leadTime, { unknown: 'live-unproven' });
+  assert.equal(change.liveProof, null);
   assert.equal(change.visits.at(-1).endUnknown, true);
 });
 

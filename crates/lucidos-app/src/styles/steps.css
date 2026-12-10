@@ -83,11 +83,7 @@
 }
 
 .inline-step.error .step-icon,
-.inline-step.error .step-fold {
-    color: var(--accent-red);
-}
-
-
+.inline-step.error .step-fold,
 .inline-step.empty .step-icon,
 .inline-step.unfinished .step-icon {
     color: var(--text-muted);

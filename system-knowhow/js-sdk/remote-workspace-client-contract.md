@@ -12,7 +12,7 @@ It checks both the remote gateway and its running engine for a compatible client
 The health response advertises `workspace_client`; this is separate from SDK method availability.
 The generated client version adds no `lucidos.*` method or permission.
 
-Remote app documents remain opaque, including standalone remote app tabs.
+Remote app documents remain opaque. A popout opens the isolated frame in the selected workspace shell.
 Their scoped file passes bind the serving workspace while URLs retain the remote alias.
 Use the SDK bridge for private operations; public SDK assets and fonts remain readable.
 
@@ -145,14 +145,15 @@ What your frame does not get, and why:
 - **Reading the clipboard** (a choice). `navigator.clipboard.readText()` is
   refused, because a read would hand your app whatever the user last copied.
 - **The camera and the microphone** (a browser limit). `getUserMedia` fails in
-  a frame, because both browsers refuse media capture to an opaque origin. An
-  app that needs either must run in its own tab.
+  a frame, because browsers refuse media capture to an opaque origin. The app
+  popout uses the same frame, so neither surface can capture directly.
 - **The OS share sheet** (a browser limit). `navigator.share` is refused, and
   iOS refuses the delegation anyway. Call `lucidos.ui.openExternal(url)`, which
   opens the link in a new tab, or through the host where the host must choose.
 
-Popups and OAuth are untouched. In its own browser tab an app is a top-level
-document, not a frame, so it keeps every direct path.
+Popups and OAuth keep their normal SDK paths. A local or remote app popout is
+another workspace shell with the same opaque frame and SDK bridge. It does not
+share the shell's storage or get direct access to the workspace API.
 
 **One link shape needs `sdk.js`:** `<a href="report.pdf" download>` on one of
 your bundled files. A browser ignores `download` on a cross-origin link, and

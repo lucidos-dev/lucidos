@@ -248,7 +248,7 @@ struct ChildCompletion {
 /// `revived_at` is a fencing token, not bookkeeping. The rollback matches on
 /// it. Any revive landing between the wake and the failure re-stamps the row,
 /// so the rollback then no-ops instead of settling a live turn.
-/// Both previous values are carried so the rollback is a true restore. Keeping
+/// All three previous values are carried so the rollback is a true restore. Keeping
 /// the new stamp would sort the thread by a revive that was undone. It would
 /// also break the fence for a second wake unwinding behind this one.
 ///
@@ -269,6 +269,8 @@ pub struct ParentWake {
     pub prev_revived_at: Option<chrono::DateTime<Utc>>,
     #[doc(hidden)]
     pub revived_at: chrono::DateTime<Utc>,
+    #[doc(hidden)]
+    pub prev_unproposed_reason: Option<String>,
 }
 
 impl EventBus {
@@ -1323,18 +1325,22 @@ impl EventBus {
             String,
             Option<chrono::DateTime<Utc>>,
             chrono::DateTime<Utc>,
+            Option<String>,
         );
         let row: Option<WakeRow> = match sqlx::query_as(&format!(
             "UPDATE thread_summaries t \
              SET archive_state = $2, \
                  status = CASE WHEN t.status = {waiting_for_user_answer} \
                                THEN t.status ELSE {running} END, \
+                 coding_agent_unproposed_reason = CASE WHEN t.status = {waiting_for_user_answer} \
+                               THEN t.coding_agent_unproposed_reason ELSE NULL END, \
                  last_revived_at = NOW() \
-             FROM (SELECT thread_id, status, last_revived_at \
+             FROM (SELECT thread_id, status, last_revived_at, coding_agent_unproposed_reason \
                    FROM thread_summaries WHERE thread_id = $1 FOR UPDATE) prev \
              WHERE t.thread_id = prev.thread_id \
              RETURNING t.active_children_count::bigint, t.total_children_count::bigint, \
-                       prev.status, prev.last_revived_at, t.last_revived_at",
+                       prev.status, prev.last_revived_at, t.last_revived_at, \
+                       prev.coding_agent_unproposed_reason",
             waiting_for_user_answer = ThreadStatus::WaitingForUserAnswer.sql_literal(),
             running = ThreadStatus::Running.sql_literal(),
         ))
@@ -1353,7 +1359,8 @@ impl EventBus {
                 return None;
             }
         };
-        let (active, total, prev_status, prev_revived_at, revived_at) = row?;
+        let (active, total, prev_status, prev_revived_at, revived_at, prev_unproposed_reason) =
+            row?;
         self.request_archive_recount(parent_id);
         let aggregate =
             match crate::core::store::fetch_thread_aggregate(&self.pool, parent_id).await {
@@ -1372,6 +1379,7 @@ impl EventBus {
             prev_status,
             prev_revived_at,
             revived_at,
+            prev_unproposed_reason,
         })
     }
 
@@ -1399,13 +1407,22 @@ impl EventBus {
     pub async fn undo_parent_wake(pool: &sqlx::PgPool, parent_id: Uuid, wake: Option<&ParentWake>) {
         let Some(wake) = wake else { return };
         if let Err(e) = sqlx::query(
-            "UPDATE thread_summaries SET status = $2, last_revived_at = $3 \
+            "UPDATE thread_summaries \
+             SET status = $2, \
+                 last_revived_at = $3, \
+                 coding_agent_unproposed_reason = CASE \
+                     WHEN coding_agent_unproposed_reason IS NOT NULL \
+                         THEN coding_agent_unproposed_reason \
+                     WHEN coding_agent_change_state = 'unproposed' THEN $5 \
+                     ELSE NULL \
+                 END \
              WHERE thread_id = $1 AND last_revived_at = $4",
         )
         .bind(parent_id)
         .bind(&wake.prev_status)
         .bind(wake.prev_revived_at)
         .bind(wake.revived_at)
+        .bind(&wake.prev_unproposed_reason)
         .execute(pool)
         .await
         {

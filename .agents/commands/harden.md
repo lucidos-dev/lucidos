@@ -295,7 +295,7 @@ before Phase 5.
 
 ```bash
 lucidos events emit HardenRunCompleted --summary "harden iteration <n>: <pass|fail>" \
-  --payload "{\"thread_id\": \"$LUCIDOS_THREAD_ID\", \"branch\": \"$(git branch --show-current)\", \"head_sha\": \"$(git rev-parse HEAD)\", \"iteration\": <n>, \"verdict\": \"<pass|fail>\", \"failed_phase\": \"<phase, or empty on pass>\", \"tier\": \"<full|fast>\", \"findings\": {\"code_review\": <n>, \"other_model\": <n>, \"fixed\": <n>}, \"reviewers\": [{\"family\": \"<claude_code|codex|pi>\", \"status\": \"<verdict|no-verdict|unavailable|skipped>\", \"findings\": <n>}], \"suites\": $(./scripts/harden-suites.sh timings)}"
+  --payload "{\"thread_id\": \"$LUCIDOS_THREAD_ID\", \"branch\": \"$(git branch --show-current)\", \"head_sha\": \"$(git rev-parse HEAD)\", \"iteration\": <n>, \"verdict\": \"<pass|fail>\", \"failed_phase\": \"<phase, or empty on pass>\", \"tier\": \"<full|fast>\", \"findings\": {\"code_review\": <n>, \"other_model\": <n>, \"fixed\": <n>}, \"reviewers\": [{\"family\": \"<claude_code|pi|copilot>\", \"status\": \"<verdict|no-verdict|unavailable|skipped>\", \"findings\": <n>}], \"suites\": $(./scripts/harden-suites.sh timings)}"
 ```
 
 - `failed_phase` names the gate that failed, such as `4.5 prose` or
@@ -310,9 +310,11 @@ lucidos events emit HardenRunCompleted --summary "harden iteration <n>: <pass|fa
   findings from the parent's own family or inline review. `other_model` counts
   findings from other review sub-thread families (0 on inline runs). `fixed`
   is how many findings led to a fix.
-- `reviewers` lists one entry per coding-agent family (`claude_code`, `codex`,
-  `pi`) with its `status` (`verdict`, `no-verdict`, `unavailable`, or
-  `skipped`) and `findings` count.
+- `reviewers` lists one entry per review family returned by the roster
+  (`claude_code`, `pi`, `copilot`) with its `status` (`verdict`, `no-verdict`,
+  `unavailable`, or `skipped`) and `findings` count. Do not call or list
+  `codex`: Codex reviews are disabled (ADR 0858). Use an OpenAI model with Pi
+  instead.
 - A domain event carries no thread of its own, so `thread_id` is what ties the
   run to its thread. The auto-compact trial counts these
   (`docs/plans/2026-10-13-auto-compact-trial-and-successor-threads.md`).
@@ -656,9 +658,11 @@ don't need an entry; recurring-shaped ones do.
   directly. List 🟡 nits and Phase 1 `cleanup` findings without fixing them,
   and do not ask the user about them. A fix can void the early suite run and
   start another iteration (ADR 0476).
-- **Either way, report every review family and its outcome.** List Claude,
-  Codex and Pi with each result (`verdict`, `NO VERDICT` with its cause
-  verbatim, `unavailable` with its reason verbatim, or `inline fallback`).
+- **Either way, report every review family returned by the roster and its
+  outcome.** List each returned family (`Claude Code`, `Pi`, `Copilot`) with
+  its result (`verdict`, `NO VERDICT` with its cause verbatim, `unavailable`
+  with its reason verbatim, or `inline fallback`). Do not call or report Codex
+  as a reviewer (disabled by ADR 0858; OpenAI-model reviews run through Pi).
 - **Keep fixes convergent (ADR 0846).** Prefer fail-closed refusal over adding
   new parser state machines. Defer pre-existing issues outside the branch diff
   to follow-up threads instead of expanding scope mid-harden.

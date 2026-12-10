@@ -25,12 +25,14 @@ CODEGEN_INPUT_ROOTS=(
     packages/lucidos-sdk/src/index.ts
     crates/lucidos-agent-claude-code
     crates/lucidos-agent-codex
+    crates/lucidos-agent-copilot
     crates/lucidos-agent-loop
     crates/lucidos-agent-pi
     crates/lucidos-agent-sandbox
     crates/lucidos-agent-session
     crates/lucidos-agent-verdicts
     crates/lucidos-api
+    crates/lucidos-api-diagnostics
     crates/lucidos-api-proxy
     crates/lucidos-api-threads
     crates/lucidos-build-slot

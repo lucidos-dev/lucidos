@@ -12,6 +12,10 @@ fn question_tools_are_suppressed_other_tools_are_not() {
     assert!(is_user_question_tool(
         crate::runtime::MCP_ASK_USER_QUESTION_TOOL
     ));
+    assert!(is_user_question_tool(
+        crate::runtime::AGENT_ASK_USER_QUESTION_TOOL
+    ));
+    assert!(is_user_question_tool(crate::runtime::COPILOT_ASK_USER_TOOL));
     for name in [
         "Bash",
         "Edit",

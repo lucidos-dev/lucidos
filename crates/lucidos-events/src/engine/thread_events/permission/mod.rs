@@ -167,9 +167,9 @@ pub struct PermissionRequest {
     pub prepared: Option<String>,
     pub choices: BTreeMap<String, PermissionChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub batch: Option<batch::Batch>,
+    pub batch: Option<Box<batch::Batch>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lines: Option<GrantLines>,
+    pub lines: Option<Box<GrantLines>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub holds_a_turn: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -19,9 +19,15 @@ STALE_INCREMENTAL_STAMP_NAME=".stale-incremental-pruned"
 # Cargo answers, so `build.build-dir`, CARGO_TARGET_DIR and `build.target-dir`
 # count. A cargo that cannot answer gets the repo convention.
 stale_incremental_build_dir() {
-    local checkout="$1" json dir=""
-    if json="$(cargo metadata --no-deps --offline --format-version 1 \
-        --manifest-path "$checkout/Cargo.toml" 2>/dev/null)"; then
+    local checkout="$1" abs_checkout json="" dir=""
+    if abs_checkout="$(cd "$checkout" 2>/dev/null && pwd -P)"; then
+        json="$(cd "$abs_checkout" && cargo metadata --no-deps --offline --format-version 1 \
+            --manifest-path "$abs_checkout/Cargo.toml" 2>/dev/null)" || json=""
+    else
+        json="$(cargo metadata --no-deps --offline --format-version 1 \
+            --manifest-path "$checkout/Cargo.toml" 2>/dev/null)" || json=""
+    fi
+    if [ -n "$json" ]; then
         dir="$(printf '%s' "$json" | sed -n 's/.*"build_directory":"\([^"\\]*\)".*/\1/p')"
         [ -n "$dir" ] ||
             dir="$(printf '%s' "$json" | sed -n 's/.*"target_directory":"\([^"\\]*\)".*/\1/p')"
@@ -127,12 +133,10 @@ _doomed_stale_incremental_trash() { # <build-dir>
     return 0
 }
 
-# Prunes the build dir of checkout $1, then deletes the moved dirs, and any
-# left by an interrupted run, in the background with no stdio, so the build
-# that follows never waits on it. Never fails.
-prune_stale_incremental() {
-    local build doomed
-    build="$(stale_incremental_build_dir "$1")"
+# Prunes build dir $1, then deletes trash in the background.
+prune_stale_incremental_at() {
+    local build="$1" doomed
+    [ -d "$build" ] || return 0
     prune_stale_incremental_build_dir "$build"
     doomed="$(_doomed_stale_incremental_trash "$build")"
     if [ -n "$doomed" ]; then

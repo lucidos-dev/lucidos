@@ -62,7 +62,8 @@ async function mount(providerError: ProviderError | undefined, isLast = true): P
   return host.querySelector<HTMLElement>('.exchange-error');
 }
 
-const buttons = (card: HTMLElement | null) => [...(card?.querySelectorAll('.exchange-error-actions button') ?? [])].map((b) => b.textContent?.trim());
+const buttons = (card: HTMLElement | null) => [...(card?.querySelectorAll<HTMLButtonElement>('.exchange-error-actions button') ?? [])];
+const labels = (card: HTMLElement | null) => buttons(card).map(button => button.textContent?.trim());
 
 describe('the provider block card', () => {
   it('names OpenAI and the policy, quotes OpenAI verbatim, and never says to try again', async () => {
@@ -85,33 +86,33 @@ describe('the provider block card', () => {
 
   it('offers a new session and Switch to Claude Code when a claude binary is usable', async () => {
     const card = await mount(BLOCK);
-    expect(buttons(card)).toEqual(['Switch to Claude Code', 'Continue in a new session']);
+    expect(labels(card)).toEqual(['Report problem', 'Switch to Claude Code', 'Continue in a new session']);
   });
 
   it('hides Switch to Claude Code when no claude binary is usable', async () => {
     getCodingAgentBinaries.mockResolvedValue(binaries(false));
-    expect(buttons(await mount(BLOCK))).toEqual(['Continue in a new session']);
+    expect(labels(await mount(BLOCK))).toEqual(['Report problem', 'Continue in a new session']);
   });
 
   it('hides Switch to Claude Code when the binary probe failed', async () => {
     getCodingAgentBinaries.mockRejectedValue(new Error('offline'));
-    expect(buttons(await mount(BLOCK))).toEqual(['Continue in a new session']);
+    expect(labels(await mount(BLOCK))).toEqual(['Report problem', 'Continue in a new session']);
   });
 
   it('Continue in a new session starts a successor session on the same backend', async () => {
     const card = await mount(BLOCK);
-    await act(async () => { card?.querySelectorAll<HTMLButtonElement>('.exchange-error-actions button')[1].click(); });
+    await act(async () => { buttons(card).find(button => button.textContent === 'Continue in a new session')?.click(); });
     expect(continueInSuccessor).toHaveBeenCalledWith('tid', undefined, undefined);
   });
 
   it('Switch to Claude Code starts a successor session on Claude Code', async () => {
     const card = await mount(BLOCK);
-    await act(async () => { card?.querySelectorAll<HTMLButtonElement>('.exchange-error-actions button')[0].click(); });
+    await act(async () => { buttons(card).find(button => button.textContent === 'Switch to Claude Code')?.click(); });
     expect(continueInSuccessor).toHaveBeenCalledWith('tid', undefined, { coding_agent: 'claude-code' });
   });
 
-  it('offers the actions only on the latest turn', async () => {
-    expect(buttons(await mount(BLOCK, false))).toEqual([]);
+  it('offers a successor only on the latest turn', async () => {
+    expect(labels(await mount(BLOCK, false))).toEqual(['Report problem']);
   });
 
   it('keeps the generic card for an unknown code and shows the raw code', async () => {
@@ -120,6 +121,6 @@ describe('the provider block card', () => {
     expect(card?.textContent).toContain(OPENAI_WORDS);
     expect(card?.textContent).toContain('Provider error code: something_new');
     expect(card?.textContent).toContain('Send a message to try again.');
-    expect(card?.querySelector('button')).toBeNull();
+    expect(labels(card)).toEqual(['Report problem']);
   });
 });

@@ -62,7 +62,7 @@ const SETTINGS: Record<SettingsSubview, Coverage> = {
   webhooks: { registers: ['settings/WebhooksPage.tsx'] },
   'event-hooks': { registers: ['settings/EventHooksPage.tsx'] },
   'environment-variables': { registers: ['settings/EnvironmentVariablesPage.tsx'] },
-  debugging: { static: 'device-local switches' },
+  debugging: { sectionTable: true },
   developer: { static: 'one preference switch, kept current by PreferencesChanged' },
   'communication-surfaces': { static: 'sample banners drawn from local signals' },
   updates: {

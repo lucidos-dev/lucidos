@@ -1,5 +1,5 @@
 use super::*;
-use crate::internal_faults::FaultKind;
+use crate::{engine::thread_events::MessageOrigin, internal_faults::FaultKind};
 
 impl EventBus {
     /// INVARIANT: Stable ids make an inbox replay after commit/exit harmless, including
@@ -11,6 +11,24 @@ impl EventBus {
     ) -> Result<Option<EmitResult>, Box<dyn std::error::Error + Send + Sync>> {
         let kind = crate::internal_faults::to_wire_fault_kind(kind);
         self.append_diagnostic_signal(id, SystemEvent::InternalFaultRecorded { kind }, 0, None)
+            .await
+    }
+
+    pub(crate) async fn emit_diagnostic_sent(
+        &self,
+        report: lucidos_diagnostic_log::sent::SentReport,
+    ) -> Result<Option<EmitResult>, Box<dyn std::error::Error + Send + Sync>> {
+        let sources = serde_json::from_value(serde_json::to_value(report.sources)?)?;
+        let event = SystemEvent::DiagnosticBundleSent {
+            destination: report.destination,
+            report_code: report.report_code,
+            size_bytes: report.size_bytes,
+            sources,
+            actor: report
+                .device_id
+                .map(|device_id| MessageOrigin::Device { device_id }),
+        };
+        self.append_diagnostic_signal(report.id, event, 0, None)
             .await
     }
 
@@ -53,6 +71,15 @@ impl EventBus {
             .await?;
             if duplicate {
                 append.tx.commit().await?;
+                return Ok(None);
+            }
+        } else if matches!(event, SystemEvent::DiagnosticBundleSent { .. }) {
+            let recorded: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(&mut *append.tx)
+                    .await?;
+            if recorded {
                 return Ok(None);
             }
         }

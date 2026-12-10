@@ -8,6 +8,7 @@ const READ_ONLY_TABLES: &[&str] = &[
     "_sqlx_migrations",
     "backup_recipient",
     "diagnostic_bundles",
+    "diagnostic_drop_cursor",
     "email_accounts",
     "raw_credential_grants",
     "snapshot_restore_boundary",

@@ -53,9 +53,6 @@ source "$WORKSPACE_LIB_DIR/storage_root.sh"
 # Every gateway call goes through loopback_curl, an engine call stays plain.
 # shellcheck source=scripts/lib/loopback_curl.sh
 source "$WORKSPACE_LIB_DIR/loopback_curl.sh"
-# For `prune_stale_debug_objects`, which every engine build runs (ADR 0408).
-# shellcheck source=scripts/lib/stale_objects.sh
-source "$WORKSPACE_LIB_DIR/stale_objects.sh"
 # A primary checkout builds its engine in a launch tree (ADR 0668).
 # shellcheck source=scripts/lib/launch_tree.sh
 source "$WORKSPACE_LIB_DIR/launch_tree.sh"
@@ -2060,7 +2057,6 @@ locate_launch_binaries() {
 # ENGINE_BUILD_AFTER names, if any, on the same source. A run_launch_build body.
 build_launch_binaries() { # <launch_dir> <with_window>
     run_launch_cargo_builds "$2" || return 1
-    prune_stale_debug_objects "$LAUNCH_UPLIFT_DIR/deps"
     publish_after_preflight "$LAUNCH_UPLIFT_DIR" "$1" "$2" || return 1
     fill_codegen_cache_from_launch_tree
     [ -z "${ENGINE_BUILD_AFTER:-}" ] || "$ENGINE_BUILD_AFTER"

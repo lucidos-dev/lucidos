@@ -4,7 +4,6 @@ paths:
   - "crates/lucidos-app/e2e/fake-pi/**"
   - "crates/lucidos-app/e2e/pi-*.ts"
   - "crates/lucidos-e2e/tests/api_support/pi_install_test.rs"
-  - "scripts/bump-pi.sh"
   - "crates/lucidos-engine/src/engine/managed_binary/**"
   - "crates/lucidos-agent-pi/**"
   - "crates/lucidos-core/src/core/pi_tools.rs"
@@ -13,11 +12,11 @@ paths:
 
 # Pi coding agent
 
-Decision record: [ADR 0831](../../docs/adr/0831-pi-as-third-coding-agent.md).
+Decision records: [ADR 0831](../../docs/adr/0831-pi-as-third-coding-agent.md) and [ADR 0885](../../docs/adr/0885-unified-managed-coding-agent-updates.md).
 
 ## The pi contract suite
 
-`scripts/pi-contract/` records what Lucidos assumes about the pinned pi.
+`scripts/pi-contract/` records what Lucidos assumes about the upstream pi release.
 It drives a real pi over `--mode rpc` against a scripted model endpoint on loopback.
 It makes no paid call and no network call.
 
@@ -28,7 +27,7 @@ It makes no paid call and no network call.
 - **Add a case before you rely on a new fact about pi.** pi has no protocol version, so the suite is the only notice of an upstream change.
 - **A pi archive is untrusted data.** Unpack it in its own folder and pass its path in. Never run the suite from inside it.
 - **Each case isolates pi**: its own profile, session and home folders, and a proxy variable that records any outbound call.
-- **It is not in `/harden`**, since it needs the pinned archive.
+- **It is not in `/harden`**, since it needs a real release binary. The verdict producer runs it against candidate releases.
 
 ## The gate
 
@@ -74,5 +73,5 @@ A side question runs one pi process on a copy of the session (`pi_side_question.
 - **pi forks the session file by path, into a session folder of the copy's own.** pi refuses `--fork` with `--no-session`.
 - **The copy has no tool.** It runs with `--no-tools`, and its gate command names no program, so the gate refuses every call.
 - **The copy's profile and session folders are deleted when the question ends**, through a drop guard.
-- **The copy runs the installed pi as it is.** Only a turn moves pi to the pin.
+- **The copy resolves its binary on disk.**
 - **The route records each call as it finishes** under `ContextPurpose::SideQuestion`. The copy waits for admitted captures to persist before settling and records no aggregate.

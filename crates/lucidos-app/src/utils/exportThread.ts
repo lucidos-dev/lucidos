@@ -4,6 +4,7 @@ import { openLocalFile } from '../store/actions/artifacts';
 import { errorDetail, isAbortError } from './errorDetail';
 import { isIOS, isTauri } from './platform';
 import { saveToDownloads } from './tauri';
+import { downloadBlob } from './downloadBlob';
 
 function titleSlug(title: string): string {
     const slug = (title || 'untitled')
@@ -16,17 +17,6 @@ function titleSlug(title: string): string {
 
 function shortId(threadId: string): string {
     return threadId.replace(/-/g, '').slice(0, 8);
-}
-
-function triggerDownload(blob: Blob, filename: string): void {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 function folderLabel(dir: string): string {
@@ -69,7 +59,7 @@ export async function exportThread(threadId: string, title: string): Promise<voi
         const file = new File([blob], filename, { type: blob.type });
         const shareable = canShareFile(file);
         const shareOnly = isIOS() && shareable;
-        if (!shareOnly) triggerDownload(blob, filename);
+        if (!shareOnly) downloadBlob(blob, filename);
         const message = shareOnly
             ? 'Thread export ready'
             : 'Thread exported to your downloads folder';

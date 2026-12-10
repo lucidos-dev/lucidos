@@ -19,6 +19,9 @@ Event-store column shape, the chat-mode terminator set and the `events` table sc
 
 Engine-raised permission cards record answers quietly by default. A card with
 `permission_request.wakes_thread: true` starts a new turn after an answer.
+Permission-card answers require a verified shell approval key from a paired
+device. Canonical decision helpers on `AnswerKind` and `AllowScope` do not
+change persisted event payloads or triggerability.
 
 The command permission event may also carry optional `decision_trace` text.
 It records the deciding layer, static evidence and judge distribution without command text.

@@ -971,42 +971,198 @@ pub fn humanize_tool_name(name: &str) -> String {
     }
 }
 
+fn file_path_arg(args: &serde_json::Value) -> &str {
+    for key in ["file_path", "path", "filePath", "target_file", "fileName"] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+
+fn command_arg(args: &serde_json::Value) -> &str {
+    for key in ["command", "cmd", "fullCommandText"] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+
+fn strip_diff_path_prefix<'a>(candidate: &'a str, prefix: &str) -> Option<&'a str> {
+    let unquoted = candidate
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(candidate);
+    unquoted.strip_prefix(prefix)
+}
+
+fn patch_file_changes(args: &serde_json::Value) -> Vec<(&'static str, &str)> {
+    let mut changes = Vec::new();
+    for key in ["patch", "input", "diff", "content"] {
+        let Some(body) = args.get(key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut pending_old: Option<&str> = None;
+        for raw_line in body.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if let Some(rest) = line.strip_prefix("--- ") {
+                let candidate = rest.split('\t').next().unwrap_or(rest);
+                pending_old = (candidate == "/dev/null"
+                    || strip_diff_path_prefix(candidate, "a/").is_some())
+                .then_some(candidate);
+                continue;
+            }
+            let entry = if let Some(rest) = line.strip_prefix("+++ ") {
+                let candidate = rest.split('\t').next().unwrap_or(rest);
+                match pending_old.take() {
+                    Some("/dev/null") => {
+                        strip_diff_path_prefix(candidate, "b/").map(|path| ("Write", path))
+                    }
+                    Some(old) if candidate == "/dev/null" => {
+                        strip_diff_path_prefix(old, "a/").map(|path| ("Delete", path))
+                    }
+                    _ => strip_diff_path_prefix(candidate, "b/").map(|path| ("Edit", path)),
+                }
+            } else {
+                pending_old = None;
+                if let Some(rest) = line.strip_prefix("*** Add File: ") {
+                    Some(("Write", rest))
+                } else if let Some(rest) = line.strip_prefix("*** Update File: ") {
+                    Some(("Edit", rest))
+                } else {
+                    line.strip_prefix("*** Delete File: ")
+                        .map(|rest| ("Delete", rest))
+                }
+            };
+            if let Some((verb, path)) = entry {
+                if !path.is_empty() && path != "/dev/null" {
+                    changes.push((verb, path));
+                }
+            }
+        }
+    }
+    changes
+}
+
+fn format_file_changes_label(changes: &[(&str, &str)], fallback: &str) -> String {
+    if changes.is_empty() {
+        return fallback.into();
+    }
+    let verb = if changes.windows(2).all(|w| w[0].0 == w[1].0) {
+        changes[0].0
+    } else {
+        "Change"
+    };
+    if changes.len() > 1 {
+        format!("{} {} files", verb, changes.len())
+    } else {
+        let path = changes[0].1;
+        if path.is_empty() {
+            format!("{} 1 file", verb)
+        } else {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            format!("{} {}", verb, name)
+        }
+    }
+}
+
 /// Presentable step label for a known coding-agent tool.
 ///
 /// Returns `None` if `name` has no dedicated arm. [`describe_cc_tool`] then
 /// humanizes the name so raw `snake_case` names never leak into steps.
 pub fn cc_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
+    if name.starts_with("mcp__") {
+        return Some(format!("MCP: {}", mcp_tool_suffix(name).unwrap_or(name)));
+    }
+    cc_builtin_tool_label(name, args)
+}
+
+pub fn cc_builtin_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
     fn basename(p: &str) -> &str {
         p.rsplit('/').next().unwrap_or(p)
+    }
+    fn dir_basename(p: &str) -> &str {
+        let trimmed = p.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/"
+        } else {
+            basename(trimmed)
+        }
     }
     let str_arg = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");
 
     let label = match name {
-        "Read" => {
-            let p = str_arg("file_path");
+        "Read" | "view" | "read" => {
+            let p = file_path_arg(args);
             if p.is_empty() {
                 "Read file".into()
             } else {
                 format!("Read {}", basename(p))
             }
         }
-        "Edit" | "MultiEdit" => {
-            let p = str_arg("file_path");
+        "Edit" | "MultiEdit" | "edit" => {
+            let p = file_path_arg(args);
             if p.is_empty() {
                 "Edit file".into()
             } else {
                 format!("Edit {}", basename(p))
             }
         }
-        "Write" => {
-            let p = str_arg("file_path");
+        "str_replace_editor" => {
+            let p = file_path_arg(args);
+            let verb = match str_arg("command") {
+                "view" => "Read",
+                "create" => "Write",
+                _ => "Edit",
+            };
+            if p.is_empty() {
+                format!("{} file", verb)
+            } else {
+                format!("{} {}", verb, basename(p))
+            }
+        }
+        "Write" | "create" | "write" => {
+            let p = file_path_arg(args);
             if p.is_empty() {
                 "Write file".into()
             } else {
                 format!("Write {}", basename(p))
             }
         }
-        "Glob" => {
+        "apply_patch" => {
+            let changes = patch_file_changes(args);
+            if !changes.is_empty() {
+                format_file_changes_label(&changes, "Apply file changes")
+            } else {
+                let p = file_path_arg(args);
+                if p.is_empty() {
+                    "Apply file changes".into()
+                } else {
+                    format!("Edit {}", basename(p))
+                }
+            }
+        }
+        "list_dir" => {
+            let p = ["path", "file_path", "filePath", "dir", "directory"]
+                .iter()
+                .find_map(|k| {
+                    args.get(*k)
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or("");
+            if p.is_empty() {
+                "List directory".into()
+            } else {
+                format!("List {}", dir_basename(p))
+            }
+        }
+        "Glob" | "glob" => {
             let pat = str_arg("pattern");
             if pat.is_empty() {
                 "Find files".into()
@@ -1014,23 +1170,30 @@ pub fn cc_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
                 format!("Find {}", middle_truncate(pat, 60))
             }
         }
-        "Grep" => {
-            let pat = str_arg("pattern");
+        "Grep" | "grep" | "rg" => {
+            let pat = {
+                let p = str_arg("pattern");
+                if p.is_empty() {
+                    str_arg("query")
+                } else {
+                    p
+                }
+            };
             if pat.is_empty() {
                 "Search code".into()
             } else {
                 format!("Search '{}'", middle_truncate(pat, 60))
             }
         }
-        "Bash" => {
-            let cmd = str_arg("command");
+        "Bash" | "bash" | "shell" | "run_shell_command" | "powershell" => {
+            let cmd = command_arg(args);
             if cmd.is_empty() {
                 "Run command".into()
             } else {
                 format!("Run {}", middle_truncate(first_command_line(cmd), 60))
             }
         }
-        "WebFetch" => {
+        "WebFetch" | "web_fetch" => {
             let url = str_arg("url");
             if url.is_empty() {
                 "Fetch URL".into()
@@ -1047,7 +1210,7 @@ pub fn cc_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
                 format!("Search '{}'", middle_truncate(q, 60))
             }
         }
-        "Agent" => {
+        "Agent" | "task" => {
             let desc = str_arg("description");
             if desc.is_empty() {
                 "Run agent".into()
@@ -1055,8 +1218,15 @@ pub fn cc_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
                 desc.to_string()
             }
         }
-        "Skill" => {
-            let s = str_arg("skill");
+        "Skill" | "skill" => {
+            let s = {
+                let sk = str_arg("skill");
+                if sk.is_empty() {
+                    str_arg("name")
+                } else {
+                    sk
+                }
+            };
             if s.is_empty() {
                 "Run skill".into()
             } else {
@@ -1064,19 +1234,19 @@ pub fn cc_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
             }
         }
         "NotebookEdit" => {
-            let p = str_arg("file_path");
+            let p = file_path_arg(args);
             if p.is_empty() {
                 "Edit notebook".into()
             } else {
                 format!("Edit {}", basename(p))
             }
         }
-        // INVARIANT: Same label as `todo_list` below. Plan steps across backends
-        // are one thing to the user and must read alike. The frontend already
-        // assumes that, rendering both with one marker list.
-        "TodoWrite" => "Update plan".into(),
+        // INVARIANT: Same label as `todo_list` and `update_todo` below. Plan steps
+        // across backends are one thing to the user and must read alike. The frontend
+        // already assumes that, rendering all of them with one marker list.
+        "TodoWrite" | "todo_list" | "update_todo" => "Update plan".into(),
         "ExitPlanMode" => "Present plan for approval".into(),
-        "ask_user_question" | "AskUserQuestion" => {
+        "ask_user_question" | "AskUserQuestion" | "ask_user" => {
             let direct = str_arg("question").trim();
             if !direct.is_empty() {
                 format!("Ask: {}", middle_truncate(first_command_line(direct), 60))
@@ -1110,6 +1280,28 @@ pub fn cc_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
             }
         }
         "submit_review_verdict" => "Submit review verdict".into(),
+        "report_intent" => {
+            let intent = str_arg("intent").trim();
+            if intent.is_empty() {
+                "Report intent".into()
+            } else {
+                middle_truncate(first_command_line(intent), 60)
+            }
+        }
+        "sql" => {
+            let desc = str_arg("description").trim();
+            if !desc.is_empty() {
+                desc.to_string()
+            } else {
+                let query = str_arg("query");
+                let line = first_command_line(query);
+                if line.is_empty() {
+                    "Run SQL".into()
+                } else {
+                    format!("SQL: {}", middle_truncate(line, 60))
+                }
+            }
+        }
         "command_execution" => {
             let script = shell_script_body(str_arg("command"));
             let line = first_command_line(&script);
@@ -1121,27 +1313,16 @@ pub fn cc_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
         }
         "file_change" => match args.get("changes").and_then(|c| c.as_array()) {
             Some(changes) if !changes.is_empty() => {
-                let verbs: Vec<&str> = changes
+                let parsed: Vec<(&str, &str)> = changes
                     .iter()
-                    .map(|c| change_kind_verb(c.get("kind")))
+                    .map(|c| {
+                        (
+                            change_kind_verb(c.get("kind")),
+                            c.get("path").and_then(|p| p.as_str()).unwrap_or(""),
+                        )
+                    })
                     .collect();
-                let verb = if verbs.windows(2).all(|w| w[0] == w[1]) {
-                    verbs[0]
-                } else {
-                    "Change"
-                };
-                if changes.len() > 1 {
-                    format!("{} {} files", verb, changes.len())
-                } else {
-                    match changes[0]
-                        .get("path")
-                        .and_then(|p| p.as_str())
-                        .filter(|p| !p.is_empty())
-                    {
-                        Some(p) => format!("{} {}", verb, basename(p)),
-                        None => format!("{} 1 file", verb),
-                    }
-                }
+                format_file_changes_label(&parsed, "Apply file changes")
             }
             _ => "Apply file changes".into(),
         },
@@ -1152,10 +1333,6 @@ pub fn cc_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
             } else {
                 format!("Search '{}'", middle_truncate(q, 60))
             }
-        }
-        "todo_list" => "Update plan".into(),
-        _ if name.starts_with("mcp__") => {
-            format!("MCP: {}", mcp_tool_suffix(name).unwrap_or(name))
         }
         _ => return None,
     };

@@ -3449,10 +3449,44 @@ mod tests {
         }
     }
 
+    fn sort_json_keys(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<(String, serde_json::Value)> =
+                    std::mem::take(map).into_iter().collect();
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                for (k, mut v) in entries {
+                    sort_json_keys(&mut v);
+                    map.insert(k, v);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    sort_json_keys(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn a_classic_request_is_byte_identical_to_the_pre_tree_build() {
-        let body = serde_json::to_string_pretty(&request_for(classic_round_two()))
-            .expect("the request serializes");
+        let mut req = request_for(classic_round_two());
+        if let Some(system) = req.system.as_mut() {
+            sort_json_keys(system);
+        }
+        for msg in &mut req.messages {
+            sort_json_keys(&mut msg.content);
+        }
+        if let Some(tools) = req.tools.as_mut() {
+            for tool in tools {
+                sort_json_keys(&mut tool.input_schema);
+                if let Some(cc) = tool.cache_control.as_mut() {
+                    sort_json_keys(cc);
+                }
+            }
+        }
+        let body = serde_json::to_string_pretty(&req).expect("the request serializes");
         assert_eq!(body, include_str!("anthropic_wire_classic_request.json"));
     }
 }

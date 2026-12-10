@@ -1489,6 +1489,33 @@ mod run_loop_rule_tests {
     }
 
     #[test]
+    fn a_stop_during_spawn_cancels_agent_cancel_and_settles_on_error() {
+        let block = slice(
+            "let cancel_bridge = {",
+            "return Err(crate::engine::agent_session::start_failure::spawn_failed(e));",
+        );
+        assert!(block.contains("startup_cancel.cancelled().await;"));
+        assert!(block.contains("agent_cancel.cancel();"));
+        assert!(block.contains("cancel_bridge.abort();"));
+        let settle = block
+            .find("if startup_cancel.is_cancelled()")
+            .expect("cancelled spawn must settle cleanly");
+        let unavailable = block
+            .find("unavailable_review")
+            .expect("review unavailable branch");
+        assert!(
+            settle < unavailable,
+            "startup cancellation settles before review-only or spawn_failed error handling"
+        );
+        let send_err = slice(
+            "if agent_input_tx.send(first_input).is_err() {",
+            "let death = drain_startup_death(&mut events_rx);",
+        );
+        assert!(send_err.contains("if startup_cancel.is_cancelled()"));
+        assert!(send_err.contains("settle_canceled_startup"));
+    }
+
+    #[test]
     fn the_hang_watchdog_counter_is_the_one_the_session_entry_shares() {
         at("let tools_in_flight_shared = claim.entry.tools_in_flight.clone();");
         at("let tools_in_flight = tools_in_flight_shared;");

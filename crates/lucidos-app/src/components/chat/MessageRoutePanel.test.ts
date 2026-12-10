@@ -1224,6 +1224,20 @@ function routeRowCells(node: ComponentChildren, label: string): ComponentChildre
   return null;
 }
 
+it.each([
+  ['medium', 'Standard'],
+  ['high', 'High'],
+  ['max', 'Max'],
+])('names a Copilot Fusion response at %s', (effort, tier) => {
+  const settings: StoredEvent = { type: 'CodingAgentSettingsChanged', model: 'fusion', reasoning_effort: effort };
+  const exchange = exch({ type: 'MessageReceived', text: 'go' }, [{ seq: 2, event: settings }]);
+  const events = new Map<number, StoredEvent>([[1, exchange.userEvent], [2, settings]]);
+  const node = renderExecutorSection(exchange, events, { codingAgent: 'codex' } as ThreadMeta);
+
+  expect(routeRowCells(node, 'Model')?.[1]).toMatchObject({ props: { children: 'Copilot Fusion' } });
+  expect(routeRowCells(node, 'Effort')?.[1]).toMatchObject({ props: { children: tier } });
+});
+
 function appNameSpan(node: ComponentChildren): VNode<{ class?: string }> {
   const cells = routeRowCells(node, 'App');
   expect(cells, 'no App row rendered').not.toBeNull();

@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import { appPath, createIframeAppFixture, psql } from './db-helpers';
-import { gotoWithRetry, hideDashboardRail } from './helpers';
+import { gotoStandaloneApp, gotoWithRetry, hideDashboardRail } from './helpers';
 
 
 const APP_ID = 'e2e-sdk-theme-test';
@@ -53,24 +53,7 @@ waitForLucidos();
       data: { value: 'dark', device_id: deviceId },
     });
 
-    await page.setContent(`<!DOCTYPE html>
-<html>
-<head><meta charset="UTF-8"></head>
-<body>
-<iframe
-  id="app-frame"
-  src="${appPath(APP_ID)}"
-  sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-modals allow-popups-to-escape-sandbox allow-downloads"
-  style="width:600px;height:400px;border:0"></iframe>
-<script>
-  // Mirror the parent Lucidos app — open an EventSource so connection-limit
-  // contention with the iframe is realistic.
-  window.__parentSse = new EventSource('/api/v1/events');
-</script>
-</body>
-</html>`);
-
-    const appFrame = page.frameLocator('#app-frame');
+    const appFrame = await gotoStandaloneApp(page, appPath(APP_ID));
     await expect(appFrame.locator('#status')).toHaveText('applied');
     await expect(appFrame.locator('html')).toHaveAttribute('data-theme-mode', 'dark');
 

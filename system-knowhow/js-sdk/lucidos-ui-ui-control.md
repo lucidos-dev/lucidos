@@ -112,8 +112,7 @@ show(await lucidos.ui.focusedThread());
 - **The Canvas pane does not change it.** A panel or an app beside the thread
   leaves the value alone, as does a phone swipe to the Canvas pane. The thread
   is still open.
-- **No host, no answer.** In its own tab your app has no thread pane, so
-  `focusedThread()` rejects. The subscription is never called there.
+- **A popout has its own host.** The API reports the focused thread in the shell that contains the app, not in the tab it opened from. Without a host, `focusedThread()` rejects.
 - **Every frame hears every change.** The Canvas app, each inline widget and
   each dashboard tile get the same calls.
 

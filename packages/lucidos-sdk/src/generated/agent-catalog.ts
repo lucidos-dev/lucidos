@@ -101,6 +101,33 @@ export const AGENT_CATALOG = [
       permissionMode: null,
     },
   },
+  {
+    id: "copilot",
+    statusKey: "copilot",
+    displayName: "Copilot",
+    binaryName: "copilot",
+    capabilities: {
+      sign_in_kind: "none",
+      mcp_sign_in_trigger: "none",
+      supports_side_questions: true,
+      supports_session_copy: false,
+      supports_cache_keep_alive: false,
+      supports_plan_gate: true,
+      supports_account_pin: false,
+      supports_model_discovery: true,
+      supports_managed_install: true,
+      supports_mid_turn_queueing: true,
+      permission_model: "sandbox-approval",
+      skill_invocation: "slash",
+    },
+    prefs: {
+      binaryPath: "coding_agent_copilot_path",
+      defaultModel: "model_copilot",
+      defaultEffort: "reasoning_copilot",
+      ladder: "intelligence_ladder_copilot",
+      permissionMode: null,
+    },
+  },
 ] as const;
 
 export type AgentCatalogEntry = (typeof AGENT_CATALOG)[number];

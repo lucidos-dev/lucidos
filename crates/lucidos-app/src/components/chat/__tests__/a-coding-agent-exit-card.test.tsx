@@ -55,6 +55,9 @@ function mount(opts: { agentExit?: CodingAgentExit; agent?: CodingAgent; isLast?
   return host.querySelector('.exchange-error');
 }
 
+const actions = (card: HTMLElement | null) => [...(card?.querySelectorAll<HTMLButtonElement>('.exchange-error-actions button') ?? [])];
+const labels = (card: HTMLElement | null) => actions(card).map(button => button.textContent?.trim());
+
 describe('the coding-agent exit card', () => {
   it('shows the heading, the CLI words verbatim, the reason and Try again for a start failure', () => {
     const card = mount({ agentExit: { stage: 'startup', code: 1 } });
@@ -63,7 +66,7 @@ describe('the coding-agent exit card', () => {
     expect(card?.querySelector('.exchange-error-reason')?.textContent).toBe(
       'It exited with code 1 before its session began. Lucidos did not retry, because a start failure repeats until its cause is fixed.',
     );
-    expect(card?.querySelector('.exchange-error-actions button')?.textContent?.trim()).toBe('Try again');
+    expect(labels(card)).toEqual(['Report problem', 'Try again']);
   });
 
   it('names Codex for a Codex thread', () => {
@@ -78,12 +81,12 @@ describe('the coding-agent exit card', () => {
 
   it('Try again calls the existing continue endpoint for this thread', async () => {
     const card = mount({ agentExit: { stage: 'startup', code: 1 } });
-    await act(async () => { card?.querySelector<HTMLButtonElement>('.exchange-error-actions button')?.click(); });
+    await act(async () => { actions(card).find(button => button.textContent === 'Try again')?.click(); });
     expect(continueThread).toHaveBeenCalledWith('tid');
   });
 
   it('offers Try again only on the latest turn, since a later turn means it was already tried', () => {
-    expect(mount({ agentExit: { stage: 'startup', code: 1 }, isLast: false })?.querySelector('button')).toBeNull();
+    expect(labels(mount({ agentExit: { stage: 'startup', code: 1 }, isLast: false }))).toEqual(['Report problem']);
   });
 
   it('keeps the old card for a failure with no agent_exit', () => {
@@ -91,7 +94,7 @@ describe('the coding-agent exit card', () => {
     expect(card?.querySelector('strong')?.textContent).toBe('The reply failed');
     expect(card?.querySelector('.exchange-error-output')).toBeNull();
     expect(card?.textContent).toContain('Send a message to try again.');
-    expect(card?.querySelector('button')).toBeNull();
+    expect(labels(card)).toEqual(['Report problem']);
   });
 });
 

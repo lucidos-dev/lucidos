@@ -542,5 +542,182 @@ pub mod engine {
             pool.close().await;
             teardown_test_db(&db).await;
         }
+
+        #[tokio::test]
+        async fn turn_start_events_clear_stale_unproposed_reason() {
+            use crate::engine::thread_events::{CodingAgent, UnproposedReason};
+            let (pool, db) = setup_test_db().await;
+            let (bus, _rx) = EventBus::new(pool.clone());
+            let thread = crate::test_support::seed_coding_thread(&bus, None).await;
+
+            let read_reason = |pool: sqlx::PgPool| async move {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT coding_agent_unproposed_reason FROM thread_summaries WHERE thread_id = $1",
+                )
+                .bind(thread)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+
+            let withhold = |bus: EventBus| async move {
+                bus.emit(BusEvent::Thread {
+                    thread_id: thread,
+                    event: ThreadEvent::ProposalWithheld {
+                        agent_returns: false,
+                        branch_name: "feature/hold".into(),
+                        files: vec!["src/main.rs".into()],
+                        reason: UnproposedReason::HardeningMissing,
+                    },
+                    meta: EventMeta::NONE,
+                })
+                .await
+                .unwrap();
+            };
+
+            // 1. Follow-up MessageReceived (not queued_for_permission) clears the stale reason,
+            //    so ResponseGenerated before ChangeProposed never blinks the thread as Blocked.
+            withhold(bus.clone()).await;
+            assert_eq!(
+                read_reason(pool.clone()).await.as_deref(),
+                Some("hardening_missing")
+            );
+
+            bus.emit(BusEvent::Thread {
+                thread_id: thread,
+                event: ThreadEvent::MessageReceived {
+                    provider: None,
+                    voice_session_id: None,
+                    wake_mode: None,
+                    text: "harden it".into(),
+                    user_image_hashes: vec![],
+                    device_id: None,
+                    image_description: None,
+                    parent_thread_id: None,
+                    spawning_event_id: None,
+                    mode: ActorMode::Human,
+                    model: None,
+                    reasoning_effort: None,
+                    origin: None,
+                },
+                meta: EventMeta {
+                    channel: Some(EventChannel::CODING_AGENT),
+                    ..EventMeta::NONE
+                },
+            })
+            .await
+            .unwrap();
+            assert_eq!(read_reason(pool.clone()).await, None);
+
+            bus.emit(BusEvent::Thread {
+                thread_id: thread,
+                event: ThreadEvent::ResponseGenerated {
+                    text: "Hardened.".into(),
+                    images: vec![],
+                    model: None,
+                    reasoning_effort: None,
+                },
+                meta: EventMeta {
+                    channel: Some(EventChannel::CODING_AGENT),
+                    ..EventMeta::NONE
+                },
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                read_reason(pool.clone()).await,
+                None,
+                "ResponseGenerated before ChangeProposed must not surface a prior turn's hardening_missing"
+            );
+
+            // 2. MessageReceived queued_for_permission does not start a turn and preserves the reason.
+            withhold(bus.clone()).await;
+            assert_eq!(
+                read_reason(pool.clone()).await.as_deref(),
+                Some("hardening_missing")
+            );
+
+            bus.emit(BusEvent::Thread {
+                thread_id: thread,
+                event: ThreadEvent::MessageReceived {
+                    provider: None,
+                    voice_session_id: None,
+                    wake_mode: None,
+                    text: "queued".into(),
+                    user_image_hashes: vec![],
+                    device_id: None,
+                    image_description: None,
+                    parent_thread_id: None,
+                    spawning_event_id: None,
+                    mode: ActorMode::Human,
+                    model: None,
+                    reasoning_effort: None,
+                    origin: None,
+                },
+                meta: EventMeta {
+                    channel: Some(EventChannel::CODING_AGENT),
+                    queued_for_permission: true,
+                    ..EventMeta::NONE
+                },
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                read_reason(pool.clone()).await.as_deref(),
+                Some("hardening_missing")
+            );
+
+            // 3. CodingAgentPromptSent (non-empty) clears the stale reason.
+            bus.emit(BusEvent::Thread {
+                thread_id: thread,
+                event: ThreadEvent::CodingAgentPromptSent {
+                    coding_agent: CodingAgent::Pi,
+                    text: "continue".into(),
+                    input_event_id: None,
+                    origin: None,
+                },
+                meta: EventMeta {
+                    channel: Some(EventChannel::CODING_AGENT),
+                    ..EventMeta::NONE
+                },
+            })
+            .await
+            .unwrap();
+            assert_eq!(read_reason(pool.clone()).await, None);
+
+            // 4. TriggerStarted clears the stale reason.
+            withhold(bus.clone()).await;
+            assert_eq!(
+                read_reason(pool.clone()).await.as_deref(),
+                Some("hardening_missing")
+            );
+
+            bus.emit(BusEvent::Thread {
+                thread_id: thread,
+                event: ThreadEvent::TriggerStarted {
+                    retry_of: None,
+                    trigger_id: "trig-1".into(),
+                    trigger_name: Some("test".into()),
+                    prompt: None,
+                    invocation: None,
+                    origin: None,
+                    go_to_review: false,
+                    continue_key: None,
+                    model: None,
+                    provider: None,
+                    reasoning_effort: None,
+                },
+                meta: EventMeta {
+                    channel: Some(EventChannel::CODING_AGENT),
+                    ..EventMeta::NONE
+                },
+            })
+            .await
+            .unwrap();
+            assert_eq!(read_reason(pool.clone()).await, None);
+
+            pool.close().await;
+            teardown_test_db(&db).await;
+        }
     }
 }

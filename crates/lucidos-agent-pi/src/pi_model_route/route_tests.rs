@@ -942,31 +942,30 @@ async fn a_refusal_from_vertex_reaches_pi_as_it_came() {
 
 struct FlakyResolver {
     lookups: AtomicUsize,
-    refused: std::net::SocketAddr,
-    live: std::net::SocketAddr,
+    live: Option<std::net::SocketAddr>,
 }
 
 impl reqwest::dns::Resolve for FlakyResolver {
     fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let address = if self.lookups.fetch_add(1, Ordering::SeqCst) < 2 {
-            self.refused
+            None
         } else {
             self.live
         };
-        Box::pin(async move { Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs) })
+        Box::pin(async move {
+            let address = address
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::ConnectionRefused))?;
+            Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs)
+        })
     }
 }
 
 #[tokio::test]
 async fn vertex_recovers_after_refused_connections() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let refused = listener.local_addr().unwrap();
     let live = serve_on_loopback(Router::new().route("/call", post(|| async { "answer" }))).await;
-    drop(listener);
     let resolver = Arc::new(FlakyResolver {
         lookups: AtomicUsize::new(0),
-        refused,
-        live,
+        live: Some(live),
     });
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1011,17 +1010,15 @@ async fn vertex_passes_through_gateway_timeout_without_replay() {
 
 #[tokio::test]
 async fn an_unreachable_vertex_is_a_bad_gateway() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let refused = forward(
-        &client,
-        &format!("http://{address}/v1/x"),
-        "token",
-        Bytes::new(),
-    )
-    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(FlakyResolver {
+            lookups: AtomicUsize::new(0),
+            live: None,
+        }))
+        .build()
+        .unwrap();
+    let refused = forward(&client, "http://vertex.test/v1/x", "token", Bytes::new()).await;
     assert_eq!(status_of(refused), StatusCode::BAD_GATEWAY);
 }
 
@@ -1119,7 +1116,11 @@ async fn the_router_serves_the_routes_the_gate_exempts() {
         std::sync::Arc::new(crate::engine::agent_host::NoAgentHost::default()),
     )
     .await;
-    let context = crate::pi_install::tests::route_context(engine, pool.clone());
+    let context = AgentRouteContext {
+        engine,
+        pool: pool.clone(),
+        vertex_fallback_cache: std::sync::Arc::default(),
+    };
     let app = router(context, PiSessionKeys::default());
     for route in crate::pi_session_keys::ALL_CALL_ROUTES {
         let response = app

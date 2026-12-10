@@ -6,9 +6,10 @@ interface Props {
   onInput: (value: string) => void;
   placeholder?: string;
   required?: boolean;
+  disabled?: boolean;
 }
 
-export function AutoTextarea({ value, onInput, placeholder, required }: Props) {
+export function AutoTextarea({ value, onInput, placeholder, required, disabled }: Props) {
   const ref = useAutoResizeTextarea(value);
 
   function handleInput(e: Event) {
@@ -34,6 +35,7 @@ export function AutoTextarea({ value, onInput, placeholder, required }: Props) {
       onKeyDown={handleKeyDown}
       placeholder={placeholder}
       required={required}
+      disabled={disabled}
       rows={1}
       {...PROSE_TEXT_ATTRS}
     />

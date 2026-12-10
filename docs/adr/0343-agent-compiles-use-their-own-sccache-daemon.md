@@ -1,6 +1,6 @@
 # 0343: Agent compiles go to their own sccache daemon and cache, so agent rustc runs below the engine and the Apply rebuild keeps full priority
 
-- **Status**: Accepted (a sandboxed session no longer uses the daemon: ADR 0567)
+- **Status**: Accepted. ADR 0567 split off sandboxed sessions. [ADR 0884](0884-bound-build-and-release-retention.md) divides the cache budget and adds idle retention.
 - **Date**: 2026-10-01
 
 ## Context

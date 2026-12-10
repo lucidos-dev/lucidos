@@ -67,7 +67,7 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Reference: `system-knowhow/js-sdk/lucidos-ui-ui-control.md` § Sizing a widget.
 
 - **Cache warmth.** Request `generic_keep_alive_reason=true` for `unsupported_agent`.
-  Across releases, accept legacy `codex` and `pi` too.
+  Across releases, accept legacy `codex`, `copilot` and `pi` too.
 
 - **Ceiling handoffs assumed to need Continue.** Check recipes against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos successor start`.
   Interrupted work continues after the agent's narrative turn; natural turn ends and engine briefs wait for input.
@@ -89,6 +89,10 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 - **Ladder edits assumed open to agents.** Check ladder recipes against `system-knowhow/lucidos-cli/subcommands-4.md` § Editing a ladder.
   An agent's edit needs the owner's `edit-intelligence-ladder` permission.
   Flag a recipe that writes a ladder preference directly, or skips the printed request id, as **broken**.
+
+- **Disabled Codex review family requested in recipes.** Flag recipes that pass `--families codex` to `lucidos review spawn` as **broken**.
+  Codex reviews are disabled; use an OpenAI model with Pi instead.
+  See `system-knowhow/lucidos-cli/subcommands-15.md` § `lucidos review spawn`.
 
 - **Private paths treated as workspace privacy.** Private paths cover external files and folders.
   Workspace data and registered repository history remain available through Lucidos.

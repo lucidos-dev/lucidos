@@ -89,6 +89,7 @@ async fn spawn_driver_full(
             input_tx,
             control_tx,
             permission_rx: None,
+            question_rx: None,
             withdraw_tx,
         },
         cancel,

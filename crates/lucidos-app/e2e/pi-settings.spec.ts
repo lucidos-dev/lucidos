@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { navigateToApp, openSettingsView } from './helpers';
 import { expect, piRoot, piRow, setPiOverride, test } from './pi-fixture';
 
-test('Pi Settings shows the pin, a failed download and an unmanaged override', async ({ page, request }) => {
+test('Pi Settings shows a failed download and an unmanaged override', async ({ page }) => {
   let unavailable = true;
   const server = createServer((_req, res) => {
     if (unavailable) res.writeHead(503).end();
@@ -14,10 +14,10 @@ test('Pi Settings shows the pin, a failed download and an unmanaged override', a
   try {
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Pi download stub has no TCP address');
-    await writeFile(resolve(piRoot, 'fixture-source'), `http://127.0.0.1:${address.port}`);
-    const status = await request.get('/api/v1/coding-agents/pi/status');
-    expect(status.ok()).toBeTruthy();
-    const { pinned_version, archive_size_bytes, source_host } = await status.json();
+    await writeFile(resolve(piRoot, 'fixture-source'), JSON.stringify({
+      url: `http://127.0.0.1:${address.port}`, version: '1.2.3',
+      sha256: '0'.repeat(64), size_bytes: 'wrong archive'.length,
+    }));
 
     await navigateToApp(page);
     await openSettingsView(page, 'coding-agents');
@@ -28,9 +28,7 @@ test('Pi Settings shows the pin, a failed download and an unmanaged override', a
     for (const name of ['Claude Code', 'Codex', 'Pi']) {
       await expect(binaries.getByText(name, { exact: true })).toBeVisible();
     }
-    await expect(row.getByRole('status')).toHaveText(
-      `Not installed · v${pinned_version} · ${Math.round(archive_size_bytes / 1_000_000)} MB · ${source_host}`,
-    );
+    await expect(row.getByRole('status')).toHaveText('Not installed');
 
     await row.getByRole('button', { name: 'Install', exact: true }).click();
     await expect(row.getByRole('alert')).toContainText('503');
@@ -50,15 +48,12 @@ test('Pi Settings offers provider setup when no route is available', async ({ pa
   await navigateToApp(page);
   await openSettingsView(page, 'coding-agents');
   const row = piRow(page);
-  await expect(row.getByRole('status')).toHaveText('Pi needs a configured provider');
+  await expect(row.getByRole('status')).toContainText('Pi needs a configured provider');
   await row.getByRole('button', { name: 'Set up a provider' }).click();
   await expect(page.locator('[data-search-anchor="providers:github-copilot"]:visible')).toBeVisible();
 });
 
-test('Pi Settings can remove a managed version with an update pending', async ({ page, request }) => {
-  const status = await request.get('/api/v1/coding-agents/pi/status');
-  expect(status.ok()).toBeTruthy();
-  const { pinned_version } = await status.json();
+test('Pi Settings can remove an existing managed version', async ({ page }) => {
   const version = '0.0.1';
   const relativeTree = `releases/${version}/pi`;
   const tree = resolve(piRoot, relativeTree);
@@ -73,7 +68,6 @@ test('Pi Settings can remove a managed version with an update pending', async ({
   const row = piRow(page);
   await expect(row.getByRole('status')).toContainText(`v${version}`);
   await expect(row.getByRole('status')).toContainText('Managed by Lucidos');
-  await expect(row.getByRole('status')).toContainText(`Updates to v${pinned_version} on the next Pi turn`);
   await row.getByRole('button', { name: 'Remove', exact: true }).click();
   await expect(row.getByRole('status')).toContainText('Not installed');
 });

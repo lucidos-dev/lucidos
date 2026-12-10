@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::managed_binary::{begin, InstallError, State};
+use crate::engine::managed_binary::begin;
 use crate::llm::model_registry::{ModelRouting, ProviderKind};
 use crate::runtime::intelligence_ladder::ModelRoutes;
 use crate::runtime::{CodingAgent, CodingAgentDriver};
@@ -21,7 +21,7 @@ fn routes(vertex: bool) -> ModelRoutes {
 }
 
 fn publish(root: &Path) {
-    publish_version(root, pin::VERSION);
+    publish_version(root, "1.2.3");
 }
 
 fn publish_version(root: &Path, version: &str) {
@@ -39,7 +39,7 @@ fn publish_version(root: &Path, version: &str) {
         release.join("receipt.json"),
         serde_json::to_vec(&serde_json::json!({
             "version": version,
-            "sha256": pin::for_target().unwrap().sha256,
+            "sha256": "0".repeat(64),
         }))
         .unwrap(),
     )
@@ -54,170 +54,20 @@ fn publish_version(root: &Path, version: &str) {
 
 const OLDER: &str = "0.0.1";
 
-#[tokio::test]
-async fn a_managed_pi_older_than_the_pin_stays_usable_with_an_update_pending() {
+#[test]
+fn turn_uses_existing_release_during_an_update() {
     let tmp = tempfile::tempdir().unwrap();
     publish_version(tmp.path(), OLDER);
-    let status = spec().status(tmp.path(), None, true, true);
-    assert_eq!(status.state, State::Installed);
-    assert!(status.update_pending);
-    assert_eq!(status.installed_version.as_deref(), Some(OLDER));
-    assert!(usable(tmp.path(), None, &routes(true)).await);
-    assert!(spec().resolve(tmp.path(), None).unwrap().is_none());
-    let as_installed = spec()
-        .resolve_installed(tmp.path(), None)
-        .unwrap()
-        .expect("the older pi runs as it is");
-    assert_eq!(as_installed.version.as_deref(), Some(OLDER));
-    publish(tmp.path());
-    assert!(!spec().status(tmp.path(), None, true, true).update_pending);
+    let _other_install = begin(tmp.path()).unwrap();
+    let binary = resolve_for_turn(tmp.path(), None).unwrap();
+    assert_eq!(binary.version.as_deref(), Some(OLDER));
+    assert!(binary.path.starts_with(tmp.path().join("releases")));
 }
 
 #[tokio::test]
-async fn a_turn_waits_for_another_install_instead_of_failing() {
-    use crate::test_support::{setup_test_db, teardown_test_db};
-    let (pool, db) = setup_test_db().await;
-    let (bus, _receiver) = crate::engine::event_bus::EventBus::new(pool.clone());
-    let tmp = tempfile::tempdir().unwrap();
-    publish_version(tmp.path(), OLDER);
-    let other_install = begin(tmp.path()).unwrap();
-    let turn = ensure_pinned_before_turn(tmp.path(), None, &bus);
-    let other_finishes = async {
-        tokio::time::sleep(crate::engine::managed_binary::BUSY_RECHECK * 2).await;
-        publish(tmp.path());
-        drop(other_install);
-    };
-    let (binary, ()) = tokio::join!(turn, other_finishes);
-    assert_eq!(binary.unwrap().version.as_deref(), Some(pin::VERSION));
-    pool.close().await;
-    teardown_test_db(&db).await;
-}
-
-#[tokio::test]
-async fn an_update_looks_again_under_the_lock() {
-    use crate::test_support::{setup_test_db, teardown_test_db};
-    let (pool, db) = setup_test_db().await;
-    let (bus, _receiver) = crate::engine::event_bus::EventBus::new(pool.clone());
-    let tmp = tempfile::tempdir().unwrap();
-    let no_source = "http://127.0.0.1:1";
-
-    let removed = install(tmp.path(), no_source, true, &bus, None).await;
-    assert!(
-        matches!(removed, Err(InstallError::InvalidInstall(_))),
-        "an update never installs into a removed tree"
-    );
-    let status = spec().status(tmp.path(), None, true, true);
-    assert_eq!(status.state, State::NotInstalled);
-    assert!(status.last_error.is_none());
-
-    publish(tmp.path());
-    let pinned = install(tmp.path(), no_source, true, &bus, None).await;
-    assert_eq!(
-        pinned.ok().map(|pi| pi.version).as_deref(),
-        Some(pin::VERSION),
-        "an update another turn finished is not fetched again"
-    );
-    pool.close().await;
-    teardown_test_db(&db).await;
-}
-
-#[tokio::test]
-async fn an_install_that_cannot_close_its_journal_still_ends_with_one_event() {
-    use crate::test_support::{setup_test_db, teardown_test_db};
-    use axum::{http::StatusCode, routing::get, Router};
-    let (pool, db) = setup_test_db().await;
-    let (bus, _receiver) = crate::engine::event_bus::EventBus::new(pool.clone());
-    let tmp = tempfile::tempdir().unwrap();
-    let journal = tmp.path().join("attempt.json");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    // The download starts after the journal opened. A folder in the journal's
-    // place then fails only the write that closes it.
-    let answer = get(move || async move {
-        if journal.is_file() {
-            fs::remove_file(&journal).unwrap();
-            fs::create_dir(&journal).unwrap();
-        }
-        StatusCode::NOT_FOUND
-    });
-    let server = tokio::spawn(async move {
-        axum::serve(listener, Router::new().route("/*path", answer))
-            .await
-            .unwrap();
-    });
-
-    let outcome = install(tmp.path(), &base, false, &bus, None).await;
-    server.abort();
-    assert!(
-        matches!(outcome, Err(InstallError::Download(_))),
-        "the failed download is the outcome: {outcome:?}"
-    );
-    assert!(
-        tmp.path().join("attempt.json").is_dir(),
-        "the closing journal write did fail"
-    );
-    let events: Vec<(String, String)> = sqlx::query_as(
-        "SELECT event_type, payload::text FROM events \
-         WHERE event_type LIKE 'PiInstall%' ORDER BY sequence",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
-    assert_eq!(kinds, ["PiInstallStarted", "PiInstallFailed"]);
-    assert!(
-        events[1].1.contains("Pi download failed"),
-        "the terminal event carries the real error: {}",
-        events[1].1
-    );
-    pool.close().await;
-    teardown_test_db(&db).await;
-}
-
-#[tokio::test]
-async fn disk_status_covers_all_states_and_interrupted_install() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    assert_eq!(
-        spec().status(root, None, true, true).state,
-        State::NotInstalled
-    );
-    assert_eq!(
-        spec().status(root, None, false, true).state,
-        State::ProviderMissing
-    );
-    assert_eq!(
-        spec().status(root, None, true, false).state,
-        State::UnavailableOnThisPlatform
-    );
-    let lock = begin(root).unwrap();
-    assert_eq!(
-        spec().status(root, None, true, true).state,
-        State::Installing
-    );
-    drop(lock); // a restart releases the OS lock; no process-local state is consulted
-    let restarted = spec().status(root, None, true, true);
-    assert_eq!(restarted.state, State::NotInstalled);
-    assert!(restarted.last_error.unwrap().contains("interrupted"));
-    publish(root);
-    assert_eq!(
-        spec().status(root, None, true, true).state,
-        State::Installed
-    );
-    assert!(usable(root, None, &routes(true)).await);
-    assert!(!usable(root, None, &routes(false)).await);
-}
-
-#[tokio::test]
-async fn override_is_explicit_and_requires_a_vertex_route() {
-    let tmp = tempfile::tempdir().unwrap();
-    publish(tmp.path());
-    let binary = spec().layout.installed(tmp.path()).unwrap().unwrap().binary;
-    assert!(usable(tmp.path(), binary.to_str(), &routes(true)).await);
-    assert!(!usable(tmp.path(), binary.to_str(), &routes(false)).await);
-    assert!(!usable(tmp.path(), Some("/missing/pi"), &routes(true)).await);
-
-    // Universal Pi availability (ADR 0836): any configured provider serving a Pi model unlocks Pi.
+async fn provider_readiness_accepts_any_configured_route_that_serves_a_pi_model() {
+    assert!(provider_available(&routes(true)).await);
+    assert!(!provider_available(&routes(false)).await);
     let mut copilot_map = std::collections::HashMap::new();
     copilot_map.insert(
         "claude-opus-5-5".to_string(),
@@ -238,23 +88,6 @@ async fn override_is_explicit_and_requires_a_vertex_route() {
         provider: None,
     };
     assert!(provider_available(&copilot_routes).await);
-    assert!(usable(tmp.path(), binary.to_str(), &copilot_routes).await);
-}
-
-#[test]
-fn remove_clears_tree_profiles_and_error_but_keeps_lock_inodes() {
-    let tmp = tempfile::tempdir().unwrap();
-    publish(tmp.path());
-    fs::create_dir(tmp.path().join(PROFILES_DIR)).unwrap();
-    let lock = begin(tmp.path()).unwrap();
-    drop(lock);
-    spec().remove(tmp.path()).unwrap();
-    let status = spec().status(tmp.path(), None, true, true);
-    assert_eq!(status.state, State::NotInstalled);
-    assert!(status.last_error.is_none());
-    assert!(!tmp.path().join(PROFILES_DIR).exists());
-    assert!(tmp.path().join(".install.lock").is_file());
-    assert!(tmp.path().join(".operation.lock").is_file());
 }
 
 #[tokio::test]
@@ -263,7 +96,12 @@ async fn usable_follows_live_routes_and_explicit_preference() {
     let (pool, db) = setup_test_db().await;
     let tmp = tempfile::tempdir().unwrap();
     publish(tmp.path());
-    let binary = spec().layout.installed(tmp.path()).unwrap().unwrap().binary;
+    let binary = UPSTREAM
+        .layout
+        .installed(tmp.path())
+        .unwrap()
+        .unwrap()
+        .binary;
     crate::core::PreferenceStore::set_row_for_test(
         &pool,
         crate::prefs::CODING_AGENT_PI_PATH.key(),
@@ -299,31 +137,81 @@ async fn usable_follows_live_routes_and_explicit_preference() {
     teardown_test_db(&db).await;
 }
 
-#[tokio::test]
-async fn before_turn_uses_immutable_path_and_never_replaces_override() {
-    use crate::test_support::{setup_test_db, teardown_test_db};
-    let (pool, db) = setup_test_db().await;
-    let (bus, _receiver) = crate::engine::event_bus::EventBus::new(pool.clone());
+#[test]
+fn before_turn_uses_immutable_path_and_never_replaces_override() {
     let tmp = tempfile::tempdir().unwrap();
-    let missing = ensure_pinned_before_turn(tmp.path(), None, &bus).await;
-    assert!(missing.err().unwrap().to_string().contains("Settings"));
     publish(tmp.path());
-    let expected = spec().layout.installed(tmp.path()).unwrap().unwrap().binary;
-    let binary = ensure_pinned_before_turn(tmp.path(), None, &bus)
-        .await
-        .unwrap();
+    let expected = UPSTREAM
+        .layout
+        .installed(tmp.path())
+        .unwrap()
+        .unwrap()
+        .binary;
+    let binary = resolve_for_turn(tmp.path(), None).unwrap();
     assert_eq!(binary.path, expected);
     assert!(!binary.path.to_str().unwrap().contains("current"));
     let own = tmp.path().join("custom-pi");
     fs::copy(&expected, &own).unwrap();
-    let binary = ensure_pinned_before_turn(tmp.path(), own.to_str(), &bus)
-        .await
-        .unwrap();
+    let binary = resolve_for_turn(tmp.path(), own.to_str()).unwrap();
     assert_eq!(binary.path, own);
     assert!(
         !tmp.path().join("attempt.json").exists(),
         "an override must never install or update"
     );
-    pool.close().await;
-    teardown_test_db(&db).await;
+}
+
+#[test]
+fn driver_registers_upstream_release_and_protocol() {
+    let driver = crate::PiDriver::new();
+    assert!(std::ptr::eq(
+        driver.upstream_install_spec().unwrap(),
+        &UPSTREAM
+    ));
+    assert_eq!(driver.protocol_revision(), Some(PROTOCOL_REVISION));
+}
+
+#[test]
+fn upstream_remove_clears_releases_and_profiles_only_in_managed_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("managed");
+    publish_version(&root, OLDER);
+    fs::create_dir(root.join(PROFILES_DIR)).unwrap();
+    let external = tmp.path().join("custom-agent");
+    fs::write(&external, "owned by the user").unwrap();
+
+    UPSTREAM.remove(&root).unwrap();
+
+    assert!(!root.join(PROFILES_DIR).exists());
+    assert!(!root.join("releases").exists());
+    assert!(UPSTREAM.layout.installed(&root).unwrap().is_none());
+    assert!(external.is_file());
+}
+
+#[test]
+fn override_then_managed_then_path_without_installing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("managed");
+    let external = tmp.path().join("pi");
+    fs::write(&external, "#!/bin/sh\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&external, fs::Permissions::from_mode(0o755)).unwrap();
+    let resolve = |override_path| {
+        UPSTREAM.resolve_binary(
+            &root,
+            override_path,
+            Some(tmp.path().as_os_str()),
+            "Pi",
+            crate::prefs::CODING_AGENT_PI_PATH.key(),
+        )
+    };
+
+    assert_eq!(resolve(None).unwrap().unwrap().path, external);
+    assert!(!root.exists());
+
+    publish_version(&root, OLDER);
+    let managed = UPSTREAM.layout.installed(&root).unwrap().unwrap();
+    assert_eq!(resolve(None).unwrap().unwrap().path, managed.binary);
+    assert_eq!(resolve(external.to_str()).unwrap().unwrap().path, external);
+    assert!(resolve(Some("/missing/pi")).is_err());
+    assert!(!root.join("attempt.json").exists());
 }

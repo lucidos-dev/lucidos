@@ -1,17 +1,11 @@
-import { test, expect } from './fixtures';
+import { test, expect, type Page } from './fixtures';
 import { appPath, createIframeAppFixture } from './db-helpers';
-import { gotoWithRetry } from './helpers';
+import type { Frame } from '@playwright/test';
+import { gotoStandaloneApp } from './helpers';
 
 
 const APP_ID = 'e2e-sdk-scroll-test';
 let fixture: { cleanup: () => void };
-
-const iframeHtml = (appId: string) => `<!DOCTYPE html>
-<html><body>
-<iframe id="app-frame" src="${appPath(appId)}"
-  sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-modals allow-popups-to-escape-sandbox allow-downloads"
-  style="width:600px;height:400px;border:0"></iframe>
-</body></html>`;
 
 test.describe('SDK iframe scroll memory', () => {
   test.beforeAll(() => {
@@ -46,51 +40,42 @@ for (let i = 0; i < 200; i++) {
     fixture.cleanup();
   });
 
-  test('restores scrollY when sessionStorage already has a value for this app', async ({ page }) => {
-    await gotoWithRetry(page, '/');
-    await page.evaluate((id) => {
-      sessionStorage.setItem(`lucidos-scroll-app-${id}`, '1000');
-    }, APP_ID);
+  async function openAndScroll(page: Page, appId: string, y: number): Promise<Frame> {
+    const app = await gotoStandaloneApp(page, appPath(appId));
+    await expect(app.locator('.row').nth(199)).toBeAttached({ timeout: 5000 });
+    await app.evaluate((top) => { document.documentElement.scrollTop = top; }, y);
+    expect(await app.evaluate(() => window.scrollY)).toBeGreaterThan(500);
+    return app;
+  }
 
-    await page.setContent(iframeHtml(APP_ID));
+  async function leavePage(app: Frame): Promise<void> {
+    await app.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  }
 
-    const appFrame = page.frameLocator('#app-frame');
-    await expect(appFrame.locator('.row').nth(199)).toBeVisible({ timeout: 5000 });
+  async function savedScroll(page: Page, appId: string): Promise<string | null> {
+    return page.evaluate((id) => {
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i)!;
+        if (key.endsWith(`lucidos-scroll-app-${id}`)) return sessionStorage.getItem(key);
+      }
+      return null;
+    }, appId);
+  }
 
-    await expect.poll(async () => {
-      return await page.evaluate(() => {
-        const iframe = document.querySelector('#app-frame') as HTMLIFrameElement;
-        return iframe.contentWindow!.scrollY;
-      });
-    }, { timeout: 3000 }).toBe(1000);
+  test('restores scrollY when the host already holds a value for this app', async ({ page }) => {
+    const app = await openAndScroll(page, APP_ID, 1000);
+    await leavePage(app);
+    await expect.poll(() => savedScroll(page, APP_ID)).not.toBeNull();
+
+    const reopened = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect.poll(() => reopened.evaluate(() => window.scrollY), { timeout: 3000 }).toBeGreaterThan(500);
   });
 
   test('saves scrollY on pagehide so the next mount restores it', async ({ page }) => {
-    await gotoWithRetry(page, '/');
-    await page.evaluate((id) => {
-      sessionStorage.removeItem(`lucidos-scroll-app-${id}`);
-    }, APP_ID);
+    const app = await openAndScroll(page, APP_ID, 1000);
+    await leavePage(app);
 
-    await page.setContent(iframeHtml(APP_ID));
-
-    await expect(page.frameLocator('#app-frame').locator('.row').nth(199)).toBeVisible({ timeout: 5000 });
-
-    const observedScrollY = await page.evaluate(() => {
-      const iframe = document.querySelector('#app-frame') as HTMLIFrameElement;
-      const win = iframe.contentWindow!;
-      win.document.documentElement.scrollTop = 1000;
-      return win.scrollY;
-    });
-    expect(observedScrollY).toBeGreaterThan(500);
-
-    await page.evaluate(() => {
-      document.querySelector('#app-frame')?.remove();
-    });
-
-    const saved = await page.evaluate((id) => {
-      return sessionStorage.getItem(`lucidos-scroll-app-${id}`);
-    }, APP_ID);
-    expect(Number(saved)).toBeGreaterThan(500);
+    await expect.poll(async () => Number(await savedScroll(page, APP_ID))).toBeGreaterThan(500);
   });
 
   test('does not bleed scroll across different apps', async ({ page }) => {
@@ -114,20 +99,15 @@ for (let i = 0; i < 200; i++) {
     });
 
     try {
-      await gotoWithRetry(page, '/');
-      await page.evaluate((id) => {
-        sessionStorage.setItem(`lucidos-scroll-app-${id}`, '1000');
-      }, APP_ID);
+      const app = await openAndScroll(page, APP_ID, 1000);
+      await leavePage(app);
+      await expect.poll(async () => Number(await savedScroll(page, APP_ID))).toBeGreaterThan(500);
 
-      await page.setContent(iframeHtml(otherId));
-
-      await expect(page.frameLocator('#app-frame').locator('.row').nth(199)).toBeVisible({ timeout: 5000 });
+      const otherApp = await gotoStandaloneApp(page, appPath(otherId));
+      await expect(otherApp.locator('.row').nth(199)).toBeAttached({ timeout: 5000 });
       await page.waitForTimeout(500);
 
-      const otherY = await page.evaluate(() => {
-        return (document.querySelector('#app-frame') as HTMLIFrameElement).contentWindow!.scrollY;
-      });
-      expect(otherY).toBe(0);
+      expect(await otherApp.evaluate(() => window.scrollY)).toBe(0);
     } finally {
       other.cleanup();
     }

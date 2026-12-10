@@ -11,7 +11,7 @@ vi.mock('../../api/threads', () => ({
 vi.mock('../../utils/liveness', () => ({ postClientLog: vi.fn() }));
 
 import { fetchOlderThreads, fetchArchivedCount, fetchThreads } from '../../api/threads';
-import { loadAllThreads, loadOlderThreads, reloadAfterFilterChange, refreshArchivedCount, filterChangedSinceLoad, noteThreadDeleted, _clearFamilyExtensionIdsForTest, _clearLoadedFilterSelectionForTest, _clearOlderThreadsCursorForTest } from '../actions/thread-loading';
+import { loadAllThreads, loadOlderThreads, reloadAfterFilterChange, refreshArchivedCount, filterChangedSinceLoad, noteThreadDeleted, ensureThreadInMap, _clearFamilyExtensionIdsForTest, _clearLoadedFilterSelectionForTest, _clearOlderThreadsCursorForTest } from '../actions/thread-loading';
 import { threadMap, threadHasMore, threadLoadingMore, threadChannelFilter, selectedTriggerIds, selectedRepoIds, selectedAppIds, archiveThreadCount, ALL_CHANNELS, awaitedThreadId, focusedThreadId, codingAgentSessionVersion, CODING_AGENT_CHANNEL } from '../store';
 import { closeThreadFilterPanel, openThreadFilterPanel } from '../threadFilterPanel';
 import { applySummaryVersion, makeOptimisticThreadState } from '../thread-events';
@@ -274,6 +274,24 @@ describe('loadOlderThreads', () => {
     fetchMock.mockResolvedValueOnce({ threads: [], family_threads: [], has_more: false });
     await loadOlderThreads();
     expect(fetchMock).toHaveBeenLastCalledWith('2026-05-17T00:30:00Z', 15, undefined, undefined, undefined, undefined);
+  });
+
+  it('does not advance the archive pagination cursor past an older thread inserted via ensureThreadInMap', async () => {
+    const recent = loaded(makeOptimisticThreadState({
+      id: 'recent-archived', title: 'Recent', channel: 'chat', initiator: 'user',
+      eventsLoaded: false,
+    }), '2026-05-17T01:23:00Z');
+    threadMap.value = new Map([['recent-archived', recent]]);
+
+    await ensureThreadInMap(summary({
+      thread_id: 'old-search-hit',
+      title: 'Old search hit',
+      created_at: '2026-05-01T00:00:00Z',
+    }));
+
+    fetchMock.mockResolvedValueOnce({ threads: [], family_threads: [], has_more: false });
+    await loadOlderThreads();
+    expect(fetchMock).toHaveBeenLastCalledWith('2026-05-17T01:23:00Z', 15, undefined, undefined, undefined, undefined);
   });
 
   it('promotes a family-extension thread to base when natural pagination later returns it', async () => {

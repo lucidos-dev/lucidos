@@ -138,8 +138,9 @@ asks for it, and no `npm ci` when the dependencies already match.
 - **Exit 76 means no verdict**: the push was refused, the run never started or
   was cancelled, or a shard left no output. The driver first reruns the failed
   jobs once (ADR 0616). Report a second miss. Never read it as green.
-- **The output stays** under `test-results/github/<run-id>/`. For a failed
-  shard, `gh run download <run> --repo lucidos-dev/lucidos -n e2e-traces-<shard>`
+- **Local output** goes to `test-results/github/<run-id>/`. The driver clears
+  output from older runs after 14 days of inactivity. For a failed shard,
+  `gh run download <run> --repo lucidos-dev/lucidos -n e2e-traces-<shard>`
   fetches its Playwright traces and engine log.
 - **Fix a failure locally.** Reproduce it with the targeted sub-scripts below.
   Rerun one spec on GitHub with `./scripts/e2e-browser.sh --github -f <spec>`

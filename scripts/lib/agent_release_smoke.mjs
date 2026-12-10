@@ -1,6 +1,10 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const ALLOWED_ORIGINS = new Map([
   [
@@ -22,6 +26,15 @@ const ALLOWED_ORIGINS = new Map([
     {
       host: 'github.com',
       pathPrefix: '/earendil-works/pi/releases/download/',
+      archive: 'pi-darwin-arm64.tar.gz',
+    },
+  ],
+  [
+    'copilot',
+    {
+      host: 'github.com',
+      pathPrefix: '/github/copilot-cli/releases/download/',
+      archive: 'copilot-darwin-arm64.tar.gz',
     },
   ],
 ]);
@@ -59,6 +72,9 @@ export function validateSmokeInputs({ agent, version, artifactUrl, sha256 }) {
   const decodedPath = decodeURIComponent(parsed.pathname);
   if (decodedPath.split('/').includes('..') || !parsed.pathname.startsWith(rule.pathPrefix)) {
     throw new Error(`artifact_url path is outside the official ${agent} release prefix`);
+  }
+  if (rule.archive && decodedPath !== `${rule.pathPrefix}v${version}/${rule.archive}`) {
+    throw new Error(`artifact_url does not name the ${agent} macOS arm64 archive for ${version}`);
   }
   return { agent, version, artifactUrl: parsed.href, sha256: normalizedSha };
 }
@@ -117,6 +133,85 @@ export async function runCodexInitializeHandshake(command, args = ['app-server']
   }
 }
 
+const COPILOT_SERVER_ARGS = ['--server', '--stdio', '--no-auto-update', '--no-auto-login'];
+const COPILOT_PROTOCOL_VERSION = 4;
+const COPILOT_TIMEOUT_MS = 30_000;
+const MAX_FRAME_BYTES = 64 * 1024;
+
+async function readCopilotPing(stdout, expectedMessage) {
+  let buffer = Buffer.alloc(0);
+  for await (const chunk of stdout) {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length) {
+      if (buffer.length > MAX_FRAME_BYTES) {
+        throw new Error('Copilot ping response exceeds the smoke check limit');
+      }
+      const headerEnd = buffer.indexOf('\r\n\r\n');
+      if (headerEnd < 0) break;
+      const headers = buffer.subarray(0, headerEnd).toString('ascii');
+      const contentLength = /^Content-Length: (\d+)$/im.exec(headers);
+      const frameEnd = headerEnd + 4 + Number(contentLength?.[1]);
+      if (!Number.isSafeInteger(frameEnd) || frameEnd > MAX_FRAME_BYTES) {
+        throw new Error('Copilot sent an invalid Content-Length');
+      }
+      if (buffer.length < frameEnd) break;
+
+      const response = JSON.parse(buffer.subarray(headerEnd + 4, frameEnd).toString('utf8'));
+      buffer = buffer.subarray(frameEnd);
+      if (response.id !== 1) continue;
+      if (response.jsonrpc !== '2.0' || response.error ||
+          response.result?.message !== expectedMessage ||
+          response.result?.protocolVersion !== COPILOT_PROTOCOL_VERSION) {
+        throw new Error(`Unexpected Copilot ping response: ${JSON.stringify(response)}`);
+      }
+      return response.result;
+    }
+  }
+  throw new Error('Copilot exited before answering ping');
+}
+
+export async function runCopilotPingHandshake(command, prefixArgs = []) {
+  const scratch = await mkdtemp(join(tmpdir(), 'copilot-release-smoke-'));
+  const options = {
+    cwd: scratch,
+    env: {
+      PATH: process.env.PATH,
+      HOME: scratch,
+      COPILOT_HOME: scratch,
+      COPILOT_DISABLE_KEYTAR: '1',
+      COPILOT_AUTO_UPDATE: 'false',
+      COPILOT_TELEMETRY_DISABLED: 'true',
+    },
+  };
+  try {
+    await promisify(execFile)(command, [...prefixArgs, '--version'], {
+      ...options, timeout: COPILOT_TIMEOUT_MS, killSignal: 'SIGKILL',
+    });
+
+    const child = spawn(command, [...prefixArgs, ...COPILOT_SERVER_ARGS], {
+      ...options, stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const closed = new Promise((done) => child.once('close', done));
+    const message = 'lucidos-release-smoke';
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: { message } });
+    const timer = setTimeout(() => child.kill('SIGKILL'), COPILOT_TIMEOUT_MS);
+    try {
+      const failed = new Promise((_, reject) => {
+        child.once('error', reject);
+        child.stdin.on('error', reject);
+      });
+      child.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+      return await Promise.race([readCopilotPing(child.stdout, message), failed]);
+    } finally {
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      await closed;
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 async function main(argv) {
   const [command, ...rest] = argv;
   if (command === 'validate') {
@@ -134,7 +229,16 @@ async function main(argv) {
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
-  throw new Error('usage: agent_release_smoke.mjs <validate|codex-init> ...');
+  if (command === 'copilot-ping') {
+    const [binary] = rest;
+    if (!binary) {
+      throw new Error('usage: agent_release_smoke.mjs copilot-ping <copilot-binary>');
+    }
+    const result = await runCopilotPingHandshake(resolve(binary));
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
+  throw new Error('usage: agent_release_smoke.mjs <validate|codex-init|copilot-ping> ...');
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

@@ -82,6 +82,7 @@ fn the_policy_hides_secrets_and_protects_every_workspace() {
     for hidden in [
         home.join("private"),
         home.join("pi/profiles"),
+        home.join("copilot/profiles"),
         home.join("local-token"),
         home.join("network.toml"),
         home.join(".local-token.lock"),
@@ -100,9 +101,10 @@ fn the_policy_hides_secrets_and_protects_every_workspace() {
         assert!(policy.hides(hidden), "{hidden:?}: {policy:?}");
     }
     assert!(!policy.hides(&listed));
-    for agent in ["pi", "claude-code", "codex"] {
+    for agent in ["pi", "claude-code", "codex", "copilot"] {
         assert!(policy.read_only.contains(&home.join(agent)));
     }
+    assert!(AGENT_WRITABLE_SUBPATHS.contains(&crate::paths::COPILOT_SESSIONS_SUBPATH));
     for ws in [&own, &listed] {
         assert!(policy.read_only.contains(&ws.join(".lucidos")));
         for writable in AGENT_WRITABLE_SUBPATHS {
@@ -1114,80 +1116,94 @@ async fn a_failed_trigger_command_finds_its_seatbelt_denial_in_the_log() {
     assert!(denial.ends_with("/outside/new"), "{denial}");
 }
 
-#[test]
-#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
-fn every_pi_profile_is_hidden_until_a_pi_process_is_shown_its_own() {
-    let scratch = tempfile::tempdir().unwrap();
-    let home = scratch.path().join("home/.lucidos");
-    let profiles = lucidos_home::managed_pi_profiles_dir_in(&home);
-    let (own, other) = (profiles.join("own"), profiles.join("other"));
-    for dir in [&own, &other] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let agents = Sandbox::enforced_for_test(policy_from(&PolicyInputs {
+fn home_only_policy(home: PathBuf) -> Policy {
+    policy_from(&PolicyInputs {
         lucidos_home: Some(home),
         data_dirs: vec![],
         workspaces: vec![],
-    }));
-    assert!(agents.hides(&own.join("agent/models.json")));
+    })
+}
 
-    let pi = agents.opening_read_only(&own);
-    assert!(!pi.hides(&own.join("agent/models.json")));
-    assert!(pi.hides(&other.join("agent/models.json")));
-    assert!(
-        agents.hides(&own),
-        "showing one process its profile shows no other process"
-    );
+fn managed_profile_cases(home: &Path) -> [(PathBuf, &'static str, &'static str); 2] {
+    [
+        (
+            lucidos_home::managed_pi_profiles_dir_in(home),
+            "models.json",
+            "key",
+        ),
+        (
+            lucidos_home::managed_copilot_profiles_dir_in(home),
+            "config.json",
+            "profile",
+        ),
+    ]
+}
+
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn every_managed_profile_is_hidden_until_its_process_is_shown_it() {
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home/.lucidos");
+    let cases = managed_profile_cases(&home);
+    let agents = Sandbox::enforced_for_test(home_only_policy(home));
+    for (profiles, file, _) in cases {
+        let (own, other) = (profiles.join("own"), profiles.join("other"));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(agents.hides(&own.join("nested").join(file)));
+        let session = agents.opening_read_only(&own);
+        assert!(
+            !session.hides(&own.join("nested").join(file))
+                && session.hides(&other.join("nested").join(file))
+        );
+        assert!(
+            agents.hides(&own),
+            "showing one process its profile shows no other process"
+        );
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
-async fn a_pi_profile_is_read_by_its_own_process_only_and_written_by_none() {
+async fn a_managed_profile_is_read_by_its_own_process_only_and_written_by_none() {
     if let Availability::Unavailable(why) = lucidos_agent_sandbox::probe() {
         panic!("the real sandbox is unavailable: {why}");
     }
     let scratch = tempfile::tempdir().unwrap();
     let home = scratch.path().join("home/.lucidos");
-    let profiles = lucidos_home::managed_pi_profiles_dir_in(&home);
-    let (own, other) = (profiles.join("own"), profiles.join("other"));
-    for dir in [&own, &other] {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("models.json"), "key").unwrap();
+    let cases = managed_profile_cases(&home);
+    let agents = Sandbox::enforced_for_test(home_only_policy(home));
+    for (profiles, file, body) in cases {
+        let (own, other) = (profiles.join("own"), profiles.join("other"));
+        for dir in [&own, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(file), body).unwrap();
+        }
+        let run = async |sandbox: &Sandbox, script: &str| {
+            let out = sandbox
+                .command("/bin/sh")
+                .unwrap()
+                .args(["-c", script, "sh"])
+                .args([&own, &other])
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{script}: {out:?}");
+        };
+        run(
+            &agents,
+            &format!("! cat \"$1/{file}\" && ! cat \"$2/{file}\""),
+        )
+        .await;
+        run(
+            &agents.opening_read_only(&own),
+            &format!("cat \"$1/{file}\" && ! cat \"$2/{file}\" && ! echo bad > \"$1/{file}\" && ! touch \"$1/injected\""),
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(own.join(file)).unwrap(), body);
+        assert!(!own.join("injected").exists());
     }
-    let agents = Sandbox::enforced_for_test(policy_from(&PolicyInputs {
-        lucidos_home: Some(home),
-        data_dirs: vec![],
-        workspaces: vec![],
-    }));
-    let run = async |sandbox: &Sandbox, script: &str| {
-        let output = sandbox
-            .command("/bin/sh")
-            .unwrap()
-            .args(["-c", script, "sh"])
-            .arg(&own)
-            .arg(&other)
-            .output()
-            .await
-            .unwrap();
-        assert!(output.status.success(), "{script}: {output:?}");
-    };
-    run(
-        &agents,
-        "! cat \"$1/models.json\" && ! cat \"$2/models.json\"",
-    )
-    .await;
-    run(
-        &agents.opening_read_only(&own),
-        "cat \"$1/models.json\" && ! cat \"$2/models.json\" \
-         && ! echo bad > \"$1/models.json\" && ! touch \"$1/injected\"",
-    )
-    .await;
-    assert_eq!(
-        std::fs::read_to_string(own.join("models.json")).unwrap(),
-        "key"
-    );
-    assert!(!own.join("injected").exists());
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1200,33 +1216,25 @@ async fn managed_agents_are_readable_executable_and_not_agent_writable() {
     let scratch = tempfile::tempdir().unwrap();
     let home = scratch.path().join("home/.lucidos");
     let roots = lucidos_home::managed_agent_dirs_in(&home);
-    let policy = policy_from(&PolicyInputs {
-        lucidos_home: Some(home),
-        data_dirs: vec![],
-        workspaces: vec![],
-    });
-    let sandbox = Sandbox::enforced_for_test(policy);
+    let sandbox = Sandbox::enforced_for_test(home_only_policy(home));
     use std::os::unix::fs::PermissionsExt;
     for root in roots {
         let binary = root.join("releases/revision/bin");
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         std::fs::write(&binary, "#!/bin/sh\necho ready\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let output = sandbox.command(&binary).unwrap().output().await.unwrap();
-        assert!(output.status.success(), "{root:?}: {output:?}");
-        let output = sandbox
+        let out = sandbox.command(&binary).unwrap().output().await.unwrap();
+        assert!(out.status.success(), "{root:?}: {out:?}");
+        let script = "cat \"$2\" && ! touch \"$1/injected\" && ! echo bad > \"$2\"";
+        let out = sandbox
             .command("/bin/sh")
             .unwrap()
-            .args([
-                "-c",
-                "cat \"$2\" && ! touch \"$1/injected\" && ! echo bad > \"$2\"",
-                "sh",
-            ])
+            .args(["-c", script, "sh"])
             .args([&root, &binary])
             .output()
             .await
             .unwrap();
-        assert!(output.status.success(), "{root:?}: {output:?}");
+        assert!(out.status.success(), "{root:?}: {out:?}");
         assert!(!root.join("injected").exists());
         assert_eq!(
             std::fs::read_to_string(binary).unwrap(),

@@ -169,7 +169,7 @@ This is the preferred way for app UIs to call external HTTP APIs. Direct `fetch`
 - **Mixed content:** apps load over HTTPS, so the browser blocks `fetch('http://localhost:5005/...')`.
 - **CORS:** the upstream rarely allows the engine's origin, so cross-origin XHR fails.
 
-`lucidos.proxy` sidesteps both: the engine makes the upstream call server-side. From an app frame the request travels over the host bridge, and from a standalone app tab it goes direct.
+`lucidos.proxy` sidesteps both: the engine makes the upstream call server-side. From an app frame, including an app popout, the request travels over the host bridge.
 
 ```ts
 lucidos.proxy(name: string): ProxyClient

@@ -26,7 +26,7 @@ FRONT_DOOR = {"lucidos-gateway", "lucidos-cli"}
 # Narrow guard (ADR 0845): engine-tier production code outside coding_agent.rs
 # and agent_registry.rs may hold CodingAgent values, but must not branch on
 # concrete CodingAgent variants for behaviour.
-CODING_AGENT_VARIANT = r"CodingAgent::(?:ClaudeCode|Codex|Pi)\b"
+CODING_AGENT_VARIANT = r"CodingAgent::(?:ClaudeCode|Codex|Copilot|Pi)\b"
 CODING_AGENT_BRANCH_RE = re.compile(
     rf"(?:"
     rf"{CODING_AGENT_VARIANT}[^\n]*=>|"

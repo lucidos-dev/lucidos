@@ -1,4 +1,5 @@
 import { useState } from 'preact/hooks';
+import type { ComponentChildren } from 'preact';
 import { getCodingAgentBinaries } from '../../api/client';
 import type { SuccessorImplementer } from '../../api/client';
 import type { CodingAgent } from '../../api/types';
@@ -11,9 +12,10 @@ const CAN_SWITCH_TO_CLAUDE: Record<CodingAgent, boolean> = {
   'claude-code': false,
   codex: true,
   pi: false,
+  copilot: false,
 };
 
-export function ProviderBlockActions({ threadId, sessionCodingAgent }: { threadId: string; sessionCodingAgent?: CodingAgent }) {
+export function ProviderBlockActions({ threadId, sessionCodingAgent, children }: { threadId: string; sessionCodingAgent?: CodingAgent; children?: ComponentChildren }) {
   const [busy, setBusy] = useState(false);
   const { loadable: binaries } = useLoadableFetch(getCodingAgentBinaries, []);
   const claudeUsable = sessionCodingAgent && CAN_SWITCH_TO_CLAUDE[sessionCodingAgent]
@@ -32,6 +34,7 @@ export function ProviderBlockActions({ threadId, sessionCodingAgent }: { threadI
 
   return (
     <div class="exchange-error-actions">
+      {children}
       {claudeUsable && (
         <button type="button" class="action-btn action-btn-secondary" disabled={busy} onClick={() => void proceed({ coding_agent: 'claude-code' })}>
           Switch to Claude Code

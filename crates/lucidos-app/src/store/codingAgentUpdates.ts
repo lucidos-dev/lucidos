@@ -8,7 +8,6 @@ import {
 } from '../api/client/settings';
 import type { CodingAgent } from '../api/types';
 import { gapClearedProgress, gapRefreshedVersion } from './eventGap';
-import { piInstallProgress } from './piInstall';
 import { loadedOr, toFailed, type Loadable } from './types';
 
 export interface AgentInstallProgress {
@@ -27,7 +26,7 @@ export const codingAgentUpdates = signal<Loadable<CodingAgentUpdateStatus[]>>({ 
 export const codingAgentUpdatesRevision = gapRefreshedVersion();
 export const codingAgentUpdatesAnchor = signal<HTMLButtonElement | null>(null);
 
-const upstreamProgress = gapClearedProgress<Partial<Record<CodingAgent, AgentInstallProgress>>>();
+const installProgress = gapClearedProgress<Partial<Record<CodingAgent, AgentInstallProgress>>>();
 const installingHere = signal<Partial<Record<CodingAgent, { updating: boolean }>>>({});
 const recentlyInstalled = signal<Partial<Record<CodingAgent, string>>>({});
 let request = 0;
@@ -46,10 +45,10 @@ export async function refreshCodingAgentUpdates(): Promise<void> {
 }
 
 export function updateAgentProgress(agent: CodingAgent, progress: AgentInstallProgress | null): void {
-  const next = { ...upstreamProgress.peek() };
+  const next = { ...installProgress.peek() };
   if (progress) next[agent] = progress;
   else delete next[agent];
-  upstreamProgress.value = next;
+  installProgress.value = next;
 }
 
 function clearInstallingHere(agent: CodingAgent): void {
@@ -76,7 +75,7 @@ export function recentlyInstalledVersion(agent: CodingAgent): string | null {
 }
 
 export function agentProgress(agent: CodingAgent): AgentInstallProgress | null {
-  return agent === 'pi' ? piInstallProgress.value : upstreamProgress.value?.[agent] ?? null;
+  return installProgress.value?.[agent] ?? null;
 }
 
 export function agentInstalling(status: CodingAgentUpdateStatus): boolean {
@@ -192,22 +191,20 @@ export function requestAgentUpdates(versions: CodingAgentVersion[]): Promise<voi
 
 export function handleCodingAgentInstallEvent(type: string, data: Record<string, unknown>): void {
   const agent = data.agent;
-  if (agent !== 'claude-code' && agent !== 'codex' && agent !== 'pi') return;
+  if (agent !== 'claude-code' && agent !== 'codex' && agent !== 'pi' && agent !== 'copilot') return;
   if (type === 'CodingAgentInstallStarted') {
     clearRecentlyInstalled(agent);
-    if (agent !== 'pi') {
-      updateAgentProgress(agent, { downloaded: 0, total: null, updating: data.updating === true });
-    }
+    updateAgentProgress(agent, { downloaded: 0, total: null, updating: data.updating === true });
   } else if (type === 'CodingAgentDownloadProgressed') {
-    if (agent === 'pi' || typeof data.downloaded_bytes !== 'number') return;
+    if (typeof data.downloaded_bytes !== 'number') return;
     updateAgentProgress(agent, {
       downloaded: data.downloaded_bytes,
       total: typeof data.total_bytes === 'number' ? data.total_bytes : null,
-      updating: upstreamProgress.peek()?.[agent]?.updating ?? installingHere.peek()[agent]?.updating,
+      updating: installProgress.peek()?.[agent]?.updating ?? installingHere.peek()[agent]?.updating,
     });
     return;
   } else {
-    if (agent !== 'pi') updateAgentProgress(agent, null);
+    updateAgentProgress(agent, null);
     clearInstallingHere(agent);
     if (type === 'CodingAgentInstalled') {
       const version = typeof data.version === 'string' ? data.version : null;
@@ -221,8 +218,7 @@ export function handleCodingAgentInstallEvent(type: string, data: Record<string,
       if (version) {
         const keepVisible = codingAgentUpdatesAnchor.peek() !== null
           || Object.keys(installingHere.peek()).length > 0
-          || Object.keys(upstreamProgress.peek() ?? {}).length > 0
-          || piInstallProgress.peek() !== null;
+          || Object.keys(installProgress.peek() ?? {}).length > 0;
         if (keepVisible) {
           recentlyInstalled.value = { ...recentlyInstalled.peek(), [agent]: version };
         }

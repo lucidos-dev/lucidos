@@ -24,10 +24,13 @@ pub fn register_secret_values(values: impl IntoIterator<Item = String>) {
     }
 }
 
-pub fn sanitize(text: &str) -> String {
+pub(crate) fn redact_registered_secrets(text: &str) -> String {
     let known = KNOWN_SECRETS.read().unwrap_or_else(|e| e.into_inner());
-    let text = redact_secret_values(text, &known);
-    drop(known);
+    redact_secret_values(text, &known)
+}
+
+pub fn sanitize(text: &str) -> String {
+    let text = redact_registered_secrets(text);
     let text = redact_postgres_secrets(&redact_known_token_shapes(&text));
     let text = redact_named_secrets(&text);
     omit_url_queries(&text)

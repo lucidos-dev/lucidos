@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import { appPath, createIframeAppFixture } from './db-helpers';
-import { gotoWithRetry } from './helpers';
+import { STANDALONE_APP_FRAME, gotoStandaloneApp } from './helpers';
 
 const APP_ID = 'e2e-sdk-model-picker';
 let fixture: { cleanup: () => void };
@@ -28,11 +28,8 @@ test.afterAll(() => fixture.cleanup());
 
 for (const width of [1000, 360]) {
   test(`shared picker remains inside its ${width}px iframe and owns keyboard focus`, async ({ page }) => {
-    await gotoWithRetry(page, '/');
-    await page.setContent(`<iframe class="picker-frame" src="${appPath(APP_ID)}"
-      sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-modals allow-popups-to-escape-sandbox allow-downloads"
-      style="width:${width}px;height:600px;border:0"></iframe>`);
-    const frame = page.frameLocator('.picker-frame');
+    await page.setViewportSize({ width, height: 600 });
+    const frame = await gotoStandaloneApp(page, appPath(APP_ID));
     await expect(frame.locator('body')).toHaveAttribute('data-ready', 'true');
     const trigger = frame.getByRole('button', { name: 'Model', exact: true });
     await trigger.focus();
@@ -40,7 +37,7 @@ for (const width of [1000, 360]) {
     const menu = frame.locator('.dropdown-menu');
     await expect(menu).toBeVisible();
     const bounds = await menu.boundingBox();
-    const frameBounds = await page.locator('.picker-frame').boundingBox();
+    const frameBounds = await page.locator(STANDALONE_APP_FRAME).boundingBox();
     expect(bounds!.x).toBeGreaterThanOrEqual(frameBounds!.x);
     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(frameBounds!.x + width);
     if (width === 1000) {

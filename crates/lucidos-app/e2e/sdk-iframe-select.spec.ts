@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import { appPath, createIframeAppFixture } from './db-helpers';
-import { gotoWithRetry } from './helpers';
+import { gotoStandaloneApp } from './helpers';
 
 const APP_ID = 'e2e-sdk-select-test';
 let fixture: { cleanup: () => void };
@@ -69,10 +69,10 @@ start();
   });
 
   test('programmatic create + click selection + keyboard nav', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    const root = page.locator('#programmatic .lucidos-select');
+    const root = app.locator('#programmatic .lucidos-select');
     const trigger = root.locator('.lucidos-select-trigger');
 
     await expect(trigger).toBeVisible();
@@ -86,7 +86,7 @@ start();
     await root.locator('.lucidos-select-option', { hasText: 'Banana' }).click();
     await expect(root).toHaveAttribute('data-state', 'closed');
     await expect(trigger.locator('.lucidos-select-label')).toHaveText('Banana');
-    await expect(page.locator('#last-change')).toHaveText('banana');
+    await expect(app.locator('#last-change')).toHaveText('banana');
 
     await trigger.focus();
     await page.keyboard.press('ArrowDown');
@@ -95,7 +95,7 @@ start();
     await page.keyboard.press('Enter');
     await expect(root).toHaveAttribute('data-state', 'closed');
     await expect(trigger.locator('.lucidos-select-label')).toHaveText('Cherry');
-    await expect(page.locator('#last-change')).toHaveText('cherry');
+    await expect(app.locator('#last-change')).toHaveText('cherry');
 
     await trigger.focus();
     await page.keyboard.press('ArrowDown');
@@ -106,14 +106,14 @@ start();
   });
 
   test('enhanceSelects mirrors value back to native <select>', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    const native = page.locator('#native-select');
+    const native = app.locator('#native-select');
     await expect(native).toHaveCSS('display', 'none');
     await expect(native).toHaveAttribute('aria-hidden', 'true');
 
-    const themed = page.locator('#enhance-form .lucidos-select');
+    const themed = app.locator('#enhance-form .lucidos-select');
     await expect(themed.locator('.lucidos-select-trigger .lucidos-select-label')).toHaveText('To do');
 
     await themed.locator('.lucidos-select-trigger').click();
@@ -121,18 +121,18 @@ start();
 
     await expect(themed.locator('.lucidos-select-trigger .lucidos-select-label')).toHaveText('Done');
     await expect(native).toHaveValue('done');
-    await expect(page.locator('#native-change')).toHaveText('done');
+    await expect(app.locator('#native-change')).toHaveText('done');
   });
 
   test('outside click closes the menu', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    const root = page.locator('#programmatic .lucidos-select');
+    const root = app.locator('#programmatic .lucidos-select');
     await root.locator('.lucidos-select-trigger').click();
     await expect(root).toHaveAttribute('data-state', 'open');
 
-    await page.locator('#status').click();
+    await app.locator('#status').click();
     await expect(root).toHaveAttribute('data-state', 'closed');
   });
 });

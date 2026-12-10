@@ -289,6 +289,21 @@ if release_staging_is_notarized "$DIR"; then
 else
     pass "no manifest ⇒ not notarized, so a corrupt staging errs toward the banner"
 fi
+
+echo ""
+echo "test: missing or corrupt manifest never fires an inherited set -E ERR trap"
+ERR_LOG="$DIR/err.log"
+if (
+    set -Eeuo pipefail
+    trap 'echo ERR_FIRED >> "$ERR_LOG"' ERR
+    ! release_staging_is_notarized "$DIR"
+    printf '{"notarized":' > "$DIR/manifest.json"
+    ! release_staging_is_notarized "$DIR"
+) && [ ! -s "$ERR_LOG" ]; then
+    pass "missing and corrupt manifests fail closed without firing set -E ERR"
+else
+    fail "is_notarized fired the inherited ERR trap on a missing or corrupt manifest"
+fi
 rm -rf "$DIR"
 
 # ── platform_key: the latest.json platforms key, derived from the ARTIFACT ────

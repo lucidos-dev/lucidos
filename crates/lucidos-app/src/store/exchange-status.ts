@@ -38,15 +38,7 @@ export const HELD_MESSAGE_NOTE = 'Not delivered yet. The coding agent gets it af
 export function statusLabel(
   status: ExchangeStatus,
   hasSteps: boolean,
-  updatingAgent?: string,
 ): { label: string; className: string; tooltip?: string } {
-  if (updatingAgent && !hasSteps && isActive(status)) {
-    return {
-      label: `Updating ${updatingAgent}`,
-      className: 'working',
-      tooltip: `Lucidos is fetching the ${updatingAgent} version this release needs. The turn starts after it.`,
-    };
-  }
   switch (status) {
     case 'queued':
       return { label: 'Queued', className: 'queued' };

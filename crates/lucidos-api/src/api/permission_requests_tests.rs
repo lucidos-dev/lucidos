@@ -379,7 +379,6 @@ fn a_stored_choice_without_a_breadth_reads_as_the_asked_one() {
 
 #[tokio::test]
 async fn only_the_owners_device_answers_a_permission_request() {
-    use crate::api::gateway_stamp::test_support::stamped_device_headers;
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     crate::core::DeviceStore::register(&pool, &bus, "owner-phone", Some("Mozilla/5.0"), None)
@@ -388,11 +387,14 @@ async fn only_the_owners_device_answers_a_permission_request() {
     let thread = agent_thread(&bus).await;
     let request_id = prepare(&bus, thread, create("tour-film-a")).await.unwrap();
     let card = ask_prepared(&bus, thread, &request_id).await.tool_use_id;
+    let allow = crate::engine::thread_events::AnswerKind::Selected {
+        option_id: "allow".to_string(),
+    };
     let bus_ref = &bus;
     let refusal = |headers: HeaderMap| {
-        let (pool, card) = (pool.clone(), card.clone());
+        let (pool, card, allow) = (pool.clone(), card.clone(), allow.clone());
         async move {
-            answering_actor(&pool, bus_ref, &headers, thread, &card)
+            answering_actor(&pool, bus_ref, &headers, thread, &card, &allow)
                 .await
                 .unwrap_err()
                 .status
@@ -413,15 +415,33 @@ async fn only_the_owners_device_answers_a_permission_request() {
         StatusCode::FORBIDDEN,
         "an unstamped id"
     );
-    let owner = answering_actor(
-        &pool,
-        &bus,
-        &stamped_device_headers("owner-phone"),
-        thread,
-        &card,
-    )
-    .await
-    .unwrap();
+    let decision = allow.canonical_approval_decision();
+    let thread_str = thread.to_string();
+    let card_binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+        card_kind: lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::AnswerQuestion,
+        thread_id: &thread_str,
+        card_or_request_id: &card,
+        decision: &decision,
+        persist_scope: "",
+        always_deny: false,
+    };
+    let owner_headers = crate::api::gateway_stamp::test_support::stamped_owner_approval_headers(
+        "owner-phone",
+        "ak_owner_test",
+        &card_binding,
+    );
+    for (name, value) in [
+        ("origin", "null"),
+        ("sec-fetch-site", "cross-site"),
+        (lucidos_gateway_stamp::HEADER_DEVICE_SESSION, "session"),
+    ] {
+        let mut headers = owner_headers.clone();
+        headers.insert(name, value.parse().unwrap());
+        assert_eq!(refusal(headers).await, StatusCode::FORBIDDEN, "{name}");
+    }
+    let owner = answering_actor(&pool, &bus, &owner_headers, thread, &card, &allow)
+        .await
+        .unwrap();
     assert!(matches!(owner, Some(MessageOrigin::Device { .. })));
 
     let ordinary = answering_actor(
@@ -430,6 +450,7 @@ async fn only_the_owners_device_answers_a_permission_request() {
         &agent_headers(Some(thread)),
         thread,
         "plain-card",
+        &allow,
     )
     .await
     .unwrap();
@@ -447,19 +468,33 @@ async fn only_the_owners_device_answers_a_permission_request() {
 
 #[tokio::test]
 async fn a_stamped_device_without_a_row_answers_and_the_agent_hears_why_not() {
-    use crate::api::gateway_stamp::test_support::stamped_device_headers;
+    use crate::api::gateway_stamp::test_support::stamped_owner_approval_headers;
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let thread = agent_thread(&bus).await;
     let request_id = prepare(&bus, thread, create("tour-film-a")).await.unwrap();
     let card = ask_prepared(&bus, thread, &request_id).await.tool_use_id;
 
+    let allow = crate::engine::thread_events::AnswerKind::Selected {
+        option_id: "allow".to_string(),
+    };
+    let decision = allow.canonical_approval_decision();
+    let thread_str = thread.to_string();
+    let card_binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+        card_kind: lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::AnswerQuestion,
+        thread_id: &thread_str,
+        card_or_request_id: &card,
+        decision: &decision,
+        persist_scope: "",
+        always_deny: false,
+    };
     let answered = answering_actor(
         &pool,
         &bus,
-        &stamped_device_headers("re-paired"),
+        &stamped_owner_approval_headers("re-paired", "ak_repaired_test", &card_binding),
         thread,
         &card,
+        &allow,
     )
     .await
     .unwrap();
@@ -468,9 +503,16 @@ async fn a_stamped_device_without_a_row_answers_and_the_agent_hears_why_not() {
         .await
         .unwrap());
 
-    let agent = answering_actor(&pool, &bus, &agent_headers(Some(thread)), thread, &card)
-        .await
-        .unwrap_err();
+    let agent = answering_actor(
+        &pool,
+        &bus,
+        &agent_headers(Some(thread)),
+        thread,
+        &card,
+        &allow,
+    )
+    .await
+    .unwrap_err();
     assert!(agent.message.contains("answer a permission request"));
     assert_eq!(agent.reason, Some("owner_gate_not_a_person"));
 
@@ -1031,16 +1073,182 @@ async fn a_card_that_cannot_be_classified_is_refused_not_read_as_ordinary() {
     let (bus, _rx) = EventBus::new(pool.clone());
     let thread = agent_thread(&bus).await;
     pool.close().await;
+    let allow = crate::engine::thread_events::AnswerKind::Selected {
+        option_id: "allow".to_string(),
+    };
     let refusal = answering_actor(
         &pool,
         &bus,
         &agent_headers(Some(thread)),
         thread,
         "any-card",
+        &allow,
     )
     .await
     .unwrap_err();
     assert_eq!(refusal.status, StatusCode::INTERNAL_SERVER_ERROR);
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn enforcing_owner_approval_gates_all_four_permission_card_kinds_and_keeps_ordinary_questions_open(
+) {
+    use crate::api::gateway_stamp::test_support::{
+        stamped_device_headers, stamped_owner_approval_headers,
+    };
+    use crate::engine::thread_events::AnswerKind;
+    use lucidos_engine::api_shared::actor::{
+        answering_actor_with_mode, require_owner_approval_with_mode, OwnerApprovalMode,
+    };
+    use lucidos_gateway_stamp::owner_approval::{
+        OwnerApprovalBinding, OwnerApprovalCardKind, REASON_APPROVAL_ATTESTATION_REQUIRED,
+        REASON_APPROVAL_SIGNATURE_INVALID,
+    };
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread = agent_thread(&bus).await;
+    let request_id = prepare(&bus, thread, create("tour-film-a")).await.unwrap();
+    let card = ask_prepared(&bus, thread, &request_id).await.tool_use_id;
+    let thread_str = thread.to_string();
+
+    for kind in [
+        OwnerApprovalCardKind::AnswerQuestion,
+        OwnerApprovalCardKind::CommandPermission,
+        OwnerApprovalCardKind::McpPermission,
+        OwnerApprovalCardKind::CodingAgentPermission,
+    ] {
+        let binding = OwnerApprovalBinding {
+            card_kind: kind,
+            thread_id: &thread_str,
+            card_or_request_id: "req-42",
+            decision: "allow",
+            persist_scope: "narrow",
+            always_deny: false,
+        };
+
+        let cookie_only = stamped_device_headers("owner-phone");
+        let missing = require_owner_approval_with_mode(
+            &cookie_only,
+            &pool,
+            &bus,
+            &binding,
+            "answer a permission card",
+            OwnerApprovalMode::Enforcing,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.status, StatusCode::FORBIDDEN);
+        assert_eq!(missing.reason, Some(REASON_APPROVAL_ATTESTATION_REQUIRED));
+
+        let valid = stamped_owner_approval_headers("owner-phone", "ak_session_1", &binding);
+        let admitted = require_owner_approval_with_mode(
+            &valid,
+            &pool,
+            &bus,
+            &binding,
+            "answer a permission card",
+            OwnerApprovalMode::Enforcing,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(admitted, MessageOrigin::Device { .. }));
+
+        let mut mutated = binding.clone();
+        mutated.persist_scope = "broad";
+        let forged = require_owner_approval_with_mode(
+            &valid,
+            &pool,
+            &bus,
+            &mutated,
+            "answer a permission card",
+            OwnerApprovalMode::Enforcing,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(forged.status, StatusCode::FORBIDDEN);
+        assert_eq!(forged.reason, Some(REASON_APPROVAL_SIGNATURE_INVALID));
+
+        let forged_in_dual_support = require_owner_approval_with_mode(
+            &valid,
+            &pool,
+            &bus,
+            &mutated,
+            "answer a permission card",
+            OwnerApprovalMode::DualSupport,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(forged_in_dual_support.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            forged_in_dual_support.reason,
+            Some(REASON_APPROVAL_SIGNATURE_INVALID)
+        );
+    }
+
+    let allow = AnswerKind::Selected {
+        option_id: "allow".to_string(),
+    };
+    let cookie_only = stamped_device_headers("owner-phone");
+
+    let refused_engine_card = answering_actor_with_mode(
+        &pool,
+        &bus,
+        &cookie_only,
+        thread,
+        &card,
+        &allow,
+        OwnerApprovalMode::Enforcing,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused_engine_card.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused_engine_card.reason,
+        Some(REASON_APPROVAL_ATTESTATION_REQUIRED)
+    );
+
+    let decision = allow.canonical_approval_decision();
+    let card_binding = OwnerApprovalBinding {
+        card_kind: OwnerApprovalCardKind::AnswerQuestion,
+        thread_id: &thread_str,
+        card_or_request_id: &card,
+        decision: &decision,
+        persist_scope: "",
+        always_deny: false,
+    };
+    let signed_card_headers =
+        stamped_owner_approval_headers("owner-phone", "ak_session_1", &card_binding);
+    let admitted_engine_card = answering_actor_with_mode(
+        &pool,
+        &bus,
+        &signed_card_headers,
+        thread,
+        &card,
+        &allow,
+        OwnerApprovalMode::Enforcing,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        admitted_engine_card,
+        Some(MessageOrigin::Device { .. })
+    ));
+
+    let ordinary = answering_actor_with_mode(
+        &pool,
+        &bus,
+        &cookie_only,
+        thread,
+        "ordinary-question-card",
+        &allow,
+        OwnerApprovalMode::Enforcing,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(ordinary, Some(MessageOrigin::Device { .. })));
+
+    pool.close().await;
     teardown_test_db(&db).await;
 }
 

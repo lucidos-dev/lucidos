@@ -98,6 +98,7 @@ pub(in crate::api) async fn answer_thread_question(
                 &headers,
                 thread_uuid,
                 &body.tool_use_id,
+                &body.answer,
             )
             .await?
         }

@@ -103,35 +103,10 @@ export function deleteEnvVarApi(name: string): Promise<ApiResult> {
   });
 }
 
-export interface PiInstallStatus {
-  state: 'not-installed' | 'installing' | 'installed' | 'unavailable-on-this-platform' | 'provider-missing';
-  pinned_version: string;
-  archive_size_bytes: number | null;
-  source_host: string;
-  installed_version: string | null;
-  last_error: string | null;
-  unmanaged: boolean;
-  path: string | null;
-  update_pending: boolean;
-}
-
-const PI_INSTALL_API = `${API}/coding-agents/pi`;
-
-export function getPiInstallStatus(): Promise<PiInstallStatus> {
-  return json(`${PI_INSTALL_API}/status`);
-}
-
-export function installPi(): Promise<PiInstallStatus> {
-  return json(`${PI_INSTALL_API}/install`, { method: 'POST' }, 600_000);
-}
-
-export function removePi(): Promise<PiInstallStatus> {
-  return json(`${PI_INSTALL_API}/remove`, { method: 'POST' });
-}
-
 export interface CodingAgentUpdateStatus {
   agent: CodingAgent;
-  state: PiInstallStatus['state'];
+  state: 'not-installed' | 'installing' | 'installed' | 'unavailable-on-this-platform';
+  provider_missing: boolean;
   source: AgentBinaryStatus['source'];
   path: string | null;
   installed_version: string | null;

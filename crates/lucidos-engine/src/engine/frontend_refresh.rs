@@ -198,6 +198,10 @@ impl LucidosEngine {
         });
     }
 
+    pub fn served_frontend_dir(&self) -> Option<PathBuf> {
+        Some(self.served_frontend.get()?.read().unwrap().clone())
+    }
+
     pub(crate) fn served_frontend_source_commit(&self) -> Option<String> {
         let served_dir = self.served_frontend.get()?.read().unwrap().clone();
         frontend_snapshot::read_source_commit(&served_dir)

@@ -9,7 +9,9 @@ use std::io::BufRead;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+pub mod diagnostic_send;
 pub mod frontend_preview;
+pub mod owner_approval;
 pub mod remote_start;
 pub mod restart_span;
 pub mod row_stream;
@@ -85,6 +87,11 @@ pub enum Claim<'a> {
         delivery_key: &'a str,
         body_digest: &'a str,
     },
+    DiagnosticSend {
+        source_workspace: &'a str,
+        permission_id: &'a str,
+        body_digest: &'a str,
+    },
     Device {
         workspace_id: &'a str,
         device_id: &'a str,
@@ -108,6 +115,12 @@ pub enum Claim<'a> {
         pairing_id: &'a str,
         pairing_label: &'a str,
     },
+    OwnerApproval {
+        workspace_id: &'a str,
+        device_id: &'a str,
+        approval_key_id: &'a str,
+        binding_digest: &'a str,
+    },
 }
 
 impl Claim<'_> {
@@ -124,6 +137,18 @@ impl Claim<'_> {
                     target_workspace.to_string(),
                     origin.to_string(),
                     delivery_key.to_string(),
+                    body_digest.to_string(),
+                ],
+            ),
+            Claim::DiagnosticSend {
+                source_workspace,
+                permission_id,
+                body_digest,
+            } => (
+                "diagnostic-send",
+                vec![
+                    source_workspace.to_string(),
+                    permission_id.to_string(),
                     body_digest.to_string(),
                 ],
             ),
@@ -175,6 +200,20 @@ impl Claim<'_> {
                     caller_workspace.to_string(),
                     caller_thread_id.to_string(),
                     verdict.to_string(),
+                ],
+            ),
+            Claim::OwnerApproval {
+                workspace_id,
+                device_id,
+                approval_key_id,
+                binding_digest,
+            } => (
+                "owner-approval",
+                vec![
+                    workspace_id.to_string(),
+                    device_id.to_string(),
+                    approval_key_id.to_string(),
+                    binding_digest.to_string(),
                 ],
             ),
         }
@@ -608,6 +647,48 @@ mod tests {
             key.sign(DEVICE, 1_000),
             "v1.1000.fa40792259c9d99bff467c50b8b976de3da76e0b92c9a69360d5917c49bfa3c4"
         );
+    }
+
+    #[test]
+    fn owner_approval_claim_binds_workspace_device_key_and_digest() {
+        let key = key();
+        let claim = Claim::OwnerApproval {
+            workspace_id: "dev",
+            device_id: "device-1",
+            approval_key_id: "ak_1",
+            binding_digest: "deadbeef",
+        };
+        let stamp = key.sign(claim, 1_000);
+        assert!(key.verify(&stamp, claim, 1_000));
+        assert!(!key.verify(&stamp, DEVICE, 1_000));
+        for other in [
+            Claim::OwnerApproval {
+                workspace_id: "other",
+                device_id: "device-1",
+                approval_key_id: "ak_1",
+                binding_digest: "deadbeef",
+            },
+            Claim::OwnerApproval {
+                workspace_id: "dev",
+                device_id: "device-2",
+                approval_key_id: "ak_1",
+                binding_digest: "deadbeef",
+            },
+            Claim::OwnerApproval {
+                workspace_id: "dev",
+                device_id: "device-1",
+                approval_key_id: "ak_2",
+                binding_digest: "deadbeef",
+            },
+            Claim::OwnerApproval {
+                workspace_id: "dev",
+                device_id: "device-1",
+                approval_key_id: "ak_1",
+                binding_digest: "cafebabe",
+            },
+        ] {
+            assert!(!key.verify(&stamp, other, 1_000), "{other:?}");
+        }
     }
 
     #[test]

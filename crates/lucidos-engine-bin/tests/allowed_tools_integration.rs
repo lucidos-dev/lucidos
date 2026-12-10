@@ -811,3 +811,36 @@ fn a_write_under_pi_project_config_is_a_protected_path() {
         );
     }
 }
+
+#[test]
+fn a_write_under_copilot_project_config_is_a_protected_path() {
+    for command in [
+        "echo x > .copilot/hooks.json",
+        "mkdir -p .copilot/skills",
+        "cp config.json .copilot/config.json",
+        "tee .copilot/mcp.json < cfg",
+        "rm -rf /home/user/repo/.copilot/hooks",
+    ] {
+        let input = serde_json::json!({ "command": command });
+        for tool in ["Bash", "command_execution"] {
+            assert!(
+                input_touches_protected_path(tool, &input),
+                "{tool} must treat `{command}` as a protected write"
+            );
+        }
+        for scope in [AllowScope::Narrow, AllowScope::Session] {
+            assert_eq!(
+                derive_allow_pattern("Bash", &input, scope, &TrustedHeads::NONE),
+                None,
+                "a head grant must not cover `{command}`"
+            );
+        }
+    }
+    for command in ["cat .copilot/config.json", "echo x > api/out.txt"] {
+        let input = serde_json::json!({ "command": command });
+        assert!(
+            !input_touches_protected_path("Bash", &input),
+            "`{command}` writes nothing under a protected path"
+        );
+    }
+}

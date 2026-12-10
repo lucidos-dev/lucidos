@@ -15,19 +15,23 @@ async fn install_release(
     size_bytes: u64,
     progress: impl FnMut(DownloadProgress),
 ) -> Result<InstalledBinary, InstallError> {
-    LAYOUT
-        .install_release(
-            root,
-            base,
-            &ReleaseArchive {
-                version,
-                file_name,
-                sha256,
-                size_bytes,
-            },
-            progress,
-        )
-        .await
+    let release = fixture_release(base, version, file_name, sha256, size_bytes)?;
+    LAYOUT.install_resolved(root, &release, progress).await
+}
+
+fn fixture_release(
+    base: &str,
+    version: &str,
+    file_name: &str,
+    sha256: &str,
+    size_bytes: u64,
+) -> Result<ResolvedRelease, InstallError> {
+    ResolvedRelease::new(
+        version.parse().unwrap(),
+        &format!("{base}/{file_name}"),
+        sha256,
+        size_bytes,
+    )
 }
 
 fn installed(root: &Path) -> Result<Option<InstalledBinary>, InstallError> {
@@ -42,6 +46,7 @@ use tokio::io::AsyncWriteExt;
 
 struct Server {
     base: String,
+    size: u64,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Server {
@@ -53,6 +58,7 @@ impl Drop for Server {
 async fn serve(bytes: Vec<u8>, redirect: Option<String>, extra_length: usize) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let size = (bytes.len() + extra_length) as u64;
     let router = Router::new().route(
         "/*path",
         get(move || {
@@ -75,7 +81,7 @@ async fn serve(bytes: Vec<u8>, redirect: Option<String>, extra_length: usize) ->
         }),
     );
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Server { base, task }
+    Server { base, size, task }
 }
 
 #[derive(Clone, Copy)]
@@ -130,7 +136,6 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Room for any fixture archive, for the tests that are not about the size cap.
 const ROOMY: u64 = 1024 * 1024;
 
 async fn fixture_install(
@@ -144,7 +149,7 @@ async fn fixture_install(
         "0.0.1",
         "fixture.tar.gz",
         hash,
-        ROOMY,
+        server.size,
         |_| {},
     )
     .await
@@ -224,11 +229,11 @@ async fn success_preserves_tree_and_reports_progress_after_restart() {
 }
 
 #[tokio::test]
-async fn a_download_declared_larger_than_the_pin_is_refused_before_its_first_byte() {
+async fn a_download_declared_larger_than_the_release_is_refused_before_its_first_byte() {
     let root = tempfile::tempdir().unwrap();
     let bytes = archive(&files()).await;
     let hash = digest(&bytes);
-    let pinned = bytes.len() as u64 - 1;
+    let size = bytes.len() as u64 - 1;
     let server = serve(bytes, None, 0).await;
     let mut progress = Vec::new();
     let refused = install_release(
@@ -237,17 +242,17 @@ async fn a_download_declared_larger_than_the_pin_is_refused_before_its_first_byt
         "0.0.1",
         "fixture.tar.gz",
         &hash,
-        pinned,
+        size,
         |p| progress.push(p),
     )
     .await;
-    assert!(matches!(refused, Err(InstallError::TooLarge { limit }) if limit == pinned));
+    assert!(matches!(refused, Err(InstallError::TooLarge { limit }) if limit == size));
     assert!(progress.is_empty(), "no download started");
     assert_empty(root.path());
 }
 
 #[tokio::test]
-async fn a_download_of_unknown_length_stops_at_the_pinned_size() {
+async fn a_download_of_unknown_length_stops_at_the_release_size() {
     use futures::StreamExt;
     const CHUNK: &[u8] = &[0; 1024];
     let root = tempfile::tempdir().unwrap();
@@ -259,9 +264,10 @@ async fn a_download_of_unknown_length_stops_at_the_pinned_size() {
     );
     let _server = Server {
         base: base.clone(),
+        size: 0,
         task: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
     };
-    let pinned = 4 * CHUNK.len() as u64;
+    let size = 4 * CHUNK.len() as u64;
     let mut written = 0;
     let refused = tokio::time::timeout(
         Duration::from_secs(10),
@@ -271,7 +277,7 @@ async fn a_download_of_unknown_length_stops_at_the_pinned_size() {
             "0.0.1",
             "fixture.tar.gz",
             &digest(b"unused"),
-            pinned,
+            size,
             |p| {
                 assert!(p.total_bytes.is_none());
                 written = p.downloaded_bytes;
@@ -279,9 +285,9 @@ async fn a_download_of_unknown_length_stops_at_the_pinned_size() {
         ),
     )
     .await
-    .expect("an endless download stops at the pinned size");
-    assert!(matches!(refused, Err(InstallError::TooLarge { limit }) if limit == pinned));
-    assert!(written <= pinned, "{written} bytes were written");
+    .expect("an endless download stops at the release size");
+    assert!(matches!(refused, Err(InstallError::TooLarge { limit }) if limit == size));
+    assert!(written <= size, "{written} bytes were written");
     assert_empty(root.path());
 }
 
@@ -326,8 +332,17 @@ async fn wrong_hash_and_truncated_download_leave_no_unpacked_tree() {
     assert_empty(root.path());
     let truncated = serve(bytes[..bytes.len() / 2].to_vec(), None, 0).await;
     assert!(matches!(
-        fixture_install(root.path(), &truncated, &hash).await,
-        Err(InstallError::HashMismatch { .. })
+        install_release(
+            root.path(),
+            &truncated.base,
+            "0.0.1",
+            "fixture.tar.gz",
+            &hash,
+            server.size,
+            |_| {}
+        )
+        .await,
+        Err(InstallError::SizeMismatch { .. })
     ));
     assert_empty(root.path());
     let disconnected = serve(bytes, None, 100).await;
@@ -342,7 +357,8 @@ async fn redirects_follow_across_hosts_but_never_bypass_hash() {
     let root = tempfile::tempdir().unwrap();
     let bytes = archive(&files()).await;
     let hash = digest(&bytes);
-    let other_host = serve(b"other bytes".to_vec(), None, 0).await;
+    let size = bytes.len() as u64;
+    let other_host = serve(vec![0; bytes.len()], None, 0).await;
     let redirected = serve(
         Vec::new(),
         Some(format!(
@@ -353,7 +369,16 @@ async fn redirects_follow_across_hosts_but_never_bypass_hash() {
     )
     .await;
     assert!(matches!(
-        fixture_install(root.path(), &redirected, &hash).await,
+        install_release(
+            root.path(),
+            &redirected.base,
+            "0.0.1",
+            "fixture.tar.gz",
+            &hash,
+            size,
+            |_| {}
+        )
+        .await,
         Err(InstallError::HashMismatch { .. })
     ));
     assert_empty(root.path());
@@ -367,9 +392,17 @@ async fn redirects_follow_across_hosts_but_never_bypass_hash() {
         0,
     )
     .await;
-    fixture_install(root.path(), &redirected, &hash)
-        .await
-        .unwrap();
+    install_release(
+        root.path(),
+        &redirected.base,
+        "0.0.1",
+        "fixture.tar.gz",
+        &hash,
+        size,
+        |_| {},
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -451,8 +484,8 @@ async fn interrupted_install_cleans_staging_and_preserves_previous_install() {
     assert!(!stale.exists());
     assert_eq!(installed(root.path()).unwrap(), Some(previous.clone()));
     let next = fixture_install(root.path(), &server, &hash).await.unwrap();
+    assert_eq!(next, previous);
     assert_eq!(installed(root.path()).unwrap(), Some(next));
-    assert!(previous.binary.exists());
 }
 
 #[tokio::test]
@@ -542,6 +575,7 @@ async fn cancelled_download_leaves_no_tree_and_retry_succeeds() {
     );
     let server = Server {
         base: base.clone(),
+        size: 0,
         task: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
     };
     let (sent, received) = tokio::sync::oneshot::channel();
@@ -607,15 +641,9 @@ async fn a_managed_binary_can_use_its_own_archive_layout() {
         executable: "tool",
     };
     let installed = layout
-        .install_release(
+        .install_resolved(
             root.path(),
-            &server.base,
-            &ReleaseArchive {
-                version: "0.0.1",
-                file_name: "fixture.tar.gz",
-                sha256: &hash,
-                size_bytes: ROOMY,
-            },
+            &fixture_release(&server.base, "0.0.1", "fixture.tar.gz", &hash, server.size).unwrap(),
             |_| {},
         )
         .await
@@ -628,6 +656,12 @@ const RAW: BinaryLayout = BinaryLayout {
     format: ArtifactFormat::RawBinary,
     archive_root: "claude",
     executable: "claude",
+};
+
+const FLAT_BINARY: BinaryLayout = BinaryLayout {
+    format: ArtifactFormat::FlatBinary,
+    archive_root: "copilot",
+    executable: "copilot",
 };
 
 const FLAT_PACKAGE: BinaryLayout = BinaryLayout {
@@ -759,6 +793,46 @@ async fn a_flat_package_preserves_companions_and_refuses_traversal_and_links() {
     let companion = binary.binary.with_file_name("codex-code-mode-host");
     assert_eq!(fs::read(companion).unwrap(), SCRIPT);
     assert_eq!(FLAT_PACKAGE.installed(root.path()).unwrap(), Some(binary));
+}
+
+#[tokio::test]
+async fn a_flat_binary_installs_without_manifest_and_refuses_links_or_missing_executable() {
+    const SCRIPT: &[u8] = b"#!/bin/sh\necho copilot\n";
+    let root = tempfile::tempdir().unwrap();
+
+    for entries in [
+        vec![Entry::File("other", SCRIPT)],
+        vec![Entry::Symlink("copilot", "/bin/sh")],
+        vec![Entry::File("../copilot", SCRIPT)],
+    ] {
+        let bytes = archive(&entries).await;
+        let (hash, size) = (digest(&bytes), bytes.len() as u64);
+        let server = serve(bytes, None, 0).await;
+        let result = FLAT_BINARY
+            .install_resolved(
+                root.path(),
+                &fixture_release(&server.base, "1.0.123", "copilot.tar.gz", &hash, size).unwrap(),
+                |_| {},
+            )
+            .await;
+        assert!(result.is_err());
+        assert_empty(root.path());
+    }
+
+    let bytes = archive(&[Entry::File("copilot", SCRIPT)]).await;
+    let (hash, size) = (digest(&bytes), bytes.len() as u64);
+    let server = serve(bytes, None, 0).await;
+    let binary = FLAT_BINARY
+        .install_resolved(
+            root.path(),
+            &fixture_release(&server.base, "1.0.123", "copilot.tar.gz", &hash, size).unwrap(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(binary.binary.ends_with("copilot/copilot"));
+    assert_eq!(fs::read(&binary.binary).unwrap(), SCRIPT);
+    assert_eq!(FLAT_BINARY.installed(root.path()).unwrap(), Some(binary));
 }
 
 #[test]

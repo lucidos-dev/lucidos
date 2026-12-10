@@ -60,5 +60,6 @@ export const CODING_AGENT_TARGETS = [
   'claude-code',
   'codex',
   'pi',
+  'copilot',
 ] as const;
 export type CodingAgentTarget = (typeof CODING_AGENT_TARGETS)[number];

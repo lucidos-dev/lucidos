@@ -57,6 +57,18 @@ entry's removal condition should name them).
 
 ## 1. Temporary measures & workarounds
 
+### `LUCIDOS_ENFORCE_OWNER_APPROVAL` dual-support rollback toggle
+
+- **Added:** 2026-12-09
+- **Lives in:** `crates/lucidos-engine/src/api_shared/actor.rs`
+  (`OwnerApprovalMode::DualSupport` and `owner_approval_mode`).
+- **Impermanent because:** exists only as an emergency rollback toggle during
+  rollout of the ADR 0883 permission-card approval boundary.
+- **Removal / resolution condition:** remove after two releases with enforcing
+  mode active in production and no rollout regressions. Delete `DualSupport`
+  and the env var read, leaving unconditional enforcement.
+- **Status:** active
+
 ### Turn state recovery history fallback
 
 - **Added:** 2026-12-07
@@ -210,7 +222,8 @@ entry's removal condition should name them).
   events to the Debugging view's refresh signal, including SSE gap recovery,
   and remove both `NO_UI_STATE` rows. Verify the count changes on a fault and
   resets only after a successful send, including reconnects.
-- **Status:** `active`.
+- **Status:** `resolved` 2026-12-09. Both events refresh Debugging through
+  the SSE gap-aware version signal; the temporary exemptions are gone.
 - **Investigation:** n/a; the approved diagnostic-bundle plan owns adoption.
 
 ### Saved-draft approval availability
@@ -451,8 +464,8 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
 ### Stale debug object prune
 
 - **Added:** 2026-10-10
-- **Lives in:** `prune_stale_debug_objects` in `scripts/lib/stale_objects.sh`,
-  called by `build_or_find_engine` in `scripts/lib/workspace.sh`.
+- **Lives in:** `list_stale_debug_objects` in `scripts/lib/stale_objects.sh`,
+  called by the daily deps prune in `scripts/lib/stale_dep_groups.sh`.
 - **Impermanent because:** cargo and rustc never delete superseded debug
   object generations under unpacked split-debuginfo. The pile made Gatekeeper's
   check on each proc-macro load take minutes (ADR 0408).
@@ -468,8 +481,8 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
 ### Stale incremental dir prune
 
 - **Added:** 2026-11-09
-- **Lives in:** `prune_stale_incremental` in `scripts/lib/stale_incremental.sh`,
-  called by `scripts/with-build-slot.sh`.
+- **Lives in:** `prune_stale_incremental_at` in `scripts/lib/stale_incremental.sh`,
+  called by `prune_stale_cargo_builds`.
 - **Impermanent because:** cargo clears the session dirs inside an incremental
   crate dir and never removes the crate dir of a configuration that stopped
   being built. One main checkout reached 110 GB (ADR 0635).
@@ -479,6 +492,19 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
   `incremental/api-*` dirs. One dir means upstream cleans up, so delete the
   library, its tests, the call in `with-build-slot.sh` and the
   `stale_incremental*.sh` entry in `dev-runtime.md`'s `paths:`.
+- **Status:** `active`.
+- **Investigation:** none.
+
+### Stale cargo dependency group prune
+
+- **Added:** 2026-12-09
+- **Lives in:** `_list_stale_dep_groups` in `scripts/lib/stale_dep_groups.sh`.
+- **Impermanent because:** stable cargo does not reclaim build outputs for
+  configurations that no longer run.
+- **Removal / resolution condition:** stable cargo expires unused `deps/`
+  outputs. Build two configurations and run only the newer one past cargo's
+  retention window. If cargo removes the older outputs, delete this selector
+  and its test. Keep the debug generation selector until its own condition holds.
 - **Status:** `active`.
 - **Investigation:** none.
 
@@ -3639,6 +3665,23 @@ Feature flags / kill-switches awaiting cleanup, and back-compat shims/aliases th
 carry a **concrete** removal condition (NOT permanent back-compat — that's OUT). A
 flag belongs here the moment it lands; a shim belongs here only if you can name the
 event that retires it.
+
+### Diagnostic export rollout hold
+
+- **Added:** 2026-12-09
+- **Lives in:** `BROWSER_AND_AGENT_EXPORT_HOLD` in
+  `crates/lucidos-diagnostic-log/src/bundle.rs`. The gateway and engine use it
+  before collecting a report or preparing an agent grant.
+- **What it is:** The release build refuses browser Send, Save to file and
+  agent sends. The native crash-loop confirmation is separate.
+- **Impermanent because:** Served sandbox headers do not revoke a page already
+  running on the workspace origin. The service worker update does not replace
+  every open app document.
+- **Removal condition:** Verify that a pre-upgrade app document cannot reach
+  owner-only actions on the upgraded install, even if the document stays
+  open. Verify browser and agent consent on the supported upgrade paths.
+- **Status:** open.
+- **Investigation:** The diagnostic bundles phase 10 plan owns the gate.
 
 ### CodingAgent enum-to-AgentRegistry migration bridge
 

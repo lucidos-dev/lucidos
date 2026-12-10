@@ -237,18 +237,18 @@
     font-size: var(--font-size-xs);
 }
 
-.pi-binary-row {
+.managed-binary-row {
     padding-top: var(--space-md);
     padding-bottom: var(--space-md);
 }
 
-.pi-binary-info {
+.managed-binary-info {
     display: flex;
     flex-direction: column;
     gap: var(--space-sm);
 }
 
-.pi-binary-head {
+.managed-binary-head {
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
@@ -256,7 +256,7 @@
     gap: var(--space-sm);
 }
 
-.pi-binary-head-info {
+.managed-binary-head-info {
     display: flex;
     flex-direction: column;
     gap: var(--space-xs);
@@ -264,27 +264,27 @@
     min-width: 0;
 }
 
-.pi-binary-head-info .list-row-details {
+.managed-binary-head-info .list-row-details {
     margin-bottom: 0;
 }
 
-.pi-binary-actions {
+.managed-binary-actions {
     justify-content: flex-end;
     gap: var(--space-sm);
     margin-top: var(--space-xs);
 }
 
-.pi-binary-head .pi-binary-actions {
+.managed-binary-head .managed-binary-actions {
     align-self: flex-start;
     max-width: 100%;
     margin-top: 0;
 }
 
-.pi-binary-actions:empty {
+.managed-binary-actions:empty {
     display: none;
 }
 
-.pi-binary-disclosure {
+.managed-binary-disclosure {
     display: flex;
     align-items: center;
     gap: var(--space-xs);

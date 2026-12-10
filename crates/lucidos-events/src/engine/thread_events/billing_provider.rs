@@ -65,6 +65,7 @@ pub enum BillingEvidenceSource {
     CodexAccount,
     ClaudeInitialize,
     PiModelRoute,
+    CopilotAccount,
     Unavailable,
     #[serde(other)]
     Unknown,
@@ -151,6 +152,7 @@ mod tests {
             ("codex-account", BillingEvidenceSource::CodexAccount),
             ("claude-initialize", BillingEvidenceSource::ClaudeInitialize),
             ("pi-model-route", BillingEvidenceSource::PiModelRoute),
+            ("copilot-account", BillingEvidenceSource::CopilotAccount),
             ("unavailable", BillingEvidenceSource::Unavailable),
             ("agent-initialize", BillingEvidenceSource::Unknown),
         ] {

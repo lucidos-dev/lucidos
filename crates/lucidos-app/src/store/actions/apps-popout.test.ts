@@ -68,7 +68,7 @@ describe('popOutApp hands the open app to the OS opener', () => {
   it('opens an ABSOLUTE url, so the gateway origin, port and slug survive', () => {
     popOutApp();
 
-    expect(openExternal).toHaveBeenCalledWith('http://localhost:4711/dev/app/habit-tracker/');
+    expect(openExternal).toHaveBeenCalledWith('http://localhost:4711/dev/#app=habit-tracker');
   });
 
   it('carries the WIP preview thread through, so a popped-out preview is still the preview', () => {
@@ -80,7 +80,7 @@ describe('popOutApp hands the open app to the OS opener', () => {
     popOutApp();
 
     expect(openExternal).toHaveBeenCalledWith(
-      'http://localhost:4711/dev/app/habit-tracker/?thread_id=thread-7',
+      'http://localhost:4711/dev/#app=habit-tracker&thread_id=thread-7',
     );
   });
 
@@ -110,7 +110,7 @@ describe('popOutApp hands the open app to the OS opener', () => {
     await vi.waitFor(() => expect(toasts.value).toHaveLength(1));
 
     expect(toasts.value[0].type).toBe('error');
-    expect(toasts.value[0].message).toContain('http://localhost:4711/dev/app/habit-tracker/');
+    expect(toasts.value[0].message).toContain('http://localhost:4711/dev/#app=habit-tracker');
     expect(toasts.value[0].message).toContain('no handler for scheme');
   });
 
@@ -133,8 +133,14 @@ describe('appPopoutHref, which the browser anchor reads', () => {
     route.gateway = null;
   });
 
-  it('local: the bare app URL', () => {
-    expect(appPopoutHref()).toBe('/dev/app/habit-tracker/');
+  it('local: the workspace shell rather than the app document', () => {
+    expect(appPopoutHref()).toBe('/dev/#app=habit-tracker');
+  });
+
+  it('retains widget params without confusing them for routing keys', () => {
+    panelOverlay.value = { type: 'app-ui', app: habitTracker, params: { label: 'a+b & c' } };
+    const hash = new URL(appPopoutHref()!, PAGE_URL).hash;
+    expect(new URLSearchParams(hash.slice(1)).get('params')).toBe('{"label":"a+b & c"}');
   });
 
   it('remote: the shell landing, carrying the app fragment', () => {

@@ -92,10 +92,11 @@ impl ThreadEvent {
         if name == GENERATE_IMAGE_TOOL {
             return;
         }
+        let humanized = crate::core::tool_describe::humanize_tool_name(name);
         let described = payload
             .get("description")
             .and_then(Value::as_str)
-            .is_some_and(|d| !d.is_empty());
+            .is_some_and(|d| !d.is_empty() && d != name && d != humanized);
         if !described {
             let args = payload.get("args").cloned().unwrap_or(Value::Null);
             let description = describe(name, &args);

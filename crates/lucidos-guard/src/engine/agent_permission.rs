@@ -57,7 +57,7 @@ impl GuardToolRegistry for BuiltinToolRegistry {
     }
 
     fn protected_path_markers(&self) -> Vec<&'static str> {
-        vec![".git/", ".claude/", ".claude-state/", ".pi/"]
+        vec![".git/", ".claude/", ".claude-state/", ".pi/", ".copilot/"]
     }
 }
 

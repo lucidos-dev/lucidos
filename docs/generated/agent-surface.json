@@ -10,6 +10,49 @@
             "commands": [],
             "flags": [
               "help",
+              "port"
+            ],
+            "hidden": false,
+            "name": "confirm"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "confirm"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "help"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "help"
+          }
+        ],
+        "flags": [
+          "help",
+          "port"
+        ],
+        "hidden": false,
+        "name": "approvals"
+      },
+      {
+        "aliases": [],
+        "commands": [
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
               "id"
             ],
             "hidden": false,
@@ -1125,6 +1168,138 @@
         "commands": [
           {
             "aliases": [],
+            "commands": [],
+            "flags": [
+              "help"
+            ],
+            "hidden": false,
+            "name": "delete"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help"
+            ],
+            "hidden": false,
+            "name": "fetch"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "delete"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "fetch"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "help"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "import"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "list"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "query"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "send"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "help"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help"
+            ],
+            "hidden": false,
+            "name": "import"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "limit",
+              "offset"
+            ],
+            "hidden": false,
+            "name": "list"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "byte-limit",
+              "contains",
+              "help",
+              "label",
+              "limit",
+              "regex",
+              "since",
+              "until"
+            ],
+            "hidden": false,
+            "name": "query"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "pairing-id",
+              "to"
+            ],
+            "hidden": false,
+            "name": "send"
+          }
+        ],
+        "flags": [
+          "help"
+        ],
+        "hidden": false,
+        "name": "diagnostic-bundle"
+      },
+      {
+        "aliases": [],
+        "commands": [
+          {
+            "aliases": [],
             "commands": [
               {
                 "aliases": [],
@@ -1904,6 +2079,21 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "confirm"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "approvals"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "delete"
               },
               {
@@ -2341,6 +2531,56 @@
             "flags": [],
             "hidden": false,
             "name": "devices"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "delete"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "fetch"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "import"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "list"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "query"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "send"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "diagnostic-bundle"
           },
           {
             "aliases": [],
@@ -7693,6 +7933,7 @@
       "WidgetRestored"
     ],
     "system": [
+      "DiagnosticBundleDeleted",
       "NotificationCreated",
       "NotificationRead",
       "NotificationsAllRead",
@@ -7709,6 +7950,11 @@
       "PiInstalled",
       "PiInstallFailed",
       "PiRemoved",
+      "CopilotInstallStarted",
+      "CopilotDownloadProgressed",
+      "CopilotInstalled",
+      "CopilotInstallFailed",
+      "CopilotRemoved",
       "MemoryRebuildProgress",
       "EmbeddingModelStatusChanged",
       "TreeBackfillProgressed",

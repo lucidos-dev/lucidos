@@ -1,3 +1,4 @@
+import { batch } from '@preact/signals';
 import { readWindowItem, removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
 import type { WidgetParams } from '../../utils/widgetParams';
 import {
@@ -52,7 +53,7 @@ import { openPluginUninstallRequest } from './plugin-uninstall';
 import { isElementVisible } from '../../utils/elementVisibility';
 import { errorDetail } from '../../utils/errorDetail';
 import { openExternal } from '../../utils/tauri';
-import { BASE_PATH, REMOTE_GATEWAY } from '../../utils/basePath';
+import { BASE_PATH } from '../../utils/basePath';
 import { appLandingHash } from './appHash';
 
 let appWindowRestoreAttempted = false;
@@ -105,9 +106,12 @@ async function restoreOpenWidget(appId: string): Promise<void> {
   removeWindowItem('app-window-open');
 }
 
-export function openApp(app: App, fragment?: string, params?: WidgetParams): void {
+export function openApp(app: App, fragment?: string, params?: WidgetParams, previewThreadId?: string | null): void {
   const wasOpen = currentApp.value?.id === app.id;
-  panelOverlay.value = { type: 'app-ui', app, fragment, params };
+  batch(() => {
+    panelOverlay.value = { type: 'app-ui', app, fragment, params };
+    if (previewThreadId !== undefined) wipPreviewThreadId.value = previewThreadId;
+  });
   cancelPendingRefresh();
   if (appRefreshKey.value) appRefreshKey.value = 0;
   writeWindowItem('app-window-open', app.id);
@@ -135,6 +139,7 @@ export async function openAppById(
   source?: string,
   fragment?: string,
   signal?: AbortSignal,
+  options?: { params?: WidgetParams; previewThreadId: string | null },
 ): Promise<boolean> {
   const from = source ? ` (requested by ${source})` : '';
   let apps = appsList.value;
@@ -163,13 +168,13 @@ export async function openAppById(
     }
   }
   if (app) {
-    openApp(app, fragment);
+    openApp(app, fragment, options?.params, options?.previewThreadId);
     return true;
   }
   try {
     const fetched = await getAppApi(appId);
     if (signal?.aborted) return false;
-    openApp(fetched, fragment);
+    openApp(fetched, fragment, options?.params, options?.previewThreadId);
     return true;
   } catch (error) {
     if (signal?.aborted) return false;
@@ -322,8 +327,12 @@ export function getAppFrameSrc(): string | null {
 export function appPopoutHref(): string | null {
   const app = currentApp.value;
   if (!app) return null;
-  if (REMOTE_GATEWAY === null) return getAppFrameSrc();
-  return `${BASE_PATH}/${appLandingHash({ appId: app.id, fragment: currentAppFragment.value ?? undefined })}`;
+  return `${BASE_PATH}/${appLandingHash({
+    appId: app.id,
+    fragment: currentAppFragment.value ?? undefined,
+    previewThreadId: wipPreviewThreadId.value ?? undefined,
+    params: currentAppParams.value,
+  })}`;
 }
 
 export function popOutApp(): void {

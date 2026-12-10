@@ -248,7 +248,6 @@ run_build() {
     (
         set -e
         run_engine_cargo_build() { echo engine; }
-        prune_stale_debug_objects() { :; }
         publish_launch_binaries() { echo published; }
         published_build_state() { echo current; }
         sign_engine_binary() { :; }

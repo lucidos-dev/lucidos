@@ -29,6 +29,14 @@ test('the existing stage, lead time, wait and change rows stay stable', () => {
   }
 });
 
+test('frontend refresh paths account for every measured change in the fixtures', () => {
+  for (const file of readdirSync(new URL('./fixtures/', import.meta.url))) {
+    const { unit_costs: { frontend_refresh, frontend_refresh_breakdown } } = fixtureBoard(file.replace(/\.json$/, ''));
+    const pathSamples = Object.values(frontend_refresh_breakdown.paths).map((path) => path.apply_to_live.n);
+    assert.equal(pathSamples.reduce((sum, n) => sum + n, 0), frontend_refresh.n, file);
+  }
+});
+
 test('ready-to-land coverage matches the stage table and closed parts sum on every fixture', () => {
   for (const file of readdirSync(new URL('./fixtures/', import.meta.url))) {
     const { stages, unit_costs } = fixtureBoard(file.replace(/\.json$/, ''));

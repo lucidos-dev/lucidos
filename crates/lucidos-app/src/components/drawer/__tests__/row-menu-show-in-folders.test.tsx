@@ -101,12 +101,106 @@ describe('Show in Folders on a drawer row', () => {
         expect(row?.classList.contains('nav-focus-stuck')).toBe(true);
     });
 
-    it('is absent on a search hit, even with Ongoing as the grouping behind the search', () => {
+    it('leads the menu on a search hit under Folders and lands the thread in Folders', () => {
+        vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(800);
+        HTMLElement.prototype.scrollTo = () => {};
+        setDrawerGrouping('folders');
+        threadSearchQuery.value = 'Question';
+        threadSearchResults.value = { status: 'loaded', data: [searchHit('q')] };
+        mount();
+        const items = openRowMenu('q');
+        expect(items[0]?.textContent).toBe('Show in Folders');
+
+        act(() => { items[0].click(); });
+
+        expect(threadSearchQuery.value).toBe('');
+        expect(drawerGrouping.value).toBe('folders');
+        const row = host.querySelector('.thread-drawer-tree [data-thread-nav="q"]');
+        expect(row?.classList.contains('nav-focus-stuck')).toBe(true);
+    });
+
+    it('leads the menu on a search hit under Ongoing and switches to Folders', () => {
         setDrawerGrouping('ongoing');
         threadSearchQuery.value = 'Question';
         threadSearchResults.value = { status: 'loaded', data: [searchHit('q')] };
         mount();
-        expect(labels(openRowMenu('q'))).not.toContain('Show in Folders');
+        const items = openRowMenu('q');
+        expect(items[0]?.textContent).toBe('Show in Folders');
+
+        act(() => { items[0].click(); });
+
+        expect(threadSearchQuery.value).toBe('');
+        expect(drawerGrouping.value).toBe('folders');
+    });
+
+    it('ensures an unloaded search hit is in threadMap before revealing it in Folders', async () => {
+        const { ensureThreadInMap } = await import('../../../store/actions/thread-loading');
+        const hit = searchHit('older');
+        vi.mocked(ensureThreadInMap).mockImplementationOnce(async (info) => {
+            const next = new Map(threadMap.value);
+            next.set(info.thread_id, makeThreadState(info.thread_id, { meta: { section: 'archived', title: info.title } }));
+            threadMap.value = next;
+        });
+        setDrawerGrouping('folders');
+        threadSearchQuery.value = 'Question';
+        threadSearchResults.value = { status: 'loaded', data: [hit] };
+        mount();
+        const items = openRowMenu('older');
+        expect(items[0]?.textContent).toBe('Show in Folders');
+
+        act(() => { items[0].click(); });
+
+        expect(ensureThreadInMap).toHaveBeenCalledWith(hit);
+        expect(threadSearchQuery.value).toBe('');
+        expect(drawerGrouping.value).toBe('folders');
+    });
+
+    it('is absent on a Home search hit', () => {
+        threadSearchQuery.value = 'Home';
+        threadSearchResults.value = { status: 'loaded', data: [{ ...searchHit('home-1'), home: true }] };
+        mount();
+        expect(labels(openRowMenu('home-1'))).not.toContain('Show in Folders');
+    });
+
+    it('is absent on an unloaded composing-draft search hit', () => {
+        threadSearchQuery.value = 'Draft';
+        threadSearchResults.value = { status: 'loaded', data: [{ ...searchHit('draft-1'), state: 'composing' }] };
+        mount();
+        expect(labels(openRowMenu('draft-1'))).not.toContain('Show in Folders');
+    });
+
+    it('waits for missing ancestors before revealing an unloaded sub-thread search hit', async () => {
+        const { ensureThreadInMap } = await import('../../../store/actions/thread-loading');
+        const hit = { ...searchHit('child-1'), section: 'archived' as const, parent_thread_id: 'parent-1' };
+        let resolveLoad!: () => void;
+        vi.mocked(ensureThreadInMap).mockImplementationOnce(() => new Promise<void>((resolve) => {
+            resolveLoad = () => {
+                const next = new Map(threadMap.value);
+                next.set('parent-1', makeThreadState('parent-1', { meta: { section: 'inbox', title: 'Parent' } }));
+                next.set('child-1', makeThreadState('child-1', { meta: { section: 'archived', title: 'Child', parentThreadId: 'parent-1' } }));
+                threadMap.value = next;
+                resolve();
+            };
+        }));
+        setDrawerGrouping('ongoing');
+        threadSearchQuery.value = 'Child';
+        threadSearchResults.value = { status: 'loaded', data: [hit] };
+        mount();
+        const items = openRowMenu('child-1');
+        expect(items[0]?.textContent).toBe('Show in Folders');
+
+        act(() => { items[0].click(); });
+        expect(drawerGrouping.value).toBe('ongoing');
+
+        await act(async () => {
+            resolveLoad();
+            await Promise.resolve();
+        });
+
+        expect(threadSearchQuery.value).toBe('');
+        expect(drawerGrouping.value).toBe('folders');
+        expect(host.querySelector('.thread-drawer-tree [data-thread-nav="parent-1"]')).toBeTruthy();
+        expect(host.querySelector('.thread-drawer-tree [data-thread-nav="child-1"]')).toBeTruthy();
     });
 
     it('is absent under Folders, where the row is the thread place', () => {

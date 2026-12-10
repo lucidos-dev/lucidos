@@ -83,16 +83,16 @@ vi.mock('./menu', async () => {
 });
 vi.mock('./in-app-notification-toast', () => ({ dispatchDeepLink: (...args: unknown[]) => dispatchDeepLink(...args) }));
 const INSTALLED_APP = 'habit-tracker';
-const openAppById = vi.fn((id: string, _source?: string, _fragment?: string) =>
+const openAppById = vi.fn<typeof import('./apps').openAppById>((id) =>
   Promise.resolve(id === INSTALLED_APP));
+const verifyAppPreviewApi = vi.fn<typeof import('../../api/client').verifyAppPreviewApi>();
+vi.mock('../../api/client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../api/client')>()),
+  verifyAppPreviewApi: (...args: Parameters<typeof verifyAppPreviewApi>) => verifyAppPreviewApi(...args),
+}));
 vi.mock('./apps', async () => {
   const actual = await vi.importActual<typeof import('./apps')>('./apps');
-  return { ...actual, openAppById: (...args: [string, string?, string?]) => openAppById(...args) };
-});
-const replaceNavState = vi.fn();
-vi.mock('./navigation', async () => {
-  const actual = await vi.importActual<typeof import('./navigation')>('./navigation');
-  return { ...actual, replaceNavState: () => replaceNavState() };
+  return { ...actual, openAppById: (...args: Parameters<typeof openAppById>) => openAppById(...args) };
 });
 vi.mock('../store', async () => {
   const actual = await vi.importActual<typeof import('../store')>('../store');
@@ -103,7 +103,7 @@ const { handleHashLocation, setupHashDeeplinkRouting, _resetThreadHashLandingFor
   await import('./hash-deeplink-router');
 const { landingHash } = await import('../../utils/workspaceLanding');
 const { appLandingHash } = await import('./appHash');
-const { appPseudoFullscreen, focusedThreadId, threadsLoaded, wipPreviewThreadId } = await import('../store');
+const { appPseudoFullscreen } = await import('../store');
 
 const flush = () => new Promise<void>(resolve => { setTimeout(resolve, 0); });
 
@@ -133,10 +133,9 @@ describe('hash-deeplink-router', () => {
     showToast.mockClear();
     switchMenuItem.mockClear();
     openAppById.mockClear();
-    replaceNavState.mockClear();
+    verifyAppPreviewApi.mockReset();
+    verifyAppPreviewApi.mockResolvedValue(undefined);
     appPseudoFullscreen.value = false;
-    wipPreviewThreadId.value = null;
-    focusedThreadId.value = null;
     documentListeners.clear();
     windowListeners.clear();
     visibilityValue = 'visible';
@@ -193,21 +192,12 @@ describe('hash-deeplink-router', () => {
       setUrl(`http://localhost/dev@peer/${appLandingHash({ appId: INSTALLED_APP })}`);
       handleHashLocation();
       await flush();
-      expect(openAppById).toHaveBeenCalledWith(INSTALLED_APP, 'a popout link', undefined);
+      expect(openAppById).toHaveBeenCalledWith(INSTALLED_APP, 'a popout link', undefined, undefined, {
+        params: undefined, previewThreadId: null,
+      });
       expect(appPseudoFullscreen.value).toBe(true);
       expect(currentUrl.value, 'the consumed hash must be stripped')
         .toBe('http://localhost/dev@peer/');
-    });
-
-    it('shows the live app, even when the seeded history restored a WIP preview', async () => {
-      focusedThreadId.value = 'thread-7';
-      threadsLoaded.value = false;
-      wipPreviewThreadId.value = 'thread-7';
-      setUrl(`http://localhost/dev@peer/${appLandingHash({ appId: INSTALLED_APP })}`);
-      handleHashLocation();
-      await flush();
-      expect(wipPreviewThreadId.value).toBeNull();
-      expect(replaceNavState, 'the history row must match the live app').toHaveBeenCalledTimes(1);
     });
 
     it('consumes the app hash before the app opens, so a mid-load resume cannot open it twice', async () => {
@@ -227,14 +217,28 @@ describe('hash-deeplink-router', () => {
       setUrl(`http://localhost/dev@peer/${appLandingHash({ appId: INSTALLED_APP, fragment })}`);
       handleHashLocation();
       await flush();
-      expect(openAppById).toHaveBeenCalledWith(INSTALLED_APP, 'a popout link', fragment);
+      expect(openAppById).toHaveBeenCalledWith(INSTALLED_APP, 'a popout link', fragment, undefined, {
+        params: undefined, previewThreadId: null,
+      });
+    });
+
+    it('does not fall back to the live app when the requested preview is gone', async () => {
+      verifyAppPreviewApi.mockRejectedValueOnce(new Error('Preview not found'));
+      setUrl(`http://localhost/dev/#app=${INSTALLED_APP}&thread_id=thread-7`);
+      handleHashLocation();
+      await flush();
+      expect(openAppById).not.toHaveBeenCalled();
+      expect(appPseudoFullscreen.value).toBe(false);
+      expect(showToast).toHaveBeenCalledWith(expect.stringContaining('Preview not found'), 'error');
     });
 
     it('opens nothing and stays in the normal layout for an unknown id', async () => {
       setUrl(`http://localhost/dev@peer/${appLandingHash({ appId: 'not-installed' })}`);
       handleHashLocation();
       await flush();
-      expect(openAppById).toHaveBeenCalledWith('not-installed', 'a popout link', undefined);
+      expect(openAppById).toHaveBeenCalledWith('not-installed', 'a popout link', undefined, undefined, {
+        params: undefined, previewThreadId: null,
+      });
       expect(appPseudoFullscreen.value).toBe(false);
       expect(currentUrl.value).toBe('http://localhost/dev@peer/');
     });

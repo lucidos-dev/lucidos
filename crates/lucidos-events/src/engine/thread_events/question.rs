@@ -87,6 +87,25 @@ pub struct OwnerApproval {
 }
 
 impl AnswerKind {
+    pub fn canonical_approval_decision(&self) -> String {
+        match self {
+            Self::Selected { option_id } => format!("selected:{option_id}"),
+            Self::FreeText { text, .. } => format!("free-text:{text}"),
+            Self::MultiSelected {
+                option_ids, text, ..
+            } => format!(
+                "multi-selected:{}:{}",
+                option_ids.join(","),
+                text.as_deref().unwrap_or("")
+            ),
+            Self::HookInput { value, create } => {
+                format!("hook-input:{create}:{}", value.as_deref().unwrap_or(""))
+            }
+            Self::Canceled => "canceled".to_string(),
+            Self::Superseded => "superseded".to_string(),
+        }
+    }
+
     pub fn is_a_reply(&self) -> bool {
         !matches!(self, AnswerKind::Canceled | AnswerKind::Superseded)
     }

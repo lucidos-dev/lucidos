@@ -307,12 +307,8 @@ async fn load_resolved_with_registry(
         None
     };
     let default = match (&chat_offer, &agent_id) {
-        (Some(offer), _) => default_chat_selection(pool, offer)
-            .await
-            .intelligence_rung(),
-        (None, Some(id)) => default_implementer_with_registry(pool, registry, id)
-            .await
-            .and_then(|d| d.intelligence_rung()),
+        (Some(offer), _) => Some(default_chat_selection(pool, offer).await),
+        (None, Some(id)) => default_implementer_with_registry(pool, registry, id).await,
         (None, None) => None,
     };
     let options = agent_id
@@ -321,8 +317,12 @@ async fn load_resolved_with_registry(
         .unwrap_or_else(|| Arc::from([]));
     let reference = match reference {
         Some(reference) => reference,
-        None => match default.as_ref().filter(|pair| is_estimated(&options, pair)) {
-            Some(pair) => Some(pair.clone()),
+        None => match default
+            .as_ref()
+            .and_then(DefaultImplementer::intelligence_rung)
+            .filter(|pair| is_estimated(&options, pair))
+        {
+            Some(pair) => Some(pair),
             None => default_implementer_with_registry(pool, registry, registry.legacy_default_id())
                 .await
                 .and_then(|d| d.intelligence_rung()),
@@ -421,15 +421,12 @@ async fn load_resolved(
         "coding-agent ladders require load_with_registry"
     );
     let offer = ChatOffer::load(pool, routes.clone()).await;
-    let default = default_chat_selection(pool, &offer)
-        .await
-        .intelligence_rung();
+    let default = default_chat_selection(pool, &offer).await;
     let reference = match reference {
         Some(reference) => reference,
         None => default
-            .as_ref()
-            .filter(|pair| is_estimated(&[], pair))
-            .cloned(),
+            .intelligence_rung()
+            .filter(|pair| is_estimated(&[], pair)),
     };
     let override_value = match surface {
         LadderSurface::Chat => prefs::INTELLIGENCE_LADDER_CHAT.read(pool).await,
@@ -439,7 +436,7 @@ async fn load_resolved(
         surface,
         &offer,
         override_value.as_deref(),
-        default,
+        Some(default),
         reference,
         None,
     )

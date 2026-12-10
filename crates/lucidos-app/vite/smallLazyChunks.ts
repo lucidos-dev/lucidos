@@ -128,6 +128,7 @@ const SHELL_MODULES = [
   '/src/components/shared/ConfirmAndPromptDialogs.tsx',
   '/src/components/shared/ConfirmDialog.tsx',
   '/src/components/shared/ControlOptionList.tsx',
+  '/src/components/shared/DiagnosticDialog.tsx',
   '/src/components/shared/FormSkeleton.tsx',
   '/src/components/shared/HiddenFileInput.tsx',
   '/src/components/shared/ImagePopup.tsx',

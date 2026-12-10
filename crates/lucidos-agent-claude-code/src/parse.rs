@@ -242,6 +242,8 @@ impl CcStreamState {
                 api_call_id: message_id.map(String::from),
                 duration_ms,
                 reasoning_effort: None,
+                reported_cost_micro_usd: None,
+                context_window: None,
             },
         )
     }

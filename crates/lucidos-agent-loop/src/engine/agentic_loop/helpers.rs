@@ -630,6 +630,16 @@ pub(crate) fn effective_flush_text<'a>(
     content.unwrap_or("")
 }
 
+pub(crate) fn failure_retry_fingerprint(tool_name: &str, args: &serde_json::Value) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    // INVARIANT: serde_json hashes object entries in key order, even with preserve_order.
+    (tool_name, args).hash(&mut hasher);
+    hasher.finish()
+}
+
 pub(crate) fn derive_call_key(tool_name: &str, args: &serde_json::Value) -> String {
     if tool_name == tn::RUN_BASH {
         if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {

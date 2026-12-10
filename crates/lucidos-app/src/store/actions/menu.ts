@@ -73,6 +73,11 @@ export function openPiSettings(): void {
   openSettingsSubview('coding-agents');
 }
 
+export function openCopilotSettings(): void {
+  settingsScrollTarget.value = 'coding-agents:copilot';
+  openSettingsSubview('coding-agents');
+}
+
 export function openProviderSettings(): void {
   openSettingsSubview('providers');
 }

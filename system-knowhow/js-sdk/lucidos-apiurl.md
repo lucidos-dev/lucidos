@@ -46,8 +46,7 @@ first both resolve somewhere else:
 **Inside the host shell the call fails before it gets that far.** Every request
 from the opaque-origin frame to the engine is cross-origin, and the engine
 grants no CORS. The `fetch` rejects with a `TypeError` and your code never sees
-a status. The table shows what a standalone app tab, on the engine's own origin,
-resolves.
+a status. Popouts also run in the same opaque app frame. The table shows the URLs these forms construct, not a supported way to call them.
 
 The relative form fails because **`document.baseURI` is your app's own
 directory**. Behind a gateway that directory also carries your frame's pass,
@@ -192,8 +191,8 @@ Google Picker. Inside the shell, the owner must choose **Always for this app**
 on the permission card in the home thread. Until then, the call returns 403
 with reason `raw_credential_not_granted`. Settings lists grants with Revoke.
 
-A standalone same-origin app tab carries no app stamp (ADR 0231) and keeps
-owner access. The per-app gate applies inside the Lucidos shell only.
+The per-app gate applies to app popouts too: the shell runs the app in an
+isolated frame and the SDK bridge identifies the calling app (ADR 0882).
 
 Fetch a short-lived OAuth access token for a connected provider, for in-browser SDKs that need a bearer token in JavaScript (e.g. the Spotify Web Playback SDK). The engine looks up the connected account and refreshes the token if it is expired or expires within 60s. It returns ONLY the access token: the refresh token never leaves the engine.
 

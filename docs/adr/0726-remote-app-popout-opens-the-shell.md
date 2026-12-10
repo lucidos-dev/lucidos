@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-17
 - **Amends**: [0044](0044-sdk-surfaces-render-without-a-host.md)
+- **Amended by**: [0882](0882-app-popouts-use-isolated-workspace-frames.md) uses the same landing for local popouts and preserves WIP previews and widget params.
 
 ## Context
 

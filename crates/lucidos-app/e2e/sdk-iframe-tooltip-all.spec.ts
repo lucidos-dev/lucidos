@@ -1,18 +1,19 @@
-import { test, expect, Page } from './fixtures';
+import type { Frame } from '@playwright/test';
+import { test, expect } from './fixtures';
 import { appPath, createIframeAppFixture } from './db-helpers';
-import { gotoWithRetry, isMobileViewport } from './helpers';
+import { gotoStandaloneApp, isMobileViewport } from './helpers';
 
 const LONG_PRESS_WAIT_MS = 700;
 
 const AUTO_CLEAR_WAIT_MS = 4000;
 
 async function touch(
-  page: Page,
+  app: Frame,
   selector: string,
   type: 'touchstart' | 'touchmove' | 'touchend',
   dx = 0,
 ): Promise<void> {
-  await page.evaluate(({ sel, kind, offset }) => {
+  await app.evaluate(({ sel, kind, offset }) => {
     const el = document.querySelector<HTMLElement>(sel);
     if (!el) throw new Error(`no element for ${sel}`);
     const r = el.getBoundingClientRect();
@@ -28,13 +29,13 @@ async function touch(
   }, { sel: selector, kind: type, offset: dx });
 }
 
-async function longPress(page: Page, selector: string): Promise<void> {
-  await touch(page, selector, 'touchstart');
-  await page.waitForTimeout(LONG_PRESS_WAIT_MS);
+async function longPress(app: Frame, selector: string): Promise<void> {
+  await touch(app, selector, 'touchstart');
+  await app.waitForTimeout(LONG_PRESS_WAIT_MS);
 }
 
-async function longPressThenClick(page: Page, selector: string): Promise<boolean> {
-  await page.evaluate((sel) => {
+async function longPressThenClick(app: Frame, selector: string): Promise<boolean> {
+  await app.evaluate((sel) => {
     const el = document.querySelector<HTMLElement>(sel);
     if (!el) throw new Error(`no element for ${sel}`);
     const w = window as unknown as { __clicked: boolean };
@@ -42,19 +43,19 @@ async function longPressThenClick(page: Page, selector: string): Promise<boolean
     el.addEventListener('click', () => { w.__clicked = true; });
   }, selector);
 
-  await longPress(page, selector);
-  await touch(page, selector, 'touchend');
-  await page.evaluate((sel) => document.querySelector<HTMLElement>(sel)?.click(), selector);
-  return page.evaluate(() => (window as unknown as { __clicked: boolean }).__clicked);
+  await longPress(app, selector);
+  await touch(app, selector, 'touchend');
+  await app.evaluate((sel) => document.querySelector<HTMLElement>(sel)?.click(), selector);
+  return app.evaluate(() => (window as unknown as { __clicked: boolean }).__clicked);
 }
 
-async function tooltipOwners(page: Page): Promise<(string | null)[]> {
-  return page.evaluate(() =>
+async function tooltipOwners(app: Frame): Promise<(string | null)[]> {
+  return app.evaluate(() =>
     Array.from(document.querySelectorAll('#tooltip')).map((el) => el.getAttribute('data-owner')));
 }
 
-async function measure(page: Page, selector: string) {
-  return page.evaluate((sel) => {
+async function measure(app: Frame, selector: string) {
+  return app.evaluate((sel) => {
     const tip = document.querySelector<HTMLElement>('#tooltip');
     const arrow = document.querySelector<HTMLElement>('#tooltip-arrow');
     const el = document.querySelector<HTMLElement>(sel);
@@ -121,10 +122,10 @@ test.describe('SDK iframe tooltip', () => {
 
   test('a hover reveals the tooltip above the element, and mouseout hides it', async ({ page }) => {
     test.skip(isMobileViewport(page), 'Pointer hover only. The touch cases below cover mobile.');
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    await page.evaluate(() => {
+    await app.evaluate(() => {
       (window as unknown as { __tipDelay: Promise<number> }).__tipDelay = new Promise<number>((resolve) => {
         document.addEventListener('mouseover', function first() {
           document.removeEventListener('mouseover', first, true);
@@ -141,17 +142,17 @@ test.describe('SDK iframe tooltip', () => {
       });
     });
 
-    await page.hover('#mid');
-    const tooltip = page.locator('#tooltip');
+    await app.hover('#mid');
+    const tooltip = app.locator('#tooltip');
     await expect(tooltip).toBeVisible({ timeout: 5000 });
 
-    const delayMs = await page.evaluate(() => (window as unknown as { __tipDelay: Promise<number> }).__tipDelay);
+    const delayMs = await app.evaluate(() => (window as unknown as { __tipDelay: Promise<number> }).__tipDelay);
     expect(delayMs, 'the layer waits out its hover delay before showing').toBeGreaterThan(200);
 
-    await expect(page.locator('#tooltip-title')).toHaveText('Shared tooltip');
-    await expect(page.locator('#tooltip-text')).toHaveText('Hello from the SDK');
+    await expect(app.locator('#tooltip-title')).toHaveText('Shared tooltip');
+    await expect(app.locator('#tooltip-text')).toHaveText('Hello from the SDK');
 
-    const geom = await measure(page, '#mid');
+    const geom = await measure(app, '#mid');
     expect(geom.above, 'above by default, when there is room').toBe(true);
     expect(geom.tipBottom).toBeLessThanOrEqual(geom.targetTop);
     expect(Math.abs(geom.arrowCentre - geom.targetCentre)).toBeLessThan(2);
@@ -161,42 +162,42 @@ test.describe('SDK iframe tooltip', () => {
   });
 
   test('with no room above, the tooltip flips below', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    await longPress(page, '#near-top');
-    await expect(page.locator('#tooltip')).toBeVisible();
+    await longPress(app, '#near-top');
+    await expect(app.locator('#tooltip')).toBeVisible();
 
-    const geom = await measure(page, '#near-top');
+    const geom = await measure(app, '#near-top');
     expect(geom.above, 'the flip drops the .above class, which flips the arrow').toBe(false);
     expect(geom.tipTop).toBeGreaterThanOrEqual(geom.targetBottom);
   });
 
   test('a tooltip wider than its anchor is clamped inside the viewport', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    await longPress(page, '#left-edge');
-    await expect(page.locator('#tooltip')).toBeVisible();
-    const left = await measure(page, '#left-edge');
+    await longPress(app, '#left-edge');
+    await expect(app.locator('#tooltip')).toBeVisible();
+    const left = await measure(app, '#left-edge');
     expect(left.tipLeft, 'centring on a left-edge anchor would run off screen').toBeLessThan(9.5);
     expect(left.tipLeft).toBeGreaterThan(6.5);
     expect(left.arrowCentre).toBeGreaterThan(left.tipLeft);
     expect(left.arrowCentre).toBeLessThan(left.tipRight);
 
-    await touch(page, '#left-edge', 'touchend');
-    await longPress(page, '#right-edge');
-    const right = await measure(page, '#right-edge');
+    await touch(app, '#left-edge', 'touchend');
+    await longPress(app, '#right-edge');
+    const right = await measure(app, '#right-edge');
     expect(Math.abs(right.tipRight - (right.viewportWidth - 8))).toBeLessThan(1.5);
     expect(right.arrowCentre).toBeGreaterThan(right.tipLeft);
     expect(right.arrowCentre).toBeLessThan(right.tipRight);
   });
 
   test('an element added after load is covered too', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    await page.evaluate(() => {
+    await app.evaluate(() => {
       const btn = document.createElement('button');
       btn.id = 'added-later';
       btn.setAttribute('data-tooltip', 'Added after the page loaded');
@@ -205,57 +206,57 @@ test.describe('SDK iframe tooltip', () => {
       document.body.appendChild(btn);
     });
 
-    await longPress(page, '#added-later');
-    await expect(page.locator('#tooltip')).toBeVisible();
-    await expect(page.locator('#tooltip-text')).toHaveText('Added after the page loaded');
+    await longPress(app, '#added-later');
+    await expect(app.locator('#tooltip')).toBeVisible();
+    await expect(app.locator('#tooltip-text')).toHaveText('Added after the page loaded');
   });
 
   test('a long press reveals, and the tooltip clears itself after the finger lifts', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    const tooltip = page.locator('#tooltip');
-    await longPress(page, '#mid');
+    const tooltip = app.locator('#tooltip');
+    await longPress(app, '#mid');
     await expect(tooltip).toBeVisible();
 
-    await touch(page, '#mid', 'touchend');
+    await touch(app, '#mid', 'touchend');
     await expect(tooltip, 'the release keeps it up briefly, so the user can read it').toBeVisible();
     await expect(tooltip).toBeHidden({ timeout: AUTO_CLEAR_WAIT_MS });
   });
 
   test('moving the finger cancels the pending long press', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    await touch(page, '#mid', 'touchstart');
-    await touch(page, '#mid', 'touchmove', 60);
-    await page.waitForTimeout(LONG_PRESS_WAIT_MS);
-    await touch(page, '#mid', 'touchend');
+    await touch(app, '#mid', 'touchstart');
+    await touch(app, '#mid', 'touchmove', 60);
+    await app.waitForTimeout(LONG_PRESS_WAIT_MS);
+    await touch(app, '#mid', 'touchend');
 
-    await expect(page.locator('#tooltip')).toBeHidden();
+    await expect(app.locator('#tooltip')).toBeHidden();
   });
 
   test('the tap that ends a long press does not also activate the element', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
     expect(
-      await longPressThenClick(page, '#mid'),
+      await longPressThenClick(app, '#mid'),
       'the reveal claimed the gesture, so its terminating tap is swallowed',
     ).toBe(false);
   });
 
   test('lucidos.ui.disableTooltips() stands the layer down', async ({ page }) => {
-    await gotoWithRetry(page, appPath(APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    await page.evaluate(() => (window as unknown as {
+    await app.evaluate(() => (window as unknown as {
       lucidos: { ui: { disableTooltips: () => void } };
     }).lucidos.ui.disableTooltips());
-    await expect(page.locator('html')).toHaveAttribute('data-lucidos-tooltips', 'off');
+    await expect(app.locator('html')).toHaveAttribute('data-lucidos-tooltips', 'off');
 
-    await longPress(page, '#mid');
-    expect(await tooltipOwners(page), 'the opted-out app builds no tooltip node at all').toEqual([]);
+    await longPress(app, '#mid');
+    expect(await tooltipOwners(app), 'the opted-out app builds no tooltip node at all').toEqual([]);
   });
 });
 
@@ -297,19 +298,19 @@ document.querySelector('#status').textContent = 'ready';
   });
 
   test('the SDK stands down rather than showing a second tooltip', async ({ page }) => {
-    await gotoWithRetry(page, appPath(COLLISION_APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(COLLISION_APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    await longPress(page, '#mid');
-    expect(await tooltipOwners(page), 'the app keeps its own node, and gains no second one').toEqual(['app']);
+    await longPress(app, '#mid');
+    expect(await tooltipOwners(app), 'the app keeps its own node, and gains no second one').toEqual(['app']);
   });
 
   test('a long press still activates the element, since nothing was revealed', async ({ page }) => {
-    await gotoWithRetry(page, appPath(COLLISION_APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(COLLISION_APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
     expect(
-      await longPressThenClick(page, '#mid'),
+      await longPressThenClick(app, '#mid'),
       'a stood-down layer shows nothing, so it must not swallow the click either',
     ).toBe(true);
   });
@@ -346,10 +347,10 @@ test.describe('SDK iframe tooltip: markup opt-out', () => {
   });
 
   test('data-lucidos-tooltips="off" on <html> turns the layer off', async ({ page }) => {
-    await gotoWithRetry(page, appPath(OPT_OUT_APP_ID));
-    await expect(page.locator('#status')).toHaveText('ready');
+    const app = await gotoStandaloneApp(page, appPath(OPT_OUT_APP_ID));
+    await expect(app.locator('#status')).toHaveText('ready');
 
-    await longPress(page, '#mid');
-    expect(await tooltipOwners(page)).toEqual([]);
+    await longPress(app, '#mid');
+    expect(await tooltipOwners(app)).toEqual([]);
   });
 });

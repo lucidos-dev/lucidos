@@ -1,5 +1,6 @@
 use crate::support::{
     base_url, db_url, http_client, poll_thread_summary_by_marker, unique_marker, user_client,
+    with_owner_approval_stamp, E2E_DEVICE_ID,
 };
 use uuid::Uuid;
 
@@ -996,14 +997,28 @@ async fn a_root_waits_for_cards_in_sub_threads_spawned_after_arming() {
     assert_eq!(cards[0]["source_thread_id"], permission_source.to_string());
     assert_eq!(cards[0]["card_kind"], "permission-request");
 
-    client
-        .post(format!("{base}/api/v1/mcp/consent"))
-        .json(&json!({"request_id": request["request_id"], "allowed": false}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    let source_str = permission_source.to_string();
+    let req_id = request["request_id"].as_str().unwrap().to_string();
+    let binding = lucidos_gateway_stamp::owner_approval::OwnerApprovalBinding {
+        card_kind:
+            lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind::CodingAgentPermission,
+        thread_id: &source_str,
+        card_or_request_id: &req_id,
+        decision: "deny",
+        persist_scope: "",
+        always_deny: false,
+    };
+    with_owner_approval_stamp(
+        client.post(format!("{base}/api/v1/mcp/consent")),
+        E2E_DEVICE_ID,
+        &binding,
+    )
+    .json(&json!({"request_id": request["request_id"], "allowed": false}))
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
     assert_eq!(
         permission.await.unwrap().json::<Value>().await.unwrap()["allowed"],
         false

@@ -8,6 +8,7 @@
   [0641](0641-coding-agents-trust-by-provenance.md),
   [0645](0645-agent-subprocesses-run-in-an-os-sandbox.md),
   [0795](0795-agent-runtime-trait.md)
+- **Amended by**: [0885](0885-unified-managed-coding-agent-updates.md) unifies managed updates for all four coding agents.
 
 ## Context
 

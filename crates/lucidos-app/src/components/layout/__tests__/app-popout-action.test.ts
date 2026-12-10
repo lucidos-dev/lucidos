@@ -10,7 +10,7 @@ vi.mock('../../../utils/platform', () => ({
 const popOutApp = vi.hoisted(() => vi.fn());
 vi.mock('../../../store/actions/apps', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../store/actions/apps')>()),
-  appPopoutHref: () => '/dev/app/habit-tracker/',
+  appPopoutHref: () => '/dev/#app=habit-tracker',
   popOutApp,
 }));
 
@@ -26,7 +26,7 @@ describe('appPopoutAction', () => {
   it('browser: a real anchor, so cmd-click and "copy link address" keep working', () => {
     const action = appPopoutAction();
 
-    expect(action?.href).toBe('/dev/app/habit-tracker/');
+    expect(action?.href).toBe('/dev/#app=habit-tracker');
     expect(action?.onClick).toBeUndefined();
     expect(action?.label).toBe('Open in new tab');
   });

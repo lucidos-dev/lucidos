@@ -103,7 +103,7 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
   Restored Codex notifications retain every capture and token count, including repeats.
   Their historical attribution cannot establish billing for new work.
 
-- **Subscriptions to side-question events.** Claude Code, Codex and Lucidos Agent side questions stay hidden from triggers and event waits.
+- **Subscriptions to side-question events.** Claude Code, Codex, Copilot, Pi and Lucidos Agent side questions stay hidden from triggers and event waits.
   Flag recipes waiting for those events as **broken**; see `system-knowhow/coding-agent-events/billing-evidence.md` § Side questions are recorded, and hidden from every agent.
 
 - For trigger scripts that write the workspace database, apply `system-knowhow/workspace-audit/scripts`' origin-aware table-policy check.

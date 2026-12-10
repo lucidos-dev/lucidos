@@ -887,7 +887,7 @@ checksum = "b79834656f71332577234b50bfc009996f7449e0c056884e6a02492ded0ca2f3"
 dependencies = [
  "arrayref",
  "arrayvec",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
 ]
 
 [[package]]
@@ -1471,6 +1471,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "cookie"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1487,6 +1496,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9885fa71e26b8ab7855e2ec7cae6e9b380edff76cd052e07c683a0319d51b3a2"
 dependencies = [
  "futures",
+]
+
+[[package]]
+name = "copilot-sdk"
+version = "2.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d0c4156ae2712d90d70d518191adb1597b8fc7fd866180764f2d7d4213ab16e"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.1",
+ "http 1.4.0",
+ "indexmap 2.13.0",
+ "libc",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tar",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -4695,6 +4734,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucidos-agent-copilot"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "copilot-sdk",
+ "libc",
+ "lucidos-build-slot",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-home",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "uuid",
+]
+
+[[package]]
 name = "lucidos-agent-loop"
 version = "0.1.0"
 dependencies = [
@@ -4890,6 +4955,28 @@ dependencies = [
  "wasmtime",
  "wat",
  "zip",
+ "zstd",
+]
+
+[[package]]
+name = "lucidos-api-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "age",
+ "axum",
+ "chrono",
+ "futures",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-gateway-stamp",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tokio",
+ "tower",
+ "uuid",
  "zstd",
 ]
 
@@ -5366,11 +5453,13 @@ dependencies = [
  "image",
  "lucidos-agent-claude-code",
  "lucidos-agent-codex",
+ "lucidos-agent-copilot",
  "lucidos-agent-loop",
  "lucidos-agent-pi",
  "lucidos-agent-session",
  "lucidos-agent-verdicts",
  "lucidos-api",
+ "lucidos-api-diagnostics",
  "lucidos-api-proxy",
  "lucidos-api-threads",
  "lucidos-chat",
@@ -5531,6 +5620,7 @@ dependencies = [
 name = "lucidos-gateway"
 version = "0.1.0"
 dependencies = [
+ "age",
  "axum",
  "axum-server",
  "base64 0.22.1",
@@ -5562,6 +5652,7 @@ dependencies = [
  "lucidos-tailscale",
  "lucidos-update-channel",
  "mach2",
+ "p256",
  "qrcode",
  "rcgen",
  "reqwest 0.12.28",
@@ -10636,9 +10727,9 @@ dependencies = [
 
 [[package]]
 name = "typed-path"
-version = "0.12.4"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typeid"
@@ -12459,16 +12550,21 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.0.5"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
+ "constant_time_eq 0.6.2",
  "crc32fast",
  "flate2",
+ "getrandom 0.4.1",
  "indexmap 2.13.0",
+ "libc",
  "memchr",
  "nix",
  "typed-path",
+ "windows-sys 0.61.2",
+ "zeroize",
  "zopfli",
 ]
 

@@ -42,6 +42,7 @@ pub enum Action {
     /// 0712). The host transfer broker prepares this once-only permission;
     /// it never grants the asking agent raw-file or unsandboxed-tool access.
     TransferHostLogs,
+    SendDiagnosticBundle,
     ControlGateway,
     ArmEventHook,
     DisarmEventHook,
@@ -105,6 +106,7 @@ impl Action {
             Self::UseMcpTool => "call an MCP tool on",
             Self::RunConfinementTests => "run the confinement tests outside the sandbox on",
             Self::TransferHostLogs => "transfer the approved host logs for",
+            Self::SendDiagnosticBundle => "send a diagnostic bundle from",
             Self::ControlGateway => "send the approved gateway control request for",
             Self::ArmEventHook => "arm",
             Self::DisarmEventHook => "disarm",
@@ -157,6 +159,7 @@ impl Action {
             Self::UseMcpTool => "calling an MCP tool",
             Self::RunConfinementTests => "running the confinement tests outside the sandbox",
             Self::TransferHostLogs => "transferring the approved host logs",
+            Self::SendDiagnosticBundle => "sending a diagnostic bundle",
             Self::ControlGateway => "sending a gateway control request",
             Self::ArmEventHook => "arming an event hook",
             Self::DisarmEventHook => "disarming an event hook",
@@ -181,6 +184,7 @@ impl Action {
                 | Self::UseMcpTool
                 | Self::RunConfinementTests
                 | Self::TransferHostLogs
+                | Self::SendDiagnosticBundle
                 | Self::ControlGateway
                 | Self::ArmEventHook
                 | Self::DisarmEventHook
@@ -198,6 +202,7 @@ impl Action {
         matches!(
             self,
             Self::TransferHostLogs
+                | Self::SendDiagnosticBundle
                 | Self::ControlGateway
                 | Self::ArmEventHook
                 | Self::GrantTriggerPrograms

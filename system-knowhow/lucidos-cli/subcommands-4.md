@@ -108,7 +108,7 @@ $ lucidos spawn-thread --relation child --integrated --to "$(basename "$LUCIDOS_
     --message "Make the health probe retry once on a refused connection."
 ```
 
-### `lucidos intelligence-ladder [--thread <thread> | --surface <chat|claude-code|codex|pi>] [--via <gateway>] [--to <workspace[@remote]>] [--json]`
+### `lucidos intelligence-ladder [--thread <thread> | --surface <chat|claude-code|codex|copilot|pi>] [--via <gateway>] [--to <workspace[@remote]>] [--json]`
 
 Prints one *ladder surface*'s *intelligence ladder*: the rungs an agent may pick, least to most intelligent. `chat` is the Lucidos Agent's ladder, which binds `run_thread`'s model and a trigger's model. Each line names the rung's picker label, effort and how a pick names it: spawn flags for a coding agent, `model=effort` for chat. It shows the intelligence, cost and time *bands*: rough multiples of the default rung's intelligence, cost and time per task (Claude Code's, for a surface with none). On a free route, such as OpenCode's free tier, cost reads `included`. A paid route reads a price, whoever pays, so a Claude gateway subscription reads one too.
 
@@ -133,11 +133,11 @@ They appear only when the thread can hand off and holds no open change.
 Take another backend only when the user, plan or approval pick named it.
 
 
-The shipped ladder is Lucidos's own estimate. The owner edits the chat ladder in Settings → Intelligence. Backend ladders are under Settings → Coding Agents. The preferences are `intelligence_ladder_chat`, `intelligence_ladder_claude_code`, `intelligence_ladder_codex` and `intelligence_ladder_pi`. A pair with no estimate prints `not estimated`.
+The shipped ladder is Lucidos's own estimate. The owner edits the chat ladder in Settings → Intelligence. Backend ladders are under Settings → Coding Agents. The preferences are `intelligence_ladder_chat`, `intelligence_ladder_claude_code`, `intelligence_ladder_codex`, `intelligence_ladder_copilot` and `intelligence_ladder_pi`. A pair with no estimate prints `not estimated`.
 
 #### Editing a ladder: `lucidos intelligence-ladder set-rungs` / `remove-model` / `sort` / `set-default`
 
-Each verb takes `--surface chat|claude-code|codex|pi` and `--reason <R>`:
+Each verb takes `--surface chat|claude-code|codex|copilot|pi` and `--reason <R>`:
 
 | Verb | What it does | Route |
 |---|---|---|

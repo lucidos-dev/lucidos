@@ -991,12 +991,13 @@ mod tests {
     fn every_body_produces_the_same_three_keys() {
         for body in [r#"{"a":1}"#, "[1,2,3]", "not json at all", "17"] {
             let payload = delivery_payload(body, "ci", no_headers());
-            let keys: Vec<&str> = payload
+            let mut keys: Vec<&str> = payload
                 .as_object()
                 .unwrap()
                 .keys()
                 .map(String::as_str)
                 .collect();
+            keys.sort_unstable();
             assert_eq!(
                 keys,
                 vec!["headers", "payload", "summary"],

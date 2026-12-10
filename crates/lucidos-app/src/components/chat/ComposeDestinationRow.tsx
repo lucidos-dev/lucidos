@@ -1,6 +1,5 @@
-import { usePiUsable } from './usePiUsable';
 import { CODING_AGENT_NAME } from '../../utils/formatChannel';
-import { useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { CodingAgent } from '../../api/types';
 import { repositories, appsList, enginePackaged, settingsScrollTarget } from '../../store/store';
 import { resolveUser, resolveScope, resolveCodingAgent } from '../../store/composeSelections';
@@ -20,6 +19,8 @@ import {
 } from '../../store/composeDestination';
 import { useLingeringFlag } from '../../hooks/useDelayedLoading';
 import { isReducedMotion, scaledDurationMs } from '../../utils/motion';
+import { agentInstalling, codingAgentUpdates, refreshCodingAgentUpdates } from '../../store/codingAgentUpdates';
+import { loadedOr } from '../../store/types';
 import { buildDestinationOptions } from './composeDestinationOptions';
 import { Dropdown } from '../shared/Dropdown';
 import { CodingAgentPill } from '../shared/CodingAgentPill';
@@ -91,9 +92,9 @@ export function retryFailedDestinationLists(
   if (appsList.value.status === 'failed') deps.loadAppsList();
 }
 
-export function composeCodingAgentOptions(piUsable: boolean) {
+export function composeCodingAgentOptions(piUsable: boolean, copilotUsable = false) {
   return (Object.keys(CODING_AGENT_NAME) as CodingAgent[])
-    .filter(value => value !== 'pi' || piUsable)
+    .filter(value => (value !== 'pi' || piUsable) && (value !== 'copilot' || copilotUsable))
     .map(value => ({ value, label: CODING_AGENT_NAME[value] }));
 }
 
@@ -138,11 +139,23 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
 
   const value = destinationToOptionValue(dest);
   const coding = dest.kind === 'coding';
-  const { usable: piUsable, known: piKnown = true, recheck: recheckPi } = usePiUsable(true);
+  const installStatus = codingAgentUpdates.value;
+  useEffect(() => {
+    if (codingAgentUpdates.peek().status === 'not-loaded') void refreshCodingAgentUpdates();
+  }, []);
+  const known = installStatus.status === 'loaded' || installStatus.status === 'failed';
+  const rows = loadedOr(installStatus, []);
+  const usable = (id: CodingAgent) => rows.some((row) =>
+    row.agent === id && row.state === 'installed' && !row.provider_missing && !agentInstalling(row),
+  );
+  const piUsable = usable('pi');
+  const copilotUsable = usable('copilot');
   const agent = resolveCodingAgent(threadId);
-  const showPiOption = piUsable || (agent === 'pi' && !piKnown);
-  const agentOptions = composeCodingAgentOptions(showPiOption);
-  const piUnavailable = agent === 'pi' && piKnown && !piUsable;
+  const showPiOption = piUsable || (agent === 'pi' && !known);
+  const showCopilotOption = copilotUsable || (agent === 'copilot' && !known);
+  const agentOptions = composeCodingAgentOptions(showPiOption, showCopilotOption);
+  const piUnavailable = agent === 'pi' && known && !piUsable;
+  const copilotUnavailable = agent === 'copilot' && known && !copilotUsable;
 
   const pillsMounted = useLingeringFlag(
     coding,
@@ -176,7 +189,7 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
   useLayoutEffect(() => {
     wrappedAtWidthRef.current = 0;
     wrappedPillsWidthRef.current = 0;
-  }, [options.length, agentOptions.length, value, piUnavailable]);
+  }, [options.length, agentOptions.length, value, piUnavailable, copilotUnavailable]);
 
   useLayoutEffect(() => {
     const target = pendingFocusRef.current;
@@ -246,7 +259,7 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
     observer.observe(picker);
     observer.observe(pills);
     return () => observer.disconnect();
-  }, [pillsMounted, pillsLeaving, pillsEntering, stacked, value, options.length, agentOptions.length, piUnavailable]);
+  }, [pillsMounted, pillsLeaving, pillsEntering, stacked, value, options.length, agentOptions.length, piUnavailable, copilotUnavailable]);
 
   const pillsClass = `compose-coding-agent-pills${pillsLeaving ? ' leaving' : (pillsEntering || justArrived) ? ' entering' : ''}`;
 
@@ -262,7 +275,7 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
       class="compose-destination-picker"
       onOpen={() => {
         retryFailedDestinationLists();
-        if (coding) recheckPi();
+        if (coding) void refreshCodingAgentUpdates();
       }}
       restoreFocusOnSelect={false}
       markCurrent={false}
@@ -294,6 +307,14 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
           <CodingAgentPill
             agent="pi"
             label="Pi unavailable"
+            active
+            disabled
+          />
+        )}
+        {copilotUnavailable && (
+          <CodingAgentPill
+            agent="copilot"
+            label="Copilot unavailable"
             active
             disabled
           />

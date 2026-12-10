@@ -37,7 +37,7 @@ export const test = base.extend<{ piFixture: void }>({
 });
 
 export function piRow(page: Page): Locator {
-  return page.locator('[data-role="pi-binary-row"]');
+  return page.locator('[data-search-anchor="coding-agents:pi"]');
 }
 
 export async function setPiOverride(row: Locator): Promise<void> {

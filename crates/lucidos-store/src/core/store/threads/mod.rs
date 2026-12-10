@@ -747,7 +747,9 @@ pub use drafts::{
     HAS_DRAFT_SQL, PREVIEW_CHARS,
 };
 mod search;
-pub use search::MessageMatch;
+pub use search::{
+    MessageMatch, EXACT_TITLE_BOOST, RECENCY_DECAY_DAYS, RECENCY_FLOOR, TEXT_MATCH_DAMPEN_THRESHOLD,
+};
 mod summaries;
 
 #[cfg(test)]

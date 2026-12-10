@@ -1530,7 +1530,7 @@ fn answer_kind_to_hook_value(
             let value = with_image_lines(text.to_string(), image_lines);
             Value::String(with_typed_reply_note(value, !text.is_empty()))
         }
-        "Canceled" => Value::String("(canceled)".to_string()),
+        "Canceled" => Value::String(crate::runtime::USER_QUESTION_CANCELED_ANSWER.to_string()),
         "Superseded" => Value::String(SUPERSEDED_HOOK_VALUE.to_string()),
         _ => Value::String(format!("(unknown answer kind: {})", kind)),
     }
@@ -1684,7 +1684,7 @@ pub fn build_hook_answers(
         };
         let value = match answer_kinds.get(i) {
             Some(ans) => answer_kind_to_hook_value(ans, cc_questions, i, images),
-            None => Value::String("(canceled)".to_string()),
+            None => Value::String(crate::runtime::USER_QUESTION_CANCELED_ANSWER.to_string()),
         };
         map.insert(key, value);
     }

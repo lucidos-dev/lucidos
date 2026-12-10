@@ -537,6 +537,8 @@ struct GatewayInner {
     relay_traffic: Arc<crate::relay_timing::RelayTraffic>,
     /// The live socket splices of each paired device, aborted on revocation.
     device_splices: Arc<crate::device_splices::DeviceSplices>,
+    /// Owner-approval ephemeral keys, WebAuthn credentials, and OOB codes.
+    approval_keys: Arc<crate::approval_keys::ApprovalKeyRegistry>,
     /// B's compatibility verdicts per relayed workspace, as A.
     relay_probes: crate::relay_probe_cache::RelayProbeCache,
     remote_navigations: crate::relay_navigation::Handovers,
@@ -781,6 +783,7 @@ impl GatewayState {
                 peer_connection: crate::peer_connection::PeerConnection::new().unwrap(),
                 relay_traffic: Arc::default(),
                 device_splices: Arc::default(),
+                approval_keys: Arc::default(),
                 relay_probes: Default::default(),
                 remote_navigations: Default::default(),
                 refusal_log: Mutex::new(auth::LogThrottle::default()),
@@ -1651,6 +1654,10 @@ impl GatewayState {
         &self.inner.device_splices
     }
 
+    pub fn approval_keys(&self) -> &Arc<crate::approval_keys::ApprovalKeyRegistry> {
+        &self.inner.approval_keys
+    }
+
     pub fn device_is_paired(&self, id: &str) -> bool {
         self.inner
             .directory
@@ -1759,6 +1766,7 @@ impl GatewayState {
         for event in &logged {
             if let GatewayEvent::DeviceRevoked { device_id } = &event.event {
                 self.inner.device_splices.abort_device(device_id);
+                self.inner.approval_keys.revoke_device(device_id);
             }
         }
         if logged.iter().any(|e| e.event.changes_identity()) {
@@ -5738,7 +5746,7 @@ pub async fn run(
         return Ok(RunOutcome::AlreadyRunning);
     };
     crate::diagnostic_log::start(&app_data)?;
-    let registry_path = app_data.join("config/workspaces.json");
+    let registry_path = registry::registry_path(&app_data);
     // The dev default, and only the no-env fallback: both real launch paths
     // pass `LUCIDOS_API_PORT`. Dev injects 5251 and the packaged app 5252, so
     // the two coexist out of the box. Named from `lucidos-installs`, which the
@@ -5893,6 +5901,9 @@ pub async fn run(
 
     let badge_events = crate::badge_events::BadgeEvents::new();
     remote_gateways.attach_badge_events(badge_events.clone());
+    let approval_keys = Arc::new(crate::approval_keys::ApprovalKeyRegistry::with_storage(
+        app_data.join("owner_approval_webauthn.json"),
+    ));
     let state =
         GatewayState {
             inner: Arc::new(GatewayInner {
@@ -5927,6 +5938,7 @@ pub async fn run(
                 peer_connection: crate::peer_connection::PeerConnection::new()?,
                 relay_traffic: Arc::default(),
                 device_splices: Arc::default(),
+                approval_keys,
                 relay_probes: Default::default(),
                 remote_navigations: Default::default(),
                 refusal_log: Mutex::new(auth::LogThrottle::default()),
@@ -6193,6 +6205,7 @@ pub(crate) fn gateway_router(state: GatewayState) -> Router {
         .nest("/~/updates/local", crate::local_updates::router())
         .nest("/~/api/v1/control", crate::control::router())
         .nest("/~/api/v1/auth", crate::auth_api::router())
+        .merge(crate::diagnostic_report::router())
         .nest(
             "/~/api/v1/remote-gateways",
             crate::remote_gateways::router(),
@@ -6740,6 +6753,30 @@ pub(crate) async fn serve_workspace(
         .split_once('/')
         .map(|(_, rest)| rest)
         .unwrap_or("");
+    if (rest.starts_with("app/") || rest == "app") && is_service_worker_request(req.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Service workers are not allowed under /app/.",
+        )
+            .into_response();
+    }
+    let terminal_page = |failure: crate::boot_failure::BootFailure, nav: Navigation| {
+        if nav == Navigation::Frame {
+            proxy::frame_failed_page()
+        } else if req
+            .extensions()
+            .get::<auth::AuthenticatedDevice>()
+            .is_some()
+            && req
+                .extensions()
+                .get::<crate::gateway_protocol::AuthenticatedGateway>()
+                .is_none()
+        {
+            proxy::boot_failure_page(&failure.message(), slug)
+        } else {
+            proxy::failed_page(&failure.message())
+        }
+    };
     match state.route(slug) {
         Some(engine) => {
             if rest == "manifest.json" {
@@ -6761,11 +6798,7 @@ pub(crate) async fn serve_workspace(
                 // below, keeping the auto-refresh that carries the user in the
                 // moment an attempt succeeds.
                 if let Some(failure) = state.boot_failure(slug).filter(|f| f.is_terminal()) {
-                    return if frame {
-                        proxy::frame_failed_page()
-                    } else {
-                        proxy::failed_page(&failure.message())
-                    };
+                    return terminal_page(failure, navigation);
                 }
                 if boot_window_stalled(state.boot_elapsed(slug)) {
                     return if frame {
@@ -6800,6 +6833,7 @@ pub(crate) async fn serve_workspace(
                     stamp_key: stamp_key.as_deref(),
                     splices: state.device_splices(),
                     still_paired: &paired,
+                    approval_keys: Some(state.approval_keys()),
                 },
                 req,
             )
@@ -7094,6 +7128,14 @@ fn classify_navigation(req: &axum::extract::Request) -> Navigation {
     }
 }
 
+fn is_service_worker_request(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key("service-worker")
+        || headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("serviceworker"))
+}
+
 fn is_top_level_page_load(headers: &axum::http::HeaderMap) -> bool {
     let header_eq = |name: &str, expected: &str| {
         headers
@@ -7181,7 +7223,10 @@ async fn serve_sigil(state: &GatewayState, rest: &str, req: axum::extract::Reque
             let path = target.split('?').next().unwrap_or_default();
             let mut parts = path.strip_prefix('/').unwrap_or_default().splitn(2, '/');
             crate::relay::remote_route(parts.next().unwrap_or_default()).is_some()
-                && matches!(parts.next(), Some("" | "index.html"))
+                && parts.next().is_some_and(|rest| {
+                    matches!(rest, "" | "index.html")
+                        || crate::remote_browser::is_standalone_app_entry_path(rest)
+                })
         }) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
@@ -10038,6 +10083,55 @@ mod tests {
         let response = fallback(State(state), request).await;
 
         assert_quiet_frame_page_at_the_pace_of(response, proxy::failed_page(message)).await;
+    }
+
+    #[tokio::test]
+    async fn a_stopped_workspace_retries_after_a_terminal_failure_on_open() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = lucidos_home::disposable::Scope::create(&root.path().join("run")).unwrap();
+        let mut state = GatewayState::for_tests_with_static_dir(Some(root.path().to_path_buf()));
+        Arc::get_mut(&mut state.inner).unwrap().disposable = Some(scope);
+        register_stopped(&state, root.path(), "dev");
+        let previous = "Previous diagnostic boot failure.";
+        state.set_boot_failure("dev", BootFailure::terminal(previous));
+        let req = axum::http::Request::get("/dev/")
+            .header("sec-fetch-dest", "document")
+            .body(Body::empty())
+            .unwrap();
+        let response = fallback(State(state.clone()), req).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains(r#"data-poll-secs="2""#), "{html}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state
+                .boot_failure("dev")
+                .is_some_and(|failure| failure.message() == previous)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("opening the workspace must retry the scoped provision");
+        let failure = state.boot_failure("dev").unwrap();
+        assert!(failure.is_terminal());
+        assert_ne!(failure.message(), previous);
+        assert!(state.route("dev").is_none());
+        assert!(state.running_engine_addresses().await.is_empty());
+        let api_req = axum::http::Request::get("/dev/api/v1/health")
+            .body(Body::empty())
+            .unwrap();
+        let api_response = fallback(State(state.clone()), api_req).await;
+        assert_eq!(api_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            api_response
+                .headers()
+                .get(WORKSPACE_STATE_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(WORKSPACE_STOPPED)
+        );
     }
 
     #[tokio::test]

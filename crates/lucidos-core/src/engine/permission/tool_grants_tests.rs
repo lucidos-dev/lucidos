@@ -175,10 +175,10 @@ async fn boot_retires_open_and_queued_legacy_reviews_without_changing_grants() {
             prepared: None,
             choices: Default::default(),
             batch: None,
-            lines: Some(GrantLines {
+            lines: Some(Box::new(GrantLines {
                 grant_file: file,
                 patterns: lines(&["Read"]),
-            }),
+            })),
             holds_a_turn: false,
             wakes_thread: false,
         });
@@ -630,10 +630,10 @@ async fn retire_legacy_reviews_sets_done_marker_on_zero_row_pass_and_skips_resca
                 prepared: None,
                 choices: Default::default(),
                 batch: None,
-                lines: Some(GrantLines {
+                lines: Some(Box::new(GrantLines {
                     grant_file: file,
                     patterns: lines(&["Read"]),
-                }),
+                })),
                 holds_a_turn: false,
                 wakes_thread: false,
             }),
@@ -686,10 +686,10 @@ async fn retire_legacy_reviews_leaves_marker_unset_when_rows_were_retired_until_
                 prepared: None,
                 choices: Default::default(),
                 batch: None,
-                lines: Some(GrantLines {
+                lines: Some(Box::new(GrantLines {
                     grant_file: file,
                     patterns: lines(&["Read"]),
-                }),
+                })),
                 holds_a_turn: false,
                 wakes_thread: false,
             }),

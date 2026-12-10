@@ -319,6 +319,7 @@ impl EventBus {
                            message_count = thread_summaries.message_count + 1,
                            status = CASE WHEN $11 THEN thread_summaries.status ELSE {RUNNING} END,
                            last_revived_at = CASE WHEN $11 THEN thread_summaries.last_revived_at ELSE NOW() END,
+                           coding_agent_unproposed_reason = CASE WHEN $11 THEN thread_summaries.coding_agent_unproposed_reason ELSE NULL END,
                            state = 'active',
                            first_message = COALESCE(thread_summaries.first_message, EXCLUDED.first_message),
                            -- composing → active: the actual send's channel wins
@@ -528,6 +529,7 @@ impl EventBus {
                            message_count = thread_summaries.message_count + 1,
                            status = {RUNNING},
                            last_revived_at = NOW(),
+                           coding_agent_unproposed_reason = NULL,
                            state = 'active',
                            trigger_id = COALESCE(thread_summaries.trigger_id, EXCLUDED.trigger_id),
                            trigger_name = COALESCE(thread_summaries.trigger_name, EXCLUDED.trigger_name),
@@ -1272,7 +1274,8 @@ impl EventBus {
             ThreadEvent::CodingAgentPromptSent { text, .. } => {
                 if !text.is_empty() {
                     sqlx::query(&format!(
-                        "UPDATE thread_summaries SET status = {RUNNING}, last_revived_at = NOW() WHERE thread_id = $1",
+                        "UPDATE thread_summaries SET status = {RUNNING}, last_revived_at = NOW(), \
+                         coding_agent_unproposed_reason = NULL WHERE thread_id = $1",
                     ))
                     .bind(thread_id)
                     .execute(&mut **tx)

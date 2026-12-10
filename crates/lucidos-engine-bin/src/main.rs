@@ -499,6 +499,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
         Arc::new(lucidos_agent_codex::CodexDriver::new()),
         Arc::new(lucidos_agent_pi::PiDriver::new()),
+        Arc::new(lucidos_agent_copilot::CopilotDriver::new()),
     ];
     let engine = lucidos_engine_boot::construction::construct_engine(
         workspace_path.clone(),
@@ -998,6 +999,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     wiring::git::spawn_workers(&shared_engine, workspace_path.clone());
+    wiring::agent_cache::spawn_pruner();
 
     let (_dispatcher_handle, spawn_request_rx) =
         lucidos_engine::engine::ports::agent_session::SpawnDispatcher::spawn(
@@ -1073,7 +1075,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         event_hooks,
         legacy_routes::legacy_coding_agent_alias_routes()
             .merge(wiring::proxy::routes())
-            .merge(wiring::api_threads::routes()),
+            .merge(wiring::api_threads::routes())
+            .merge(wiring::api_diagnostics::routes()),
         wiring::api_threads::surface(),
     );
     shared_engine.record_engine_version_activated().await;

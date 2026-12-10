@@ -40,7 +40,7 @@ async fn resume_or_start_fresh(
         let mut fresh = args.clone();
         match runtime.spawn(args, cancel.clone()).await {
             Ok(rt) => return Ok((rt, ResumeAttempt::Resumed)),
-            Err(e) if e.is::<AgentStartFailure>() => return Err(e),
+            Err(e) if e.is::<AgentStartFailure>() || cancel.is_cancelled() => return Err(e),
             Err(e) => {
                 log_legacy!(
                     "[AgentSession] Resume failed ({}), falling back to fresh spawn",
@@ -413,6 +413,60 @@ mod tests {
                 .expect("the fake runtime returns its sentinel error");
             assert_eq!(error.to_string(), "recorded spawn");
             assert!(runtime.0.load(Ordering::Relaxed));
+        }
+        drop(engine);
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn copilot_fresh_spawn_and_resume_both_pass_through_spawn_gate() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        use std::sync::{atomic::Ordering, Arc};
+
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let mut engine = Arc::into_inner(engine).expect("the fixture owns the engine");
+        let thread_id = uuid::Uuid::new_v4();
+        let path = workspace.path();
+        let deterministic_id = format!("lucidos-copilot-{thread_id}");
+
+        for resume_id in [None, Some(deterministic_id.as_str())] {
+            let runtime = Arc::new(RecordingRuntime(Default::default()));
+            engine
+                .agent_runtimes
+                .insert(CodingAgent::Copilot, runtime.clone());
+            engine.session_spawn_gate.hold();
+            let sandbox = crate::runtime::agent_sandbox::Sandbox::resolve(&pool, path)
+                .await
+                .unwrap();
+            {
+                let spawn = spawn_or_resume(
+                    &engine,
+                    CodingAgent::Copilot,
+                    spawn_args(
+                        path,
+                        thread_id,
+                        resume_id,
+                        AgentRun::for_thread(path, thread_id, engine.teardown_handover.clone()),
+                        sandbox,
+                    ),
+                    CancellationToken::new(),
+                );
+                tokio::pin!(spawn);
+                assert!(
+                    futures::poll!(&mut spawn).is_pending(),
+                    "Copilot spawn (resume={resume_id:?}) must block on spawn_gate"
+                );
+                assert!(!runtime.0.load(Ordering::Relaxed));
+                engine.session_spawn_gate.open();
+                let error = tokio::time::timeout(std::time::Duration::from_secs(2), spawn)
+                    .await
+                    .expect("opening the gate releases the Copilot spawn")
+                    .err()
+                    .expect("the recording runtime returns its sentinel error");
+                assert_eq!(error.to_string(), "recorded spawn");
+                assert!(runtime.0.load(Ordering::Relaxed));
+            }
         }
         drop(engine);
         pool.close().await;

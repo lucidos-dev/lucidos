@@ -1,5 +1,9 @@
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 pub use lucidos_build_slot::ENV_CLASS as BUILD_SLOT_CLASS_ENV;
 use tokio::io::AsyncReadExt;
@@ -508,24 +512,166 @@ pub fn sccache_on_path(path_var: Option<&std::ffi::OsStr>) -> bool {
     find_on_path(std::ffi::OsStr::new(&exe), path_var).is_some()
 }
 
-const AGENT_SCCACHE_CACHE_SIZE: &str = "50G";
+const AGENT_SCCACHE_CACHE_SIZE: &str = "25G";
+const AGENT_SCCACHE_IDLE: Duration = Duration::from_hours(14 * 24);
+const AGENT_SCCACHE_TRASH_AGE: Duration = Duration::from_hours(24);
 
 struct SccacheDaemon {
-    port: &'static str,
+    port: u16,
     dir_name: &'static str,
 }
 
 const UNSANDBOXED_AGENTS_SCCACHE: SccacheDaemon = SccacheDaemon {
-    port: "4227",
+    port: 4227,
     dir_name: "sccache-agents",
 };
 
 /// INVARIANT: The daemon of agents in the shared sandbox. It starts inside that sandbox,
 /// so it runs every client's `rustc` under the policy the client has.
 const SANDBOXED_AGENTS_SCCACHE: SccacheDaemon = SccacheDaemon {
-    port: "4228",
+    port: 4228,
     dir_name: "sccache-agents-sandboxed",
 };
+
+pub fn prune_idle_agent_sccache_dirs(cache_root: &Path, now: SystemTime) -> io::Result<()> {
+    let lock = match fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cache_root.join(".sccache-prune.lock"))
+    {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(fs::TryLockError::Error(error)) => return Err(error),
+    }
+    for daemon in [&UNSANDBOXED_AGENTS_SCCACHE, &SANDBOXED_AGENTS_SCCACHE] {
+        for result in [
+            sweep_sccache_trash(cache_root, daemon, now),
+            prune_idle_sccache_daemon(cache_root, daemon, now),
+        ] {
+            if let Err(error) = result {
+                crate::log_legacy!("[SccachePrune] {}: {error}", daemon.dir_name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn daemon_port_refused(daemon: &SccacheDaemon) -> bool {
+    let port = SocketAddr::from((Ipv4Addr::LOCALHOST, daemon.port));
+    TcpStream::connect_timeout(&port, Duration::from_millis(250))
+        .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+}
+
+fn prune_idle_sccache_daemon(
+    root: &Path,
+    daemon: &SccacheDaemon,
+    now: SystemTime,
+) -> io::Result<()> {
+    prune_idle_sccache_daemon_with_probe(root, daemon, now, || daemon_port_refused(daemon))
+}
+
+fn prune_idle_sccache_daemon_with_probe(
+    root: &Path,
+    daemon: &SccacheDaemon,
+    now: SystemTime,
+    mut port_refused: impl FnMut() -> bool,
+) -> io::Result<()> {
+    let dir = root.join(daemon.dir_name);
+    let metadata = match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if !metadata.is_dir()
+        || !port_refused()
+        || !cache_tree_is_older_than(&dir, now - AGENT_SCCACHE_IDLE)?
+        || !port_refused()
+    {
+        return Ok(());
+    }
+    let stamp = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let trash = root.join(format!(
+        "{}.stale.{}.{}",
+        daemon.dir_name,
+        std::process::id(),
+        stamp
+    ));
+    fs::rename(&dir, &trash)?;
+    fs::File::open(&trash)?.set_modified(now)?;
+    if !port_refused() {
+        if fs::symlink_metadata(&dir).is_err() {
+            let _ = fs::rename(&trash, &dir);
+        }
+        return Ok(());
+    }
+    remove_sccache_trash(&trash)
+}
+
+fn cache_tree_is_older_than(path: &Path, cutoff: SystemTime) -> io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.modified()? >= cutoff {
+        return Ok(false);
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            if !cache_tree_is_older_than(&entry?.path(), cutoff)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn sweep_sccache_trash(root: &Path, daemon: &SccacheDaemon, now: SystemTime) -> io::Result<()> {
+    sweep_sccache_trash_with_probe(root, daemon, now, || daemon_port_refused(daemon))
+}
+
+fn sweep_sccache_trash_with_probe(
+    root: &Path,
+    daemon: &SccacheDaemon,
+    now: SystemTime,
+    mut port_refused: impl FnMut() -> bool,
+) -> io::Result<()> {
+    if !port_refused() {
+        return Ok(());
+    }
+    let prefix = format!("{}.stale.", daemon.dir_name);
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .is_some_and(|suffix| {
+                let mut parts = suffix.split('.');
+                let pid_ok = parts.next().is_some_and(|p| p.parse::<u32>().is_ok());
+                let stamp_ok = parts.next().is_none_or(|s| s.parse::<u64>().is_ok());
+                pid_ok && stamp_ok && parts.next().is_none()
+            })
+            && entry.file_type()?.is_dir()
+            && entry.metadata()?.modified()? < now - AGENT_SCCACHE_TRASH_AGE
+        {
+            if !port_refused() {
+                return Ok(());
+            }
+            remove_sccache_trash(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_sccache_trash(path: &Path) -> io::Result<()> {
+    fs::remove_dir_all(path)?;
+    crate::log_legacy!("[SccachePrune] Removed {}", path.display());
+    Ok(())
+}
 
 pub use crate::core::agent_sandbox::AgentSandbox;
 
@@ -1172,6 +1318,7 @@ mod tests {
             assert!(value(&env).is_some(), "{key}: {env:?}");
             assert_ne!(value(&env), value(&unsandboxed), "{key}");
         }
+        assert!(env.contains(&("SCCACHE_CACHE_SIZE", AGENT_SCCACHE_CACHE_SIZE.to_string())));
     }
 
     #[test]
@@ -1191,9 +1338,112 @@ mod tests {
                     "SCCACHE_DIR",
                     "/tmp/cache/lucidos/sccache-agents".to_string()
                 ),
-                ("SCCACHE_CACHE_SIZE", "50G".to_string()),
+                ("SCCACHE_CACHE_SIZE", AGENT_SCCACHE_CACHE_SIZE.to_string()),
             ],
         );
+    }
+
+    fn age_cache_entry(path: &Path, time: SystemTime) {
+        fs::File::open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn an_idle_sccache_dir_needs_both_a_closed_port_and_old_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let daemon = SccacheDaemon {
+            port: listener.local_addr().unwrap().port(),
+            dir_name: "cache",
+        };
+        let dir = tmp.path().join(daemon.dir_name);
+        let bucket = dir.join("a/b");
+        let entry = bucket.join("abc");
+        fs::create_dir_all(&bucket).unwrap();
+        fs::write(&entry, b"compiled").unwrap();
+        let now = SystemTime::now();
+        let old = now - AGENT_SCCACHE_IDLE - Duration::from_secs(1);
+        for path in [&dir, &dir.join("a"), &bucket, &entry] {
+            age_cache_entry(path, old);
+        }
+        prune_idle_sccache_daemon(tmp.path(), &daemon, now).unwrap();
+        assert!(entry.exists(), "a listener keeps even an old cache");
+
+        drop(listener);
+        age_cache_entry(&entry, now);
+        prune_idle_sccache_daemon(tmp.path(), &daemon, now).unwrap();
+        assert!(entry.exists(), "a fresh object keeps its cache");
+
+        age_cache_entry(&entry, old);
+        prune_idle_sccache_daemon(tmp.path(), &daemon, now).unwrap();
+        assert!(
+            !dir.exists(),
+            "a stopped daemon with only old writes is pruned"
+        );
+    }
+
+    #[test]
+    fn a_daemon_starting_between_probe_and_rename_restores_instead_of_deleting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = SccacheDaemon {
+            port: 0,
+            dir_name: "cache",
+        };
+        let dir = tmp.path().join(daemon.dir_name);
+        let entry = dir.join("obj");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&entry, b"compiled").unwrap();
+        let now = SystemTime::now();
+        let old = now - AGENT_SCCACHE_IDLE - Duration::from_secs(1);
+        age_cache_entry(&entry, old);
+        age_cache_entry(&dir, old);
+
+        let mut probes = [true, true, false].into_iter();
+        prune_idle_sccache_daemon_with_probe(tmp.path(), &daemon, now, || {
+            probes.next().unwrap_or(false)
+        })
+        .unwrap();
+        assert!(
+            entry.exists(),
+            "if a daemon comes up before delete, the renamed cache must be restored"
+        );
+    }
+
+    #[test]
+    fn the_sccache_trash_sweep_only_removes_aged_agent_trash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let daemon = &SANDBOXED_AGENTS_SCCACHE;
+        let aged = tmp.path().join(format!("{}.stale.101", daemon.dir_name));
+        let aged_stamped = tmp
+            .path()
+            .join(format!("{}.stale.101.1700000000", daemon.dir_name));
+        let fresh = tmp.path().join(format!("{}.stale.102", daemon.dir_name));
+        let other = tmp.path().join("other.stale.101");
+        for path in [&aged, &aged_stamped, &fresh, &other] {
+            fs::create_dir(path).unwrap();
+        }
+        age_cache_entry(
+            &aged,
+            now - AGENT_SCCACHE_TRASH_AGE - Duration::from_secs(1),
+        );
+        age_cache_entry(
+            &aged_stamped,
+            now - AGENT_SCCACHE_TRASH_AGE - Duration::from_secs(1),
+        );
+        age_cache_entry(
+            &other,
+            now - AGENT_SCCACHE_TRASH_AGE - Duration::from_secs(1),
+        );
+        sweep_sccache_trash_with_probe(tmp.path(), daemon, now, || false).unwrap();
+        assert!(
+            aged.exists() && aged_stamped.exists(),
+            "a listening daemon keeps aged trash until the daemon stops"
+        );
+        sweep_sccache_trash_with_probe(tmp.path(), daemon, now, || true).unwrap();
+        assert!(!aged.exists());
+        assert!(!aged_stamped.exists());
+        assert!(fresh.exists());
+        assert!(other.exists());
     }
 
     #[test]

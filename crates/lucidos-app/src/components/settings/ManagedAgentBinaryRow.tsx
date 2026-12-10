@@ -6,18 +6,16 @@ import {
   agentInstalling, agentProgressView, refreshCodingAgentUpdates, requestAgentInstall,
   type ProgressView,
 } from '../../store/codingAgentUpdates';
+import { openProviderBlock, openProviderSettings } from '../../store/actions/menu';
 import { errorDetail } from '../../utils/errorDetail';
 import { Disclosure } from '../shared/Disclosure';
 import { progressFillWidth } from '../shared/progressBar';
 import { SkText } from '../shared/Skeleton';
 import { AgentBinaryPath } from './AgentBinaryPath';
 
-export function ManagedAgentProgress({ view, dataRole }: {
-  view: ProgressView;
-  dataRole?: string;
-}) {
+function ManagedAgentProgress({ view }: { view: ProgressView }) {
   return (
-    <div class="managed-progress-track" data-role={dataRole} role="status">
+    <div class="managed-progress-track" role="status">
       <div class="managed-progress-head">
         <span>{view.label}</span>
         {view.percent !== null && <span>{view.percent}%</span>}
@@ -33,19 +31,18 @@ export function ManagedAgentProgress({ view, dataRole }: {
   );
 }
 
-export function ManagedBinaryRowFrame({ agent, details, actions, children }: {
+function ManagedBinaryRowFrame({ agent, details, actions, children }: {
   agent: AgentCatalogEntry;
   details?: ComponentChildren;
   actions?: ComponentChildren;
   children?: ComponentChildren;
 }) {
   return (
-    <div class="list-row repo-add-form pi-binary-row"
-      data-role={agent.id === 'pi' ? 'pi-binary-row' : 'managed-binary-row'}
+    <div class="list-row repo-add-form managed-binary-row"
       data-search-anchor={`coding-agents:${agent.id}`}>
-      <div class="list-row-info pi-binary-info">
-        <div class="pi-binary-head">
-          <div class="pi-binary-head-info">
+      <div class="list-row-info managed-binary-info">
+        <div class="managed-binary-head">
+          <div class="managed-binary-head-info">
             <div class="title">{agent.displayName}</div>
             {details}
           </div>
@@ -57,14 +54,14 @@ export function ManagedBinaryRowFrame({ agent, details, actions, children }: {
   );
 }
 
-export function BinaryPathDisclosure({ name, open, onToggle, children }: {
+function BinaryPathDisclosure({ name, open, onToggle, children }: {
   name: string;
   open: boolean;
   onToggle: () => void;
   children: ComponentChildren;
 }) {
   return <>
-    <button class="pi-binary-disclosure" aria-expanded={open} onClick={onToggle}>
+    <button class="managed-binary-disclosure" aria-expanded={open} onClick={onToggle}>
       <span aria-hidden="true">{open ? '⌄' : '›'}</span> Use my own {name} binary
     </button>
     <Disclosure open={open}>{children}</Disclosure>
@@ -78,10 +75,10 @@ export function ManagedAgentBinaryRow({ agent, status }: {
   if (!status) {
     return <ManagedBinaryRowFrame agent={agent} details={<SkText class="list-row-details" as="div" w="9rem" />} />;
   }
-  return <UpstreamBinaryControls agent={agent} status={status} />;
+  return <ManagedBinaryControls agent={agent} status={status} />;
 }
 
-function UpstreamBinaryControls({ agent, status }: {
+function ManagedBinaryControls({ agent, status }: {
   agent: AgentCatalogEntry;
   status: CodingAgentUpdateStatus;
 }) {
@@ -124,13 +121,23 @@ function UpstreamBinaryControls({ agent, status }: {
     : status.update_pending && managed ? 'Update'
     : installed && !managed ? 'Switch to managed'
     : 'Install';
+  const providerSetup = status.provider_missing && (agent.id === 'copilot' ? {
+    hint: 'Copilot needs GitHub Copilot sign-in',
+    label: 'Sign in to GitHub Copilot',
+    open: () => openProviderBlock('github-copilot'),
+  } : agent.id === 'pi' ? {
+    hint: 'Pi needs a configured provider',
+    label: 'Set up a provider',
+    open: () => openProviderSettings(),
+  } : null);
   const details = [
     status.installed_version ? `v${status.installed_version}` : null,
     override ? 'Unmanaged binary'
       : !available ? 'Unavailable on this platform'
-      : installed ? managed ? 'Managed by Lucidos' : 'Auto-detected'
+      : installed ? managed ? 'Managed by Lucidos' : status.source === 'path' ? 'Found on PATH' : 'Auto-detected'
       : 'Not installed',
     status.update_pending && status.latest_version ? `v${status.latest_version} available` : null,
+    providerSetup ? providerSetup.hint : null,
   ];
 
   return (
@@ -142,11 +149,14 @@ function UpstreamBinaryControls({ agent, status }: {
         </div>
       )}
       actions={!installing && (
-        <div class="list-row-actions pi-binary-actions">
+        <div class="list-row-actions managed-binary-actions">
           {managed && (
             <button class="action-btn action-btn-danger" disabled={removing} onClick={() => void change(true)}>
               {removing ? 'Removing…' : 'Remove'}
             </button>
+          )}
+          {providerSetup && (
+            <button class="action-btn" onClick={providerSetup.open}>{providerSetup.label}</button>
           )}
           {useManaged && (
             <button class="action-btn action-btn-confirm" disabled={removing} onClick={() => void change(false)}>

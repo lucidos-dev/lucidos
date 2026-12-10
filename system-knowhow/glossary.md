@@ -522,6 +522,8 @@ Advanced (coding agents) (continued).
 - Codex
 - Pi
 - Managed pi
+- Copilot
+- Copilot Fusion
 - Verified version
 - Coding agent
 - Coding-agent branch

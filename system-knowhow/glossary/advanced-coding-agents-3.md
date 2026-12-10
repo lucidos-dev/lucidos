@@ -57,6 +57,16 @@ Question cards, permission cards, *Apply* and *hardening* work as for Claude Cod
 The copy of pi that Lucidos downloads, verifies and keeps at the version Lucidos was tested against.
 It runs with a Lucidos-managed profile and leaves the user's own `~/.pi` untouched.
 
+### Copilot
+
+Lucidos's fourth *coding agent*. It runs the GitHub Copilot CLI runtime and uses the workspace's GitHub Copilot sign-in.
+Install it from Settings → Coding Agents → Binaries.
+
+### Copilot Fusion
+
+GitHub Copilot's runtime model router and orchestrator. The reasoning-effort selector shows the tiers your account can use: Standard, High and Max.
+Standard routes to one model. High and Max can coordinate multiple model calls.
+
 ### Verified version
 
 A Claude Code or Codex release that passed Lucidos compatibility checks for
@@ -64,7 +74,7 @@ the engine you run. Managed updates use verified versions. If a release
 needs a newer Lucidos or loses verification, Settings shows why.
 
 ### Coding agent
-Role: a subprocess driving a *thread* to make code changes inside an isolated git *worktree* (dev). Lucidos integrates three: *Claude Code* (default), *Codex* and *Pi*. Modeled in code as `CodingAgent` (enum). The thread it drives is a *coding-agent thread*. Its backend stays fixed within a session; a successor session can choose another.
+Role: a subprocess driving a *thread* to make code changes inside an isolated git *worktree* (dev). Lucidos integrates four: *Claude Code* (default), *Codex*, *Pi* and *Copilot*. Modeled in code as `CodingAgent` (enum). The thread it drives is a *coding-agent thread*. Its backend stays fixed within a session; a successor session can choose another.
 
 ### Coding-agent branch
 The git branch a *coding-agent thread* works on, named after the thread so `git branch -a` reads as a list of work: `lucidos-<coding-agent>-<app|repo>-<name>-<slug>-<id>`. Examples: `lucidos-claude-code-repo-lucidos-fix-auth-timeout-401a2d19`, `lucidos-claude-code-app-habit-tracker-add-streaks-401a2d19`, `lucidos-codex-repo-example-repo-fix-auth-401a2d19`. The `lucidos-` prefix marks it as Lucidos-made, which matters most in an *external repo* among your own branches. The short id at the end is the thread's own, as in its *worktree* folder name. It keeps threads started together apart, even when their prompts open alike.

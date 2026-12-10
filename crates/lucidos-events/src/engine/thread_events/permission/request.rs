@@ -130,7 +130,7 @@ impl RequestCard {
             breadth: self.breadth,
             prepared: None,
             choices,
-            batch: self.batch,
+            batch: self.batch.map(Box::new),
             lines: None,
             holds_a_turn: false,
             wakes_thread: false,

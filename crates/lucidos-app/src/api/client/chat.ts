@@ -8,6 +8,7 @@ import type { Loadable } from '../../store/types';
 import type { Band, ChatRequestBody, CodingAgent } from '../types';
 import { SIDE_QUESTION_TIMEOUT_MS } from '@lucidos/engine-constants';
 import type { ComposeReportWire } from '../../store/composeReport';
+import { canonicalAnswerDecision, fetchWithOwnerApproval } from '../../store/approvalKey';
 
 export interface HealthInfo {
   status: string;
@@ -308,12 +309,23 @@ export async function answerThreadQuestion(
   placement: AnswerPlacement,
   acceptedCompose?: (report: ComposeReportWire | null | undefined) => void,
 ): Promise<boolean> {
-  const res = await mutatingFetch(`${API}/threads/${encodeURIComponent(threadId)}/answer-question`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tool_use_id: toolUseId, answer, ...placement }),
-    timeoutMs: SUBMIT_CHAT_TIMEOUT_MS,
-  });
+  const res = await fetchWithOwnerApproval(
+    {
+      cardKind: 'answer-question',
+      threadId,
+      cardOrRequestId: toolUseId,
+      decision: canonicalAnswerDecision(answer),
+      persistScope: '',
+      alwaysDeny: false,
+    },
+    (approvalHeaders) =>
+      mutatingFetch(`${API}/threads/${encodeURIComponent(threadId)}/answer-question`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...approvalHeaders },
+        body: JSON.stringify({ tool_use_id: toolUseId, answer, ...placement }),
+        timeoutMs: SUBMIT_CHAT_TIMEOUT_MS,
+      }),
+  );
   if (res.ok) {
     if (acceptedCompose) acceptedCompose((await res.json() as { compose?: ComposeReportWire | null }).compose);
     return true;
@@ -335,15 +347,27 @@ export async function postMcpConsent(
   allowed: boolean,
   persistScope?: AllowScope,
   alwaysDeny = false,
+  threadId = '',
 ): Promise<void> {
   const body: Record<string, unknown> = { request_id: requestId, allowed };
   if (persistScope) body.persist_scope = persistScope;
   if (alwaysDeny) body.always_deny = true;
-  const resp = await mutatingFetch(`${API}/mcp/consent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  const resp = await fetchWithOwnerApproval(
+    {
+      cardKind: 'coding-agent-permission',
+      threadId,
+      cardOrRequestId: requestId,
+      decision: allowed ? 'allow' : 'deny',
+      persistScope: persistScope ?? '',
+      alwaysDeny: alwaysDeny && !allowed,
+    },
+    (approvalHeaders) =>
+      mutatingFetch(`${API}/mcp/consent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...approvalHeaders },
+        body: JSON.stringify(body),
+      }),
+  );
   await throwIfNotOk(resp);
 }
 
@@ -353,15 +377,27 @@ export async function postCommandConsent(
   allowed: boolean,
   persistScope?: AllowScope,
   alwaysDeny = false,
+  threadId = '',
 ): Promise<void> {
   const body: Record<string, unknown> = { request_id: requestId, allowed };
   if (persistScope) body.persist_scope = persistScope;
   if (alwaysDeny) body.always_deny = true;
-  const resp = await mutatingFetch(`${API}/command-permission/consent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  const resp = await fetchWithOwnerApproval(
+    {
+      cardKind: 'command-permission',
+      threadId,
+      cardOrRequestId: requestId,
+      decision: allowed ? 'allow' : 'deny',
+      persistScope: persistScope ?? '',
+      alwaysDeny: alwaysDeny && !allowed,
+    },
+    (approvalHeaders) =>
+      mutatingFetch(`${API}/command-permission/consent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...approvalHeaders },
+        body: JSON.stringify(body),
+      }),
+  );
   await throwIfNotOk(resp);
 }
 
@@ -370,14 +406,26 @@ export async function postMcpPermissionConsent(
   requestId: string,
   allowed: boolean,
   persistScope?: AllowScope,
+  threadId = '',
 ): Promise<void> {
   const body: Record<string, unknown> = { request_id: requestId, allowed };
   if (persistScope) body.persist_scope = persistScope;
-  const resp = await mutatingFetch(`${API}/mcp-permission/consent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  const resp = await fetchWithOwnerApproval(
+    {
+      cardKind: 'mcp-permission',
+      threadId,
+      cardOrRequestId: requestId,
+      decision: allowed ? 'allow' : 'deny',
+      persistScope: persistScope ?? '',
+      alwaysDeny: false,
+    },
+    (approvalHeaders) =>
+      mutatingFetch(`${API}/mcp-permission/consent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...approvalHeaders },
+        body: JSON.stringify(body),
+      }),
+  );
   await throwIfNotOk(resp);
 }
 

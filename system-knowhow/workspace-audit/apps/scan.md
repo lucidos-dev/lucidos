@@ -37,11 +37,11 @@ scan state-as-action "classList[[:space:]]*\.[[:space:]]*(toggle|remove|replace)
   Check grants per app and provider against `system-knowhow/js-sdk/lucidos-apiurl.md` § `lucidos.oauth`; prefer the proxy.
 
 - **Apps writing the landing setting.** Only a person can designate the lander in Settings → Coding Agents.
-- **Apps changing a coding-agent executable.** Look for `lucidos.preferences.set` on `coding_agent_claude_path`, `coding_agent_codex_path` or `coding_agent_pi_path`.
+- **Apps changing a coding-agent executable.** Look for `lucidos.preferences.set` on `coding_agent_claude_path`, `coding_agent_codex_path`, `coding_agent_copilot_path` or `coding_agent_pi_path`.
   The engine refuses each of those writes from an app, so flag one as **broken**.
   See `system-knowhow/js-sdk/lucidos-preferences-user-settings.md` § lucidos.preferences: User Settings for the refusal.
 - **Device-scoped public webhook URL writes.** Flag a write to `webhook_public_url` that supplies a device ID. Use the workspace preference with no device ID.
-- **Remote app documents.** Standalone remote tabs are opaque too; their scoped file passes retain the remote URL alias.
+- **Remote app documents.** Popouts use the isolated frame too; their scoped file passes retain the remote URL alias.
   Check private operations against `system-knowhow/js-sdk/remote-workspace-client-contract.md` § Remote workspace client contract.
   The generated client version does not add an SDK method or broaden app authority.
 
@@ -114,7 +114,7 @@ Per `system-knowhow/js-sdk.md`:
     - **stale** where a `try` / `catch` wraps it, the common shape written for Safari private mode. The app runs and silently stops remembering anything.
   - **A read of the host realm**: `window.parent`, `parent.document`, `window.top`, or the device id lifted out of the shell's storage. All blocked. Severity: **broken**.
   - **`<a href="<the app's own file>" download>`**, in an app whose `index.html` loads no `/api/v1/sdk.js`. A browser ignores `download` on a cross-origin link, so the click navigates the frame to the file. Severity: **broken**.
-  - **The camera or the microphone.** `navigator.mediaDevices.getUserMedia`. Both browsers refuse media capture to an opaque origin, whatever the frame is granted, so no in-frame remedy exists. Severity: **broken**. Say the app has to run in its own tab. Reference: `system-knowhow/js-sdk/remote-workspace-client-contract.md` § Setup, which lists what the frame is granted.
+  - **The camera or the microphone**: `navigator.mediaDevices.getUserMedia`. Browsers refuse media capture to an opaque origin, including in an app popout. Severity: **broken**. See `system-knowhow/js-sdk/remote-workspace-client-contract.md` § Setup for what the frame can access.
   - **The OS share sheet.** `navigator.share` called directly. The frame is not granted `web-share`, and iOS refuses the delegation anyway. Severity: **broken**. The remedy is `lucidos.ui.openExternal(url)`, which opens the link from the frame where the host allows it, and through the host otherwise. A hit inside a vendored `sdk.js` is the SDK's own fallback, so read the call site first.
   - **Session-history URL writes that leave the document.** `history.replaceState`, `history.pushState`, or assignment to `location.href` / `window.location` / `location.assign()` / `location.replace()`. The frame is sandboxed without `allow-same-origin`, so WebKit refuses a history write that names another path. That covers the iOS app and the desktop client. The error reads "Paths and fragments must match for a sandboxed document". Read the URL argument at each hit before you report it:
     - **Fine**: `history.replaceState` / `pushState` with a relative `'#…'` or `'?…'`, or with the frame's own path. The SDK resolves a relative one against the frame's URL. `location.hash = …` is fine too.
@@ -141,7 +141,7 @@ Per `system-knowhow/js-sdk.md`:
 
   **A separate `app.js`, `style.css` or image is NOT a finding.** The engine gives each framed document a short-lived pass to its own files. Do not flag one, and do not recommend inlining. The same holds for the app's own `@font-face` and `<script type="module">`. The engine grants both across the opaque origin, the module behind the gateway every install runs ([ADR 0289](https://github.com/lucidos-dev/lucidos/blob/main/docs/adr/0289-app-frames-load-fonts-and-modules-across-origins.md)).
 
-  An app opened in its own tab keeps all of this, as a top-level document. Never report it unaffected on that basis: the same app is reachable both ways, and the frame is the usual one.
+  An app opened with the popout control uses the same isolated frame and SDK bridge. Apply the same checks there.
 
 - **A text-only escaper writing into an attribute value.** The `attr-escape`
   scan finds `escapeHtml(...)` spliced into a quoted attribute, as in
