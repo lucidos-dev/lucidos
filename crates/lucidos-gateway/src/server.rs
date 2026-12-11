@@ -868,6 +868,67 @@ impl GatewayState {
             .collect()
     }
 
+    fn is_runtime_deliverable(&self, id: &str) -> bool {
+        self.engine_address(id).is_some()
+            && self.stamp_key(id).is_some()
+            && self.boot_failure(id).is_none()
+            && !self.snapshot_restore_blocks(id)
+    }
+
+    /// Local workspaces whose engine route is healthy, stamp-verified, and
+    /// ready to receive deliveries without waiting indefinitely on another
+    /// workspace's lifecycle lock.
+    pub(crate) async fn delivery_ready_workspaces(&self) -> HashSet<String> {
+        const STACK_READINESS_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+        let stacks: HashMap<String, Arc<AsyncMutex<StackRuntime>>> =
+            self.inner.stacks.lock().await.clone();
+        let candidates: Vec<(String, Option<Arc<AsyncMutex<StackRuntime>>>)> = self
+            .registered_workspaces()
+            .into_iter()
+            .filter(|ws| self.is_runtime_deliverable(&ws.id))
+            .map(|ws| {
+                let stack = stacks.get(&ws.id).cloned();
+                (ws.id, stack)
+            })
+            .collect();
+        let healthy: Vec<(String, Option<Arc<AsyncMutex<StackRuntime>>>)> =
+            futures::future::join_all(candidates.into_iter().map(|(id, stack)| async move {
+                match stack {
+                    None => Some((id, None)),
+                    Some(stack) => {
+                        let is_healthy = matches!(
+                            tokio::time::timeout(STACK_READINESS_LOCK_TIMEOUT, stack.lock()).await,
+                            Ok(guard) if guard.status().health == Health::Healthy
+                        );
+                        is_healthy.then_some((id, Some(stack)))
+                    }
+                }
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        if healthy.is_empty() {
+            return HashSet::new();
+        }
+        let current_stacks = self.inner.stacks.lock().await;
+        let still_attached: Vec<String> = healthy
+            .into_iter()
+            .filter(|(id, stack)| match stack {
+                Some(checked) => current_stacks
+                    .get(id)
+                    .is_some_and(|current| Arc::ptr_eq(current, checked)),
+                None => !current_stacks.contains_key(id),
+            })
+            .map(|(id, _)| id)
+            .collect();
+        drop(current_stacks);
+        still_attached
+            .into_iter()
+            .filter(|id| self.is_runtime_deliverable(id))
+            .collect()
+    }
+
     pub(crate) async fn announce_restart_intent(
         &self,
         devices: &BTreeMap<String, String>,
@@ -2052,6 +2113,12 @@ impl GatewayState {
     #[cfg(test)]
     pub(crate) async fn stack_for_test(&self, id: &str) -> Arc<AsyncMutex<StackRuntime>> {
         self.inner.stacks.lock().await[id].clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn detach_stopped_stack_for_test(&self, id: &str) {
+        self.inner.stacks.lock().await.remove(id);
+        self.clear_runtime_state(id);
     }
 
     #[cfg(test)]

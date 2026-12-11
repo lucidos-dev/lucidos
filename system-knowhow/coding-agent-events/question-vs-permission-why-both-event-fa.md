@@ -9,12 +9,16 @@ One part of `system-knowhow/coding-agent-events`, which lists every part.
 
 ## Question vs. permission: why both event families exist
 
-Four user-facing prompt mechanisms ride on two event lanes:
+Questions that need a user reply go on a question card, not in the agent's prose. In chat, Codex and Pi, omit `options` if the question needs a typed answer. Claude Code's native tool requires two to four options; use real choices, not a button that says to type a reply.
 
-1. **CC's native `AskUserQuestion` tool.** CC calls it for structured input mid-turn ("which approach", "is this OK to do"). Fires `UserQuestionAsked` / `UserQuestionAnswered` with `meta.channel = claude_code`. The `question` payload field is the literal prompt text CC supplied.
-2. **Codex's `ask_user_question` MCP tool.** Same wire shape and QuestionCard, one question per call, raised from a Codex session via the `lucidos` MCP server (`lucidos mcp-permission-server`). The MCP server long-polls the endpoint CC's hook uses and returns the answer as the tool result, so the Codex turn continues in place. Fires with `meta.channel = claude_code` (the coding-agent channel). **Codex-only, and enforced**: CC spawns the same binary with `--permission-only`, so a CC session lacks the tool. In CC, every MCP tool call would cost a permission click.
-3. **Chat agent's `ask_user_question` tool.** Same wire shape and QuestionCard, raised by the in-process chat agent. Fires `UserQuestionAsked` / `UserQuestionAnswered` with `meta.channel = chat`. Its optional `message` arrives first, as one `TextStreamed` in the asking turn, just before the first card. The tool blocks on the question wait registry, then returns the joined `{question_text: label}` map as the tool result on the same turn. Use it from chat threads when a button-driven answer beats typing (see `crates/lucidos-llm/src/llm/tools/misc.rs` § `ask_user_question_tools`).
-4. **Coding-agent permission prompts.** Authorization for one tool call, possibly persisted ("Always allow Bash(git:*)"). Fires `CodingAgentPermissionRequest` / `CodingAgentPermissionResolved`. Two raise paths share the engine machinery. One is CC's MCP permission-prompt subprocess, consulted when CC would run `Edit`/`Write`/`Bash` on a path with no static allow rule. The other is the Codex app-server approval bridge (`item/commandExecution/requestApproval` / `item/fileChange/requestApproval` JSON-RPC requests, under `approvalPolicy: untrusted` inside the agent sandbox, else `on-request`).
+These tools emit `UserQuestionAsked` and `UserQuestionAnswered`:
+
+1. **Claude Code's native `AskUserQuestion` tool** uses the coding-agent channel (`meta.channel = claude_code`). The `question` payload field is the prompt text the agent supplied.
+2. **Codex's `ask_user_question` MCP tool** takes one question per call on the coding-agent channel. The MCP server waits on the same endpoint as Claude Code's hook and returns the answer in the same turn. Claude Code spawns the server with `--permission-only`, so it does not see this tool.
+3. **Pi's `ask_user_question` tool** takes one question per call and uses the same coding-agent channel and endpoint.
+4. **Chat's `ask_user_question` tool** uses `meta.channel = chat`. Its optional `message` arrives as `TextStreamed` just before the first card. The tool waits on the question registry and returns a map of question text to answer in the same turn.
+
+**Coding-agent permission prompts use a different event lane.** Authorization for one tool call, possibly persisted ("Always allow Bash(git:*)"). Fires `CodingAgentPermissionRequest` / `CodingAgentPermissionResolved`. Two raise paths share the engine machinery. One is CC's MCP permission-prompt subprocess, consulted when CC would run `Edit`/`Write`/`Bash` on a path with no static allow rule. The other is the Codex app-server approval bridge (`item/commandExecution/requestApproval` / `item/fileChange/requestApproval` JSON-RPC requests, under `approvalPolicy: untrusted` inside the agent sandbox, else `on-request`).
 
 Both render as a card the user must act on, but they are two separate event lanes. **A "permission prompt" is not a third event family**: it is whichever of these two raised it.
 

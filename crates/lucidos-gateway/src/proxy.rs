@@ -84,6 +84,8 @@ pub(crate) fn gateway_owns_header(name: &HeaderName, keep_handover: bool) -> boo
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_SIGNATURE)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_LOCAL_BROWSER)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_DIAGNOSTIC_OWNER)
+        || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_DIAGNOSTIC_APPROVAL)
+        || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_DIAGNOSTIC_APPROVAL_NONCE)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_CONTRACT)
         || n.eq_ignore_ascii_case(crate::relay_navigation::WAIT_HEADER)
         || crate::relay::RELAY_USER_HEADERS

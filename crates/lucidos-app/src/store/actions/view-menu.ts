@@ -1,11 +1,11 @@
 
 import { effect } from '@preact/signals';
-import { mobileView, type MobileView } from '../store';
+import { focusedPane, mobileView, type MobileView } from '../store';
 import { dashboardPanelOpen } from '../dashboards';
 import { homeThreadId } from './homeThread';
 import { bindingFor } from './keybindings';
 import {
-  navigateToPane, showOrHideContentPane, showOrHideThreadPane, toggleDashboardRail, toggleThreads,
+  focusOrToggleThreadDrawer, navigateToPane, toggleContentPane, toggleDashboardRail, toggleThreadPane,
 } from './pane';
 import { setDashboardPanelOpen } from './thread-navigation';
 import {
@@ -16,7 +16,7 @@ import { isTauri } from '../../utils/platform';
 import { formatMenuAccelerator, type ShortcutId } from '../../utils/shortcuts';
 import {
   VIEW_MENU_ITEM_CLICKED_EVENT, VIEW_MENU_PANES, listen, setViewMenuState,
-  type ViewMenuItemState, type ViewMenuPane,
+  type ViewMenuAction, type ViewMenuItemState, type ViewMenuPane,
 } from '../../utils/tauri';
 
 const PANE_SHORTCUTS: Record<ViewMenuPane, ShortcutId | null> = {
@@ -32,50 +32,58 @@ const MOBILE_PANES: Record<Exclude<ViewMenuPane, 'dashboard'>, { pane: MobileVie
   'content-pane': { pane: 'content', hideTo: 'thread' },
 };
 
-interface PaneVisibility {
-  shown: boolean;
+interface PaneState {
+  action: ViewMenuAction;
   enabled: boolean;
 }
 
-function mobileVisibility(pane: ViewMenuPane): PaneVisibility {
+function focusableAction(shown: boolean, focused: boolean): ViewMenuAction {
+  if (!shown) return 'show';
+  return focused ? 'hide' : 'focus';
+}
+
+function mobileState(pane: ViewMenuPane): PaneState {
   const view = mobileView.value;
   const shown = pane === 'dashboard'
     ? dashboardPanelOpen.value && view === 'thread'
     : view === MOBILE_PANES[pane].pane;
-  return { shown, enabled: true };
+  return { action: shown ? 'hide' : 'show', enabled: true };
 }
 
-function splitVisibility(pane: ViewMenuPane): PaneVisibility {
+function splitState(pane: ViewMenuPane): PaneState {
+  const focused = focusedPane.value;
   switch (pane) {
     case 'thread-drawer': {
       const shown = drawnDrawerShown.value;
-      return { shown, enabled: shown || threadListCanShow() };
+      return { action: focusableAction(shown, focused === 'drawer'), enabled: shown || threadListCanShow() };
     }
     case 'thread-pane':
-      return { shown: drawnSplitRatio.value > 0, enabled: true };
+      return { action: focusableAction(drawnSplitRatio.value > 0, focused === 'thread'), enabled: true };
     case 'content-pane':
-      return { shown: drawnSplitRatio.value < 1, enabled: true };
+      return { action: focusableAction(drawnSplitRatio.value < 1, focused === 'content'), enabled: true };
     case 'dashboard': {
       const shown = drawnRailShown.value;
-      return { shown, enabled: shown || (homeThreadId.value !== null && dashboardRailCanShow()) };
+      return { action: shown ? 'hide' : 'show', enabled: shown || (homeThreadId.value !== null && dashboardRailCanShow()) };
     }
   }
 }
 
 export function viewMenuItems(): ViewMenuItemState[] {
-  const visibility = viewportIsMobile.value ? mobileVisibility : splitVisibility;
+  const stateOf = viewportIsMobile.value ? mobileState : splitState;
   return VIEW_MENU_PANES.map((pane) => {
     const shortcut = PANE_SHORTCUTS[pane];
+    const state = stateOf(pane);
     return {
       pane,
-      ...visibility(pane),
+      shown: state.action !== 'show',
+      ...state,
       accelerator: shortcut ? formatMenuAccelerator(bindingFor(shortcut)) : null,
     };
   });
 }
 
 function clickOnPhone(pane: ViewMenuPane): void {
-  const shown = mobileVisibility(pane).shown;
+  const shown = mobileState(pane).action === 'hide';
   if (pane === 'dashboard') {
     if (!shown && mobileView.value !== 'thread') navigateToPane('thread');
     setDashboardPanelOpen(!shown);
@@ -91,9 +99,9 @@ export function handleViewMenuClick(pane: ViewMenuPane): void {
     return;
   }
   switch (pane) {
-    case 'thread-drawer': toggleThreads(); break;
-    case 'thread-pane': showOrHideThreadPane(); break;
-    case 'content-pane': showOrHideContentPane(); break;
+    case 'thread-drawer': focusOrToggleThreadDrawer(); break;
+    case 'thread-pane': toggleThreadPane(); break;
+    case 'content-pane': toggleContentPane(); break;
     case 'dashboard': toggleDashboardRail(); break;
   }
 }

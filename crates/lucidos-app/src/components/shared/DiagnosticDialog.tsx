@@ -3,6 +3,7 @@ import { ApiError } from '../../api/client/_core';
 import { diagnosticOptions, downloadDiagnostics, sendDiagnostics, type DiagnosticSent } from '../../api/client/diagnostics';
 import { useHidePanelWebviewWhile } from '../../hooks/useHidePanelWebviewWhile';
 import { useLoadableFetch } from '../../hooks/useLoadableFetch';
+import { ApprovalAttestationError } from '../../store/approvalPrompt';
 import { diagnosticDialog } from '../../store/diagnostics';
 import { copyToClipboard } from '../../utils/clipboard';
 import { errorDetail } from '../../utils/errorDetail';
@@ -37,6 +38,7 @@ function ActiveDiagnosticDialog({ request }: { request: NonNullable<typeof diagn
   const inFlight = useRef(false);
   const options = loadable.status === 'loaded' ? loadable.data : null;
   const selected = options?.destinations.find(option => JSON.stringify(option.destination) === selectedKey)
+    ?? options?.destinations.find(option => option.unavailable === null)
     ?? options?.destinations[0];
   const overLimit = options !== null && Array.from(note).length > options.note_max_chars;
   const canSubmit = !!selected && !selected.unavailable && !overLimit && !working;
@@ -55,15 +57,16 @@ function ActiveDiagnosticDialog({ request }: { request: NonNullable<typeof diagn
     const draft = { destination: selected.destination, context: request.context, note: note || null };
     try {
       if (kind === 'send') {
-        setResult({ kind: 'sent', report: await sendDiagnostics(draft) });
+        setResult({ kind: 'sent', report: await sendDiagnostics(draft, options?.source_pairing_id) });
       } else {
-        const blob = await downloadDiagnostics(draft);
+        const blob = await downloadDiagnostics(draft, options?.source_pairing_id);
         downloadBlob(blob, selected.destination.kind === 'maintainer' ? 'diagnostics.age' : 'diagnostics.json.zst');
         setResult({ kind: 'saved' });
       }
     } catch (err) {
-      const definite = err instanceof ApiError
-        && (err.httpCode < 500 || (typeof err.body === 'object' && err.body !== null && (err.body as { changed?: unknown }).changed === false));
+      const definite = err instanceof ApprovalAttestationError
+        || (err instanceof ApiError
+          && (err.httpCode < 500 || (typeof err.body === 'object' && err.body !== null && (err.body as { changed?: unknown }).changed === false)));
       if (kind === 'send' && !definite) {
         setUncertain(true);
         setFailure('Lucidos did not receive an answer. Check the recipient before sending again.');

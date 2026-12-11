@@ -8,7 +8,6 @@ import { waitForEventStream } from './helpers';
 
 const REPORTS = '/~/api/v1/diagnostic-bundles';
 const AUTH = '/~/api/v1/auth';
-const HOLD = 'Diagnostic export is not yet available in browsers or through an agent';
 
 function seedFailedReply() {
   const id = randomUUID();
@@ -24,7 +23,7 @@ function seedFailedReply() {
   return { id, title, event };
 }
 
-test('the owner diagnostic journeys, with release export held', async ({ page, request }) => {
+test('the owner diagnostic journeys require ADR 0883 approval and load real destinations', async ({ page, request }) => {
   test.skip(process.env.LUCIDOS_E2E_GATEWAY !== 'own', 'requires the disposable e2e gateway');
   const { LUCIDOS_GATEWAY_PORT: port, LUCIDOS_WORKSPACE_ID: slug, LUCIDOS_PRIVATE_DIR: privateDir } = process.env;
   if (!port || !slug || !privateDir) throw new Error('The disposable gateway did not publish its identity');
@@ -56,10 +55,30 @@ test('the owner diagnostic journeys, with release export held', async ({ page, r
     await expect(count).toBeVisible();
     await open.click();
     const settingsDialog = page.getByRole('dialog', { name: 'Send diagnostics' });
-    await expect(settingsDialog.getByText(HOLD, { exact: false })).toBeVisible();
-    await expect(settingsDialog.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
-    await expect(settingsDialog.getByRole('button', { name: 'Save to file' })).toBeDisabled();
+    await expect(settingsDialog.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+    await expect(settingsDialog.getByRole('button', { name: 'Save to file' })).toBeEnabled();
+    await expect(settingsDialog.getByText(`Send diagnostics to ${slug}, keeping conversation text.`, { exact: false })).toBeVisible();
     await settingsDialog.getByRole('button', { name: 'Cancel' }).click();
+
+    // INVARIANT: A pre-upgrade same-origin document with only the paired cookie and
+    // a valid Referer cannot invoke diagnostic send or download without an ADR 0883 signature.
+    for (const action of ['send', 'download'] as const) {
+      const unsigned = await page.evaluate(async ({ url, source }) => {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            source,
+            destination: { kind: 'workspace', workspace: source },
+            context: null,
+            note: null,
+          }),
+        });
+        return { status: res.status, body: await res.json().catch(() => null) };
+      }, { url: `${REPORTS}/${action}`, source: slug });
+      expect(unsigned.status).toBe(403);
+      expect(unsigned.body).toMatchObject({ reason: 'approval_attestation_required', changed: false });
+    }
 
     const splash = await page.context().newPage();
     try {
@@ -72,9 +91,9 @@ test('the owner diagnostic journeys, with release export held', async ({ page, r
       await splash.goto(splashUrl);
       await splash.getByRole('link', { name: 'Send diagnostics' }).click();
       const dialog = splash.getByRole('dialog');
-      await expect(dialog.getByText(HOLD, { exact: false })).toBeVisible();
-      await expect(dialog.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
-      await expect(dialog.getByRole('button', { name: 'Save to file' })).toBeDisabled();
+      await expect(dialog.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+      await expect(dialog.getByRole('button', { name: 'Save to file' })).toBeEnabled();
+      await expect(dialog.getByText(`Send diagnostics to ${slug}, keeping conversation text.`, { exact: false })).toBeVisible();
     } finally {
       await splash.close();
     }

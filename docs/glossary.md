@@ -2051,7 +2051,7 @@ Host half: `store/actions/app-appearance.ts`. App half: `adoptHostAppearance` in
 
 What an *app UI* can do over `/api/v1`. ADR 0144 describes the original same-origin decision. ADR 0227 isolated app frames, and ADR 0882 uses those same frames for app popouts. An opaque app frame reaches neither the top document nor the shell's storage nor another app. Its engine calls go through the *app bridge* under *route reach*. Raw app documents carry opaque response CSP instead of sharing the shell origin.
 
-A referrer is not an app principal. An app document that was already running on the shell origin when the software upgraded is not changed by the new response policy. Do not use an opaque origin check to claim that such old documents have lost authority. See the diagnostic export hold in `docs/temporary-measures.md`.
+A referrer is not an app principal. An app document that was already running on the shell origin when the software upgraded is not changed by the new response policy. Do not use an opaque origin check to claim that such old documents have lost authority. Sensitive shell actions therefore require ADR 0883 approval attestation.
 
 ### App principal
 

@@ -204,6 +204,12 @@ export default defineConfig({
           if (id.endsWith('/src/components/picker/WorkspacePicker.tsx')
             || id.endsWith('/src/components/shared/WorkspaceClientMismatchDialog.ts')
             || id.endsWith('/src/utils/remoteWorkspaceOpen.ts')) return 'workspace-picker';
+          if (id.endsWith('/src/store/approvalKey.ts')
+            || id.endsWith('/src/utils/p256Fallback.ts')
+            || id.endsWith('/src/utils/hmacSha256.ts')
+            || id.endsWith('/src/components/shared/ApprovalOobModal.tsx')
+            || id.endsWith('/src/components/shared/DiagnosticDialog.tsx')
+            || id.endsWith('/src/api/client/diagnostics.ts')) return 'owner-approval';
           if (/\/src\/(?:components\/terminal\/|terminal\/)/.test(id)) return 'terminal';
           if (id.endsWith('/src/utils/highlightLibrary.ts')) return 'highlight';
           if (id.endsWith('/src/utils/markdownLibraries.ts')) return 'marked';

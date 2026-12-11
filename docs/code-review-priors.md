@@ -5269,3 +5269,12 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   manifest, and `release_artifacts` fails on missing checksums anyway.
   Re-flag only if a valid release with intact checksums fails `check`.
   (`engine/managed_binary/github_checksums.rs`, `lucidos-agent-verdicts.rs`.)
+
+- **Splash handover re-probes compatible peers that omit `CLAIM_BOUND_CONTRACT`.**
+  On reload after `remote_opening_page`, `open_document` serves a prepared shell
+  only when `verdict.binding.is_some()` and `validate_cached_open` confirms the
+  binding with the peer. Unbound legacy peers cannot verify whether their
+  contract changed during the handover window, so `open_document` intentionally
+  evicts and re-probes without racing another splash. Re-flag only if a bound
+  peer repeats its probe or an unbound peer skips validation.
+  (`crates/lucidos-gateway/src/relay.rs`, `open_document`.)

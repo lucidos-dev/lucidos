@@ -1,5 +1,6 @@
 import { signal } from '@preact/signals';
-import { diagnosticFaultCount, type DiagnosticContext } from '../api/client/diagnostics';
+import { API, json } from '../api/client/_core';
+import type { DiagnosticContext } from '../api/client/diagnostics';
 import { threadDisplayTitle } from '../utils/threadTitle';
 import { threadMap } from './store';
 import { gapRefreshedVersion } from './eventGap';
@@ -13,7 +14,7 @@ export async function loadDiagnosticFaults(): Promise<void> {
   const ticket = ++countRequest;
   setLoadingIfFresh(diagnosticFaults);
   try {
-    const { count } = await diagnosticFaultCount();
+    const { count } = await json<{ count: number }>(`${API}/diagnostic-bundles/fault-count`);
     if (ticket === countRequest) diagnosticFaults.value = { status: 'loaded', data: count };
   } catch (err) {
     if (ticket === countRequest) diagnosticFaults.value = toFailed(err);

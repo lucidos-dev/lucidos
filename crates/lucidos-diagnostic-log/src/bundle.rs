@@ -11,11 +11,6 @@ pub const MAINTAINER_UNAVAILABLE: &str =
 pub const MAINTAINER_KEYS: &[&str] = &[];
 pub const DIAGNOSTIC_DROP_URL: &str = "https://lucidos.dev/api/diagnostic-drop";
 
-// INVARIANT: Lift the diagnostic export rollout hold only after verifying the upgrade boundary.
-// See docs/temporary-measures.md, Diagnostic export rollout hold.
-pub const BROWSER_AND_AGENT_EXPORT_HOLD: Option<&str> =
-    Some("Diagnostic export is not yet available in browsers or through an agent");
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportContext {

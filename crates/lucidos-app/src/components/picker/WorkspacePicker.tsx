@@ -1,12 +1,13 @@
 
 import type { ComponentChildren } from 'preact';
-import { useSignal } from '@preact/signals';
+import { useComputed, useSignal } from '@preact/signals';
 import { TrashSection, useTrashInventory } from './TrashSection';
 import { deleteWorkspaces } from './workspaceDeletion';
 import { ConfirmDialog } from '../shared/ConfirmDialog';
 import { showWorkspaceClientMismatch } from '../shared/WorkspaceClientMismatchDialog';
-import { mismatchFromPickerQuery } from '../../utils/workspaceClientMismatch';
-import { openRemoteInPlace, warmRemoteWorkspaces } from '../../utils/remoteWorkspaceOpen';
+import { mismatchFromPickerQuery, type WorkspaceClientMismatch } from '../../utils/workspaceClientMismatch';
+import { abortWarmRemoteWorkspaces, openRemoteInPlace, warmRemoteWorkspaces } from '../../utils/remoteWorkspaceOpen';
+import { useWorkspaceOpening, type WorkspaceOpening } from '../../hooks/useWorkspaceOpening';
 import { Disclosure } from '../shared/Disclosure';
 import { Toast } from '../shared/Toast';
 import { OverlayLayer } from '../layout/OverlayLayer';
@@ -112,6 +113,7 @@ import {
 } from '../settings/remoteGatewayForm';
 import { GlyphBadge } from '../shared/GlyphBadge';
 import { RemoteWorkspaceRowBody, UnreachableGatewayNotes } from './RemoteWorkspaceRow';
+import { WorkspacePickerOpeningLabel, WorkspacePickerOpeningSpinner } from './WorkspacePickerOpening';
 import {
   mergeRemoteListings,
   recallRemoteListings,
@@ -306,8 +308,9 @@ export function WorkspacePicker() {
   const drawnEntries = useRef<PickerEntry[]>([]);
   const remoteAsk = useRef<((fresh?: boolean) => Promise<void>) | null>(null);
   const ticksSinceRemoteAsk = useRef(0);
-  const busy = useSignal(false);
-  const openingRemote = useSignal<{ id: object; route: string; shown: boolean } | null>(null);
+  const working = useSignal(false);
+  const opening = useWorkspaceOpening();
+  const busy = useComputed(() => working.value || opening.state.value !== null);
   const warmedRemotes = useRef(false);
   const skeletonRowsRef = useRef<number | undefined>(undefined);
   const footerMode = useSignal<FooterMode>('none');
@@ -425,11 +428,13 @@ export function WorkspacePicker() {
   }
 
   async function pollRefresh(): Promise<void> {
+    if (opening.blocked()) return;
     try {
       await fetchWorkspaces();
     } catch (e) {
       console.warn('[picker] background refresh failed; keeping last-good list', e);
     }
+    if (opening.blocked()) return;
     if (++ticksSinceRemoteAsk.current >= REMOTE_POLL_EVERY_TICKS) {
       trashRevision.value++;
       try {
@@ -437,8 +442,10 @@ export function WorkspacePicker() {
       } catch (e) {
         console.warn('[picker] remote workspace poll failed; keeping last-good rows', e);
       }
+      if (opening.blocked()) return;
       if (scope.value !== null) await checkRemoteControl(scope.value);
     }
+    if (opening.blocked()) return;
     if (scope.value === null || remoteBlocker.value === null) {
       try {
         await fetchRestoreStatus();
@@ -446,6 +453,7 @@ export function WorkspacePicker() {
         console.warn('[picker] restore-status poll failed; keeping last-good', e);
       }
     }
+    if (opening.blocked()) return;
     try {
       await fetchGatewayStatus();
     } catch (e) {
@@ -547,10 +555,7 @@ export function WorkspacePicker() {
     const timer = setInterval(() => {
       void pollRefresh();
     }, 2000);
-    return () => {
-      clearInterval(timer);
-      openingRemote.value = null;
-    };
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -626,14 +631,14 @@ export function WorkspacePicker() {
   }
 
   async function withBusy(fn: () => Promise<void>) {
-    busy.value = true;
+    working.value = true;
     error.value = null;
     try {
       await fn();
     } catch (e) {
       error.value = errorDetail(e);
     } finally {
-      busy.value = false;
+      working.value = false;
     }
   }
 
@@ -790,15 +795,43 @@ export function WorkspacePicker() {
     });
   }
 
+  function navigateInPlace(
+    route: string,
+    navigate: (attempt: WorkspaceOpening) => Promise<WorkspaceClientMismatch | null | void>,
+    explain = errorDetail,
+  ) {
+    const attempt = opening.begin(route);
+    if (!attempt) return;
+    menuOpenId.value = null;
+    error.value = null;
+    void navigate(attempt).then((mismatch) => {
+      if (attempt.signal.aborted) return;
+      if (!mismatch) {
+        attempt.releaseAfterNavigation();
+        return;
+      }
+      opening.clear();
+      void showWorkspaceClientMismatch(mismatch).catch((e: unknown) => {
+        error.value = errorDetail(e);
+      });
+    }).catch((e: unknown) => {
+      if (attempt.signal.aborted) return;
+      opening.clear();
+      error.value = explain(e);
+    });
+  }
+
   function openOrRetry(w: WorkspaceStatus, state: WorkspaceState, mode: WorkspaceOpenMode | null) {
-    if (mode === null || w.health === 'restoring') return;
+    if (mode === null || w.health === 'restoring' || busy.value || opening.blocked()) return;
     if (state === 'unhealthy') {
       void withBusy(() => restartWorkspace(w.id).then(refresh));
-      return;
+    } else {
+      const navigate = () => {
+        return openWorkspaceIn(mode, w.id);
+      };
+      if (mode === 'in-place') navigateInPlace(w.id, navigate);
+      else void withBusy(navigate);
     }
-    void withBusy(async () => {
-      await openWorkspaceIn(mode, w.id);
-    });
   }
 
   function openRowMenu(e: MouseEvent, id: string) {
@@ -823,7 +856,7 @@ export function WorkspacePicker() {
   const v = workspaces.value;
   const remoteViews = remoteWorkspaces.value.status === 'loaded' ? remoteWorkspaces.value.data : NO_REMOTE_VIEWS;
   useEffect(() => {
-    if (autoOpening.value || warmedRemotes.current || remoteWorkspaces.value.status !== 'loaded') return;
+    if (autoOpening.value || warmedRemotes.current || opening.blocked() || remoteWorkspaces.value.status !== 'loaded') return;
     warmedRemotes.current = true;
     warmRemoteWorkspaces(remoteViews);
   }, [autoOpening.value, remoteViews]);
@@ -1039,42 +1072,33 @@ export function WorkspacePicker() {
     const scoped = scopedGateway === view.gateway;
     const startsFirst = scoped && targetBlocker === null && !remoteWorkspaceOpenable(view, w) && w.health !== 'restoring';
     const openRemote = (mode: WorkspaceOpenMode) => {
-      if (busy.value || openingRemote.value !== null) return;
-      if (mode === 'separate' || startsFirst || workspaceState(w) === 'booting') {
+      if (busy.value || opening.blocked()) return;
+      if (mode === 'separate') {
         void withRemote(view.gateway, async () => {
           if (startsFirst) await startRemoteWorkspace(view.gateway, w.id);
           await openWorkspaceIn(mode, key);
         });
-        return;
+      } else if (startsFirst || workspaceState(w) === 'booting') {
+        navigateInPlace(key, async (attempt) => {
+          if (startsFirst) {
+            abortWarmRemoteWorkspaces();
+            await startRemoteWorkspace(view.gateway, w.id);
+          }
+          if (!attempt.signal.aborted) await openWorkspaceIn(mode, key);
+        }, (e) => remoteControlReason(e, view.gateway));
+      } else {
+        navigateInPlace(key, (attempt) => {
+          return openRemoteInPlace(key, attempt);
+        }, (e) => `Could not open ${w.name} on ${view.gateway}: ${errorDetail(e)}`);
       }
-      const id = {};
-      openingRemote.value = { id, route: key, shown: false };
-      menuOpenId.value = null;
-      const active = () => openingRemote.value?.id === id;
-      const reveal = () => {
-        if (active()) openingRemote.value = { id, route: key, shown: true };
-      };
-      void withBusy(async () => {
-        try {
-          const mismatch = await openRemoteInPlace(key, active, reveal);
-          if (!mismatch || !active()) return;
-          openingRemote.value = null;
-          void showWorkspaceClientMismatch(mismatch).catch((e: unknown) => {
-            error.value = errorDetail(e);
-          });
-        } catch (e) {
-          openingRemote.value = null;
-          throw new Error(`Could not open ${w.name} on ${view.gateway}: ${errorDetail(e)}`);
-        }
-      });
     };
     return rowShell(entry, index, true, (
       <RemoteWorkspaceRowBody
         view={view}
         workspace={w}
         startsFirst={startsFirst}
-        opening={openingRemote.value?.route === key}
-        showOpening={openingRemote.value?.route === key && openingRemote.value.shown}
+        opening={opening.state.value?.route === key}
+        showOpening={opening.state.value?.route === key && opening.state.value.shown}
         onOpen={(_route, mode) => openRemote(mode)}
         onContextMenu={(e) => openRowMenu(e, key)}
         actions={(
@@ -1289,6 +1313,8 @@ export function WorkspacePicker() {
                 .filter(Boolean)
                 .join(' · ');
               const alternateMode = alternateOpenMode(state, WORKSPACE_ID, w.id);
+              const isOpening = opening.state.value?.route === w.id;
+              const showOpening = isOpening && opening.state.value?.shown;
               return rowShell(entry, index, renamingId.value !== w.id, renamingId.value === w.id ? (
                     <div class="ws-picker-rename">
                       <div class="ws-picker-inline">
@@ -1316,6 +1342,8 @@ export function WorkspacePicker() {
                       role="button"
                       tabIndex={0}
                       aria-label={rowLabel}
+                      aria-busy={isOpening || undefined}
+                      aria-disabled={isOpening || undefined}
                       onClick={(e) => openOrRetry(w, state, openModeForClick(e))}
                       onAuxClick={middleClickActivates(state)
                         ? middleClickHandler((e) => openOrRetry(w, state, openModeForClick(e)))
@@ -1339,7 +1367,7 @@ export function WorkspacePicker() {
                         <div class="ws-picker-id">
                           <span class="ws-picker-name">{w.name}</span>
                           {w.health === 'restoring' && <span class="ws-picker-address">{workspaceStateLabel(w)}</span>}
-                          {showsAddress(w, v.data) && (
+                          {showOpening ? <WorkspacePickerOpeningLabel /> : showsAddress(w, v.data) && (
                             <span
                               class="ws-picker-address"
                               data-tooltip={`Served at ${workspaceAddress(w.id)}`}
@@ -1369,7 +1397,7 @@ export function WorkspacePicker() {
                           onClick={(e) => e.stopPropagation()}
                           onAuxClick={(e) => e.stopPropagation()}
                         >
-                          {running ? (
+                          {showOpening ? <WorkspacePickerOpeningSpinner /> : running ? (
                             stopControl(w.id, w.name, busy.value || w.health === 'restoring', () => {
                               void withBusy(() => stopWorkspace(w.id).then(refresh));
                             })
@@ -1385,7 +1413,7 @@ export function WorkspacePicker() {
                               }}
                             >{state === 'unhealthy' ? <RetryIcon /> : <PlayIcon />}</button>
                           )}
-                          {rowMenu(w.id, `More actions for ${w.name}`, busy.value || w.health === 'restoring', (
+                          {!showOpening && rowMenu(w.id, `More actions for ${w.name}`, busy.value || w.health === 'restoring', (
                             <>
                               {alternateMode !== null && (
                                 <button
@@ -1395,9 +1423,7 @@ export function WorkspacePicker() {
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     menuOpenId.value = null;
-                                    void withBusy(async () => {
-                                      await openWorkspaceIn(alternateMode, w.id);
-                                    });
+                                    openOrRetry(w, state, alternateMode);
                                   }}
                                 >
                                   {alternateMode === 'separate' ? <PopOutIcon /> : <PopInIcon />}

@@ -8,7 +8,7 @@ use crate::engine::permission::{menu::ALLOW_ONCE_LABEL, resolve_answer, PickedBy
 use crate::test_support::setup_test_db;
 
 #[tokio::test]
-async fn diagnostic_send_refuses_to_prepare_a_card_during_the_rollout_hold() {
+async fn diagnostic_send_requires_a_gateway_managed_engine_without_rollout_hold() {
     use crate::api::permission_requests::tests::permission_test_state;
     use crate::test_support::{boot_mock_engine, teardown_test_db};
     use axum::{body::Body, http::Request};
@@ -31,7 +31,10 @@ async fn diagnostic_send_refuses_to_prepare_a_card_during_the_rollout_hold() {
         .await
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(value["error"], BROWSER_AND_AGENT_EXPORT_HOLD.unwrap());
+    assert_eq!(
+        value["error"],
+        "Diagnostic sends require a gateway-managed engine"
+    );
 
     drop(engine);
     pool.close().await;

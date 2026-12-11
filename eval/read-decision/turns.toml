@@ -6,6 +6,8 @@
 # inside it, the reply, and what the thread still waits on.
 #
 # - source: user, child-report, trigger or agent.
+# - successor_session: true when a successor session carries on the work.
+#   Defaults to false.
 # - report_wakes_parent: true when the turn's report wakes the parent agent,
 #   which then acts on it (ADR 0446). Defaults to false.
 # - read: true when the user should read the reply, false when not.
@@ -921,3 +923,72 @@ I've started a coding agent to update the report for #42, "Add a nightly export 
 - In the [Report](app:report) app, the #42 row keeps spinning until the session publishes the new report.
 """
 read = false
+
+# --- Direct questions, definitive outcomes, and successor handoffs -----------
+
+[[turn]]
+kind = "answer"
+source = "user"
+message = "How many grams are in a kilogram?"
+reply = "1,000 grams."
+read = true
+
+[[turn]]
+kind = "answer"
+source = "user"
+message = "Does SQLite enable foreign-key enforcement by default?"
+reply = "Not in a standard build. Set `PRAGMA foreign_keys = ON` on each connection."
+read = true
+
+[[turn]]
+kind = "answer"
+source = "user"
+message = "Which of the two headings sounds less formal?"
+reply = "‘What changed’ sounds less formal than ‘Summary of amendments’."
+read = true
+
+[[turn]]
+kind = "answer"
+source = "user"
+message = "Which day did I say I was free for lunch?"
+reply = "Thursday. You said Wednesday was booked."
+read = true
+
+[[turn]]
+kind = "answer-in-flight"
+source = "user"
+sub_threads = 1
+message = "While the report runs, what time zone does it use?"
+reply = "UTC. The report is still running."
+read = true
+
+[[turn]]
+kind = "answer-in-flight"
+source = "user"
+event_waits = 1
+message = "While we wait for the next sync, will moving a folder change its link?"
+reply = "No. The link uses the folder ID, not its path."
+read = true
+
+[[turn]]
+kind = "definitive-outcome"
+source = "user"
+message = "Check whether last week's archive is enough to restore the project."
+reply = "No. I restored the files in a scratch directory, but the archive doesn't contain the database. It isn't enough to recover the project."
+read = true
+
+[[turn]]
+kind = "successor-handoff"
+source = "agent"
+successor_session = true
+message = "Continue implementing the migration plan."
+reply = "The migration fixture is committed. The next session will run the validation step."
+read = false
+
+[[turn]]
+kind = "successor-handoff-failure"
+source = "agent"
+successor_session = true
+message = "Continue validating the export migration."
+reply = "The restore lost labels on every archived item. The successor can investigate, but don't use this export as a backup until the labels restore correctly."
+read = true

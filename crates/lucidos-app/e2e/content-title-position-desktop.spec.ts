@@ -86,6 +86,10 @@ async function measure(page: Page): Promise<HeaderMetrics | null> {
 }
 
 async function settled(page: Page): Promise<HeaderMetrics> {
+  await expect.poll(
+    () => page.evaluate(() => document.documentElement.hasAttribute('data-dashboard-rail-toggle')),
+    { timeout: 15_000, message: 'the home thread never reached the header, so its reserve is not drawn yet' },
+  ).toBe(true);
   let last: HeaderMetrics | null = null;
   await expect.poll(async () => {
     const now = await measure(page);
@@ -258,6 +262,19 @@ test.describe('the desktop content title holds its position across views', () =>
         expect.soft(Math.abs(metrics.offset), `${destination} pane centering`).toBeLessThan(1.5);
       }
     }
+  });
+
+  test('a header measured after a slow thread list already holds the home thread reserve', async ({ page }) => {
+    await page.route((url) => url.pathname.endsWith('/api/v1/threads'), async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await route.fallback();
+    });
+    await page.addInitScript((id) => localStorage.setItem('app-window-open', id), APP_ID);
+    await gotoWithRetry(page, '/');
+    await expect(page.locator('iframe[data-role="app-ui-frame"]:visible')).toBeVisible({ timeout: 15_000 });
+    await settled(page);
+    const reserveDrawn = await page.evaluate(() => document.documentElement.hasAttribute('data-dashboard-rail-toggle'));
+    expect(reserveDrawn, 'the header counted as settled before the home thread reserve was drawn').toBe(true);
   });
 
   test('the chevrons land on the same x for a short and a long title', async ({ page }) => {

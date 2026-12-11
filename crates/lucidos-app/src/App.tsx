@@ -51,8 +51,7 @@ import { viewportIsMobile } from './utils/viewport';
 import { CameraCaptureSlot } from './components/chat/PromptInput';
 import { DashboardRail } from './components/dashboard/DashboardRail';
 import { widgetFitRequests } from './store/widgetFit';
-import { approvalPrompt } from './store/approvalKey';
-import { ApprovalOobModal } from './components/shared/ApprovalOobModal';
+import { approvalPrompt } from './store/approvalPrompt';
 
 export { startShell } from './shellStartup';
 export { StandaloneAppHost } from './components/apps/StandaloneAppHost';
@@ -71,6 +70,7 @@ const FilePreviewModal = lazyComponent(() => import('./components/files/FilePrev
 const ReleaseNoticeModal = lazyComponent(() => import('./components/shared/ReleaseNoticeModal').then(m => m.ReleaseNoticeModal));
 const MemoryChoice = lazyComponent(() => import('./components/settings/MemoryChoice').then(m => m.MemoryChoice));
 const DiagnosticDialog = lazyComponent(() => import('./components/shared/DiagnosticDialog').then(m => m.DiagnosticDialog));
+const ApprovalOobModal = lazyComponent(() => import('./components/shared/ApprovalOobModal').then(m => m.ApprovalOobModal));
 const WidgetFitCheck = lazyComponent(() => import('./components/widgets/WidgetFitCheck').then(m => m.WidgetFitCheck));
 const ConfirmAndPromptDialogs = lazyComponent(() => import('./components/shared/ConfirmAndPromptDialogs').then(m => m.ConfirmAndPromptDialogs));
 prefetchWhenIdle(ConfirmAndPromptDialogs);

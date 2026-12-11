@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const routeState = vi.hoisted(() => ({ workspaceId: 'notes' as string | null }));
+const approvalSpy = vi.hoisted(() => ({
+  calls: [] as Array<{
+    cardKind: string;
+    threadId: string;
+    cardOrRequestId: string;
+    decision: string;
+  }>,
+}));
 
 vi.mock('../../utils/basePath', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../utils/basePath')>()),
@@ -9,6 +17,33 @@ vi.mock('../../utils/basePath', async (importOriginal) => ({
   },
 }));
 
+vi.mock('../../store/approvalKey', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../store/approvalKey')>();
+  return {
+    ...actual,
+    fetchWithOwnerApproval: vi.fn(
+      (
+        binding: {
+          cardKind: string;
+          threadId: string;
+          cardOrRequestId: string;
+          decision: string;
+        },
+        doFetch: (headers: Record<string, string>) => Promise<Response>,
+      ) => {
+        approvalSpy.calls.push(binding);
+        return doFetch({
+          'x-lucidos-approval-key-id': 'ak_test',
+          'x-lucidos-approval-nonce': 'nonce-1',
+          'x-lucidos-approval-timestamp': '1700000000',
+          'x-lucidos-approval-signature': 'sig-1',
+        });
+      },
+    ),
+  };
+});
+
+import { sha256Bytes } from '../../utils/hmacSha256';
 import {
   diagnosticOptions,
   downloadDiagnostics,
@@ -55,6 +90,7 @@ function mockFetch(impl: () => Promise<Response>): ReturnType<typeof vi.fn> {
 afterEach(() => {
   globalThis.fetch = originalFetch;
   routeState.workspaceId = 'notes';
+  approvalSpy.calls = [];
   vi.restoreAllMocks();
 });
 
@@ -92,11 +128,15 @@ describe('diagnostics client', () => {
     });
   });
 
-  it('routes remote workspace options, send, and download over the admin hop with the parsed slug', async () => {
+  it('routes remote workspace options, send, and download over the admin hop with the parsed slug and pairing id', async () => {
     routeState.workspaceId = 'review@cloud';
     const fetchMock = mockFetch(() => Promise.resolve(Response.json(sampleOptions)));
     fetchMock
-      .mockResolvedValueOnce(Response.json(sampleOptions))
+      .mockResolvedValueOnce(
+        Response.json(sampleOptions, {
+          headers: { 'x-lucidos-remote-pairing-id': 'pairing-cloud-1' },
+        }),
+      )
       .mockResolvedValueOnce(Response.json(sampleSent))
       .mockResolvedValueOnce(
         new Response(new Uint8Array([4, 5, 6, 7]), {
@@ -105,9 +145,10 @@ describe('diagnostics client', () => {
         }),
       );
 
-    expect(await diagnosticOptions(false)).toEqual(sampleOptions);
-    expect(await sendDiagnostics(sampleDraft)).toEqual(sampleSent);
-    const blob = await downloadDiagnostics(sampleDraft);
+    const opts = await diagnosticOptions(false);
+    expect(opts).toEqual({ ...sampleOptions, source_pairing_id: 'pairing-cloud-1' });
+    expect(await sendDiagnostics(sampleDraft, opts.source_pairing_id)).toEqual(sampleSent);
+    const blob = await downloadDiagnostics(sampleDraft, opts.source_pairing_id);
     expect(blob.size).toBe(4);
 
     expect(fetchMock.mock.calls[0][0]).toBe(
@@ -127,6 +168,23 @@ describe('diagnostics client', () => {
       ...sampleDraft,
       source: 'review',
     });
+    expect(approvalSpy.calls.map((c) => c.threadId)).toEqual([
+      'review@pairing-cloud-1',
+      'review@pairing-cloud-1',
+    ]);
+  });
+
+  it('refuses remote diagnostic submit without a resolved source pairing id', async () => {
+    routeState.workspaceId = 'review@cloud';
+    const fetchMock = mockFetch(() => Promise.resolve(Response.json(sampleSent)));
+
+    await expect(sendDiagnostics(sampleDraft)).rejects.toThrow(
+      'The remote gateway pairing identity is unavailable. Reopen diagnostics and try again.',
+    );
+    await expect(downloadDiagnostics(sampleDraft)).rejects.toThrow(
+      'The remote gateway pairing identity is unavailable. Reopen diagnostics and try again.',
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('rejects outside a workspace without issuing a request', async () => {
@@ -165,7 +223,13 @@ describe('diagnostics client', () => {
       return calls[calls.length - 1][0];
     };
 
-    mockFetch(() => Promise.resolve(Response.json(sampleOptions)));
+    mockFetch(() =>
+      Promise.resolve(
+        Response.json(sampleOptions, {
+          headers: { 'x-lucidos-remote-pairing-id': 'pairing-cloud-1' },
+        }),
+      ),
+    );
     routeState.workspaceId = 'notes';
     await diagnosticOptions(false);
     const localOptionsMs = nextTimeoutMs();
@@ -180,7 +244,7 @@ describe('diagnostics client', () => {
     const localSubmitMs = nextTimeoutMs();
 
     routeState.workspaceId = 'review@cloud';
-    await sendDiagnostics(sampleDraft);
+    await sendDiagnostics(sampleDraft, 'pairing-cloud-1');
     const remoteSubmitMs = nextTimeoutMs();
 
     mockFetch(() =>
@@ -191,7 +255,7 @@ describe('diagnostics client', () => {
         }),
       ),
     );
-    await downloadDiagnostics(sampleDraft);
+    await downloadDiagnostics(sampleDraft, 'pairing-cloud-1');
     const remoteDownloadMs = nextTimeoutMs();
 
     expect(localOptionsMs).toBeGreaterThan(0);
@@ -199,5 +263,55 @@ describe('diagnostics client', () => {
     expect(localSubmitMs).toBeGreaterThan(localOptionsMs);
     expect(remoteSubmitMs).toBeGreaterThan(localSubmitMs);
     expect(remoteDownloadMs).toBe(remoteSubmitMs);
+  });
+
+  it('binds send and download approvals to the exact body digest while leaving options unsigned', async () => {
+    routeState.workspaceId = 'notes';
+    const fetchMock = mockFetch(() => Promise.resolve(Response.json(sampleOptions)));
+    fetchMock
+      .mockResolvedValueOnce(Response.json(sampleOptions))
+      .mockResolvedValueOnce(Response.json(sampleSent))
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([1, 2]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        }),
+      );
+
+    await diagnosticOptions(true);
+    expect(approvalSpy.calls).toHaveLength(0);
+    expect(fetchMock.mock.calls[0][1]?.headers).toBeUndefined();
+
+    await sendDiagnostics(sampleDraft);
+    await downloadDiagnostics(sampleDraft);
+
+    const expectedBody = JSON.stringify({ ...sampleDraft, source: 'notes' });
+    const digest = sha256Bytes(new TextEncoder().encode(expectedBody));
+    const expectedHex = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+
+    expect(approvalSpy.calls).toEqual([
+      {
+        cardKind: 'diagnostic-send',
+        threadId: 'notes',
+        cardOrRequestId: expectedHex,
+        decision: 'send',
+      },
+      {
+        cardKind: 'diagnostic-download',
+        threadId: 'notes',
+        cardOrRequestId: expectedHex,
+        decision: 'download',
+      },
+    ]);
+    expect(fetchMock.mock.calls[1][1].headers).toMatchObject({
+      'Content-Type': 'application/json',
+      'x-lucidos-approval-key-id': 'ak_test',
+      'x-lucidos-approval-signature': 'sig-1',
+    });
+    expect(fetchMock.mock.calls[2][1].headers).toMatchObject({
+      'Content-Type': 'application/json',
+      'x-lucidos-approval-key-id': 'ak_test',
+      'x-lucidos-approval-signature': 'sig-1',
+    });
   });
 });

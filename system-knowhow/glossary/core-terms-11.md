@@ -30,9 +30,9 @@ The pane showing the open *thread*'s transcript plus the prompt input, where you
 See also: *Conversation*, *thread drawer*, *content pane*.
 
 ### View menu
-The Mac app's View menu. It opens with four items, one per pane: Thread Drawer, Thread Pane, Content Pane and Dashboard. Each reads "Show …" while its pane is hidden and "Hide …" while it shows, as Finder and Safari do. A click shows or hides that pane in the focused window, and on a phone-width window it swipes there.
+The Mac app's View menu. It opens with four items, one per pane: Thread Drawer, Thread Pane, Content Pane and Dashboard. Thread Drawer, Thread Pane and Content Pane read "Show …" while hidden, "Focus …" while visible and unfocused, and "Hide …" while focused. Dashboard reads "Show Dashboard" or "Hide Dashboard". On a phone-width window, every item reads "Show …" or "Hide …" and swipes to or away from that pane.
 
-Thread Drawer, Thread Pane and Content Pane show their pane shortcuts, and a rebind under **Settings → Keyboard Shortcuts** updates the label. The shortcut itself still runs its usual focus-or-hide steps. Thread Drawer greys out while the window is too narrow for it. Dashboard greys out while there is no room for the rail, or no *Home thread* yet.
+Thread Drawer, Thread Pane and Content Pane carry their pane shortcuts, and a rebind under **Settings → Keyboard Shortcuts** updates the label. Clicking an item or pressing its shortcut runs the same focus-or-hide step. Thread Drawer greys out while the window is too narrow for it. Dashboard greys out while there is no room for the rail, or no *Home thread* yet.
 See also: *thread drawer*, *thread pane*, *content pane*, *dashboard*.
 
 ### Thread Queue

@@ -19,14 +19,21 @@ use axum::{
 };
 use lucidos_diagnostic_log::{
     bundle::{
-        Note, Recording, ReportDestination, ReportRequest, SentResult,
-        BROWSER_AND_AGENT_EXPORT_HOLD, MAINTAINER_KEYS, MAINTAINER_UNAVAILABLE, MAX_NOTE_CHARS,
-        NOTE_CONSENT,
+        Note, Recording, ReportDestination, ReportRequest, SentResult, MAINTAINER_KEYS,
+        MAINTAINER_UNAVAILABLE, MAX_NOTE_CHARS, NOTE_CONSENT,
     },
     sent::{SentReport, SentReports},
     snapshot::{SnapshotRequest, MAX_REPORT_REQUEST_BYTES},
 };
-use lucidos_gateway_stamp::{diagnostic_send, HEADER_DEVICE_SESSION, HEADER_GATEWAY_STAMP};
+use lucidos_gateway_stamp::{
+    diagnostic_send,
+    owner_approval::{
+        body_sha256_hex, OwnerApprovalBinding, OwnerApprovalCardKind, HEADER_APPROVAL_KEY_ID,
+        HEADER_APPROVAL_NONCE, HEADER_APPROVAL_SIGNATURE, HEADER_APPROVAL_TIMESTAMP,
+        REASON_APPROVAL_ATTESTATION_REQUIRED, REASON_APPROVAL_SIGNATURE_INVALID,
+    },
+    HEADER_DEVICE_SESSION, HEADER_GATEWAY_STAMP,
+};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -36,25 +43,17 @@ static OPERATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1)
 pub(crate) static ENABLED_REPORT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) fn router() -> Router<GatewayState> {
-    export_routes().route_layer(axum::middleware::from_fn(export_availability))
+    Router::new()
+        .nest("/~/api/v1/diagnostic-bundles", user_export_routes())
+        .route(diagnostic_send::AGENT_SEND_PATH, post(send_agent))
+        .layer(DefaultBodyLimit::max(MAX_REPORT_REQUEST_BYTES))
+        .layer(axum::middleware::from_fn(crate::control::control_authz))
 }
 
 /// Admin-hop routes mounted under `/~/api/gateway/v1/admin/diagnostic-bundles`.
 /// Excludes `agent-send`, which stays local-process-only on the source gateway.
 pub(crate) fn admin_hop_routes() -> Router<GatewayState> {
-    user_export_routes()
-        .layer(DefaultBodyLimit::max(MAX_REPORT_REQUEST_BYTES))
-        .route_layer(axum::middleware::from_fn(export_availability))
-}
-
-async fn export_availability(
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Result<Response, ApiError> {
-    if let Some(reason) = BROWSER_AND_AGENT_EXPORT_HOLD {
-        return Err(ApiError::with_status(StatusCode::SERVICE_UNAVAILABLE, reason).unchanged());
-    }
-    Ok(next.run(request).await)
+    user_export_routes().layer(DefaultBodyLimit::max(MAX_REPORT_REQUEST_BYTES))
 }
 
 pub(crate) fn user_export_routes() -> Router<GatewayState> {
@@ -62,14 +61,6 @@ pub(crate) fn user_export_routes() -> Router<GatewayState> {
         .route("/options", get(options))
         .route("/send", post(send))
         .route("/download", post(download))
-}
-
-fn export_routes() -> Router<GatewayState> {
-    Router::new()
-        .nest("/~/api/v1/diagnostic-bundles", user_export_routes())
-        .route(diagnostic_send::AGENT_SEND_PATH, post(send_agent))
-        .layer(DefaultBodyLimit::max(MAX_REPORT_REQUEST_BYTES))
-        .layer(axum::middleware::from_fn(crate::control::control_authz))
 }
 
 pub(crate) fn is_owner_device(
@@ -158,12 +149,14 @@ async fn options(
     Query(request): Query<OptionRequest>,
 ) -> Result<Json<ReportOptions>, ApiError> {
     let caller = owner_caller(&state, device, hop_caller, &headers)?;
-    let workspaces = state.registered_workspaces();
+    let mut workspaces = state.registered_workspaces();
     if !workspaces.iter().any(|ws| ws.id == request.source) {
         return Err(ApiError::not_found(
             "Open the source workspace directly on its gateway to send diagnostics",
         ));
     }
+    let ready = state.delivery_ready_workspaces().await;
+    workspaces.sort_by_key(|ws| !ready.contains(&ws.id));
     let option = |destination: ReportDestination, label, unavailable| DestinationOption {
         consent: destination.consent(request.contextual),
         destination,
@@ -307,14 +300,197 @@ impl Receiver {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiagnosticExportAction {
+    Send,
+    Download,
+}
+
+impl DiagnosticExportAction {
+    fn card_kind(self) -> OwnerApprovalCardKind {
+        match self {
+            Self::Send => OwnerApprovalCardKind::DiagnosticSend,
+            Self::Download => OwnerApprovalCardKind::DiagnosticDownload,
+        }
+    }
+
+    pub(crate) fn decision(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Download => "download",
+        }
+    }
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn has_approval_headers(headers: &HeaderMap) -> bool {
+    [
+        HEADER_APPROVAL_KEY_ID,
+        HEADER_APPROVAL_NONCE,
+        HEADER_APPROVAL_TIMESTAMP,
+        HEADER_APPROVAL_SIGNATURE,
+    ]
+    .iter()
+    .any(|name| header_str(headers, name).is_some())
+}
+
+fn approval_attestation_required() -> ApiError {
+    ApiError::forbidden("Approval attestation is required to export diagnostics")
+        .with_reason(REASON_APPROVAL_ATTESTATION_REQUIRED)
+        .unchanged()
+}
+
+pub(crate) fn verify_owner_export_approval(
+    state: &GatewayState,
+    device_id: &str,
+    headers: &HeaderMap,
+    action: DiagnosticExportAction,
+    source: &str,
+    body: &[u8],
+) -> Result<(String, String), ApiError> {
+    if !has_approval_headers(headers) {
+        return Err(approval_attestation_required());
+    }
+    let (Some(key_id), Some(nonce), Some(ts_str), Some(signature_b64)) = (
+        header_str(headers, HEADER_APPROVAL_KEY_ID),
+        header_str(headers, HEADER_APPROVAL_NONCE),
+        header_str(headers, HEADER_APPROVAL_TIMESTAMP),
+        header_str(headers, HEADER_APPROVAL_SIGNATURE),
+    ) else {
+        return Err(
+            ApiError::forbidden("Incomplete owner-approval signature headers")
+                .with_reason(REASON_APPROVAL_SIGNATURE_INVALID)
+                .unchanged(),
+        );
+    };
+    let timestamp = ts_str.parse::<u64>().map_err(|_| {
+        ApiError::forbidden("Invalid owner-approval timestamp header")
+            .with_reason(REASON_APPROVAL_SIGNATURE_INVALID)
+            .unchanged()
+    })?;
+    let body_digest = body_sha256_hex(body);
+    let binding = OwnerApprovalBinding {
+        card_kind: action.card_kind(),
+        thread_id: source,
+        card_or_request_id: &body_digest,
+        decision: action.decision(),
+        persist_scope: "",
+        always_deny: false,
+    };
+    let now = chrono::Utc::now().timestamp();
+    state
+        .approval_keys()
+        .verify_approval_signature(&crate::approval_keys::VerifyApprovalInput {
+            device_id,
+            key_id,
+            nonce,
+            timestamp,
+            signature_b64,
+            binding: &binding,
+            now,
+        })
+        .map(|_| (body_digest, nonce.to_string()))
+        .map_err(|err| {
+            ApiError::forbidden(err.message())
+                .with_reason(err.reason())
+                .unchanged()
+        })
+}
+
+pub(crate) fn verify_admin_hop_export_approval(
+    state: &GatewayState,
+    device_id: &str,
+    headers: &HeaderMap,
+    rest: &str,
+    remote_pairing_id: &str,
+    body: &[u8],
+) -> Result<Option<(DiagnosticExportAction, String, String)>, ApiError> {
+    let action = match rest.strip_prefix("/diagnostic-bundles").unwrap_or(rest) {
+        "/send" => DiagnosticExportAction::Send,
+        "/download" => DiagnosticExportAction::Download,
+        _ => return Ok(None),
+    };
+    if !has_approval_headers(headers) {
+        return Err(approval_attestation_required());
+    }
+    let request = parse_report_request(body)?;
+    let source_scope = format!("{}@{}", request.source, remote_pairing_id);
+    let (body_digest, nonce) =
+        verify_owner_export_approval(state, device_id, headers, action, &source_scope, body)?;
+    Ok(Some((action, body_digest, nonce)))
+}
+
+fn parse_report_request(body: &[u8]) -> Result<ReportRequest, ApiError> {
+    serde_json::from_slice(body)
+        .map_err(|_| ApiError::bad_request("Invalid diagnostic report request").unchanged())
+}
+
+fn verify_export_caller_approval(
+    state: &GatewayState,
+    caller: &DiagnosticCaller,
+    headers: &HeaderMap,
+    action: DiagnosticExportAction,
+    body: &[u8],
+) -> Result<ReportRequest, ApiError> {
+    match caller {
+        DiagnosticCaller::Local(dev) => {
+            if !has_approval_headers(headers) {
+                return Err(approval_attestation_required());
+            }
+            let request = parse_report_request(body)?;
+            verify_owner_export_approval(state, &dev.id, headers, action, &request.source, body)?;
+            Ok(request)
+        }
+        DiagnosticCaller::Hop(hop) => {
+            let credential =
+                header_str(headers, crate::gateway_protocol::HEADER_GATEWAY_CREDENTIAL)
+                    .unwrap_or_default();
+            let body_digest = body_sha256_hex(body);
+            let Some((nonce, claim_issued_at)) = crate::relay::stamped_diagnostic_approval(
+                headers,
+                credential,
+                action.decision(),
+                &body_digest,
+            ) else {
+                return Err(approval_attestation_required());
+            };
+            let request = parse_report_request(body)?;
+            let now = chrono::Utc::now().timestamp();
+            state
+                .approval_keys()
+                .consume_relayed_nonce(&hop.device_id, &nonce, claim_issued_at, now)
+                .map_err(|err| {
+                    ApiError::forbidden(err.message())
+                        .with_reason(err.reason())
+                        .unchanged()
+                })?;
+            Ok(request)
+        }
+    }
+}
+
 async fn send(
     State(state): State<GatewayState>,
     device: Option<Extension<AuthenticatedDevice>>,
     hop_caller: Option<Extension<HopCaller>>,
     headers: HeaderMap,
-    Json(request): Json<ReportRequest>,
+    body: Bytes,
 ) -> Result<Json<SentResult>, ApiError> {
     let caller = owner_caller(&state, device, hop_caller, &headers)?;
+    let request = verify_export_caller_approval(
+        &state,
+        &caller,
+        &headers,
+        DiagnosticExportAction::Send,
+        &body,
+    )?;
     send_report(state, request, Consent::Device(caller.device_id())).await
 }
 
@@ -481,9 +657,16 @@ async fn download(
     device: Option<Extension<AuthenticatedDevice>>,
     hop_caller: Option<Extension<HopCaller>>,
     headers: HeaderMap,
-    Json(request): Json<ReportRequest>,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
-    owner_caller(&state, device, hop_caller, &headers)?;
+    let caller = owner_caller(&state, device, hop_caller, &headers)?;
+    let request = verify_export_caller_approval(
+        &state,
+        &caller,
+        &headers,
+        DiagnosticExportAction::Download,
+        &body,
+    )?;
     let mut report = Report::new(&state, request)?;
     Receiver::resolve(&state, &report.destination)?;
     let permit = OPERATIONS.try_acquire().map_err(|_| busy())?;

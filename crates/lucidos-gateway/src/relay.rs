@@ -34,6 +34,13 @@ pub const HEADER_RELAY_DIAGNOSTIC_OWNER: &str = "x-lucidos-relay-diagnostic-owne
 
 const DIAGNOSTIC_OWNER_BINDING: &str = "|diagnostic-owner";
 
+pub const HEADER_RELAY_DIAGNOSTIC_APPROVAL: &str = "x-lucidos-relay-diagnostic-approval";
+
+pub const HEADER_RELAY_DIAGNOSTIC_APPROVAL_NONCE: &str =
+    "x-lucidos-relay-diagnostic-approval-nonce";
+
+const DIAGNOSTIC_APPROVAL_BINDING: &str = "|diagnostic-approval|";
+
 pub const HEADER_RELAY_USER: &str = "x-lucidos-relay-user";
 
 pub const HEADER_RELAY_USER_SIGNATURE: &str = "x-lucidos-relay-user-signature";
@@ -297,6 +304,41 @@ pub fn stamped_diagnostic_owner(headers: &HeaderMap, credential: &str) -> bool {
     }
 }
 
+pub fn sign_diagnostic_approval(
+    credential: &str,
+    claim: &str,
+    action: &str,
+    body_sha256: &str,
+    nonce: &str,
+) -> String {
+    sign(
+        credential,
+        &format!("{claim}{DIAGNOSTIC_APPROVAL_BINDING}{action}|{body_sha256}|{nonce}"),
+    )
+}
+
+pub fn stamped_diagnostic_approval(
+    headers: &HeaderMap,
+    credential: &str,
+    action: &str,
+    body_sha256: &str,
+) -> Option<(String, i64)> {
+    let read = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let (Some(claim), Some(stamp), Some(nonce)) = (
+        read(HEADER_RELAY_CLAIM),
+        read(HEADER_RELAY_DIAGNOSTIC_APPROVAL),
+        read(HEADER_RELAY_DIAGNOSTIC_APPROVAL_NONCE),
+    ) else {
+        return None;
+    };
+    if !lucidos_gateway_stamp::owner_approval::is_valid_approval_nonce(nonce) {
+        return None;
+    }
+    let decoded = RelayClaim::decode(claim)?;
+    let expected = sign_diagnostic_approval(credential, claim, action, body_sha256, nonce);
+    auth::ct_eq(&expected, stamp).then(|| (nonce.to_string(), decoded.issued_at))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClaimRefusal {
     Missing,
@@ -446,14 +488,11 @@ async fn relay_timed(
     };
     let device = req.extensions().get::<AuthenticatedDevice>();
     let get = req.method() == axum::http::Method::GET;
-    let reuse_probe = navigation && get && rest == "/?preflight=1" && device.is_some();
-    let document_entry = get
-        && rest != "/?preflight=1"
-        && matches!(
+    let document_entry =
+        get && matches!(
             req.uri().path().strip_prefix(route),
             Some("/" | "/index.html")
-        )
-        && !crate::proxy::is_websocket_upgrade(&req);
+        ) && !crate::proxy::is_websocket_upgrade(&req);
     let key = |device: &AuthenticatedDevice| relay_navigation::Key {
         probe: target.probe_key.clone(),
         generation,
@@ -480,34 +519,22 @@ async fn relay_timed(
     if let Some(device) = device.filter(|_| navigation && document_entry) {
         return target.open_document(key(device), rest, req, clock).await;
     }
-    let cached = if reuse_probe {
+    let browser = BrowserRequest::new(&req, navigation);
+    let verdict = if navigation {
+        target.fresh_probe(browser, clock).await
+    } else {
+        let run = || probe(state, &remote, slug, browser, clock);
         state
             .relay_probes()
-            .bound_verdict(target.probe_key, generation)
+            .resolve(target.probe_key, generation, run)
             .await
-    } else {
-        None
-    };
-    let from_cache = cached.is_some();
-    let browser = BrowserRequest::new(&req, navigation);
-    let verdict = match cached {
-        Some(verdict) => Ok(verdict),
-        None if navigation => target.fresh_probe(browser, clock).await,
-        None => {
-            let run = || probe(state, &remote, slug, browser, clock);
-            state
-                .relay_probes()
-                .resolve(target.probe_key, generation, run)
-                .await
-        }
     };
     let verdict = match verdict {
         Ok(verdict) => verdict,
         Err(response) => return response,
     };
     mark_contract(clock);
-    let peer = target.peer(&verdict, from_cache);
-    let rest = if reuse_probe { "/" } else { rest };
+    let peer = target.peer(&verdict, false);
     let data_path = rest.split('?').next().unwrap_or_default();
     if crate::proxy::is_websocket_upgrade(&req) {
         clock.kind = Label("websocket");
@@ -518,7 +545,7 @@ async fn relay_timed(
     }
     if !crate::remote_browser::is_data_path(data_path) {
         clock.kind = Label("shell");
-        return target.serve_shell(&verdict, from_cache, rest, req).await;
+        return target.serve_shell(&verdict, false, rest, req).await;
     }
     let standalone_app_doc = (req.method() == axum::http::Method::GET
         || req.method() == axum::http::Method::HEAD)
@@ -530,7 +557,7 @@ async fn relay_timed(
         && crate::remote_browser::is_standalone_app_entry_path(data_path);
     if standalone_app_doc {
         clock.kind = Label("shell");
-        let mut response = target.serve_shell(&verdict, from_cache, "/", req).await;
+        let mut response = target.serve_shell(&verdict, false, "/", req).await;
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -617,17 +644,38 @@ impl RelayTarget<'_> {
         crate::server::serve_remote_client(self.state, self.route, rest, req, unavailable).await
     }
 
-    async fn prepare_document(&self, rest: &str, req: Request, clock: &mut RelayClock) -> Prepared {
-        match self
-            .fresh_probe(BrowserRequest::new(&req, true), clock)
-            .await
-        {
-            Ok(verdict) => {
-                mark_contract(clock);
-                let response = self.serve_shell(&verdict, false, rest, req).await;
-                Prepared::Shell { verdict, response }
-            }
-            Err(response) => Prepared::Terminal(response),
+    async fn prepare_document(
+        &self,
+        rest: &str,
+        reuse_probe: bool,
+        req: Request,
+        clock: &mut RelayClock,
+    ) -> Prepared {
+        let cached = if reuse_probe {
+            self.state
+                .relay_probes()
+                .bound_verdict(self.probe_key, self.generation)
+                .await
+        } else {
+            None
+        };
+        let from_cache = cached.is_some();
+        let verdict = match cached {
+            Some(verdict) => verdict,
+            None => match self
+                .fresh_probe(BrowserRequest::new(&req, true), clock)
+                .await
+            {
+                Ok(verdict) => verdict,
+                Err(response) => return Prepared::Terminal(response),
+            },
+        };
+        mark_contract(clock);
+        let response = self.serve_shell(&verdict, from_cache, rest, req).await;
+        if reuse_probe && !response.status().is_success() {
+            Prepared::Terminal(response)
+        } else {
+            Prepared::Shell { verdict, response }
         }
     }
 
@@ -639,29 +687,35 @@ impl RelayTarget<'_> {
         clock: &mut RelayClock,
     ) -> Response {
         clock.kind = Label("shell");
+        let reuse_probe = rest == "/?preflight=1";
+        let rest = if reuse_probe { "/" } else { rest };
         let handovers = self.state.remote_navigations();
         if let Some(prepared) = handovers.take(&key) {
-            let valid = match &prepared {
-                Prepared::Terminal(_) => true,
-                Prepared::Shell { verdict, .. } => {
-                    verdict.binding.is_some()
-                        && self
-                            .peer(verdict, true)
-                            .validate_cached_open(req.extensions().clone())
-                            .await
-                            .is_ok()
+            let ready = match prepared {
+                Prepared::Terminal(response) => Some(response),
+                Prepared::Shell { verdict, response } if verdict.binding.is_some() => {
+                    match self
+                        .peer(&verdict, true)
+                        .validate_cached_open(req.extensions().clone())
+                        .await
+                    {
+                        Ok(()) => Some(response),
+                        Err(refusal) if reuse_probe => Some(refusal),
+                        Err(_) => None,
+                    }
                 }
+                Prepared::Shell { .. } => None,
             };
             if self.state.remote_gateways().generation() != self.generation {
                 return redirect(&key.target);
             }
-            if valid {
-                return prepared.into_response();
+            if let Some(response) = ready {
+                return response;
             }
             // Re-probe stale or legacy verdicts without racing another splash.
             self.state.relay_probes().evict(self.probe_key);
             return self
-                .prepare_document(rest, req, clock)
+                .prepare_document(rest, false, req, clock)
                 .await
                 .into_response();
         }
@@ -687,7 +741,7 @@ impl RelayTarget<'_> {
                 generation,
             };
             let prepared = target
-                .prepare_document(&rest, req, &mut working_clock)
+                .prepare_document(&rest, reuse_probe, req, &mut working_clock)
                 .await;
             (prepared, working_clock)
         });

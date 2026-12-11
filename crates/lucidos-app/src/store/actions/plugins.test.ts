@@ -2,7 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { InstalledPlugin } from '../types';
 
 const fetchInstalledPlugins = vi.fn();
-vi.mock('../../api/client', () => ({ fetchInstalledPlugins }));
+vi.mock('../../api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../api/client')>();
+  return { ...actual, fetchInstalledPlugins };
+});
 const revealContentPane = vi.fn();
 vi.mock('./pane', () => ({ revealContentPane }));
 const pushNavState = vi.fn();
@@ -55,6 +58,36 @@ describe('loadInstalledPlugins', () => {
     await first;
 
     expect(installedPlugins.value).toEqual({ status: 'loaded', data: [plugin('kept')] });
+  });
+
+  it('keeps the loaded list when a background refresh fails', async () => {
+    installedPlugins.value = { status: 'loaded', data: [plugin('already-loaded')] };
+    fetchInstalledPlugins.mockRejectedValue(new DOMException('Request timed out after 10000ms', 'TimeoutError'));
+
+    await loadInstalledPlugins();
+
+    expect(installedPlugins.value).toEqual({ status: 'loaded', data: [plugin('already-loaded')] });
+    expect(fetchInstalledPlugins).toHaveBeenCalledTimes(2);
+  });
+
+  it('surfaces failure when the initial load fails', async () => {
+    fetchInstalledPlugins.mockRejectedValue(new DOMException('Request timed out after 10000ms', 'TimeoutError'));
+
+    await loadInstalledPlugins();
+
+    expect(installedPlugins.value).toEqual({ status: 'failed', error: 'request timed out' });
+    expect(fetchInstalledPlugins).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers when a transient timeout succeeds on retry', async () => {
+    fetchInstalledPlugins
+      .mockRejectedValueOnce(new DOMException('Request timed out after 10000ms', 'TimeoutError'))
+      .mockResolvedValueOnce({ plugins: [plugin('recovered')] });
+
+    await loadInstalledPlugins();
+
+    expect(installedPlugins.value).toEqual({ status: 'loaded', data: [plugin('recovered')] });
+    expect(fetchInstalledPlugins).toHaveBeenCalledTimes(2);
   });
 });
 

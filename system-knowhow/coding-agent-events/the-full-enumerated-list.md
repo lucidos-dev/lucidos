@@ -60,7 +60,7 @@ The call's `args` get the same treatment. The snapshot and the live stream drop 
 
 ### `UserQuestion*`: the question / permission channel
 
-These are NOT prefixed `CodingAgent*`, because the same machinery serves any agent that asks the user a structured question. Three raise paths exist: CC's built-in `AskUserQuestion` tool, Codex's `ask_user_question` tool on the `lucidos` MCP server (one question per call), and the chat agent's `ask_user_question` LLM tool. All three emit `UserQuestionAsked` and take their answer through `POST /api/v1/threads/{thread_id}/answer-question`. The engine branches on `meta.channel` for the resume side-effects:
+These are not prefixed `CodingAgent*` because the same machinery serves [chat and coding agents](question-vs-permission-why-both-event-fa.md#question-vs-permission-why-both-event-families-exist). Each question tool emits `UserQuestionAsked`. Answers arrive through `POST /api/v1/threads/{thread_id}/answer-question`. The engine uses `meta.channel` to resume the agent:
 
 - Coding-agent channel: a resume marker, plus a `ContinuationRequested` respawn if the subprocess is gone.
 - Chat: wake the in-process tool waiting on the question wait registry.

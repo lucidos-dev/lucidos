@@ -1671,6 +1671,45 @@ async fn a_preflight_navigation_reuses_the_binding_and_refuses_a_changed_peer() 
 }
 
 #[tokio::test]
+async fn slow_preflight_resumes_without_probing_again_and_keeps_binding_refusals() {
+    for change_at in [None, Some("open"), Some("reload")] {
+        let (p, _, changed) = counted().await;
+        let held = hold_document(&p, "/api/v1/health");
+        let change_binding = || {
+            changed.store(true, Ordering::SeqCst);
+            p.b.set_route_for_test("dev", p.b.engine_address("dev").unwrap());
+        };
+        let data = p.device_get("/dev@cloud/api/v1/threads/list", &[]).await;
+        assert_eq!(data.status(), StatusCode::OK);
+        if change_at == Some("open") {
+            change_binding();
+        }
+        let url = "/dev@cloud/?preflight=1";
+        assert!(opening_splash(&p, url).await.contains("Opening dev…"));
+        held.release.close();
+        assert_eq!(
+            p.device_get(url, SPLASH_WAIT).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        if change_at == Some("reload") {
+            change_binding();
+        }
+        let result = p.device_get(url, DOCUMENT).await;
+        if change_at.is_some() {
+            assert_eq!(result.status(), StatusCode::SEE_OTHER);
+            assert!(result.headers()[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .contains("binding-changed=1"));
+        } else {
+            assert_eq!(result.status(), StatusCode::OK);
+            assert!(!result.headers().contains_key("x-lucidos-boot-splash"));
+        }
+        assert_eq!(held.probes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_plain_preflight_read_does_not_start_a_stopped_workspace() {
     let p = paired().await;
     p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(

@@ -23,6 +23,8 @@ pub enum OwnerApprovalCardKind {
     CommandPermission,
     McpPermission,
     CodingAgentPermission,
+    DiagnosticSend,
+    DiagnosticDownload,
 }
 
 impl OwnerApprovalCardKind {
@@ -32,6 +34,8 @@ impl OwnerApprovalCardKind {
             Self::CommandPermission => "command-permission",
             Self::McpPermission => "mcp-permission",
             Self::CodingAgentPermission => "coding-agent-permission",
+            Self::DiagnosticSend => "diagnostic-send",
+            Self::DiagnosticDownload => "diagnostic-download",
         }
     }
 }
@@ -104,6 +108,11 @@ fn encode_length_prefixed(fields: &[&str]) -> Vec<u8> {
         out.push(b'\n');
     }
     out
+}
+
+pub fn body_sha256_hex(body: &[u8]) -> String {
+    let hash = Sha256::digest(body);
+    hex_lower(&hash)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

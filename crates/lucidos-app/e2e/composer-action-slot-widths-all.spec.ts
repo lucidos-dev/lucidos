@@ -58,34 +58,33 @@ test.describe('The composer row keeps its widths', () => {
       'E2E Slot Held', suffix, { requiresRestart: true },
     );
     try {
-      let release: () => void = () => {};
-      const gate = new Promise<void>((resolve) => { release = resolve; });
-      await page.exposeFunction('__releaseRungGate', () => release());
-      await page.route('**/api/v1/claude-code/commands**', async (route) => {
-        const response = await route.fetch();
-        await gate;
-        await route.fulfill({ response });
-      });
       await page.addInitScript((tid: string) => {
         localStorage.setItem('lucidos-focused-thread', tid);
+        const skeletonUp = () => !!document.querySelector('.rung-label-fade .loading-fade-skeleton');
+        const waiters: (() => void)[] = [];
+        const realFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const response = await realFetch(input, init);
+          const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+          if (!url.pathname.endsWith('/api/v1/claude-code/commands')) return response;
+          const body = await response.clone().text();
+          if (!skeletonUp()) await new Promise<void>((resolve) => { waiters.push(resolve); });
+          return new Response(body, response);
+        };
         const samples: { width: number; pending: boolean; held: boolean }[] = [];
-        const w = window as unknown as { __rungSamples: typeof samples; __releaseRungGate: () => void };
-        w.__rungSamples = samples;
-        let released = false;
-        setInterval(() => {
+        (window as unknown as { __rungSamples: typeof samples }).__rungSamples = samples;
+        const sample = () => {
+          if (skeletonUp()) waiters.splice(0).forEach((resolve) => resolve());
           const picker = Array.from(document.querySelectorAll<HTMLElement>('.rung-control'))
             .find((el) => el.getBoundingClientRect().width > 0);
           if (!picker) return;
-          if (!released && picker.querySelector('.rung-label-fade .loading-fade-skeleton')) {
-            released = true;
-            w.__releaseRungGate();
-          }
           samples.push({
             width: picker.getBoundingClientRect().width,
             pending: picker.hasAttribute('data-pending'),
             held: !!picker.querySelector('.rung-label-fade.loading-fade-held'),
           });
-        }, 16);
+        };
+        new MutationObserver(sample).observe(document, { subtree: true, childList: true, attributes: true });
       }, threadId);
       if (!isMobileViewport(page)) await page.setViewportSize({ width: 2600, height: 1000 });
       await hideDashboardRail(page);

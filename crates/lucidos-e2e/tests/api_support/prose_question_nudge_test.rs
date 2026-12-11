@@ -10,7 +10,7 @@ async fn a_declined_prose_nudge_ends_on_the_draft_and_shows_nothing_more() {
     let client = user_client().await;
 
     let marker = unique_marker("api-prose-nudge");
-    let question = "What are we working on tonight?";
+    let question = "Who wouldn't want fewer flaky tests?";
 
     let resp = client
         .post(format!("{}/api/v1/chat/stream", base_url()))

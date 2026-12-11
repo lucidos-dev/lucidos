@@ -160,7 +160,7 @@ export default function (pi: any) {
           ]),
           {
             description:
-              "2-4 answers: a short label, or {label, description}. Omit for free text. " +
+              "Up to 4 options: a short label, or {label, description}. For free text, omit or give one suggestion. " +
               "Never include an \"Other\" or \"Let me type it\" option: " +
               "the user can always type a reply instead.",
           },

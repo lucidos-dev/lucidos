@@ -59,7 +59,7 @@ Every other persisted `ThreadEvent` reaches the matcher and is a valid `on:` ent
 
 The `BusEvent::System` branch is an **allowlist**: **a persisted `engine::event_bus::SystemEvent` is subscribable, a transient one is not** (ADR 0113). It admits every variant whose `SystemEvent::is_persisted()` is true, plus a `DomainEvent` on either setting of `transient`. So `BackupCompleted`, `BackupFailed`, `NotificationCreated`, `TriggerCompleted`, `PluginInstalled` and the rest of the persisted set are valid `on:` entries. `BackupProgress`, `Toast`, `MemoryRebuildProgress`, `RecoveryProgress`, `EmbeddingModelStatusChanged` and `TreeBackfillProgressed` are transient frames that write no row, so they reach neither matcher. `DiagnosticBundleReceived` is also persisted and triggerable; its payload names the private inbox receipt without including its contents. The full persisted list is `SystemEvent::PERSISTED_TYPE_NAMES`, and `.claude/rules/db.md` § Key event types enumerates the variants.
 
-`send-diagnostic-bundle` is a permission action, not an event name. Release builds refuse agent sends without opening a permission request. See `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`.
+`send-diagnostic-bundle` is a permission action, not an event name. See `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`.
 
 Both fan-outs run one predicate, `core::event_subscription::is_subscribable_system_event`, so a trigger and an `await_event` are offered the same set.
 

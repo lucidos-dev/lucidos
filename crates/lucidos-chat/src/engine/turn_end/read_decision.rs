@@ -57,10 +57,6 @@ pub(crate) const READ_DECISION_INSTRUCTIONS: &str = concat!(
     settles it. A scheduled report with no material change is a no, even when the trigger \
     asks for one each run. A material change, such as a sharp increase in spending or a new \
     charge, is a finding even inside a scheduled report.\n\n\
-    When a closing note says the thread's work is still in flight, a progress report (which \
-    step finished, what started, what it waits on) is not worth reading. It is worth reading \
-    only when the reply holds something the user should read before the work finishes, such as \
-    a failure, a finding or a decision.\n\n\
     When a closing note says the parent agent acts on this reply now, a routine result for it \
     is not worth the user's read. It is still worth reading when it holds ",
     must_see_criteria!(),
@@ -72,21 +68,15 @@ pub(crate) const READ_DECISION_INSTRUCTIONS: &str = concat!(
     exception is a failure the notification does not mention."
 );
 
-const READ_YES: &str = "The reply holds findings, research, an answer to the user's question, \
-    a draft they asked for, a new finding from a trigger run that the user would otherwise \
-    miss, a failure, or a decision only the user can make that no open question or permission card asks. \
-    Also yes when the user said they would read it later.";
+const READ_YES: &str = "The reply directly answers the user's question, even when the answer \
+    is short or work continues. Also yes for requested material, a new finding, a failure, or \
+    something only the user can do or decide. Say yes when the user said they would read it later. \
+    Apply the exceptions above.";
 
-const READ_NO: &str = "The reply only confirms or carries out what the user just said or \
-    picked. Also no for small talk, an acknowledgement, a plain \"done\", a run that found \
-    nothing, and a kickoff that only says work started and will report back. Also no for a \
-    reply about a change that is ready, applied or merged, even when it explains what was \
-    wrong, counts commits and files, or names a step such as a restart. Such a reply is a yes \
-    only when it also holds a failure, a finding beyond the change, or a decision for the user. \
-    Also no when a closing note says the turn already sent the user a notification, unless the \
-    reply holds a failure the notification does not mention. Also no when the reply's only \
-    decision for the user is one an open question or permission card asks, here or in another \
-    thread of this workspace.";
+const READ_NO: &str = "The reply has nothing new the user needs to read. It's small talk, \
+    a mere acknowledgment or confirmation, or a report that the agent starts, continues, hands \
+    off or finishes work as expected. A routine summary of a ready, applied or merged change \
+    is still a no, even when it explains what it fixed.";
 
 const MESSAGE_BYTES: usize = 4_000;
 const REPLY_BYTES: usize = 8_000;

@@ -27,6 +27,8 @@ struct LabelledTurn {
     #[serde(default)]
     event_waits: i64,
     #[serde(default)]
+    successor_session: bool,
+    #[serde(default)]
     report_wakes_parent: bool,
     #[serde(default)]
     pushed: Vec<PushedNotification>,
@@ -57,7 +59,7 @@ impl LabelledTurn {
             in_flight: InFlight {
                 sub_threads: self.sub_threads,
                 event_waits: self.event_waits,
-                successor_session: false,
+                successor_session: self.successor_session,
             },
             report_wakes_parent: self.report_wakes_parent,
             pushed: self.pushed.clone(),
@@ -116,6 +118,34 @@ mod tests {
         }
         assert!(set.turn.iter().any(|t| t.read));
         assert!(set.turn.iter().any(|t| !t.read));
+    }
+
+    #[test]
+    fn an_older_fixture_defaults_to_no_successor() {
+        let turn: LabelledTurn = toml::from_str(
+            r#"
+source = "user"
+message = "Check the export."
+reply = "The export passed."
+read = false
+kind = "done-as-asked"
+"#,
+        )
+        .unwrap();
+        assert!(!turn.turn().unwrap().in_flight.successor_session);
+    }
+
+    #[test]
+    fn the_shipped_set_passes_successor_handoff_and_failure_to_the_judge() {
+        let set = shipped_set();
+        for (kind, read) in [
+            ("successor-handoff", false),
+            ("successor-handoff-failure", true),
+        ] {
+            let item = set.turn.iter().find(|t| t.kind == kind).unwrap();
+            assert_eq!(item.expected(), read);
+            assert!(item.turn().unwrap().in_flight.successor_session, "{kind}");
+        }
     }
 
     #[test]

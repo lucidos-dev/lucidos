@@ -92,8 +92,8 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
     count is wider: it also counts running children, and children that wait on
     a child of their own. Code that meant only idle children holding an event
     wait lists the children and reads each one's `live_event_wait_count`.
-- **Diagnostic export through a held surface.** Flag instructions expecting an app or agent to send or save a bundle as **broken** during the hold.
-  Check availability in `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`. Do not recommend a different export path.
+- **Diagnostic export from a trigger or app.** Flag instructions expecting an app or trigger to send or save a diagnostic bundle as **broken**.
+  Only an interactive thread with a once-only `send-diagnostic-bundle` permission, or the shell UI, can export bundles. See `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`.
 - **Retired LLM tools still named by workspace code.** The `retired-tools`
   scan finds every mention across `data/apps/**`, `data/triggers/**`,
   `data/knowhow/**` and `data/scripts/**`. Fix every hit, so none survives the

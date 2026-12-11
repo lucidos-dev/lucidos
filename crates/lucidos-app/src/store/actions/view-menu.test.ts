@@ -57,8 +57,8 @@ function item(pane: ViewMenuPane): ViewMenuItemState {
   return viewMenuItems().find((i) => i.pane === pane)!;
 }
 
-function shownFlags() {
-  return viewMenuItems().map((i) => [i.pane, i.shown]);
+function actionFlags() {
+  return viewMenuItems().map((i) => [i.pane, i.action]);
 }
 
 describe('the View menu items', () => {
@@ -85,17 +85,30 @@ describe('the View menu items', () => {
   });
 
   describe('state in the split layout', () => {
-    it('reads each pane as drawn, in menu order', () => {
-      expect(shownFlags()).toEqual([
-        ['thread-drawer', true], ['thread-pane', true], ['content-pane', true], ['dashboard', false],
+    it('reads each pane as drawn and focused, in menu order', () => {
+      expect(actionFlags()).toEqual([
+        ['thread-drawer', 'focus'], ['thread-pane', 'hide'], ['content-pane', 'focus'], ['dashboard', 'show'],
       ]);
+      expect(viewMenuItems().map((i) => i.shown)).toEqual([true, true, true, false]);
       expect(viewMenuItems().every((i) => i.enabled)).toBe(true);
+    });
+
+    it('tracks the focused pane verb across drawer, thread and content', () => {
+      focusedPane.value = 'drawer';
+      expect(actionFlags()).toEqual([
+        ['thread-drawer', 'hide'], ['thread-pane', 'focus'], ['content-pane', 'focus'], ['dashboard', 'show'],
+      ]);
+      focusedPane.value = 'content';
+      expect(actionFlags()).toEqual([
+        ['thread-drawer', 'focus'], ['thread-pane', 'focus'], ['content-pane', 'hide'], ['dashboard', 'show'],
+      ]);
     });
 
     it('a maximised Canvas hides the thread pane and the drawer that rides it', () => {
       splitRatio.value = 0;
-      expect(shownFlags()).toEqual([
-        ['thread-drawer', false], ['thread-pane', false], ['content-pane', true], ['dashboard', false],
+      focusedPane.value = 'content';
+      expect(actionFlags()).toEqual([
+        ['thread-drawer', 'show'], ['thread-pane', 'show'], ['content-pane', 'hide'], ['dashboard', 'show'],
       ]);
       expect(item('thread-drawer').enabled).toBe(true);
     });
@@ -104,24 +117,24 @@ describe('the View menu items', () => {
       resize(FLOORS.minThreadPx + FLOORS.minContentPx - 1);
       threadDrawerOpen.value = false;
       expect(drawnSplitRatio.value).toBe(1);
-      expect(item('content-pane').shown).toBe(false);
-      expect(item('thread-pane').shown).toBe(true);
+      expect(item('content-pane').action).toBe('show');
+      expect(item('thread-pane').action).toBe('hide');
     });
 
     it('disables a hidden side pane the window has no room for', () => {
       threadDrawerOpen.value = false;
       resize(TOO_NARROW_FOR_SIDES);
-      expect(item('thread-drawer')).toMatchObject({ shown: false, enabled: false });
-      expect(item('dashboard')).toMatchObject({ shown: false, enabled: false });
+      expect(item('thread-drawer')).toMatchObject({ action: 'show', enabled: false });
+      expect(item('dashboard')).toMatchObject({ action: 'show', enabled: false });
       expect(item('thread-pane').enabled).toBe(true);
       expect(item('content-pane').enabled).toBe(true);
     });
 
     it('disables a hidden dashboard until Home exists', () => {
       threadMap.value = new Map();
-      expect(item('dashboard')).toMatchObject({ shown: false, enabled: false });
+      expect(item('dashboard')).toMatchObject({ action: 'show', enabled: false });
       dashboardRailShown.value = true;
-      expect(item('dashboard')).toMatchObject({ shown: true, enabled: true });
+      expect(item('dashboard')).toMatchObject({ action: 'hide', enabled: true });
     });
   });
 
@@ -136,8 +149,8 @@ describe('the View menu items', () => {
 
     it('shows only the pane on screen, and enables every item', () => {
       setMobileView('threads');
-      expect(shownFlags()).toEqual([
-        ['thread-drawer', true], ['thread-pane', false], ['content-pane', false], ['dashboard', false],
+      expect(actionFlags()).toEqual([
+        ['thread-drawer', 'hide'], ['thread-pane', 'show'], ['content-pane', 'show'], ['dashboard', 'show'],
       ]);
       expect(viewMenuItems().every((i) => i.enabled)).toBe(true);
     });
@@ -145,9 +158,9 @@ describe('the View menu items', () => {
     it('counts the dashboard panel as shown only over the thread pane', () => {
       dashboardPanelOpen.value = true;
       setMobileView('thread');
-      expect(item('dashboard').shown).toBe(true);
+      expect(item('dashboard').action).toBe('hide');
       setMobileView('content');
-      expect(item('dashboard').shown).toBe(false);
+      expect(item('dashboard').action).toBe('show');
     });
   });
 
@@ -176,42 +189,67 @@ describe('the View menu items', () => {
   });
 
   describe('clicks in the split layout', () => {
-    it('the drawer item hides a drawn drawer and shows it again', () => {
+    it('the drawer item focuses an open unfocused drawer, then hides it, then opens and focuses it', () => {
+      expect(focusedPane.value).toBe('thread');
+      handleViewMenuClick('thread-drawer');
+      expect(threadDrawerOpen.value).toBe(true);
+      expect(focusedPane.value).toBe('drawer');
+      expect(item('thread-drawer').action).toBe('hide');
+
       handleViewMenuClick('thread-drawer');
       expect(threadDrawerOpen.value).toBe(false);
+      expect(focusedPane.value).toBe('thread');
+      expect(item('thread-drawer').action).toBe('show');
+
       handleViewMenuClick('thread-drawer');
-      expect(item('thread-drawer').shown).toBe(true);
+      expect(threadDrawerOpen.value).toBe(true);
+      expect(focusedPane.value).toBe('drawer');
+      expect(item('thread-drawer').action).toBe('hide');
     });
 
-    it('the drawer item brings back a drawer a maximised Canvas hid', () => {
+    it('the drawer item brings back and focuses a drawer a maximised Canvas hid', () => {
       splitRatio.value = 0;
+      focusedPane.value = 'content';
       handleViewMenuClick('thread-drawer');
-      expect(item('thread-drawer').shown).toBe(true);
-      expect(item('thread-pane').shown).toBe(true);
+      expect(item('thread-drawer').action).toBe('hide');
+      expect(item('thread-pane').action).toBe('focus');
+      expect(focusedPane.value).toBe('drawer');
     });
 
-    it('the thread pane item hides it with no focus stage, and the marker leaves it', () => {
+    it('the thread pane item focuses when unfocused, hides when focused, and shows + focuses when hidden', () => {
+      focusedPane.value = 'content';
+      handleViewMenuClick('thread-pane');
+      expect(drawnSplitRatio.value).toBeGreaterThan(0);
+      expect(focusedPane.value).toBe('thread');
+      expect(item('thread-pane').action).toBe('hide');
+
       handleViewMenuClick('thread-pane');
       expect(splitRatio.value).toBe(0);
       expect(focusedPane.value).toBe('content');
+      expect(item('thread-pane').action).toBe('show');
+
       handleViewMenuClick('thread-pane');
-      expect(item('thread-pane').shown).toBe(true);
+      expect(drawnSplitRatio.value).toBeGreaterThan(0);
+      expect(focusedPane.value).toBe('thread');
+      expect(item('thread-pane').action).toBe('hide');
     });
 
-    it('the content pane item hides it with no focus stage, and the marker leaves it', () => {
-      focusedPane.value = 'content';
+    it('the content pane item focuses when unfocused, hides when focused, and shows + focuses when hidden', () => {
+      expect(focusedPane.value).toBe('thread');
+      handleViewMenuClick('content-pane');
+      expect(drawnSplitRatio.value).toBeLessThan(1);
+      expect(focusedPane.value).toBe('content');
+      expect(item('content-pane').action).toBe('hide');
+
       handleViewMenuClick('content-pane');
       expect(splitRatio.value).toBe(1);
       expect(focusedPane.value).toBe('thread');
-      handleViewMenuClick('content-pane');
-      expect(item('content-pane').shown).toBe(true);
-    });
+      expect(item('content-pane').action).toBe('show');
 
-    it('showing a pane leaves the marker where it was', () => {
-      focusedPane.value = 'content';
-      splitRatio.value = 0;
-      handleViewMenuClick('thread-pane');
+      handleViewMenuClick('content-pane');
+      expect(drawnSplitRatio.value).toBeLessThan(1);
       expect(focusedPane.value).toBe('content');
+      expect(item('content-pane').action).toBe('hide');
     });
 
     describe('in a window too narrow for both panes', () => {
@@ -220,18 +258,20 @@ describe('the View menu items', () => {
         resize(FLOORS.minThreadPx + FLOORS.minContentPx - 1);
       });
 
-      it('showing the content pane hides the thread pane, and the marker leaves it', () => {
+      it('showing the content pane hides the thread pane and focuses content', () => {
         expect(drawnSplitRatio.value).toBe(1);
         handleViewMenuClick('content-pane');
-        expect(item('thread-pane').shown).toBe(false);
+        expect(item('thread-pane').action).toBe('show');
+        expect(item('content-pane').action).toBe('hide');
         expect(focusedPane.value).toBe('content');
       });
 
-      it('showing the thread pane makes the Canvas yield, and the marker leaves it', () => {
+      it('showing the thread pane makes the Canvas yield and focuses thread', () => {
         splitRatio.value = 0;
         focusedPane.value = 'content';
         handleViewMenuClick('thread-pane');
-        expect(item('content-pane').shown).toBe(false);
+        expect(item('content-pane').action).toBe('show');
+        expect(item('thread-pane').action).toBe('hide');
         expect(focusedPane.value).toBe('thread');
       });
     });
@@ -306,12 +346,16 @@ describe('the View menu items', () => {
       clickHandler!({ payload: 'dashboard' });
       expect(dashboardRailShown.value).toBe(true);
       expect(setViewMenuState).toHaveBeenCalledTimes(2);
-      expect(item('dashboard').shown).toBe(true);
+      expect(item('dashboard').action).toBe('hide');
+
+      focusedPane.value = 'drawer';
+      expect(setViewMenuState).toHaveBeenCalledTimes(3);
+      expect(item('thread-drawer').action).toBe('hide');
 
       stop();
       expect(stopListening).toHaveBeenCalled();
       dashboardRailShown.value = false;
-      expect(setViewMenuState).toHaveBeenCalledTimes(2);
+      expect(setViewMenuState).toHaveBeenCalledTimes(3);
     });
   });
 

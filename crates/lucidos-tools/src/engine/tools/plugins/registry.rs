@@ -66,33 +66,40 @@ pub(crate) async fn installed_plugin_summaries(
     pool: &sqlx::PgPool,
     workspace_path: &Path,
 ) -> Result<Vec<InstalledPluginSummary>, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(project_installs(pool)
-        .await?
-        .into_iter()
-        .map(|(id, payload)| {
-            let rec = InstalledRecord { payload };
-            let files = rec.files();
-            let app_id = primary_app_id(&files, &id);
-            let content = crate::core::plugin_marketplaces::content_dirs_from_files(
-                files.iter().map(String::as_str),
-            );
-            let status = plugin_modification_status(workspace_path, &rec);
-            InstalledPluginSummary {
-                id: id.clone(),
-                name: rec.name().unwrap_or(&id).to_string(),
-                version: rec.version().unwrap_or("unknown").to_string(),
-                source: rec.source().map(ToOwned::to_owned),
-                setup_thread_id: rec.setup_thread_id().map(ToOwned::to_owned),
-                app_id,
-                content,
-                files,
-                modified: status.modified,
-                modified_paths: status.modified_paths,
-                engine_requirement: rec.manifest().and_then(plugins::engine_requirement_of),
-                media: installed_media(workspace_path, &id),
-            }
-        })
-        .collect())
+    let installs = project_installs(pool).await?;
+    let ws = workspace_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let repo = git2::Repository::open(&ws).ok();
+        let diff_ctx = repo.as_ref().map(RepoDiffContext::new);
+        installs
+            .into_iter()
+            .map(|(id, payload)| {
+                let rec = InstalledRecord { payload };
+                let files = rec.files();
+                let app_id = primary_app_id(&files, &id);
+                let content = crate::core::plugin_marketplaces::content_dirs_from_files(
+                    files.iter().map(String::as_str),
+                );
+                let status = plugin_modification_status(diff_ctx.as_ref(), &ws, &rec);
+                InstalledPluginSummary {
+                    id: id.clone(),
+                    name: rec.name().unwrap_or(&id).to_string(),
+                    version: rec.version().unwrap_or("unknown").to_string(),
+                    source: rec.source().map(ToOwned::to_owned),
+                    setup_thread_id: rec.setup_thread_id().map(ToOwned::to_owned),
+                    app_id,
+                    content,
+                    files,
+                    modified: status.modified,
+                    modified_paths: status.modified_paths,
+                    engine_requirement: rec.manifest().and_then(plugins::engine_requirement_of),
+                    media: installed_media(&ws, &id),
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })
 }
 
 fn installed_media(workspace_path: &Path, plugin_id: &str) -> PluginMedia {
@@ -464,17 +471,70 @@ fn trigger_functional_eq(a: &TriggerDefinition, b: &TriggerDefinition) -> bool {
     normalize(a) == normalize(b)
 }
 
+pub(crate) struct RepoDiffContext<'a> {
+    repo: &'a git2::Repository,
+    index: Option<git2::Index>,
+    index_mtime_secs: Option<i64>,
+    respect_filemode: bool,
+    autocrlf: bool,
+}
+
+impl<'a> RepoDiffContext<'a> {
+    pub(crate) fn new(repo: &'a git2::Repository) -> Self {
+        let index = repo.index().ok();
+        let index_mtime_secs = std::fs::metadata(repo.path().join("index"))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        let config = repo.config().ok();
+        let respect_filemode = config
+            .as_ref()
+            .and_then(|c| c.get_bool("core.filemode").ok())
+            .unwrap_or(true);
+        let autocrlf = config
+            .as_ref()
+            .and_then(|c| c.get_string("core.autocrlf").ok())
+            .map(|v| !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        Self {
+            repo,
+            index,
+            index_mtime_secs,
+            respect_filemode,
+            autocrlf,
+        }
+    }
+}
+
 pub(crate) fn plugin_modification_status(
+    ctx: Option<&RepoDiffContext<'_>>,
     workspace_path: &Path,
     record: &InstalledRecord,
 ) -> ModificationStatus {
-    let Some(commit_sha) = record.commit() else {
+    let (Some(ctx), Some(commit_sha)) = (ctx, record.commit()) else {
         return ModificationStatus::default();
     };
-    modification_status_for(workspace_path, commit_sha, &record.files())
+    modification_status_in_repo(ctx, workspace_path, commit_sha, &record.files())
 }
 
 pub(crate) fn modification_status_for(
+    workspace_path: &Path,
+    commit_sha: &str,
+    files: &[String],
+) -> ModificationStatus {
+    let Ok(repo) = git2::Repository::open(workspace_path) else {
+        return ModificationStatus::default();
+    };
+    let ctx = RepoDiffContext::new(&repo);
+    modification_status_in_repo(&ctx, workspace_path, commit_sha, files)
+}
+
+/// INVARIANT: Compare only the plugin's own subtrees and recorded files against
+/// the install commit tree. Never run `diff_tree_to_workdir_with_index` over
+/// the whole workspace repo, as it stalls plugin endpoints on large workspaces.
+fn modification_status_in_repo(
+    ctx: &RepoDiffContext<'_>,
     workspace_path: &Path,
     commit_sha: &str,
     files: &[String],
@@ -498,11 +558,8 @@ pub(crate) fn modification_status_for(
         flat_files.push(f.clone());
     }
 
-    let repo = match git2::Repository::open(workspace_path) {
-        Ok(r) => r,
-        Err(_) => return unmodified,
-    };
-    let tree = match repo
+    let tree = match ctx
+        .repo
         .revparse_single(commit_sha)
         .and_then(|obj| obj.peel_to_commit())
         .and_then(|c| c.tree())
@@ -513,28 +570,59 @@ pub(crate) fn modification_status_for(
 
     let mut changed: BTreeSet<String> = BTreeSet::new();
 
-    if !app_dirs.is_empty() || !flat_files.is_empty() {
-        let mut opts = git2::DiffOptions::new();
-        opts.include_untracked(true).recurse_untracked_dirs(true);
-        for dir in &app_dirs {
-            opts.pathspec(format!("data/{}", dir));
-        }
-        for f in &flat_files {
-            opts.pathspec(format!("data/{}", f));
-        }
-        if let Ok(diff) = repo.diff_tree_to_workdir_with_index(Some(&tree), Some(&mut opts)) {
-            for delta in diff.deltas() {
-                for path in [delta.old_file().path(), delta.new_file().path()]
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Ok(rel) = path.strip_prefix("data") {
-                        if let Some(rel) = rel.to_str() {
-                            if !rel.is_empty() && !crate::core::is_build_output_path(rel) {
-                                changed.insert(rel.to_string());
+    for dir in &app_dirs {
+        let mut tree_blobs = std::collections::BTreeMap::new();
+        let data_dir = format!("{DATA_DIR}/{dir}");
+        if let Ok(entry) = tree.get_path(Path::new(&data_dir)) {
+            if let Ok(subtree) = entry.to_object(ctx.repo).and_then(|o| o.peel_to_tree()) {
+                let _ = subtree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+                    if entry.kind() == Some(git2::ObjectType::Blob) {
+                        if let Some(name) = entry.name() {
+                            let rel = format!("{dir}/{root}{name}");
+                            if !crate::core::is_build_output_path(&rel) {
+                                tree_blobs.insert(rel, (entry.id(), entry.filemode()));
                             }
                         }
                     }
+                    git2::TreeWalkResult::Ok
+                });
+            }
+        }
+        let app_root = workspace_path.join(DATA_DIR).join(dir);
+        if let Ok(meta) = std::fs::symlink_metadata(&app_root) {
+            if meta.file_type().is_dir() {
+                walk_app_dir(ctx, &tree, &app_root, dir, &mut tree_blobs, &mut changed);
+            } else if meta.file_type().is_symlink() && is_tracked_or_unignored(ctx, &data_dir) {
+                changed.insert(dir.clone());
+            }
+        }
+        for missing_rel in tree_blobs.into_keys() {
+            changed.insert(missing_rel);
+        }
+    }
+
+    for f in &flat_files {
+        if crate::core::is_build_output_path(f) {
+            continue;
+        }
+        let data_path = format!("{DATA_DIR}/{f}");
+        let tree_sig = tree
+            .get_path(Path::new(&data_path))
+            .ok()
+            .filter(|e| e.kind() == Some(git2::ObjectType::Blob))
+            .map(|e| (e.id(), e.filemode()));
+        let disk_path = workspace_path.join(&data_path);
+        match tree_sig {
+            Some(expected) => {
+                if !disk_matches_tree(ctx, &tree, &data_path, &disk_path, expected) {
+                    changed.insert(f.clone());
+                }
+            }
+            None => {
+                if std::fs::symlink_metadata(&disk_path).is_ok()
+                    && is_tracked_or_unignored(ctx, &data_path)
+                {
+                    changed.insert(f.clone());
                 }
             }
         }
@@ -544,7 +632,7 @@ pub(crate) fn modification_status_for(
         let shipped = tree
             .get_path(Path::new(&format!("data/{}", tf)))
             .ok()
-            .and_then(|entry| repo.find_blob(entry.id()).ok())
+            .and_then(|entry| ctx.repo.find_blob(entry.id()).ok())
             .map(|blob| blob.content().to_vec())
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .and_then(|text| TriggerDefinition::from_toml(&text).ok());
@@ -565,6 +653,261 @@ pub(crate) fn modification_status_for(
     ModificationStatus {
         modified: !changed.is_empty(),
         modified_paths: changed.into_iter().collect(),
+    }
+}
+
+const GIT_MODE_BLOB: i32 = 0o100_644;
+const GIT_MODE_EXEC: i32 = 0o100_755;
+const GIT_MODE_LINK: i32 = 0o120_000;
+
+fn disk_git_mode(metadata: &std::fs::Metadata) -> Option<i32> {
+    let ft = metadata.file_type();
+    if ft.is_symlink() {
+        Some(GIT_MODE_LINK)
+    } else if ft.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o100 != 0 {
+                Some(GIT_MODE_EXEC)
+            } else {
+                Some(GIT_MODE_BLOB)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Some(GIT_MODE_BLOB)
+        }
+    } else {
+        None
+    }
+}
+
+fn modes_match(a: i32, b: i32, respect_filemode: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    !respect_filemode
+        && matches!(a, GIT_MODE_BLOB | GIT_MODE_EXEC)
+        && matches!(b, GIT_MODE_BLOB | GIT_MODE_EXEC)
+}
+
+fn stat_matches_index(
+    entry: &git2::IndexEntry,
+    meta: &std::fs::Metadata,
+    respect_filemode: bool,
+    index_mtime_secs: Option<i64>,
+) -> bool {
+    if entry.mtime.seconds() == 0 {
+        return false;
+    }
+    if let Some(idx_secs) = index_mtime_secs {
+        if i64::from(entry.mtime.seconds()) >= idx_secs {
+            return false;
+        }
+    }
+    let Ok(meta_size) = u32::try_from(meta.len()) else {
+        return false;
+    };
+    if entry.file_size != meta_size {
+        return false;
+    }
+    let Some(disk_mode) = disk_git_mode(meta) else {
+        return false;
+    };
+    if !modes_match(entry.mode as i32, disk_mode, respect_filemode) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if i32::try_from(meta.mtime()).ok() != Some(entry.mtime.seconds()) {
+            return false;
+        }
+        if entry.mtime.nanoseconds() != 0
+            && u32::try_from(meta.mtime_nsec()).ok() != Some(entry.mtime.nanoseconds())
+        {
+            return false;
+        }
+        if entry.ino != 0 && (meta.ino() as u32) != entry.ino {
+            return false;
+        }
+        if entry.dev != 0 && (meta.dev() as u32) != entry.dev {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        if i32::try_from(dur.as_secs()).ok() != Some(entry.mtime.seconds()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn path_may_have_clean_filter(ctx: &RepoDiffContext<'_>, data_path: &str) -> bool {
+    if ctx.autocrlf {
+        return true;
+    }
+    let flags = git2::AttrCheckFlags::FILE_THEN_INDEX;
+    ["text", "eol", "filter"].iter().any(|attr| {
+        ctx.repo
+            .get_attr(Path::new(data_path), attr, flags)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v != "false")
+    })
+}
+
+fn is_tracked_or_unignored(ctx: &RepoDiffContext<'_>, data_path: &str) -> bool {
+    let tracked = ctx
+        .index
+        .as_ref()
+        .is_some_and(|idx| idx.get_path(Path::new(data_path), 0).is_some());
+    tracked
+        || !ctx
+            .repo
+            .is_path_ignored(Path::new(data_path))
+            .unwrap_or(false)
+}
+
+fn index_has_prefix(index: &git2::Index, prefix: &str) -> bool {
+    let prefix_bytes = prefix.as_bytes();
+    let (mut lo, mut hi) = (0usize, index.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let Some(entry) = index.get(mid) else {
+            return false;
+        };
+        if entry.path.as_slice() < prefix_bytes {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    index
+        .get(lo)
+        .is_some_and(|e| e.path.as_slice().starts_with(prefix_bytes))
+}
+
+fn disk_matches_tree(
+    ctx: &RepoDiffContext<'_>,
+    tree: &git2::Tree<'_>,
+    data_path: &str,
+    disk_path: &Path,
+    expected: (git2::Oid, i32),
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(disk_path) else {
+        return false;
+    };
+    let (expected_oid, expected_mode) = expected;
+    if let Some(entry) = ctx
+        .index
+        .as_ref()
+        .and_then(|idx| idx.get_path(Path::new(data_path), 0))
+    {
+        if stat_matches_index(&entry, &meta, ctx.respect_filemode, ctx.index_mtime_secs) {
+            return entry.id == expected_oid
+                && modes_match(entry.mode as i32, expected_mode, ctx.respect_filemode);
+        }
+    }
+
+    let Some(disk_mode) = disk_git_mode(&meta) else {
+        return false;
+    };
+    if !modes_match(disk_mode, expected_mode, ctx.respect_filemode) {
+        return false;
+    }
+    if meta.file_type().is_symlink() {
+        let Ok(target) = std::fs::read_link(disk_path) else {
+            return false;
+        };
+        return git2::Oid::hash_object(
+            git2::ObjectType::Blob,
+            target.as_os_str().as_encoded_bytes(),
+        )
+        .ok()
+            == Some(expected_oid);
+    }
+    if git2::Oid::hash_file(git2::ObjectType::Blob, disk_path).ok() == Some(expected_oid) {
+        return true;
+    }
+    if path_may_have_clean_filter(ctx, data_path) {
+        let mut opts = git2::DiffOptions::new();
+        opts.pathspec(data_path).disable_pathspec_match(true);
+        if let Ok(diff) = ctx
+            .repo
+            .diff_tree_to_workdir_with_index(Some(tree), Some(&mut opts))
+        {
+            return diff.deltas().len() == 0;
+        }
+    }
+    false
+}
+
+fn walk_app_dir(
+    ctx: &RepoDiffContext<'_>,
+    tree: &git2::Tree<'_>,
+    dir_path: &Path,
+    rel_prefix: &str,
+    tree_blobs: &mut std::collections::BTreeMap<String, (git2::Oid, i32)>,
+    changed: &mut BTreeSet<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir_path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        let rel = format!("{rel_prefix}/{name}");
+        if ft.is_dir() {
+            if crate::core::VENDORED_DIR_NAMES.contains(&name.as_str()) {
+                continue;
+            }
+            let data_dir_path = format!("{DATA_DIR}/{rel}");
+            if ctx
+                .repo
+                .is_path_ignored(Path::new(&data_dir_path))
+                .unwrap_or(false)
+            {
+                let rel_slash = format!("{rel}/");
+                let data_slash = format!("{data_dir_path}/");
+                let has_tree = tree_blobs
+                    .range(rel_slash.clone()..)
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with(&rel_slash));
+                let has_index = ctx
+                    .index
+                    .as_ref()
+                    .is_some_and(|idx| index_has_prefix(idx, &data_slash));
+                if !has_tree && !has_index {
+                    continue;
+                }
+            }
+            walk_app_dir(ctx, tree, &entry.path(), &rel, tree_blobs, changed);
+            continue;
+        }
+        if crate::core::is_build_output_path(&rel) {
+            continue;
+        }
+        let data_path = format!("{DATA_DIR}/{rel}");
+        if let Some(expected_sig) = tree_blobs.remove(&rel) {
+            if !disk_matches_tree(ctx, tree, &data_path, &entry.path(), expected_sig) {
+                changed.insert(rel);
+            }
+        } else if is_tracked_or_unignored(ctx, &data_path) {
+            changed.insert(rel);
+        }
     }
 }
 
@@ -812,7 +1155,13 @@ mod tests {
 
 #[cfg(test)]
 mod modification_status_tests {
-    use super::{plugin_modification_status, InstalledRecord, PriorSetup};
+    use super::{InstalledRecord, ModificationStatus, PriorSetup, RepoDiffContext};
+
+    fn plugin_modification_status(ws: &Path, rec: &InstalledRecord) -> ModificationStatus {
+        let repo = git2::Repository::open(ws).ok();
+        let ctx = repo.as_ref().map(RepoDiffContext::new);
+        super::plugin_modification_status(ctx.as_ref(), ws, rec)
+    }
     use crate::triggers::config::TriggerRun;
     use crate::triggers::definition::TriggerDefinition;
     use std::path::{Path, PathBuf};
@@ -1031,6 +1380,181 @@ mod modification_status_tests {
         assert!(
             status.modified,
             "an edited trigger intent must flag modified"
+        );
+    }
+
+    #[test]
+    fn deleting_a_shipped_app_file_marks_modified() {
+        let (_tmp, ws) = temp_workspace();
+        write_data(&ws, "apps/demo/index.html", "<h1>hi</h1>");
+        write_data(&ws, "apps/demo/sub/util.js", "export const x = 1;");
+        let sha = install_commit(&ws, &["apps/demo/index.html", "apps/demo/sub/util.js"]);
+        std::fs::remove_file(ws.join("data/apps/demo/sub/util.js")).unwrap();
+        let status = plugin_modification_status(
+            &ws,
+            &record(
+                Some(&sha),
+                &["apps/demo/index.html", "apps/demo/sub/util.js"],
+            ),
+        );
+        assert!(status.modified);
+        assert_eq!(
+            status.modified_paths,
+            vec!["apps/demo/sub/util.js".to_string()]
+        );
+    }
+
+    #[test]
+    fn deleting_a_shipped_flat_file_marks_modified() {
+        let (_tmp, ws) = temp_workspace();
+        write_data(&ws, "knowhow/demo.md", "notes");
+        let sha = install_commit(&ws, &["knowhow/demo.md"]);
+        std::fs::remove_file(ws.join("data/knowhow/demo.md")).unwrap();
+        let status = plugin_modification_status(&ws, &record(Some(&sha), &["knowhow/demo.md"]));
+        assert!(status.modified);
+        assert_eq!(status.modified_paths, vec!["knowhow/demo.md".to_string()]);
+    }
+
+    #[test]
+    fn editing_nested_app_file_marks_modified() {
+        let (_tmp, ws) = temp_workspace();
+        write_data(&ws, "apps/demo/src/app.js", "v1");
+        let sha = install_commit(&ws, &["apps/demo/src/app.js"]);
+        write_data(&ws, "apps/demo/src/app.js", "v2");
+        let status =
+            plugin_modification_status(&ws, &record(Some(&sha), &["apps/demo/src/app.js"]));
+        assert!(status.modified);
+        assert_eq!(
+            status.modified_paths,
+            vec!["apps/demo/src/app.js".to_string()]
+        );
+    }
+
+    #[test]
+    fn gitignored_untracked_file_in_app_dir_is_not_modified() {
+        let (_tmp, ws) = temp_workspace();
+        std::fs::write(ws.join(".gitignore"), "*.local\n").unwrap();
+        write_data(&ws, "apps/demo/index.html", "<h1>hi</h1>");
+        let sha = install_commit(&ws, &["apps/demo/index.html"]);
+        write_data(&ws, "apps/demo/scratch.local", "ignored");
+        let status =
+            plugin_modification_status(&ws, &record(Some(&sha), &["apps/demo/index.html"]));
+        assert!(
+            !status.modified,
+            "gitignored untracked files must not flag modified: {:?}",
+            status.modified_paths
+        );
+    }
+
+    #[test]
+    fn crlf_file_under_gitattributes_text_eol_lf_is_not_modified() {
+        let (_tmp, ws) = temp_workspace();
+        std::fs::write(ws.join(".gitattributes"), "* text eol=lf\n").unwrap();
+        write_data(&ws, "apps/demo/index.html", "<h1>hi</h1>\r\n");
+        let sha = install_commit(&ws, &["apps/demo/index.html"]);
+        let status =
+            plugin_modification_status(&ws, &record(Some(&sha), &["apps/demo/index.html"]));
+        assert!(
+            !status.modified,
+            "CRLF file normalised by .gitattributes must not flag modified: {:?}",
+            status.modified_paths
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_filemode_false_ignores_exec_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, ws) = temp_workspace();
+        let repo = git2::Repository::open(&ws).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", false)
+            .unwrap();
+        write_data(&ws, "apps/demo/index.html", "<h1>hi</h1>");
+        let sha = install_commit(&ws, &["apps/demo/index.html"]);
+        let p = ws.join("data/apps/demo/index.html");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status =
+            plugin_modification_status(&ws, &record(Some(&sha), &["apps/demo/index.html"]));
+        assert!(
+            !status.modified,
+            "core.filemode=false must ignore exec bit changes: {:?}",
+            status.modified_paths
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_exec_bit_without_owner_exec_is_not_modified() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, ws) = temp_workspace();
+        write_data(&ws, "apps/demo/index.html", "<h1>hi</h1>");
+        let sha = install_commit(&ws, &["apps/demo/index.html"]);
+        let p = ws.join("data/apps/demo/index.html");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o655)).unwrap();
+        let status =
+            plugin_modification_status(&ws, &record(Some(&sha), &["apps/demo/index.html"]));
+        assert!(
+            !status.modified,
+            "group/other exec bits without owner exec must match Git non-exec mode: {:?}",
+            status.modified_paths
+        );
+    }
+
+    #[test]
+    fn tracked_file_added_after_install_then_ignored_still_marks_modified() {
+        let (_tmp, ws) = temp_workspace();
+        write_data(&ws, "apps/demo/index.html", "<h1>hi</h1>");
+        let sha = install_commit(&ws, &["apps/demo/index.html"]);
+        write_data(&ws, "apps/demo/user.cfg", "secret=1");
+        install_commit(&ws, &["apps/demo/user.cfg"]);
+        std::fs::write(ws.join(".gitignore"), "*.cfg\n").unwrap();
+        let status =
+            plugin_modification_status(&ws, &record(Some(&sha), &["apps/demo/index.html"]));
+        assert!(status.modified);
+        assert_eq!(
+            status.modified_paths,
+            vec!["apps/demo/user.cfg".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_app_root_does_not_leak_external_files() {
+        let (_tmp, ws) = temp_workspace();
+        let external = tempfile::tempdir().unwrap();
+        std::fs::write(external.path().join("outside.txt"), "secret").unwrap();
+        write_data(&ws, "apps/demo/index.html", "<h1>hi</h1>");
+        let sha = install_commit(&ws, &["apps/demo/index.html"]);
+        std::fs::remove_dir_all(ws.join("data/apps/demo")).unwrap();
+        std::os::unix::fs::symlink(external.path(), ws.join("data/apps/demo")).unwrap();
+        let status =
+            plugin_modification_status(&ws, &record(Some(&sha), &["apps/demo/index.html"]));
+        assert!(status.modified);
+        assert!(
+            !status
+                .modified_paths
+                .iter()
+                .any(|p| p.contains("outside.txt")),
+            "must not traverse symlinked app root into external files: {:?}",
+            status.modified_paths
+        );
+    }
+
+    #[test]
+    fn gitignored_subdir_without_tracked_files_is_pruned() {
+        let (_tmp, ws) = temp_workspace();
+        std::fs::write(ws.join(".gitignore"), ".cache/\n").unwrap();
+        write_data(&ws, "apps/demo/index.html", "<h1>hi</h1>");
+        let sha = install_commit(&ws, &["apps/demo/index.html"]);
+        write_data(&ws, "apps/demo/.cache/deep/blob.bin", "cached");
+        let status =
+            plugin_modification_status(&ws, &record(Some(&sha), &["apps/demo/index.html"]));
+        assert!(
+            !status.modified,
+            "gitignored subdir must be pruned: {:?}",
+            status.modified_paths
         );
     }
 }

@@ -1,8 +1,11 @@
 import { API, fetchWithDeadline, json, throwIfNotOk } from './_core';
+import { fetchWithOwnerApproval } from '../../store/approvalKey';
 import { WORKSPACE_ID, parseWorkspaceRoute } from '../../utils/basePath';
+import { sha256Bytes } from '../../utils/hmacSha256';
 
 const GATEWAY = '/~/api/v1/diagnostic-bundles';
 const REMOTE_GATEWAYS = '/~/api/v1/remote-gateways';
+const HEADER_REMOTE_PAIRING_ID = 'x-lucidos-remote-pairing-id';
 const LOCAL_OPTIONS_TIMEOUT_MS = 12_000;
 const REMOTE_OPTIONS_TIMEOUT_MS = 25_000;
 const LOCAL_SUBMIT_TIMEOUT_MS = 120_000;
@@ -30,6 +33,7 @@ export interface DiagnosticOptions {
   unreachable_gateways: string[];
   note_max_chars: number;
   note_consent: string;
+  source_pairing_id?: string;
 }
 
 export interface DiagnosticSent {
@@ -61,7 +65,15 @@ export async function diagnosticOptions(contextual: boolean): Promise<Diagnostic
   const timeoutMs = remote ? REMOTE_OPTIONS_TIMEOUT_MS : LOCAL_OPTIONS_TIMEOUT_MS;
   const response = await fetchWithDeadline(`${base}/options?${query}`, {}, timeoutMs);
   await throwIfNotOk(response, { routeMismatch: false });
-  return response.json();
+  const data = (await response.json()) as DiagnosticOptions;
+  if (remote) {
+    const pairingId = response.headers.get(HEADER_REMOTE_PAIRING_ID)?.trim();
+    if (!pairingId) {
+      throw new Error('The remote gateway pairing identity is unavailable. Reopen diagnostics and try again.');
+    }
+    return { ...data, source_pairing_id: pairingId };
+  }
+  return data;
 }
 
 export interface DiagnosticDraft {
@@ -70,22 +82,61 @@ export interface DiagnosticDraft {
   note: string | null;
 }
 
-async function submit(path: 'send' | 'download', draft: DiagnosticDraft): Promise<Response> {
+function sha256Hex(text: string): string {
+  const digest = sha256Bytes(new TextEncoder().encode(text));
+  let hex = '';
+  for (let i = 0; i < digest.length; i++) {
+    hex += digest[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+async function submit(
+  path: 'send' | 'download',
+  draft: DiagnosticDraft,
+  sourcePairingId?: string,
+): Promise<Response> {
   const { base, source, remote } = diagnosticTarget();
+  const pairingId = sourcePairingId?.trim();
+  if (remote && !pairingId) {
+    throw new Error('The remote gateway pairing identity is unavailable. Reopen diagnostics and try again.');
+  }
+  const approvalScope = remote ? `${source}@${pairingId}` : source;
   const timeoutMs = remote ? REMOTE_SUBMIT_TIMEOUT_MS : LOCAL_SUBMIT_TIMEOUT_MS;
-  const response = await fetchWithDeadline(`${base}/${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...draft, source }),
-  }, timeoutMs);
+  const body = JSON.stringify({ ...draft, source });
+  const bodySha256 = sha256Hex(body);
+  const response = await fetchWithOwnerApproval(
+    {
+      cardKind: path === 'send' ? 'diagnostic-send' : 'diagnostic-download',
+      threadId: approvalScope,
+      cardOrRequestId: bodySha256,
+      decision: path,
+    },
+    (approvalHeaders) =>
+      fetchWithDeadline(
+        `${base}/${path}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...approvalHeaders },
+          body,
+        },
+        timeoutMs,
+      ),
+  );
   await throwIfNotOk(response, { routeMismatch: false });
   return response;
 }
 
-export async function sendDiagnostics(draft: DiagnosticDraft): Promise<DiagnosticSent> {
-  return (await submit('send', draft)).json();
+export async function sendDiagnostics(
+  draft: DiagnosticDraft,
+  sourcePairingId?: string,
+): Promise<DiagnosticSent> {
+  return (await submit('send', draft, sourcePairingId)).json();
 }
 
-export async function downloadDiagnostics(draft: DiagnosticDraft): Promise<Blob> {
-  return (await submit('download', draft)).blob();
+export async function downloadDiagnostics(
+  draft: DiagnosticDraft,
+  sourcePairingId?: string,
+): Promise<Blob> {
+  return (await submit('download', draft, sourcePairingId)).blob();
 }

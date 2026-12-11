@@ -213,6 +213,13 @@ The bullet above covers a whole region leaving with its pane. A lone control is 
 
 The worked example is `.thread-toggle-slot` in `styles/panels/shell.css`. `styles/__tests__/header-drawer-toggle-pinned.test.ts` and `e2e/header-drawer-toggle-pinned-desktop.spec.ts` pin it. A geometry transition also puts a control under the kill-list bullet, so the two land in the same change.
 
+### Keep icons in place
+
+An icon button should stay under the pointer when clicked, especially when clicking it adds or removes sibling controls. Chasing a toggle across a toolbar to undo the click you just made is a layout bug.
+
+- In a right-anchored cluster (such as `.content-header-actions`), conditional controls revealed by a toggle sit to its **left**. Never place them between the toggle and the right anchor. In a left-anchored cluster, they sit to its **right**.
+- Worked example: `filePreviewContentActions` (`components/layout/ContentHeaderActions.tsx`). `diff-side-by-side` and `wrap-toggle` sit left of `diff-whole-file` and `source-toggle`. Toggling either one keeps its icon under the cursor (`components/layout/__tests__/file-preview-content-actions.test.ts`).
+
 ### Header titles centre on the pane
 
 All four title rows have one shape. They are the desktop drawer's `.threads-header-title`, the Conversation pane's `.pane-header-brand-label`, the Canvas pane's `.pane-header-content-title`, and `.header-nav-cluster` on both mobile rows. The leading and trailing clusters stay in flow at the row's ends. The title cluster is absolutely centred over them at `clamp(min-span, 100% - 2 * <reserve>, span)`. On the Canvas row the `span` is itself a clamp. It grows past `--desktop-nav-span` only out of room beyond `--content-unfolded-reserve`, up to `--desktop-content-title-span-max` (ADR 0399).

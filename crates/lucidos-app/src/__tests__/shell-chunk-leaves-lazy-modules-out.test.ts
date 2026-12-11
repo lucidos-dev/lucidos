@@ -24,6 +24,8 @@ const LAZY = [
   'components/chat/LucidosControlMenu.tsx',
   'components/chat/MicrophonePicker.tsx',
   'components/widgets/WidgetMenu.tsx',
+  'components/picker/WorkspacePicker.tsx',
+  'utils/remoteWorkspaceOpen.ts',
 ];
 
 const EAGER = [

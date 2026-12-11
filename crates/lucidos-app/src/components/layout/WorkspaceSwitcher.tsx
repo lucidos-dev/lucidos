@@ -7,6 +7,9 @@ import { LoadingFade } from '../shared/LoadingFade';
 import { Disclosure } from '../shared/Disclosure';
 import { SkeletonProvider, SkText, SkBlock } from '../shared/Skeleton';
 import { useDelayedFlag } from '../../hooks/useDelayedLoading';
+import { useWorkspaceOpening } from '../../hooks/useWorkspaceOpening';
+import { abortWarmRemoteWorkspaces } from '../../utils/remoteWarmAbort';
+import type { WorkspaceClientMismatch } from '../../utils/workspaceClientMismatch';
 import { CheckIcon, ChevronDownIcon } from '../shared/icons';
 import { listRemoteWorkspaces, listWorkspacesWithOrder, type WorkspaceStatus } from '../../api/client/control';
 import { adoptWorkspaceDisplayName } from '../../store/actions/workspace-label';
@@ -42,6 +45,15 @@ import { REMOTE_GATEWAY } from '../../utils/basePath';
 import { workspaceState, workspaceStateLabel } from '../../utils/workspaceState';
 
 const DEFAULT_SKELETON_ROWS = 2;
+let remoteOpenModule: typeof import('../../utils/remoteWorkspaceOpen') | null = null;
+
+function loadRemoteWorkspaceOpen(): Promise<typeof import('../../utils/remoteWorkspaceOpen')> {
+  if (remoteOpenModule !== null) return Promise.resolve(remoteOpenModule);
+  return import('../../utils/remoteWorkspaceOpen').then((mod) => {
+    remoteOpenModule = mod;
+    return mod;
+  });
+}
 
 const SWITCHER_ACTION_INDENT = 'brand-menu-ws-action-under-dot';
 
@@ -160,6 +172,10 @@ function remoteShutReason(view: RemoteGatewayView): string {
   return `${view.unreachable}${lastSeen}`;
 }
 
+function OpeningLabel() {
+  return <span class="brand-menu-ws-opening running-shimmer" role="status">Opening</span>;
+}
+
 function remoteSwitcherRow({ key: route, workspace: w, view }: RemoteSwitcherEntry, props: SwitcherListProps) {
   const { currentId, onOpenRemote } = props;
   const opening = props.openingRoute === route;
@@ -218,17 +234,15 @@ function remoteSwitcherRow({ key: route, workspace: w, view }: RemoteSwitcherEnt
       key={route}
     >
       {body}
-      {showOpening && (
-        <span class="brand-menu-ws-opening running-shimmer" role="status">
-          Opening
-        </span>
-      )}
+      {showOpening && <OpeningLabel />}
     </a>
   );
 }
 
 function switcherRow(w: WorkspaceStatus, props: SwitcherListProps) {
   const { currentId, manageHref, onActivate, onNavigate, onContext } = props;
+  const opening = props.openingRoute === w.id;
+  const showOpening = opening && props.openingShown;
   const state = workspaceState(w);
   const stateLabel = workspaceStateLabel(w);
   const dot = (
@@ -299,7 +313,9 @@ function switcherRow(w: WorkspaceStatus, props: SwitcherListProps) {
       type="button"
       class="brand-menu-ws-row"
       role="menuitem"
-      aria-label={`Switch to ${w.name} · ${stateLabel}`}
+      aria-label={`Switch to ${w.name} · ${showOpening ? 'Opening' : stateLabel}`}
+      aria-busy={opening || undefined}
+      aria-disabled={opening || undefined}
       onClick={(e: MouseEvent) => onActivate(w, e)}
       onAuxClick={middleClickActivates(state) ? middleClickHandler((e) => onActivate(w, e)) : undefined}
       key={w.id}
@@ -307,6 +323,7 @@ function switcherRow(w: WorkspaceStatus, props: SwitcherListProps) {
     >
       {dot}
       {name}
+      {showOpening && <OpeningLabel />}
     </button>
   );
 }
@@ -394,7 +411,7 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
     manageHref,
   );
   const contextId = useSignal<string | null>(null);
-  const opening = useSignal<{ id: object; route: string; shown: boolean } | null>(null);
+  const opening = useWorkspaceOpening();
 
   useEffect(() => {
     if (!expanded.value) return;
@@ -410,8 +427,8 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
       rememberRemoteListings(data);
       remote.value = { status: 'loaded', data };
       if (!data.some((view) => view.workspaces.length > 0)) return;
-      void import('../../utils/remoteWorkspaceOpen').then(({ warmRemoteWorkspaces }) => {
-        if (live) warmRemoteWorkspaces(data, WORKSPACE_ID);
+      void loadRemoteWorkspaceOpen().then(({ warmRemoteWorkspaces }) => {
+        if (live && expanded.value && !opening.blocked()) warmRemoteWorkspaces(data, WORKSPACE_ID);
       }).catch(() => {});
     }).catch((e) => {
       if (!live) return;
@@ -433,7 +450,7 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
       });
     return () => {
       live = false;
-      opening.value = null;
+      opening.clear();
     };
   }, [expanded.value]);
 
@@ -441,41 +458,41 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
   const showSkeleton = useDelayedFlag(expanded.value && loading);
   const placeholder = <WorkspaceSwitcherSkeleton rows={skeleton.rows} manage={skeleton.manage} />;
 
-  const open = (w: WorkspaceStatus, mode: WorkspaceOpenMode) => {
+  function open(route: string, name: string, mode: WorkspaceOpenMode, preflight = false): void {
+    if (opening.blocked()) return;
     contextId.value = null;
-    onClose();
-    void openWorkspaceIn(mode, w.id).catch((e: unknown) => {
-      showToast(`Could not open ${w.name}: ${errorDetail(e)}`, 'error');
-    });
-  };
-
-  function onOpenRemote(route: string, mode: WorkspaceOpenMode, booting: boolean): void {
-    if (opening.value !== null) return;
-    const report = (e: unknown) => showToast(`Could not open ${route}: ${errorDetail(e)}`, 'error');
-    if (mode === 'separate' || booting) {
+    const report = (e: unknown) => showToast(`Could not open ${name}: ${errorDetail(e)}`, 'error');
+    if (mode === 'separate') {
       onClose();
       void openWorkspaceIn(mode, route).catch(report);
       return;
     }
-    const id = {};
-    opening.value = { id, route, shown: false };
-    contextId.value = null;
-    const active = () => opening.value?.id === id;
-    const reveal = () => {
-      if (active()) opening.value = { id, route, shown: true };
+    const attempt = opening.begin(route);
+    if (!attempt) return;
+    const navigate = (): Promise<WorkspaceClientMismatch | null | void> => {
+      if (preflight) {
+        if (remoteOpenModule !== null) return remoteOpenModule.openRemoteInPlace(route, attempt);
+        return loadRemoteWorkspaceOpen().then(({ openRemoteInPlace }) => {
+          if (attempt.signal.aborted) return null;
+          return openRemoteInPlace(route, attempt);
+        });
+      }
+      return openWorkspaceIn(mode, route);
     };
-    void import('../../utils/remoteWorkspaceOpen').then(({ openRemoteInPlace }) => {
-      if (active()) return openRemoteInPlace(route, active, reveal);
-    }).then(async (mismatch) => {
-      if (!active() || !mismatch) return;
+    void navigate().then(async (mismatch) => {
+      if (attempt.signal.aborted) return;
+      if (!mismatch) {
+        attempt.releaseAfterNavigation();
+        return;
+      }
       const { showWorkspaceClientMismatch } = await import('../shared/WorkspaceClientMismatchDialog');
-      if (!active()) return;
-      opening.value = null;
+      if (attempt.signal.aborted) return;
+      opening.clear();
       onClose();
       void showWorkspaceClientMismatch(mismatch).catch(report);
     }).catch((e: unknown) => {
-      if (!active()) return;
-      opening.value = null;
+      if (attempt.signal.aborted) return;
+      opening.clear();
       report(e);
     });
   }
@@ -489,6 +506,10 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
         expanded: expanded.value,
         onToggle: () => {
           expanded.value = !expanded.value;
+          if (!expanded.value) {
+            opening.clear();
+            abortWarmRemoteWorkspaces();
+          }
           rememberWorkspaceSwitcherExpanded(expanded.value);
         },
         onNavigate: onClose,
@@ -504,18 +525,18 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
             manageHref,
             onActivate: (w, e) => {
               const mode = openModeForClick(e);
-              if (mode !== null) open(w, mode);
+              if (mode !== null) open(w.id, w.name, mode);
             },
             onNavigate: onClose,
             contextId: contextId.value,
             onContext: (id) => { contextId.value = id; },
-            onAlternate: open,
+            onAlternate: (w, mode) => open(w.id, w.name, mode),
             remote: remote.value.status === 'loaded' ? remote.value.data : cachedRemote.current,
             remoteError: remote.value.status === 'failed' ? remote.value.error : null,
             order: order.value,
-            openingRoute: opening.value?.route,
-            openingShown: opening.value?.shown,
-            onOpenRemote,
+            openingRoute: opening.state.value?.route,
+            openingShown: opening.state.value?.shown,
+            onOpenRemote: (route, mode, booting) => open(route, route, mode, !booting),
           })}
         </LoadingFade>
       </Disclosure>

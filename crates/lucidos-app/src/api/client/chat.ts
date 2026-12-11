@@ -8,7 +8,7 @@ import type { Loadable } from '../../store/types';
 import type { Band, ChatRequestBody, CodingAgent } from '../types';
 import { SIDE_QUESTION_TIMEOUT_MS } from '@lucidos/engine-constants';
 import type { ComposeReportWire } from '../../store/composeReport';
-import { canonicalAnswerDecision, fetchWithOwnerApproval } from '../../store/approvalKey';
+const loadApprovalKey = () => import('../../store/approvalKey');
 
 export interface HealthInfo {
   status: string;
@@ -309,6 +309,7 @@ export async function answerThreadQuestion(
   placement: AnswerPlacement,
   acceptedCompose?: (report: ComposeReportWire | null | undefined) => void,
 ): Promise<boolean> {
+  const { canonicalAnswerDecision, fetchWithOwnerApproval } = await loadApprovalKey();
   const res = await fetchWithOwnerApproval(
     {
       cardKind: 'answer-question',
@@ -352,6 +353,7 @@ export async function postMcpConsent(
   const body: Record<string, unknown> = { request_id: requestId, allowed };
   if (persistScope) body.persist_scope = persistScope;
   if (alwaysDeny) body.always_deny = true;
+  const { fetchWithOwnerApproval } = await loadApprovalKey();
   const resp = await fetchWithOwnerApproval(
     {
       cardKind: 'coding-agent-permission',
@@ -382,6 +384,7 @@ export async function postCommandConsent(
   const body: Record<string, unknown> = { request_id: requestId, allowed };
   if (persistScope) body.persist_scope = persistScope;
   if (alwaysDeny) body.always_deny = true;
+  const { fetchWithOwnerApproval } = await loadApprovalKey();
   const resp = await fetchWithOwnerApproval(
     {
       cardKind: 'command-permission',
@@ -410,6 +413,7 @@ export async function postMcpPermissionConsent(
 ): Promise<void> {
   const body: Record<string, unknown> = { request_id: requestId, allowed };
   if (persistScope) body.persist_scope = persistScope;
+  const { fetchWithOwnerApproval } = await loadApprovalKey();
   const resp = await fetchWithOwnerApproval(
     {
       cardKind: 'mcp-permission',

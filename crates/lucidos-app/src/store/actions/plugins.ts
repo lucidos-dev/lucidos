@@ -1,9 +1,9 @@
 import { installedPlugins, panelOverlay } from '../store';
-import { setLoadingIfFresh, toFailed } from '../types';
+import { failedIfFresh, setLoadingIfFresh } from '../types';
 import type { MarketplacePlugin } from '../types';
 import { revealContentPane } from './pane';
 import { pushNavState } from './navigation';
-import { fetchInstalledPlugins } from '../../api/client';
+import { fetchInstalledPlugins, retryTransient } from '../../api/client';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 
 let loadSeq = 0;
@@ -20,12 +20,12 @@ export const installedPluginsSlice: SliceOf<'installed_plugins', number> = {
   },
   fail: (e, seq) => {
     if (seq !== loadSeq) return;
-    installedPlugins.value = toFailed(e);
+    installedPlugins.value = failedIfFresh(installedPlugins.peek(), e);
   },
 };
 
 export function loadInstalledPlugins(): Promise<void> {
-  return loadSlice('installed_plugins', installedPluginsSlice, () => fetchInstalledPlugins());
+  return loadSlice('installed_plugins', installedPluginsSlice, () => retryTransient(() => fetchInstalledPlugins()));
 }
 
 export function openPluginDetail(plugin: MarketplacePlugin): void {

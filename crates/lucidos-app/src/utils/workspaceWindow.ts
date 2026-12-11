@@ -5,6 +5,7 @@ import { parseWorkspaceRoute, workspaceRouteUrlSegment } from './basePath';
 import { isMac, isStandalone, isTauri } from './platform';
 import type { ClickModifiers } from './documentNavigation';
 import { openNewTab } from './newTab';
+import { abortWarmRemoteWorkspaces } from './remoteWarmAbort';
 import { showWorkspaceInNativeWindow } from './tauri';
 import { landingHash, type WorkspaceLanding } from './workspaceLanding';
 import type { WorkspaceState } from './workspaceState';
@@ -79,6 +80,7 @@ export async function openWorkspaceIn(
   landing?: WorkspaceLanding,
 ): Promise<void> {
   if (mode === 'in-place') {
+    abortWarmRemoteWorkspaces();
     const route = parseWorkspaceRoute(id);
     if (route?.gateway === null) markSplashQuiet(route.slug);
     openWorkspace(id, landing);

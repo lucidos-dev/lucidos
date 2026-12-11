@@ -35,6 +35,9 @@ describe('ApprovalOobModal', () => {
 
     render(<ApprovalOobModal />, host);
 
+    expect(host.textContent).toContain(
+      'Setting up a passkey also requires that code once, then lets future sessions verify with your passkey.',
+    );
     const errorEl = host.querySelector('[data-role="approval-webauthn-error"]');
     expect(errorEl?.textContent).toBe('Passkey setup did not complete.');
 

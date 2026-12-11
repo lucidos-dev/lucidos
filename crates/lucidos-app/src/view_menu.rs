@@ -49,13 +49,55 @@ impl ViewMenuPane {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ViewMenuAction {
+    Show,
+    Focus,
+    Hide,
+}
+
+impl ViewMenuAction {
+    #[cfg(test)]
+    const ALL: [Self; 3] = [Self::Show, Self::Focus, Self::Hide];
+
+    #[cfg(test)]
+    fn id(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::Focus => "focus",
+            Self::Hide => "hide",
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Show => "Show",
+            Self::Focus => "Focus",
+            Self::Hide => "Hide",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ViewMenuItemState {
     pane: ViewMenuPane,
     shown: bool,
+    #[serde(default)]
+    action: Option<ViewMenuAction>,
     enabled: bool,
     accelerator: Option<String>,
+}
+
+impl ViewMenuItemState {
+    fn resolved_action(&self) -> ViewMenuAction {
+        self.action.unwrap_or(if self.shown {
+            ViewMenuAction::Hide
+        } else {
+            ViewMenuAction::Show
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,11 +109,9 @@ struct Rendered {
 
 fn render(pane: ViewMenuPane, pushed: Option<&[ViewMenuItemState]>) -> Rendered {
     let state = pushed.and_then(|items| items.iter().find(|item| item.pane == pane));
-    let verb = if state.is_some_and(|s| s.shown) {
-        "Hide"
-    } else {
-        "Show"
-    };
+    let verb = state
+        .map_or(ViewMenuAction::Show, ViewMenuItemState::resolved_action)
+        .verb();
     Rendered {
         text: format!("{verb} {}", pane.title()),
         enabled: state.is_some_and(|s| s.enabled),
@@ -145,24 +185,30 @@ pub(crate) fn set_view_menu_state(window: tauri::Window, items: Vec<ViewMenuItem
 mod tests {
     use super::*;
 
-    fn state(pane: ViewMenuPane, shown: bool, enabled: bool) -> ViewMenuItemState {
+    fn state(pane: ViewMenuPane, action: ViewMenuAction, enabled: bool) -> ViewMenuItemState {
         ViewMenuItemState {
             pane,
-            shown,
+            shown: action != ViewMenuAction::Show,
+            action: Some(action),
             enabled,
             accelerator: None,
         }
     }
 
     #[test]
-    fn a_shown_pane_offers_hide_and_a_hidden_one_offers_show() {
+    fn each_action_renders_its_verb() {
         let pushed = [
-            state(ViewMenuPane::ThreadDrawer, true, true),
-            state(ViewMenuPane::Dashboard, false, true),
+            state(ViewMenuPane::ThreadDrawer, ViewMenuAction::Focus, true),
+            state(ViewMenuPane::ThreadPane, ViewMenuAction::Hide, true),
+            state(ViewMenuPane::Dashboard, ViewMenuAction::Show, true),
         ];
         assert_eq!(
             render(ViewMenuPane::ThreadDrawer, Some(&pushed)).text,
-            "Hide Thread Drawer"
+            "Focus Thread Drawer"
+        );
+        assert_eq!(
+            render(ViewMenuPane::ThreadPane, Some(&pushed)).text,
+            "Hide Thread Pane"
         );
         assert_eq!(
             render(ViewMenuPane::Dashboard, Some(&pushed)).text,
@@ -182,7 +228,7 @@ mod tests {
 
     #[test]
     fn render_carries_the_enabled_flag_and_the_accelerator() {
-        let mut drawer = state(ViewMenuPane::ThreadDrawer, false, false);
+        let mut drawer = state(ViewMenuPane::ThreadDrawer, ViewMenuAction::Show, false);
         drawer.accelerator = Some("Ctrl+Shift+1".to_string());
         let rendered = render(ViewMenuPane::ThreadDrawer, Some(&[drawer]));
         assert_eq!(
@@ -208,17 +254,48 @@ mod tests {
     }
 
     #[test]
+    fn every_action_id_matches_its_serde_id() {
+        for action in ViewMenuAction::ALL {
+            assert_eq!(
+                serde_json::to_value(action).unwrap(),
+                serde_json::Value::String(action.id().to_string())
+            );
+        }
+    }
+
+    #[test]
     fn the_page_payload_deserializes() {
         let items: Vec<ViewMenuItemState> = serde_json::from_str(
-            r#"[{"pane":"content-pane","shown":true,"enabled":true,"accelerator":"Ctrl+Shift+3"},
-                {"pane":"dashboard","shown":false,"enabled":false,"accelerator":null}]"#,
+            r#"[{"pane":"content-pane","shown":true,"action":"focus","enabled":true,"accelerator":"Ctrl+Shift+3"},
+                {"pane":"dashboard","shown":false,"action":"show","enabled":false,"accelerator":null}]"#,
         )
         .unwrap();
         assert_eq!(
-            render(ViewMenuPane::ContentPane, Some(&items)).accelerator,
-            Some("Ctrl+Shift+3".to_string())
+            render(ViewMenuPane::ContentPane, Some(&items)),
+            Rendered {
+                text: "Focus Content Pane".to_string(),
+                enabled: true,
+                accelerator: Some("Ctrl+Shift+3".to_string()),
+            }
         );
         assert!(!render(ViewMenuPane::Dashboard, Some(&items)).enabled);
+    }
+
+    #[test]
+    fn a_legacy_payload_without_action_falls_back_to_shown() {
+        let items: Vec<ViewMenuItemState> = serde_json::from_str(
+            r#"[{"pane":"thread-drawer","shown":true,"enabled":true,"accelerator":"Ctrl+Shift+1"},
+                {"pane":"dashboard","shown":false,"enabled":true,"accelerator":null}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            render(ViewMenuPane::ThreadDrawer, Some(&items)).text,
+            "Hide Thread Drawer"
+        );
+        assert_eq!(
+            render(ViewMenuPane::Dashboard, Some(&items)).text,
+            "Show Dashboard"
+        );
     }
 
     #[test]
@@ -237,5 +314,15 @@ mod tests {
             .join(", ");
         let panes = format!("export const VIEW_MENU_PANES = [{ids}] as const;");
         assert!(ts.contains(&panes), "utils/tauri.ts must carry `{panes}`");
+        let actions = ViewMenuAction::ALL
+            .iter()
+            .map(|action| format!("'{}'", action.id()))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let action_type = format!("export type ViewMenuAction = {actions};");
+        assert!(
+            ts.contains(&action_type),
+            "utils/tauri.ts must carry `{action_type}`"
+        );
     }
 }

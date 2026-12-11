@@ -1,3 +1,4 @@
+import { signal } from '@preact/signals';
 import {
   mobileView, setMobileView, splitRatio, threadDrawerOpen, threadDrawerWidth,
   DEFAULT_DRAWER_WIDTH, THREAD_DRAWER_WIDTH_KEY,
@@ -147,6 +148,8 @@ export function computeDrawerShortcutAction(
   return 'close';
 }
 
+export const drawerHighlightNonce = signal(0);
+
 export function focusOrToggleThreadDrawer(): boolean {
   if (isMobile()) { navigateToPane('threads'); return false; }
   const action = computeDrawerShortcutAction(drawnDrawerShown.value, focusedPane.value === 'drawer');
@@ -156,6 +159,7 @@ export function focusOrToggleThreadDrawer(): boolean {
   }
   if (action === 'open-focus' && !showThreadList()) return false;
   focusPaneAndControl('drawer');
+  drawerHighlightNonce.value += 1;
   return true;
 }
 
@@ -222,22 +226,6 @@ export function toggleSplitFromDivider(): void {
   }
   setSplitRatio(0);
   if (focusedPane.value !== 'content') focusPaneAndControl('content');
-}
-
-export function showOrHideThreadPane(): void {
-  setSplitRatio(toggleThreadPaneRatio(drawnSplitRatio.value));
-  moveMarkerOffHiddenPane();
-}
-
-export function showOrHideContentPane(): void {
-  setSplitRatio(toggleContentPaneRatio(drawnSplitRatio.value, splitFitsBoth()));
-  moveMarkerOffHiddenPane();
-}
-
-function moveMarkerOffHiddenPane(): void {
-  const ratio = drawnSplitRatio.value;
-  if (ratio === 0 && focusedPane.value !== 'content') focusPaneAndControl('content');
-  else if (ratio >= 1 && focusedPane.value === 'content') focusPaneAndControl('thread');
 }
 
 export function toggleThreadPane(): void {

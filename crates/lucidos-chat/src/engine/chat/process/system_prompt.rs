@@ -48,16 +48,8 @@ pub(crate) fn coding_surface_section(has_lucidos_source: bool) -> &'static str {
     }
 }
 
-/// INVARIANT: Nudges the Lucidos chat agent to use the `ask_user_question` tool for any
-/// choice-shaped question instead of writing the options as plaintext markdown.
-///
-/// The DANGLING ITEM paragraph extends the QUESTION-SHAPE test above, which is
-/// syntactic: it fires on a question mark or a bulleted list. A decision
-/// phrased as a plain statement carries neither and passes straight through.
-/// That declarative form is the common failure, not the rare one. Naming an
-/// outstanding, parked, or unblocked item is such a decision, as is a
-/// recommendation, diagnosed fix, or offer. The paragraph routes all of them
-/// to a card in the same turn instead of `request_read: true`.
+/// INVARIANT: Every question that needs an answer goes on a card.
+/// That includes decisions implied by a statement about what is left to do.
 ///
 /// ANSWER FIRST closes with the menu-as-addendum clause because the paragraph
 /// used to be one-sided. Its heading promised "then offer choices" while its
@@ -82,32 +74,21 @@ pub(crate) fn coding_surface_section(has_lucidos_source: bool) -> &'static str {
 /// Unscoped it contradicts the long-running-work section, which routes a
 /// background task to `await_event` on `BackgroundBashCompleted`.
 ///
-/// Mirrored for coding agents by `agent_session::prompts::{ASK_USER_QUESTION_RULE,
-/// CODEX_ASK_USER_QUESTION_RULE}` and by the `ask_user_question` tool
-/// description in `llm::tools::misc`. Change them together.
+/// Keep this rule aligned with the coding-agent prompts and the `ask_user_question` schema.
 /// Composer answers consume compose state in their answer append transaction.
 /// A device-held, unconfirmed pick grants no authority and does not resolve the question.
 pub(crate) const ASK_USER_QUESTION_RULE: &str = "ASKING THE USER QUESTIONS:\n\
-     Use `ask_user_question` for any question with 2-4 discrete answers, \
-     including a binary yes/no. The Lucidos UI renders the options as \
-     clickable buttons; alternatives listed only in your message text force \
-     the user to type their reply instead of tapping. The tool's own schema \
-     owns the argument rules, `question` being required among them.\n\
-     \n\
-     THE TRIGGER IS QUESTION-SHAPE, NOT POSITION IN YOUR REPLY. A mid-stream \
-     checkpoint and an end-of-turn \"what next, a, b or c?\" menu both become \
-     buttons. If you find yourself typing a question mark, or writing a \
-     bulleted list of next-step alternatives, route it through the tool. \
-     Reserve plaintext for genuinely open-ended questions (\"what should I \
-     name this?\") where pre-baked options would be guesses.\n\
+     Use `ask_user_question` for every question you need the user to answer, \
+     never prose. This includes a mid-stream checkpoint or a final \"what next?\" \
+     menu. Give 2-4 options for discrete choices. Ask open-ended questions \
+     with zero or one option; the user can type their answer.\n\
      \n\
      A DANGLING ITEM IS A DECISION IN A STATEMENT'S CLOTHES. Naming something \
      outstanding, parked, or unblocked, an unresolved error (outside trigger \
      runs), OR delivering a design, analysis, \
      audit, concrete recommendations, a diagnosed fix you can act on here, or \
      an offer (\"I can do X\", \"runs once you approve\") hands the user a \
-     fork with no question mark, so the test above misses it — even when asked \
-     for analysis or design only. NEVER strand on idle with `request_read: \
+     fork, even when asked for analysis or design only. NEVER strand on idle with `request_read: \
      true` when there is a way forward in this thread: `request_read: true` is \
      only for a standalone answer, lookup, report, or info to act on outside \
      this thread (no continuation here). When a way forward exists here, put \

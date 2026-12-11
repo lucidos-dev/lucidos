@@ -228,10 +228,9 @@ mod question_reask_tests {
     }
 
     #[test]
-    fn the_prose_nudge_keeps_the_open_ended_carve_out() {
+    fn the_prose_nudge_routes_open_ended_questions_to_cards() {
         let prose = QuestionReaskCause::AskedInProse.instruction();
-        assert!(prose.contains("open-ended"));
-        assert!(prose.contains("would be guesses"));
+        assert!(prose.contains("zero or one option for an open-ended question"));
     }
 
     #[test]

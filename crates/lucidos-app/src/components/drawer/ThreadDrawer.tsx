@@ -3,7 +3,7 @@ import type { ComponentChildren, RefObject } from 'preact';
 import { useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'preact/hooks';
 import { memo } from 'preact/compat';
 import { batch, computed, effect, signal, useSignal } from '@preact/signals';
-import { threadMap, focusedThreadId, threadsLoaded, effectiveThreadStatus, getThreadDisplaySection, threadSearchQuery, threadSearchResults, threadHasMore, threadLoadingMore, archiveThreadCount, drawerGrouping, setDrawerGrouping, selectedOngoingGroup, setSelectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, isSplitOngoingGroup, type OngoingFilter, type OngoingPart, type SplitOngoingGroup, ONGOING_GROUPS, type OngoingGroup, repositories, focusedPane, scaledDurationMs, showToast, ALL_CHANNELS, clearThreadFilter } from '../../store/store';
+import { threadMap, focusedThreadId, threadsLoaded, effectiveThreadStatus, getThreadDisplaySection, threadSearchQuery, threadSearchResults, threadHasMore, threadLoadingMore, archiveThreadCount, drawerGrouping, setDrawerGrouping, selectedOngoingGroup, setSelectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, isSplitOngoingGroup, type OngoingFilter, type OngoingPart, type SplitOngoingGroup, ONGOING_GROUPS, type OngoingGroup, repositories, focusedPane, mobileView, scaledDurationMs, showToast, ALL_CHANNELS, clearThreadFilter } from '../../store/store';
 import { drawnDrawerShown, drawnDrawerWidth } from '../layout/drawnLayout';
 import { appliedThreadFilter, type ThreadFilterSelection } from '../../store/appliedThreadFilter';
 import { resolveScope, resolveCodingAgent } from '../../store/composeSelections';
@@ -12,7 +12,7 @@ import { threadPassesChannelFilter } from '../../store/threadFilter';
 import { threadFilterPanelOpen, closeThreadFilterPanel } from '../../store/threadFilterPanel';
 import { ThreadFilterCover } from './ThreadFilterCover';
 import { LeavingViewSnapshot, type LeavingDrawing } from './LeavingViewDrawing';
-import { focusPane, showThreadList } from '../../store/actions/pane';
+import { drawerHighlightNonce, focusPane, showThreadList } from '../../store/actions/pane';
 import { focusThread } from '../../store/actions/threads';
 import { archiveAllPhase, handleArchiveAll } from '../../store/actions/archive-all';
 import { landingGroupFor, openListedThread, openOngoingThread } from '../../store/actions/event-navigation';
@@ -47,7 +47,7 @@ import { useRowActionsGesture } from '../shared/useRowActionsGesture';
 import { RowWindowContext, WindowedRows, replanDrawerRowWindow, revealDrawerRow, rowWindowIsMounted, useRowWindowController } from './WindowedRows';
 import { getRemPx } from '../../utils/dom';
 import { clearStackedMark, placeStackedMark } from './agentMarkLift';
-import { isMobile } from '../../utils/viewport';
+import { isMobile, viewportIsMobile } from '../../utils/viewport';
 import { scrollBehavior } from '../../utils/motion';
 import type { ThreadSearchResult } from '../../api/threads';
 import { FolderIcon, PinIcon, CurrentIcon, HoldIcon, ArchiveIcon, BlockedIcon, ReviewIcon, InFlightIcon, SearchIcon, ChevronRightIcon, ClaudeIcon, CodexIcon, CopilotIcon, PiIcon } from '../shared/icons';
@@ -157,7 +157,12 @@ const navNodes = signal<DrawerNavNode[]>([]);
 
 function usePublishedNavNodes(build: () => DrawerNavNode[], key: string): void {
     useEffect(() => {
-        navNodes.value = build();
+        const next = build();
+        navNodes.value = next;
+        const current = highlightedKey.peek();
+        if (current && !next.some(n => nodeKey(n) === current)) {
+            highlightedKey.value = null;
+        }
         return () => { navNodes.value = []; };
     }, [key]);
 }
@@ -166,9 +171,21 @@ export function selectHighlighted() {
     const key = highlightedKey.value;
     if (!key) return;
     const node = navNodes.value.find(n => nodeKey(n) === key);
-    if (node?.kind === 'section') toggleSectionCollapse(node.sectionKey);
-    else if (node?.kind === 'tile') pressOngoingTile(node.group);
-    else if (!isSectionNavKey(key)) openKeyedThread(key);
+    if (!node) {
+        clearHighlight();
+        return;
+    }
+    if (node.kind === 'section') toggleSectionCollapse(node.sectionKey);
+    else if (node.kind === 'tile') pressOngoingTile(node.group);
+    else openKeyedThread(node.id);
+}
+
+function clearHighlight(): void {
+    highlightedKey.value = null;
+}
+
+function drawerOwnsFocus(): boolean {
+    return viewportIsMobile.value ? mobileView.value === 'threads' : focusedPane.value === 'drawer';
 }
 
 function pressOngoingTile(group: OngoingGroup): void {
@@ -177,6 +194,7 @@ function pressOngoingTile(group: OngoingGroup): void {
 }
 
 function openKeyedThread(id: string): void {
+    clearHighlight();
     const searchResult = threadSearchResults.value;
     if (threadSearchQuery.value.trim().length > 0 && searchResult.status === 'loaded') {
         const match = searchResult.data.find((r: ThreadSearchResult) => r.thread_id === id);
@@ -205,7 +223,7 @@ export function stepFocusedThreadInList(delta: 1 | -1): void {
     whenNavNodesPublished(() => {
         const id = stepThreadInList(navNodes.value, focusedThreadId.value, delta);
         if (!id) return;
-        setHighlight(id);
+        scrollNavKeyIntoView(id);
         openKeyedThread(id);
     });
 }
@@ -380,24 +398,86 @@ export function expandHighlighted(): boolean {
     return applyCollapseAction(rightAction(nodes[idx], nodes, idx, liveCollapseState()));
 }
 
+const ONGOING_TILE_COLUMNS = 2;
+
+function tileRegionEnd(nodes: readonly DrawerNavNode[]): number {
+    let i = 0;
+    while (i < nodes.length && nodes[i].kind === 'tile') i++;
+    return i;
+}
+
+function selectedTileIndex(nodes: readonly DrawerNavNode[], tileCount: number): number {
+    for (let i = 0; i < tileCount; i++) {
+        const node = nodes[i];
+        if (node.kind === 'tile' && node.selected) return i;
+    }
+    return 0;
+}
+
+export function stepHighlightIndex(
+    nodes: readonly DrawerNavNode[],
+    currentIdx: number,
+    delta: number,
+    openThreadId: string | null,
+): number {
+    if (nodes.length === 0) return -1;
+    const tileCount = tileRegionEnd(nodes);
+    const hasTiles = tileCount > 0;
+    const stepFrom = (idx: number): number => {
+        if (hasTiles && idx < tileCount) {
+            if (delta > 0) {
+                const below = idx + ONGOING_TILE_COLUMNS;
+                if (below < tileCount) return below;
+                return tileCount < nodes.length ? tileCount : idx;
+            }
+            const above = idx - ONGOING_TILE_COLUMNS;
+            return above >= 0 ? above : idx;
+        }
+        if (delta < 0 && hasTiles && idx === tileCount) {
+            return selectedTileIndex(nodes, tileCount);
+        }
+        const next = idx + delta;
+        if (next < 0) return 0;
+        if (next >= nodes.length) return nodes.length - 1;
+        return next;
+    };
+
+    if (currentIdx >= 0) return stepFrom(currentIdx);
+
+    if (openThreadId) {
+        const openIdx = nodes.findIndex((n) => nodeKey(n) === openThreadId);
+        if (openIdx >= 0) return stepFrom(openIdx);
+    }
+    if (hasTiles) {
+        if (tileCount < nodes.length) return delta > 0 ? tileCount : nodes.length - 1;
+        return selectedTileIndex(nodes, tileCount);
+    }
+    return delta > 0 ? 0 : nodes.length - 1;
+}
+
 export function moveHighlight(delta: number) {
     const nodes = navNodes.value;
     if (nodes.length === 0) return;
-    const idx = highlightedNodeIndex();
-    let next: number;
-    if (idx === -1) {
-        next = delta > 0 ? 0 : nodes.length - 1;
-    } else {
-        next = idx + delta;
-        if (next < 0) next = 0;
-        if (next >= nodes.length) next = nodes.length - 1;
-    }
-    setHighlight(nodeKey(nodes[next]));
+    const searching = threadSearchQuery.value.trim().length > 0;
+    const next = stepHighlightIndex(nodes, highlightedNodeIndex(), delta, searching ? null : focusedThreadId.value);
+    if (next >= 0) setHighlight(nodeKey(nodes[next]));
 }
 
 export function pickInitialHighlight(openThreadId: string | null, navKeys: string[]): string | null {
     if (openThreadId && navKeys.includes(openThreadId)) return openThreadId;
     return navKeys[0] ?? null;
+}
+
+export function pickInitialNavKey(openThreadId: string | null, nodes: readonly DrawerNavNode[]): string | null {
+    if (nodes.length === 0) return null;
+    if (openThreadId && nodes.some((n) => nodeKey(n) === openThreadId)) return openThreadId;
+    const tileCount = tileRegionEnd(nodes);
+    if (tileCount > 0) {
+        return tileCount < nodes.length
+            ? nodeKey(nodes[tileCount])
+            : nodeKey(nodes[selectedTileIndex(nodes, tileCount)]);
+    }
+    return nodeKey(nodes[0]);
 }
 
 function whenNavNodesPublished(then: () => void): void {
@@ -411,9 +491,20 @@ function whenNavNodesPublished(then: () => void): void {
 
 export function seedDrawerHighlight(): void {
     requestAnimationFrame(() => whenNavNodesPublished(() => {
-        highlightedKey.value = pickInitialHighlight(focusedThreadId.value, navNodes.value.map(nodeKey));
+        if (!drawerOwnsFocus()) return;
+        const key = pickInitialNavKey(focusedThreadId.value, navNodes.value);
+        if (key) setHighlight(key);
+        else clearHighlight();
     }));
 }
+
+let lastHighlightNonce = drawerHighlightNonce.value;
+effect(() => {
+    const nonce = drawerHighlightNonce.value;
+    if (nonce === lastHighlightNonce) return;
+    lastHighlightNonce = nonce;
+    seedDrawerHighlight();
+});
 
 export type FoldersReveal =
     | { kind: 'reveal'; section: DrawerSectionKey; collapsedAncestors: string[]; archivedAncestorsToReveal: string[] }
@@ -619,6 +710,14 @@ export function ThreadDrawer({ forceVisible }: { forceVisible?: boolean } = {}) 
         highlightedKey.value = null;
     }, [activeView]);
 
+    useEffect(() => {
+        if (!visible) highlightedKey.value = null;
+    }, [visible]);
+
+    useEffect(() => effect(() => {
+        if (!drawerOwnsFocus()) highlightedKey.value = null;
+    }), []);
+
     const openWidth = `${drawnDrawerWidth.value}px`;
     return (
         <div class={`thread-drawer${visible ? '' : ' thread-drawer-collapsed'}`}
@@ -634,6 +733,13 @@ export function ThreadDrawer({ forceVisible }: { forceVisible?: boolean } = {}) 
                         <div ref={treeRef}
                              class="thread-drawer-tree"
                              onKeyDown={handleDrawerKeyDown}
+                             onBlur={(e) => {
+                                 if (!document.hasFocus()) return;
+                                 const next = e.relatedTarget as Node | null;
+                                 if (next && e.currentTarget.closest('.thread-drawer')?.contains(next)) return;
+                                 if (next instanceof Element && next.closest('.thread-overflow-menu')) return;
+                                 clearHighlight();
+                             }}
                              role="tree"
                              aria-label="Threads"
                              tabIndex={visible ? 0 : -1}>
@@ -1037,7 +1143,7 @@ function DrawerSectionTitle({ navKey, title, Icon, count, hasRunning, collapsed,
         <div class={`list-section-title list-section-title-collapsible${collapsed ? ' collapsed' : ''}${highlighted ? ' list-section-title-highlighted' : ''}`}
              id={navKeyDomId(navKey)}
              data-flip-id={navKey}
-             onClick={onToggle}
+             onClick={() => { clearHighlight(); onToggle(); }}
              role="treeitem"
              aria-selected={highlighted}
              aria-expanded={!collapsed}>
@@ -1166,7 +1272,7 @@ export function ComposingThreadRow({ thread, depth = 0 }: { thread: ThreadState;
     const createdLabel = formatCreatedTimestamp(thread.meta.createdAt);
     const gesture = useRowActionsGesture({
         enabled: true,
-        onTap: () => focusThread(thread.meta.id),
+        onTap: () => { clearHighlight(); focusThread(thread.meta.id); },
     });
     const draftMenu = (
         <DraftOverflowMenu
@@ -1531,7 +1637,7 @@ export function ThreadRow({ threadId, status, depth = 0, readInReview, isLiftedP
             onToggleFamily={() => toggleFamilyCollapse(meta.id)}
             onToggleArchivedRevealed={() => toggleArchivedRevealed(meta.id)}
             onShowInFolders={offerShowInFolders && !meta.home ? () => revealThreadInFolders(meta.id) : undefined}
-            onClick={() => onOpen(meta.id)}
+            onClick={() => { clearHighlight(); onOpen(meta.id); }}
         />
     );
 }
@@ -1611,7 +1717,7 @@ function OngoingTile({ group, rows, hydrated, selected }: {
         <div class={classes.join(' ')}
              id={navKeyDomId(navKey)}
              data-tile-nav={navKey}
-             onClick={() => pressOngoingTile(group)}
+             onClick={() => { clearHighlight(); pressOngoingTile(group); }}
              role="treeitem"
              aria-selected={highlighted}
              aria-current={selected ? 'true' : undefined}
@@ -1766,7 +1872,7 @@ function SearchResultRow({ result }: { result: ThreadSearchResult }) {
             isFocused={isFocused}
             isHighlighted={isHighlighted}
             onShowInFolders={!isHome && !isComposing ? () => showSearchResultInFolders(result) : undefined}
-            onClick={() => { void ensureThreadInMap(result); focusThread(result.thread_id); }}
+            onClick={() => { clearHighlight(); void ensureThreadInMap(result); focusThread(result.thread_id); }}
         />
     );
 }

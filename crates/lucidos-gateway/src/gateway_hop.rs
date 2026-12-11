@@ -114,6 +114,10 @@ pub static ADMIN: Hop = Hop {
 /// `resumableUpload.ts`. A forwards exactly one chunk per request (ADR 0811).
 pub const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
+/// Response header naming the resolved remote gateway pairing ID on diagnostic
+/// options calls, so the client binds its approval signature to that pairing.
+pub const HEADER_REMOTE_PAIRING_ID: &str = "x-lucidos-remote-pairing-id";
+
 /// A's refusal when B predates the hop.
 pub const REASON_TOO_OLD: &str = "remote-gateway-too-old";
 
@@ -383,8 +387,26 @@ async fn forward(
     }
     // Sign only once the body is in, so a slow upload cannot age the claim.
     let (parts, body) = req.into_parts();
+    let is_diagnostic_options = is_diagnostics
+        && parts.method == axum::http::Method::GET
+        && rest == "/diagnostic-bundles/options";
     let Ok(body) = axum::body::to_bytes(body, hop.max_body_bytes).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let diagnostic_approval = if is_diagnostics && parts.method == axum::http::Method::POST {
+        match crate::diagnostic_report::verify_admin_hop_export_approval(
+            &state,
+            &device.id,
+            &parts.headers,
+            rest,
+            &remote.pairing_id,
+            &body,
+        ) {
+            Ok(verified) => verified,
+            Err(err) => return err.into_response(),
+        }
+    } else {
+        None
     };
     let Some((claim, mut claim_headers)) = relay::signed_claim_headers(
         &state,
@@ -409,6 +431,30 @@ async fn forward(
             );
         };
         claim_headers.insert(relay::HEADER_RELAY_DIAGNOSTIC_OWNER, stamp);
+    }
+    if let Some((action, body_sha256, nonce)) = diagnostic_approval {
+        let Ok(stamp) = HeaderValue::from_str(&relay::sign_diagnostic_approval(
+            &remote.credential,
+            &claim,
+            action.decision(),
+            &body_sha256,
+            &nonce,
+        )) else {
+            return refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the diagnostic approval stamp is not a header value".into(),
+            );
+        };
+        let Ok(nonce_header) = HeaderValue::from_str(&nonce) else {
+            return refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the diagnostic approval nonce is not a header value".into(),
+            );
+        };
+        claim_headers.insert(relay::HEADER_RELAY_DIAGNOSTIC_APPROVAL, stamp);
+        claim_headers.insert(relay::HEADER_RELAY_DIAGNOSTIC_APPROVAL_NONCE, nonce_header);
     }
     let b_root = format!("{GATEWAY_API_PREFIX}{}", hop.path);
     let path = match original.query() {
@@ -482,6 +528,11 @@ async fn forward(
     let mut out = Response::builder()
         .status(status)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if is_diagnostic_options && status.is_success() {
+        if let Ok(value) = HeaderValue::from_str(&remote.pairing_id) {
+            out = out.header(HEADER_REMOTE_PAIRING_ID, value);
+        }
+    }
     for name in std::iter::once(&header::CONTENT_TYPE).chain(hop.response_headers) {
         if let Some(value) = headers.get(name) {
             out = out.header(name, value);

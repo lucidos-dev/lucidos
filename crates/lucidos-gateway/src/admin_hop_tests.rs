@@ -334,7 +334,7 @@ async fn a_hop_caller_names_the_device_as_the_relay_does() {
 }
 
 #[tokio::test]
-async fn diagnostic_admin_hop_enforces_grant_hold_agent_send_and_owner_headers() {
+async fn diagnostic_admin_hop_enforces_grant_agent_send_and_owner_headers() {
     let p = paired().await;
     p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
         "broken".into(),
@@ -356,9 +356,9 @@ async fn diagnostic_admin_hop_enforces_grant_hold_agent_send_and_owner_headers()
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["reason_kind"], "admin-not-granted");
 
-    // With may_admin, the rollout hold applies on the admin hop too.
+    // With may_admin, read-only options succeed on the admin hop.
     grant(&p, HopGrant::Admin, true);
-    let (status, _) = through_a(
+    let (status, body) = through_a(
         &p,
         &ADMIN,
         "GET",
@@ -366,7 +366,8 @@ async fn diagnostic_admin_hop_enforces_grant_hold_agent_send_and_owner_headers()
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["destinations"].is_array());
 
     // agent-send is never mounted on the admin hop.
     let (status, _) = through_a(
@@ -567,9 +568,41 @@ async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
     })
     .unwrap();
 
-    let send_req = |method: &'static str, rest: &str, body: Option<Value>| {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use lucidos_gateway_stamp::owner_approval::{
+        body_sha256_hex, OwnerApprovalBinding, OwnerApprovalCardKind, HEADER_APPROVAL_KEY_ID,
+        HEADER_APPROVAL_NONCE, HEADER_APPROVAL_SIGNATURE, HEADER_APPROVAL_TIMESTAMP,
+        REASON_APPROVAL_ATTESTATION_REQUIRED, REASON_APPROVAL_SIGNATURE_INVALID,
+    };
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::{Signature, SigningKey};
+    use p256::pkcs8::EncodePublicKey;
+
+    let signing_key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let spki = signing_key.verifying_key().to_public_key_der().unwrap();
+    let key_id = "ak_admin_hop_diag".to_string();
+    a.approval_keys()
+        .register_local(
+            "device-1",
+            &key_id,
+            &STANDARD.encode(spki.as_bytes()),
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+    let nonce_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+    let send_req = |method: &'static str,
+                    rest: &str,
+                    body: Option<Value>,
+                    signed_scope: Option<&str>| {
         let a = a.clone();
+        let key_id = key_id.clone();
+        let signing_key = signing_key.clone();
+        let nonce_seq = nonce_seq.clone();
         let uri = format!("/~/api/v1/remote-gateways/cloud/admin/diagnostic-bundles{rest}");
+        let rest_owned = rest.to_string();
+        let signed_scope = signed_scope.map(str::to_string);
         async move {
             let mut b = axum::http::Request::builder()
                 .method(method)
@@ -580,8 +613,37 @@ async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
                 );
             let payload = match body {
                 Some(json) => {
+                    let raw = json.to_string();
                     b = b.header(header::CONTENT_TYPE, "application/json");
-                    Body::from(json.to_string())
+                    if let Some(scope) = signed_scope {
+                        let (card_kind, decision) = match rest_owned.as_str() {
+                            "/send" => (OwnerApprovalCardKind::DiagnosticSend, "send"),
+                            "/download" => (OwnerApprovalCardKind::DiagnosticDownload, "download"),
+                            other => panic!("unexpected signed diagnostic path: {other}"),
+                        };
+                        let nonce = format!(
+                            "admin_diag_nonce_{:012x}",
+                            nonce_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        );
+                        let ts = chrono::Utc::now().timestamp() as u64;
+                        let digest = body_sha256_hex(raw.as_bytes());
+                        let binding = OwnerApprovalBinding {
+                            card_kind,
+                            thread_id: &scope,
+                            card_or_request_id: &digest,
+                            decision,
+                            persist_scope: "",
+                            always_deny: false,
+                        };
+                        let sig: Signature =
+                            signing_key.sign(&binding.canonical_client_payload(&nonce, ts));
+                        b = b
+                            .header(HEADER_APPROVAL_KEY_ID, &key_id)
+                            .header(HEADER_APPROVAL_NONCE, nonce)
+                            .header(HEADER_APPROVAL_TIMESTAMP, ts.to_string())
+                            .header(HEADER_APPROVAL_SIGNATURE, STANDARD.encode(sig.to_bytes()));
+                    }
+                    Body::from(raw)
                 }
                 None => Body::empty(),
             };
@@ -592,9 +654,14 @@ async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
         }
     };
 
-    // 1. Options lists B's workspaces.
-    let res = send_req("GET", "/options?source=broken", None).await;
+    // 1. Options lists B's workspaces without requiring an approval signature
+    //    and advertises the resolved remote pairing ID for client signature binding.
+    let res = send_req("GET", "/options?source=broken", None, None).await;
     assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()[HEADER_REMOTE_PAIRING_ID],
+        b_pairing_id.as_str()
+    );
     let body: Value = serde_json::from_slice(
         &axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
@@ -607,12 +674,44 @@ async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
         .iter()
         .any(|d| d["destination"]["workspace"] == "inbox"));
 
-    // 2. Download returns binary zstd attachment with nosniff and no-store.
+    // 1b. Unsigned POST /download and /send are refused on A before forwarding.
     let draft = json!({
         "source": "broken",
         "destination": { "kind": "workspace", "workspace": "inbox" }
     });
-    let res = send_req("POST", "/download", Some(draft.clone())).await;
+    for rest in ["/download", "/send"] {
+        let res = send_req("POST", rest, Some(draft.clone()), None).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{rest}");
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 2048).await.unwrap())
+                .unwrap();
+        assert_eq!(body["reason"], REASON_APPROVAL_ATTESTATION_REQUIRED);
+        assert_eq!(body["changed"], false);
+    }
+
+    // 1c. A signature bound to bare source or a stale pairing ID is refused on A.
+    for wrong_scope in ["broken", "broken@replaced-pairing"] {
+        for rest in ["/download", "/send"] {
+            let res = send_req("POST", rest, Some(draft.clone()), Some(wrong_scope)).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{wrong_scope} {rest}");
+            let body: Value =
+                serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 2048).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["reason"], REASON_APPROVAL_SIGNATURE_INVALID);
+            assert_eq!(body["changed"], false);
+        }
+    }
+
+    let expected_scope = format!("broken@{b_pairing_id}");
+
+    // 2. Signed download returns binary zstd attachment with nosniff and no-store.
+    let res = send_req(
+        "POST",
+        "/download",
+        Some(draft.clone()),
+        Some(&expected_scope),
+    )
+    .await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[header::CONTENT_TYPE], "application/zstd");
     assert_eq!(
@@ -628,8 +727,8 @@ async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
     let bundle: lucidos_diagnostic_log::bundle::Bundle = serde_json::from_slice(&decoded).unwrap();
     assert_eq!(bundle.manifest.format_version, 1);
 
-    // 3. Send delivers and records a receipt with the namespaced HopCaller device_id.
-    let res = send_req("POST", "/send", Some(draft)).await;
+    // 3. Signed send delivers and records a receipt with the namespaced HopCaller device_id.
+    let res = send_req("POST", "/send", Some(draft), Some(&expected_scope)).await;
     assert_eq!(res.status(), StatusCode::OK);
     let receipts = SentReports::new(&workspace_path);
     let pending = receipts.pending(|_| {}).unwrap();
@@ -718,9 +817,152 @@ async fn diagnostic_admin_hop_refuses_claims_without_owner_attestation() {
         send_with_stamp(Some(claim_sig)).await,
         StatusCode::FORBIDDEN
     );
-    // Valid domain-separated owner attestation: accepted.
+    // Valid domain-separated owner attestation: accepted for read-only options.
     let valid_stamp = relay::sign_diagnostic_owner(credential, &claim);
-    assert_eq!(send_with_stamp(Some(valid_stamp)).await, StatusCode::OK);
+    assert_eq!(
+        send_with_stamp(Some(valid_stamp.clone())).await,
+        StatusCode::OK
+    );
+
+    // Mixed-version safety: a legacy forwarder that stamps only HEADER_RELAY_DIAGNOSTIC_OWNER
+    // without HEADER_RELAY_DIAGNOSTIC_APPROVAL is refused on POST /send and POST /download.
+    use lucidos_gateway_stamp::owner_approval::{
+        body_sha256_hex, REASON_APPROVAL_ATTESTATION_REQUIRED, REASON_APPROVAL_SIGNATURE_INVALID,
+    };
+    let export_body =
+        r#"{"source":"broken","destination":{"kind":"workspace","workspace":"broken"}}"#;
+    let export_digest = body_sha256_hex(export_body.as_bytes());
+    let post_export = |verb: &str, approval_stamp: Option<(String, String)>| {
+        let router = b_router.clone();
+        let headers = base_headers.clone();
+        let owner_stamp = valid_stamp.clone();
+        let path = format!("{GATEWAY_API_PREFIX}{ADMIN_PATH}/diagnostic-bundles/{verb}");
+        async move {
+            let mut req = axum::http::Request::post(path)
+                .header(HEADER_GATEWAY_CREDENTIAL, credential)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(relay::HEADER_RELAY_DIAGNOSTIC_OWNER, owner_stamp);
+            for (k, v) in &headers {
+                req = req.header(k, v);
+            }
+            if let Some((stamp, nonce)) = approval_stamp {
+                req = req
+                    .header(relay::HEADER_RELAY_DIAGNOSTIC_APPROVAL, stamp)
+                    .header(relay::HEADER_RELAY_DIAGNOSTIC_APPROVAL_NONCE, nonce);
+            }
+            router
+                .oneshot(req.body(Body::from(export_body)).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let test_nonce = "hop-nonce-0123456789abcdef";
+    for verb in ["send", "download"] {
+        let res = post_export(verb, None).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "missing approval {verb}"
+        );
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 2048).await.unwrap())
+                .unwrap();
+        assert_eq!(body["reason"], REASON_APPROVAL_ATTESTATION_REQUIRED);
+        assert_eq!(body["changed"], false);
+
+        // Replaying the owner stamp, wrong action, wrong body digest, or wrong nonce is refused.
+        let wrong_action = if verb == "send" { "download" } else { "send" };
+        for bad in [
+            (valid_stamp.clone(), test_nonce.to_string()),
+            (
+                relay::sign_diagnostic_approval(
+                    credential,
+                    &claim,
+                    wrong_action,
+                    &export_digest,
+                    test_nonce,
+                ),
+                test_nonce.to_string(),
+            ),
+            (
+                relay::sign_diagnostic_approval(
+                    credential,
+                    &claim,
+                    verb,
+                    &body_sha256_hex(b"tampered"),
+                    test_nonce,
+                ),
+                test_nonce.to_string(),
+            ),
+            (
+                relay::sign_diagnostic_approval(
+                    credential,
+                    &claim,
+                    verb,
+                    &export_digest,
+                    test_nonce,
+                ),
+                "different-nonce-0123456789".to_string(),
+            ),
+        ] {
+            let res = post_export(verb, Some(bad)).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "bad approval {verb}");
+        }
+    }
+
+    // Valid body-, action-, and nonce-bound approval stamp succeeds once on download,
+    // and replaying the same stamped request within the claim window is refused.
+    let valid_download_approval =
+        relay::sign_diagnostic_approval(credential, &claim, "download", &export_digest, test_nonce);
+    let res = post_export(
+        "download",
+        Some((valid_download_approval.clone(), test_nonce.to_string())),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let replay = post_export(
+        "download",
+        Some((valid_download_approval, test_nonce.to_string())),
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    let replay_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(replay.into_body(), 2048)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replay_body["reason"], REASON_APPROVAL_SIGNATURE_INVALID);
+    assert_eq!(replay_body["changed"], false);
+
+    // Valid single-use send approval stamp is also refused on replay.
+    let send_nonce = "hop-send-nonce-0123456789ab";
+    let valid_send_approval =
+        relay::sign_diagnostic_approval(credential, &claim, "send", &export_digest, send_nonce);
+    let first_send = post_export(
+        "send",
+        Some((valid_send_approval.clone(), send_nonce.to_string())),
+    )
+    .await;
+    assert_ne!(
+        first_send.status(),
+        StatusCode::FORBIDDEN,
+        "first send passes approval gate"
+    );
+    let replay_send =
+        post_export("send", Some((valid_send_approval, send_nonce.to_string()))).await;
+    assert_eq!(replay_send.status(), StatusCode::FORBIDDEN);
+    let replay_send_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(replay_send.into_body(), 2048)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        replay_send_body["reason"],
+        REASON_APPROVAL_SIGNATURE_INVALID
+    );
+    assert_eq!(replay_send_body["changed"], false);
 }
 
 #[tokio::test]
@@ -835,19 +1077,73 @@ async fn binary_attachment_passthrough_is_limited_to_diagnostic_download_and_ref
     })
     .unwrap();
 
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use lucidos_gateway_stamp::owner_approval::{
+        body_sha256_hex, OwnerApprovalBinding, OwnerApprovalCardKind, HEADER_APPROVAL_KEY_ID,
+        HEADER_APPROVAL_NONCE, HEADER_APPROVAL_SIGNATURE, HEADER_APPROVAL_TIMESTAMP,
+    };
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::{Signature, SigningKey};
+    use p256::pkcs8::EncodePublicKey;
+
+    let signing_key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let spki = signing_key.verifying_key().to_public_key_der().unwrap();
+    let key_id = "ak_admin_hop_binary".to_string();
+    a.approval_keys()
+        .register_local(
+            "device-1",
+            &key_id,
+            &STANDARD.encode(spki.as_bytes()),
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+    let nonce_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+
     let call = |method: &'static str, rest: &str| {
         let a = a.clone();
+        let key_id = key_id.clone();
+        let signing_key = signing_key.clone();
+        let nonce_seq = nonce_seq.clone();
         let uri = format!("/~/api/v1/remote-gateways/cloud/admin{rest}");
+        let is_download = rest == "/diagnostic-bundles/download";
         async move {
-            let req = axum::http::Request::builder()
+            let mut b = axum::http::Request::builder()
                 .method(method)
                 .uri(uri)
                 .header(
                     header::COOKIE,
                     format!("{}=cred-abc", a.device_cookie_name()),
-                )
-                .body(Body::empty())
-                .unwrap();
+                );
+            let body = if is_download {
+                let raw = r#"{"source":"broken","destination":{"kind":"workspace","workspace":"broken"}}"#;
+                let nonce = format!(
+                    "admin_bin_nonce_{:012x}",
+                    nonce_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                let ts = chrono::Utc::now().timestamp() as u64;
+                let digest = body_sha256_hex(raw.as_bytes());
+                let binding = OwnerApprovalBinding {
+                    card_kind: OwnerApprovalCardKind::DiagnosticDownload,
+                    thread_id: "broken@p1",
+                    card_or_request_id: &digest,
+                    decision: "download",
+                    persist_scope: "",
+                    always_deny: false,
+                };
+                let sig: Signature =
+                    signing_key.sign(&binding.canonical_client_payload(&nonce, ts));
+                b = b
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(HEADER_APPROVAL_KEY_ID, &key_id)
+                    .header(HEADER_APPROVAL_NONCE, nonce)
+                    .header(HEADER_APPROVAL_TIMESTAMP, ts.to_string())
+                    .header(HEADER_APPROVAL_SIGNATURE, STANDARD.encode(sig.to_bytes()));
+                Body::from(raw)
+            } else {
+                Body::empty()
+            };
+            let req = b.body(body).unwrap();
             let res = crate::server::gateway_router(a).oneshot(req).await.unwrap();
             let status = res.status();
             let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)

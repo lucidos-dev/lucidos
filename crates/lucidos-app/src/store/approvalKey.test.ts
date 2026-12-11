@@ -477,6 +477,9 @@ describe('approvalKey', () => {
 
     try {
       const attestPromise = ensureAttestedApprovalKey(true);
+      await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
+      if (approvalPrompt.value?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
+      approvalPrompt.value.retryWebAuthn();
       await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('1111-2222'));
       approvalOobPrompt.value?.cancel();
       await expect(attestPromise).rejects.toThrow('cancelled');
@@ -779,6 +782,84 @@ describe('approvalKey', () => {
       expect(approvalPrompt.value).toBeNull();
     });
 
+    it('shows the confirmation modal before invoking credentials.create on first-time enrollment even with active user gesture', async () => {
+      vi.useFakeTimers();
+      try {
+        const createMock = vi.fn(async () => ({
+          rawId: new Uint8Array([1, 2, 3, 4]).buffer,
+          response: {
+            clientDataJSON: new Uint8Array([5, 6]).buffer,
+            attestationObject: new Uint8Array([7, 8]).buffer,
+          },
+        }));
+        installWebAuthnEnv({ create: createMock, userActivationActive: true });
+
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/status')) {
+            return new Response(
+              JSON.stringify({ enrolled: false, credential_ids: [], active_key_count: 0 }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/webauthn/enroll/options')) {
+            return new Response(
+              JSON.stringify({
+                challenge_id: 'we_enroll_first',
+                challenge: 'AQIDBA',
+                rp_id: 'example.test',
+                user_id: 'dXNlcg',
+                user_name: 'Safari on iPhone',
+                exclude_credentials: [],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/oob/request')) {
+            return new Response(
+              JSON.stringify({
+                confirmation_id: 'oob_direct_1',
+                code: '3333-4444',
+                expires_in_secs: 300,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.includes('/oob/status/oob_direct_1')) {
+            return new Response(
+              JSON.stringify({
+                status: 'confirmed',
+                approval_key_id: 'ak_oob',
+                expires_at: Math.floor(Date.now() / 1000) + 3600,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response('not found', { status: 404 });
+        }) as typeof fetch;
+
+        const attestPromise = ensureAttestedApprovalKey(true);
+        await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
+        expect(createMock).not.toHaveBeenCalled();
+
+        const prompt = approvalPrompt.value;
+        if (prompt?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
+        expect(prompt.mode).toBe('enroll');
+        expect(prompt.errorMessage).toBeNull();
+
+        prompt.useOobCode();
+        await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('3333-4444'));
+        expect(createMock).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1500);
+        const key = await attestPromise;
+        expect(key.attested).toBe(true);
+        expect(approvalPrompt.value).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('offers OOB confirmation code fallback when WebAuthn fails with NotAllowedError', async () => {
       vi.useFakeTimers();
       try {
@@ -836,13 +917,24 @@ describe('approvalKey', () => {
 
         const attestPromise = ensureAttestedApprovalKey(true);
         await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
+        expect(createMock).not.toHaveBeenCalled();
+
+        const initialPrompt = approvalPrompt.value;
+        if (initialPrompt?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
+        expect(initialPrompt.mode).toBe('enroll');
+        initialPrompt.retryWebAuthn();
+
+        await vi.waitFor(() => {
+          expect(approvalPrompt.value?.kind).toBe('webauthn');
+          if (approvalPrompt.value?.kind === 'webauthn') {
+            expect(approvalPrompt.value.busy).toBe(false);
+            expect(approvalPrompt.value.errorMessage).toContain('Passkey setup did not complete');
+          }
+        });
         expect(createMock).toHaveBeenCalledTimes(1);
 
         const prompt = approvalPrompt.value;
         if (prompt?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
-        expect(prompt.mode).toBe('enroll');
-        expect(prompt.errorMessage).toContain('Passkey setup did not complete');
-
         prompt.useOobCode();
         await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('4242-8484'));
 

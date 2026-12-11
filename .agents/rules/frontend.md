@@ -129,7 +129,7 @@ block identical successful reads. `MAX_ITERATIONS` bounds every path.
 
 ## Navigation That Lands Content Must Call `revealContentPane()`
 
-Any callsite that puts something into the right-hand **content** pane MUST call `revealContentPane()` (`store/actions/pane.ts`). That covers setting `panelOverlay`, switching `activeMenuItem`, and opening a settings subview, app, file, URL, trigger or change. Skipping it is a silent no-op where the pane was not already visible.
+Any callsite putting content into the right-hand **content** pane MUST call `revealContentPane()` (`store/actions/pane.ts`): setting `panelOverlay`, switching `activeMenuItem`, or opening settings, an app, file, URL, trigger or change. Skipping it silently no-ops when hidden.
 
 - **Its mirror is `revealThreadPane()`**, for any landing on a **thread**. **Both halves are required, and the re-expand gets forgotten.** `focusThread`, `unfocusThread`, `sendMessage`'s raw-new path and `sendSeededPrompt` call it.
 - **`{ revealPane: false }` means BOOKKEEPING, not navigation** (stale-pointer cleanup, the post-archive hand-off). A user-intent focus always reveals.
@@ -143,21 +143,22 @@ Any callsite that puts something into the right-hand **content** pane MUST call 
 
 Desktop pane resizing follows the *clamped divider* contract (`docs/glossary.md` § Clamped divider; `components/layout/splitHelpers.ts`; ADR 0056).
 
-- **A DRAG never collapses a pane; it only clamps.** Collapse belongs to the toggles, shortcuts and double-clicks. A collapsing drag re-opens the "icons dance between the headers" bug.
-- **Every pane minimum is derived and lives in `store/paneMinimums.ts`**, the same for every client (ADR 0058). `splitHelpers.ts` stays pure: the caller measures.
-- **A pane that cannot fit its floor yields; it never squeezes** (ADRs 0495, 0498). The Conversation never yields. Read `drawnSplitRatio` and the `drawn*` values, write `splitRatio`, and show the Canvas through `contentShownRatio`.
+- **A DRAG never collapses a pane; it only clamps.** Collapse belongs to toggles, shortcuts and double-clicks (prevents "icons dance between headers").
+- **Every pane minimum is derived in `store/paneMinimums.ts`**, identical across clients (ADR 0058). `splitHelpers.ts` stays pure: callers measure.
+- **A pane that cannot fit its floor yields; it never squeezes** (ADRs 0495, 0498). Conversation never yields. Read `drawnSplitRatio` and `drawn*`, write `splitRatio`, show Canvas through `contentShownRatio`.
 - **A header region with a `left`/`width` transition joins the `:root[data-pane-resizing]` `transition: none` block** in `styles/panels/shell.css`. Geometry transitions share `var(--duration-slow) ease`.
 - **Header regions hide by fading, never by `display: none` or unmount.**
-- **A single CONTROL is never two copies, and never fades where something can slide under it** (ADR 0276). A moving control is ONE element whose `left` transitions, with no `opacity`. A disappearing one shrinks in place behind a constant `clip-path`, never `overflow: clip`. Example: `.thread-toggle-slot`.
-- **Header titles centre on the PANE, with a DERIVED reserve** (`--header-icon-box`; ADR 0399). Never a `flex: 1` middle or a guessed constant.
+- **A single CONTROL is never two copies, and never fades where something can slide under it** (ADR 0276). A moving control is ONE element transitioning `left` (no `opacity`); a disappearing one shrinks behind a constant `clip-path`, never `overflow: clip` (`.thread-toggle-slot`).
+- **Keep icons in place, especially when a click adds or removes siblings.** Place dependent controls on the growing edge (left in a right-anchored bar), never between a toggle and its anchor.
+- **Header titles centre on the PANE, with a DERIVED reserve** (`--header-icon-box`; ADR 0399). Never a `flex: 1` middle or guessed constant.
 - **Keyboard resize and drag share one wall**: the step helpers never collapse.
 - **Shell shortcuts must reach the host from an iframe**: through the SDK's `keyboardForward.ts`, `previewFrameBridge.ts` (ADR 0322) or `bridgePreviewIframeShortcuts`.
 
 ## Modals & Popovers: Click-Outside Dismiss
 
-**Non-negotiable: any click outside an overlay closes it and does NOT activate anything else.** That covers every modal, popover, dropdown, palette and sheet. Escape dismisses too. While it is open **the UI behind is inert**, even for a backdrop-less popover.
+**Non-negotiable: any outside click closes an overlay without activating anything behind it** (every modal, popover, dropdown, palette and sheet). Escape dismisses too; **the UI behind stays inert**, even without a backdrop.
 
-**Build every overlay through `<Overlay>`** (`components/shared/Overlay.tsx`). Never hand-roll a `mousedown`/`pointerdown`/`click` close handler, close from a backdrop-only `onClick`, or call `useDismissOnOutside` from a feature component.
+**Build every overlay through `<Overlay>`** (`components/shared/Overlay.tsx`). Never hand-roll outside-dismiss listeners, backdrop-only `onClick` closes, or call `useDismissOnOutside` from a feature component.
 
 **Pass the toggle that opened the overlay as `anchor`, never `null`**, so re-activating it closes through its own handler. When toggle and overlay live in different components, stash the element in a signal (`controlPanelAnchor`, `drawerAnchor`). **A GESTURE-opened overlay has no toggle, so `anchor={null}` is right there**, and a row is never the anchor.
 

@@ -37,7 +37,7 @@ Prompt and watchdog question retirement writes `UserQuestionAnswered` (`Supersed
 Engine-raised permission cards record answers quietly by default. A card opens a new turn only when `permission_request.wakes_thread` is `true`, and waking never runs a trigger by itself.
 
 A trigger cannot use the `send-diagnostic-bundle` permission. Flag trigger instructions that depend on sending a diagnostic bundle as **broken**.
-See `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle` for the current export hold.
+See `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`.
 
 Permission-card signature bindings do not change trigger event names, payloads, or subscriptions.
 

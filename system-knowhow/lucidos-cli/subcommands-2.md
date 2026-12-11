@@ -132,7 +132,7 @@ Manage the selected workspace's inbox of sanitized diagnostic reports. This is n
 
 #### `lucidos diagnostic-bundle send --to <destination> [--pairing-id <id>]`
 
-The release build refuses this command before it opens a permission request. Browser Send and Save to file are also held. Do not substitute another export path. The destination forms are `maintainer`, `workspace:<id>`, `<id>`, and `<id>@<pairing>`. For a paired destination the returned retry command carries the pairing ID from preparation, not a fresh alias lookup. A replacement with the same name requires fresh consent.
+Prepares a once-only `send-diagnostic-bundle` permission request for an interactive thread, gated by approval attestation (ADR 0883). Triggers and non-interactive threads cannot use this permission. The destination forms are `maintainer`, `workspace:<id>`, `<id>`, and `<id>@<pairing>`. For a paired destination, the returned retry command carries the pairing ID from preparation rather than a fresh alias lookup. A replacement with the same name requires fresh consent.
 
 #### `lucidos diagnostic-bundle fetch`
 

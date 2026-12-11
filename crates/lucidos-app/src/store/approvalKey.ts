@@ -1,9 +1,24 @@
-import { computed, signal } from '@preact/signals';
+import { computed } from '@preact/signals';
 import type { AnswerKind } from './thread-events';
 import { isTauri } from '../utils/platform';
 import { invoke } from '../utils/tauri';
 import { pairingSession, type PairingSession } from '../api/client/pairing';
 import { generateP256KeyPair, signP256 } from '../utils/p256Fallback';
+import {
+  ApprovalAttestationError,
+  approvalPrompt,
+  type ApprovalOobPrompt,
+  type ApprovalPrompt,
+  type ApprovalWebAuthnPrompt,
+} from './approvalPrompt';
+
+export {
+  ApprovalAttestationError,
+  approvalPrompt,
+  type ApprovalOobPrompt,
+  type ApprovalPrompt,
+  type ApprovalWebAuthnPrompt,
+};
 
 export const HEADER_APPROVAL_KEY_ID = 'x-lucidos-approval-key-id';
 export const HEADER_APPROVAL_NONCE = 'x-lucidos-approval-nonce';
@@ -26,7 +41,9 @@ export type OwnerApprovalCardKind =
   | 'answer-question'
   | 'command-permission'
   | 'mcp-permission'
-  | 'coding-agent-permission';
+  | 'coding-agent-permission'
+  | 'diagnostic-send'
+  | 'diagnostic-download';
 
 export interface OwnerApprovalBindingInput {
   cardKind: OwnerApprovalCardKind;
@@ -55,27 +72,6 @@ export type SessionApprovalKey =
       expiresAt?: number;
     };
 
-export interface ApprovalOobPrompt {
-  kind: 'oob';
-  confirmationId: string;
-  code: string;
-  expiresInSecs: number;
-  cancel: () => void;
-}
-
-export interface ApprovalWebAuthnPrompt {
-  kind: 'webauthn';
-  mode: 'enroll' | 'assert';
-  errorMessage: string | null;
-  busy: boolean;
-  retryWebAuthn: () => void;
-  useOobCode: () => void;
-  cancel: () => void;
-}
-
-export type ApprovalPrompt = ApprovalOobPrompt | ApprovalWebAuthnPrompt;
-
-export const approvalPrompt = signal<ApprovalPrompt | null>(null);
 export const approvalOobPrompt = computed<ApprovalOobPrompt | null>(() =>
   approvalPrompt.value?.kind === 'oob' ? approvalPrompt.value : null,
 );
@@ -780,7 +776,7 @@ async function attestViaWebAuthn(key: SessionApprovalKey): Promise<SessionApprov
     return promptWebAuthnOrOob(key, mode, null, describeWebAuthnFailure(err, mode));
   }
 
-  if (!hasTransientUserActivation()) {
+  if (mode === 'enroll' || !hasTransientUserActivation()) {
     return promptWebAuthnOrOob(key, mode, prepared, null);
   }
 
@@ -789,10 +785,7 @@ async function attestViaWebAuthn(key: SessionApprovalKey): Promise<SessionApprov
   try {
     const credential = await invokePreparedWebAuthn(prepared);
     if (!credential) {
-      throw new DOMException(
-        mode === 'assert' ? 'WebAuthn assertion was cancelled' : 'WebAuthn enrollment was cancelled',
-        'NotAllowedError',
-      );
+      throw new DOMException('WebAuthn assertion was cancelled', 'NotAllowedError');
     }
     finishCalled = true;
     outcome = await finishPreparedWebAuthn(key, prepared, credential);
@@ -801,7 +794,7 @@ async function attestViaWebAuthn(key: SessionApprovalKey): Promise<SessionApprov
       throw err;
     }
     const nextPrepared = finishCalled ? { ...prepared, fetchedAt: 0 } : prepared;
-    return promptWebAuthnOrOob(key, mode, nextPrepared, describeWebAuthnFailure(err, mode));
+    return promptWebAuthnOrOob(key, 'assert', nextPrepared, describeWebAuthnFailure(err, 'assert'));
   }
 
   if (outcome.kind === 'pending-oob') {
@@ -1016,7 +1009,13 @@ export async function fetchWithOwnerApproval(
   if (!(await isApprovalAttestationRequired(firstRes))) {
     return firstRes;
   }
-  await ensureAttestedApprovalKey(true);
+  try {
+    await ensureAttestedApprovalKey(true);
+  } catch (err) {
+    if (err instanceof ApprovalAttestationError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    throw new ApprovalAttestationError(message);
+  }
   const freshHeaders = await signOwnerApprovalHeaders(binding);
   return doFetch(freshHeaders);
 }

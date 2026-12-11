@@ -3692,7 +3692,7 @@ event that retires it.
 - **Removal condition:** Verify that a pre-upgrade app document cannot reach
   owner-only actions on the upgraded install, even if the document stays
   open. Verify browser and agent consent on the supported upgrade paths.
-- **Status:** open.
+- **Status:** removed 2026-12-11. Gateway diagnostic exports now require ADR 0883 owner-approval signatures bound to the serialized request body, and agent sends run behind `require_owner_approval` permission cards.
 - **Investigation:** The diagnostic bundles phase 10 plan owns the gate.
 
 ### CodingAgent enum-to-AgentRegistry migration bridge

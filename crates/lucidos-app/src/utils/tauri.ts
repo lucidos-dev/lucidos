@@ -96,9 +96,12 @@ export type ViewMenuPane = (typeof VIEW_MENU_PANES)[number];
 
 export const VIEW_MENU_ITEM_CLICKED_EVENT = 'view-menu-item-clicked';
 
+export type ViewMenuAction = 'show' | 'focus' | 'hide';
+
 export interface ViewMenuItemState {
   pane: ViewMenuPane;
   shown: boolean;
+  action: ViewMenuAction;
   enabled: boolean;
   accelerator: string | null;
 }

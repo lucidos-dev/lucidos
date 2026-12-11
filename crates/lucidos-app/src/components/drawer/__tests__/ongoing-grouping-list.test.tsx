@@ -3,10 +3,11 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { ThreadDrawer, moveHighlight, selectHighlighted, expandHighlighted, collapseHighlighted } from '../ThreadDrawer';
+import { drawerHighlightNonce } from '../../../store/actions/pane';
 import {
-    setDrawerGrouping, setSelectedOngoingGroup, selectedOngoingGroup, threadMap, threadsLoaded, focusedThreadId,
+    setDrawerGrouping, setSelectedOngoingGroup, selectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, threadMap, threadsLoaded, focusedThreadId,
     threadSearchQuery, threadSearchResults, setThreadChannelFilter, ALL_CHANNELS, readerDevices,
-    threadDrawerOpen, mobileView,
+    threadDrawerOpen, mobileView, focusedPane,
 } from '../../../store/store';
 import { holdRowIntent, abandonRowIntent, acknowledgeRowIntent, rowIntents } from '../../../store/rowIntents';
 import { viewportIsMobile } from '../../../utils/viewport';
@@ -527,25 +528,161 @@ describe('the Ongoing grouping', () => {
         expect(rowIds()).not.toContain('quiet');
     });
 
-    it('walks the tiles, then the rows, with the keyboard', () => {
+    it('walks the threads and 2x2 tiles with the keyboard, and clears the focus ring on selection', () => {
+        focusedPane.value = 'drawer';
         mount();
-        const highlighted = () => host.querySelector('.ongoing-tile-highlighted .ongoing-tile-label')?.textContent;
+        const highlightedTile = () => host.querySelector('.ongoing-tile-highlighted .ongoing-tile-label')?.textContent;
+        const highlightedThread = () => host.querySelector('.thread-row-highlighted')?.getAttribute('data-thread-nav');
         act(() => { moveHighlight(1); });
-        expect(highlighted()).toBe('Blocked');
+        expect(highlightedThread()).toBe('q');
+        act(() => { moveHighlight(-1); });
+        expect(highlightedTile()).toBe('Blocked');
         act(() => { expandHighlighted(); });
-        expect(highlighted()).toBe('Review');
-        act(() => { collapseHighlighted(); });
-        expect(highlighted()).toBe('Blocked');
-        expect(selectedOngoingGroup.value).toBe('blocked');
-        act(() => { moveHighlight(1); moveHighlight(1); moveHighlight(1); });
-        expect(highlighted()).toBe('In flight');
+        expect(highlightedTile()).toBe('Review');
+        act(() => { moveHighlight(1); });
+        expect(highlightedTile()).toBe('In flight');
         act(() => { selectHighlighted(); });
         expect(selectedOngoingGroup.value).toBe('in-flight');
         expect(focusedThreadId.value).toBeNull();
+        expect(highlightedTile()).toBe('In flight');
         act(() => { moveHighlight(1); });
-        expect(host.querySelector('.thread-row-highlighted')?.getAttribute('data-thread-nav')).toBe('run');
+        expect(highlightedThread()).toBe('run');
+        act(() => { selectHighlighted(); });
+        expect(focusedThreadId.value).toBe('run');
+        expect(highlightedThread()).toBeUndefined();
+        act(() => { moveHighlight(1); });
+        expect(highlightedThread()).toBe('run');
         act(() => { collapseHighlighted(); });
-        expect(highlighted()).toBe('In flight');
+        expect(highlightedTile()).toBe('In flight');
+    });
+
+    it('cycles a split tile filter on repeated Enter without losing keyboard highlight', () => {
+        const waiting = makeThreadState('wait', { meta: { section: 'inbox', liveEventWaitCount: 1, title: 'Waiting', createdAt: '2026-01-05T00:00:00Z' } });
+        threadMap.value = new Map([...threadMap.value, ['wait', waiting]]);
+        setOngoingFilterChoice('all');
+        focusedPane.value = 'drawer';
+        mount();
+        const highlightedTile = () => host.querySelector('.ongoing-tile-highlighted .ongoing-tile-label')?.textContent;
+        act(() => { moveHighlight(1); moveHighlight(-1); expandHighlighted(); moveHighlight(1); });
+        expect(highlightedTile()).toBe('In flight');
+        act(() => { selectHighlighted(); });
+        expect(selectedOngoingGroup.value).toBe('in-flight');
+        expect(ongoingFilterChoice.value).toBe('all');
+        expect(highlightedTile()).toBe('In flight');
+        act(() => { selectHighlighted(); });
+        expect(ongoingFilterChoice.value).toBe('running');
+        expect(highlightedTile()).toBe('In flight');
+        act(() => { selectHighlighted(); });
+        expect(ongoingFilterChoice.value).toBe('waiting');
+        expect(highlightedTile()).toBe('In flight');
+    });
+
+    it('clears the tile focus ring when clicking the tile itself, another tile, a thread, or leaving the drawer', () => {
+        focusedPane.value = 'drawer';
+        mount();
+        const highlightedTile = () => host.querySelector('.ongoing-tile-highlighted .ongoing-tile-label')?.textContent;
+        const highlightBlocked = () => {
+            act(() => { moveHighlight(1); moveHighlight(-1); });
+            expect(highlightedTile()).toBe('Blocked');
+        };
+
+        highlightBlocked();
+        act(() => { tile('Blocked').click(); });
+        expect(highlightedTile()).toBeUndefined();
+
+        highlightBlocked();
+        act(() => { tile('In flight').click(); });
+        expect(selectedOngoingGroup.value).toBe('in-flight');
+        expect(highlightedTile()).toBeUndefined();
+
+        act(() => { setSelectedOngoingGroup('blocked'); });
+        highlightBlocked();
+        act(() => { host.querySelector<HTMLElement>('[data-thread-nav="q"]')!.click(); });
+        expect(highlightedTile()).toBeUndefined();
+
+        highlightBlocked();
+        act(() => { focusedPane.value = 'thread'; });
+        expect(highlightedTile()).toBeUndefined();
+
+        act(() => { focusedPane.value = 'drawer'; });
+        highlightBlocked();
+        const tree = host.querySelector<HTMLElement>('.thread-drawer-tree')!;
+        const menu = document.createElement('div');
+        menu.className = 'thread-overflow-menu';
+        const menuItem = document.createElement('button');
+        menu.appendChild(menuItem);
+        document.body.appendChild(menu);
+        try {
+            act(() => { tree.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: menuItem })); });
+            expect(highlightedTile()).toBe('Blocked');
+        } finally {
+            menu.remove();
+        }
+
+        const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+        try {
+            act(() => { tree.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null })); });
+            expect(highlightedTile()).toBe('Blocked');
+            hasFocusSpy.mockReturnValue(true);
+            act(() => { tree.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null })); });
+            expect(highlightedTile()).toBeUndefined();
+        } finally {
+            hasFocusSpy.mockRestore();
+        }
+    });
+
+    it('clears highlight when mobileView leaves threads and guards deferred seedDrawerHighlight', () => {
+        const originalMobile = viewportIsMobile.value;
+        const originalReduced = osReducesMotion.value;
+        const originalRaf = globalThis.requestAnimationFrame;
+        const rafQueue: FrameRequestCallback[] = [];
+        globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+            rafQueue.push(cb);
+            return rafQueue.length;
+        }) as typeof requestAnimationFrame;
+        osReducesMotion.value = true;
+        try {
+            viewportIsMobile.value = true;
+            mobileView.value = 'threads';
+            mount();
+            const highlightedThread = () => host.querySelector('.thread-row-highlighted')?.getAttribute('data-thread-nav');
+            act(() => { moveHighlight(1); });
+            expect(highlightedThread()).toBe('q');
+            act(() => { mobileView.value = 'thread'; });
+            expect(highlightedThread()).toBeUndefined();
+
+            viewportIsMobile.value = false;
+            focusedPane.value = 'drawer';
+            drawerHighlightNonce.value += 1;
+            act(() => { focusedPane.value = 'thread'; });
+            act(() => { while (rafQueue.length > 0) rafQueue.shift()!(0); });
+            expect(highlightedThread()).toBeUndefined();
+
+            const row = host.querySelector<HTMLElement>('[data-thread-nav="q"]')!;
+            const scrollSpy = vi.fn();
+            row.scrollIntoView = scrollSpy;
+            act(() => { focusedPane.value = 'drawer'; });
+            drawerHighlightNonce.value += 1;
+            act(() => { while (rafQueue.length > 0) rafQueue.shift()!(0); });
+            expect(highlightedThread()).toBe('q');
+            expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
+
+            const tree = host.querySelector<HTMLElement>('.thread-drawer-tree')!;
+            expect(tree.getAttribute('aria-activedescendant')).toBeTruthy();
+            act(() => {
+                const next = new Map(threadMap.value);
+                next.delete('q');
+                threadMap.value = next;
+            });
+            expect(highlightedThread()).toBeUndefined();
+            expect(tree.getAttribute('aria-activedescendant')).toBeNull();
+            act(() => { selectHighlighted(); });
+            expect(focusedThreadId.value).toBeNull();
+        } finally {
+            osReducesMotion.value = originalReduced;
+            globalThis.requestAnimationFrame = originalRaf;
+            viewportIsMobile.value = originalMobile;
+        }
     });
 
     it('lists and can hand off focus to a thread the thread-type filter hides under Folders', () => {

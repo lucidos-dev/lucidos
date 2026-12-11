@@ -1191,10 +1191,9 @@ fn chat_prompt_nudges_use_of_ask_user_question() {
          that's the actual chat-side tool name)",
     );
     assert!(
-        rule.contains("2-4 discrete answers"),
-        "chat ASK_USER_QUESTION_RULE must pin the trigger criteria (2-4 \
-         discrete answers); softer phrasing let the LLM keep slipping into \
-         plaintext for genuine choice-shaped questions",
+        rule.contains("every question you need the user to answer")
+            && rule.contains("zero or one option"),
+        "open-ended questions must use the same card as discrete choices",
     );
     assert!(
         rule.contains("mid-stream"),

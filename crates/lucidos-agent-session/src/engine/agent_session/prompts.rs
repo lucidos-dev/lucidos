@@ -157,17 +157,16 @@ const BACKGROUND_PROCESS_RULE: &str = "BACKGROUND PROCESSES DON'T SURVIVE A TURN
     ASKING USERS).";
 
 const ASK_USER_QUESTION_RULE: &str =
-    "ASKING USERS: Use the `AskUserQuestion` tool when you need a DECISION from the \
-     user to move forward — which of two approaches to take, an ambiguous requirement, a \
-     judgment call you can't make yourself — and ask it BEFORE or WHILE you do the work, \
-     when you actually need the answer to proceed. The Lucidos UI renders its options as \
+    "ASKING USERS: Use `AskUserQuestion` for every question you need the user to answer. \
+     Ask BEFORE or WHILE you do the work, when you need the answer to proceed. The Lucidos UI renders its options as \
      clickable buttons; options listed only in your message text force the user to type \
      their reply instead of clicking. ALWAYS provide the `question` field — the full \
      question text shown on the card; the optional `header` chip-label is never a \
      substitute, so don't put the question only in `header` (or only in your prose) and \
      leave `question` empty. The engine rejects a call whose `question` is missing and \
-     makes you re-ask. Use `AskUserQuestion` for any such decision with 2-4 discrete \
-     answers, including the binary yes/no case. Mid-stream decision questions (\"border or \
+     makes you re-ask. Claude Code requires 2-4 options, even for an open-ended question. \
+     Offer real choices such as keeping the current value or deferring when applicable. \
+     The user can type their answer instead. Mid-stream decision questions (\"border or \
      bg?\", \"is this the right direction before I continue?\") are fine, and nothing is \
      blocked because there's no finished change yet. ASKING THE USER TO APPROVE A PLAN OR AN \
      APPROACH BEFORE YOU IMPLEMENT IT IS ALWAYS SUCH A DECISION: the plan is a proposal about \
@@ -285,13 +284,12 @@ macro_rules! tool_question_rule {
     ($tool:literal) => {
         concat!(
             "\
-    ASKING USERS: When you need the user's decision — a yes/no, picking between approaches, \
-    choosing from a short list — call the ",
+    ASKING USERS: For every question you need the user to answer, call the ",
             $tool,
             " instead of guessing or asking in plain text. The Lucidos UI renders the options \
     as clickable buttons and the call blocks until the user answers, so you get a real answer \
-    mid-turn. Arguments: `question` (required, the full question text), `options` (2-4 short \
-    answer labels; omit for free-text), `multi_select` (allow picking several). One question \
+    mid-turn. Pass the full `question`, 2-4 `options` for a choice, and `multi_select` if \
+    several can apply. Use zero or one option for an open-ended question. One question \
     per call. An answer of `(canceled)` means the user dismissed the question — stop and wait \
     for their next instruction instead of re-asking. Do not guess when the tool can ask. \
     Ask to DECIDE, never to CONFIRM finished work: do NOT ask a \"does this look good / \
@@ -2259,8 +2257,9 @@ mod tests {
         ];
         for (label, prompt) in cases {
             assert!(
-                prompt.contains("AskUserQuestion"),
-                "{label} must nudge CC to use AskUserQuestion for choice-shaped questions",
+                prompt.contains("Use `AskUserQuestion` for every question")
+                    && prompt.contains("2-4 options, even for an open-ended question"),
+                "{label} must use cards for all questions within Claude Code's tool schema",
             );
             assert!(
                 !prompt

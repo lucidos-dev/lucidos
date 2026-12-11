@@ -1,4 +1,4 @@
-import { test, expect, type Locator } from './fixtures';
+import { test, expect, type Locator, type Page } from './fixtures';
 import { navigateToApp, sendMessage, waitForResponse, assertHealthy } from './helpers';
 
 async function scrollSettled(area: Locator): Promise<void> {
@@ -13,6 +13,11 @@ async function scrollSettled(area: Locator): Promise<void> {
     };
     requestAnimationFrame(tick);
   }));
+}
+
+async function pressOnTranscript(page: Page, tc: Locator, key: string): Promise<void> {
+  await tc.focus();
+  await page.keyboard.press(key);
 }
 
 test.describe('Keyboard scrolling of the conversation (desktop)', () => {
@@ -32,19 +37,18 @@ test.describe('Keyboard scrolling of the conversation (desktop)', () => {
     await expect(tc).toHaveAttribute('tabindex', '0');
     await expect(tc).toHaveAttribute('role', 'region');
 
-    await tc.evaluate((el) => (el as HTMLElement).focus());
     await scrollSettled(tc);
-    await page.keyboard.press('Home');
+    await pressOnTranscript(page, tc, 'Home');
     await expect.poll(() => tc.evaluate((el) => el.scrollTop)).toBeLessThan(2);
     await scrollSettled(tc);
-    await page.keyboard.press('End');
+    await pressOnTranscript(page, tc, 'End');
     await expect.poll(() => tc.evaluate((el) => el.scrollTop)).toBeGreaterThan(2);
 
     await scrollSettled(tc);
-    await page.keyboard.press('Home');
+    await pressOnTranscript(page, tc, 'Home');
     await expect.poll(() => tc.evaluate((el) => el.scrollTop)).toBeLessThan(2);
     await scrollSettled(tc);
-    await page.keyboard.press('Space');
+    await pressOnTranscript(page, tc, 'Space');
     expect(
       await page.evaluate(() => document.activeElement?.classList.contains('thread-content') ?? false),
       'Space moved focus off the transcript — it was stolen by type-to-focus',

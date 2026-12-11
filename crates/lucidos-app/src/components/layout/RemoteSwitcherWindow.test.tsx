@@ -34,7 +34,10 @@ vi.mock('../../utils/basePath', async () => ({
 vi.mock('../../api/client/control', async () => ({
   ...await vi.importActual('../../api/client/control'),
   openWorkspace,
-  listWorkspacesWithOrder: vi.fn().mockResolvedValue({ workspaces: [{ id: 'local', name: 'Local workspace', health: 'healthy', port: 5000, autostart: false }], order: [] }),
+  listWorkspacesWithOrder: vi.fn().mockResolvedValue({ workspaces: [
+    { id: 'local', name: 'Local workspace', health: 'healthy', port: 5000, autostart: false },
+    { id: 'other', name: 'Other workspace', health: 'healthy', port: 5001, autostart: false },
+  ], order: [] }),
   listRemoteWorkspaces: vi.fn().mockResolvedValue([
     { gateway: 'cloud', state: 'reachable', workspaces: [{ id: 'dev', name: 'dev', health: 'healthy' }] },
   ]),
@@ -129,7 +132,24 @@ it('switches a browser tab in place after the remote answers', async () => {
   expect(showWorkspaceInNativeWindow).not.toHaveBeenCalled();
 });
 
-it('keeps the startup navigation available for a booting workspace', async () => {
+it('keeps the menu open and reveals Opening while a local document is loading', async () => {
+  platform.isTauri = false;
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('ok')));
+  const onClose = vi.fn();
+  await remoteRow(onClose);
+  const row = container.querySelector<HTMLButtonElement>('[aria-label^="Switch to Other workspace"]')!;
+  vi.useFakeTimers();
+  await act(async () => { row.click(); });
+  expect(openWorkspace).toHaveBeenCalledExactlyOnceWith('other', undefined);
+  expect(onClose).not.toHaveBeenCalled();
+  expect(row.querySelector('[role="status"]')).toBeNull();
+  await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+  expect(row.querySelector('[role="status"]')?.textContent?.trim()).toBe('Opening');
+  act(() => { row.click(); });
+  expect(openWorkspace).toHaveBeenCalledOnce();
+});
+
+it('shows Opening on the startup navigation for a booting workspace', async () => {
   platform.isTauri = false;
   vi.mocked(listRemoteWorkspaces).mockResolvedValueOnce([
     { gateway: 'cloud', state: 'reachable', workspaces: [
@@ -137,10 +157,66 @@ it('keeps the startup navigation available for a booting workspace', async () =>
     ] },
   ]);
   vi.stubGlobal('fetch', vi.fn(async () => new Response('starting', { status: 503 })));
-  const row = await remoteRow();
+  const onClose = vi.fn();
+  const row = await remoteRow(onClose);
+  vi.useFakeTimers();
   act(() => row.click());
   expect(openWorkspace).toHaveBeenCalledExactlyOnceWith('dev@cloud', undefined);
   expect(replaceDocument).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+  await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+  expect(row.querySelector('[role="status"]')?.textContent?.trim()).toBe('Opening');
+});
+
+it('aborts warmers on collapse without losing a later attempt for the same route', async () => {
+  platform.isTauri = false;
+  const health: Array<{ signal: AbortSignal; resolve: (response: Response) => void }> = [];
+  vi.stubGlobal('fetch', vi.fn((_url, init: RequestInit) => new Promise<Response>((resolve) => {
+    health.push({ signal: init.signal!, resolve });
+  })));
+  await remoteRow();
+  expect(health).toHaveLength(1);
+  const toggle = container.querySelector<HTMLButtonElement>('.brand-menu-ws-toggle')!;
+  act(() => toggle.click());
+  expect(health[0].signal.aborted).toBe(true);
+  act(() => toggle.click());
+  await vi.waitFor(() => expect(health).toHaveLength(2));
+
+  await act(async () => { health[0].resolve(new Response('old')); });
+  const row = container.querySelector<HTMLElement>('a.brand-menu-ws-row[href="/dev@cloud/"]')!;
+  act(() => row.click());
+  expect(health).toHaveLength(2);
+  expect(health[1].signal.aborted).toBe(false);
+  await act(async () => { health[1].resolve(new Response('ok')); });
+  await vi.waitFor(() => expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev@cloud/?preflight=1'));
+});
+
+it('cancels an active foreground remote preflight when Workspaces collapses', async () => {
+  platform.isTauri = false;
+  const health: Array<{ signal: AbortSignal; resolve: (response: Response) => void }> = [];
+  vi.stubGlobal('fetch', vi.fn((_url, init: RequestInit) => new Promise<Response>((resolve) => {
+    health.push({ signal: init.signal!, resolve });
+  })));
+  const row = await remoteRow();
+  await vi.dynamicImportSettled();
+  expect(health).toHaveLength(1);
+
+  act(() => row.click());
+  await vi.dynamicImportSettled();
+  expect(row.getAttribute('aria-busy')).toBe('true');
+
+  const toggle = container.querySelector<HTMLButtonElement>('.brand-menu-ws-toggle')!;
+  act(() => toggle.click());
+  expect(health[0].signal.aborted).toBe(true);
+
+  await act(async () => { health[0].resolve(new Response('ok')); });
+  expect(replaceDocument).not.toHaveBeenCalled();
+
+  act(() => toggle.click());
+  await vi.waitFor(() => expect(health).toHaveLength(2));
+  const reopened = container.querySelector<HTMLElement>('a.brand-menu-ws-row[href="/dev@cloud/"]')!;
+  expect(reopened.getAttribute('aria-busy')).toBeNull();
+  expect(reopened.getAttribute('aria-disabled')).toBeNull();
 });
 
 it.each([200, 426, 503])('keeps the menu open during a remote preflight that returns %i', async (status) => {

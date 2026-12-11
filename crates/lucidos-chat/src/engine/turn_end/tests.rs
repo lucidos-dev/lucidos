@@ -509,17 +509,35 @@ async fn the_decision_asks_one_question_over_the_turn() {
 
     let recording = Recording(Default::default());
     let capture = AuxCapture::discarding(ContextPurpose::ReadDecision);
-    let read = turn("research it", "Findings: three causes.");
+    let read = TurnRead {
+        in_flight: InFlight {
+            successor_session: true,
+            ..InFlight::default()
+        },
+        ..turn("Which format does the importer accept?", "CSV only.")
+    };
     forced(&recording, &capture).decide(&read).await.unwrap();
     let asked = recording.0.lock().unwrap();
     let (state, questions) = &asked[0];
     assert_eq!(state.as_str(), Some(read_decision_prompt(&read).as_str()));
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].0, READ_QUESTION_ID);
-    assert!(
-        matches!(&questions[0].1, Question::Noul { instructions, criteria: Some(_) }
-        if instructions == READ_DECISION_INSTRUCTIONS)
-    );
+    let Question::Noul {
+        instructions,
+        criteria: Some(criteria),
+    } = &questions[0].1
+    else {
+        panic!("expected one read question with criteria");
+    };
+    assert_eq!(instructions, READ_DECISION_INSTRUCTIONS);
+    assert!(criteria
+        .yes
+        .contains("even when the answer is short or work continues"));
+    assert!(criteria
+        .no
+        .contains("hands off or finishes work as expected"));
+    assert!(criteria.no.contains("nothing new the user needs to read"));
+    assert!(criteria.no.contains("even when it explains what it fixed"));
 }
 
 #[tokio::test]
@@ -965,10 +983,6 @@ fn a_turn_ending_in_flight_says_what_it_waits_on_and_the_end_does_not() {
         ..step
     };
     assert!(!read_decision_prompt(&end).contains("Closing note"));
-
-    assert!(READ_DECISION_INSTRUCTIONS.contains(
-        "When a closing note says the thread's work is still in flight, a progress report"
-    ));
 }
 
 const PARENT_NOTE: &str =

@@ -265,7 +265,7 @@ pub(super) fn ask_user_question_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: tn::ASK_USER_QUESTION.to_string(),
-            description: "Ask a multiple-choice question and wait for the pick. Each renders as a card of buttons, one at a time; pass up to 4 only for a tight batch answered in sequence. Returns a JSON object mapping each question text to the chosen label, or to the user's typed text when they answer freeform.\n\nNEVER add an \"Other\" / \"Something else\" / \"Let me type it\" option: Lucidos has no text-entry option, so tapping one hands that label back as the answer, a dead end. Both escapes are already there, without you: the user can type in the prompt textarea and it arrives as their answer, and Cancel dismisses the question. An option carrying a decision you can act on is different and still welcome (\"None of these\").\n\nNever ask purely to get resumed while something you could subscribe to is pending.".to_string(),
+            description: "Ask the user a question on a card and wait for the answer. Batch up to 4 questions only if they need answers in sequence. Returns a JSON object mapping each question text to the chosen label or typed answer.\n\nNEVER add an \"Other\" / \"Something else\" / \"Let me type it\" option: Lucidos has no text-entry option, so tapping one hands that label back as the answer, a dead end. Both escapes are already there, without you: the user can type in the prompt textarea and it arrives as their answer, and Cancel dismisses the question. An option carrying a decision you can act on is different and still welcome (\"None of these\").\n\nNever ask purely to get resumed while something you could subscribe to is pending.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -287,9 +287,8 @@ pub(super) fn ask_user_question_tools() -> Vec<ToolDefinition> {
                                 },
                                 "options": {
                                     "type": "array",
-                                    "minItems": 2,
                                     "maxItems": 4,
-                                    "description": "Mutually exclusive unless `multiSelect`.",
+                                    "description": "Omit for free text, or include one actionable suggestion. Options are mutually exclusive unless `multiSelect`.",
                                     "items": {
                                         "type": "object",
                                         "properties": {
@@ -318,7 +317,7 @@ pub(super) fn ask_user_question_tools() -> Vec<ToolDefinition> {
                                     "description": "When true the user can pick several before submitting. Default false."
                                 }
                             },
-                            "required": ["question", "options"]
+                            "required": ["question"]
                         }
                     }
                 },
@@ -428,7 +427,7 @@ pub const READ_ARG: &str = "read";
 pub(super) fn request_read_tools() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: tn::REQUEST_READ.to_string(),
-        description: "Decide if this reply belongs in Review. read: true for a standalone answer, lookup, report, or info to act on outside this thread (no continuation here), or when they asked to read it later — NEVER in an interactive thread when a way forward remains (an unresolved error, design, analysis, audit, proposed fixes, recommendations, or next steps): use ask_user_question instead. read: false for acknowledgements, ready or applied changes, kickoffs or progress. Trigger runs: false for routine reports or after a notification, except for failures it omitted. The engine judges a trigger run's yes. Unsure or asking a question: skip. This sends no notification.".to_string(),
+        description: "Decide if this reply belongs in Review. read: true for a standalone answer, lookup, report, or info to act on outside this thread (no continuation here), or when they asked to read it later — NEVER in an interactive thread when a way forward remains (an unresolved error, design, analysis, audit, proposed fixes, recommendations, or next steps): use ask_user_question instead. read: false for acknowledgements, ready or applied changes, kickoffs or progress. Trigger runs: false for routine reports or after a notification, except for failures it omitted. The engine judges a trigger run's yes. Skip when using ask_user_question. This sends no notification.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {

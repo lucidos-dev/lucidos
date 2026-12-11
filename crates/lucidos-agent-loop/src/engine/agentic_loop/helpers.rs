@@ -1004,28 +1004,20 @@ impl QuestionReaskCause {
         match self {
             Self::CallRejected => {
                 "Your previous `ask_user_question` call was rejected because a question object \
-                 had no `question` text. Do NOT \
-                 answer in prose or inline the options as a typed-reply menu: the user needs \
-                 the clickable question card. Re-call `ask_user_question` now with the full \
-                 question text filled in on every question object."
+                 had no `question` text. Do not ask in prose. Re-call `ask_user_question` \
+                 with the full question text on every card."
             }
             Self::LeakedAsText => {
                 "You typed an `<ask_user_question>` tag as ordinary text, so no tool call was \
-                 made and the user got no clickable card. The tag is not parsed out of your \
-                 response. Do NOT type it again, and do NOT inline the options as a typed-reply \
-                 menu. INVOKE `ask_user_question` AS A TOOL CALL now, with the full question \
-                 text and 2-4 options."
+                 made and the user got no card. Do not type the tag again. Invoke \
+                 `ask_user_question` as a tool call with the full question text."
             }
             Self::AskedInProse => {
                 "You ended your turn with a question typed as prose, so the user got no \
-                 clickable card. Prose does not park the thread: it reads as finished, nothing \
-                 lights the Blocked badge, and nobody is told you are waiting. Re-issue \
-                 the question now as an `ask_user_question` TOOL CALL with 2-4 options, and do \
-                 NOT inline them as a typed-reply menu. Reserve plaintext for a genuinely \
-                 open-ended question (e.g. \"what should I name this?\") where pre-baked options \
-                 would be guesses. If yours is one, say in one line why options would be \
-                 guesses, and call no tool. The user never sees that line: your draft above \
-                 already reached them and stays as your answer. You are not asked a second time."
+                 card and the thread did not park. If you need an answer, re-issue the \
+                 question as an `ask_user_question` tool call. Use zero or one option for an open-ended question. \
+                 If no answer is needed, say why in one line and call no tool. The user never sees that line: \
+                 your draft above already reached them and stays as your answer."
             }
         }
     }

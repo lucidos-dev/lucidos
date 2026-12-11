@@ -12,10 +12,7 @@ use axum::{
     Json, Router,
 };
 use lucidos_diagnostic_log::{
-    bundle::{
-        ReportDestination, ReportRequest, SentResult, BROWSER_AND_AGENT_EXPORT_HOLD,
-        MAINTAINER_KEYS,
-    },
+    bundle::{ReportDestination, ReportRequest, SentResult, MAINTAINER_KEYS},
     snapshot::MAX_REPORT_REQUEST_BYTES,
 };
 use lucidos_gateway_stamp::{diagnostic_send, is_plain_target, HEADER_GATEWAY_STAMP};
@@ -182,9 +179,6 @@ async fn send(
     headers: HeaderMap,
     Json(request): Json<AgentRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    if let Some(reason) = BROWSER_AND_AGENT_EXPORT_HOLD {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, reason));
-    }
     let caller = calling_thread(&state.pool, &headers).await?;
     let no_gateway = || {
         ApiError::new(

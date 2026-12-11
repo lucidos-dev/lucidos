@@ -80,7 +80,7 @@ The yes or no every agent turn ends with, about whether its reply is worth readi
 
 No answer is assumed. When a turn ends without deciding, one background call decides it (Settings → Models → Background tasks → Read decision). It tries the chat models Lucidos measured for this decision first, and you can pick any model there, OpenAI Decisions included (ADR 0472). That call reads what opened the turn, a question you answered inside it, and the reply. A call that fails or gives no answer counts as a yes.
 
-A turn can end with work still in flight. Its *sub-threads* still run, its *event wait* is armed, or a successor session carries the work on. A progress report from such a turn is a no. A yes is for what you should read before the work finishes, such as a failure, a finding or a decision. The background call learns how the work continues (ADRs 0424 and 0761).
+A reply that answers your question is a yes, even if it is short or work continues. A reply that only confirms, acknowledges or reports expected progress is a no. The background call learns whether *sub-threads*, an *event wait* or a successor session carry the work on (ADRs 0424 and 0761). That context distinguishes a handoff or progress update from news you should read now.
 
 A *trigger* run says no when it found nothing new, including when it writes a routine report. It also says no when a notification already carried the news, unless the reply holds a failure the notification omitted. When the agent says yes or leaves the decision open, the background call decides. This includes wakes from a *sub-thread* report or an *event wait* that continue the run. It sees the completed reply and what the turn already notified you about (ADRs 0472 and 0747).
 

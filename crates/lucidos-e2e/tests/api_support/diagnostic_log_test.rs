@@ -3,7 +3,7 @@ use crate::support::{base_url, http_client};
 const AGENT_ONLY: &str = "diagnostic_log_agent_only";
 
 #[test]
-fn diagnostic_bundle_cli_send_stops_at_the_rollout_hold() {
+fn diagnostic_bundle_cli_send_refuses_caller_outside_an_interactive_thread() {
     let out = crate::lucidos_cli_test::lucidos_cmd()
         .args(["diagnostic-bundle", "send", "--to", "maintainer"])
         .output()
@@ -11,7 +11,7 @@ fn diagnostic_bundle_cli_send_stops_at_the_rollout_hold() {
     assert!(!out.status.success());
     let refusal = String::from_utf8_lossy(&out.stderr);
     assert!(
-        refusal.contains("Diagnostic export is not yet available"),
+        refusal.contains("Only an agent in an interactive thread can request diagnostic consent"),
         "{refusal}"
     );
     assert!(

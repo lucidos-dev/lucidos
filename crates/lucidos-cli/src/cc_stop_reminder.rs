@@ -98,10 +98,10 @@ pub(crate) fn detect_plaintext_question(
 }
 
 pub(crate) const QUESTION_REDIRECT_REASON: &str =
-    "You ended your turn with a plaintext question. Re-issue it via the \
-     AskUserQuestion tool so the user can click options instead of typing. \
-     Reserve plaintext questions for genuinely open-ended ones \
-     (e.g. \"what name should I use?\") where pre-baked options would be guesses.";
+    "You ended your turn with a plaintext question. If you need an answer, use \
+     AskUserQuestion, even for an open-ended question. The tool requires 2-4 options. \
+     Offer real choices such as keeping the current value or deferring when applicable. \
+     The user can type their answer instead.";
 
 pub(crate) fn build_question_redirect_json() -> String {
     serde_json::json!({
@@ -369,6 +369,8 @@ mod tests {
             reason.to_lowercase().contains("plaintext"),
             "reason must explain what was wrong",
         );
+        assert!(reason.contains("even for an open-ended question"));
+        assert!(reason.contains("requires 2-4 options"));
     }
 
     #[test]

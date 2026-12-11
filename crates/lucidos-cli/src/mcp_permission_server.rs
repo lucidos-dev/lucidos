@@ -226,8 +226,8 @@ fn tool_definitions(tools: ToolSet) -> Vec<Value> {
                                 }
                             ]
                         },
-                        "description": "2-4 answers: a short label, or {label, description} \
-                            to draw a picture or a widget in the option. Omit for free-text. \
+                        "description": "Up to 4 options: a short label, or {label, description} \
+                            to draw a picture or a widget. For free text, omit or give one suggestion. \
                             NEVER include an \"Other\" / \"Something else\" / \"Let me type \
                             it\" label: there is no text-entry option, so tapping one just \
                             sends you that label back as the answer. The user can always \

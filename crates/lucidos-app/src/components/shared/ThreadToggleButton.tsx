@@ -1,6 +1,5 @@
 import { THREAD_LIST_TOO_NARROW, toggleThreads } from '../../store/actions/pane';
 import { tooltipWithShortcut } from '../../store/actions/keybindings';
-import { shortcutDef } from '../../utils/shortcuts';
 import { blockedThreadCount, mobileView, type MobileView } from '../../store/store';
 import { drawnDrawerShown, threadListCanShow } from '../layout/drawnLayout';
 import { viewportIsMobile } from '../../utils/viewport';
@@ -11,7 +10,7 @@ interface Props {
   class?: string;
 }
 
-const LABEL = shortcutDef('toggleThreadDrawer').label;
+const LABEL = 'Show or hide thread drawer';
 
 export function threadListVisible(mobile: boolean, view: MobileView, drawerShown: boolean): boolean {
   return mobile ? view === 'threads' : drawerShown;

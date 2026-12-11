@@ -132,16 +132,6 @@ export function filePreviewContentActions(path: string, mobile: boolean): Header
   const copyPath = filePreviewCopyPathAction(path);
   if (copyPath) actions.push(copyPath);
   if (findAvailable('content')) actions.push(findSpec());
-  if (isDiff) {
-    const wholeFile = diffWholeFileEffective.value;
-    actions.push({
-      key: 'diff-whole-file',
-      label: wholeFile ? 'Show diff' : 'Show full file',
-      icon: () => (wholeFile ? <DiffIcon /> : <FileIcon />),
-      onClick: () => { diffWholeFile.value = !wholeFile; },
-      extraClass: 'diff-whole-file-toggle',
-    });
-  }
   if (sideBySideDiffAvailable.value) {
     const sideBySideOn = diffSideBySide.value;
     actions.push({
@@ -150,17 +140,6 @@ export function filePreviewContentActions(path: string, mobile: boolean): Header
       icon: () => (sideBySideOn ? <DiffIcon /> : <SideBySideColumnsIcon />),
       onClick: () => { diffSideBySide.value = !sideBySideOn; },
       extraClass: 'diff-side-by-side-toggle',
-    });
-  }
-  if (hasRendered) {
-    const isSource = filePreviewSource.value;
-    const label = isSource ? 'Show rendered' : 'Show source';
-    actions.push({
-      key: 'source-toggle',
-      label,
-      tooltip: tooltipWithShortcut(label, 'toggleSourceView'),
-      icon: () => (isSource ? <EyeIcon /> : <CodeIcon />),
-      onClick: toggleSourceView,
     });
   }
   if (wrapToggleAvailable.value) {
@@ -174,6 +153,27 @@ export function filePreviewContentActions(path: string, mobile: boolean): Header
       onClick: toggleLineWrap,
       active: wrapOn,
       extraClass: 'file-preview-wrap-toggle',
+    });
+  }
+  if (isDiff) {
+    const wholeFile = diffWholeFileEffective.value;
+    actions.push({
+      key: 'diff-whole-file',
+      label: wholeFile ? 'Show diff' : 'Show full file',
+      icon: () => (wholeFile ? <DiffIcon /> : <FileIcon />),
+      onClick: () => { diffWholeFile.value = !wholeFile; },
+      extraClass: 'diff-whole-file-toggle',
+    });
+  }
+  if (hasRendered) {
+    const isSource = filePreviewSource.value;
+    const label = isSource ? 'Show rendered' : 'Show source';
+    actions.push({
+      key: 'source-toggle',
+      label,
+      tooltip: tooltipWithShortcut(label, 'toggleSourceView'),
+      icon: () => (isSource ? <EyeIcon /> : <CodeIcon />),
+      onClick: toggleSourceView,
     });
   }
   if (editable) {

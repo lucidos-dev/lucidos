@@ -34,7 +34,7 @@ import { handleOverlayTab } from '../components/shared/overlayFocus';
 import { promptRenameThread } from '../store/actions/threadRename';
 import { copyLastResponse } from '../components/chat/copyLastResponse';
 import { promptStopRequested, promptSideQuestionRequested } from '../components/chat/prompt-input-helpers';
-import { seedDrawerHighlight, openHighlightedThreadActions, toggleFocusedThreadFamily, stepFocusedThreadInList } from '../components/drawer/ThreadDrawer';
+import { openHighlightedThreadActions, toggleFocusedThreadFamily, stepFocusedThreadInList } from '../components/drawer/ThreadDrawer';
 import { openThreadTitleMenu } from '../components/chat/ThreadTitle';
 import { focusIntoPane, handlePaneTab, reconcilePaneFocus } from '../components/layout/paneFocus';
 import { historyBack, historyForward } from '../store/actions/focused-pane-history';
@@ -116,7 +116,7 @@ const SHORTCUT_ACTIONS: Record<ShortcutId, () => void> = {
   nextThreadInList: () => stepFocusedThreadInList(1),
   prevTurnOrNotification: () => { if (!stepViewedNotification(-1)) focusIntoPane(stepThreadTurn(-1)); },
   nextTurnOrNotification: () => { if (!stepViewedNotification(1)) focusIntoPane(stepThreadTurn(1)); },
-  toggleThreadDrawer: () => { if (focusOrToggleThreadDrawer()) seedDrawerHighlight(); },
+  toggleThreadDrawer: () => { focusOrToggleThreadDrawer(); },
   toggleThreadPane,
   toggleContentPane,
   maximizePaneGroup: toggleMaximizeFocusedPaneGroup,

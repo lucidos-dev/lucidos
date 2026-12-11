@@ -292,10 +292,31 @@ async function runReadWithRestartRetry<T>(
   }
 }
 
+function combineAbortSignals(signal: AbortSignal, timeoutSignal: AbortSignal): AbortSignal {
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([signal, timeoutSignal]);
+  }
+  const controller = new AbortController();
+  const abortFrom = (source: AbortSignal) => {
+    signal.removeEventListener('abort', onSignal);
+    timeoutSignal.removeEventListener('abort', onTimeout);
+    if (!controller.signal.aborted) controller.abort(source.reason);
+  };
+  const onSignal = () => abortFrom(signal);
+  const onTimeout = () => abortFrom(timeoutSignal);
+  if (signal.aborted) abortFrom(signal);
+  else if (timeoutSignal.aborted) abortFrom(timeoutSignal);
+  else {
+    signal.addEventListener('abort', onSignal, { once: true });
+    timeoutSignal.addEventListener('abort', onTimeout, { once: true });
+  }
+  return controller.signal;
+}
+
 export async function fetchWithDeadline(url: string, init: RequestInit, timeoutMs: number | undefined): Promise<Response> {
   if (timeoutMs === undefined) return fetch(url, init);
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+  const signal = init.signal ? combineAbortSignals(init.signal, timeoutSignal) : timeoutSignal;
   try {
     return await fetch(url, { ...init, signal });
   } catch (err) {

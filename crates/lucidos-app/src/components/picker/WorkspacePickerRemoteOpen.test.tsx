@@ -4,11 +4,13 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import type { GwRestoreStatus } from '../../api/client/control';
 import { LOADER_MIN_VISIBLE_MS, SPINNER_DELAY_MS } from '../../hooks/useDelayedLoading';
+import { NAVIGATION_RELEASE_MS } from '../../hooks/useWorkspaceOpening';
 import { recallLastWorkspaceCount, rememberLastWorkspace } from '../../utils/lastWorkspace';
 
 const replaceDocument = vi.hoisted(() => vi.fn());
 const fetchHealth = vi.hoisted(() => vi.fn<typeof fetch>());
 const restartWorkspace = vi.hoisted(() => vi.fn(async () => {}));
+const startRemoteWorkspace = vi.hoisted(() => vi.fn(async () => {}));
 const localHealth = vi.hoisted(() => ({ value: 'healthy' }));
 const localName = vi.hoisted(() => ({ value: 'Local' }));
 const restoreStatus = vi.hoisted(() => ({ value: { status: 'idle' } as GwRestoreStatus }));
@@ -24,12 +26,15 @@ vi.mock('../shared/Disclosure', () => import('../shared/__tests__/disclosureStub
 vi.mock('../../api/client/control', async (original) => ({
   ...await original<typeof import('../../api/client/control')>(),
   restartWorkspace,
+  startRemoteWorkspace,
+  listRemoteControlWorkspaces: async () => [],
   listWorkspacesWithOrder: async () => ({ workspaces: [{ id: 'local', name: localName.value, health: localHealth.value }], order: [] }),
   listRemoteWorkspaces: async () => [{
     gateway: 'cloud',
     state: 'reachable',
     workspaces: Array.from({ length: 10 }, (_, i) => ({
       id: `dev-${i}`, name: `Dev ${i}`, health: i === 0 ? firstRemote.health : 'healthy',
+      last_error: i === 0 && firstRemote.health === 'stopped' ? 'not started' : undefined,
     })),
   }],
   getRestoreStatus: async () => ({ ...restoreStatus.value }),
@@ -64,11 +69,11 @@ const mismatchBody = {
   theirs: '1-1',
 };
 
-async function mount() {
+async function mount(readyRemote = 'Dev 0') {
   vi.stubGlobal('fetch', fetchHealth);
   await act(async () => { render(<WorkspacePicker />, container); });
   await vi.waitFor(() => expect(fetchHealth).toHaveBeenCalledTimes(6));
-  const row = container.querySelector<HTMLElement>('[aria-label="Open Dev 0 on cloud"]');
+  const row = container.querySelector<HTMLElement>(`[aria-label="Open ${readyRemote} on cloud"]`);
   expect(row).not.toBeNull();
   return row!;
 }
@@ -233,11 +238,119 @@ it('warms at most six rows and silently drops failed warm-ups', async () => {
   expect(showWorkspaceClientMismatch).not.toHaveBeenCalled();
 });
 
-it('opens the startup page when the listing says the workspace is booting', async () => {
-  firstRemote.health = 'booting';
-  fetchHealth.mockImplementation(async () => new Response('starting', { status: 503 }));
-  const row = await mount();
+it.each(['local', 'booting'])('shows Opening for a slow %s document and clears it on page return', async (kind) => {
+  if (kind === 'booting') firstRemote.health = 'booting';
+  vi.useFakeTimers();
+  fetchHealth.mockImplementation(async () => new Response('ok'));
+  const remote = await mount();
+  const row = kind === 'booting' ? remote : container.querySelector<HTMLElement>('.ws-picker-open')!;
+  await act(async () => { row.click(); });
+  expect(replaceDocument).toHaveBeenCalledExactlyOnceWith(kind === 'booting' ? '/dev-0@cloud/' : '/local/');
+  expect(row.textContent).not.toContain('Opening');
+  await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+  expect(row.querySelector('[role="status"]')?.textContent).toContain('Opening');
+  act(() => { row.click(); });
+  expect(replaceDocument).toHaveBeenCalledOnce();
+  localName.value = 'Changed during navigation';
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(container.querySelector('.ws-picker-name')?.textContent).toBe('Local');
+  act(() => { window.dispatchEvent(new Event('pagehide')); });
+  act(() => { window.dispatchEvent(new Event('pageshow')); });
+  expect(row.textContent).not.toContain('Opening');
+  expect(row.getAttribute('aria-busy')).toBeNull();
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(container.querySelector('.ws-picker-name')?.textContent).toBe('Changed during navigation');
+});
+
+it.each(['remote', 'local', 'unmount'])('drops queued warmers on %s', async (action) => {
+  const pending: Array<{ signal: AbortSignal; resolve: (response: Response) => void }> = [];
+  fetchHealth.mockImplementation((_url, options) => new Promise((resolve) => {
+    const signal = options!.signal!;
+    pending.push({ signal, resolve });
+    signal.addEventListener('abort', () => resolve(new Response(null, { status: 503 })), { once: true });
+  }));
+  vi.stubGlobal('fetch', fetchHealth);
+  await act(async () => { render(<WorkspacePicker />, container); });
+  await vi.waitFor(() => expect(fetchHealth.mock.calls.length).toBeGreaterThanOrEqual(2));
+  expect(fetchHealth).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    if (action === 'unmount') render(null, container);
+    else container.querySelector<HTMLElement>(action === 'remote'
+      ? '[aria-label="Open Dev 0 on cloud"]' : '[aria-label^="Open Local"]')!.click();
+  });
+  expect(pending[0].signal.aborted).toBe(action !== 'remote');
+  expect(pending[1].signal.aborted).toBe(true);
+  if (action === 'remote') {
+    await act(async () => { pending[0].resolve(new Response('ok')); });
+    await vi.waitFor(() => expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev-0@cloud/?preflight=1'));
+  } else if (action === 'local') {
+    expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/local/');
+  } else {
+    expect(replaceDocument).not.toHaveBeenCalled();
+  }
+  expect(fetchHealth).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])('shows Opening while start-and-open is pending (page hidden: %s)', async (hide) => {
+  firstRemote.health = 'stopped';
+  let finish!: () => void;
+  startRemoteWorkspace.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+  fetchHealth.mockImplementation(async () => new Response('ok'));
+  await mount('Dev 1');
+  const gateway = [...container.querySelectorAll<HTMLButtonElement>('.gateway-switcher button')]
+    .find((button) => button.textContent === 'cloud')!;
+  await act(async () => { gateway.click(); });
+  const row = container.querySelector<HTMLElement>('[aria-label="Start and open Dev 0 on cloud"]')!;
+  vi.useFakeTimers();
   act(() => row.click());
-  await vi.waitFor(() => expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev-0@cloud/'));
-  expect(container.querySelector('.ws-picker-error')).toBeNull();
+  expect(startRemoteWorkspace).toHaveBeenCalledExactlyOnceWith('cloud', 'dev-0');
+  expect(replaceDocument).not.toHaveBeenCalled();
+  await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+  expect(row.querySelector('[role="status"]')?.textContent).toBe('Opening');
+  if (hide) act(() => { window.dispatchEvent(new Event('pagehide')); });
+  await act(async () => { finish(); });
+  if (hide) expect(replaceDocument).not.toHaveBeenCalled();
+  else expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev-0@cloud/');
+});
+
+it('suppresses Opening when a fast local switch unloads before the delay', async () => {
+  fetchHealth.mockImplementation(async () => new Response('ok'));
+  await mount();
+  const row = container.querySelector<HTMLElement>('.ws-picker-open')!;
+  vi.useFakeTimers();
+  act(() => { row.click(); window.dispatchEvent(new Event('pagehide')); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+  expect(row.textContent).not.toContain('Opening');
+  expect(row.getAttribute('aria-busy')).toBeNull();
+});
+
+it('releases Opening and resumes polling if a document navigation is cancelled without unloading', async () => {
+  vi.useFakeTimers();
+  fetchHealth.mockImplementation(async () => new Response('ok'));
+  await mount();
+  const row = container.querySelector<HTMLElement>('.ws-picker-open')!;
+  act(() => { row.click(); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+  expect(row.querySelector('[role="status"]')?.textContent).toContain('Opening');
+
+  localName.value = 'Recovered after stop';
+  await act(async () => { await vi.advanceTimersByTimeAsync(NAVIGATION_RELEASE_MS); });
+  expect(row.textContent).not.toContain('Opening');
+  expect(row.getAttribute('aria-busy')).toBeNull();
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(container.querySelector('.ws-picker-name')?.textContent).toBe('Recovered after stop');
+});
+
+it('clears Opening immediately when Escape is pressed', async () => {
+  fetchHealth.mockImplementation(async () => new Response('ok'));
+  await mount();
+  const row = container.querySelector<HTMLElement>('.ws-picker-open')!;
+  vi.useFakeTimers();
+  act(() => { row.click(); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+  expect(row.querySelector('[role="status"]')?.textContent).toContain('Opening');
+
+  act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+  expect(row.textContent).not.toContain('Opening');
+  expect(row.getAttribute('aria-busy')).toBeNull();
 });

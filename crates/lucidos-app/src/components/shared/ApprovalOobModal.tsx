@@ -1,4 +1,4 @@
-import { approvalPrompt } from '../../store/approvalKey';
+import { approvalPrompt } from '../../store/approvalPrompt';
 import { useHidePanelWebviewWhile } from '../../hooks/useHidePanelWebviewWhile';
 import { Overlay } from './Overlay';
 import { SurfaceHead } from './Surface';
@@ -10,6 +10,9 @@ export function ApprovalOobModal() {
 
   if (prompt.kind === 'webauthn') {
     const primaryLabel = prompt.mode === 'assert' ? 'Verify with passkey' : 'Set up passkey';
+    const bodyCopy = prompt.mode === 'enroll'
+      ? 'Confirm this browser session with a one-time code to approve permission requests. Setting up a passkey also requires that code once, then lets future sessions verify with your passkey.'
+      : 'Confirm this browser session once to approve permission requests.';
     return (
       <Overlay
         open
@@ -21,7 +24,7 @@ export function ApprovalOobModal() {
       >
         <SurfaceHead title="Confirm approval session" />
         <div class="surface-body dialog-body" tabIndex={-1}>
-          <p>Confirm this browser session once to approve permission requests.</p>
+          <p>{bodyCopy}</p>
           {prompt.errorMessage && (
             <p data-role="approval-webauthn-error">{prompt.errorMessage}</p>
           )}

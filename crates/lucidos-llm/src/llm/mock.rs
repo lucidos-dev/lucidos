@@ -77,7 +77,7 @@ fn forced_arguments(
 
 pub const MOCK_ASK_IN_PROSE_SENTINEL: &str = "MOCK_ASK_IN_PROSE:";
 
-pub const MOCK_PROSE_NUDGE_REASON: &str = "Open-ended, so any options would be guesses.";
+pub const MOCK_PROSE_NUDGE_REASON: &str = "Rhetorical, so no answer is needed.";
 
 pub const MOCK_REENTRY_RESPONSE: &str = "Picked the watch back up and finished the work.";
 

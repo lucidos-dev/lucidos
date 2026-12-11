@@ -174,19 +174,12 @@ fn ask_user_question_per_question_schema() {
         .get("required")
         .and_then(|v| v.as_array())
         .expect("each question item must declare `required`");
-    let item_required_names: Vec<&str> = item_required.iter().filter_map(|v| v.as_str()).collect();
-    for must in ["question", "options"] {
-        assert!(
-            item_required_names.contains(&must),
-            "per-question required must include `{}`, got: {:?}",
-            must,
-            item_required_names
-        );
-    }
-
-    let option_schema = item_props
-        .get("options")
-        .and_then(|o| o.get("items"))
+    assert_eq!(item_required, &[serde_json::json!("question")]);
+    let options = &item_props["options"];
+    assert_eq!(options["minItems"].as_u64().unwrap_or(0), 0);
+    assert_eq!(options["maxItems"], 4);
+    let option_schema = options
+        .get("items")
         .expect("`options` must declare `items`");
     let option_props = option_schema
         .get("properties")
@@ -402,6 +395,28 @@ fn ask_user_question_schema_parses_with_cc_parser() {
     assert_eq!(parsed[0].options[1].label, "Approach B");
     assert!(parsed[0].options[1].description.is_none());
     assert!(!parsed[0].multi_select);
+}
+
+#[test]
+fn ask_user_question_parser_accepts_free_text_cards() {
+    use crate::engine::question_parsing::parse_ask_user_question_inputs;
+    use serde_json::json;
+
+    for (question, expected_options) in [
+        (json!({"question": "What name should I use?"}), 0),
+        (
+            json!({"question": "What name should I use?", "options": []}),
+            0,
+        ),
+        (
+            json!({"question": "What name should I use?", "options": [{"label": "Use the default"}]}),
+            1,
+        ),
+    ] {
+        let parsed = parse_ask_user_question_inputs(&json!({"questions": [question]}));
+        assert_eq!(parsed[0].question, "What name should I use?");
+        assert_eq!(parsed[0].options.len(), expected_options);
+    }
 }
 
 #[test]

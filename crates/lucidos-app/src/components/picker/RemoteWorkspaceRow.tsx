@@ -10,6 +10,7 @@ import {
 } from '../../utils/workspaceWindow';
 import { workspaceFaultNote, workspaceState, workspaceStateLabel } from '../../utils/workspaceState';
 import { remoteWorkspaceOpenable, remoteWorkspaceRoute, type RemoteGatewayView } from './remoteWorkspaces';
+import { WorkspacePickerOpeningLabel, WorkspacePickerOpeningSpinner } from './WorkspacePickerOpening';
 
 interface RemoteWorkspaceRowBodyProps {
   view: RemoteGatewayView;
@@ -63,12 +64,12 @@ export function RemoteWorkspaceRowBody({ view, workspace: w, onOpen, onContextMe
           <span class="ws-picker-name">
             {w.name} <span class="ws-picker-gateway-tag">@{view.gateway}</span>
           </span>
-          {showOpening ? <span class="ws-picker-address" role="status">Opening</span>
+          {showOpening ? <WorkspacePickerOpeningLabel />
             : view.host ? <span class="ws-picker-address ws-picker-host">On {view.host}</span>
             : <span class="ws-picker-address">{route}</span>}
         </div>
         <div class="ws-picker-actions" onClick={(e) => e.stopPropagation()} onAuxClick={(e) => e.stopPropagation()}>
-          {showOpening ? <span class="mini-spinner ws-picker-opening-spinner" aria-hidden="true" /> : actions}
+          {showOpening ? <WorkspacePickerOpeningSpinner /> : actions}
         </div>
       </div>
       {fault && <p class="ws-picker-row-note">{fault}</p>}

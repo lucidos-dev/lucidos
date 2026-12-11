@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.68.1 — 2026-12-11
+
+### Fixed
+
+- **Diagnostic exports in browsers and through agents.** Sending or saving diagnostic reports works from browser sessions and through agents using owner-approval signatures, with automatic fallback to an available destination and plain-HTTP passkey retry on splash screens.
+- **Workspace switching responsiveness.** Opening or switching workspaces stays responsive during slow preflights and can be cancelled cleanly without hanging the window.
+- **macOS View menu pane shortcuts.** Pane shortcuts in the macOS View menu focus an open unfocused pane before hiding it, with menu labels reflecting Show, Focus, or Hide for the current pane state.
+- **Drawer focus ring and Ongoing keyboard navigation.** The thread drawer clears its keyboard focus ring on selection and supports keyboard navigation across threads in the Ongoing grouping.
+- **File preview header toggles.** Toggling wrap lines or other header controls in a file preview keeps the buttons anchored in place.
+- **Review routing and question cards.** Direct answers land in Review while routine progress and fixed-finding change summaries stay out, and open-ended questions are routed through question cards.
+- **Plugins page loading and refresh stability.** Loading installed plugins uses the Git index cache to avoid timeouts, and a failed background refresh keeps the loaded plugin list on screen.
+- **Passkey enrollment confirmation.** Enrolling a passkey shows an approval confirmation modal first and clarifies that a one-time code is still required.
 ## v0.68.0 — 2026-12-11
 
 ### Added

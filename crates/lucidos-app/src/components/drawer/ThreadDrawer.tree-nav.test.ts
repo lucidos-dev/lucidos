@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import {
   leftAction, rightAction, nodeKey, sectionNavKey, ongoingTileNavKey, handleDrawerKeyDown,
+  stepHighlightIndex, pickInitialNavKey,
   type DrawerNavNode, type NavCollapseState,
 } from './ThreadDrawer';
 import type { OngoingGroup } from '../../store/store';
@@ -191,6 +192,70 @@ describe('the Ongoing grouping (tiles)', () => {
     expect(landingGroupFor('ongoing', 'kept')).toBeNull();
     expect(landingGroupFor('ongoing', 'in-flight')).toBeNull();
     expect(landingGroupFor('folders', 'blocked')).toBeNull();
+  });
+
+  it('steps vertically across the 2x2 tile grid and directly into the thread list', () => {
+    const nodes: DrawerNavNode[] = [
+      tile('blocked', true), tile('review'),
+      tile('kept'), tile('in-flight'),
+      groupRow('t1', 'blocked'), groupRow('t2', 'blocked'),
+    ];
+    expect(stepHighlightIndex(nodes, -1, 1, null)).toBe(4);
+    expect(stepHighlightIndex(nodes, -1, -1, null)).toBe(5);
+    expect(stepHighlightIndex(nodes, 0, 1, null)).toBe(2);
+    expect(stepHighlightIndex(nodes, 1, 1, null)).toBe(3);
+    expect(stepHighlightIndex(nodes, 2, 1, null)).toBe(4);
+    expect(stepHighlightIndex(nodes, 3, 1, null)).toBe(4);
+    expect(stepHighlightIndex(nodes, 2, -1, null)).toBe(0);
+    expect(stepHighlightIndex(nodes, 3, -1, null)).toBe(1);
+    expect(stepHighlightIndex(nodes, 0, -1, null)).toBe(0);
+    expect(stepHighlightIndex(nodes, 4, 1, null)).toBe(5);
+    expect(stepHighlightIndex(nodes, 5, -1, null)).toBe(4);
+    expect(stepHighlightIndex(nodes, 4, -1, null)).toBe(0);
+    expect(stepHighlightIndex(nodes, -1, 1, 't1')).toBe(5);
+    expect(stepHighlightIndex(nodes, -1, -1, 't1')).toBe(0);
+  });
+
+  it('lands on the selected tile when the Ongoing group has no threads', () => {
+    const nodes: DrawerNavNode[] = [
+      tile('blocked'), tile('review'),
+      tile('kept', true), tile('in-flight'),
+    ];
+    expect(stepHighlightIndex(nodes, -1, 1, null)).toBe(2);
+    expect(stepHighlightIndex(nodes, -1, -1, null)).toBe(2);
+    expect(stepHighlightIndex(nodes, 2, 1, null)).toBe(2);
+  });
+
+  it('seeds initial highlight on the open thread, else the first Ongoing thread, else the selected tile', () => {
+    const withThreads: DrawerNavNode[] = [
+      tile('blocked'), tile('review'), tile('kept', true), tile('in-flight'),
+      groupRow('t1', 'kept'), groupRow('t2', 'kept'),
+    ];
+    expect(pickInitialNavKey('t2', withThreads)).toBe('t2');
+    expect(pickInitialNavKey('other', withThreads)).toBe('t1');
+    expect(pickInitialNavKey(null, withThreads)).toBe('t1');
+
+    const empty: DrawerNavNode[] = [
+      tile('blocked'), tile('review', true), tile('kept'), tile('in-flight'),
+    ];
+    expect(pickInitialNavKey(null, empty)).toBe(ongoingTileNavKey('review'));
+  });
+
+  it('keeps linear vertical stepping and initial highlight in Folders', () => {
+    const folders: DrawerNavNode[] = [
+      section('saved'),
+      thread('t1', 0, null, false, 'saved'),
+      section('current'),
+      thread('t2', 0, null, false, 'current'),
+    ];
+    expect(stepHighlightIndex(folders, -1, 1, null)).toBe(0);
+    expect(stepHighlightIndex(folders, -1, -1, null)).toBe(3);
+    expect(stepHighlightIndex(folders, -1, 1, 't1')).toBe(2);
+    expect(stepHighlightIndex(folders, -1, -1, 't1')).toBe(0);
+    expect(stepHighlightIndex(folders, 0, -1, null)).toBe(0);
+    expect(stepHighlightIndex(folders, 3, 1, null)).toBe(3);
+    expect(pickInitialNavKey('t2', folders)).toBe('t2');
+    expect(pickInitialNavKey(null, folders)).toBe(sectionNavKey('saved'));
   });
 });
 
