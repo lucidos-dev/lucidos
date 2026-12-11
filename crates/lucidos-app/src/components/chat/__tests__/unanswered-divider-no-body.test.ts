@@ -122,6 +122,13 @@ describe('dividerBodyIsSuppressed', () => {
     expect(dividerBodyIsSuppressed(canceled(), events)).toBe(false);
   });
 
+  it('keeps the response panel suppressed when only a held message row sits under a canceled divider', () => {
+    const events: ResponseEvent[] = [
+      { type: 'held_message', held_id: 'h1', sender: 'an agent', text: 'Follow up', released: false },
+    ];
+    expect(dividerBodyIsSuppressed(canceled(), events)).toBe(true);
+  });
+
   it('still hides a body whose only content is an ordinary step', () => {
     const events: ResponseEvent[] = [
       { type: 'step', description: 'Ran a query', outcome: 'success' },

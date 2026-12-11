@@ -130,7 +130,7 @@ An *app* on a *dashboard*: its icon and name, and a tap opens it in the Canvas. 
 Add one from the dashboard's Add, an app row's Add to dashboard, `widgets(action="add_to_dashboard")`, `lucidos widgets dashboard-add --app-id`, or `POST /api/v1/widgets/dashboard-add`. The app's manifest decides whether an id is a shortcut or a widget tile. A deleted app's shortcut drops off (ADR 0532).
 
 ### Draft
-What you typed into a *thread*'s composer and have not sent: text, images, or both. It lives with its thread and follows you to your other devices. A never-sent thread is all draft and shows in the **Drafts** group of the *Ongoing grouping*. A thread with history can hold one too, archived or not.
+What you typed into a *thread*'s composer and have not sent: text, images, or both. It lives with its thread and follows you to your other devices. A never-sent thread is all draft and shows in *Kept*. A thread with history can hold a draft too. It does not show in Kept while archived or on hold.
 
 The `threads` tool's `drafts` action lists each draft with a preview, last edit time and owning thread, and returns one whole by `thread_id`. `lucidos threads drafts` is the same read. An agent sends your saved draft only when you tell it to, or approve its card: `submit_draft`, or `lucidos threads submit-draft`, sends it exactly as saved (ADR 0651). A draft has no link of its own, so the agent gives its thread's *thread link*. Distinct from a *held message*, which an agent wrote and Lucidos keeps back.
 

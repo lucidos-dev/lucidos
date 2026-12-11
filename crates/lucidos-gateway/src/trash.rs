@@ -247,22 +247,27 @@ pub(crate) fn rename_exclusive(source: &Path, target: &Path) -> Result<(), BoxEr
     Ok(())
 }
 
-pub(crate) fn require_same_mount(source: &Path, destination_parent: &Path) -> Result<(), BoxError> {
+fn same_mount(source: &Path, destination_parent: &Path) -> Result<bool, BoxError> {
     let parent = source.parent().ok_or("workspace has no parent")?;
     let mount = cleanup_mount_identity(source)?;
-    if mount != cleanup_mount_identity(parent)?
-        || mount != cleanup_mount_identity(destination_parent)?
-    {
-        return Err(
-            "Cannot move a mounted workspace or move it across filesystems; no resources changed"
-                .into(),
-        );
+    Ok(mount == cleanup_mount_identity(parent)?
+        && mount == cleanup_mount_identity(destination_parent)?)
+}
+
+pub(crate) fn require_same_mount(source: &Path, destination_parent: &Path) -> Result<(), BoxError> {
+    if !same_mount(source, destination_parent)? {
+        return Err("Path is mounted separately or on a different filesystem".into());
     }
     Ok(())
 }
 
 fn preflight_folder_move(source: &Path, trash: &Path) -> Result<(), BoxError> {
-    require_same_mount(source, trash)?;
+    if !same_mount(source, trash)? {
+        return Err(
+            "Cannot move a mounted workspace or move it across filesystems; no resources changed"
+                .into(),
+        );
+    }
     let parent = source.parent().ok_or("workspace has no parent")?;
     let probe = tempfile::Builder::new()
         .prefix(".lucidos-move-probe-")
@@ -315,6 +320,12 @@ pub(crate) fn folder_identity(path: &Path) -> Result<(u64, u64), BoxError> {
         return Err("recovery folder is not a directory".into());
     }
     Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Persisted journals keep `(st_dev, st_ino)` for compatibility, but compare
+/// `st_ino` because macOS APFS reassigns `st_dev` on every reboot.
+pub(crate) fn same_folder_identity(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.1 == b.1
 }
 
 impl Entry {
@@ -396,8 +407,12 @@ impl Entry {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err("original cleanup destination is occupied or unavailable".into()),
         }
-        if self.source_identity.is_none()
-            || self.source_identity != Some(folder_identity(&root.join("workspace"))?)
+        let staged = root.join("workspace");
+        let actual = folder_identity(&staged)?;
+        require_same_mount(&staged, root)?;
+        if !self
+            .source_identity
+            .is_some_and(|expected| same_folder_identity(actual, expected))
         {
             return Err("moved cleanup folder identity changed".into());
         }
@@ -412,24 +427,34 @@ impl Entry {
         if self.phase != Phase::Prepared || self.source_identity.is_none() {
             return Err("prepared deletion no longer has its original folder".into());
         }
-        match std::fs::symlink_metadata(root.join("workspace")) {
+        let staged = root.join("workspace");
+        let original_parent = self
+            .original_dir
+            .parent()
+            .ok_or("workspace parent missing")?;
+        match std::fs::symlink_metadata(&staged) {
             Ok(_) => {
-                if self.source_identity != Some(folder_identity(&root.join("workspace"))?) {
+                let actual = folder_identity(&staged)?;
+                require_same_mount(&staged, original_parent)?;
+                if !self
+                    .source_identity
+                    .is_some_and(|expected| same_folder_identity(actual, expected))
+                {
                     return Err("prepared Trash folder identity changed".into());
                 }
-                rename_exclusive(&root.join("workspace"), &self.original_dir)?;
+                rename_exclusive(&staged, &self.original_dir)?;
                 std::fs::File::open(root)?.sync_all()?;
-                std::fs::File::open(
-                    self.original_dir
-                        .parent()
-                        .ok_or("workspace parent missing")?,
-                )?
-                .sync_all()?;
+                std::fs::File::open(original_parent)?.sync_all()?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        if self.source_identity != Some(folder_identity(&self.original_dir)?) {
+        let actual = folder_identity(&self.original_dir)?;
+        require_same_mount(&self.original_dir, root)?;
+        if !self
+            .source_identity
+            .is_some_and(|expected| same_folder_identity(actual, expected))
+        {
             return Err("prepared workspace folder identity changed".into());
         }
         self.phase = Phase::Restored;
@@ -501,23 +526,35 @@ impl Entry {
         let mut token = [0u8; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
         let token = token.iter().map(|b| format!("{b:02x}")).collect();
-        let folder = folder_identity(&root.join("workspace"))?;
+        let staged = root.join("workspace");
+        let target = destination
+            .as_ref()
+            .map_or(self.original_dir.as_path(), |destination| {
+                destination.target.as_path()
+            });
+        let target_parent = target.parent().ok_or("workspace parent missing")?;
+        let folder = folder_identity(&staged)?;
+        require_same_mount(&staged, target_parent)?;
         if self
             .source_identity
-            .is_some_and(|identity| folder != identity)
+            .is_some_and(|identity| !same_folder_identity(folder, identity))
         {
             return Err("Trash source directory changed".into());
         }
+        let snapshots = if root.join("snapshots").try_exists()? {
+            let staged_snapshots = root.join("snapshots");
+            let identity = folder_identity(&staged_snapshots)?;
+            require_same_mount(&staged_snapshots, root)?;
+            Some(identity)
+        } else {
+            None
+        };
         self.recovery = Some(Recovery {
             operation: token,
             abandoned_staging: Vec::new(),
             folder,
             destination,
-            snapshots: if root.join("snapshots").try_exists()? {
-                Some(folder_identity(&root.join("snapshots"))?)
-            } else {
-                None
-            },
+            snapshots,
         });
         self.phase = Phase::Restoring;
         self.save(root)
@@ -529,17 +566,25 @@ impl Entry {
             return Ok(());
         };
         let source = root.join("snapshots");
+        let target_parent = target.parent().ok_or("snapshot parent missing")?;
         if source.try_exists()? {
-            if folder_identity(&source)? != identity {
+            let actual = folder_identity(&source)?;
+            require_same_mount(&source, root)?;
+            if !same_folder_identity(actual, identity) {
                 return Err("Trash snapshot identity changed".into());
             }
-            std::fs::create_dir_all(target.parent().ok_or("snapshot parent missing")?)?;
+            std::fs::create_dir_all(target_parent)?;
+            require_same_mount(&source, target_parent)?;
             rename_exclusive(&source, target)?;
-        } else if folder_identity(target)? != identity {
-            return Err("snapshot destination occupied".into());
+        } else {
+            let actual = folder_identity(target)?;
+            require_same_mount(target, root)?;
+            if !same_folder_identity(actual, identity) {
+                return Err("snapshot destination occupied".into());
+            }
         }
         std::fs::File::open(root)?.sync_all()?;
-        std::fs::File::open(target.parent().ok_or("snapshot parent missing")?)?.sync_all()?;
+        std::fs::File::open(target_parent)?.sync_all()?;
         Ok(())
     }
 
@@ -547,16 +592,23 @@ impl Entry {
         let recovery = self.recovery.as_ref().ok_or("missing recovery identity")?;
         let source = root.join("workspace");
         let target = self.recovery_folder();
+        let target_parent = target.parent().ok_or("workspace parent missing")?;
         if source.try_exists()? {
-            if folder_identity(&source)? != recovery.folder {
+            let actual = folder_identity(&source)?;
+            require_same_mount(&source, target_parent)?;
+            if !same_folder_identity(actual, recovery.folder) {
                 return Err("Trash folder identity changed".into());
             }
             rename_exclusive(&source, target)?;
-        } else if folder_identity(target)? != recovery.folder {
-            return Err("workspace destination is occupied".into());
+        } else {
+            let actual = folder_identity(target)?;
+            require_same_mount(target, root)?;
+            if !same_folder_identity(actual, recovery.folder) {
+                return Err("workspace destination is occupied".into());
+            }
         }
         std::fs::File::open(root)?.sync_all()?;
-        std::fs::File::open(target.parent().ok_or("workspace parent missing")?)?.sync_all()?;
+        std::fs::File::open(target_parent)?.sync_all()?;
         self.restore_worktrees(root)?;
         if let Some(destination) = &recovery.destination {
             crate::workspace_git_links::repair(&self.original_dir, &destination.source, target)?;
@@ -629,7 +681,9 @@ impl Entry {
         } else {
             to
         };
-        if folder_identity(present)? != identity {
+        let actual = folder_identity(present)?;
+        require_same_mount(present, root)?;
+        if !same_folder_identity(actual, identity) {
             return Err("Trash folder identity changed".into());
         }
         Ok(present.to_owned())
@@ -748,8 +802,14 @@ impl Entry {
     }
 
     pub fn move_folder(&mut self, root: &Path) -> Result<(), BoxError> {
-        if self.phase != Phase::Prepared
-            || self.source_identity != Some(folder_identity(&self.original_dir)?)
+        if self.phase != Phase::Prepared {
+            return Err("workspace changed after deletion preparation".into());
+        }
+        let actual = folder_identity(&self.original_dir)?;
+        require_same_mount(&self.original_dir, root)?;
+        if !self
+            .source_identity
+            .is_some_and(|expected| same_folder_identity(actual, expected))
         {
             return Err("workspace changed after deletion preparation".into());
         }
@@ -2382,6 +2442,33 @@ mod database_journal_tests {
         assert_eq!(loaded.phase, Phase::Restoring);
         assert!(DatabaseEntry::load(temp.path(), "../outside").is_err());
         assert!(DatabaseEntry::prepare(temp.path(), "postgres").is_err());
+    }
+
+    #[test]
+    fn trash_recovery_survives_device_id_change_after_reboot() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("deleted");
+        let original = temp.path().join("workspace");
+        std::fs::create_dir(&original).unwrap();
+        let (mut entry, root) = Entry::prepare_folder(&parent, original.clone()).unwrap();
+        entry.move_folder(&root).unwrap();
+        // Simulate a reboot before the first restore starts.
+        if let Some(id) = &mut entry.source_identity {
+            id.0 = id.0.wrapping_add(5);
+        }
+        entry.save(&root).unwrap();
+        let (mut loaded, _) =
+            Entry::load(&parent, root.file_name().unwrap().to_str().unwrap()).unwrap();
+        loaded.begin_recovery(&root).unwrap();
+        // Simulate a second reboot between begin_recovery and recover_folder.
+        if let Some(recovery) = &mut loaded.recovery {
+            recovery.folder.0 = recovery.folder.0.wrapping_add(7);
+        }
+        loaded.save(&root).unwrap();
+        let (reloaded, _) =
+            Entry::load(&parent, root.file_name().unwrap().to_str().unwrap()).unwrap();
+        reloaded.recover_folder(&root).unwrap();
+        assert!(original.is_dir());
     }
 }
 

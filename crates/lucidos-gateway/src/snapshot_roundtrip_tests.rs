@@ -363,6 +363,26 @@ async fn exercise_roundtrip(
             .await?,
         "set fixture agent",
     )?;
+    require_success(
+        owner
+            .put(format!(
+                "{target_api}/preferences?key={}",
+                crate::preference_test_keys::key("CODING_AGENT_CLAUDE_PATH")
+            ))
+            .header("content-type", "application/json")
+            .body(json!({"value":fake}).to_string())
+            .send()
+            .await?,
+        "set target fixture agent",
+    )?;
+    let target_dir = target.resolve_dir(state.app_data()).canonicalize()?;
+    let target_repo: Value = serde_json::from_str(&require_success(
+        owner.post(format!("{target_api}/repositories"))
+            .header("content-type", "application/json")
+            .body(json!({"name":"Snapshot target","path":target_dir,"description":"Disposable snapshot target"}).to_string())
+            .send().await?,
+        "register target repository",
+    )?.text().await?)?;
     let source_dir = source.resolve_dir(state.app_data()).canonicalize()?;
     let repository: Value = serde_json::from_str(&require_success(owner.post(format!("{source_api}/repositories"))
         .header("content-type", "application/json")
@@ -519,6 +539,21 @@ async fn exercise_roundtrip(
             .dir,
         target.dir
     );
+    exercise_restored_question(
+        &owner,
+        &target_api,
+        target_repo["id"]
+            .as_str()
+            .ok_or("target repository missing")?,
+        undone["status"]["restore_id"]
+            .as_str()
+            .ok_or("Undo generation missing")?,
+        restored["status"]["restore_id"]
+            .as_str()
+            .ok_or("restore generation missing")?,
+        seed,
+    )
+    .await?;
     if let Some(browser) = std::env::var_os("E2E_SNAPSHOT_BROWSER") {
         if browser != "chromium" {
             return Err("snapshot browser fixture supports Chromium only".into());
@@ -582,6 +617,93 @@ fn require_success(
         return Err(format!("fixture {operation} failed: {}", response.status()).into());
     }
     Ok(response)
+}
+
+async fn exercise_restored_question(
+    owner: &reqwest::Client,
+    api: &str,
+    repo_id: &str,
+    generation: &str,
+    stale_generation: &str,
+    foreign_thread: &str,
+) -> Result<(), BoxError> {
+    let thread = "00000005-0000-4000-8000-000000000000";
+    let payload = json!({
+        "cli":std::env::var("E2E_SNAPSHOT_CLI_BIN")?,
+        "foreignThread":foreign_thread,
+        "staleGeneration":stale_generation,
+    });
+    require_success(owner.post(format!("{api}/chat/stream"))
+        .header("x-lucidos-restore-generation", generation)
+        .header("content-type", "application/json")
+        .body(json!({"message":format!("Probe restored question hook: {payload}"),"thread_id":thread,"new_thread":true,"mode":"human","use_coding_agent":true,"coding_agent":"claude-code","repo_id":repo_id}).to_string())
+        .send().await?, "start restored agent")?;
+
+    let mut answered = false;
+    let proof = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let events: Value = serde_json::from_str(&require_success(
+                owner.get(format!("{api}/threads/{thread}/events")).send().await?,
+                "read restored agent",
+            )?.text().await?)?;
+            for event in events["events"].as_array().ok_or("restored agent events missing")? {
+                match event["event_type"].as_str() {
+                    Some("UserQuestionAsked") => {
+                        assert_eq!(event["payload"]["tool_use_id"], "toolu_snapshot_fresh#q0");
+                        if !answered {
+                            require_success(owner.post(format!("{api}/threads/{thread}/answer-question"))
+                                .header("x-lucidos-restore-generation", generation)
+                                .header("content-type", "application/json")
+                                .body(json!({"tool_use_id":"toolu_snapshot_fresh#q0","answer":{"kind":"Selected","option_id":"opt-0"}}).to_string())
+                                .send().await?, "answer restored agent")?;
+                            answered = true;
+                        }
+                    }
+                    Some("ResponseGenerated") => {
+                        return Ok::<Value, BoxError>(serde_json::from_str(
+                            event["payload"]["text"].as_str().ok_or("restored hook proof missing")?,
+                        )?);
+                    }
+                    Some("ResponseFailed" | "ResponseAborted" | "ResponseCanceled") => {
+                        return Err("restored agent ended without hook proof".into());
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await??;
+    assert_eq!(proof["fresh"]["permissionDecision"], "allow", "{proof}");
+    assert!(answered);
+    assert_eq!(
+        proof["fresh"]["updatedInput"]["answers"]["Continue after restore?"],
+        "Continue"
+    );
+    for variant in ["missing", "stale"] {
+        assert_eq!(proof[variant]["permissionDecision"], "deny");
+        let reason = proof[variant]["permissionDecisionReason"].as_str().unwrap();
+        assert!(
+            reason.contains(lucidos_gateway_constants::RESTORE_GENERATION_CHANGED),
+            "{proof}"
+        );
+        assert!(reason.contains("start a fresh turn"), "{proof}");
+        assert!(!reason.contains("call AskUserQuestion again"), "{proof}");
+    }
+    assert!(
+        proof["invalid"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("401"),
+        "{proof}"
+    );
+    assert!(
+        proof["foreign"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("another thread"),
+        "{proof}"
+    );
+    Ok(())
 }
 
 async fn agent_restore(

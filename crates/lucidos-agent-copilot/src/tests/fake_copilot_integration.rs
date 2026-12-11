@@ -63,6 +63,7 @@ impl FakeCopilotEnv {
         resume_session_id: Option<&'a str>,
     ) -> SpawnArgs<'a> {
         SpawnArgs {
+            restore_generation: None,
             worktree_path: &self.worktree,
             coding_agent_kind: CodingAgentKind::Lucidos,
             workspace_path: &self.workspace,

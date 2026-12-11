@@ -61,6 +61,7 @@ const RESERVED_EXACT: &[&str] = &[
     "LUCIDOS_WORKSPACE_ORIGIN",
     crate::core::subprocess_origin::ENV_AGENT_ORIGIN_TOKEN,
     crate::core::subprocess_origin::ENV_SOURCE_THREAD_ID,
+    lucidos_gateway_constants::ENV_RESTORE_GENERATION,
     "LUCIDOS_HOST_PID",
     "LUCIDOS_FRONTEND_PID",
     "LUCIDOS_API_PORT",
@@ -312,6 +313,7 @@ impl EnvironmentVariableStore {
 const PER_SPAWN_ORIGIN_VARS: &[&str] = &[
     crate::core::subprocess_origin::ENV_AGENT_ORIGIN_TOKEN,
     crate::core::subprocess_origin::ENV_SOURCE_THREAD_ID,
+    lucidos_gateway_constants::ENV_RESTORE_GENERATION,
 ];
 
 static STARTUP_ENV_VARS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();

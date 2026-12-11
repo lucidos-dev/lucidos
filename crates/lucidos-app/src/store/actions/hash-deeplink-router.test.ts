@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import type { FocusBootstrapOutcome } from './threads';
 
 type DomListener = (ev?: unknown) => void;
 const documentListeners = new Map<string, Set<DomListener>>();
@@ -68,8 +69,7 @@ function setUrl(href: string) {
   currentUrl.value = href;
 }
 
-type Outcome = { kind: 'focused' } | { kind: 'not-found' } | { kind: 'failed'; error: unknown };
-const focusThreadOrBootstrapResult = vi.fn<(id: string) => Promise<Outcome>>();
+const focusThreadOrBootstrapResult = vi.fn<(id: string) => Promise<FocusBootstrapOutcome>>();
 const dispatchDeepLink = vi.fn();
 const showToast = vi.fn();
 const switchMenuItem = vi.fn();
@@ -230,6 +230,15 @@ describe('hash-deeplink-router', () => {
       expect(openAppById).not.toHaveBeenCalled();
       expect(appPseudoFullscreen.value).toBe(false);
       expect(showToast).toHaveBeenCalledWith(expect.stringContaining('Preview not found'), 'error');
+    });
+
+    it('opens nothing and reports nothing when the user left the preview thread while it loaded', async () => {
+      focusThreadOrBootstrapResult.mockResolvedValueOnce({ kind: 'superseded' });
+      setUrl(`http://localhost/dev/#app=${INSTALLED_APP}&thread_id=thread-7`);
+      handleHashLocation();
+      await flush();
+      expect(openAppById).not.toHaveBeenCalled();
+      expect(showToast).not.toHaveBeenCalled();
     });
 
     it('opens nothing and stays in the normal layout for an unknown id', async () => {
@@ -394,10 +403,10 @@ describe('hash-deeplink-router', () => {
 
     it('a superseded landing neither focuses nor strips the newer hash', async () => {
       const OTHER_THREAD_ID = '1f0e9a4c-5b2d-4e7a-8c3f-9d6b2a1e0c57';
-      let resolveFirst!: (outcome: Outcome) => void;
+      let resolveFirst!: (outcome: FocusBootstrapOutcome) => void;
       focusThreadOrBootstrapResult
-        .mockImplementationOnce(() => new Promise<Outcome>((r) => { resolveFirst = r; }))
-        .mockImplementationOnce(() => new Promise<Outcome>(() => {}));
+        .mockImplementationOnce(() => new Promise<FocusBootstrapOutcome>((r) => { resolveFirst = r; }))
+        .mockImplementationOnce(() => new Promise<FocusBootstrapOutcome>(() => {}));
       setUrl(`http://localhost/#thread=${THREAD_ID}`);
       handleHashLocation();
       setUrl(`http://localhost/#thread=${OTHER_THREAD_ID}`);

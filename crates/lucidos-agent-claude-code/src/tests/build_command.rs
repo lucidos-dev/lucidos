@@ -25,6 +25,7 @@ fn test_spawn_args_with_event<'a>(
     spawning_event_id: Option<uuid::Uuid>,
 ) -> SpawnArgs<'a> {
     SpawnArgs {
+        restore_generation: None,
         worktree_path: worktree,
         coding_agent_kind: Default::default(),
         workspace_path: workspace,
@@ -59,6 +60,7 @@ fn test_spawn_args_with_repo<'a>(
     repo_name: Option<&'a str>,
 ) -> SpawnArgs<'a> {
     SpawnArgs {
+        restore_generation: None,
         worktree_path: worktree,
         coding_agent_kind: Default::default(),
         workspace_path: workspace,
@@ -95,6 +97,7 @@ fn build_command_injects_user_env_vars_and_engine_wins() {
         ("LUCIDOS_REPO".to_string(), "user-supplied".to_string()),
     ];
     let args = SpawnArgs {
+        restore_generation: None,
         worktree_path: p,
         coding_agent_kind: Default::default(),
         workspace_path: p,

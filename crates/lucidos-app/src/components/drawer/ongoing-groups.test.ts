@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
-    ongoingGroups, ongoingGroupRows, ongoingGroupOnSwitch, threadIsInFlight, ongoingGroupLists,
+    ongoingGroups, ongoingGroupRows, ongoingGroupOnSwitch, threadIsInFlight, ongoingGroupLists, ongoingBreakdown, ongoingFilterSteps,
 } from './family-graph';
 import {
     ONGOING_GROUPS, blockedThreadCount, threadMap,
@@ -37,9 +37,9 @@ beforeEach(() => {
 });
 
 describe('ongoing group membership', () => {
-    it('lists the four groups in the fixed order, Drafts first', () => {
+    it('lists the four groups in the fixed order', () => {
         expect(ongoingGroups(fixture(), ONGOING_GROUPS).map(g => g.group))
-            .toEqual(['blocked', 'review', 'drafts', 'in-flight']);
+            .toEqual(['blocked', 'review', 'kept', 'in-flight']);
     });
 
     it('shows a thread in every group it matches', () => {
@@ -47,14 +47,27 @@ describe('ongoing group membership', () => {
         expect(ids(map, 'blocked')).toEqual(expect.arrayContaining(['failed-change', 'question', 'stopped']));
         expect(ids(map, 'review')).toEqual(expect.arrayContaining(['failed-change', 'change']));
         expect(ids(map, 'in-flight')).toEqual(expect.arrayContaining(['draft-running', 'parked']));
-        expect(ids(map, 'drafts')).toEqual(['draft-running']);
+        expect(ids(map, 'kept').sort()).toEqual(['draft-running', 'idle-pinned']);
         expect(ids(map, 'in-flight')).not.toContain('stopped');
+    });
+
+    it('counts a pinned draft only as pinned and keeps never-sent drafts', () => {
+        const threads = [
+            makeThreadState('both', { meta: { ...live, saved: true, composeText: 'follow up' } }),
+            makeThreadState('new', { meta: { ...live, state: 'composing', composeText: 'new draft' } }),
+            makeThreadState('archived', { meta: { section: 'archived', composeText: 'archived draft' } }),
+        ];
+        const rows = ongoingGroupRows(new Map(threads.map(t => [t.meta.id, t])), 'kept');
+        expect(rows.map(r => r.thread.meta.id)).toEqual(['new', 'both']);
+        expect(ongoingBreakdown('kept', rows)).toEqual([{ part: 'pinned', count: 1 }, { part: 'drafts', count: 1 }]);
+        expect(ongoingFilterSteps('kept', rows)).toEqual(['all', 'pinned', 'drafts']);
+        expect(ongoingFilterSteps('kept', rows.slice(0, 1))).toEqual(['all']);
     });
 
     it('lists a thread matching no status in no group', () => {
         const map = fixture();
         const listed = new Set(ONGOING_GROUPS.flatMap(g => ids(map, g)));
-        for (const id of ['paused', 'idle-current', 'idle-child', 'idle-pinned', 'archived', 'home']) {
+        for (const id of ['paused', 'idle-current', 'idle-child', 'archived', 'home']) {
             expect(listed.has(id), id).toBe(false);
         }
     });
@@ -86,15 +99,15 @@ const groups = (filled: OngoingGroup[] = []) => ONGOING_GROUPS.map(group => ({
 describe('the group selected on a switch to Ongoing', () => {
     it('selects Blocked when the button carried a badge', () => {
         expect(ongoingGroupOnSwitch('review', groups(['blocked', 'review']), true)).toBe('blocked');
-        expect(ongoingGroupOnSwitch('drafts', groups(), true)).toBe('blocked');
+        expect(ongoingGroupOnSwitch('kept', groups(), true)).toBe('blocked');
     });
 
     it('keeps the stored group while it has rows', () => {
-        expect(ongoingGroupOnSwitch('review', groups(['drafts', 'review']), false)).toBe('review');
+        expect(ongoingGroupOnSwitch('review', groups(['kept', 'review']), false)).toBe('review');
     });
 
     it('moves to the first group with rows when the stored one is empty', () => {
-        expect(ongoingGroupOnSwitch('drafts', groups(['review']), false)).toBe('review');
+        expect(ongoingGroupOnSwitch('kept', groups(['review']), false)).toBe('review');
         expect(ongoingGroupOnSwitch('blocked', groups(['review', 'in-flight']), false)).toBe('review');
     });
 

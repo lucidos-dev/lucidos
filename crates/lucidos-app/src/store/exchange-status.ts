@@ -29,11 +29,13 @@ export function isTerminated(status: ExchangeStatus): boolean {
   return TERMINATED_STATUSES.has(status);
 }
 
-export const HELD_CALLBACK_NOTE = 'Not read yet. The agent reads it after you answer below.';
+export const HELD_CALLBACK_NOTE = 'Not read yet. The agent reads it after you answer the open card.';
 
 export const QUEUED_BEHIND_CARD_LABEL = 'Queued until you answer the open card';
 
-export const HELD_MESSAGE_NOTE = 'Not delivered yet. The coding agent gets it after you answer below.';
+export const HELD_MESSAGE_NOTE = 'Not delivered yet. The coding agent gets it after you answer the open card.';
+
+export const HELD_MESSAGE_RESUME_NOTE = 'Not delivered yet. The coding agent gets it when you continue this thread.';
 
 export function statusLabel(
   status: ExchangeStatus,

@@ -3,7 +3,7 @@ import { CONTINUE_GUARD_MS, continueStoppedThread } from './continueStoppedThrea
 import type { Change } from '../../api/client';
 import { ensureChangeLoaded, revertChange } from '../../store/actions/chat-changes';
 import { changeCommitList, knownChangeHeadline } from '../../store/changeHeadline';
-import { HELD_MESSAGE_NOTE } from '../../store/exchange-status';
+import { HELD_MESSAGE_NOTE, HELD_MESSAGE_RESUME_NOTE } from '../../store/exchange-status';
 import { ensureEventTargetResolved, eventHasTarget, jumpableEventId, showEventWhereItLives } from '../../store/actions/event-navigation';
 import { viewChangeDiff } from '../../store/actions/repositories';
 import { engineBuildDeferred, engineUnbuiltHead, checkpointDiffModal, contextViewer, eventConditionDoor, eventConditionPopoverOpenFor, findChangeById, lazyChanges, openImagePopupFromGroup, openSubAgentGroups, showToast, stepDetailModal, toggleEventConditionPopover, toggleSubAgentGroup } from '../../store/store';
@@ -1146,7 +1146,18 @@ export function waitDetail(reason: string): string {
   return subject ? subject.charAt(0).toUpperCase() + subject.slice(1) : 'An event';
 }
 
-export function HeldMessageRow({ event }: { event: Extract<ResponseEvent, { type: 'held_message' }> }) {
+export function HeldMessageRow({
+  event,
+  awaitingAnswer = true,
+}: {
+  event: Extract<ResponseEvent, { type: 'held_message' }>;
+  awaitingAnswer?: boolean;
+}) {
+  const heldNote = event.released
+    ? undefined
+    : awaitingAnswer
+      ? HELD_MESSAGE_NOTE
+      : HELD_MESSAGE_RESUME_NOTE;
   return eventRowBody({
     kind: 'held',
     state: event.released ? 'released' : 'held',
@@ -1154,7 +1165,7 @@ export function HeldMessageRow({ event }: { event: Extract<ResponseEvent, { type
     subject: eventNameChip({ kind: 'chip', name: 'MessageHeld', sentenceStart: true }),
     stateLabel: event.released ? HELD_MESSAGE_DELIVERED : undefined,
     tone: event.released ? 'arrived' : 'none',
-    heldNote: event.released ? undefined : HELD_MESSAGE_NOTE,
+    heldNote,
     facts: [{ kind: 'text', text: `from ${event.sender}` }],
     fold: { label: 'Details', body: event.text },
   });

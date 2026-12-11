@@ -525,12 +525,17 @@ async fn dispatch(
     }
     let workspace_dir = workspace.resolve_dir(state.app_data());
     let id = workspace.id;
+    let address = state.engine_address(&id).ok_or_else(|| {
+        match authority {
+            RoutingAuthority::Local => ApiError::conflict(format!(
+                "The target workspace is not running. Run `lucidos workspaces start {id} --reason 'Run the requested operation'`."
+            )),
+            _ => ApiError::conflict("The target workspace is not running. Start it on its gateway."),
+        }
+    })?;
     let key = state
         .stamp_key(&id)
         .ok_or_else(|| ApiError::conflict("The target engine has no gateway signing key."))?;
-    let address = state
-        .engine_address(&id)
-        .ok_or_else(|| ApiError::conflict("The target workspace is not running."))?;
     envelope.request.to = Some(id.clone());
     let digest = envelope.digest().map_err(ApiError::bad_request)?;
     let stamp = key.sign_now(Claim::WorkspaceOperation(envelope.claim(&digest)));

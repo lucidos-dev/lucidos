@@ -1282,8 +1282,8 @@ export function WorkspacePicker() {
               const relocation = relocationNote(w);
               const backup = backupNote(w);
               const rowLabel = [
-                w.health === 'restoring' ? `Restoring ${w.name}` : fault ? `Retry ${w.name} · ${fault}` : `Open ${w.name}`,
-                w.health === 'restoring' ? w.last_error : null,
+                w.health === 'restoring' ? `Restoring ${w.name}` : state === 'unhealthy' ? `Retry ${w.name}` : `Open ${w.name}`,
+                w.health === 'restoring' ? w.last_error : fault,
                 backup?.text,
               ]
                 .filter(Boolean)

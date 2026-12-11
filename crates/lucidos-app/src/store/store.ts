@@ -1,6 +1,6 @@
 import { PREF_CODING_AGENT_DEFAULT, PREF_NOTIFICATIONS_FILTER } from '@lucidos/preference-catalog';
 import { readWindowItem, removeWindowItem, writeWindowItem } from '../utils/windowStorage';
-import { signal, computed, batch, type ReadonlySignal, type Signal } from '@preact/signals';
+import { signal, computed, effect, batch, type ReadonlySignal, type Signal } from '@preact/signals';
 import type { WidgetParams } from '../utils/widgetParams';
 import { hydratePinnedAppsFromStorage } from './actions/pinnedApps';
 import { gapClearedProgress, gapRefreshedVersion } from './eventGap';
@@ -9,6 +9,8 @@ import { REMOTE_GATEWAY, WORKSPACE_ID } from '../utils/basePath';
 import { minDrawerWidth } from './paneMinimums';
 import { armRestoreGuard, readGuardedFocus } from './restoreGuard';
 import { DRAWER_GROUPING_KEY, SELECTED_ONGOING_GROUP_KEY, THREAD_DRAWER_WIDTH_KEY } from './drawerKeys';
+import { rowIntents } from './rowIntents';
+import { viewportIsMobile } from '../utils/viewport';
 import type {
   ThreadQueueResponse,
   MenuItem,
@@ -373,12 +375,15 @@ const drawerGroupingState = signal<DrawerGrouping>(restoreDrawerGrouping());
 export const drawerGrouping: ReadonlySignal<DrawerGrouping> = drawerGroupingState;
 
 export function setDrawerGrouping(grouping: DrawerGrouping): void {
-  drawerGroupingState.value = grouping;
+  batch(() => {
+    if (drawerGroupingState.peek() !== grouping) clearReviewLinger();
+    drawerGroupingState.value = grouping;
+  });
   if (grouping === 'folders') localStorage.removeItem(DRAWER_GROUPING_KEY);
   else localStorage.setItem(DRAWER_GROUPING_KEY, grouping);
 }
 
-export const ONGOING_GROUPS = ['blocked', 'review', 'drafts', 'in-flight'] as const;
+export const ONGOING_GROUPS = ['blocked', 'review', 'kept', 'in-flight'] as const;
 export type OngoingGroup = typeof ONGOING_GROUPS[number];
 
 function restoreSelectedOngoingGroup(): OngoingGroup {
@@ -391,13 +396,17 @@ const selectedOngoingGroupState = signal<OngoingGroup>(restoreSelectedOngoingGro
 export const selectedOngoingGroup: ReadonlySignal<OngoingGroup> = selectedOngoingGroupState;
 
 export function setSelectedOngoingGroup(group: OngoingGroup): void {
-  selectedOngoingGroupState.value = group;
-  ongoingFilterChoiceState.value = 'all';
+  batch(() => {
+    if (selectedOngoingGroupState.peek() !== group) clearReviewLinger();
+    selectedOngoingGroupState.value = group;
+    ongoingFilterChoiceState.value = 'all';
+  });
   localStorage.setItem(SELECTED_ONGOING_GROUP_KEY, group);
 }
 
 export const ONGOING_PARTS = {
   review: ['changes', 'unread'],
+  kept: ['pinned', 'drafts'],
   'in-flight': ['running', 'waiting'],
 } as const satisfies Partial<Record<OngoingGroup, readonly string[]>>;
 export type SplitOngoingGroup = keyof typeof ONGOING_PARTS;
@@ -708,6 +717,22 @@ export function readRequestedForMe(meta: Pick<ThreadMeta, 'readRequested' | 'rep
   return !(meta.replySeenDevices ?? []).some((device) => mine.includes(device));
 }
 
+type ReviewReadCandidate = {
+  messageCount: number;
+  lastRevivedAt: string;
+  seenDevices: readonly string[];
+  lingering: boolean;
+};
+
+const reviewLingerState = signal<ReadonlySet<string>>(new Set());
+export const reviewLingerIds: ReadonlySignal<ReadonlySet<string>> = reviewLingerState;
+let reviewReadCandidates = new Map<string, ReviewReadCandidate>();
+
+function clearReviewLinger(): void {
+  reviewReadCandidates.clear();
+  if (reviewLingerState.peek().size > 0) reviewLingerState.value = new Set();
+}
+
 export const blockedThreadIds = computed<ReadonlySet<string>>(() => {
   const ids = new Set<string>();
   for (const thread of threadMap.value.values()) {
@@ -790,6 +815,41 @@ export function setMobileView(view: MobileView) {
   mobileView.value = view;
   writeWindowItem(MOBILE_VIEW_KEY, view);
 }
+
+effect(() => {
+  if (drawerGrouping.value !== 'ongoing' || selectedOngoingGroup.value !== 'review') return;
+  const reviewVisible = viewportIsMobile.value ? mobileView.value === 'threads' : threadDrawerOpen.value;
+  const lingering = reviewLingerState.peek();
+  const next = new Set<string>();
+  const candidates = new Map<string, ReviewReadCandidate>();
+  const pendingIntents = rowIntents.peek();
+  for (const [id, thread] of threadMap.value) {
+    const { meta } = thread;
+    const previous = reviewReadCandidates.get(id);
+    if (!meta.readRequested && !previous) continue;
+    const intent = pendingIntents.get(id);
+    if (previous && intent?.kind === 'archive' && intent.ackVersion === null) {
+      candidates.set(id, previous);
+      continue;
+    }
+    if (meta.section === 'archived' || !listsInOngoing(thread) || isMidTurn(effectiveThreadStatus(thread))) continue;
+    const unread = readRequestedForMe(meta);
+    const lastRevivedAt = meta.lastRevivedAt ?? '';
+    const seenDevices = meta.replySeenDevices ?? [];
+    if (unread) {
+      if (previous || reviewVisible) candidates.set(id, { messageCount: meta.messageCount, lastRevivedAt, seenDevices, lingering: false });
+      continue;
+    }
+    if (previous && previous.messageCount === meta.messageCount && previous.lastRevivedAt === lastRevivedAt && (
+      previous.lingering || !meta.readRequested || seenDevices.some(device => !previous.seenDevices.includes(device))
+    )) {
+      candidates.set(id, { messageCount: meta.messageCount, lastRevivedAt, seenDevices, lingering: true });
+      next.add(id);
+    }
+  }
+  reviewReadCandidates = candidates;
+  if (lingering.size !== next.size || [...next].some(id => !lingering.has(id))) reviewLingerState.value = next;
+});
 
 export type InputMode =
   | { type: 'do' }

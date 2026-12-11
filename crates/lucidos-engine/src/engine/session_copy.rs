@@ -42,6 +42,7 @@ impl SessionCopy {
         thread_id: Uuid,
     ) -> crate::runtime::SpawnArgs<'a> {
         crate::runtime::SpawnArgs {
+            restore_generation: None,
             worktree_path: &self.cwd,
             coding_agent_kind: Default::default(),
             workspace_path,

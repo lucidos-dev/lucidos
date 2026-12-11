@@ -1419,7 +1419,8 @@ html[data-theme-mode="dark"] .thread-status-question-badge::after {
     font-size: var(--font-size-sm);
 }
 
-.keep-alive-under-card {
+.keep-alive-under-card,
+.held-under-card {
     padding: var(--turn-feed-pad-y) var(--turn-body-inset) var(--turn-feed-pad-y) 0;
 }
 

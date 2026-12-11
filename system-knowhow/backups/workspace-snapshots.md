@@ -47,6 +47,9 @@ a workspace you created). `restore` falls back to the card route above for a
 workspace this one did not create. `check`, `status` and `delete` stay with
 that workspace's own agents.
 
+If the owning-agent restore is refused because the target is stopped, run
+`lucidos workspaces start <slug> --reason "Restore a snapshot"` first.
+
 CLI restore accepts `--wait` to poll the admitted restore's exact gateway
 journal through verified boot completion. A failed status read ends the wait;
 continue with `lucidos snapshot restore-status`, never another restore request.
@@ -56,12 +59,19 @@ continue with `lucidos snapshot restore-status`, never another restore request.
 The gateway stops the target engine. It verifies the selected snapshot and its
 key/schema compatibility, then captures and verifies a recovery snapshot.
 It preserves current access and runtime/worktree exclusions, then replaces the database and included files.
-Failure after mutation runs recovery; unresolved recovery
-blocks engine startup. Never restore a live workspace through SQL or shell.
+An offline failure after mutation runs recovery. Never restore a live
+workspace through SQL or shell.
 
-If the offline restore and its recovery cannot reach a safe journal phase,
-status reports `needs-attention` and the workspace stays blocked. The picker
-shows the failure; waiting longer does not authorize another restore request.
+At `files-restored`, the gateway starts the engine in restricted first boot.
+A gateway restart at that phase resumes first boot. If the gateway restarts
+while the offline restore is incomplete, it runs offline recovery.
+
+The gateway retries a failed first boot within its normal restart budget.
+If first boot cannot finish, the gateway rolls back to the recovery snapshot
+and starts the workspace. The journal reports `rolled-back`, and the picker
+shows recent rollbacks for five minutes. If recovery cannot reach a safe phase,
+the journal status reports `needs-attention`. The workspace stays blocked, and
+the picker shows the failure. Use the existing restore ID to check progress.
 
 Current device access replaces archived access; a revoked device stays revoked
 and a newly paired device keeps access. The agent restore policy carries

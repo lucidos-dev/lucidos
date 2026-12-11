@@ -13,7 +13,7 @@ import { loadedOr } from '../../store/types';
 import type { ResponseEvent, App } from '../../store/types';
 import type { CodingAgent } from '../../api/types';
 import type { Exchange, ReadMarker, StoredEvent, ThreadEvent, MessageOrigin, ResolvedPermission, TypedAnswer } from '../../store/thread-events';
-import { ENGINE_LABEL, SYSTEM_LABEL, API_CALLER_LABEL, unattestedCallerLabel, LUCIDOS_AGENT_LABEL, abortPromisesAutoResume, drawsInitiatorPanel, isResumeTurn, exchangeUserMessage, isUserBubbleEvent, exchangeUserImageHashes, exchangeTimestamp, exchangeResponseTimestamp, messageReadTimestamp, exchangeResponseText, exchangeEngineLimitDetail, exchangeSteps, drawnResponseEvents, exchangeStatus, exchangeError, exchangeChangeId, exchangeStarterId, dividerBodyIsSuppressed, opensAwaitingAnswer, hasRenderableResponseContent, isEmptyContinuedExchange, questionDividerResolution, changePanelHasContinuation, findCommandPermissionResolution, findMcpPermissionResolution, findPermissionResolution, findQuestionAnswer, isChangeLifecycleEvent, isLivePartialRow, isLiveReplyRow, isLiveUtteranceRow, isSpeechOnlyTurn, turnBodyFolded, modeToInitiator, originMode, continuationStartedSummary, responseAbortedSummary, eventWaitStoppedSummary, isTurnlessBoundary, isUnsentExchange, agentMessageSender, waitReentryReason, RESPONSE_CANCELED_SUMMARY, triggerRunInterruption } from '../../store/thread-events';
+import { ENGINE_LABEL, SYSTEM_LABEL, API_CALLER_LABEL, unattestedCallerLabel, LUCIDOS_AGENT_LABEL, abortPromisesAutoResume, drawsInitiatorPanel, isResumeTurn, exchangeUserMessage, isUserBubbleEvent, exchangeUserImageHashes, exchangeTimestamp, exchangeResponseTimestamp, messageReadTimestamp, exchangeResponseText, exchangeEngineLimitDetail, exchangeSteps, drawnResponseEvents, exchangeStatus, exchangeAwaitsHeldReleasingCard, exchangeError, exchangeChangeId, exchangeStarterId, dividerBodyIsSuppressed, opensAwaitingAnswer, hasRenderableResponseContent, isEmptyContinuedExchange, questionDividerResolution, changePanelHasContinuation, findCommandPermissionResolution, findMcpPermissionResolution, findPermissionResolution, findQuestionAnswer, isChangeLifecycleEvent, isLivePartialRow, isLiveReplyRow, isLiveUtteranceRow, isSpeechOnlyTurn, turnBodyFolded, modeToInitiator, originMode, continuationStartedSummary, responseAbortedSummary, eventWaitStoppedSummary, isTurnlessBoundary, isUnsentExchange, agentMessageSender, waitReentryReason, RESPONSE_CANCELED_SUMMARY, triggerRunInterruption } from '../../store/thread-events';
 import { LucidosGlyph } from '../shared/LucidosMark';
 import { artifacts, appsList, stepsExpanded, detailsExpanded, collapsedExchanges, toggleExchangeCollapsed, expandExchange, collapsedInitiators, toggleInitiatorCollapsed, toggleMessageRoutePanel } from '../../store/store';
 import { discardUnsentMessage, editQueuedMessage, removeQueuedMessage, retryUnsentMessage } from '../../store/actions/chat';
@@ -72,6 +72,7 @@ interface Props {
   threadRunning?: boolean;
   threadAwaitingAnswer: boolean;
   behindOpenQuestion?: boolean;
+  heldAwaitsCard?: boolean;
   threadCanceling: boolean;
   rowsHidden?: number;
   proposedChangeDesc?: string;
@@ -109,7 +110,7 @@ const TAKE_BACK_STEERED: Record<CodingAgent, boolean> = {
   copilot: true,
 };
 
-function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMarker, threadId, hasPriorActive, priorModel, priorEffort, isContinuableAbort, threadIsCC, sessionCodingAgent, threadIdle, threadRunning, threadAwaitingAnswer, behindOpenQuestion, threadCanceling, rowsHidden = 0, proposedChangeDesc, proposedChangeFileCount, proposedChangeSummary, matchedEventType, matchedEventId, matchedPayloadJson, pausedBy, sideQuestions = NO_SIDE_QUESTIONS, cacheCards }: ImplProps) {
+function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMarker, threadId, hasPriorActive, priorModel, priorEffort, isContinuableAbort, threadIsCC, sessionCodingAgent, threadIdle, threadRunning, threadAwaitingAnswer, behindOpenQuestion, heldAwaitsCard, threadCanceling, rowsHidden = 0, proposedChangeDesc, proposedChangeFileCount, proposedChangeSummary, matchedEventType, matchedEventId, matchedPayloadJson, pausedBy, sideQuestions = NO_SIDE_QUESTIONS, cacheCards }: ImplProps) {
   const showDetails = detailsExpanded.value;
   const showSteps = stepsExpanded.value;
   const artifactPaths = loadedOr(artifacts.value, NO_ARTIFACTS);
@@ -340,6 +341,10 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const isTurnlessPanel = isTurnlessBoundary(exchange.userEvent) && !isSignInPanel;
   const speechOnlyHasWords = !isSpeechOnly || canCollapse;
   const showResponsePanel = status !== 'held' && (isResume || (!isChangePanel || isChangeContinuation) && (!isAbortPanel || isTerminatedContinuation) && (!isCancelPanel || isTerminatedContinuation) && !isTurnlessPanel && !isUnansweredDivider && !isEmptyContinued && !isQueuedMessage && !isLiveRow && speechOnlyHasWords && (hasResponse || hasEvents || showStatus));
+  const heldAwaitingAnswer = Boolean(heldAwaitsCard) || exchangeAwaitsHeldReleasingCard(exchange, status);
+  const heldRowsUnderSuppressedDivider = isUnansweredDivider && !showResponsePanel
+    ? events.filter((e) => e.type === 'held_message')
+    : NO_EVENTS;
   const bodyTakesCards = showResponsePanel && canCollapse && !bodyFolded;
   const executor = describeExecutor(threadIsCC, sessionCodingAgent);
   const streamedReply = (
@@ -406,7 +411,15 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
     if (evt.type === 'fresh_session') return <FreshSessionRow key={`fs${k}`} event={evt} />;
     if (evt.type === 'handoff_session') return <HandoffSessionRow key={`hs${k}`} event={evt} />;
     if (evt.type === 'event_wait') return <EventWaitRow key={`ew${k}`} event={evt} />;
-    if (evt.type === 'held_message') return <HeldMessageRow key={`hm${k}`} event={evt} />;
+    if (evt.type === 'held_message') {
+      return (
+        <HeldMessageRow
+          key={`hm${k}`}
+          event={evt}
+          awaitingAnswer={heldAwaitingAnswer}
+        />
+      );
+    }
     if (evt.type === 'cache_keep_alive') return <KeepAliveRow key={`ka${k}`} threadId={threadId} status={evt.status} />;
     if (evt.type === 'coding_agent_command_answer') return <CodingAgentCommandAnswer key={`ac${k}`} answer={evt.answer} />;
     if (evt.type === 'agent_sign_in_needed') return <AgentSignInNotice key={`as${k}`} notice={evt.notice} />;
@@ -453,6 +466,12 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
       {keepAliveRuns.map((run, i) => run.type === 'cache_keep_alive' && (
         <div class="keep-alive-under-card" key={`ka${i}`}>
           <KeepAliveRow threadId={threadId} status={run.status} />
+        </div>
+      ))}
+
+      {heldRowsUnderSuppressedDivider.map((row, i) => row.type === 'held_message' && (
+        <div class="held-under-card" key={`hm-under-${i}`}>
+          <HeldMessageRow event={row} awaitingAnswer={heldAwaitingAnswer} />
         </div>
       ))}
 
@@ -610,6 +629,7 @@ export function chatExchangePropsEqual(prev: ImplProps, next: ImplProps): boolea
   if (prev.threadRunning !== next.threadRunning) return false;
   if (prev.threadAwaitingAnswer !== next.threadAwaitingAnswer) return false;
   if (prev.behindOpenQuestion !== next.behindOpenQuestion) return false;
+  if (prev.heldAwaitsCard !== next.heldAwaitsCard) return false;
   if (prev.threadCanceling !== next.threadCanceling) return false;
   if (prev.rowsHidden !== next.rowsHidden) return false;
   if (prev.proposedChangeDesc !== next.proposedChangeDesc) return false;

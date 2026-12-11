@@ -73,6 +73,8 @@ A saved position in that turn or later, including the live edge, restores instea
 
 Its tile splits the count into changes and unread. A thread with both a ready change and a read request counts as a change. Press the selected Review tile again to list only the changes, again for only the unread ones, and once more for all. The filter skips a kind with no threads, and with only one kind there is nothing to filter. The tile marks the count it lists. When the listed kind runs out, or you select another group, the whole group lists again.
 
+When a *read request* clears while Review is selected, its row stays with a **Read** label and an accent pin. Pin it to find it again in *Kept*. The row adds nothing to Review's count. It leaves when you change tiles or groupings, archive the thread, or start another turn. The row stays only on the device that was showing Review.
+
 ### Read decision
 The yes or no every agent turn ends with, about whether its reply is worth reading. A yes is a *read request*. The agent decides with the `request_read` tool when it is sure, or a coding agent with `lucidos request-read yes|no`. When a ready *change* or an independent harden hold already lists the thread, the answer is no, with no call.
 
@@ -125,7 +127,9 @@ Its row wears a filled dot, while a ready *change* wears a diff glyph.
 
 A thread whose *change* already lists it never has one: a ready change in Review, or independent work held for a missing harden in Blocked. So applying a change leaves no unread dot behind.
 
-It clears once the end of the latest reply has been on screen for a second, the same dwell a *seen target* uses. Your next message or an archive also clears it. Reading on one device clears it on all of them. A *trigger* run with a read request lands in the *Current section*. It is not a notification: it neither pushes nor toasts. Not to be confused with a *read marker*, which says the agent took in your message.
+It clears once the end of the latest reply has been on screen for a second, the same dwell a *seen target* uses. Your next message or an archive also clears it. Reading on one of your devices clears it on your other devices too. A read row can linger in *Review* without counting as unread.
+
+A *trigger* run with a read request lands in the *Current section*. It is not a notification: it neither pushes nor toasts. Not to be confused with a *read marker*, which says the agent took in your message.
 
 ### Thread link
 The address that opens a *thread*, written as a markdown link target: `[Plan dinner](thread:myws/<thread_id>)`. Every row the `threads` tool and `lucidos threads` return carries one as `link`, as does a spawn result. Its workspace is always the one that served the row. A thread on another gateway takes that gateway's pairing name: `thread:dev@my-pairing/<thread_id>`. A routed `spawn-thread` returns that form in its `link` field. A *draft* or a *held message* has no address of its own, so its link is its thread's.

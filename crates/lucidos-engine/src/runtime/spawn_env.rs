@@ -33,6 +33,12 @@ pub fn apply_lucidos_env(
         args.build_slot_class.as_str(),
     );
     cmd.env("LUCIDOS_WORKSPACE", args.workspace_path);
+    if let Some(generation) = args.restore_generation {
+        cmd.env(
+            lucidos_gateway_constants::ENV_RESTORE_GENERATION,
+            generation.wire_value(),
+        );
+    }
     for (key, value) in crate::core::subprocess_origin::host_protection_env_vars() {
         cmd.env(key, value);
     }
@@ -967,6 +973,7 @@ mod tests {
 
     fn spawn_args_for(thread_id: uuid::Uuid, workspace: &Path) -> SpawnArgs<'_> {
         SpawnArgs {
+            restore_generation: None,
             worktree_path: workspace,
             coding_agent_kind: Default::default(),
             workspace_path: workspace,
@@ -992,6 +999,46 @@ mod tests {
             sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
             read_only_review: false,
         }
+    }
+
+    #[tokio::test]
+    async fn coding_agent_env_keeps_the_generation_captured_for_its_launch() {
+        use super::super::agent_runtime::RestoreGeneration;
+        use lucidos_gateway_constants::{ENV_RESTORE_GENERATION, NO_RESTORE_GENERATION};
+
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let launch_value = |generation| {
+            let mut args = spawn_args_for(uuid::Uuid::new_v4(), workspace.path());
+            args.restore_generation = Some(generation);
+            let mut cmd = tokio::process::Command::new("true");
+            apply_lucidos_env(
+                &mut cmd,
+                &args,
+                None,
+                AgentSandbox::Unsandboxed,
+                "SpawnEnvTest",
+            );
+            cmd.as_std()
+                .get_envs()
+                .find_map(|(key, value)| {
+                    (key == ENV_RESTORE_GENERATION).then(|| value.unwrap().to_owned())
+                })
+                .unwrap()
+        };
+        let before = RestoreGeneration::read(&pool).await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO snapshot_restore_boundary (singleton, restore_id, snapshot, restored_at, event_sequence) VALUES (TRUE, $1, 'fixture', NOW(), 0)")
+            .bind(id).execute(&pool).await.unwrap();
+        let after = RestoreGeneration::read(&pool).await.unwrap();
+        assert_eq!(launch_value(before), NO_RESTORE_GENERATION);
+        assert_eq!(
+            launch_value(after),
+            std::ffi::OsString::from(id.to_string())
+        );
+        pool.close().await;
+        assert!(RestoreGeneration::read(&pool).await.is_err());
+        crate::test_support::teardown_test_db(&db).await;
     }
 
     mod guard_tests {

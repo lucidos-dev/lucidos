@@ -22,6 +22,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+fn has_live_non_applying_session(
+    sessions: &std::collections::HashMap<Uuid, crate::engine::types::AgentSession>,
+    thread_id: Uuid,
+) -> bool {
+    sessions
+        .get(&thread_id)
+        .is_some_and(|s| !matches!(s.phase, crate::engine::SessionPhase::Applying) && s.is_live())
+}
+
 pub struct BranchProposalDetails {
     pub description: String,
     pub hardened: bool,
@@ -224,9 +233,9 @@ pub(crate) impl LucidosEngine {
         )
         .await?
         {
-            self.end_stale_lane_thread(thread_id, batch_id, discard, session_branch)
+            return self
+                .end_stale_lane_thread(thread_id, batch_id, discard, session_branch)
                 .await;
-            return Ok(());
         }
 
         let (branch_name, session_kind) = match session {
@@ -235,31 +244,10 @@ pub(crate) impl LucidosEngine {
                 return Err("No Claude Code session found for this thread".into());
             }
             Some(_) => {
-                let coding_agent = self.thread_coding_agent(thread_id).await?;
-                self.event_bus
-                    .emit_or_log(
-                        crate::engine::event_bus::BusEvent::Thread {
-                            thread_id,
-                            event: crate::engine::thread_events::ThreadEvent::CodingAgentIdled {
-                                has_changes: false,
-                                is_external_repo: self
-                                    .projection_says_external_repo(thread_id)
-                                    .await,
-                                requires_restart: false,
-                                cc_session_id: None,
-                                coding_agent,
-                                reason: None,
-                                worktree_path: None,
-                                worktree_head_sha: None,
-                                bg_bash_pending: false,
-                                turn_end: None,
-                            },
-                            meta: crate::engine::thread_events::EventMeta::NONE,
-                        },
-                        "[Recovery] CodingAgentIdled (no branch)",
-                    )
+                let is_external = self.projection_says_external_repo(thread_id).await;
+                return self
+                    .emit_stale_idle(thread_id, false, is_external, None)
                     .await;
-                return Ok(());
             }
         };
 
@@ -353,29 +341,8 @@ pub(crate) impl LucidosEngine {
             }
         }
 
-        let coding_agent = self.thread_coding_agent(thread_id).await?;
-        self.event_bus
-            .emit_or_log(
-                crate::engine::event_bus::BusEvent::Thread {
-                    thread_id,
-                    event: crate::engine::thread_events::ThreadEvent::CodingAgentIdled {
-                        has_changes: branch_has_work,
-                        is_external_repo: is_external,
-                        requires_restart: false,
-                        cc_session_id: None,
-                        coding_agent,
-                        reason: None,
-                        worktree_path: None,
-                        worktree_head_sha: None,
-                        bg_bash_pending: false,
-                        turn_end: None,
-                    },
-                    meta: crate::engine::thread_events::EventMeta::NONE,
-                },
-                "[Recovery] CodingAgentIdled",
-            )
-            .await;
-
+        self.emit_stale_idle(thread_id, branch_has_work, is_external, None)
+            .await?;
         self.broadcast_changes_updated().await;
 
         Ok(())
@@ -387,7 +354,7 @@ pub(crate) impl LucidosEngine {
         batch_id: Uuid,
         discard: bool,
         session_branch: Option<&str>,
-    ) {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let historical_branch = preserve_historical_lane_session(
             &self.event_bus,
             &main_worktree().await,
@@ -410,36 +377,60 @@ pub(crate) impl LucidosEngine {
             end
         );
         self.report_lane_thread_end(batch_id, thread_id, end);
-        let Ok(coding_agent) = self
-            .thread_coding_agent(thread_id)
-            .await
-            .inspect_err(|error| log_legacy!("[Recovery] Backend lookup for {thread_id}: {error}"))
-        else {
-            return;
-        };
+        self.emit_stale_idle(
+            thread_id,
+            historical_branch.is_some(),
+            false,
+            historical_branch.map(|branch| format!(
+                "This landing batch has ended. Historical work is preserved on branch {branch}. Start a new coding-agent thread to recover it; this closed lane cannot run again."
+            )),
+        )
+        .await
+    }
+
+    async fn emit_stale_idle(
+        &self,
+        thread_id: Uuid,
+        has_changes: bool,
+        is_external_repo: bool,
+        reason: Option<String>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if has_live_non_applying_session(&*self.agent_sessions.lock().await, thread_id) {
+            return Ok(());
+        }
+        let coding_agent = self.thread_coding_agent(thread_id).await?;
+        let sessions = self.agent_sessions.lock().await;
+        if has_live_non_applying_session(&sessions, thread_id) {
+            return Ok(());
+        }
         self.event_bus
-            .emit_or_log(
-                crate::engine::event_bus::BusEvent::Thread {
-                    thread_id,
-                    event: crate::engine::thread_events::ThreadEvent::CodingAgentIdled {
-                        has_changes: historical_branch.is_some(),
-                        is_external_repo: false,
-                        requires_restart: false,
-                        cc_session_id: None,
-                        coding_agent,
-                        reason: historical_branch.map(|branch| format!(
-                            "This landing batch has ended. Historical work is preserved on branch {branch}. Start a new coding-agent thread to recover it; this closed lane cannot run again."
-                        )),
-                        worktree_path: None,
-                        worktree_head_sha: None,
-                        bg_bash_pending: false,
-                        turn_end: None,
-                    },
-                    meta: crate::engine::thread_events::EventMeta::NONE,
+            .emit(crate::engine::event_bus::BusEvent::Thread {
+                thread_id,
+                event: crate::engine::thread_events::ThreadEvent::CodingAgentIdled {
+                    has_changes,
+                    is_external_repo,
+                    requires_restart: false,
+                    cc_session_id: None,
+                    coding_agent,
+                    reason,
+                    worktree_path: None,
+                    worktree_head_sha: None,
+                    bg_bash_pending: false,
+                    turn_end: None,
                 },
-                "[Recovery] CodingAgentIdled (lane thread)",
-            )
-            .await;
+                meta: crate::engine::thread_events::EventMeta::NONE,
+            })
+            .await?;
+        crate::engine::agent_permission::resolve_pending_permissions_as_session_ended(
+            self.pool(),
+            &self.event_bus,
+            &self.pending_agent_permission,
+            thread_id,
+            None,
+        )
+        .await;
+        drop(sessions);
+        Ok(())
     }
 
     async fn settle_unresumed_switch_threads(&self, resumed: &std::collections::HashSet<Uuid>) {

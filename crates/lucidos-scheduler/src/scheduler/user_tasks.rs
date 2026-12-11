@@ -13,6 +13,9 @@ use sqlx::PgPool;
 
 const ERROR_DEDUP_MINUTES: i64 = 30;
 const ERROR_TITLE_SUFFIX: &str = " failed";
+const VOLUME_DOWNGRADE_REASON: &str = "This trigger already holds a volume-bound grant for that \
+    folder, and the current mount reports no volume ID. Revoke the existing grant first to \
+    replace it.";
 const TRIGGER_EVENT_PAYLOAD_ENV: &str = "TRIGGER_EVENT_PAYLOAD";
 const TRIGGER_EVENT_TYPE_ENV: &str = "TRIGGER_EVENT_TYPE";
 const TRIGGER_EVENT_ID_ENV: &str = "TRIGGER_EVENT_ID";
@@ -234,9 +237,9 @@ pub async fn notify_blocked_trigger(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use crate::engine::thread_events::permission::batch::{items_digest, Batch, BatchItem};
     use crate::engine::thread_events::permission::request::{
-        inline_code, raise_turn_holding_request, PermissionCardText, RequestCard, RequestOption,
+        inline_code, raise_turn_holding_request, RequestCard,
     };
-    use crate::engine::thread_events::permission::{Action, Holder, Lifetime, PermissionChoice};
+    use crate::engine::thread_events::permission::Action;
 
     let permissions = host.permission_bridge();
     let thread_id = blocked.thread_id;
@@ -270,86 +273,20 @@ pub async fn notify_blocked_trigger(
     } else {
         return Err("The block names nothing to grant".into());
     };
-    let name = permissions.one_line(&config.name);
-    let refuse = |label: &str, description: &str| RequestOption {
-        label: label.into(),
-        description: description.into(),
-        choice: PermissionChoice::Refuse,
-    };
-    let always_deny = RequestOption {
-        label: permissions.always_deny_label().into(),
-        description: "Deny it for this trigger only. This run ends, and later runs that need it \
-                      end at once, without a card."
-            .into(),
-        choice: PermissionChoice::RefuseStanding,
-    };
-    let (question, options, title, message) = match run {
-        // INVARIANT: Who holds the once grant says which option the owner picked: the
-        // run's thread for this run only, the trigger for its own grants. A
-        // batch may pick only a thread's, so it never widens a trigger.
-        BlockedRun::Intent => (
-            PermissionCardText::new(&format!("Let \u{201c}{name}\u{201d} {target}?"))
-                .paragraph("The run waits in its own thread until you answer.")
-                .finish(None),
-            vec![
-                RequestOption {
-                    label: permissions.allow_once_label().into(),
-                    description: "This run only. The run carries on, and the trigger's grants \
-                                  stay as they are."
-                        .into(),
-                    choice: PermissionChoice::grant(Lifetime::Once, Holder::Thread { thread_id }),
-                },
-                RequestOption {
-                    label: permissions.always_allow_label().into(),
-                    description: "Add it to this trigger's grants. The run carries on, and later \
-                                  runs need no card."
-                        .into(),
-                    choice: PermissionChoice::grant(
-                        Lifetime::Once,
-                        Holder::Trigger {
-                            trigger_id: config.id.clone(),
-                        },
-                    ),
-                },
-                always_deny,
-                refuse(
-                    permissions.dont_allow_label(),
-                    "End this run. The trigger's grants stay as they are.",
-                ),
-            ],
-            format!("{} waits for you", config.name),
-            format!("This run waits for your answer: may it {what}?"),
-        ),
-        BlockedRun::Script { finished, .. } => (
-            PermissionCardText::new(&format!(
-                "Let \u{201c}{name}\u{201d} {target}, and run it again?"
-            ))
-            .paragraph(if finished {
-                "The script finished without that write, so this run has ended."
-            } else {
-                "The script stopped there, so this run has ended."
-            })
-            .finish(None),
-            vec![
-                RequestOption {
-                    label: "Grant and run again".into(),
-                    description: "Add it to this trigger's grants and start a new run.".into(),
-                    choice: PermissionChoice::grant(Lifetime::Once, Holder::Thread { thread_id }),
-                },
-                always_deny,
-                refuse("Dismiss", "Keep the trigger's grants as they are."),
-            ],
-            if finished {
-                format!("{} was refused a write", config.name)
-            } else {
-                trigger_failure_title(&config.name)
-            },
-            format!(
-                "The script could not {what}. Open the permission request to grant it and run \
-                 the trigger again."
-            ),
-        ),
-    };
+    let current_grants = current_folder_grants(host, config);
+    let folder_downgrades = blocked
+        .folder
+        .as_ref()
+        .is_some_and(|folder| folder.would_downgrade(&current_grants));
+    let (question, options, title, message) = blocked_trigger_card(
+        config,
+        run,
+        thread_id,
+        &what,
+        &target,
+        folder_downgrades,
+        permissions,
+    );
     let batch = Batch {
         digest: items_digest(std::slice::from_ref(&item))?,
         items: vec![item],
@@ -397,6 +334,161 @@ pub async fn notify_blocked_trigger(
         tap,
     );
     Ok(())
+}
+
+fn live_trigger_config(
+    configs: &std::collections::HashMap<String, TriggerConfig>,
+    fallback: &TriggerConfig,
+) -> TriggerConfig {
+    configs
+        .get(&fallback.id)
+        .filter(|current| current.definition_digest() == fallback.definition_digest())
+        .cloned()
+        .unwrap_or_else(|| fallback.clone())
+}
+
+fn current_trigger_config(host: &SharedHost, fallback: &TriggerConfig) -> TriggerConfig {
+    let configs = host
+        .trigger_configs()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    live_trigger_config(&configs, fallback)
+}
+
+fn current_folder_grants(
+    host: &SharedHost,
+    fallback: &TriggerConfig,
+) -> Vec<crate::triggers::folder_grant::TriggerFolderGrant> {
+    current_trigger_config(host, fallback).folder_grants
+}
+
+fn blocked_trigger_card(
+    config: &TriggerConfig,
+    run: BlockedRun,
+    thread_id: uuid::Uuid,
+    what: &str,
+    target: &str,
+    folder_downgrades: bool,
+    permissions: &dyn crate::ports::scheduler::TriggerPermissionBridge,
+) -> (
+    String,
+    Vec<crate::engine::thread_events::permission::request::RequestOption>,
+    String,
+    String,
+) {
+    use crate::engine::thread_events::permission::request::{PermissionCardText, RequestOption};
+    use crate::engine::thread_events::permission::{Holder, Lifetime, PermissionChoice};
+
+    let name = permissions.one_line(&config.name);
+    let refuse = |label: &str, description: &str| RequestOption {
+        label: label.into(),
+        description: description.into(),
+        choice: PermissionChoice::Refuse,
+    };
+    let always_deny = RequestOption {
+        label: permissions.always_deny_label().into(),
+        description: "Deny it for this trigger only. This run ends, and later runs that need it \
+                      end at once, without a card."
+            .into(),
+        choice: PermissionChoice::RefuseStanding,
+    };
+    match run {
+        // INVARIANT: Who holds the once grant says which option the owner picked: the
+        // run's thread for this run only, the trigger for its own grants. A
+        // batch may pick only a thread's, so it never widens a trigger.
+        BlockedRun::Intent => {
+            let mut text =
+                PermissionCardText::new(&format!("Let \u{201c}{name}\u{201d} {target}?"))
+                    .paragraph("The run waits in its own thread until you answer.");
+            if folder_downgrades {
+                text = text.paragraph(VOLUME_DOWNGRADE_REASON);
+            }
+            let mut options = vec![RequestOption {
+                label: permissions.allow_once_label().into(),
+                description: "This run only. The run carries on, and the trigger's grants \
+                              stay as they are."
+                    .into(),
+                choice: PermissionChoice::grant(Lifetime::Once, Holder::Thread { thread_id }),
+            }];
+            if !folder_downgrades {
+                options.push(RequestOption {
+                    label: permissions.always_allow_label().into(),
+                    description: "Add it to this trigger's grants. The run carries on, and later \
+                                  runs need no card."
+                        .into(),
+                    choice: PermissionChoice::grant(
+                        Lifetime::Once,
+                        Holder::Trigger {
+                            trigger_id: config.id.clone(),
+                        },
+                    ),
+                });
+            }
+            options.push(always_deny);
+            options.push(refuse(
+                permissions.dont_allow_label(),
+                "End this run. The trigger's grants stay as they are.",
+            ));
+            (
+                text.finish(None),
+                options,
+                format!("{} waits for you", config.name),
+                format!("This run waits for your answer: may it {what}?"),
+            )
+        }
+        BlockedRun::Script { finished, .. } => {
+            let status = if finished {
+                "The script finished without that write, so this run has ended."
+            } else {
+                "The script stopped there, so this run has ended."
+            };
+            let title = if finished {
+                format!("{} was refused a write", config.name)
+            } else {
+                trigger_failure_title(&config.name)
+            };
+            if folder_downgrades {
+                return (
+                    PermissionCardText::new(&format!(
+                        "Cannot permanently grant \u{201c}{name}\u{201d} to {target}"
+                    ))
+                    .paragraph(status)
+                    .paragraph(VOLUME_DOWNGRADE_REASON)
+                    .finish(None),
+                    vec![
+                        always_deny,
+                        refuse("Dismiss", "Keep the trigger's grants as they are."),
+                    ],
+                    title,
+                    format!("The script could not {what}. {VOLUME_DOWNGRADE_REASON}"),
+                );
+            }
+            (
+                PermissionCardText::new(&format!(
+                    "Let \u{201c}{name}\u{201d} {target}, and run it again?"
+                ))
+                .paragraph(status)
+                .finish(None),
+                vec![
+                    RequestOption {
+                        label: "Grant and run again".into(),
+                        description: "Add it to this trigger's grants and start a new run.".into(),
+                        choice: PermissionChoice::grant(
+                            Lifetime::Once,
+                            Holder::Thread { thread_id },
+                        ),
+                    },
+                    always_deny,
+                    refuse("Dismiss", "Keep the trigger's grants as they are."),
+                ],
+                title,
+                format!(
+                    "The script could not {what}. Open the permission request to grant it and run \
+                     the trigger again."
+                ),
+            )
+        }
+    }
 }
 
 /// INVARIANT: Act on the owner's Allow. A lasting grant, or any script grant, joins the
@@ -478,6 +570,7 @@ async fn record_trigger_grant(
     allow: &BlockedRunAllow<'_>,
     actor: Option<MessageOrigin>,
 ) -> Result<(), String> {
+    let from_device = matches!(actor, Some(MessageOrigin::Device { .. }));
     let writer = trigger_registry_writer(host.as_ref());
     let granted = match allow.scope {
         TriggerGrantScope::Program(pattern) => {
@@ -502,9 +595,44 @@ async fn record_trigger_grant(
     .map_err(|e| format!("The grant could not be saved: {e}"))?;
     if granted {
         Ok(())
+    } else if from_device
+        && folder_grant_would_downgrade(
+            host,
+            allow.trigger_id,
+            allow.definition_digest,
+            &allow.scope,
+        )
+    {
+        Err(VOLUME_DOWNGRADE_REASON.into())
     } else {
         Err("The trigger changed or the answer did not come from the owner's device".into())
     }
+}
+
+fn folder_grant_would_downgrade(
+    host: &SharedHost,
+    trigger_id: &str,
+    definition_digest: &str,
+    scope: &TriggerGrantScope<'_>,
+) -> bool {
+    let TriggerGrantScope::Folder(folder) = scope else {
+        return false;
+    };
+    let configs = host
+        .trigger_configs()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(config) = configs
+        .get(trigger_id)
+        .filter(|config| config.definition_digest() == definition_digest)
+    else {
+        return false;
+    };
+    crate::triggers::folder_grant::TriggerFolderGrant::inspect(
+        &folder.folder,
+        host.workspace_path(),
+    )
+    .is_some_and(|live| folder.matches_live(&live) && live.would_downgrade(&config.folder_grants))
 }
 
 async fn rerun_script_fire(
@@ -685,9 +813,10 @@ async fn execute_script_task(
                 .await?;
             log_legacy!("[Scheduler] Script trigger '{}' completed", config.name);
             if let Some(grant) = refused_folder {
+                let current = current_trigger_config(&host, config);
                 if let Err(error) = raise_finished_script_refusal(
                     &host,
-                    config,
+                    &current,
                     invocation,
                     queue_entry_id,
                     grant,
@@ -701,14 +830,18 @@ async fn execute_script_task(
             Ok(())
         }
         Err(mut e) => {
+            let current = current_trigger_config(&host, config);
             if let Some(ScriptRefusal {
                 grant,
                 denied,
                 reason,
-            }) = script_refusal(config, e.as_ref(), |s| host.permission_bridge().one_line(s))
-            {
-                let title = trigger_failure_title(&config.name);
-                match open_script_refusal_thread(&host, config, invocation, title, &reason).await {
+            }) = script_refusal(&current, e.as_ref(), |s| {
+                host.permission_bridge().one_line(s)
+            }) {
+                let use_reason = denied.is_some() || grant.would_downgrade(&current.folder_grants);
+                let title = trigger_failure_title(&current.name);
+                match open_script_refusal_thread(&host, &current, invocation, title, &reason).await
+                {
                     Ok(_) if denied.is_some() => {}
                     Ok(thread_id) => {
                         let blocked = TriggerCommandBlocked {
@@ -721,7 +854,7 @@ async fn execute_script_task(
                             queue_entry_id,
                             finished: false,
                         };
-                        if notify_blocked_trigger(&host, config, run, &blocked)
+                        if notify_blocked_trigger(&host, &current, run, &blocked)
                             .await
                             .is_ok()
                         {
@@ -732,7 +865,7 @@ async fn execute_script_task(
                         log_legacy!("[Scheduler] Could not open folder grant thread: {error}")
                     }
                 }
-                if denied.is_some() {
+                if use_reason {
                     e = reason.into();
                 }
             }
@@ -759,9 +892,12 @@ fn script_refusal(
 ) -> Option<ScriptRefusal> {
     let refusal = error.downcast_ref::<crate::triggers::folder_grant::ScriptFolderRefusal>()?;
     let denied = denied_block_reason(config, None, Some(&refusal.grant.folder), one_line);
-    let reason = match &denied {
-        Some(denied) => format!("{denied}\n\n{error}"),
-        None => error.to_string(),
+    let reason = if let Some(denied) = &denied {
+        format!("{denied}\n\n{error}")
+    } else if refusal.grant.would_downgrade(&config.folder_grants) {
+        format!("{VOLUME_DOWNGRADE_REASON}\n\n{error}")
+    } else {
+        error.to_string()
     };
     Some(ScriptRefusal {
         grant: refusal.grant.clone(),
@@ -790,10 +926,18 @@ pub async fn raise_finished_script_refusal(
         return Ok(());
     }
     let refusal = crate::triggers::folder_grant::folder_refusal_reason(&grant);
-    let reason = format!(
-        "{}\n\n{refusal} The script finished without that write.",
-        output.trim_end()
-    );
+    let current_grants = current_folder_grants(host, config);
+    let reason = if grant.would_downgrade(&current_grants) {
+        format!(
+            "{}\n\n{refusal} The script finished without that write.\n\n{VOLUME_DOWNGRADE_REASON}",
+            output.trim_end()
+        )
+    } else {
+        format!(
+            "{}\n\n{refusal} The script finished without that write.",
+            output.trim_end()
+        )
+    };
     let title = format!("{} was refused a write", config.name);
     let thread_id = open_script_refusal_thread(host, config, invocation, title, &reason).await?;
     let blocked = TriggerCommandBlocked {
@@ -1235,6 +1379,142 @@ mod tests {
 
         let other: Box<dyn std::error::Error + Send + Sync> = "exit 1".into();
         assert!(script_refusal(&config, other.as_ref(), |s| s.to_string()).is_none());
+    }
+
+    #[test]
+    fn volume_downgrade_omits_persistent_grant_actions_on_blocked_run_cards() {
+        use crate::triggers::folder_grant::{ScriptFolderRefusal, TriggerFolderGrant};
+        struct TestPermissions;
+        impl crate::ports::scheduler::TriggerPermissionBridge for TestPermissions {
+            fn one_line(&self, title: &str) -> String {
+                title.to_string()
+            }
+            fn menu_options(
+                &self,
+                _action: crate::engine::thread_events::permission::Action,
+                _asker: uuid::Uuid,
+                _declined: &str,
+            ) -> Vec<crate::engine::thread_events::permission::request::RequestOption> {
+                vec![]
+            }
+            fn allow_once_label(&self) -> &'static str {
+                "Allow once"
+            }
+            fn always_allow_label(&self) -> &'static str {
+                "Always allow"
+            }
+            fn dont_allow_label(&self) -> &'static str {
+                "Don't allow"
+            }
+            fn always_deny_label(&self) -> &'static str {
+                "Always deny"
+            }
+            fn grants_nothing_by_name(&self, _program: &str) -> bool {
+                false
+            }
+            fn extract_unsettled_trigger_program_pattern(
+                &self,
+                _tool: &str,
+                _args: &serde_json::Value,
+                _workspace_path: &std::path::Path,
+            ) -> Option<String> {
+                None
+            }
+        }
+
+        let bound: TriggerFolderGrant = serde_json::from_value(json!({
+            "folder": "/outside/reports",
+            "device": 10,
+            "inode": 100,
+            "volume_id": "vol-a",
+        }))
+        .unwrap();
+        let unbound: TriggerFolderGrant = serde_json::from_value(json!({
+            "folder": "/outside/reports",
+            "device": 10,
+            "inode": 100,
+        }))
+        .unwrap();
+        let config = TriggerConfig::from_created_payload(&json!({
+            "trigger_id": "report",
+            "name": "Report",
+            "folder_grants": [bound],
+            "run": { "type": "script", "path": "scripts/report.py" },
+        }))
+        .unwrap();
+        let error: Box<dyn std::error::Error + Send + Sync> = Box::new(ScriptFolderRefusal {
+            grant: unbound.clone(),
+            output: "partial output".into(),
+        });
+        let refusal = script_refusal(&config, error.as_ref(), |s| s.to_string()).unwrap();
+        assert!(
+            refusal.denied.is_none(),
+            "downgrade refusal still raises the deny-only card"
+        );
+        assert!(refusal.reason.contains(VOLUME_DOWNGRADE_REASON));
+
+        let mut revoked = config.clone();
+        revoked.folder_grants.clear();
+        let mut live_configs = std::collections::HashMap::new();
+        live_configs.insert(revoked.id.clone(), revoked);
+        let refreshed = live_trigger_config(&live_configs, &config);
+        assert!(
+            !unbound.would_downgrade(&refreshed.folder_grants),
+            "revoking the old volume-bound grant mid-run clears the downgrade guard"
+        );
+
+        let thread_id = uuid::Uuid::new_v4();
+        let (_, intent_opts, _, _) = blocked_trigger_card(
+            &config,
+            BlockedRun::Intent,
+            thread_id,
+            "write in /outside/reports",
+            "write in `/outside/reports`",
+            unbound.would_downgrade(&config.folder_grants),
+            &TestPermissions,
+        );
+        let intent_labels: Vec<_> = intent_opts.iter().map(|opt| opt.label.as_str()).collect();
+        assert_eq!(
+            intent_labels,
+            vec!["Allow once", "Always deny", "Don't allow"]
+        );
+
+        let (_, script_opts, _, script_msg) = blocked_trigger_card(
+            &config,
+            BlockedRun::Script {
+                queue_entry_id: uuid::Uuid::new_v4(),
+                finished: false,
+            },
+            thread_id,
+            "write in /outside/reports",
+            "write in `/outside/reports`",
+            unbound.would_downgrade(&config.folder_grants),
+            &TestPermissions,
+        );
+        let script_labels: Vec<_> = script_opts.iter().map(|opt| opt.label.as_str()).collect();
+        assert_eq!(script_labels, vec!["Always deny", "Dismiss"]);
+        assert!(script_msg.contains(VOLUME_DOWNGRADE_REASON));
+
+        let (_, refreshed_script_opts, _, _) = blocked_trigger_card(
+            &refreshed,
+            BlockedRun::Script {
+                queue_entry_id: uuid::Uuid::new_v4(),
+                finished: true,
+            },
+            thread_id,
+            "write in /outside/reports",
+            "write in `/outside/reports`",
+            unbound.would_downgrade(&refreshed.folder_grants),
+            &TestPermissions,
+        );
+        let refreshed_labels: Vec<_> = refreshed_script_opts
+            .iter()
+            .map(|opt| opt.label.as_str())
+            .collect();
+        assert_eq!(
+            refreshed_labels,
+            vec!["Grant and run again", "Always deny", "Dismiss"]
+        );
     }
 
     #[test]

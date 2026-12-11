@@ -35,6 +35,23 @@ pub const UNREQUESTED_INTERRUPT_ERROR: &str =
 /// permission prompt before timing out.
 pub const USER_ANSWER_WAIT_SECS: u64 = 86_400;
 
+#[derive(Clone, Copy)]
+pub struct RestoreGeneration(Option<Uuid>);
+
+impl RestoreGeneration {
+    pub async fn read(pool: &sqlx::PgPool) -> Result<Self, sqlx::Error> {
+        let boundary = crate::core::snapshot::boundary::read(pool).await?;
+        Ok(Self(boundary.map(|boundary| boundary.restore_id)))
+    }
+
+    pub fn wire_value(self) -> String {
+        self.0.map_or_else(
+            || lucidos_gateway_constants::NO_RESTORE_GENERATION.to_owned(),
+            |id| id.to_string(),
+        )
+    }
+}
+
 /// Parameters for spawning an agent. Borrowed for the duration of `spawn`.
 #[derive(Clone)]
 pub struct SpawnArgs<'a> {
@@ -46,6 +63,8 @@ pub struct SpawnArgs<'a> {
     /// Forwarded as `LUCIDOS_WORKSPACE` so subprocess tooling (e.g. the
     /// `lucidos` CLI) can resolve back to the right engine.
     pub workspace_path: &'a Path,
+    /// The durable restore generation captured for this coding-agent run.
+    pub restore_generation: Option<RestoreGeneration>,
     pub allowed_tools: Option<&'a str>,
     pub system_prompt: Option<&'a str>,
     /// The *session context block* (ADR 0491). The runtime puts it ahead of

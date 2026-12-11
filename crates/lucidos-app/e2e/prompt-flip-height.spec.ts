@@ -63,7 +63,7 @@ test.describe('prompt textarea height survives the compose FLIP', () => {
     await openThreadDrawer(page);
     let wentToDraft = await clickVisibleElement(page, `[data-thread-nav="${draftId}"]`);
     if (!wentToDraft) {
-      await showOngoingGroup(page, 'Drafts');
+      await showOngoingGroup(page, 'Kept');
       wentToDraft = await clickVisibleElement(page, `[data-thread-nav="${draftId}"]`);
     }
     expect(wentToDraft, 'draft row must be clickable').toBe(true);
@@ -104,7 +104,7 @@ test.describe('prompt textarea height survives the compose FLIP', () => {
     await openThreadDrawer(page);
     let wentToA = await clickVisibleElement(page, `[data-thread-nav="${aId}"]`);
     if (!wentToA) {
-      await showOngoingGroup(page, 'Drafts');
+      await showOngoingGroup(page, 'Kept');
       wentToA = await clickVisibleElement(page, `[data-thread-nav="${aId}"]`);
     }
     expect(wentToA, 'draft A row must be clickable').toBe(true);
@@ -153,7 +153,7 @@ test.describe('prompt textarea height survives the compose FLIP', () => {
     await openThreadDrawer(page);
     let back = await clickVisibleElement(page, `[data-thread-nav="${draftId}"]`);
     if (!back) {
-      await showOngoingGroup(page, 'Drafts');
+      await showOngoingGroup(page, 'Kept');
       back = await clickVisibleElement(page, `[data-thread-nav="${draftId}"]`);
     }
     expect(back, 'draft row clickable').toBe(true);

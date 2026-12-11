@@ -112,6 +112,8 @@ pub(super) async fn restore(
             }
             actor
         };
+        snapshot::first_boot::validate_restore_actor(&actor)
+            .map_err(|error| ApiError::new(StatusCode::FORBIDDEN, error))?;
         let session = open(&state, ArchiveJobKind::SnapshotRestore).await?;
         let reader = session.clone();
         let snapshot = handle.clone();

@@ -362,6 +362,34 @@ describe('focusThreadOrBootstrapResult, optimistic focus while bootstrapping', (
     await pending;
   });
 
+  it('does not pull focus back when the user left while the metadata was loading', async () => {
+    const d = deferred<any>();
+    (fetchThreadById as any).mockReturnValue(d.promise);
+
+    const pending = focusThreadOrBootstrapResult('target');
+    unfocusThread();
+    d.resolve(summary('target'));
+    const outcome = await pending;
+
+    expect(outcome.kind).toBe('superseded');
+    expect(focusedThreadId.value).toBeNull();
+  });
+
+  it('drops the prefetched events of a thread the user left while it loaded', async () => {
+    const d = deferred<any>();
+    vi.mocked(fetchThreadById).mockReturnValue(d.promise);
+    vi.mocked(fetchThreadEvents).mockClear();
+    vi.mocked(fetchThreadEvents).mockResolvedValue({ events: [], currentAggregate: null });
+
+    const pending = focusThreadOrBootstrapResult('left-target');
+    unfocusThread();
+    d.resolve(summary('left-target'));
+    await pending;
+    focusThread('left-target');
+
+    expect(fetchThreadEvents).toHaveBeenCalledTimes(2);
+  });
+
   it('clears the bootstrap flag once the thread is really in the map', async () => {
     (fetchThreadById as any).mockResolvedValue(summary('target'));
 

@@ -35,6 +35,13 @@ describe('workspaceStateLabel', () => {
 });
 
 describe('workspaceFaultNote', () => {
+  it('shows a rollback in the row while a healthy engine stays ready', () => {
+    const message = 'Snapshot restore failed. The workspace was rolled back to its recovery snapshot.';
+    const workspace = ws('healthy', message);
+    expect(workspaceStateLabel(workspace)).toBe('Ready');
+    expect(workspaceFaultNote(workspace)).toBe(message);
+  });
+
   it('explains the one state that is a fault', () => {
     expect(workspaceFaultNote(ws('unhealthy', 'engine exited with code 1')))
       .toBe('engine exited with code 1');

@@ -54,7 +54,7 @@ pub(crate) fn permission_text(request_id: &str) -> String {
 }
 
 pub(crate) fn send_act(
-    client: reqwest::blocking::Client,
+    client: crate::http::EngineClient,
     method: reqwest::Method,
     url: &str,
     body: &serde_json::Value,

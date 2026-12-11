@@ -41,6 +41,14 @@ describe('drawer grouping persistence', () => {
     expect(selectedOngoingGroup.value).toBe('blocked');
   });
 
+  it('falls back to Blocked from the retired Drafts tile', async () => {
+    localStorage.setItem(GROUPING_KEY, 'ongoing');
+    localStorage.setItem(SELECTED_GROUP_KEY, 'drafts');
+    const { drawerGrouping, selectedOngoingGroup } = await import('./store');
+    expect(drawerGrouping.value).toBe('ongoing');
+    expect(selectedOngoingGroup.value).toBe('blocked');
+  });
+
   it('ignores the retired status filter key', async () => {
     localStorage.setItem('lucidos-alt-view', 'attention');
     const { drawerGrouping } = await import('./store');
@@ -54,8 +62,8 @@ describe('drawer grouping persistence', () => {
     expect(localStorage.getItem(GROUPING_KEY)).toBe('ongoing');
     setDrawerGrouping('folders');
     expect(localStorage.getItem(GROUPING_KEY)).toBeNull();
-    setSelectedOngoingGroup('drafts');
-    expect(localStorage.getItem(SELECTED_GROUP_KEY)).toBe('drafts');
+    setSelectedOngoingGroup('kept');
+    expect(localStorage.getItem(SELECTED_GROUP_KEY)).toBe('kept');
   });
 
   it('round-trips a pick through a reload', async () => {

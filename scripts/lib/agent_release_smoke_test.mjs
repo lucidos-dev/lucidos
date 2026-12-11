@@ -109,3 +109,36 @@ test('Copilot responds to SDK ping without credentials', async () => {
   const result = await runCopilotPingHandshake(process.execPath, [fakeCopilot]);
   assert.equal(result.message, 'lucidos-release-smoke');
 });
+
+function copilotPingReply(overrides = {}, resultOverrides = {}) {
+  const script = `
+    if (!process.argv.includes('--version')) {
+      process.stdin.once('data', (request) => {
+        const { id, params } = JSON.parse(request.toString().split('\\r\\n\\r\\n')[1]);
+        const body = JSON.stringify({
+          jsonrpc: '2.0', id,
+          result: { message: 'pong: ' + params.message, protocolVersion: 4, ...${JSON.stringify(resultOverrides)} },
+          ...${JSON.stringify(overrides)},
+        });
+        process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);
+      });
+    }
+  `;
+  return runCopilotPingHandshake(process.execPath, ['-e', script, '--']);
+}
+
+test('accepts the pong-prefixed Copilot SDK echo', async () => {
+  const result = await copilotPingReply();
+  assert.equal(result.message, 'pong: lucidos-release-smoke');
+});
+
+test('rejects invalid Copilot SDK ping replies', async () => {
+  for (const [overrides, resultOverrides] of [
+    [{ jsonrpc: '1.0' }, {}],
+    [{ error: { code: -32603, message: 'Internal error' } }, {}],
+    [{}, { protocolVersion: 3 }],
+    [{}, { message: 'pong: unrelated' }],
+  ]) {
+    await assert.rejects(copilotPingReply(overrides, resultOverrides), /Unexpected Copilot ping response/);
+  }
+});

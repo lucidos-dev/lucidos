@@ -618,5 +618,14 @@ pub async fn ensure_memory_entries_table(pool: &sqlx::PgPool) -> Result<(), sqlx
     ))
     .execute(pool)
     .await?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX IF NOT EXISTS memory_entries_entities_trgm_idx
+        ON memory_entries USING gin (jsonb_array_to_search_text(entities) gin_trgm_ops)
+        "#,
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }

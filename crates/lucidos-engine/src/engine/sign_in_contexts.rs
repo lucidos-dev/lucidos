@@ -30,6 +30,7 @@ impl SignInContext {
 
     pub fn spawn_args<'a>(&'a self, workspace: &'a Path, thread_id: Uuid) -> SpawnArgs<'a> {
         SpawnArgs {
+            restore_generation: None,
             worktree_path: &self.cwd,
             workspace_path: workspace,
             thread_id,

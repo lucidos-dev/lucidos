@@ -17,16 +17,19 @@ const pickerCss: string = readFileSync(
 
 const NOTE = `<p class={w.delete_interrupted ? 'ws-picker-row-note ws-picker-row-note-soft' : 'ws-picker-row-note'}>`;
 
-describe('the fault note is wired to the one state that is a fault', () => {
-  it('reads the shared predicate rather than testing the state word again', () => {
+describe('the picker renders the workspace note', () => {
+  it('reads the note from the shared helper', () => {
     expect(source).toContain('workspaceFaultNote(w)');
     expect(source).toContain(`${NOTE}{fault}</p>`);
   });
 });
 
 describe('the note is announced, exactly once', () => {
-  it('the row folds the fault into its own accessible name', () => {
-    expect(source).toMatch(/const rowLabel = \[\s*w\.health === 'restoring' \? `Restoring \$\{w\.name\}` : fault \? `Retry \$\{w\.name\} · \$\{fault\}`/);
+  it('the accessible name includes the action and the note', () => {
+    const labelParts = source.match(/const rowLabel = \[([^\]]+)\]/)?.[1];
+    expect(labelParts).toContain("w.health === 'restoring' ? `Restoring ${w.name}`");
+    expect(labelParts).toContain("state === 'unhealthy' ? `Retry ${w.name}` : `Open ${w.name}`");
+    expect(labelParts).toContain("w.health === 'restoring' ? w.last_error : fault");
     expect(source).toContain('aria-label={rowLabel}');
   });
 

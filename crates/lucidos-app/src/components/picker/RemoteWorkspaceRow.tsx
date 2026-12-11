@@ -28,9 +28,9 @@ export function RemoteWorkspaceRowBody({ view, workspace: w, onOpen, onContextMe
   const fault = workspaceFaultNote(w);
   const runs = remoteWorkspaceOpenable(view, w);
   const openable = runs || (startsFirst && view.unreachable === null);
-  const label = openable && !runs
-    ? `Start and open ${w.name} on ${view.gateway}${fault ? ` · ${fault}` : ''}`
-    : fault ? `${w.name} on ${view.gateway} · ${fault}` : `Open ${w.name} on ${view.gateway}`;
+  const name = `${w.name} on ${view.gateway}`;
+  const action = openable && !runs ? `Start and open ${name}` : runs || !fault ? `Open ${name}` : name;
+  const label = fault ? `${action} · ${fault}` : action;
   const open = (mode: WorkspaceOpenMode | null) => {
     if (openable && !opening && mode !== null) onOpen(route, mode);
   };

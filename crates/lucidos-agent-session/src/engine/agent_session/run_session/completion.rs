@@ -567,6 +567,21 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
             });
         }
 
+        let owns_session = {
+            let guard = self.agent_sessions.lock().await;
+            own_session_entry(&guard, thread_id, &external_terminal_emitted).is_some()
+        };
+        if owns_session {
+            crate::engine::agent_permission::resolve_pending_permissions_as_session_ended(
+                self.pool(),
+                &self.event_bus,
+                &self.pending_agent_permission,
+                thread_id,
+                None,
+            )
+            .await;
+        }
+
         if let Some(duty) = lane_duty {
             let has_unmerged = crate::engine::git_ops::has_unmerged_paths(&cwd)
                 .await
@@ -1084,6 +1099,328 @@ mod tests {
         session.process_exited = process_exited;
         let token = session.external_terminal_emitted.clone();
         (session, token, rx)
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_closes_its_permission_without_reviving_the_thread() {
+        use crate::engine::agent_permission::SESSION_ENDED_REASON;
+        use crate::engine::thread_events::{CancelCause, EventMeta, ThreadEvent};
+        use crate::test_support::{
+            boot_mock_engine, make_repo_and_worktree, seed_coding_thread, setup_test_db,
+            teardown_test_db,
+        };
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let branch = "claude-code/stopped-permission";
+        let (_repo, root, worktree) = make_repo_and_worktree(branch).await;
+        let thread_id = seed_coding_thread(&engine.event_bus, None).await;
+        let request_id = "prompt-at-stop";
+        engine
+            .event_bus
+            .emit(crate::engine::event_bus::BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::CodingAgentPermissionRequest {
+                    request_id: request_id.into(),
+                    tool_use_id: "tool-at-stop".into(),
+                    tool_name: "Bash".into(),
+                    input: serde_json::json!({"command": "git status"}),
+                    summary: "git status".into(),
+                    auto_resolved: false,
+                    grant_offer: None,
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+        let waiting: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(waiting, "waiting_for_user_answer");
+
+        crate::engine::thread_events::emit_response_canceled(
+            &engine.event_bus,
+            &pool,
+            thread_id,
+            CancelCause::UserStop,
+            String::new(),
+            vec![],
+            None,
+            None,
+            EventMeta::NONE,
+            "[Test] Stop",
+        )
+        .await;
+        let (session, terminal, mut inputs) = session_with(false);
+        let continuation = session.external_continuation_requested.clone();
+        engine
+            .agent_sessions
+            .lock()
+            .await
+            .insert(thread_id, session);
+        engine
+            .finalize_direct_agent(
+                thread_id,
+                Uuid::new_v4(),
+                &EventMeta::NONE,
+                None,
+                None,
+                &mut false,
+                worktree.clone(),
+                root,
+                branch.into(),
+                Some(worktree),
+                vec![],
+                &mut inputs,
+                String::new(),
+                Some(TerminalKind::Canceled(CancelCause::UserStop)),
+                None,
+                terminal,
+                continuation,
+                &tokio_util::sync::CancellationToken::new(),
+                true,
+                false,
+                AgentExitFacts::default(),
+                true,
+                false,
+                false,
+                false,
+                crate::runtime::CodingAgent::ClaudeCode,
+            )
+            .await
+            .unwrap();
+
+        let events: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT event_type, payload->>'reason' FROM events WHERE thread_id = $1 \
+             AND (event_type = 'ResponseCanceled' \
+                  OR (event_type = 'CodingAgentPermissionResolved' AND payload->>'request_id' = $2)) \
+             ORDER BY sequence",
+        )
+        .bind(thread_id)
+        .bind(request_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|(kind, _)| kind.as_str())
+                .collect::<Vec<_>>(),
+            ["ResponseCanceled", "CodingAgentPermissionResolved"],
+        );
+        assert_eq!(events[1].1.as_deref(), Some(SESSION_ENDED_REASON));
+        let settled: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(settled, "idle");
+
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_skips_permission_sweep_when_replacement_owns_session() {
+        use crate::engine::thread_events::{CancelCause, EventMeta, ThreadEvent};
+        use crate::test_support::{
+            boot_mock_engine, make_repo_and_worktree, seed_coding_thread, setup_test_db,
+            teardown_test_db,
+        };
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let branch = "claude-code/replaced-session-permission";
+        let (_repo, root, worktree) = make_repo_and_worktree(branch).await;
+        let thread_id = seed_coding_thread(&engine.event_bus, None).await;
+        let request_id = "replacement-prompt";
+        engine
+            .event_bus
+            .emit(crate::engine::event_bus::BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::CodingAgentPermissionRequest {
+                    request_id: request_id.into(),
+                    tool_use_id: "replacement-tool".into(),
+                    tool_name: "Bash".into(),
+                    input: serde_json::json!({"command": "git status"}),
+                    summary: "git status".into(),
+                    auto_resolved: false,
+                    grant_offer: None,
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        let (old_session, old_terminal, mut old_inputs) = session_with(false);
+        let old_continuation = old_session.external_continuation_requested.clone();
+        drop(old_session);
+        let (replacement, _replacement_token, _replacement_inputs) = session_with(false);
+        engine
+            .agent_sessions
+            .lock()
+            .await
+            .insert(thread_id, replacement);
+
+        engine
+            .finalize_direct_agent(
+                thread_id,
+                Uuid::new_v4(),
+                &EventMeta::NONE,
+                None,
+                None,
+                &mut false,
+                worktree.clone(),
+                root,
+                branch.into(),
+                Some(worktree),
+                vec![],
+                &mut old_inputs,
+                String::new(),
+                Some(TerminalKind::Canceled(CancelCause::UserStop)),
+                None,
+                old_terminal,
+                old_continuation,
+                &tokio_util::sync::CancellationToken::new(),
+                true,
+                false,
+                AgentExitFacts::default(),
+                true,
+                false,
+                false,
+                false,
+                crate::runtime::CodingAgent::ClaudeCode,
+            )
+            .await
+            .unwrap();
+
+        let resolved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE thread_id = $1 \
+             AND event_type = 'CodingAgentPermissionResolved' \
+             AND payload->>'request_id' = $2",
+        )
+        .bind(thread_id)
+        .bind(request_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resolved, 0);
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "waiting_for_user_answer");
+
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_discard_without_open_change_closes_permission_and_stays_idle() {
+        use crate::engine::agent_permission::SESSION_ENDED_REASON;
+        use crate::engine::thread_events::{EventMeta, ThreadEvent};
+        use crate::test_support::{
+            boot_mock_engine, make_repo_and_worktree, seed_coding_thread, setup_test_db,
+            teardown_test_db,
+        };
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let branch = "claude-code/discard-parked-no-change";
+        let (_repo, root, worktree) = make_repo_and_worktree(branch).await;
+        let thread_id = seed_coding_thread(&engine.event_bus, None).await;
+        let request_id = "discard-prompt";
+        engine
+            .event_bus
+            .emit(crate::engine::event_bus::BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::CodingAgentPermissionRequest {
+                    request_id: request_id.into(),
+                    tool_use_id: "discard-tool".into(),
+                    tool_name: "Bash".into(),
+                    input: serde_json::json!({"command": "git status"}),
+                    summary: "git status".into(),
+                    auto_resolved: false,
+                    grant_offer: None,
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        let (mut session, terminal, mut inputs) = session_with(false);
+        session.pending_stop = Some(StopReason::Discard);
+        let continuation = session.external_continuation_requested.clone();
+        engine
+            .agent_sessions
+            .lock()
+            .await
+            .insert(thread_id, session);
+
+        engine
+            .finalize_direct_agent(
+                thread_id,
+                Uuid::new_v4(),
+                &EventMeta::NONE,
+                None,
+                None,
+                &mut false,
+                worktree.clone(),
+                root,
+                branch.into(),
+                Some(worktree),
+                vec![],
+                &mut inputs,
+                String::new(),
+                None,
+                None,
+                terminal,
+                continuation,
+                &tokio_util::sync::CancellationToken::new(),
+                true,
+                false,
+                AgentExitFacts::default(),
+                true,
+                false,
+                false,
+                false,
+                crate::runtime::CodingAgent::ClaudeCode,
+            )
+            .await
+            .unwrap();
+
+        let reason: Option<String> = sqlx::query_scalar(
+            "SELECT payload->>'reason' FROM events WHERE thread_id = $1 \
+             AND event_type = 'CodingAgentPermissionResolved' \
+             AND payload->>'request_id' = $2",
+        )
+        .bind(thread_id)
+        .bind(request_id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        .flatten();
+        assert_eq!(reason.as_deref(), Some(SESSION_ENDED_REASON));
+
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "idle");
+
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
     }
 
     #[test]

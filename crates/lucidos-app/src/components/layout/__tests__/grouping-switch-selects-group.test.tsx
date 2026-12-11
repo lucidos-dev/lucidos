@@ -53,10 +53,10 @@ describe('switching to Ongoing', () => {
 
   it('leaves the selected group alone on the way back to Folders', () => {
     setDrawerGrouping('ongoing');
-    setSelectedOngoingGroup('drafts');
+    setSelectedOngoingGroup('kept');
     threadMap.value = new Map([thread('r', { status: 'running' })]);
     press();
     expect(drawerGrouping.value).toBe('folders');
-    expect(selectedOngoingGroup.value).toBe('drafts');
+    expect(selectedOngoingGroup.value).toBe('kept');
   });
 });

@@ -1,12 +1,62 @@
-import { approvalOobPrompt } from '../../store/approvalKey';
+import { approvalPrompt } from '../../store/approvalKey';
 import { useHidePanelWebviewWhile } from '../../hooks/useHidePanelWebviewWhile';
 import { Overlay } from './Overlay';
 import { SurfaceHead } from './Surface';
 
 export function ApprovalOobModal() {
-  const prompt = approvalOobPrompt.value;
+  const prompt = approvalPrompt.value;
   useHidePanelWebviewWhile(Boolean(prompt));
   if (!prompt) return null;
+
+  if (prompt.kind === 'webauthn') {
+    const primaryLabel = prompt.mode === 'assert' ? 'Verify with passkey' : 'Set up passkey';
+    return (
+      <Overlay
+        open
+        onClose={prompt.cancel}
+        overlayClass="protected-surface"
+        panelClass="surface surface-raised confirm-dialog protected-surface"
+        panelRole="dialog"
+        ariaModal
+      >
+        <SurfaceHead title="Confirm approval session" />
+        <div class="surface-body dialog-body" tabIndex={-1}>
+          <p>Confirm this browser session once to approve permission requests.</p>
+          {prompt.errorMessage && (
+            <p data-role="approval-webauthn-error">{prompt.errorMessage}</p>
+          )}
+        </div>
+        <div class="surface-foot">
+          <button
+            type="button"
+            class="action-btn action-btn-secondary"
+            data-role="approval-webauthn-cancel"
+            onClick={prompt.cancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="action-btn action-btn-secondary"
+            data-role="approval-webauthn-oob"
+            disabled={prompt.busy}
+            onClick={prompt.useOobCode}
+          >
+            Use confirmation code
+          </button>
+          <button
+            type="button"
+            class="action-btn"
+            data-role="approval-webauthn-continue"
+            disabled={prompt.busy}
+            onClick={prompt.retryWebAuthn}
+          >
+            {prompt.busy ? 'Waiting…' : primaryLabel}
+          </button>
+        </div>
+      </Overlay>
+    );
+  }
 
   return (
     <Overlay
@@ -33,6 +83,7 @@ export function ApprovalOobModal() {
       </div>
       <div class="surface-foot">
         <button
+          type="button"
           class="action-btn action-btn-secondary"
           data-role="approval-oob-cancel"
           onClick={prompt.cancel}

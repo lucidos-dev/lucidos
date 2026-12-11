@@ -94,6 +94,7 @@ export function focusSpawnedThread(threadId: string, options?: FocusThreadOption
 export type FocusBootstrapOutcome =
   | { kind: 'focused' }
   | { kind: 'awaiting' }
+  | { kind: 'superseded' }
   | { kind: 'not-found' }
   | { kind: 'failed'; error: unknown };
 
@@ -143,6 +144,10 @@ export async function focusThreadOrBootstrapResult(
       return { kind: 'not-found' };
     }
     if (awaitedThreadId.value === threadId) awaitedThreadId.value = null;
+    if (focusedThreadId.value !== threadId) {
+      discardPrefetchedThreadEvents(threadId);
+      return { kind: 'superseded' };
+    }
     focusThread(threadId, options);
     return { kind: 'focused' };
   } finally {

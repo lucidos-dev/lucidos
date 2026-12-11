@@ -1,6 +1,6 @@
 use super::*;
 use crate::cleanup::RegisteredResources;
-use crate::trash::{folder_identity, rename_exclusive, require_same_mount};
+use crate::trash::{folder_identity, rename_exclusive, require_same_mount, same_folder_identity};
 use crate::workspace_storage::{self as storage, Provisioning};
 use lucidos_home::workspace_relocation::{WorkspaceRelocation, RECORD_LIMIT};
 use serde::{Deserialize, Serialize};
@@ -490,7 +490,9 @@ impl GatewayState {
                 return Err("published workspace is still at its old path".into());
             }
             if let Err(error) = rename_exclusive(&intent.source, &intent.target) {
-                if observed_identity(&intent.source)? == Some(intent.identity) {
+                if observed_identity(&intent.source)?
+                    .is_some_and(|id| same_folder_identity(id, intent.identity))
+                {
                     clear_intent(self.app_data(), &ws.id)?;
                 }
                 return Err(error);
@@ -577,14 +579,20 @@ pub(crate) fn record_move(
 
 impl MoveIntent {
     fn location(&self) -> Result<&Path, BoxError> {
-        match (
+        let root = self
+            .target
+            .parent()
+            .ok_or("relocation target has no parent")?;
+        let present = match (
             observed_identity(&self.source)?,
             observed_identity(&self.target)?,
         ) {
-            (Some(identity), None) if identity == self.identity => Ok(&self.source),
-            (None, Some(identity)) if identity == self.identity => Ok(&self.target),
-            _ => Err("cannot determine which path holds the relocating workspace".into()),
-        }
+            (Some(identity), None) if same_folder_identity(identity, self.identity) => &self.source,
+            (None, Some(identity)) if same_folder_identity(identity, self.identity) => &self.target,
+            _ => return Err("cannot determine which path holds the relocating workspace".into()),
+        };
+        require_same_mount(present, root)?;
+        Ok(present)
     }
 
     fn rollback(&self, app_data: &Path, id: &str) -> Result<(), BoxError> {

@@ -250,6 +250,11 @@ fn turn_command_wires_lucidos_mcp_server() {
 #[test]
 fn mcp_child_gets_the_origin_token_by_name_only() {
     let mut config = test_config(Path::new("/tmp/wt"));
+    use lucidos_core::lucidos_gateway_constants::{ENV_RESTORE_GENERATION, NO_RESTORE_GENERATION};
+
+    config
+        .env
+        .push((ENV_RESTORE_GENERATION.into(), NO_RESTORE_GENERATION.into()));
     let secret = "origin-token-secret-value";
     config.env.push((
         std::ffi::OsString::from(crate::core::subprocess_origin::ENV_AGENT_ORIGIN_TOKEN),
@@ -260,6 +265,7 @@ fn mcp_child_gets_the_origin_token_by_name_only() {
         json["env_vars"],
         serde_json::json!([crate::core::subprocess_origin::ENV_AGENT_ORIGIN_TOKEN])
     );
+    assert_eq!(json["env"][ENV_RESTORE_GENERATION], NO_RESTORE_GENERATION);
     assert!(!json.to_string().contains(secret), "{json}");
     let cmd =
         build_codex_turn_command(&config, None, None, None, &[]).expect("unsandboxed command");
@@ -678,6 +684,7 @@ fn write_image_files_decodes_and_names_by_mime() {
 fn spawn_args(workspace: &Path) -> SpawnArgs<'_> {
     use crate::runtime::agent_run_marker::AgentRun;
     SpawnArgs {
+        restore_generation: None,
         worktree_path: workspace,
         coding_agent_kind: Default::default(),
         workspace_path: workspace,

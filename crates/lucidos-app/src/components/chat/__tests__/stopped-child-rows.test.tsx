@@ -6,7 +6,7 @@ vi.mock('../../../store/actions/threads', () => ({
 }));
 
 import { ChildMovedOutRow, ChildStoppedRow } from '../ChildCompletionRow';
-import { STOPPED_CHILD_CONTINUE, STOPPED_CHILD_SETTLE, StoppedChildNotice } from '../StoppedChildNotice';
+import { STOPPED_CHILD_ANSWER_CARD, STOPPED_CHILD_CONTINUE, STOPPED_CHILD_SETTLE, StoppedChildNotice } from '../StoppedChildNotice';
 import { focusThreadOrBootstrap } from '../../../store/actions/threads';
 import { threadMap } from '../../../store/store';
 import { makeThread } from '../../../store/__tests__/thread-flows-helpers';
@@ -141,6 +141,14 @@ describe('StoppedChildNotice', () => {
     const link = findByClass(tree, 'accent-link')!;
     (link.props as unknown as { onClick: () => void }).onClick();
     expect(focusThreadOrBootstrap).toHaveBeenCalledWith('parent-uuid');
+  });
+
+  it('directs the user to the open card instead of a new message', () => {
+    const tree = StoppedChildNotice({ meta: meta({ status: 'waiting_for_user_answer' }) });
+    const text = vnodeText(tree);
+    expect(text).toContain(STOPPED_CHILD_ANSWER_CARD);
+    expect(text).not.toContain(STOPPED_CHILD_CONTINUE);
+    expect(text).toContain(STOPPED_CHILD_SETTLE);
   });
 
   it.each([

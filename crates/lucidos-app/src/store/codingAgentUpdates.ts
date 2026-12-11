@@ -30,18 +30,35 @@ const installProgress = gapClearedProgress<Partial<Record<CodingAgent, AgentInst
 const installingHere = signal<Partial<Record<CodingAgent, { updating: boolean }>>>({});
 const recentlyInstalled = signal<Partial<Record<CodingAgent, string>>>({});
 let request = 0;
+let settledWaiters: Array<() => void> = [];
 
-export async function refreshCodingAgentUpdates(): Promise<void> {
+function resolveRefreshWaiters(): void {
+  const waiters = settledWaiters;
+  settledWaiters = [];
+  for (const resolve of waiters) resolve();
+}
+
+export function refreshCodingAgentUpdates(): Promise<void> {
   const id = ++request;
   if (codingAgentUpdates.peek().status === 'not-loaded') {
     codingAgentUpdates.value = { status: 'loading' };
   }
-  try {
-    const data = await getCodingAgentUpdates();
-    if (id === request) codingAgentUpdates.value = { status: 'loaded', data };
-  } catch (error) {
-    if (id === request) codingAgentUpdates.value = toFailed(error);
-  }
+  const done = new Promise<void>((resolve) => { settledWaiters.push(resolve); });
+  void (async () => {
+    try {
+      const data = await getCodingAgentUpdates();
+      if (id === request) {
+        codingAgentUpdates.value = { status: 'loaded', data };
+        resolveRefreshWaiters();
+      }
+    } catch (error) {
+      if (id === request) {
+        codingAgentUpdates.value = toFailed(error);
+        resolveRefreshWaiters();
+      }
+    }
+  })();
+  return done;
 }
 
 export function updateAgentProgress(agent: CodingAgent, progress: AgentInstallProgress | null): void {
@@ -172,6 +189,7 @@ function patchAgentStatus(agent: CodingAgent, patch: Partial<CodingAgentUpdateSt
   if (!changed) return;
   request++;
   codingAgentUpdates.value = { status: 'loaded', data };
+  if (settledWaiters.length > 0) void refreshCodingAgentUpdates();
 }
 
 export function requestAgentInstall(agent: CodingAgent, version?: string, updating = false): Promise<void> {

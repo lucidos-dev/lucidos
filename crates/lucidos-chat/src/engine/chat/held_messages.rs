@@ -207,7 +207,7 @@ pub(crate) async fn message_is_held(
     }
 }
 
-async fn has_unreleased_held_messages(
+pub(crate) async fn has_unreleased_held_messages(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
@@ -302,19 +302,91 @@ pub(crate) async fn claim_next_held_message(
     }
 }
 
+fn delivery_locks() -> &'static std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(Default::default)
+}
+
 /// INVARIANT: One lock per thread, so two releases never interleave their deliveries.
 /// In memory by design: it guards a delivery in progress, and a restart ends
 /// that delivery anyway.
 fn delivery_lock(thread_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
-        OnceLock::new();
-    LOCKS
-        .get_or_init(Default::default)
+    delivery_locks()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entry(thread_id)
         .or_default()
         .clone()
+}
+
+pub(crate) fn has_delivery_in_flight(thread_id: Uuid) -> bool {
+    let lock = delivery_locks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&thread_id)
+        .cloned();
+    lock.is_some_and(|l| l.try_lock().is_err())
+}
+
+fn held_dispatch_admissions(
+) -> &'static std::sync::Mutex<HashMap<Uuid, tokio::sync::oneshot::Sender<()>>> {
+    static ADMISSIONS: OnceLock<std::sync::Mutex<HashMap<Uuid, tokio::sync::oneshot::Sender<()>>>> =
+        OnceLock::new();
+    ADMISSIONS.get_or_init(Default::default)
+}
+
+struct HeldDispatchAdmissionGuard {
+    message_id: Uuid,
+}
+
+impl Drop for HeldDispatchAdmissionGuard {
+    fn drop(&mut self) {
+        held_dispatch_admissions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.message_id);
+    }
+}
+
+fn register_held_dispatch_admission(
+    message_id: Uuid,
+) -> (
+    HeldDispatchAdmissionGuard,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    held_dispatch_admissions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(message_id, tx);
+    (HeldDispatchAdmissionGuard { message_id }, rx)
+}
+
+pub(crate) fn notify_held_dispatch_admitted(message_id: Uuid) {
+    if let Some(tx) = held_dispatch_admissions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&message_id)
+    {
+        let _ = tx.send(());
+    }
+}
+
+async fn await_dispatch_or_admission(
+    admitted_rx: tokio::sync::oneshot::Receiver<()>,
+    mut handle: tokio::task::JoinHandle<()>,
+) {
+    let admitted = async {
+        if admitted_rx.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut handle => {}
+        _ = admitted => {}
+        _ = tokio::time::sleep(AGENT_START_GRACE) => {}
+    }
 }
 
 pub(crate) fn held_message_event(
@@ -379,17 +451,18 @@ pub(crate) impl LucidosEngine {
     /// already recorded, which is what keeps the router from holding it a
     /// second time.
     ///
-    /// With a live agent the router queues it at once. Without one, the router
-    /// would start a session and run its whole turn first. So that turn runs in
-    /// the background, and this returns once the session is up. The next
-    /// message then queues behind it rather than waiting a turn out.
+    /// Dispatch always runs in a spawned task so a session exit race cannot
+    /// hold the delivery lock across an entire replacement turn. When the prior
+    /// session stays live, the fast path returns promptly. When dispatch admits
+    /// its own turn, its per-message admission signal releases the lock only
+    /// after this message has claimed the thread and released `turn_start_gate`.
     async fn deliver_held_message(self: &Arc<Self>, thread_id: Uuid, released: ReleasedMessage) {
         let ReleasedMessage {
             held: message,
             message_id,
         } = released;
         let held_id = message.id;
-        let agent_is_live = self.agent_is_live(thread_id).await;
+        let (_admission_guard, admitted_rx) = register_held_dispatch_admission(message_id);
         let engine = self.clone();
         let dispatch = async move {
             let delivered = engine
@@ -432,24 +505,9 @@ pub(crate) impl LucidosEngine {
                 );
             }
         };
-        if agent_is_live {
-            dispatch.await;
-            return;
-        }
         let dispatch: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(dispatch);
-        tokio::spawn(dispatch);
-        let started = Instant::now();
-        while !self.agent_is_live(thread_id).await && started.elapsed() < AGENT_START_GRACE {
-            tokio::time::sleep(AGENT_POLL).await;
-        }
-    }
-
-    async fn agent_is_live(&self, thread_id: Uuid) -> bool {
-        self.agent_sessions
-            .lock()
-            .await
-            .get(&thread_id)
-            .is_some_and(|s| s.is_live())
+        let handle = tokio::spawn(dispatch);
+        await_dispatch_or_admission(admitted_rx, handle).await;
     }
 
     fn spawn_held_message_release(self: &Arc<Self>, thread_id: Uuid) {

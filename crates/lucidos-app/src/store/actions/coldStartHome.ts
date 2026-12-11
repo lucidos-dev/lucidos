@@ -27,12 +27,19 @@ export function coldStartFocus(opts: {
 
 export function openHomeOnColdStart(storedFocus: boolean): () => void {
   let decided = false;
+  const focusAtStart = focusedThreadId.peek();
   const stop = effect(() => {
-    if (decided || !threadsLoaded.value) return;
+    const focused = focusedThreadId.value;
+    if (decided) return;
+    if (focused !== focusAtStart) {
+      decided = true;
+      return;
+    }
+    if (!threadsLoaded.value) return;
     decided = true;
     const target = coldStartFocus({
       storedFocus,
-      focusedNow: focusedThreadId.peek(),
+      focusedNow: focused,
       homeId: homeThreadId.peek(),
     });
     if (target) focusThread(target, { revealPane: false });

@@ -78,6 +78,22 @@ describe('openHomeOnColdStart', () => {
     expect(focusThread).toHaveBeenCalledTimes(1);
   });
 
+  it('does not pull the user back to Home after they left it before the list landed', () => {
+    stop = openHomeOnColdStart(false);
+    focusedThreadId.value = 'home';
+    focusedThreadId.value = null;
+    threadsLoaded.value = true;
+    expect(focusThread).not.toHaveBeenCalled();
+  });
+
+  it('does not pull the user back to Home after they left a deep-linked thread before the list landed', () => {
+    stop = openHomeOnColdStart(false);
+    focusedThreadId.value = 'deep-linked';
+    focusedThreadId.value = null;
+    threadsLoaded.value = true;
+    expect(focusThread).not.toHaveBeenCalled();
+  });
+
   it('leaves a stored focus alone', () => {
     stop = openHomeOnColdStart(true);
     threadsLoaded.value = true;

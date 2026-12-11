@@ -63,6 +63,243 @@ async fn count_releases(pool: &sqlx::PgPool, thread_id: Uuid) -> i64 {
     .expect("count releases")
 }
 
+#[test]
+fn a_human_followup_delivers_held_input_first_to_a_live_agent() {
+    crate::test_support::run_on_engine_runtime(
+        "engine::chat::held_messages::tests::a_human_followup_delivers_held_input_first_to_a_live_agent",
+        || async {
+            let (pool, db) = setup_test_db().await;
+            let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+            let thread_id = Uuid::new_v4();
+            seed_cc_thread(&engine.event_bus, thread_id).await;
+            hold(&engine.event_bus, thread_id, "held input").await;
+            let (session, mut inputs) = crate::engine::types::AgentSession::for_test();
+            engine.agent_sessions.lock().await.insert(thread_id, session);
+
+            let routed = tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.process_message_with_steps(
+                    "human follow-up",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    Some(thread_id),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ActorMode::Human,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    crate::engine::FollowUpUrgency::Normal,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+            let releases = count_releases(&pool, thread_id).await;
+            pool.close().await;
+            teardown_test_db(&db).await;
+
+            routed.expect("the human follow-up must not deadlock").unwrap();
+            assert_eq!(releases, 1);
+            assert_eq!(inputs.try_recv().unwrap().text, "held input");
+            assert_eq!(inputs.try_recv().unwrap().text, "human follow-up");
+            assert!(inputs.try_recv().is_err());
+        },
+    );
+}
+
+#[test]
+fn a_human_followup_waits_for_an_already_claimed_held_delivery() {
+    crate::test_support::run_on_engine_runtime(
+        "engine::chat::held_messages::tests::a_human_followup_waits_for_an_already_claimed_held_delivery",
+        || async {
+            let (pool, db) = setup_test_db().await;
+            let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+            let thread_id = Uuid::new_v4();
+            seed_cc_thread(&engine.event_bus, thread_id).await;
+            hold(&engine.event_bus, thread_id, "held input").await;
+            let (session, mut inputs) = crate::engine::types::AgentSession::for_test();
+            engine.agent_sessions.lock().await.insert(thread_id, session);
+
+            let lock = delivery_lock(thread_id);
+            let delivering = lock.lock().await;
+            let released = claim_next_held_message(
+                &engine.event_bus,
+                &pool,
+                &engine.workspace_path,
+                thread_id,
+            )
+            .await
+            .expect("claim held input");
+            assert!(
+                !has_unreleased_held_messages(&pool, thread_id)
+                    .await
+                    .unwrap(),
+                "the held row is already claimed before the follow-up checks the backlog"
+            );
+
+            let engine_for_human = engine.clone();
+            let human_task = tokio::spawn(async move {
+                engine_for_human
+                    .process_message_with_steps(
+                        "human follow-up",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(true),
+                        None,
+                        Some(thread_id),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        ActorMode::Human,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        crate::engine::FollowUpUrgency::Normal,
+                        None,
+                        None,
+                    )
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                inputs.try_recv().is_err(),
+                "human follow-up must not overtake an in-flight held delivery"
+            );
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.deliver_held_message(thread_id, released),
+            )
+            .await
+            .expect("held delivery must not block on the human follow-up");
+            drop(delivering);
+
+            let routed = tokio::time::timeout(Duration::from_secs(5), human_task)
+                .await
+                .expect("human follow-up must finish once delivery unlocks")
+                .expect("human task must not panic");
+            pool.close().await;
+            teardown_test_db(&db).await;
+
+            routed.unwrap();
+            assert_eq!(inputs.try_recv().unwrap().text, "held input");
+            assert_eq!(inputs.try_recv().unwrap().text, "human follow-up");
+            assert!(inputs.try_recv().is_err());
+        },
+    );
+}
+
+#[test]
+fn a_finished_dispatch_does_not_wait_for_an_agent_to_start() {
+    crate::test_support::run_on_engine_runtime(
+        "engine::chat::held_messages::tests::a_finished_dispatch_does_not_wait_for_an_agent_to_start",
+        || async {
+            let (pool, db) = setup_test_db().await;
+            let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+            let thread_id = Uuid::new_v4();
+            seed_cc_thread(&engine.event_bus, thread_id).await;
+            hold(&engine.event_bus, thread_id, "held input").await;
+            let released = claim_next_held_message(
+                &engine.event_bus,
+                &pool,
+                &engine.workspace_path,
+                thread_id,
+            )
+            .await
+            .expect("claim the held input");
+            engine.pool().close().await;
+
+            let delivered = tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.deliver_held_message(thread_id, released),
+            )
+            .await;
+            assert!(
+                engine
+                    .agent_sessions
+                    .lock()
+                    .await
+                    .get(&thread_id)
+                    .is_none_or(|s| !s.is_live())
+            );
+            pool.close().await;
+            teardown_test_db(&db).await;
+            delivered.expect("a finished dispatch must not wait out the agent start grace period");
+        },
+    );
+}
+
+#[test]
+fn only_the_held_dispatches_own_admission_releases_the_delivery_wait() {
+    crate::test_support::run_on_engine_runtime(
+        "engine::chat::held_messages::tests::only_the_held_dispatches_own_admission_releases_the_delivery_wait",
+        || async {
+            let (pool, db) = setup_test_db().await;
+            let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+            let thread_id = Uuid::new_v4();
+            let message_id = Uuid::new_v4();
+            let (_guard, admitted_rx) = register_held_dispatch_admission(message_id);
+
+            let (unrelated_replacement, _replacement_rx) =
+                crate::engine::types::AgentSession::for_test();
+            engine
+                .agent_sessions
+                .lock()
+                .await
+                .insert(thread_id, unrelated_replacement);
+
+            let dispatch = tokio::spawn(async move {
+                std::future::pending::<()>().await;
+            });
+            let mut wait = Box::pin(await_dispatch_or_admission(admitted_rx, dispatch));
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut wait)
+                    .await
+                    .is_err(),
+                "an unrelated replacement session must not release the held-delivery wait before this dispatch routes",
+            );
+
+            notify_held_dispatch_admitted(message_id);
+            tokio::time::timeout(Duration::from_secs(3), &mut wait)
+                .await
+                .expect(
+                    "this held dispatch's own admission signal must release the delivery wait while its turn runs",
+                );
+
+            pool.close().await;
+            teardown_test_db(&db).await;
+        },
+    );
+}
+
 #[tokio::test]
 async fn an_agent_message_is_held_behind_an_active_question() {
     let (pool, db_name) = setup_test_db().await;

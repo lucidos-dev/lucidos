@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
-use crate::http::{permission_prompt_client, ConnectRetry};
+use crate::http::{permission_prompt_client, ConnectRetry, EngineClient};
 use crate::workspace::{resolve_from_env, BoxError};
+use lucidos_gateway_constants::RESTORE_GENERATION_CHANGED;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct HookPayload {
@@ -53,11 +54,32 @@ fn output_for(asked: Result<AskUserQuestionResponseBody, BoxError>) -> String {
             ..
         }) => build_refusal_output(&reason),
         Ok(resp) => build_hook_output(&resp.questions, &resp.answers, resp.quiet),
-        Err(e) => build_refusal_output(&card_not_shown_reason("AskUserQuestion", &e.to_string())),
+        Err(e) => build_refusal_output(&card_not_shown_reason("AskUserQuestion", e.as_ref())),
     }
 }
 
-pub(crate) fn card_not_shown_reason(tool: &str, cause: &str) -> String {
+#[derive(Debug)]
+struct WorkspaceRestored;
+
+impl std::fmt::Display for WorkspaceRestored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(RESTORE_GENERATION_CHANGED)
+    }
+}
+
+impl std::error::Error for WorkspaceRestored {}
+
+pub(crate) fn card_not_shown_reason(
+    tool: &str,
+    cause: &(dyn std::error::Error + 'static),
+) -> String {
+    if cause.is::<WorkspaceRestored>() {
+        return format!(
+            "The workspace was restored ({cause}), so this question card did not open. \
+             End this turn and ask the user to start a fresh turn. \
+             Review any retained work before submitting the question again in that turn."
+        );
+    }
     format!(
         "The question tool failed, and no answer came back ({cause}). \
          Do not ask in prose instead: a question in your reply never reaches the user as a card. \
@@ -67,10 +89,10 @@ pub(crate) fn card_not_shown_reason(tool: &str, cause: &str) -> String {
 }
 
 pub(crate) fn post_question<R: serde::de::DeserializeOwned>(
-    client: &reqwest::blocking::Client,
+    client: &EngineClient,
     endpoint: &str,
     body: &impl Serialize,
-) -> Result<R, String> {
+) -> Result<R, BoxError> {
     let resp = client
         .post(endpoint)
         .json(body)
@@ -81,10 +103,16 @@ pub(crate) fn post_question<R: serde::de::DeserializeOwned>(
         let text = resp
             .text()
             .unwrap_or_else(|e| format!("body unreadable: {e}"));
-        return Err(format!("engine answered {status}: {}", text.trim()));
+        if status == reqwest::StatusCode::CONFLICT
+            && serde_json::from_str::<serde_json::Value>(&text)
+                .is_ok_and(|body| body["reason"].as_str() == Some(RESTORE_GENERATION_CHANGED))
+        {
+            return Err(WorkspaceRestored.into());
+        }
+        return Err(format!("engine answered {status}: {}", text.trim()).into());
     }
     resp.json()
-        .map_err(|e| format!("engine answer unreadable: {e}"))
+        .map_err(|e| format!("engine answer unreadable: {e}").into())
 }
 
 fn ask() -> Result<AskUserQuestionResponseBody, BoxError> {
@@ -104,11 +132,7 @@ fn ask() -> Result<AskUserQuestionResponseBody, BoxError> {
     };
 
     let endpoint = format!("{}/api/v1/internal/ask-user-question", workspace.base_url());
-    Ok(post_question(
-        &permission_prompt_client()?,
-        &endpoint,
-        &body,
-    )?)
+    post_question(&permission_prompt_client()?, &endpoint, &body)
 }
 
 fn build_refusal_output(reason: &str) -> String {
@@ -256,11 +280,12 @@ mod tests {
             );
         });
         let err = post_question::<serde_json::Value>(
-            &reqwest::blocking::Client::new(),
+            &EngineClient::without_generation(reqwest::blocking::Client::new()),
             &format!("http://127.0.0.1:{port}/x"),
             &serde_json::json!({}),
         )
-        .expect_err("a 500 is an error");
+        .expect_err("a 500 is an error")
+        .to_string();
         assert!(err.contains("500"), "{err}");
         assert!(err.contains("fill in the question text"), "{err}");
     }

@@ -430,8 +430,240 @@ mod a_stale_recovery_keeps_withheld_work_visible {
             .expect("before it is proposed or withheld");
         assert!(work < settle);
         assert!(
-            body.contains("has_changes: branch_has_work,"),
+            body.contains("self.emit_stale_idle(thread_id, branch_has_work, is_external, None)"),
             "the idle reports the branch's work"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_session_without_a_branch_closes_its_permission() {
+        use crate::engine::agent_permission::SESSION_ENDED_REASON;
+        use crate::engine::agent_recovery::recovery::AgentRecoveryExt;
+        use crate::test_support::boot_mock_engine;
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let thread_id = Uuid::new_v4();
+        assert!(engine
+            .end_stale_waiting_session(thread_id, false, None)
+            .await
+            .is_err());
+        start_cc_session(&engine.event_bus, thread_id, "", None).await;
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::CodingAgentPermissionRequest {
+                    request_id: "stale-request".into(),
+                    tool_use_id: "stale-tool".into(),
+                    tool_name: "Bash".into(),
+                    input: serde_json::json!({"command": "git status"}),
+                    summary: "git status".into(),
+                    auto_resolved: false,
+                    grant_offer: None,
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        engine
+            .end_stale_waiting_session(thread_id, false, None)
+            .await
+            .unwrap();
+
+        let events: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT event_type, payload->>'reason' FROM events WHERE thread_id = $1 \
+             AND event_type IN ('CodingAgentIdled', 'CodingAgentPermissionResolved', 'SessionEnded') \
+             ORDER BY sequence",
+        )
+        .bind(thread_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            [
+                ("CodingAgentIdled".into(), None),
+                (
+                    "CodingAgentPermissionResolved".into(),
+                    Some(SESSION_ENDED_REASON.into())
+                ),
+            ],
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "idle");
+
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn stale_recovery_keeps_permission_card_when_live_session_claimed_thread() {
+        use crate::engine::agent_recovery::recovery::AgentRecoveryExt;
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&engine.event_bus, thread_id, "", None).await;
+        let _claimed = {
+            let mut guard = engine.agent_sessions.lock().await;
+            crate::engine::session_claim::claim_thread_for(
+                &mut guard,
+                thread_id,
+                crate::runtime::CodingAgent::ClaudeCode,
+                crate::engine::session_claim::ClaimFor::Run,
+            )
+            .unwrap()
+        };
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::CodingAgentPermissionRequest {
+                    request_id: "live-session-request".into(),
+                    tool_use_id: "live-session-tool".into(),
+                    tool_name: "Bash".into(),
+                    input: serde_json::json!({"command": "git status"}),
+                    summary: "git status".into(),
+                    auto_resolved: false,
+                    grant_offer: None,
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        engine
+            .end_stale_waiting_session(thread_id, false, None)
+            .await
+            .unwrap();
+
+        let resolved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE thread_id = $1 \
+             AND event_type = 'CodingAgentPermissionResolved' \
+             AND payload->>'request_id' = 'live-session-request'",
+        )
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resolved, 0);
+
+        let idled: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE thread_id = $1 \
+             AND event_type = 'CodingAgentIdled'",
+        )
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(idled, 0);
+
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "waiting_for_user_answer");
+
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn stale_recovery_settles_permission_card_when_replacement_channel_is_closed() {
+        use crate::engine::agent_permission::SESSION_ENDED_REASON;
+        use crate::engine::agent_recovery::recovery::AgentRecoveryExt;
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&engine.event_bus, thread_id, "", None).await;
+        let (phantom, rx) = crate::engine::types::AgentSession::for_test();
+        drop(rx);
+        assert!(!phantom.process_exited);
+        assert!(!phantom.is_live());
+        engine
+            .agent_sessions
+            .lock()
+            .await
+            .insert(thread_id, phantom);
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::CodingAgentPermissionRequest {
+                    request_id: "phantom-session-request".into(),
+                    tool_use_id: "phantom-session-tool".into(),
+                    tool_name: "Bash".into(),
+                    input: serde_json::json!({"command": "git status"}),
+                    summary: "git status".into(),
+                    auto_resolved: false,
+                    grant_offer: None,
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        engine
+            .end_stale_waiting_session(thread_id, false, None)
+            .await
+            .unwrap();
+
+        let reason: Option<String> = sqlx::query_scalar(
+            "SELECT payload->>'reason' FROM events WHERE thread_id = $1 \
+             AND event_type = 'CodingAgentPermissionResolved' \
+             AND payload->>'request_id' = 'phantom-session-request'",
+        )
+        .bind(thread_id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(reason.as_deref(), Some(SESSION_ENDED_REASON));
+
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "idle");
+
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn emit_stale_idle_holds_session_lock_across_emit_and_permission_sweep() {
+        const RECOVERY_SRC: &str = include_str!("../agent_recovery/recovery.rs");
+        let body = &RECOVERY_SRC[RECOVERY_SRC.find("async fn emit_stale_idle(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let lock = body
+            .find("let sessions = self.agent_sessions.lock().await;")
+            .expect("emit_stale_idle must hold the session lock");
+        let emit = body
+            .find("CodingAgentIdled")
+            .expect("emit_stale_idle emits CodingAgentIdled");
+        let sweep = body
+            .find("resolve_pending_permissions_as_session_ended")
+            .expect("emit_stale_idle sweeps stale permissions");
+        let unlock = body
+            .find("drop(sessions);")
+            .expect("emit_stale_idle releases the lock after sweeping permissions");
+        assert!(
+            lock < emit && emit < sweep && sweep < unlock,
+            "the session lock must cover both CodingAgentIdled and the permission sweep"
         );
     }
 
@@ -548,25 +780,6 @@ mod recovery_pass_shape {
         );
         assert!(
             squash(&body).contains("payload->>'branch',payload->>'coding_agent_kind'FROMevents")
-        );
-    }
-
-    #[test]
-    fn a_thread_without_a_session_errors_and_a_branchless_one_idles() {
-        let body = end_stale_body();
-        assert!(
-            !body.contains("SessionEnded"),
-            "the stale settle must never emit SessionEnded"
-        );
-        assert!(squash(&body).contains(&squash(
-            r#"None => { return Err("No Claude Code session found for this thread".into()); }"#
-        )));
-        let arm_start = body.find("Some(_) => {").expect("the no-branch arm");
-        let arm = &body[arm_start..];
-        let arm = &arm[..arm.find("return Ok(());").expect("the arm returns")];
-        assert!(
-            arm.contains("ThreadEvent::CodingAgentIdled"),
-            "a session with no branch is idled before the settle returns"
         );
     }
 

@@ -5,7 +5,7 @@ import {
   trapTargetIndex, paneTabTarget,
   shouldReconcilePaneFocus, PANE_FOCUS_REGION,
   isContentPaneIframeFocus, navigationFocusTarget,
-  visibleFocusables, focusIntoPane, tabTargetWithin,
+  visibleFocusables, focusIntoPane, focusIntoPaneUnlessOverlay, tabTargetWithin,
   installPaneFocusTracking, handlePaneTab, focusPaneMainControl,
 } from './paneFocus';
 
@@ -183,6 +183,36 @@ describe('PANE_FOCUS_REGION', () => {
     expect(PANE_FOCUS_REGION.thread).toBe('.thread-view .thread-content');
     expect(PANE_FOCUS_REGION.content).toBe('.content-pane-body');
     expect(PANE_FOCUS_REGION.drawer).toBe('.thread-drawer-list > .thread-drawer-tree');
+  });
+});
+
+describe('focusIntoPaneUnlessOverlay', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    document.documentElement.removeAttribute('data-overlay-open');
+    focusedPane.value = 'thread';
+  });
+
+  function setup(): { target: HTMLButtonElement; held: HTMLInputElement } {
+    document.body.innerHTML = `
+      <input id="held">
+      <div class="pane-thread"><button id="target">Option</button></div>`;
+    const held = document.querySelector<HTMLInputElement>('#held')!;
+    held.focus();
+    return { target: document.querySelector<HTMLButtonElement>('#target')!, held };
+  }
+
+  it('leaves focus on the overlay while one is open', () => {
+    const { target, held } = setup();
+    document.documentElement.setAttribute('data-overlay-open', '');
+    focusIntoPaneUnlessOverlay(target);
+    expect(document.activeElement).toBe(held);
+  });
+
+  it('moves focus into the pane when no overlay is open', () => {
+    const { target } = setup();
+    focusIntoPaneUnlessOverlay(target);
+    expect(document.activeElement).toBe(target);
   });
 });
 

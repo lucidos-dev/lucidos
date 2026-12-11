@@ -388,7 +388,7 @@ enum GatewaySpawn {
 }
 
 fn post_through_own_engine(
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
     target: &str,
     body: &serde_json::Value,
 ) -> Result<GatewaySpawn, BoxError> {

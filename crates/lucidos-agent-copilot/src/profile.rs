@@ -225,6 +225,7 @@ mod tests {
         ];
 
         let args = SpawnArgs {
+            restore_generation: None,
             worktree_path: &worktree,
             coding_agent_kind: CodingAgentKind::Lucidos,
             workspace_path: &workspace,
@@ -340,6 +341,7 @@ mod tests {
         ];
 
         let args = SpawnArgs {
+            restore_generation: None,
             worktree_path: &worktree,
             coding_agent_kind: CodingAgentKind::Lucidos,
             workspace_path: &workspace,

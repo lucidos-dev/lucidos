@@ -170,6 +170,11 @@ const MIRRORING_TIMERS: Array<{ file: string; expr: RegExp; what: string }> = [
     expr: /scaledDurationMs\(PROMPT_FLIP_MS\) \+ 100/,
     what: 'clears the compose-to-thread prompt slide gate if transitionend never fires',
   },
+  {
+    file: '../../components/settings/CodingAgentBinariesSection.tsx',
+    expr: /scaledDurationMs\(OK_OUTCOME_FADE_MS\) \+ OK_OUTCOME_FADE_SLACK_MS/,
+    what: 'clears the All up to date confirmation after its fade-out completes',
+  },
 ];
 
 describe('timers that mirror a CSS duration', () => {

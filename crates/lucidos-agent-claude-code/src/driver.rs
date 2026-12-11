@@ -364,6 +364,7 @@ impl CodingAgentDriver for ClaudeCodeDriver {
                 }
             };
             let args = SpawnArgs {
+                restore_generation: None,
                 worktree_path: &workspace_path,
                 coding_agent_kind: Default::default(),
                 workspace_path: &workspace_path,

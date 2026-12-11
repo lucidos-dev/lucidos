@@ -2,13 +2,26 @@ use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use lucidos_gateway_constants::{
+    HEADER_RESTORE_GENERATION as GENERATION, NO_RESTORE_GENERATION, RESTORE_GENERATION_CHANGED,
+};
 
 use super::{error::ApiError, AppState};
+use crate::core::subprocess_origin::{subprocess_origin, SubprocessOrigin};
 
-pub(super) const GENERATION: &str = "x-lucidos-restore-generation";
 pub(super) use crate::api_shared::request_caller::{browser_shaped, CALLER_KIND};
 
 fn requires_generation(headers: &HeaderMap, route: &str, local: bool) -> bool {
+    // A verified subprocess can also carry a local token on an unsandboxed install.
+    // Its explicit generation still belongs to the session that sent the request.
+    if headers.contains_key(GENERATION)
+        && matches!(
+            subprocess_origin(headers),
+            SubprocessOrigin::Subprocess { .. }
+        )
+    {
+        return true;
+    }
     if matches!(route, "/devices/register" | "/devices/hand-over") {
         return false;
     }
@@ -42,7 +55,7 @@ fn matches_generation(headers: &HeaderMap, current: Option<uuid::Uuid>) -> bool 
         return false;
     };
     match current {
-        None => value == "none",
+        None => value == NO_RESTORE_GENERATION,
         Some(current) => uuid::Uuid::parse_str(value).is_ok_and(|got| got == current),
     }
 }
@@ -95,7 +108,7 @@ async fn enforce_with_pool(
             StatusCode::CONFLICT,
             "Workspace restored; review retained intent before submitting again.",
         )
-        .with_reason("restore_generation_changed")
+        .with_reason(RESTORE_GENERATION_CHANGED)
         .into_response();
     }
     next.run(request).await
@@ -281,5 +294,31 @@ mod tests {
             "device".parse().unwrap(),
         );
         assert!(requires_generation(&headers, "/chat/stream", true));
+    }
+
+    #[test]
+    fn a_stamped_subprocess_still_needs_its_generation_with_a_local_token() {
+        use crate::core::subprocess_origin::{
+            init_agent_origin_secret, mint_agent_origin_token, HEADER_AGENT_ORIGIN_TOKEN,
+        };
+
+        init_agent_origin_secret("test-origin-secret".into());
+        let token = mint_agent_origin_token(Some(uuid::Uuid::new_v4()), 0, None).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_AGENT_ORIGIN_TOKEN, token.parse().unwrap());
+        headers.insert(GENERATION, NO_RESTORE_GENERATION.parse().unwrap());
+        assert!(requires_generation(
+            &headers,
+            "/internal/ask-user-question",
+            true
+        ));
+        assert!(!matches_generation(&headers, Some(uuid::Uuid::new_v4())));
+
+        headers.remove(HEADER_AGENT_ORIGIN_TOKEN);
+        assert!(!requires_generation(
+            &headers,
+            "/internal/ask-user-question",
+            true
+        ));
     }
 }

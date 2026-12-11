@@ -888,3 +888,4 @@ Create an entry with `./scripts/adr-new.sh`, never by hand. See
 - [0883: Standalone app tabs run in an opaque iframe wrapper, and permission-card approvals require a session-bound key attested via WebAuthn or Tauri IPC.](0883-owner-permission-approval-boundary.md)
 - [0884: Bound agent caches and expire stale Cargo outputs, local release state and test results](0884-bound-build-and-release-retention.md)
 - [0885: One managed update pipeline for Claude Code, Codex, Pi, and Copilot](0885-unified-managed-coding-agent-updates.md)
+- [0886: Ongoing keeps pins and drafts in one tile and read rows until you leave Review](0886-ongoing-kept-and-read-linger.md)

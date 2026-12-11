@@ -4,7 +4,7 @@ import { formatTokens } from '../../utils/formatTokens';
 import { AWAIT_EVENT_TOOL, waitReentryReason } from './event-waits';
 import { displayModelName, exchangeHasCCContent, exchangeQuietReply, isAgentReplyText, isChangeLifecycleEvent, exchangeResponseText, apiCallIdOf, parentToolUseIdOf } from './exchange';
 import { describeCCTool, describeEngineTool, fullCommandForCCTool, fullCommandForEngineTool } from './tool-descriptions';
-import { TERMINAL_EVENT_TYPES, VOICE_ONLY_STEP_TYPES, exchangeHoldsNoTurn, isCallBoundary, isLiveCallRow, isLiveReplyRow, isLiveUtteranceRow, isSettledLiveUtterance, isUningestedMessage, opensAwaitingAnswer, toolUseIdOf } from './exchange-grouping';
+import { TERMINAL_EVENT_TYPES, VOICE_ONLY_STEP_TYPES, cardReleasesHeldMessages, exchangeHoldsNoTurn, isCallBoundary, isLiveCallRow, isLiveReplyRow, isLiveUtteranceRow, isSettledLiveUtterance, isUningestedMessage, opensAwaitingAnswer, toolUseIdOf } from './exchange-grouping';
 import { IDLE_ENGINE_RESTART_INTERRUPT_REASON, isChildNote, isEngineDownAbort, isRedirectCancel, isSwitchTeardownAbort, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
 import { exchangeError } from './exchange-anchors';
 import type { ExchangeStatus } from '../exchange-status';
@@ -1212,6 +1212,12 @@ function verdict(status: Exclude<ExchangeStatus, 'aborted'>): ExchangeVerdict {
 
 function aborted(evidence: AbortEvidence): ExchangeVerdict {
   return { status: 'aborted', evidence };
+}
+
+export function exchangeAwaitsHeldReleasingCard(exchange: Exchange, status: ExchangeStatus): boolean {
+  if (status !== 'awaiting-answer') return false;
+  if (exchange.userEvent.type !== 'UserQuestionAsked') return true;
+  return cardReleasesHeldMessages(exchange.userEvent);
 }
 
 export function exchangeStatus(exchange: Exchange, streamingBuffer: string, isLast: boolean, hasPriorActive?: boolean, threadIsCC?: boolean, threadIdle = false, threadAwaitingAnswer = false, behindOpenQuestion = false, threadRunning = !threadIdle): ExchangeStatus {

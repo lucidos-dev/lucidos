@@ -5,13 +5,18 @@ import { act } from 'preact/test-utils';
 import { ThreadDrawer, moveHighlight, selectHighlighted, expandHighlighted, collapseHighlighted } from '../ThreadDrawer';
 import {
     setDrawerGrouping, setSelectedOngoingGroup, selectedOngoingGroup, threadMap, threadsLoaded, focusedThreadId,
-    threadSearchQuery, threadSearchResults, setThreadChannelFilter, ALL_CHANNELS,
+    threadSearchQuery, threadSearchResults, setThreadChannelFilter, ALL_CHANNELS, readerDevices,
+    threadDrawerOpen, mobileView,
 } from '../../../store/store';
+import { holdRowIntent, abandonRowIntent, acknowledgeRowIntent, rowIntents } from '../../../store/rowIntents';
+import { viewportIsMobile } from '../../../utils/viewport';
 import { makeThreadState } from '../../../store/actions/threads-test-helpers';
+import { handleEventWithAgg } from '../../../store/__tests__/aggregate-test-helper';
 import { _resetComposeDraftsForTesting, patchDraft } from '../../../store/composeDrafts';
 import { archiveAllPhase, handleArchiveAll } from '../../../store/actions/archive-all';
 import { ThreadGroupingButton } from '../../layout/ThreadsHeaderControls';
 import { orderedVisibleThreadIds } from '../drawerOrder';
+import { osReducesMotion } from '../../../utils/motion';
 
 vi.mock('../../../store/actions/thread-loading', () => ({
     loadThreadEvents: vi.fn(),
@@ -34,7 +39,7 @@ const count = (label: string) => tile(label).querySelector('.ongoing-tile-count'
 const selectedLabels = () => tiles().filter(t => t.getAttribute('aria-current') === 'true').map(t => t.querySelector('.ongoing-tile-label')!.textContent);
 const rowIds = () => Array.from(host.querySelectorAll('.ongoing-grouping [data-thread-nav]')).map(r => r.getAttribute('data-thread-nav'));
 const emptyState = () => host.querySelector('.ongoing-grouping .empty-state')?.textContent;
-const ALL = ['Blocked', 'Review', 'Drafts', 'In flight'];
+const ALL = ['Blocked', 'Review', 'Kept', 'In flight'];
 
 function mount(): void {
     act(() => { render(<ThreadDrawer forceVisible />, host); });
@@ -46,6 +51,7 @@ beforeEach(() => {
     vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} });
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
     _resetComposeDraftsForTesting();
+    readerDevices.value = { status: 'not-loaded' };
     setThreadChannelFilter(new Set(ALL_CHANNELS));
     threadSearchQuery.value = '';
     threadSearchResults.value = { status: 'not-loaded' };
@@ -76,7 +82,7 @@ describe('the Ongoing grouping', () => {
         expect(labels()).toEqual(ALL);
         expect(ALL.map(count)).toEqual(['1', '0', '0', '1']);
         for (const t of tiles()) expect(t.querySelector('.ongoing-tile-icon svg')).not.toBeNull();
-        expect(tile('Drafts').classList.contains('ongoing-tile-empty')).toBe(true);
+        expect(tile('Kept').classList.contains('ongoing-tile-empty')).toBe(true);
         expect(tile('In flight').classList.contains('ongoing-tile-empty')).toBe(false);
     });
 
@@ -99,6 +105,27 @@ describe('the Ongoing grouping', () => {
         act(() => { tile('Blocked').click(); });
         expect(selectedOngoingGroup.value).toBe('blocked');
         expect(rowIds()).toEqual(['q']);
+    });
+
+    it('breaks Kept down into pinned threads and drafts, and resets its filter on tile change', () => {
+        threadMap.value = new Map([
+            ...threadMap.value,
+            ['pinned', makeThreadState('pinned', { meta: { section: 'inbox', saved: true, title: 'Pinned' } })],
+        ]);
+        patchDraft('pinned', { text: 'also has a draft' });
+        patchDraft('quiet', { text: 'only a draft' });
+        mount();
+        const kept = tile('Kept');
+        act(() => { kept.click(); });
+        expect(count('Kept')).toBe('2');
+        expect(Array.from(kept.querySelectorAll('.ongoing-tile-breakdown-part'), part => part.textContent)).toEqual(['1 pinned', '1 draft']);
+        expect(rowIds().sort()).toEqual(['pinned', 'quiet']);
+        act(() => { kept.click(); });
+        expect(rowIds()).toEqual(['pinned']);
+        act(() => { kept.click(); });
+        expect(rowIds()).toEqual(['quiet']);
+        act(() => { tile('Blocked').click(); kept.click(); });
+        expect(rowIds().sort()).toEqual(['pinned', 'quiet']);
     });
 
     describe('a press on the selected In flight tile', () => {
@@ -161,6 +188,172 @@ describe('the Ongoing grouping', () => {
             act(() => { tile('Blocked').click(); });
             act(() => { tile('In flight').click(); });
             expect(rowIds().sort()).toEqual(['parked', 'run']);
+        });
+    });
+
+    describe('read rows in Review', () => {
+        const unreadRow = () => host.querySelector<HTMLElement>('[data-thread-nav="review-me"]');
+        const markSeen = (personal = false) => {
+            act(() => {
+                const map = threadMap.value;
+                const created = map.get('review-me')!.meta.updatedAt;
+                handleEventWithAgg(map, 'review-me', 1, { type: 'ThreadReplySeen', personal, seen_version: 1 }, created, undefined, {
+                    readRequested: personal, replySeenDevices: personal ? ['my-device'] : [],
+                });
+                threadMap.value = new Map(map);
+            });
+        };
+        const update = (meta: NonNullable<Parameters<typeof makeThreadState>[1]>['meta']) => {
+            const previous = threadMap.value.get('review-me')!;
+            act(() => { threadMap.value = new Map(threadMap.value).set('review-me', { ...previous, meta: { ...previous.meta, ...meta } }); });
+        };
+
+        const originalMotion = osReducesMotion.value;
+        const originalDrawerOpen = threadDrawerOpen.value;
+        const originalMobile = viewportIsMobile.value;
+        const originalMobileView = mobileView.value;
+        afterEach(() => {
+            osReducesMotion.value = originalMotion;
+            threadDrawerOpen.value = originalDrawerOpen;
+            viewportIsMobile.value = originalMobile;
+            mobileView.value = originalMobileView;
+            rowIntents.value = new Map();
+        });
+
+        beforeEach(() => {
+            osReducesMotion.value = true;
+            viewportIsMobile.value = false;
+            threadDrawerOpen.value = true;
+            mobileView.value = 'thread';
+            rowIntents.value = new Map();
+            const unread = makeThreadState('review-me', { meta: { section: 'inbox', readRequested: true, title: 'Read me', updatedAt: '2026-01-05T00:00:00Z' } });
+            threadMap.value = new Map(threadMap.value).set('review-me', unread);
+            setSelectedOngoingGroup('review');
+        });
+
+        it('keeps the same row with a read label and pin but takes it out of the tile count', () => {
+            mount();
+            const row = unreadRow();
+            expect(count('Review')).toBe('1');
+            markSeen();
+            expect(unreadRow()).toBe(row);
+            expect(row?.classList.contains('thread-row-read')).toBe(true);
+            expect(row?.querySelector('.thread-row-meta .label')?.textContent).toBe('READ');
+            expect(row?.querySelector('.pin-btn')).not.toBeNull();
+            expect(count('Review')).toBe('0');
+            expect(tile('Review').querySelectorAll('.ongoing-tile-breakdown-part')).toHaveLength(0);
+            expect(emptyState()).toBeUndefined();
+        });
+
+        it('also lingers when a personal seen event clears the request for this reader', () => {
+            readerDevices.value = { status: 'loaded', data: { devices: ['my-device'] } };
+            mount();
+            markSeen(true);
+            expect(unreadRow()?.classList.contains('thread-row-read')).toBe(true);
+            expect(count('Review')).toBe('0');
+        });
+
+        it('does not linger when the request clears away from Review', () => {
+            setSelectedOngoingGroup('blocked');
+            mount();
+            markSeen();
+            act(() => { tile('Review').click(); });
+            expect(unreadRow()).toBeNull();
+        });
+
+        it.each(['tile', 'grouping'] as const)('clears lingering rows when leaving Review by %s', (via) => {
+            mount();
+            markSeen();
+            expect(unreadRow()).not.toBeNull();
+            act(() => {
+                if (via === 'tile') {
+                    tile('Blocked').click();
+                    tile('Review').click();
+                } else {
+                    setDrawerGrouping('folders');
+                    setDrawerGrouping('ongoing');
+                }
+            });
+            expect(unreadRow()).toBeNull();
+        });
+
+        it.each([{ section: 'archived' }, { status: 'running' }] as const)('does not restore a linger after %j', (meta) => {
+            mount();
+            markSeen();
+            expect(unreadRow()).not.toBeNull();
+            update(meta);
+            expect(unreadRow()).toBeNull();
+            update({ section: 'inbox', status: 'idle' });
+            expect(unreadRow()).toBeNull();
+        });
+
+        it('restores a lingering row if an optimistic archive fails, and drops it once acknowledged', () => {
+            readerDevices.value = { status: 'loaded', data: { devices: ['my-device'] } };
+            mount();
+            markSeen(true);
+            expect(unreadRow()?.classList.contains('thread-row-read')).toBe(true);
+            act(() => {
+                const map = new Map(threadMap.value);
+                const thread = map.get('review-me')!;
+                holdRowIntent(thread.meta, 'archive', { section: 'archived' });
+                threadMap.value = map;
+            });
+            expect(unreadRow()).toBeNull();
+            act(() => {
+                const map = new Map(threadMap.value);
+                const thread = map.get('review-me')!;
+                abandonRowIntent(thread.meta, 'archive');
+                threadMap.value = map;
+            });
+            expect(unreadRow()?.classList.contains('thread-row-read')).toBe(true);
+            act(() => {
+                const map = new Map(threadMap.value);
+                const thread = map.get('review-me')!;
+                holdRowIntent(thread.meta, 'archive', { section: 'archived' });
+                threadMap.value = map;
+            });
+            act(() => {
+                const map = new Map(threadMap.value);
+                const thread = map.get('review-me')!;
+                acknowledgeRowIntent(thread.meta, 'archive', 99);
+                threadMap.value = map;
+            });
+            expect(unreadRow()).toBeNull();
+        });
+
+        it('does not create a lingering row when Review was never shown before the clear', () => {
+            setSelectedOngoingGroup('blocked');
+            threadDrawerOpen.value = false;
+            setSelectedOngoingGroup('review');
+            mount();
+            markSeen();
+            act(() => { threadDrawerOpen.value = true; });
+            expect(unreadRow()).toBeNull();
+        });
+
+        it('lingers on mobile only when the unread row was shown on the threads pane first', () => {
+            viewportIsMobile.value = true;
+            setSelectedOngoingGroup('blocked');
+            mobileView.value = 'thread';
+            setSelectedOngoingGroup('review');
+            mount();
+            markSeen();
+            act(() => { mobileView.value = 'threads'; });
+            expect(unreadRow()).toBeNull();
+
+            update({ readRequested: true, replySeenDevices: [] });
+            act(() => { mobileView.value = 'thread'; });
+            markSeen();
+            act(() => { mobileView.value = 'threads'; });
+            expect(unreadRow()?.classList.contains('thread-row-read')).toBe(true);
+        });
+
+        it('drops a lingering row when a continuation revives the thread without changing messageCount', () => {
+            mount();
+            markSeen();
+            expect(unreadRow()).not.toBeNull();
+            update({ lastRevivedAt: '2026-01-06T00:00:00Z' });
+            expect(unreadRow()).toBeNull();
         });
     });
 
@@ -264,14 +457,14 @@ describe('the Ongoing grouping', () => {
         expect(focusedThreadId.value).toBe('quiet');
     });
 
-    it('opens no thread from a group of one, the Drafts tile included', () => {
+    it('opens no thread from a group of one, the Kept tile included', () => {
         threadMap.value = new Map([
             ...threadMap.value,
             ['draft', makeThreadState('draft', { meta: { section: 'inbox', state: 'composing', title: 'Draft', createdAt: '2026-01-05T00:00:00Z' } })],
         ]);
         patchDraft('draft', { text: 'half a thought' });
         mount();
-        act(() => { tile('Drafts').click(); });
+        act(() => { tile('Kept').click(); });
         expect(rowIds()).toEqual(['draft']);
         expect(focusedThreadId.value).toBeNull();
     });
@@ -317,10 +510,11 @@ describe('the Ongoing grouping', () => {
         const reviewId = review.dataset.flipId;
         expect(reviewId).toBeTruthy();
         expect(reviewId).not.toMatch(/^__section_/);
-        act(() => { tile('Drafts').click(); });
-        const drafts = host.querySelector<HTMLElement>('.ongoing-grouping .empty-state')!;
-        expect(drafts.dataset.flipId).toBeTruthy();
-        expect(drafts.dataset.flipId).not.toBe(reviewId);
+        act(() => { tile('Kept').click(); });
+        const kept = host.querySelector<HTMLElement>('.ongoing-grouping .empty-state')!;
+        expect(kept.dataset.flipId).toBeTruthy();
+        expect(kept.dataset.flipId).not.toBe(reviewId);
+        expect(emptyState()).toBe('Pin a thread to keep it here');
         act(() => { tile('Blocked').click(); });
         expect(emptyState()).toBeUndefined();
     });
@@ -374,7 +568,7 @@ describe('the Ongoing grouping', () => {
         mount();
         expect(tile('Blocked').getAttribute('role')).toBe('treeitem');
         expect(tile('Blocked').getAttribute('aria-label')).toBe('Blocked, 1');
-        expect(tile('Drafts').getAttribute('aria-current')).toBeNull();
+        expect(tile('Kept').getAttribute('aria-current')).toBeNull();
     });
 
     it('keeps Archive all on the Current header under Folders', () => {

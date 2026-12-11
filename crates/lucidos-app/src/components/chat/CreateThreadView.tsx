@@ -25,7 +25,7 @@ import type { SideQuestion } from '../../store/sideQuestions';
 import { ChevronUpIcon, ChevronDownIcon } from '../shared/icons';
 import { WelcomeMessage } from './WelcomeMessage';
 import type { Exchange, StoredEvent } from '../../store/thread-events';
-import { exchangeStatus as getExchangeStatus, exchangeResponseModel, exchangeReasoningEffort, sessionCodingAgents, exchangeKey, continuableAbortIndex, queuedFollowupRun, readMarkers, isChangeLifecycleEvent, restartPauseFoldsInto, opensAwaitingAnswer, agentWorkedSince, threadFlagsChangeDrawing } from '../../store/thread-events';
+import { exchangeStatus as getExchangeStatus, exchangeResponseModel, exchangeReasoningEffort, sessionCodingAgents, exchangeKey, continuableAbortIndex, queuedFollowupRun, readMarkers, isChangeLifecycleEvent, restartPauseFoldsInto, opensAwaitingAnswer, cardReleasesHeldMessages, hasUnreleasedHeldMessage, agentWorkedSince, threadFlagsChangeDrawing } from '../../store/thread-events';
 import { isActive as isStatusActive } from '../../store/exchange-status';
 
 export function buildProposedChangeInfo(exchanges: Exchange[]): Map<string, ProposedChangeSeed> {
@@ -143,6 +143,7 @@ export function renderExchanges(
   }
   const pinnedIndices = new Set(pinnedOrder);
   const openCardIdx = pinnedOrder.length > 0 ? pinnedOrder[pinnedOrder.length - 1] : -1;
+  const hasOpenHeldReleasingCard = pinnedOrder.some((i) => cardReleasesHeldMessages(exchanges[i].userEvent));
 
   const renderOne = (ex: Exchange, i: number, pausedBy?: StoredEvent): VNode => {
     const isLast = i === activeIdx;
@@ -182,6 +183,7 @@ export function renderExchanges(
         threadRunning={flagsMatter && threadRunning}
         threadAwaitingAnswer={flagsMatter && threadAwaitingAnswer}
         behindOpenQuestion={behindOpenQuestion}
+        heldAwaitsCard={hasOpenHeldReleasingCard && hasUnreleasedHeldMessage(ex)}
         threadCanceling={threadCanceling}
         rowsHidden={i === renderFromIndex && !pinnedIndices.has(i) ? floorRowsHidden : 0}
         proposedChangeDesc={proposedSeed?.description}

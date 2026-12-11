@@ -18,9 +18,12 @@ export const WORKSPACE_STATE_LABEL: Record<WorkspaceState, string> = {
 
 export function workspaceStateLabel(w: ListedWorkspace): string {
   if (w.health === 'restoring') return w.last_error || 'Restoring…';
-  return w.last_error || WORKSPACE_STATE_LABEL[workspaceState(w)];
+  const state = workspaceState(w);
+  return state === 'healthy' ? WORKSPACE_STATE_LABEL.healthy : w.last_error || WORKSPACE_STATE_LABEL[state];
 }
 
 export function workspaceFaultNote(w: ListedWorkspace): string | null {
-  return workspaceState(w) === 'unhealthy' ? workspaceStateLabel(w) : null;
+  const state = workspaceState(w);
+  if (state === 'unhealthy') return workspaceStateLabel(w);
+  return state === 'healthy' ? w.last_error || null : null;
 }

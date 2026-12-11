@@ -1,5 +1,5 @@
 import { computed } from '@preact/signals';
-import { effectiveThreadStatus, getThreadDisplaySection, listsInOngoing, threadMap, threadIsBlocked, threadIsHeld, threadInReview, changeAwaitsApply, ONGOING_GROUPS, selectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, ONGOING_PARTS, isSplitOngoingGroup, type OngoingFilter, type OngoingGroup, type OngoingPart, type SplitOngoingGroup, type ThreadChannel } from '../../store/store';
+import { effectiveThreadStatus, getThreadDisplaySection, listsInOngoing, threadMap, threadIsBlocked, threadIsHeld, threadInReview, reviewLingerIds, changeAwaitsApply, ONGOING_GROUPS, selectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, ONGOING_PARTS, isSplitOngoingGroup, type OngoingFilter, type OngoingGroup, type OngoingPart, type SplitOngoingGroup, type ThreadChannel } from '../../store/store';
 import { visualStatusFor } from '../shared/threadVisualStatus';
 import { byRecent, byCreated, recencyKey, reviewTier, isExcludedFromSections } from '../../store/thread-events';
 import type { ThreadState } from '../../store/thread-events';
@@ -457,11 +457,15 @@ export function nestByParent(threads: readonly ThreadState[]): NestedThread[] {
     return out;
 }
 
-export function draftThreads(threads: ReadonlyMap<string, ThreadState>): ThreadState[] {
+export function keptThreads(threads: ReadonlyMap<string, ThreadState>): ThreadState[] {
     const out: ThreadState[] = [];
     for (const t of threads.values()) {
-        if (t.meta.state === 'discarded') continue;
-        if (threadHasUnsentDraft(t)) out.push(t);
+        if (t.meta.section === 'archived') continue;
+        if (t.meta.state === 'composing') {
+            if (!threadIsHeld(t) && threadHasUnsentDraft(t)) out.push(t);
+        } else if (listsInOngoing(t) && (t.meta.saved || threadHasUnsentDraft(t))) {
+            out.push(t);
+        }
     }
     out.sort((a, b) => {
         const aNew = a.meta.state === 'composing' ? 0 : 1;
@@ -514,6 +518,7 @@ export function inFlightThreads(threads: ReadonlyMap<string, ThreadState>): Nest
 export function ongoingPartOf(group: SplitOngoingGroup, row: NestedThread): OngoingPart {
     switch (group) {
         case 'review': return changeAwaitsApply(row.thread.meta) ? 'changes' : 'unread';
+        case 'kept': return row.thread.meta.saved ? 'pinned' : 'drafts';
         case 'in-flight': return effectiveThreadStatus(row.thread) === 'running' ? 'running' : 'waiting';
     }
 }
@@ -541,7 +546,7 @@ export function ongoingGroupRows(threads: ReadonlyMap<string, ThreadState>, grou
         case 'blocked': return flatRows(blockedThreads(threads));
         case 'review': return flatRows(reviewThreads(threads));
         case 'in-flight': return inFlightThreads(threads);
-        case 'drafts': return flatRows(draftThreads(threads));
+        case 'kept': return flatRows(keptThreads(threads));
     }
 }
 
@@ -564,8 +569,22 @@ export function stepOngoingFilter(): void {
     setOngoingFilterChoice(steps[(steps.indexOf(ongoingFilter.value) + 1) % steps.length]);
 }
 
-export const selectedOngoingRows = computed<NestedThread[]>(() =>
-    filterOngoingRows(selectedOngoingGroup.value, selectedGroupRows.value, ongoingFilter.value));
+type OngoingRow = NestedThread & { readInReview?: true };
+
+export const selectedOngoingRows = computed<OngoingRow[]>(() => {
+    const group = selectedOngoingGroup.value;
+    const filter = ongoingFilter.value;
+    const groupRows = selectedGroupRows.value;
+    const rows: OngoingRow[] = filterOngoingRows(group, groupRows, filter);
+    if (group !== 'review' || filter === 'changes' || reviewLingerIds.value.size === 0) return rows;
+    const counted = new Set(groupRows.map(row => row.thread.meta.id));
+    const lingering: OngoingRow[] = [];
+    for (const id of reviewLingerIds.value) {
+        const thread = threadMap.value.get(id);
+        if (thread && !counted.has(id)) lingering.push({ thread, depth: 0, readInReview: true });
+    }
+    return [...rows, ...lingering].sort((a, b) => byRecent(a.thread, b.thread));
+});
 
 export function ongoingGroups(
     threads: ReadonlyMap<string, ThreadState>,

@@ -396,14 +396,21 @@ impl TriggerRegistryWriter<'_> {
                 .bind(&definition_digest)
                 .fetch_all(pool)
                 .await?;
-                let grants: Vec<_> = recorded
-                    .into_iter()
-                    .map(|grant| grant.0)
-                    .filter(|grant| {
-                        !config.folder_grants.contains(grant)
-                            && self.folder_grant_matches_card(grant)
-                    })
-                    .collect();
+                let mut grants: Vec<TriggerFolderGrant> = Vec::new();
+                for grant in recorded.into_iter().map(|grant| grant.0) {
+                    let Some(live) = self.resolve_live_folder_grant(&grant) else {
+                        continue;
+                    };
+                    if !live.would_downgrade(&config.folder_grants)
+                        && !config
+                            .folder_grants
+                            .iter()
+                            .any(|held| held.matches_live(&live))
+                        && !grants.contains(&live)
+                    {
+                        grants.push(live);
+                    }
+                }
                 if grants.is_empty() {
                     return Ok(None);
                 }
@@ -418,11 +425,12 @@ impl TriggerRegistryWriter<'_> {
         }))
     }
 
-    fn folder_grant_matches_card(&self, grant: &TriggerFolderGrant) -> bool {
-        grant
+    fn resolve_live_folder_grant(&self, grant: &TriggerFolderGrant) -> Option<TriggerFolderGrant> {
+        let live = grant
             .folder
             .to_str()
-            .is_some_and(|path| named_folder(path, self.workspace_path).as_ref() == Ok(grant))
+            .and_then(|path| named_folder(path, self.workspace_path).ok())?;
+        grant.matches_live(&live).then_some(live)
     }
 
     pub fn propose_named_grants(
@@ -434,7 +442,16 @@ impl TriggerRegistryWriter<'_> {
         let mut folders: Vec<NamedFolder> = Vec::new();
         for requested in requested.folder_grants {
             let grant = named_folder(&requested, self.workspace_path)?;
-            if !config.folder_grants.contains(&grant)
+            if grant.would_downgrade(&config.folder_grants) {
+                return Err(format!(
+                    "Cannot replace a volume-bound folder grant for {} without a live volume ID",
+                    grant.folder.display()
+                ));
+            }
+            if !config
+                .folder_grants
+                .iter()
+                .any(|held| held.matches_live(&grant))
                 && !folders.iter().any(|entry| entry.requested == requested)
             {
                 folders.push(NamedFolder { requested, grant });
@@ -518,23 +535,25 @@ impl TriggerRegistryWriter<'_> {
         let (programs, folders) = match proposal.grants {
             ProposedGrants::Programs(programs) => (programs, Vec::new()),
             ProposedGrants::Folders(folders) => {
-                if !folders
-                    .iter()
-                    .all(|grant| self.folder_grant_matches_card(grant))
-                {
-                    return Ok(false);
+                let mut grants = Vec::with_capacity(folders.len());
+                for grant in folders {
+                    let Some(live) = self.resolve_live_folder_grant(&grant) else {
+                        return Ok(false);
+                    };
+                    grants.push(live);
                 }
-                (Vec::new(), folders)
+                (Vec::new(), grants)
             }
             ProposedGrants::Named { programs, folders } => {
                 let mut grants = Vec::with_capacity(folders.len());
                 for folder in folders {
-                    if named_folder(&folder.requested, self.workspace_path).as_ref()
-                        != Ok(&folder.grant)
-                    {
+                    let Ok(live) = named_folder(&folder.requested, self.workspace_path) else {
+                        return Ok(false);
+                    };
+                    if !folder.grant.matches_live(&live) {
                         return Ok(false);
                     }
-                    grants.push(folder.grant);
+                    grants.push(live);
                 }
                 (
                     programs
@@ -562,12 +581,8 @@ impl TriggerRegistryWriter<'_> {
                         next.program_grants.push(grant);
                     }
                 }
-                for grant in folders {
-                    if !next.folder_grants.contains(&grant) {
-                        next.folder_grants
-                            .retain(|held| held.folder != grant.folder);
-                        next.folder_grants.push(grant);
-                    }
+                if !merge_folder_grants(&mut next.folder_grants, folders) {
+                    return Ok(false);
                 }
                 serde_json::json!({
                     "trigger_id": config.id, "program_grants": next.program_grants,
@@ -695,19 +710,21 @@ impl TriggerRegistryWriter<'_> {
             let Some(config) = configs.get(trigger_id) else {
                 return Ok(false);
             };
-            if config.definition_digest() != definition_digest
-                || proposed
-                    .iter()
-                    .any(|grant| !grant.still_valid(self.workspace_path))
-            {
+            if config.definition_digest() != definition_digest {
                 return Ok(false);
             }
-            let mut grants = config.folder_grants.clone();
+            let mut resolved = Vec::with_capacity(proposed.len());
             for grant in proposed {
-                if !grants.contains(&grant) {
-                    grants.retain(|held| held.folder != grant.folder);
-                    grants.push(grant);
-                }
+                let Some(live) = TriggerFolderGrant::inspect(&grant.folder, self.workspace_path)
+                    .filter(|live| grant.matches_live(live))
+                else {
+                    return Ok(false);
+                };
+                resolved.push(live);
+            }
+            let mut grants = config.folder_grants.clone();
+            if !merge_folder_grants(&mut grants, resolved) {
+                return Ok(false);
             }
             if grants == config.folder_grants {
                 return Ok(true);
@@ -964,6 +981,24 @@ impl TriggerRegistryWriter<'_> {
     }
 }
 
+fn merge_folder_grants(
+    grants: &mut Vec<TriggerFolderGrant>,
+    incoming: Vec<TriggerFolderGrant>,
+) -> bool {
+    let mut merged = grants.clone();
+    for grant in incoming {
+        if grant.would_downgrade(&merged) {
+            return false;
+        }
+        if !merged.contains(&grant) {
+            merged.retain(|held| held.folder != grant.folder);
+            merged.push(grant);
+        }
+    }
+    *grants = merged;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::triggers::registry::TRIGGER_LIFECYCLE_EVENTS;
@@ -1082,6 +1117,165 @@ mod tests {
 
         pool.close().await;
         teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_folder_grant_cards_upgrade_and_never_downgrade_volume_bound_grants() {
+        use crate::engine::thread_events::AnswerKind;
+        use crate::test_support::{setup_test_db, teardown_test_db};
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let configs = RwLock::new(HashMap::new());
+        let lock = tokio::sync::Mutex::new(());
+        let writer = TriggerRegistryWriter {
+            event_bus: &bus,
+            trigger_configs: &configs,
+            workspace_path: workspace.path(),
+            write_lock: &lock,
+        };
+        writer
+            .write(
+                TriggerWrite::Created,
+                "t",
+                serde_json::json!({
+                    "trigger_id": "t", "name": "Trigger", "schedule": ["0 0 2 * * *"],
+                    "timezone": "UTC", "run": { "type": "intent", "intent": "Original" }
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let digest = configs.read().unwrap()["t"].definition_digest();
+        let live = TriggerFolderGrant::inspect(outside.path(), workspace.path()).unwrap();
+        let mut legacy_json = serde_json::to_value(&live).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("volume_id");
+        let legacy: TriggerFolderGrant = serde_json::from_value(legacy_json).unwrap();
+        let owner = Some(MessageOrigin::Device {
+            device_id: "test-device".into(),
+        });
+        let thread_id = Uuid::new_v4();
+        let answer = |tool_use_id: &str| {
+            (
+                ThreadEvent::UserQuestionAnswered {
+                    compose: None,
+                    tool_use_id: tool_use_id.into(),
+                    answer: AnswerKind::Selected {
+                        option_id: "allow".into(),
+                    },
+                    quiet: false,
+                },
+                EventMeta {
+                    actor: owner.clone(),
+                    ..EventMeta::NONE
+                },
+            )
+        };
+
+        // Pre-upgrade Named card (volume_id: None) is accepted and persisted as the live grant.
+        let named_proposal = TriggerGrantProposal {
+            trigger_id: "t".into(),
+            definition_digest: digest.clone(),
+            grants: ProposedGrants::Named {
+                programs: Vec::new(),
+                folders: vec![NamedFolder {
+                    requested: live.folder.to_string_lossy().into_owned(),
+                    grant: legacy.clone(),
+                }],
+            },
+        };
+        assert!(writer
+            .record_grant_answer(
+                named_proposal,
+                TriggerGrantDecision::Allow,
+                thread_id,
+                answer("named-1"),
+                None,
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            configs.read().unwrap()["t"].folder_grants,
+            vec![live.clone()]
+        );
+
+        // Answering a pending legacy Folders card afterwards preserves the volume-bound grant.
+        let folders_proposal = TriggerGrantProposal {
+            trigger_id: "t".into(),
+            definition_digest: digest.clone(),
+            grants: ProposedGrants::Folders(vec![legacy.clone()]),
+        };
+        assert!(writer
+            .record_grant_answer(
+                folders_proposal,
+                TriggerGrantDecision::Allow,
+                thread_id,
+                answer("folders-1"),
+                None,
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            configs.read().unwrap()["t"].folder_grants,
+            vec![live.clone()]
+        );
+
+        // Direct legacy append_folder_grant also preserves the volume-bound grant.
+        assert!(writer
+            .append_folder_grant("t", &digest, &legacy, owner)
+            .await
+            .unwrap());
+        assert_eq!(configs.read().unwrap()["t"].folder_grants, vec![live]);
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn merge_folder_grants_refuses_downgrading_volume_bound_grant() {
+        let grant = |folder: &str, device: u64, inode: u64, volume_id: Option<&str>| {
+            let mut value = serde_json::json!({
+                "folder": folder,
+                "device": device,
+                "inode": inode,
+            });
+            if let Some(id) = volume_id {
+                value["volume_id"] = serde_json::Value::String(id.into());
+            }
+            serde_json::from_value::<TriggerFolderGrant>(value).unwrap()
+        };
+
+        let bound_a = grant("/outside/a", 10, 100, Some("vol-a"));
+        let unbound_a = grant("/outside/a", 10, 100, None);
+        let bound_b = grant("/outside/b", 10, 200, Some("vol-b"));
+        let mut grants = vec![bound_a.clone()];
+
+        // Rejects an unbound live grant atomically when a volume-bound grant is held.
+        assert!(!merge_folder_grants(
+            &mut grants,
+            vec![bound_b.clone(), unbound_a.clone()]
+        ));
+        assert_eq!(grants, vec![bound_a.clone()]);
+
+        // Preserves a matching volume-bound grant even after st_dev changes across reboot.
+        let rebooted_a = grant("/outside/a", 99, 100, Some("vol-a"));
+        assert!(merge_folder_grants(&mut grants, vec![rebooted_a]));
+        assert_eq!(grants, vec![bound_a.clone()]);
+
+        // Replaces a volume-bound grant only when the incoming grant is also volume-bound.
+        let replaced_a = grant("/outside/a", 20, 101, Some("vol-a2"));
+        assert!(merge_folder_grants(&mut grants, vec![replaced_a.clone()]));
+        assert_eq!(grants, vec![replaced_a]);
+
+        // Upgrades a legacy grant to a volume-bound grant.
+        let mut legacy_grants = vec![unbound_a];
+        assert!(merge_folder_grants(
+            &mut legacy_grants,
+            vec![bound_a.clone()]
+        ));
+        assert_eq!(legacy_grants, vec![bound_a]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

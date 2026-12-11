@@ -38,6 +38,10 @@ Add a variable to that allowlist only when its absence makes a provider or a
 tool unreachable.
 
 - `LUCIDOS_WORKSPACE` — workspace dir (default `./workspace`)
+- `LUCIDOS_RESTORE_GENERATION`: the launcher captures the durable restore
+  generation for each coding-agent run. The value is a restore UUID or
+  `none`. The CLI sends it to the session's own engine. Stored environment
+  variables cannot set it.
 - `LUCIDOS_DESKTOP_GATEWAY_DATA`: the packaged macOS desktop service passes its
   app-data directory to its gateway. The gateway reads this value before
   dotenv. It serves client lifecycle records only if the value matches its

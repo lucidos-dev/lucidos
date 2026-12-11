@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 
 const RESTORE_FAILURE: &str =
     "Snapshot restore needs attention. The workspace remains blocked to protect its data.";
+const RESTORE_ROLLED_BACK: &str =
+    "Snapshot restore failed. The workspace was rolled back to its recovery snapshot.";
+const ROLLBACK_NOTICE_WINDOW: Duration = Duration::from_secs(5 * 60);
 pub(super) const CLEANUP_INTERRUPTED: &str = "Delete interrupted. Finish or restore it in Trash.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,7 +162,7 @@ impl GatewayState {
         if !self.inner.registry.lock().unwrap().contains(id) {
             return Err(ApiError::not_found("workspace not found"));
         }
-        let held = self.inner.snapshot_restores.lock().unwrap().contains(id);
+        let held = self.snapshot_restore_held(id);
         self.snapshot_records(id)
             .map(|mut records| {
                 let newest = records.last().map(|s| s.restore_id.clone());
@@ -192,12 +195,70 @@ impl GatewayState {
         records(&self.snapshot_root(id)?, id)
     }
 
+    pub(super) fn snapshot_restore_held(&self, id: &str) -> bool {
+        self.inner.snapshot_restores.lock().unwrap().contains(id)
+    }
+
     pub(super) fn snapshot_restore_failure(&self, id: &str) -> Option<&'static str> {
         match self.snapshot_restore_status(id) {
             Ok(Some(status)) if status.phase == Phase::NeedsAttention => Some(RESTORE_FAILURE),
             Err(_) => Some(RESTORE_FAILURE),
             _ => None,
         }
+    }
+
+    pub(super) fn snapshot_rollback_notice(&self, id: &str) -> Option<String> {
+        let status = self.snapshot_restore_status(id).ok().flatten()?;
+        let age = (chrono::Utc::now() - status.updated_at).to_std().ok()?;
+        (status.phase == Phase::RolledBack && age < ROLLBACK_NOTICE_WINDOW)
+            .then(|| RESTORE_ROLLED_BACK.to_owned())
+    }
+
+    pub(super) fn snapshot_first_boot(&self, id: &str) -> Option<Status> {
+        self.snapshot_records(id)
+            .ok()?
+            .into_iter()
+            .find(|status| status.phase == Phase::FilesRestored)
+    }
+
+    /// Only supervision can bypass the public operation block for first boot.
+    pub(super) fn retryable_snapshot_first_boot(&self, id: &str) -> Option<Status> {
+        if self.snapshot_restore_held(id)
+            || self.cleanup_failure(id).is_some()
+            || self.boot_failure(id) == Some(BootFailure::terminal(RESTORE_FAILURE))
+        {
+            return None;
+        }
+        self.snapshot_first_boot(id)
+    }
+
+    /// Called with the stack locked. Never wait here for an operation that
+    /// could already hold the operation lock and be waiting for this stack.
+    pub(super) fn queue_failed_snapshot_first_boot(&self, id: &str) {
+        let Some(_operation) = self.try_workspace_operation(id) else {
+            return;
+        };
+        let Some(status) = self.retryable_snapshot_first_boot(id) else {
+            return;
+        };
+        let Ok(mut starting) = self.inner.starting.try_lock() else {
+            return;
+        };
+        if !starting.insert(id.to_owned()) {
+            return;
+        }
+        self.inner
+            .snapshot_restores
+            .lock()
+            .unwrap()
+            .insert(id.to_owned());
+        let state = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            state
+                .execute_snapshot_restore(&id, &status.restore_id, true)
+                .await;
+        });
     }
 
     pub(super) fn cleanup_failure(&self, id: &str) -> Option<&'static str> {
@@ -227,7 +288,7 @@ impl GatewayState {
         if !self.inner.registry.lock().unwrap().contains(id) {
             return false;
         }
-        self.inner.snapshot_restores.lock().unwrap().contains(id)
+        self.snapshot_restore_held(id)
             || self
                 .snapshot_records(id)
                 .map(|r| r.iter().any(|s| s.phase.active()))
@@ -276,22 +337,23 @@ impl GatewayState {
 
     async fn execute_snapshot_restore(&self, id: &str, restore_id: &str, recovering: bool) {
         let result = self.snapshot_offline(id, restore_id, recovering).await;
-        if result.is_err()
-            && !recovering
-            && self.snapshot_offline(id, restore_id, true).await.is_err()
-        {
-            crate::log_legacy!(
-                "[Gateway] snapshot recovery for '{id}' could not finish; engine blocked"
-            );
+        if result.is_err() && !recovering {
+            let _ = self.snapshot_offline(id, restore_id, true).await;
         }
-        if result.is_err() {
-            crate::log_legacy!(
-                "[Gateway] snapshot restore for '{id}' needs journal reconciliation"
-            );
-        }
-        let status = self.snapshot_restore_status(id);
-        let spawn = matches!(status, Ok(Some(ref s)) if matches!(s.phase,
-            Phase::FilesRestored | Phase::Completed | Phase::RolledBack | Phase::FailedUnchanged | Phase::Refused));
+        let status = self.snapshot_records(id).ok().and_then(|records| {
+            records
+                .into_iter()
+                .find(|status| status.restore_id == restore_id)
+        });
+        let spawn = status.is_some_and(|s| match s.phase {
+            Phase::FilesRestored => !recovering && result.is_ok(),
+            Phase::Completed | Phase::RolledBack | Phase::FailedUnchanged | Phase::Refused => true,
+            _ => false,
+        });
+        self.finish_snapshot_bring_up(id, spawn).await;
+    }
+
+    async fn finish_snapshot_bring_up(&self, id: &str, spawn: bool) {
         if spawn {
             let ws = self.inner.registry.lock().unwrap().get(id).cloned();
             if let Some(ws) = ws {
@@ -310,17 +372,19 @@ impl GatewayState {
         restore_id: &str,
         recovering: bool,
     ) -> Result<(), BoxError> {
+        self.stop_for_snapshot(id, None)
+            .await
+            .map_err(|_| "workspace stop failed")?;
         #[cfg(test)]
         {
             let probe = self.inner.snapshot_test.lock().unwrap().clone();
             if let Some(probe) = probe {
                 assert!(recovering);
-                assert_eq!(
-                    self.snapshot_restore_status(id).unwrap().unwrap().phase,
-                    Phase::FileSwap
-                );
                 probe.entered.notify_one();
                 probe.release.notified().await;
+                if probe.fail_recovery {
+                    return Err("fixture recovery failed".into());
+                }
                 let path = self
                     .snapshot_root(id)?
                     .join("journal")
@@ -328,6 +392,7 @@ impl GatewayState {
                 let mut journal: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&path)?)?;
                 journal["phase"] = "rolled-back".into();
+                journal["updated_at"] = serde_json::json!(chrono::Utc::now());
                 std::fs::write(path, serde_json::to_vec(&journal)?)?;
                 return Ok(());
             }
@@ -340,9 +405,6 @@ impl GatewayState {
             .get(id)
             .cloned()
             .ok_or("workspace not found")?;
-        self.stop_for_snapshot(id, None)
-            .await
-            .map_err(|_| "workspace stop failed")?;
         let dir = ws.resolve_dir(self.app_data());
         let deadline = Instant::now() + Duration::from_secs(60);
         let child_may_run = recovering
@@ -402,47 +464,61 @@ impl GatewayState {
         Ok(())
     }
 
-    pub(super) async fn recover_snapshot_restores(&self) {
+    pub(super) async fn recover_snapshot_restores(&self) -> HashSet<String> {
         let workspaces = self.inner.registry.lock().unwrap().workspaces.clone();
+        let mut claimed = HashSet::new();
         for ws in workspaces {
-            if workspace_relocation::blocked(self.app_data(), &ws.id).is_some() {
+            let id = ws.id;
+            if self.cleanup_failure(&id).is_some() {
                 continue;
             }
-            match self.snapshot_records(&ws.id) {
+            match self.snapshot_records(&id) {
                 Ok(records) => {
-                    for status in records
+                    if let Some(status) = records
                         .into_iter()
-                        .filter(|s| s.phase.active() && s.phase != Phase::NeedsAttention)
+                        .find(|s| s.phase.active() && s.phase != Phase::NeedsAttention)
                     {
+                        self.inner.starting.lock().await.insert(id.clone());
                         self.inner
                             .snapshot_restores
                             .lock()
                             .unwrap()
-                            .insert(ws.id.clone());
-                        self.inner.starting.lock().await.insert(ws.id.clone());
+                            .insert(id.clone());
+                        if status.phase == Phase::FilesRestored {
+                            self.inner.handed_over.lock().unwrap().remove(&id);
+                            self.inner.restart_spans.lock().unwrap().remove(&id);
+                        }
+                        claimed.insert(id.clone());
                         let state = self.clone();
-                        let id = ws.id.clone();
                         tokio::spawn(async move {
-                            state
-                                .execute_snapshot_restore(&id, &status.restore_id, true)
-                                .await;
+                            if status.phase == Phase::FilesRestored {
+                                state.finish_snapshot_bring_up(&id, true).await;
+                            } else {
+                                state
+                                    .execute_snapshot_restore(&id, &status.restore_id, true)
+                                    .await;
+                            }
                         });
                     }
                 }
                 Err(_) => crate::log_legacy!(
                     "[Gateway] snapshot journal for '{}' needs attention; engine blocked",
-                    ws.id
+                    id
                 ),
             }
         }
+        claimed
     }
 }
 
 #[cfg(test)]
+#[derive(Default)]
 pub(super) struct OrderingProbe {
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
     pub spawned: tokio::sync::Notify,
+    pub fail_recovery: bool,
+    pub spawn_phase: Option<Phase>,
 }
 
 #[cfg(test)]
@@ -505,6 +581,7 @@ mod tests {
 mod lifecycle_tests {
     use super::*;
     use axum::response::IntoResponse;
+    use futures::FutureExt;
 
     fn fixture() -> (tempfile::TempDir, GatewayState, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
@@ -526,6 +603,152 @@ mod lifecycle_tests {
         )
         .unwrap();
         id.to_owned()
+    }
+
+    async fn install_dead_stack(state: &GatewayState) -> Arc<AsyncMutex<StackRuntime>> {
+        let ws = state
+            .inner
+            .registry
+            .lock()
+            .unwrap()
+            .get("snapshot-demo")
+            .unwrap()
+            .clone();
+        let stack = Arc::new(AsyncMutex::new(StackRuntime {
+            resolved_dir: ws.resolve_dir(state.app_data()),
+            ws,
+            pg: PgHandle::External,
+            engine: None,
+            keeper: EngineKeeper::Gateway,
+            health: Health::Booting,
+            restart_attempts: RESTART_CAP - 1,
+            health_misses: DEAD_MISS_THRESHOLD,
+            last_spawn: None,
+            last_error: None,
+            last_unread: None,
+            last_successful_backup: None,
+            row_subscription: Default::default(),
+        }));
+        state
+            .inner
+            .stacks
+            .lock()
+            .await
+            .insert("snapshot-demo".into(), stack.clone());
+        stack
+    }
+
+    #[tokio::test]
+    async fn supervisor_retries_then_rolls_back_first_boot() {
+        let (_temp, state, root) = fixture();
+        let id = "snapshot-demo";
+        write(&root, "files-restored");
+        let probe = Arc::new(OrderingProbe::default());
+        *state.inner.snapshot_test.lock().unwrap() = Some(probe.clone());
+        let stack = install_dead_stack(&state).await;
+
+        state.supervise_once().await;
+        {
+            let mut s = stack.lock().await;
+            assert_eq!(s.restart_attempts, RESTART_CAP);
+            assert_eq!(s.health, Health::Booting);
+            s.last_spawn = None;
+            s.health_misses = DEAD_MISS_THRESHOLD;
+        }
+
+        // A competing operation must leave supervision able to try again.
+        let operation = state.workspace_operation(id).await;
+        state.supervise_once().await;
+        assert_eq!(stack.lock().await.health, Health::Booting);
+        drop(operation);
+
+        state.supervise_once().await;
+        tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
+            .await
+            .unwrap();
+        assert!(state.snapshot_restore_blocks(id));
+        assert!(state.inner.stacks.lock().await.is_empty());
+        assert!(state.inner.starting.lock().await.contains(id));
+        probe.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), probe.spawned.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.snapshot_restore_status(id).unwrap().unwrap().phase,
+            Phase::RolledBack
+        );
+        assert!(!state.snapshot_restore_blocks(id));
+        assert!(state.boot_failure(id).is_none());
+        stack.lock().await.health = Health::Healthy;
+        stack.lock().await.last_error = None;
+        state
+            .inner
+            .stacks
+            .lock()
+            .await
+            .insert(id.into(), stack.clone());
+        let rows = state.list_status().await;
+        assert_eq!(rows[0].health, Health::Healthy);
+        assert!(rows[0]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("rolled back"));
+        stack.lock().await.last_error = Some("engine failure".into());
+        assert_eq!(
+            state.list_status().await[0].last_error.as_deref(),
+            Some("engine failure")
+        );
+    }
+
+    #[test]
+    fn historical_rollback_does_not_replace_workspace_status() {
+        let (_temp, state, root) = fixture();
+        write(&root, "rolled-back");
+        assert!(state.snapshot_rollback_notice("snapshot-demo").is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_first_boot_rollback_needs_attention_without_another_spawn() {
+        let (_temp, state, root) = fixture();
+        let id = "snapshot-demo";
+        write(&root, "files-restored");
+        let probe = Arc::new(OrderingProbe {
+            fail_recovery: true,
+            ..Default::default()
+        });
+        *state.inner.snapshot_test.lock().unwrap() = Some(probe.clone());
+        let stack = install_dead_stack(&state).await;
+        state.set_boot_failure(id, BootFailure::terminal("first boot failed"));
+
+        state
+            .inner
+            .snapshot_restores
+            .lock()
+            .unwrap()
+            .insert(id.into());
+        state.supervise_once().await;
+        assert_eq!(stack.lock().await.health, Health::Booting);
+        state.inner.snapshot_restores.lock().unwrap().remove(id);
+
+        state.supervise_once().await;
+        tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
+            .await
+            .unwrap();
+        probe.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.inner.snapshot_restores.lock().unwrap().contains(id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state.snapshot_restore_status(id).unwrap().unwrap().phase,
+            Phase::NeedsAttention
+        );
+        assert!(state.snapshot_restore_blocks(id));
+        assert!(probe.spawned.notified().now_or_never().is_none());
     }
 
     #[test]
@@ -682,19 +905,49 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn startup_snapshot_rollback_finishes_before_engine_spawn() {
+    async fn startup_resumes_first_boot_and_consumes_reload_respawn() {
         let (_temp, state, root) = fixture();
-        write(&root, "file-swap");
+        let id = "snapshot-demo";
+        write(&root, "files-restored");
         let probe = Arc::new(OrderingProbe {
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-            spawned: tokio::sync::Notify::new(),
+            spawn_phase: Some(Phase::FilesRestored),
+            ..Default::default()
         });
         *state.inner.snapshot_test.lock().unwrap() = Some(probe.clone());
-        state.recover_snapshot_restores().await;
+        state.inner.handed_over.lock().unwrap().insert(id.into());
+
+        state
+            .boot_registered_workspaces(
+                &[(id.into(), Handover::Respawn)],
+                BTreeMap::from([(id.into(), stack::EngineDrain::default())]),
+            )
+            .await;
+
+        tokio::select! {
+            _ = probe.entered.notified() => panic!("startup ran offline recovery after files-restored"),
+            result = tokio::time::timeout(Duration::from_secs(5), probe.spawned.notified()) => {
+                result.unwrap();
+            }
+        }
+        assert!(!state.inner.handed_over.lock().unwrap().contains(id));
+        assert!(state.stop_record(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_snapshot_rollback_finishes_before_engine_spawn() {
+        let (_temp, state, root) = fixture();
+        let id = "snapshot-demo";
+        write(&root, "file-swap");
+        let probe = Arc::new(OrderingProbe::default());
+        *state.inner.snapshot_test.lock().unwrap() = Some(probe.clone());
+        state.inner.handed_over.lock().unwrap().insert(id.into());
+        state
+            .boot_registered_workspaces(&[(id.into(), Handover::Restart)], BTreeMap::new())
+            .await;
         tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
             .await
             .unwrap();
+        assert!(state.stop_record(id).is_some());
         assert!(state.inner.stacks.lock().await.is_empty());
         assert!(state.inner.starting.lock().await.contains("snapshot-demo"));
         assert_eq!(

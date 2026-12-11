@@ -20,11 +20,16 @@ pub(super) enum ResumeAttempt {
 pub(super) async fn spawn_or_resume(
     engine: &LucidosEngine,
     agent: CodingAgent,
-    args: SpawnArgs<'_>,
+    mut args: SpawnArgs<'_>,
     cancel: CancellationToken,
 ) -> Result<(RunningAgent, ResumeAttempt), Box<dyn std::error::Error + Send + Sync>> {
     let runtime = engine.coding_agent_runtime(agent)?;
     engine.session_spawn_gate.wait().await;
+    args.restore_generation = Some(
+        crate::runtime::agent_runtime::RestoreGeneration::read(engine.pool())
+            .await
+            .map_err(|error| format!("Could not read the workspace restore generation: {error}"))?,
+    );
     resume_or_start_fresh(runtime.as_ref(), args, cancel).await
 }
 
@@ -266,6 +271,7 @@ mod tests {
         sandbox: Sandbox,
     ) -> SpawnArgs<'a> {
         SpawnArgs {
+            restore_generation: None,
             worktree_path: path,
             coding_agent_kind: Default::default(),
             workspace_path: path,

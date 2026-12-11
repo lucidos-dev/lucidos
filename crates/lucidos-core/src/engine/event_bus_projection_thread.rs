@@ -1698,18 +1698,34 @@ impl EventBus {
             // that was the zombie-`running` bug
             // (`docs/plans/2026-07-02-cc-permission-card-zombie-running.md`). Both
             // CASE arms read the pre-update `status`, so they agree.
-            ThreadEvent::CodingAgentPermissionResolved { .. }
-            | ThreadEvent::CommandPermissionResolved { .. }
-            | ThreadEvent::McpPermissionResolved { .. } => {
-                sqlx::query(&format!(
-                    "UPDATE thread_summaries SET last_activity = NOW(), last_user_action = NOW(), \
-                     status = CASE WHEN status = {WAITING_FOR_USER_ANSWER} THEN {RUNNING} ELSE status END, \
-                     last_revived_at = CASE WHEN status = {WAITING_FOR_USER_ANSWER} THEN NOW() ELSE last_revived_at END \
-                     WHERE thread_id = $1",
-                ))
-                .bind(thread_id)
-                .execute(&mut **tx)
-                .await?;
+            ThreadEvent::CodingAgentPermissionResolved { reason, .. }
+            | ThreadEvent::CommandPermissionResolved { reason, .. }
+            | ThreadEvent::McpPermissionResolved { reason, .. } => {
+                if reason.as_deref() == Some(crate::ports::guard::SESSION_ENDED_REASON) {
+                    sqlx::query(&format!(
+                        "UPDATE thread_summaries SET last_activity = NOW(), \
+                         status = CASE WHEN status = {WAITING_FOR_USER_ANSWER} THEN {IDLE} ELSE status END \
+                         WHERE thread_id = $1",
+                    ))
+                    .bind(thread_id)
+                    .execute(&mut **tx)
+                    .await?;
+                    if let Some(pid) =
+                        reconcile_parent_active_children_count(tx, thread_id).await?
+                    {
+                        extra_ancestors.push(pid);
+                    }
+                } else {
+                    sqlx::query(&format!(
+                        "UPDATE thread_summaries SET last_activity = NOW(), last_user_action = NOW(), \
+                         status = CASE WHEN status = {WAITING_FOR_USER_ANSWER} THEN {RUNNING} ELSE status END, \
+                         last_revived_at = CASE WHEN status = {WAITING_FOR_USER_ANSWER} THEN NOW() ELSE last_revived_at END \
+                         WHERE thread_id = $1",
+                    ))
+                    .bind(thread_id)
+                    .execute(&mut **tx)
+                    .await?;
+                }
                 Vec::new()
             }
             ThreadEvent::ChangeSetAside { change_id, .. } => {

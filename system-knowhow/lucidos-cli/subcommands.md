@@ -86,6 +86,10 @@ question tools with `--question-tool`. The hook fails open on any read or
 parse error. Codex has no such hook: only its commands and file changes, which
 ask the engine first, are refused while its question is open.
 
+After a workspace restore, a question from an older Claude Code, Codex or Pi
+session returns `restore_generation_changed`. End that turn and ask the user to
+start a fresh turn. Review any retained work before submitting the question again.
+
 ### Hidden: `lucidos cc-bash-guard`
 
 The PreToolUse hook Claude Code runs before every `Bash` call in a Lucidos

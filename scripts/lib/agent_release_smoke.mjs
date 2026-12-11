@@ -159,8 +159,9 @@ async function readCopilotPing(stdout, expectedMessage) {
       const response = JSON.parse(buffer.subarray(headerEnd + 4, frameEnd).toString('utf8'));
       buffer = buffer.subarray(frameEnd);
       if (response.id !== 1) continue;
+      const message = response.result?.message;
       if (response.jsonrpc !== '2.0' || response.error ||
-          response.result?.message !== expectedMessage ||
+          (message !== expectedMessage && message !== `pong: ${expectedMessage}`) ||
           response.result?.protocolVersion !== COPILOT_PROTOCOL_VERSION) {
         throw new Error(`Unexpected Copilot ping response: ${JSON.stringify(response)}`);
       }

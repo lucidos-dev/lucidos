@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.68.0 — 2026-12-11
+
+### Added
+
+- **Kept tile and lingering Review rows in Ongoing.** In the Ongoing grouping, the Kept tile brings together pinned threads and unsent drafts. After you read a thread in Review, its row stays visible as a dimmed Read item with a pin control until you switch views, archive it, or start a new turn.
+
+### Changed
+
+- **Faster thread text search.** Searching threads uses indexed message and entity projections so text queries return much faster.
+
+### Fixed
+
+- **Workspaces and folder grants after reboot.** Workspace relocation and trigger folder grants match directories by inode and volume ID so workspaces start cleanly and folder grants stay valid after a reboot.
+- **Snapshot restore first boot and stale sessions.** Workspace snapshot restores complete first boot cleanly when initiated from a chat thread, retry and roll back failed first boots with a visible rollback notice in the picker, and reject requests from coding-agent sessions launched before the restore.
+- **WebAuthn approval recovery and stopped threads.** Approval attestation recovers from a lost browser gesture with out-of-band fallback, coding-agent permission cards close when a session ends, and held follow-up messages release without blocking the next turn.
+- **Coding-agent update checks.** Settings > Coding agents displays the result of an update check inline, fades the up-to-date notice automatically, keeps the button layout steady on narrow viewports, and refreshes all agent rows after an install.
+- **Focus and navigation races.** Cold-start Home navigation and thread bootstrap no longer overwrite a focus change or open search input made before the thread list finishes loading.
 ## v0.67.0 — 2026-12-11
 
 ### Added

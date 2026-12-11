@@ -57,7 +57,7 @@ export * from './prompt-input-helpers';
 import { composeHandlers } from './composeHandlers';
 import { focusIfNeeded } from '../../utils/dom';
 import { threadEntryFocusTarget } from './choiceCardNav';
-import { focusIntoPane } from '../layout/paneFocus';
+import { focusIntoPaneUnlessOverlay } from '../layout/paneFocus';
 import { syncTextareaValue, promptCaretRequest, requestPromptCaret, placeTextareaCaret } from './promptValueSync';
 import { endPromptHistory, sentPrompts, stepPromptHistory } from './promptHistory';
 import { effectiveCodingAgentBackend, effectiveSendMode, hasCommandMenu } from './promptToggleMode';
@@ -270,7 +270,7 @@ export function PromptInput() {
         }
       }
       if (!sameThread && !isMobile()) {
-        requestAnimationFrame(() => focusIntoPane(threadEntryFocusTarget(el)));
+        requestAnimationFrame(() => focusIntoPaneUnlessOverlay(threadEntryFocusTarget(el)));
       }
       prevTidRef.current = currentTid;
       wasComposeViewRef.current = isComposeView;

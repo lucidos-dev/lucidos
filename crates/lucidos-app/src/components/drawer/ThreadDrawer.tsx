@@ -50,7 +50,7 @@ import { clearStackedMark, placeStackedMark } from './agentMarkLift';
 import { isMobile } from '../../utils/viewport';
 import { scrollBehavior } from '../../utils/motion';
 import type { ThreadSearchResult } from '../../api/threads';
-import { FolderIcon, PinIcon, CurrentIcon, HoldIcon, ArchiveIcon, DraftsIcon, BlockedIcon, ReviewIcon, InFlightIcon, SearchIcon, ChevronRightIcon, ClaudeIcon, CodexIcon, CopilotIcon, PiIcon } from '../shared/icons';
+import { FolderIcon, PinIcon, CurrentIcon, HoldIcon, ArchiveIcon, BlockedIcon, ReviewIcon, InFlightIcon, SearchIcon, ChevronRightIcon, ClaudeIcon, CodexIcon, CopilotIcon, PiIcon } from '../shared/icons';
 import { CategoryIcon } from '../shared/CategoryIcon';
 import type { ComponentType, VNode } from 'preact';
 import { customFolderSectionKey, knownFolderOf, splitByCustomFolder, threadFolders, type CustomFolderSectionKey, type ThreadFolder } from '../../store/threadFolders';
@@ -1222,6 +1222,7 @@ interface ThreadRowContentProps {
     totalChildren: number;
     needsReview: boolean;
     hasDraft: boolean;
+    readInReview: boolean;
     isSaved: boolean;
     isHome?: boolean;
     isFocused: boolean;
@@ -1251,6 +1252,7 @@ export const THREAD_ROW_PROP_ROLES = {
     contextName: 'layout',
     totalChildren: 'layout',
     hasDraft: 'layout',
+    readInReview: 'layout',
     isHome: 'layout',
     collapsible: 'layout',
     isCollapsed: 'layout',
@@ -1285,6 +1287,7 @@ export function threadRowLayoutKey(layout: ThreadRowLayoutProps): string {
 
 export interface ThreadRowLayoutInput {
     depth: number;
+    readInReview?: boolean;
     visibleChildrenCount?: number;
     hiddenArchivedCount: number;
     isArchivedRevealed?: boolean;
@@ -1293,7 +1296,7 @@ export interface ThreadRowLayoutInput {
 
 export function threadRowLayoutProps(
     thread: ThreadState,
-    { depth, visibleChildrenCount: visibleChildren, hiddenArchivedCount, isArchivedRevealed, enableFamilyToggle }: ThreadRowLayoutInput,
+    { depth, readInReview = false, visibleChildrenCount: visibleChildren, hiddenArchivedCount, isArchivedRevealed, enableFamilyToggle }: ThreadRowLayoutInput,
 ): ThreadRowLayoutProps {
     const { meta } = thread;
     const liveChildrenCount = visibleChildren ?? Math.max(0, meta.totalChildrenCount - hiddenArchivedCount);
@@ -1308,6 +1311,7 @@ export function threadRowLayoutProps(
         contextName: threadContextName(meta),
         totalChildren: liveChildrenCount,
         hasDraft: threadHasUnsentDraft(thread),
+        readInReview,
         isHome: meta.home === true,
         collapsible,
         isCollapsed: collapsible && collapsedFamilies.value.has(meta.id),
@@ -1350,6 +1354,7 @@ function ThreadRowContentImpl(props: Partial<ThreadRowContentProps>) {
     if (props.isFocused) classes.push('thread-row-focused');
     if (props.isHighlighted) classes.push('thread-row-highlighted');
     if (props.needsReview) classes.push('thread-row-review');
+    if (props.readInReview) classes.push('thread-row-read');
     if (props.isLiftedParent) classes.push('thread-row-lifted-parent');
     if (props.isResponsibleChild) classes.push('thread-row-lifted-child');
     const wrapClasses = ['thread-row-wrap'];
@@ -1411,9 +1416,10 @@ function ThreadRowContentImpl(props: Partial<ThreadRowContentProps>) {
                             </RowActions>
                         )}
                     </span>
-                    {(props.createdLabel || hasChips) && (
+                    {(props.createdLabel || hasChips || props.readInReview) && (
                         <span class="thread-row-meta">
                             {(sk || props.createdLabel) && <SkText class="thread-row-created" w="5rem">{props.createdLabel}</SkText>}
+                            {props.readInReview && <span class="label">READ</span>}
                             {chips}
                         </span>
                     )}
@@ -1473,6 +1479,7 @@ const ThreadRowContent = memo(ThreadRowContentImpl, (prev, next) =>
     && prev.totalChildren === next.totalChildren
     && prev.needsReview === next.needsReview
     && prev.hasDraft === next.hasDraft
+    && prev.readInReview === next.readInReview
     && prev.isSaved === next.isSaved
     && prev.isHome === next.isHome
     && prev.isFocused === next.isFocused
@@ -1486,10 +1493,11 @@ const ThreadRowContent = memo(ThreadRowContentImpl, (prev, next) =>
     && prev.isArchivedRevealed === next.isArchivedRevealed
 );
 
-export function ThreadRow({ threadId, status, depth = 0, isLiftedParent, isResponsibleChild, isArchivedSubThread, visibleChildrenCount: visibleChildren, hiddenArchivedCount = 0, isArchivedRevealed, enableFamilyToggle, offerShowInFolders, onOpen = focusThread }: {
+export function ThreadRow({ threadId, status, depth = 0, readInReview, isLiftedParent, isResponsibleChild, isArchivedSubThread, visibleChildrenCount: visibleChildren, hiddenArchivedCount = 0, isArchivedRevealed, enableFamilyToggle, offerShowInFolders, onOpen = focusThread }: {
     threadId: string;
     status: ThreadStatus;
     depth?: number;
+    readInReview?: boolean;
     isLiftedParent?: boolean;
     isResponsibleChild?: boolean;
     isArchivedSubThread?: boolean;
@@ -1509,7 +1517,7 @@ export function ThreadRow({ threadId, status, depth = 0, isLiftedParent, isRespo
 
     return (
         <ThreadRowContent
-            {...threadRowLayoutProps(thread, { depth, visibleChildrenCount: visibleChildren, hiddenArchivedCount, isArchivedRevealed, enableFamilyToggle })}
+            {...threadRowLayoutProps(thread, { depth, readInReview, visibleChildrenCount: visibleChildren, hiddenArchivedCount, isArchivedRevealed, enableFamilyToggle })}
             id={meta.id}
             flipId={meta.id}
             visualStatus={visualStatus}
@@ -1553,14 +1561,16 @@ function OngoingTiles({ children }: { children?: ComponentChildren }) {
 }
 
 const ONGOING_GROUP_META: Record<OngoingGroup, { title: string; empty: string; Icon: ComponentType<{ size?: string }> }> = {
-    drafts: { title: 'Drafts', empty: 'No drafts', Icon: DraftsIcon },
+    kept: { title: 'Kept', empty: 'Pin a thread to keep it here', Icon: PinIcon },
     blocked: { title: 'Blocked', empty: 'Nothing is blocked', Icon: BlockedIcon },
     review: { title: 'Review', empty: 'Nothing to review', Icon: ReviewIcon },
     'in-flight': { title: 'In flight', empty: 'Nothing in flight', Icon: InFlightIcon },
 };
 
 function ongoingPartWord(part: OngoingPart, count: number): string {
-    return part === 'changes' && count === 1 ? 'change' : part;
+    if (count === 1 && part === 'changes') return 'change';
+    if (count === 1 && part === 'drafts') return 'draft';
+    return part;
 }
 
 function OngoingTileBreakdown({ group, rows, filter }: { group: SplitOngoingGroup; rows: readonly NestedThread[]; filter: OngoingFilter }) {
@@ -1656,6 +1666,7 @@ function OngoingList() {
                     threadId={n.thread.meta.id}
                     status={effectiveThreadStatus(n.thread)}
                     depth={n.depth}
+                    readInReview={n.readInReview}
                     offerShowInFolders
                     onOpen={openRow}
                 />)}

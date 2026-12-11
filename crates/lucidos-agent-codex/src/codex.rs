@@ -598,6 +598,7 @@ const LUCIDOS_MCP_CHILD_ENV_KEYS: &[&str] = &[
     "LUCIDOS_WORKSPACE",
     "LUCIDOS_THREAD_ID",
     "LUCIDOS_API_BASE_URL",
+    lucidos_core::lucidos_gateway_constants::ENV_RESTORE_GENERATION,
 ];
 
 fn lucidos_mcp_child_env(

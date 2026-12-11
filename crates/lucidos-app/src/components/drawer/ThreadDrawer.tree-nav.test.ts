@@ -163,7 +163,7 @@ describe('the Ongoing grouping (tiles)', () => {
   it('keys a tile apart from every section header', () => {
     const keys = [
       ...(['saved', 'current', 'archive'] as const).map(k => nodeKey(section(k))),
-      ...(['blocked', 'review', 'drafts', 'in-flight'] as const).map(g => nodeKey(tile(g))),
+      ...(['blocked', 'review', 'kept', 'in-flight'] as const).map(g => nodeKey(tile(g))),
     ];
     expect(new Set(keys).size).toBe(keys.length);
     expect(nodeKey(tile('in-flight'))).toBe(ongoingTileNavKey('in-flight'));
@@ -171,7 +171,7 @@ describe('the Ongoing grouping (tiles)', () => {
   });
 
   it('→ steps to the next tile, and stops at the last', () => {
-    const nodes = [tile('drafts'), tile('in-flight', true), groupRow('t', 'in-flight')];
+    const nodes = [tile('kept'), tile('in-flight', true), groupRow('t', 'in-flight')];
     expect(rightAction(nodes[0], nodes, 0, state())).toEqual({ type: 'focusKey', key: ongoingTileNavKey('in-flight') });
     expect(rightAction(nodes[1], nodes, 1, state())).toEqual({ type: 'none' });
   });
@@ -188,7 +188,7 @@ describe('the Ongoing grouping (tiles)', () => {
   it('opens a Blocked or Review row on what needs the user, and every other row as it was', () => {
     expect(landingGroupFor('ongoing', 'blocked')).toBe('blocked');
     expect(landingGroupFor('ongoing', 'review')).toBe('review');
-    expect(landingGroupFor('ongoing', 'drafts')).toBeNull();
+    expect(landingGroupFor('ongoing', 'kept')).toBeNull();
     expect(landingGroupFor('ongoing', 'in-flight')).toBeNull();
     expect(landingGroupFor('folders', 'blocked')).toBeNull();
   });

@@ -10,13 +10,25 @@ pub const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
 const HEADER_LEN: usize = 2 * size_of::<u64>();
 const FRESH_VERSION: &[u8] = b"fresh-v1";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Eq)]
 pub struct WorkspaceRelocation {
     target: PathBuf,
     recorded_source: PathBuf,
     source: PathBuf,
+    // On-disk header keeps `(st_dev, st_ino)` for compatibility; cross-boot
+    // checks match `st_ino` because macOS APFS reassigns `st_dev` on reboot.
     identity: (u64, u64),
     fresh_sessions: Vec<(String, String)>,
+}
+
+impl PartialEq for WorkspaceRelocation {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.recorded_source == other.recorded_source
+            && self.source == other.source
+            && self.identity.1 == other.identity.1
+            && self.fresh_sessions == other.fresh_sessions
+    }
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -123,7 +135,7 @@ impl WorkspaceRelocation {
         let runtime = fs::symlink_metadata(workspace.join(crate::HOME_DIR_NAME))?;
         if target != self.target
             || !meta.is_dir()
-            || identity(&meta) != self.identity
+            || meta.ino() != self.identity.1
             || !runtime.is_dir()
             || runtime.uid() != meta.uid()
         {
@@ -247,7 +259,7 @@ impl WorkspaceRelocation {
             return Err(invalid("unsafe relative path in relocated workspace"));
         }
         let meta = fs::symlink_metadata(&self.target)?;
-        if !meta.is_dir() || identity(&meta) != self.identity {
+        if !meta.is_dir() || meta.ino() != self.identity.1 {
             return Err(invalid("relocated workspace directory changed"));
         }
         let candidate = self.target.join(suffix);
@@ -341,6 +353,34 @@ mod tests {
             record.record_path(),
         )
         .unwrap();
+        assert!(WorkspaceRelocation::load(&new).is_err());
+    }
+
+    #[test]
+    fn relocation_survives_device_id_change_after_reboot() {
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().canonicalize().unwrap();
+        let old = parent.join("legacy/notes");
+        let new = parent.join("workspaces/notes");
+        fs::create_dir_all(new.join(crate::HOME_DIR_NAME)).unwrap();
+        let id = identity(&fs::metadata(&new).unwrap());
+        let record = WorkspaceRelocation::for_move(&new, &old, &old, id).unwrap();
+        let mut encoded = record.encode();
+        let shifted_dev = id.0.wrapping_add(5);
+        encoded[..8].copy_from_slice(&shifted_dev.to_le_bytes());
+        fs::write(record.record_path(), &encoded).unwrap();
+        fs::set_permissions(record.record_path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let loaded = WorkspaceRelocation::load(&new).unwrap().unwrap();
+        assert_eq!(loaded, record);
+        assert_eq!(
+            loaded.rebase(&old.join("repo")).unwrap(),
+            Some(new.join("repo"))
+        );
+
+        let wrong_ino = id.1.wrapping_add(1);
+        encoded[8..16].copy_from_slice(&wrong_ino.to_le_bytes());
+        fs::write(record.record_path(), &encoded).unwrap();
         assert!(WorkspaceRelocation::load(&new).is_err());
     }
 }

@@ -359,7 +359,7 @@ fn restore_status(
 }
 
 fn read_restore_status(
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
     base: &str,
     id: uuid::Uuid,
     workspace: &str,

@@ -33,7 +33,7 @@ async function landThreadHash(threadId: string): Promise<void> {
     for (let attempt = 0; ; attempt++) {
       const outcome = await focusThreadOrBootstrapResult(threadId);
       if (token !== landingToken) return;
-      if (outcome.kind === 'focused' || outcome.kind === 'awaiting') {
+      if (outcome.kind === 'focused' || outcome.kind === 'awaiting' || outcome.kind === 'superseded') {
         postClientLog('deeplink', 'route_thread_hash_landed', {
           thread: threadId,
           attempts: attempt + 1,
@@ -71,6 +71,7 @@ async function landApp({ appId, fragment, previewThreadId, params }: AppLanding)
     await verifyAppPreviewApi(appId, previewThreadId);
     const focus = await focusThreadOrBootstrapResult(previewThreadId, { revealPane: false });
     if (focus.kind === 'failed') throw focus.error;
+    if (focus.kind === 'superseded') return;
     if (focus.kind !== 'focused') throw new Error('The app preview thread is no longer available');
   }
   const opened = await openAppById(appId, 'a popout link', fragment, undefined, {

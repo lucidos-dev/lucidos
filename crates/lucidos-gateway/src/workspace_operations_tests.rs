@@ -907,6 +907,36 @@ async fn an_act_reaches_only_a_machine_made_workspace_its_caller_created() {
 }
 
 #[tokio::test]
+async fn a_stopped_act_target_names_the_start_command() {
+    let (state, _dir) = isolated();
+    let key = source(&state);
+    state.register_for_test(
+        crate::registry::Workspace::gateway_provisioned("target".into(), "Target".into(), 5555)
+            .agent_made(
+                false,
+                crate::registry::CreatedBy {
+                    workspace_id: "source".into(),
+                    thread_id: "00000000-0000-0000-0000-000000000001".into(),
+                },
+            ),
+    );
+    let response = call(
+        &state,
+        &sign(&key, None, Some("target"), discard_act()),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = body_text(response).await;
+    assert!(body.contains("not running"), "{body}");
+    assert!(
+        body.contains("lucidos workspaces start target --reason 'Run the requested operation'"),
+        "{body}"
+    );
+    assert!(state.running_engine_addresses().await.is_empty());
+}
+
+#[tokio::test]
 async fn an_act_never_rides_a_pairing() {
     let (state, _dir) = isolated();
     let key = source(&state);

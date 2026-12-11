@@ -3,11 +3,11 @@ use crate::{
     gateway, http,
     workspace::{self, BoxError},
 };
-use reqwest::{blocking::Client, Method};
+use reqwest::Method;
 use serde_json::{json, Value};
 
 pub(crate) struct ControlClient {
-    client: Client,
+    client: http::EngineClient,
     base: String,
     token: Option<String>,
 }
@@ -44,16 +44,16 @@ impl ControlClient {
                     .unwrap_or_else(|| gateway::NO_GATEWAY.into())
             })?;
         Ok(Self {
-            client,
+            client: http::EngineClient::without_generation(client),
             base,
             token,
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn direct(client: Client, base: &str, token: &str) -> Self {
+    pub(crate) fn direct(client: reqwest::blocking::Client, base: &str, token: &str) -> Self {
         Self {
-            client,
+            client: http::EngineClient::without_generation(client),
             base: base.into(),
             token: Some(token.into()),
         }

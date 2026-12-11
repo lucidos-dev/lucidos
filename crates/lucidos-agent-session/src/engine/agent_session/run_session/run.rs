@@ -1772,6 +1772,7 @@ pub(crate) impl LucidosEngine {
         let spawned = match sandbox {
             Ok(sandbox) => {
                 let args = crate::runtime::SpawnArgs {
+                    restore_generation: None,
                     worktree_path: &cwd,
                     coding_agent_kind: session_kind,
                     workspace_path: self.workspace_path(),

@@ -51,7 +51,7 @@ import { viewportIsMobile } from './utils/viewport';
 import { CameraCaptureSlot } from './components/chat/PromptInput';
 import { DashboardRail } from './components/dashboard/DashboardRail';
 import { widgetFitRequests } from './store/widgetFit';
-import { approvalOobPrompt } from './store/approvalKey';
+import { approvalPrompt } from './store/approvalKey';
 import { ApprovalOobModal } from './components/shared/ApprovalOobModal';
 
 export { startShell } from './shellStartup';
@@ -90,7 +90,7 @@ function ReleaseNoticeSlot()     { return releaseNoticeModalOpen()   ? <ReleaseN
 function MemoryChoiceSlot()      { return memoryChoiceOpen()         ? <MemoryChoice />      : null; }
 function DiagnosticDialogSlot()  { return diagnosticDialog.value     ? <DiagnosticDialog />  : null; }
 function WidgetFitCheckSlot()    { return widgetFitRequests.value.length > 0 ? <WidgetFitCheck /> : null; }
-function ApprovalOobModalSlot()  { return approvalOobPrompt.value    ? <ApprovalOobModal />  : null; }
+function ApprovalOobModalSlot()  { return approvalPrompt.value       ? <ApprovalOobModal />  : null; }
 
 const fileSearchEverOpen = signal(false);
 const searchEverywhereEverOpen = signal(false);

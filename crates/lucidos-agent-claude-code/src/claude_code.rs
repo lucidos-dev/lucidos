@@ -1910,6 +1910,7 @@ pub mod build_command_test_support {
         thread_id: uuid::Uuid,
     ) -> SpawnArgs<'a> {
         SpawnArgs {
+            restore_generation: None,
             worktree_path: worktree,
             coding_agent_kind: Default::default(),
             workspace_path: workspace,

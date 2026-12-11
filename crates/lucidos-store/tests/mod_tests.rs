@@ -2538,3 +2538,203 @@ async fn search_threads_by_text_cuts_by_title_tier_before_recency() {
 
     common::teardown_test_db(&db_name).await;
 }
+
+mod trigger_folder_grant_tests {
+    use lucidos_store::core::trigger_folder_grant::{
+        folder_refusal_reason, ScriptFolderRefusal, TriggerFolderGrant,
+    };
+
+    #[test]
+    fn a_replaced_folder_loses_its_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let folder = temp.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let grant = TriggerFolderGrant::inspect(&folder, &workspace).unwrap();
+        assert!(grant.still_valid(&workspace));
+        std::fs::rename(&folder, temp.path().join("original")).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(!grant.still_valid(&workspace));
+    }
+
+    #[test]
+    fn a_grant_survives_device_id_change_and_rejects_a_swapped_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let folder = temp.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let grant = TriggerFolderGrant::inspect(&folder, &workspace).unwrap();
+        let original = serde_json::to_value(&grant).unwrap();
+        let stored_dev = original["device"].as_u64().unwrap();
+        let stored_vol = original["volume_id"].as_str();
+        #[cfg(target_os = "macos")]
+        assert!(
+            stored_vol.is_some(),
+            "macOS volumes must expose a persistent volume_id"
+        );
+
+        if let Some(vol) = stored_vol {
+            let mut shifted = original.clone();
+            shifted["device"] = serde_json::json!(stored_dev.wrapping_add(5));
+            let reloaded: TriggerFolderGrant = serde_json::from_value(shifted).unwrap();
+            assert!(reloaded.still_valid(&workspace));
+
+            let mut other_volume = original.clone();
+            other_volume["volume_id"] = serde_json::json!(format!("{vol}-other"));
+            let reloaded: TriggerFolderGrant = serde_json::from_value(other_volume).unwrap();
+            assert!(!reloaded.still_valid(&workspace));
+        }
+
+        // A legacy grant without `volume_id` stays valid on upgrade when `(device, inode)`
+        // still match, and stays fail-closed if `device` changes.
+        let mut legacy = original;
+        legacy.as_object_mut().unwrap().remove("volume_id");
+        let unchanged_legacy: TriggerFolderGrant = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(unchanged_legacy.still_valid(&workspace));
+
+        legacy["device"] = serde_json::json!(stored_dev.wrapping_add(5));
+        let shifted_legacy: TriggerFolderGrant = serde_json::from_value(legacy).unwrap();
+        assert!(!shifted_legacy.still_valid(&workspace));
+    }
+
+    #[test]
+    fn a_script_refusal_keeps_the_script_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let folder = temp.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let grant = TriggerFolderGrant::inspect(&folder, &workspace).unwrap();
+        let refusal = ScriptFolderRefusal {
+            grant,
+            output: "Shell script error (exit 1):\nprogress line".to_string(),
+        };
+        let text = refusal.to_string();
+        assert!(text.starts_with("Shell script error (exit 1):\nprogress line"));
+        assert!(text.ends_with(&folder_refusal_reason(&refusal.grant)));
+    }
+}
+
+mod core_events_tests {
+    use lucidos_store::core::events::{
+        image_handle, walk_thread_image_handles, EventRow, ImageRef,
+    };
+    use uuid::Uuid;
+
+    #[test]
+    fn a_responses_screenshot_paths_are_not_thread_images() {
+        let events = vec![
+            EventRow::new(
+                "MessageReceived",
+                serde_json::json!({"text": "a", "user_image_hashes": ["aa11"]}),
+            ),
+            EventRow::new(
+                "ResponseGenerated",
+                serde_json::json!({"text": "b", "images": ["screenshots/page_2026.png"]}),
+            ),
+            EventRow::new(
+                "MessageReceived",
+                serde_json::json!({"text": "c", "user_image_hashes": ["bb22"]}),
+            ),
+        ];
+        assert_eq!(
+            walk_thread_image_handles(&events),
+            vec![
+                image_handle(ImageRef::BlobHash("aa11")),
+                image_handle(ImageRef::BlobHash("bb22")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_generated_image_takes_its_slot_in_the_walk() {
+        let events = vec![
+            EventRow::new(
+                "MessageReceived",
+                serde_json::json!({"text": "a", "user_image_hashes": ["aa11"]}),
+            ),
+            EventRow::new(
+                "ToolResult",
+                serde_json::json!({"name": "generate_image", "images": ["R0lGODlh"]}),
+            ),
+            EventRow::new(
+                "MessageReceived",
+                serde_json::json!({"text": "c", "user_image_hashes": ["bb22"]}),
+            ),
+        ];
+        assert_eq!(
+            walk_thread_image_handles(&events),
+            vec![
+                image_handle(ImageRef::BlobHash("aa11")),
+                image_handle(ImageRef::InlineBase64("R0lGODlh")),
+                image_handle(ImageRef::BlobHash("bb22")),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_event_creation() {
+        let payload = serde_json::json!({"path": "test.txt"});
+        let event = EventRow::new("ArtifactCreated", payload.clone());
+
+        assert_eq!(event.event_type, "ArtifactCreated");
+        assert_eq!(event.payload, payload);
+    }
+
+    #[test]
+    fn test_event_serialization() {
+        let event = EventRow::new("Test", serde_json::json!({}));
+        let json = serde_json::to_string(&event).unwrap();
+        let parsed: EventRow = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(event.id, parsed.id);
+    }
+
+    #[test]
+    fn serialized_key_set_is_the_documented_sdk_wire_shape() {
+        fn keys(row: &EventRow) -> Vec<String> {
+            let mut k: Vec<String> = serde_json::to_value(row)
+                .expect("EventRow serializes")
+                .as_object()
+                .expect("EventRow serializes to a JSON object")
+                .keys()
+                .cloned()
+                .collect();
+            k.sort();
+            k
+        }
+
+        let thread_row = EventRow {
+            thread_id: Some(Uuid::new_v4()),
+            sequence: Some(42),
+            ..EventRow::new("ChildThreadCompleted", serde_json::json!({}))
+        };
+        assert_eq!(
+            keys(&thread_row),
+            [
+                "created",
+                "event_type",
+                "id",
+                "payload",
+                "sequence",
+                "thread_id"
+            ],
+            "wire shape of a thread-scoped event row changed. Update \
+             `LucidosEvent` in packages/lucidos-sdk/src/events.ts and the Types \
+             block in system-knowhow/js-sdk/lucidos-media.md § lucidos.events in the same change.",
+        );
+
+        let domain_row = EventRow {
+            sequence: Some(7),
+            ..EventRow::new("HabitCompleted", serde_json::json!({"summary": "x"}))
+        };
+        assert_eq!(
+            keys(&domain_row),
+            ["created", "event_type", "id", "payload", "sequence"],
+            "a domain-event row must omit `thread_id` (absent, not null) so \
+             `thread_id?` stays the honest declaration on the SDK side.",
+        );
+    }
+}

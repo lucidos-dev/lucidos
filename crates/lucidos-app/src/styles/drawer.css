@@ -534,6 +534,16 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
     opacity: 1;
 }
 
+.thread-row-read .thread-row-title-text,
+.thread-row-read .thread-row-family-line {
+    color: var(--text-muted);
+}
+
+.thread-row-read .thread-row-action.pin-btn {
+    opacity: 1;
+    color: var(--accent);
+}
+
 .thread-status {
     display: flex;
     align-items: center;

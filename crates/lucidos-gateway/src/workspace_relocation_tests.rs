@@ -370,6 +370,23 @@ async fn relocation_boot_replays_intent_move_and_publication() {
 }
 
 #[tokio::test]
+async fn relocation_intent_replay_survives_device_id_change_after_reboot() {
+    let (temp, state, workspace, source) = legacy_fixture();
+    let mut intent = prepare_intent(&state, &workspace, &source);
+    intent.identity.0 = intent.identity.0.wrapping_add(5);
+    save_intent(state.app_data(), &workspace.id, &intent).unwrap();
+    rename_exclusive(&intent.source, &intent.target).unwrap();
+    drop(state);
+
+    let state = reload(&temp);
+    state.boot_all().await;
+    let registry = Registry::load(&state.inner.registry_path).unwrap();
+    let row = registry.get(&workspace.id).unwrap();
+    assert_eq!(row.resolve_dir(state.app_data()), intent.target);
+    assert!(require_no_pending_moves(state.app_data()).is_ok());
+}
+
+#[tokio::test]
 async fn relocation_boot_blocks_ambiguous_replay_and_lazy_start() {
     let (temp, state, mut workspace, source) = legacy_fixture();
     let intent = prepare_intent(&state, &workspace, &source);

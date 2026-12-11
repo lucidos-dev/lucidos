@@ -198,7 +198,7 @@ test.describe('Per-thread drafts', () => {
     await expect(draftIndicator).toHaveText('Draft');
   });
 
-  test('Drafts section appears with threads that have drafts', async ({ page }) => {
+  test('the drawer lists a never-sent draft', async ({ page }) => {
     await navigateToApp(page);
 
     const msg = uniqueMessage('drafts-section');
@@ -217,7 +217,7 @@ test.describe('Per-thread drafts', () => {
     await expect(draftRow).toBeVisible({ timeout: 5_000 });
   });
 
-  test('focused thread draft visibility in Drafts section depends on viewport', async ({ page }) => {
+  test('the focused draft is accessible from Kept on mobile and the composer on desktop', async ({ page }) => {
     await navigateToApp(page);
 
     const msg = uniqueMessage('drafts-focused');
@@ -226,13 +226,14 @@ test.describe('Per-thread drafts', () => {
 
     const input = await waitForVisibleInput(page);
     await input.fill('focused draft');
+    const threadId = await input.getAttribute('data-thread-id');
+    expect(threadId).toBeTruthy();
 
     await openThreadDrawer(page);
 
     if (isMobileViewport(page)) {
-      await showOngoingGroup(page, 'Drafts');
-      const draftsTile = page.locator('.ongoing-tile:visible', { hasText: 'Drafts' });
-      await expect(draftsTile).toBeVisible({ timeout: 5_000 });
+      await showOngoingGroup(page, 'Kept');
+      await expect(page.locator(`${threadRowFor(threadId!)}:visible .draft-indicator`)).toBeVisible({ timeout: 5_000 });
     } else {
       const visibleInput = await waitForVisibleInput(page);
       await expect(visibleInput).toHaveValue('focused draft', { timeout: 5_000 });

@@ -561,7 +561,9 @@ pub(crate) fn recover_archive_restore(
                     intent.directory.display()
                 )
             })?;
-        if crate::trash::folder_identity(&intent.directory)? != intent.identity {
+        let actual = crate::trash::folder_identity(&intent.directory)?;
+        crate::trash::require_same_mount(&intent.directory, root)?;
+        if !crate::trash::same_folder_identity(actual, intent.identity) {
             return Err("archive restore directory was replaced".into());
         }
         proof.verify(&intent.directory, gateway)?;

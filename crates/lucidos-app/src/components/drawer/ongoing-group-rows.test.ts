@@ -487,9 +487,8 @@ describe('ongoingFilterSteps', () => {
         expect(ongoingFilterSteps('review', [])).toEqual(['all']);
     });
 
-    it('gives Blocked and Drafts no filter, so a press on them only selects', () => {
+    it('gives Blocked no filter, so a press only selects', () => {
         expect(ongoingFilterSteps('blocked', blockedThreads(asMap([makeThread('q', { status: 'waiting_for_user_answer' })])).map(thread => ({ thread, depth: 0 })))).toEqual(['all']);
-        expect(ongoingFilterSteps('drafts', [])).toEqual(['all']);
     });
 });
 

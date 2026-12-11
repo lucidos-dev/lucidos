@@ -109,7 +109,7 @@ fn is_source_gateway(base: &str) -> bool {
         .is_some_and(|port| lucidos_local_token::client::origin(port) == base)
 }
 
-fn caller_proof(client: &reqwest::blocking::Client, engine: &str) -> Result<Value, BoxError> {
+fn caller_proof(client: &crate::http::EngineClient, engine: &str) -> Result<Value, BoxError> {
     let response = require_live_response(
         client
             .get(format!("{engine}/api/v1/snapshots/restore-caller"))
@@ -125,7 +125,7 @@ fn caller_proof(client: &reqwest::blocking::Client, engine: &str) -> Result<Valu
 }
 
 fn wait_restore(
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
     base: &str,
     target: &str,
     id: uuid::Uuid,
@@ -141,7 +141,7 @@ fn wait_restore(
 }
 
 fn send_once(
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
     base: &str,
     path: &str,
     target: &str,
@@ -239,6 +239,7 @@ mod tests {
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap();
+            let client = crate::http::EngineClient::without_generation(client);
             let result = send_once(
                 &client,
                 &base,
@@ -293,6 +294,7 @@ mod tests {
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap();
+            let client = crate::http::EngineClient::without_generation(client);
             let proof = caller_proof(&client, &engine);
             server.join().unwrap();
             if proved {
@@ -345,6 +347,7 @@ mod tests {
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap();
+            let client = crate::http::EngineClient::without_generation(client);
             let (actual, result) =
                 wait_restore(&client, &base, "target", id, std::time::Duration::ZERO).unwrap();
             assert_eq!(actual, code);
@@ -365,6 +368,7 @@ mod tests {
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap();
+            let client = crate::http::EngineClient::without_generation(client);
             assert!(wait_restore(
                 &client,
                 &base,

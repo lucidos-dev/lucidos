@@ -3522,7 +3522,7 @@ A `repo:` *link* in rendered markdown may name the repository by its registry `n
 ### Drawer grouping
 How the thread drawer groups its list: the *Folders grouping* or the *Ongoing grouping* (both in `system-knowhow/glossary.md`). It is `DrawerGrouping` in `store/store.ts`, persisted in `localStorage['lucidos-drawer-grouping']` by its one writer, `setDrawerGrouping`. The Ongoing grouping's selected group is `selectedOngoingGroup`, never null, persisted in `lucidos-drawer-selected-ongoing-group` by `setSelectedOngoingGroup`. An unknown stored value restores Folders and Blocked. So does a value from when the grouping was called Status or had an Idle group, and `attention`, Blocked's old name. `__tests__/drawer-grouping-owner-guard.test.ts` pins both owners.
 
-Design and decisions: ADR 0393, ADR 0394, ADR 0401, ADR 0409, `docs/plans/2026-10-08-drawer-folders-status-grouping.md`, `docs/plans/2026-10-08-drawer-grouping-followups.md` and `docs/plans/2026-10-10-agent-read-request.md`.
+Design and decisions: ADR 0393, ADR 0394, ADR 0401, ADR 0409, ADR 0886, `docs/plans/2026-10-08-drawer-folders-status-grouping.md`, `docs/plans/2026-10-08-drawer-grouping-followups.md`, `docs/plans/2026-10-10-agent-read-request.md` and `docs/plans/2026-12-11-ongoing-kept-tile-and-review-linger.md`.
 
 **The grouping button** (`ThreadGroupingButton` in `components/layout/ThreadsHeaderControls.tsx`) swaps it, in the threads header on both layouts. One slot for two groupings: its glyph is the grouping a press goes to (`otherGrouping`), since `ThreadsPaneTitle` already names the one on screen (`GROUPING_LABEL`). Its two glyphs crossfade in one `.crossfade-glyph` stack, as Filter's do. The Blocked count (`blockedThreadCount`) rides it under Folders only (`groupingButtonBadgeCount`). A press into Ongoing also picks the selected group (`ongoingGroupOnSwitch`): Blocked when badged, else the stored group while it has rows, else the first group with rows, else the stored group.
 
@@ -3531,13 +3531,13 @@ The header row holds two controls at each end: the toggle and Filter lead, Group
 **The Ongoing list** (`OngoingList`) reads `ongoingGroupLists`, the memoized `ongoingGroups()` in `family-graph.ts`, in the fixed `ONGOING_GROUPS` order. Each group reads its own predicate, so a tile counts exactly its rows, and Blocked matches its badge (`blockedThreadCount`):
 
 - **Blocked**: `threadIsBlocked`, ordered by `blockedThreads`.
-- **Review**: `threadInReview`, ordered by `reviewThreads`. It takes a settled thread with a change awaiting Apply (`changeAwaitsApply`), or a *read request* whose turn has ended (`readRequestStanding`). A change the landing lane holds awaits no Apply, and its status dot drops the diff glyph too. A wait does not hide a request (ADR 0424).
-- **Drafts**: `draftThreads`.
+- **Review**: `threadInReview`, ordered by `reviewThreads`. It takes a settled thread with a change awaiting Apply (`changeAwaitsApply`), or a *read request* whose turn has ended (`readRequestStanding`). A change the landing lane holds awaits no Apply, and its status dot drops the diff glyph too. A wait does not hide a request (ADR 0424). A read row that cleared after showing in Review lingers in `reviewLingerIds` with a READ label and accent pin. It leaves on tile or grouping change, archive, or a new turn, and never adds to the Review count.
+- **Kept**: `keptThreads`. It lists non-archived, non-held pinned threads and threads with an unsent draft.
 - **In flight**: `threadIsInFlight`, nested by `inFlightThreads`.
 
 A thread matching none is in no group. Only In flight is disjoint from the others.
 
-Review and In flight are *split groups* (`ONGOING_PARTS` in `store.ts`). Each row belongs to exactly one part (`ongoingPartOf`): Review splits into `changes` and `unread`, In flight into `running` and `waiting`. A Review row holding both a ready change and a read request counts as a change, so the parts sum to the group. The tile names each non-empty part (`OngoingTileBreakdown`).
+Review, Kept and In flight are *split groups* (`ONGOING_PARTS` in `store.ts`). Each row belongs to one part (`ongoingPartOf`): `changes` or `unread` in Review, `pinned` or `drafts` in Kept, `running` or `waiting` in In flight. A Review row with both counts as a change. A pinned draft counts as pinned. The parts therefore sum to the group, and the tile names each non-empty part (`OngoingTileBreakdown`).
 
 A press on the selected split tile steps the filter through `ongoingFilterSteps`: `all`, then each part that holds rows, and no part at all unless two do. The store keeps the choice (`ongoingFilterChoice`), and `ongoingFilter` (`family-graph.ts`) reads it as `all` once its part empties, so a filtered list is never empty. While the list shows, `OngoingList` then resets the choice, so a part that refills does not narrow the list again. Selecting a group resets the choice to `all`, and `filterOngoingRows` applies the filter.
 

@@ -220,6 +220,40 @@ export function opensAwaitingAnswer(exchange: Exchange): boolean {
   }
 }
 
+export function cardReleasesHeldMessages(event: ThreadEvent): boolean {
+  switch (event.type) {
+    case 'UserQuestionAsked':
+      return !isEngineRaisedCard(event);
+    case 'CodingAgentPermissionRequest':
+    case 'CommandPermissionRequested':
+    case 'McpPermissionRequested':
+      return true;
+    default:
+      return false;
+  }
+}
+
+export function hasUnreleasedHeldMessage(exchange: Exchange): boolean {
+  let unreleased: Set<string> | undefined;
+  let hasAnonymous = false;
+  for (const step of exchange.steps) {
+    const event = step.event;
+    if (event.type === 'MessageHeld') {
+      const id = event._eventId;
+      if (id && exchange.deliveredHeldIds?.has(id)) continue;
+      if (id) {
+        unreleased ??= new Set();
+        unreleased.add(id);
+      } else {
+        hasAnonymous = true;
+      }
+    } else if (event.type === 'HeldMessageReleased' && unreleased) {
+      unreleased.delete(event.held_message_id);
+    }
+  }
+  return hasAnonymous || (unreleased !== undefined && unreleased.size > 0);
+}
+
 export function awaitedQuestionCard(exchanges: Exchange[]): string | undefined {
   for (let i = exchanges.length - 1; i >= 0; i--) {
     const ex = exchanges[i];

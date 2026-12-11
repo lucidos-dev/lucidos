@@ -2476,7 +2476,13 @@ impl GatewayState {
                 continue;
             }
             let mut status = match stacks.get(&ws.id) {
-                Some(stack) => stack.lock().await.status(),
+                Some(stack) => {
+                    let mut status = stack.lock().await.status();
+                    if status.health == Health::Healthy && status.last_error.is_none() {
+                        status.last_error = self.snapshot_rollback_notice(&ws.id);
+                    }
+                    status
+                }
                 None => WorkspaceStatus::without_engine(
                     &ws,
                     ws.resolve_dir(self.app_data()),
@@ -3049,23 +3055,27 @@ impl GatewayState {
         &self,
         handover: &[(String, Handover)],
         drains: BTreeMap<String, stack::EngineDrain>,
+        snapshot_recovery: &HashSet<String>,
     ) -> HashSet<String> {
         let mut skip_boot: HashSet<_> = drains.keys().cloned().collect();
         for (id, drain) in drains {
             let ws = self.inner.registry.lock().unwrap().get(&id).cloned();
             if let Some(ws) = ws {
-                self.record_stop(&id);
+                if !snapshot_recovery.contains(&id) {
+                    self.record_stop(&id);
+                }
                 drain.resume(&ws.resolve_dir(self.app_data()));
             }
         }
         for (id, kind) in handover {
-            if *kind == Handover::Respawn {
+            if *kind == Handover::Respawn && !snapshot_recovery.contains(id) {
                 skip_boot.insert(id.clone());
                 let state = self.clone();
                 let id = id.clone();
                 tokio::spawn(async move { state.respawn_handed_over(&id).await });
             }
         }
+        skip_boot.extend(snapshot_recovery.iter().cloned());
         skip_boot
     }
 
@@ -3130,14 +3140,15 @@ impl GatewayState {
         &self,
         handover: &[(String, Handover)],
         drains: BTreeMap<String, stack::EngineDrain>,
-    ) {
+    ) -> HashSet<String> {
         if let Err(error) = self.recover_archive_storage() {
             crate::log_legacy!("[Gateway] archive restore recovery needs attention: {error}");
         }
         self.relocate_legacy_workspaces().await;
-        self.recover_snapshot_restores().await;
-        let skip_boot = self.launch_reload_respawns(handover, drains);
+        let snapshot_recovery = self.recover_snapshot_restores().await;
+        let skip_boot = self.launch_reload_respawns(handover, drains, &snapshot_recovery);
         self.adopt_or_start_registered(&skip_boot).await;
+        snapshot_recovery
     }
 
     /// Bring up registered workspaces on gateway startup, concurrently and
@@ -3525,7 +3536,9 @@ impl GatewayState {
         if let Some(probe) = self.inner.snapshot_test.lock().unwrap().clone() {
             assert_eq!(
                 self.snapshot_restore_status(&ws.id).unwrap().unwrap().phase,
-                snapshot_restore::Phase::RolledBack
+                probe
+                    .spawn_phase
+                    .unwrap_or(snapshot_restore::Phase::RolledBack)
             );
             probe.spawned.notify_one();
             return;
@@ -3577,7 +3590,7 @@ impl GatewayState {
                     // A retryable failure must stay OUT of `Unhealthy`: the
                     // supervisor skips an unhealthy stack entirely, so that state
                     // is the latch, not merely a label.
-                    health: if latch {
+                    health: if latch && self.snapshot_first_boot(&ws.id).is_none() {
                         Health::Unhealthy
                     } else {
                         Health::Booting
@@ -3662,6 +3675,19 @@ impl GatewayState {
             self.clear_boot_phase(id);
         }
         action
+    }
+
+    fn respawn_failure_health(
+        &self,
+        id: &str,
+        failure: &ProvisionError,
+        attempts: u32,
+        first_boot: bool,
+    ) -> Health {
+        match self.record_provision_failure(id, failure, attempts) {
+            ProvisionFailureAction::Latch if !first_boot => Health::Unhealthy,
+            _ => Health::Booting,
+        }
     }
 
     /// Ensure Postgres, then adopt a healthy already-running engine or spawn a
@@ -4566,6 +4592,10 @@ impl GatewayState {
         &self,
         ws: &Workspace,
     ) -> Result<postgres::Provisioned, ProvisionError> {
+        #[cfg(test)]
+        if self.inner.snapshot_test.lock().unwrap().is_some() {
+            return Err(ProvisionError::transient("fixture provisioning failed"));
+        }
         let _guard = self.inner.pg_lock.lock().await;
         postgres::ensure(
             &self.inner.pg_backend,
@@ -5049,7 +5079,9 @@ impl GatewayState {
     /// Replace an engine after a restart request or a supervisor-observed exit.
     /// Ensure the database again and record provisioning or spawn failures.
     async fn respawn_stack(&self, s: &mut StackRuntime, window: RespawnWindow) {
-        if self.snapshot_restore_blocks(&s.ws.id) {
+        let first_boot = matches!(window, RespawnWindow::Preserve)
+            && self.retryable_snapshot_first_boot(&s.ws.id).is_some();
+        if !first_boot && self.snapshot_restore_blocks(&s.ws.id) {
             return;
         }
         match window {
@@ -5088,15 +5120,8 @@ impl GatewayState {
             Err(e) => {
                 // `restart_attempts` was incremented above, so it is this
                 // attempt's number.
-                s.health = match self.record_provision_failure(&s.ws.id, &e, s.restart_attempts) {
-                    ProvisionFailureAction::Latch => Health::Unhealthy,
-                    // Put the stack back under supervision. That matters when
-                    // this respawn came from the picker's Retry on an already
-                    // LATCHED workspace: leaving it `Unhealthy` makes the
-                    // supervisor skip it again, so the retrying message just
-                    // recorded would promise attempts that never come.
-                    ProvisionFailureAction::Retry => Health::Booting,
-                };
+                s.health =
+                    self.respawn_failure_health(&s.ws.id, &e, s.restart_attempts, first_boot);
                 s.last_error = Some(format!("postgres: {}", e.message));
                 return;
             }
@@ -5124,10 +5149,8 @@ impl GatewayState {
                 // Recorded like the first attempt's, so the splash names the
                 // cause and the give-up restates it.
                 let e = spawn_failure(e);
-                s.health = match self.record_provision_failure(&s.ws.id, &e, s.restart_attempts) {
-                    ProvisionFailureAction::Latch => Health::Unhealthy,
-                    ProvisionFailureAction::Retry => Health::Booting,
-                };
+                s.health =
+                    self.respawn_failure_health(&s.ws.id, &e, s.restart_attempts, first_boot);
                 s.last_error = Some(e.message);
             }
         }
@@ -5210,6 +5233,7 @@ impl GatewayState {
             // ordering so a concurrent delete is observed as absent.
             let present = self.inner.stacks.lock().await.contains_key(&t.id);
             if self.reload_owns_respawn(&t.id)
+                || self.snapshot_restore_held(&t.id)
                 || probe_result_is_stale(present, t.last_spawn, s.last_spawn, s.health)
             {
                 continue;
@@ -5295,6 +5319,10 @@ impl GatewayState {
                 SuperviseAction::Booting => s.health = Health::Booting,
                 SuperviseAction::Wait => {}
                 SuperviseAction::MarkUnhealthy => {
+                    if self.retryable_snapshot_first_boot(&t.id).is_some() {
+                        self.queue_failed_snapshot_first_boot(&t.id);
+                        continue;
+                    }
                     s.health = Health::Unhealthy;
                     // Gave up auto-respawning, so drop the phase: the last
                     // label would otherwise lie about a dead engine.
@@ -6008,13 +6036,18 @@ pub async fn run(
         .lock()
         .unwrap()
         .extend(handed_over.iter().map(|(id, _)| id.clone()));
-    if state.inner.disposable.is_none() {
+    let snapshot_recovery = if state.inner.disposable.is_none() {
         state
             .boot_registered_workspaces(&handed_over, reload_metadata.drains)
-            .await;
-    }
+            .await
+    } else {
+        HashSet::new()
+    };
 
     for (id, kind) in handed_over {
+        if snapshot_recovery.contains(&id) {
+            continue;
+        }
         let restarter = state.clone();
         match kind {
             Handover::Restart => {
@@ -9241,6 +9274,7 @@ mod tests {
         state.launch_reload_respawns(
             &[("dev".into(), Handover::Respawn)],
             BTreeMap::from([("dev".into(), stack::EngineDrain::default())]),
+            &HashSet::new(),
         );
 
         assert!(state.stop_record("dev").is_some());

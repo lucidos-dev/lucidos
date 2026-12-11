@@ -288,6 +288,7 @@ Core terms (continued).
 - Grouping button
 - Folders grouping
 - Ongoing grouping
+- Kept
 - In flight
 - Blocked
 - Root thread

@@ -43,6 +43,14 @@ export function focusIntoPane(el: HTMLElement | null): void {
   if (pane) focusedPane.value = pane;
 }
 
+function overlayIsOpen(): boolean {
+  return document.documentElement.hasAttribute('data-overlay-open');
+}
+
+export function focusIntoPaneUnlessOverlay(el: HTMLElement | null): void {
+  if (!overlayIsOpen()) focusIntoPane(el);
+}
+
 export const PANE_FOCUS_REGION: Record<FocusedPane, string> = {
   drawer: '.thread-drawer-list > .thread-drawer-tree',
   thread: '.thread-view .thread-content',
@@ -83,8 +91,7 @@ function focusPaneSurface(pane: FocusedPane, force: boolean): void {
     const active = document.activeElement;
     if (!force) {
       const focusInsidePane = active instanceof HTMLElement && container.contains(active);
-      const overlayOpen = document.documentElement.hasAttribute('data-overlay-open');
-      if (!shouldReconcilePaneFocus({ mobile: false, overlayOpen, focusInsidePane })) return;
+      if (!shouldReconcilePaneFocus({ mobile: false, overlayOpen: overlayIsOpen(), focusInsidePane })) return;
       if (isTextInput(active)) return;
     }
     const scroll = paneScrollRegion(pane, container);

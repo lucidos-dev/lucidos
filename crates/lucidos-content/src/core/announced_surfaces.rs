@@ -800,6 +800,13 @@ pub const TABLES: &[TableRule] = &[
         },
     },
     TableRule {
+        table: "thread_messages",
+        owners: &[],
+        announcement: Announcement::Projection {
+            of: "MessageReceived and ResponseGenerated rows in events, maintained by Postgres triggers for thread search",
+        },
+    },
+    TableRule {
         table: "thread_summaries",
         owners: &[
             "api/threads/delete.rs",

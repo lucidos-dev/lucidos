@@ -53,7 +53,7 @@ pub(crate) fn cmd_await_event(ws: &Workspace, args: AwaitEventArgs<'_>) -> Resul
 fn send_await_event(
     url: &str,
     body: &Value,
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
 ) -> Result<(), BoxError> {
     send_and_print_with_timeout_note(
         "POST",
@@ -88,6 +88,7 @@ mod tests {
             .timeout(Duration::from_millis(150))
             .build()
             .expect("build");
+        let client = crate::http::EngineClient::without_generation(client);
         let url = format!("http://127.0.0.1:{port}/api/v1/threads/t/event-waits");
         let body = json!({
             "on": [{"event_type": "ChangeProposed"}],
@@ -123,6 +124,7 @@ mod tests {
             .timeout(Duration::from_secs(2))
             .build()
             .expect("build");
+        let client = crate::http::EngineClient::without_generation(client);
         let url = format!("http://127.0.0.1:{port}/api/v1/threads/t/event-waits");
         let body = json!({
             "on": [{"event_type": "ChangeProposed"}],

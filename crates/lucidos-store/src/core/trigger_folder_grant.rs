@@ -2,11 +2,27 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub struct TriggerFolderGrant {
     pub folder: PathBuf,
+    // Keep `device` for legacy grants and mounts without a persistent volume ID.
     device: u64,
     inode: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_id: Option<String>,
+}
+
+impl PartialEq for TriggerFolderGrant {
+    fn eq(&self, other: &Self) -> bool {
+        if self.folder != other.folder || self.inode != other.inode {
+            return false;
+        }
+        match (&self.volume_id, &other.volume_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.device == other.device,
+            _ => false,
+        }
+    }
 }
 
 impl TriggerFolderGrant {
@@ -32,6 +48,7 @@ impl TriggerFolderGrant {
             }
             let meta = folder.metadata().ok()?;
             meta.is_dir().then(|| Self {
+                volume_id: volume_id(&folder),
                 folder,
                 device: meta.dev(),
                 inode: meta.ino(),
@@ -44,28 +61,106 @@ impl TriggerFolderGrant {
         }
     }
 
-    pub fn still_valid(&self, workspace: &Path) -> bool {
-        Self::inspect(&self.folder, workspace).as_ref() == Some(self)
+    /// Check whether this persisted or card-recorded grant still matches `live`.
+    ///
+    /// When both sides carry a persistent `volume_id`, `device` is ignored so the
+    /// grant survives reboot `st_dev` renumbering while rejecting swapped volumes.
+    /// A legacy grant without `volume_id` still matches a live folder on the same
+    /// `(device, inode)` so upgrades never invalidate existing grants.
+    pub fn matches_live(&self, live: &Self) -> bool {
+        if self.folder != live.folder || self.inode != live.inode {
+            return false;
+        }
+        match (&self.volume_id, &live.volume_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, _) => self.device == live.device,
+            (Some(_), None) => false,
+        }
     }
+
+    pub fn has_volume_id(&self) -> bool {
+        self.volume_id.is_some()
+    }
+
+    pub fn would_downgrade(&self, held: &[Self]) -> bool {
+        !self.has_volume_id()
+            && held
+                .iter()
+                .any(|existing| existing.folder == self.folder && existing.has_volume_id())
+    }
+
+    pub fn still_valid(&self, workspace: &Path) -> bool {
+        Self::inspect(&self.folder, workspace).is_some_and(|live| self.matches_live(&live))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn volume_id(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sfs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `statfs` reads a NUL-terminated path and fills `sfs` on success.
+    if unsafe { libc::statfs(c_path.as_ptr(), sfs.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: zero return guarantees `sfs` holds a NUL-terminated `f_mntonname`.
+    let sfs = unsafe { sfs.assume_init() };
+    #[repr(C)]
+    struct VolUuid {
+        length: u32,
+        returned: libc::attribute_set_t,
+        uuid: [u8; 16],
+    }
+    let mut list = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut buf = std::mem::MaybeUninit::<VolUuid>::zeroed();
+    // SAFETY: `f_mntonname` is NUL-terminated and `buf` matches the requested attributes.
+    let rc = unsafe {
+        libc::getattrlist(
+            sfs.f_mntonname.as_ptr(),
+            (&mut list as *mut libc::attrlist).cast(),
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of::<VolUuid>(),
+            0,
+        )
+    };
+    // SAFETY: `buf` was zeroed and filled by `getattrlist` on zero return.
+    let buf = (rc == 0).then(|| unsafe { buf.assume_init() })?;
+    let has_uuid = (buf.length as usize) >= std::mem::size_of::<VolUuid>()
+        && (buf.returned.volattr & libc::ATTR_VOL_UUID) != 0
+        && buf.uuid != [0u8; 16];
+    has_uuid.then(|| uuid::Uuid::from_bytes(buf.uuid).to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn volume_id(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `statvfs` reads a NUL-terminated path and fills `vfs` on success.
+    if unsafe { libc::statvfs(c_path.as_ptr(), vfs.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: zero return guarantees `vfs` is initialized.
+    let fsid = unsafe { vfs.assume_init() }.f_fsid;
+    (fsid != 0).then(|| format!("fsid:{fsid:016x}"))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn volume_id(_path: &Path) -> Option<String> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_replaced_folder_loses_its_grant() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        let folder = temp.path().join("outside");
-        std::fs::create_dir(&workspace).unwrap();
-        std::fs::create_dir(&folder).unwrap();
-        let grant = TriggerFolderGrant::inspect(&folder, &workspace).unwrap();
-        assert!(grant.still_valid(&workspace));
-        std::fs::rename(&folder, temp.path().join("original")).unwrap();
-        std::fs::create_dir(&folder).unwrap();
-        assert!(!grant.still_valid(&workspace));
-    }
 
     struct Outside {
         _temp: tempfile::TempDir,
@@ -149,19 +244,6 @@ mod tests {
         set_mode(&locked, 0o555);
         assert_eq!(refused(&outside, &locked.join("new")), None);
         set_mode(&locked, 0o755);
-    }
-
-    #[test]
-    fn a_script_refusal_keeps_the_script_output() {
-        let outside = outside();
-        let grant = refused(&outside, &outside.folder.join("new")).unwrap();
-        let refusal = ScriptFolderRefusal {
-            grant,
-            output: "Shell script error (exit 1):\nprogress line".to_string(),
-        };
-        let text = refusal.to_string();
-        assert!(text.starts_with("Shell script error (exit 1):\nprogress line"));
-        assert!(text.ends_with(&folder_refusal_reason(&refusal.grant)));
     }
 }
 

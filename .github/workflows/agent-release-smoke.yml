@@ -67,7 +67,9 @@ jobs:
           ARTIFACT="$SCRATCH/artifact"
           curl --fail --silent --show-error --location \
             --proto '=https' --proto-redir '=https' \
-            --max-time 120 --output "$ARTIFACT" "$SMOKE_URL"
+            --retry 4 --retry-connrefused --retry-delay 5 \
+            --retry-max-time 240 --max-time 120 \
+            --output "$ARTIFACT" "$SMOKE_URL"
 
           ACTUAL="$(shasum -a 256 "$ARTIFACT" | awk '{print $1}')"
           EXPECTED="$(printf '%s' "$SMOKE_SHA256" | tr '[:upper:]' '[:lower:]')"

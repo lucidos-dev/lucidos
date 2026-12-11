@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 
 export const FAKE_VERSION = '2.1.311';
 export const NO_RULE_REPLY = 'fake-claude-code: no rule for this prompt';
@@ -77,6 +78,44 @@ function flagValue(argv, name) {
   return at >= 0 ? argv[at + 1] : undefined;
 }
 
+const runHook = promisify(execFile);
+
+function restoredQuestionProbe({ cli, foreignThread, staleGeneration }, sessionId) {
+  const toolInput = { questions: [{ question: 'Continue after restore?', options: [{ label: 'Continue' }] }] };
+  const ask = async (variant, overrides = {}) => {
+    const pending = runHook(cli, ['ask-user-question-hook'], {
+      env: { ...process.env, LUCIDOS_PRIVATE_DIR: process.cwd(), ...overrides },
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    pending.child.stdin.end(JSON.stringify({
+      session_id: sessionId,
+      tool_use_id: `toolu_snapshot_${variant}`,
+      tool_input: toolInput,
+    }));
+    const { stdout } = await pending;
+    return JSON.parse(stdout).hookSpecificOutput;
+  };
+  return {
+    toolUse: { type: 'tool_use', id: 'toolu_snapshot_fresh', name: 'AskUserQuestion', input: toolInput },
+    async run() {
+      const missing = await ask('missing', { LUCIDOS_RESTORE_GENERATION: undefined });
+      const stale = await ask('stale', { LUCIDOS_RESTORE_GENERATION: staleGeneration });
+      const invalid = await ask('invalid', { LUCIDOS_AGENT_ORIGIN_TOKEN: 'invalid' });
+      const foreign = await ask('foreign', { LUCIDOS_THREAD_ID: foreignThread });
+      const fresh = await ask('fresh');
+      return {
+        text: JSON.stringify({ missing, stale, invalid, foreign, fresh }),
+        result: {
+          type: 'tool_result', tool_use_id: 'toolu_snapshot_fresh',
+          content: JSON.stringify(fresh.updatedInput?.answers ?? fresh.permissionDecisionReason),
+          is_error: fresh.permissionDecision !== 'allow',
+        },
+      };
+    },
+  };
+}
+
 export function createSession(argv, cwd, turnMs = DEFAULT_TURN_MS, effort = NO_EFFORT, answer = replyTo, restricted = new Set(), mcpServers = [], toolCallFor = () => undefined) {
   const sessionId = flagValue(argv, '--resume') ?? randomUUID();
   let model;
@@ -135,7 +174,7 @@ export function createSession(argv, cwd, turnMs = DEFAULT_TURN_MS, effort = NO_E
     }
     out.push({ ...line, session_id: sessionId, timestamp: new Date().toISOString(), isReplay: true });
     const prompt = promptText(line.message?.content);
-    const text = answer(prompt, effort);
+    const response = answer(prompt, effort, sessionId);
     const id = `msg_fake_${randomUUID().replaceAll('-', '')}`;
     const message = { model, id, type: 'message', role: 'assistant', usage };
     const tool = toolCallFor(prompt);
@@ -144,7 +183,7 @@ export function createSession(argv, cwd, turnMs = DEFAULT_TURN_MS, effort = NO_E
       { type: 'assistant', session_id: sessionId, parent_tool_use_id: null, message: { ...message, id: `${id}_tool`, content: [{ type: 'tool_use', id: toolUseId, name: tool, input: {} }] } },
       { type: 'user', session_id: sessionId, parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: 'Authentication required', is_error: true }] } },
     ];
-    const reply = [
+    const reply = (text) => [
       ...toolCall,
       { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'message_start', message: { ...message, content: [] } } },
       { type: 'assistant', session_id: sessionId, parent_tool_use_id: null, message: { ...message, content: [{ type: 'text', text }] } },
@@ -159,7 +198,25 @@ export function createSession(argv, cwd, turnMs = DEFAULT_TURN_MS, effort = NO_E
       type: 'result', subtype: 'error_during_execution', is_error: true, session_id: sessionId,
       duration_ms: 0, num_turns: 1, stop_reason: null, usage, uuid: randomUUID(),
     }];
-    return { now: out, later: reply, interrupted, isTurn: true, delayMs: turnDurationMs(prompt, turnMs) };
+    const timing = { interrupted, isTurn: true, delayMs: turnDurationMs(prompt, turnMs) };
+    if (typeof response === 'string') {
+      return { now: out, later: reply(response), ...timing };
+    }
+    out.push({
+      type: 'assistant', session_id: sessionId, parent_tool_use_id: null,
+      message: { ...message, id: `${id}_question`, content: [response.toolUse] },
+    });
+    return {
+      now: out,
+      async finish() {
+        const { text, result } = await response.run();
+        return [
+          { type: 'user', session_id: sessionId, parent_tool_use_id: null, message: { role: 'user', content: [result] } },
+          ...reply(text),
+        ];
+      },
+      ...timing,
+    };
   }
 
   return {
@@ -192,7 +249,7 @@ export function main(argv, options = {}) {
     return;
   }
   const turnMs = Number(process.env.FAKE_CLAUDE_CODE_TURN_MS ?? DEFAULT_TURN_MS);
-  const answer = (prompt, effort) => {
+  const answer = (prompt, effort, sessionId) => {
     const override = options.answer?.(prompt);
     if (override !== undefined) return override;
     const fitRenderer = turnText(prompt).match(/Probe fit renderer: (\{[^\n]*\})/);
@@ -215,6 +272,10 @@ export function main(argv, options = {}) {
       const link = result.stdout?.match(/thread:[a-zA-Z0-9_@.-]+\/[a-f0-9-]{36}/)?.[0] ?? null;
       return JSON.stringify({ code: result.status ?? 4, data, link,
         liveness: result.stderr?.includes('# thread:') ?? false });
+    }
+    const restoredQuestion = turnText(prompt).match(/Probe restored question hook: (\{[^\n]*\})/);
+    if (restoredQuestion) {
+      return restoredQuestionProbe(JSON.parse(restoredQuestion[1]), sessionId);
     }
     const restoreCli = turnText(prompt).match(/Probe snapshot CLI restore: (\{[^\n]*\})/);
     if (restoreCli) {
@@ -244,7 +305,7 @@ export function main(argv, options = {}) {
   let interruptTurn = () => {};
   const input = createInterface({ input: process.stdin });
   input.on('line', (raw) => {
-    const { now, later, interrupted, isTurn, failToStart, interrupt, delayMs } = session.handle(raw);
+    const { now, later, finish, interrupted, isTurn, failToStart, interrupt, delayMs } = session.handle(raw);
     if (failToStart !== undefined) {
       process.stderr.write(`${failToStart}\n`, () => process.exit(1));
       return;
@@ -256,12 +317,13 @@ export function main(argv, options = {}) {
     }
     turns = turns.then(async () => {
       print(now);
+      const reply = finish ? await finish() : later;
       const wasInterrupted = await new Promise((done) => {
         const timer = setTimeout(() => done(false), delayMs);
         interruptTurn = () => { clearTimeout(timer); done(true); };
       });
       interruptTurn = () => {};
-      print(wasInterrupted ? interrupted : later);
+      print(wasInterrupted ? interrupted : reply);
     });
   });
 }

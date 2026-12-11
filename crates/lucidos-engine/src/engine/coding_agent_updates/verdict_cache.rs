@@ -5,14 +5,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::verdicts::{
-    has_trusted_keys, parse_unverified, Feed, VerifiedFeed, VerifyError, FEED_URL, SIGNATURE_URL,
+    has_trusted_keys, parse_unverified, Feed, VerifiedFeed, VerifyError, FEED_URL, MAX_FEED_BYTES,
+    MAX_SIGNATURE_BYTES, SIGNATURE_URL,
 };
 use crate::engine::managed_binary::{
     fetch_bounded_metadata, lock_named_wait, InstallError, RootLock,
 };
 
-const MAX_FEED_BYTES: u64 = 1024 * 1024;
-const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 // JSON string escaping takes at most six bytes per input byte.
 const MAX_ENVELOPE_BYTES: u64 = 6 * (MAX_FEED_BYTES + MAX_SIGNATURE_BYTES) + 128;
 const PUBLISH_LOCK: &str = ".publish.lock";

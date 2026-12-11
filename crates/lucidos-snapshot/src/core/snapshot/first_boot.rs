@@ -3,6 +3,7 @@
 //! must durably settle the restored log and install the restore generation first.
 use super::{restore_database, BoxError};
 use lucidos_events::engine::event_bus::EventEmitter;
+use lucidos_events::engine::thread_events::{ActorMode, MessageOrigin};
 use lucidos_store::core::secret_store::{boot, key_store::KeyStore};
 
 pub struct RestoreBoot<'owner> {
@@ -151,24 +152,48 @@ impl VerifiedRestoreBoot<'_> {
     }
 }
 
-/// INVARIANT: Only the two independently authenticated restore origins may announce a
-/// restore. Freeze display metadata in external evidence, never re-resolve it
-/// after a lost append (the restored database may contain a different name).
+enum RestoreActor<'a> {
+    Device(&'a str),
+    Workspace { id: &'a str, mode: ActorMode },
+    OwningAgent(&'a str),
+}
+
+impl<'a> TryFrom<&'a MessageOrigin> for RestoreActor<'a> {
+    type Error = &'static str;
+
+    fn try_from(actor: &'a MessageOrigin) -> Result<Self, Self::Error> {
+        match actor {
+            MessageOrigin::Device { device_id } => Ok(Self::Device(device_id)),
+            MessageOrigin::Workspace {
+                workspace, mode, ..
+            } => Ok(Self::Workspace {
+                id: workspace,
+                mode: *mode,
+            }),
+            MessageOrigin::OwningAgent { workspace_id, .. } => Ok(Self::OwningAgent(workspace_id)),
+            _ => Err("snapshot_restore_actor_invalid"),
+        }
+    }
+}
+
+/// INVARIANT: Admission checks that first boot can label the authenticated origin.
+pub fn validate_restore_actor(actor: &MessageOrigin) -> Result<(), &'static str> {
+    RestoreActor::try_from(actor).map(drop)
+}
+
+/// Freeze display metadata in external evidence so retries reuse the same label.
 async fn restore_actor_label(
     pool: &sqlx::PgPool,
-    actor: &lucidos_events::engine::thread_events::MessageOrigin,
+    actor: &MessageOrigin,
 ) -> Result<String, BoxError> {
-    use lucidos_events::engine::thread_events::MessageOrigin;
-    match actor {
-        MessageOrigin::Device { device_id } => Ok(format!(
+    Ok(match RestoreActor::try_from(actor)? {
+        RestoreActor::Device(device_id) => format!(
             "owner device {}",
             lucidos_store::core::devices::DeviceStore::friendly_name(pool, device_id).await
-        )),
-        MessageOrigin::Workspace {
-            workspace, mode, ..
-        } => Ok(format!("{} from workspace `{workspace}`", mode.as_str())),
-        _ => Err("snapshot_restore_actor_invalid".into()),
-    }
+        ),
+        RestoreActor::Workspace { id, mode } => format!("{} from workspace `{id}`", mode.as_str()),
+        RestoreActor::OwningAgent(id) => format!("owning agent from workspace `{id}`"),
+    })
 }
 
 impl<'owner> RestoreBoot<'owner> {
@@ -387,6 +412,15 @@ pub fn pending_fixture(
     workspace: &std::path::Path,
     store: &super::store::Store,
 ) -> super::journal::Journal {
+    pending_fixture_as(workspace, store, None)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn pending_fixture_as(
+    workspace: &std::path::Path,
+    store: &super::store::Store,
+    actor: Option<MessageOrigin>,
+) -> super::journal::Journal {
     use super::{
         handle::Handle,
         journal::{Journal, Phase},
@@ -396,7 +430,7 @@ pub fn pending_fixture(
     let mut journal = Journal::new(
         store.workspace_id.clone(),
         fixture.handle,
-        fixture.captured_by,
+        actor.unwrap_or(fixture.captured_by),
         None,
     );
     store.save_journal(&journal).unwrap();
@@ -432,6 +466,77 @@ impl<'owner> RestoreBoot<'owner> {
 mod tests {
     use super::*;
     use lucidos_store::{core::secret_store::key_store::TestKeyStore, test_support::*};
+
+    #[tokio::test]
+    async fn owning_agent_restore_first_boot_completes() {
+        use super::super::{journal::Phase, store::Store};
+
+        let (pool, database) = setup_test_db().await;
+        let tree = tempfile::tempdir().unwrap();
+        let workspace = tree.path().join("workspace");
+        let root = tree.path().join("store");
+        let store = Store::at(root.clone(), "demo").unwrap();
+        pending_fixture_as(
+            &workspace,
+            &store,
+            Some(MessageOrigin::OwningAgent {
+                workspace_id: "creator".into(),
+                thread_id: uuid::Uuid::new_v4(),
+            }),
+        );
+        let owner =
+            lucidos_owner_lock::OwnerLock::acquire(&tree.path().join("owner.lock")).unwrap();
+        let guard = RestoreBoot::acquire_at(&owner, &workspace, database.clone(), store).unwrap();
+        let boundary = guard.install_boundary(&pool).await.unwrap();
+        let verified = VerifiedRestoreBoot { guard, boundary };
+        let bus = MockEventEmitter::with_pool(pool.clone());
+        verified.complete(&pool, &bus).await.unwrap();
+
+        let store = Store::existing_at(root, "demo".into()).unwrap();
+        let journal = store.journals().unwrap().remove(0);
+        assert_eq!(journal.phase(), Phase::Completed);
+        assert!(read_marker(&workspace).unwrap().is_none());
+        assert_eq!(
+            journal.announcement.unwrap().actor_label.as_deref(),
+            Some("owning agent from workspace `creator`")
+        );
+        pool.close().await;
+        teardown_test_db(&database).await;
+    }
+
+    #[tokio::test]
+    async fn restore_labels_cover_all_admitted_origins() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let source = MessageOrigin::Workspace {
+            workspace: "source".into(),
+            caller_gateway: None,
+            routing_gateway: None,
+            thread_id: Some(uuid::Uuid::new_v4()),
+            event_id: None,
+            user_agent: None,
+            mode: ActorMode::Agent,
+            verdict: None,
+            remote_start: None,
+        };
+        assert!(validate_restore_actor(&source).is_ok());
+        assert_eq!(
+            restore_actor_label(&pool, &source).await.unwrap(),
+            "agent from workspace `source`"
+        );
+        assert!(validate_restore_actor(&MessageOrigin::Device {
+            device_id: "test-device".into()
+        })
+        .is_ok());
+        assert!(validate_restore_actor(&MessageOrigin::OwningAgent {
+            workspace_id: "creator".into(),
+            thread_id: uuid::Uuid::new_v4(),
+        })
+        .is_ok());
+        assert!(validate_restore_actor(&MessageOrigin::System).is_err());
+        assert!(restore_actor_label(&pool, &MessageOrigin::System)
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn restore_announcement_retries_use_frozen_external_evidence() {

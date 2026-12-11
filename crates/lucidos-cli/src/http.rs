@@ -1,6 +1,13 @@
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
+use lucidos_gateway_constants::{ENV_RESTORE_GENERATION, HEADER_RESTORE_GENERATION};
+use reqwest::{
+    blocking::{Client, ClientBuilder, RequestBuilder},
+    header::HeaderValue,
+    IntoUrl, Method, Url,
+};
+
 use crate::workspace::{BoxError, Workspace};
 
 pub(crate) const HEADER_AGENT_ORIGIN_TOKEN: &str = "x-lucidos-agent-origin-token";
@@ -67,33 +74,105 @@ fn self_workspace_name() -> Option<String> {
     Some(name)
 }
 
-pub(crate) fn client() -> Result<reqwest::blocking::Client, BoxError> {
-    engine_client_builder()
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e).into())
+pub(crate) struct EngineClient {
+    inner: Client,
+    restore_generation: Option<SessionGeneration>,
 }
 
-fn engine_client_builder() -> reqwest::blocking::ClientBuilder {
+struct SessionGeneration {
+    engine_url: Url,
+    header: HeaderValue,
+}
+
+impl SessionGeneration {
+    fn new(workspace: &std::path::Path, value: &str, has_origin: bool) -> Option<Self> {
+        if !has_origin {
+            return None;
+        }
+        // Use the workspace's recorded engine, independent of routing overrides.
+        let engine = crate::workspace::resolve(workspace, Some(workspace)).ok()?;
+        Some(Self {
+            engine_url: Url::parse(&engine.base_url()).ok()?,
+            header: HeaderValue::from_str(value).ok()?,
+        })
+    }
+
+    fn from_env() -> Option<Self> {
+        let root = std::env::var_os(ENV_WORKSPACE)?;
+        let value = std::env::var(ENV_RESTORE_GENERATION).ok()?;
+        Self::new(std::path::Path::new(&root), &value, has_origin_token())
+    }
+}
+
+impl EngineClient {
+    pub(crate) fn without_generation(inner: Client) -> Self {
+        Self {
+            inner,
+            restore_generation: None,
+        }
+    }
+
+    pub(crate) fn request(&self, method: Method, url: impl IntoUrl) -> RequestBuilder {
+        if let Some(generation) = &self.restore_generation {
+            if let Ok(parsed) = Url::parse(url.as_str()) {
+                if parsed.origin() == generation.engine_url.origin()
+                    && parsed.path().starts_with("/api/v1/")
+                {
+                    // This header stays on the request when the retry path clones it.
+                    return self
+                        .inner
+                        .request(method, parsed)
+                        .header(HEADER_RESTORE_GENERATION, generation.header.clone());
+                }
+            }
+        }
+        self.inner.request(method, url)
+    }
+
+    pub(crate) fn get(&self, url: impl IntoUrl) -> RequestBuilder {
+        self.request(Method::GET, url)
+    }
+
+    pub(crate) fn post(&self, url: impl IntoUrl) -> RequestBuilder {
+        self.request(Method::POST, url)
+    }
+
+    pub(crate) fn put(&self, url: impl IntoUrl) -> RequestBuilder {
+        self.request(Method::PUT, url)
+    }
+
+    pub(crate) fn delete(&self, url: impl IntoUrl) -> RequestBuilder {
+        self.request(Method::DELETE, url)
+    }
+}
+
+pub(crate) fn client() -> Result<EngineClient, BoxError> {
+    build_engine_client(engine_client_builder())
+}
+
+fn build_engine_client(builder: ClientBuilder) -> Result<EngineClient, BoxError> {
+    let inner = builder
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+    Ok(EngineClient {
+        inner,
+        restore_generation: SessionGeneration::from_env(),
+    })
+}
+
+fn engine_client_builder() -> ClientBuilder {
     lucidos_local_token::client::blocking_client_builder()
         .default_headers(default_headers_from_env())
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
 }
 
-pub(crate) fn client_with_timeout(
-    timeout: std::time::Duration,
-) -> Result<reqwest::blocking::Client, BoxError> {
-    engine_client_builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e).into())
+pub(crate) fn client_with_timeout(timeout: std::time::Duration) -> Result<EngineClient, BoxError> {
+    build_engine_client(engine_client_builder().timeout(timeout))
 }
 
-pub(crate) fn permission_prompt_client() -> Result<reqwest::blocking::Client, BoxError> {
-    engine_client_builder()
-        .timeout(None)
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e).into())
+pub(crate) fn permission_prompt_client() -> Result<EngineClient, BoxError> {
+    build_engine_client(engine_client_builder().timeout(None))
 }
 
 const DEFAULT_CONNECT_WAIT: Duration = Duration::from_secs(30);
@@ -659,10 +738,76 @@ mod tests {
 
     const BOOT_RESPONSE: &str = "503 Service Unavailable\r\nX-Lucidos-Engine-Booting: 1";
 
+    fn recorded_workspace(port: u16) -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = workspace.path().join(".lucidos");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::write(
+            runtime.join("ports"),
+            format!("API_PORT={port}\nPROTO=http\n"),
+        )
+        .unwrap();
+        workspace
+    }
+
+    #[test]
+    fn only_a_session_request_to_its_own_engine_carries_the_generation() {
+        use lucidos_gateway_constants::NO_RESTORE_GENERATION;
+
+        let (port, own_request) = spawn_capturing_server();
+        let workspace = recorded_workspace(port);
+        let client = EngineClient {
+            inner: Client::new(),
+            restore_generation: SessionGeneration::new(
+                workspace.path(),
+                NO_RESTORE_GENERATION,
+                true,
+            ),
+        };
+        let own = format!("http://127.0.0.1:{port}");
+        let endpoint = format!("{own}/api/v1/internal/ask-user-question");
+        client.post(&endpoint).send().unwrap();
+        let sent = own_request.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(sent.contains(&format!(
+            "{HEADER_RESTORE_GENERATION}: {NO_RESTORE_GENERATION}\r\n"
+        )));
+
+        let (peer_port, peer_request) = spawn_capturing_server();
+        client
+            .post(format!(
+                "http://127.0.0.1:{peer_port}/api/v1/internal/ask-user-question"
+            ))
+            .send()
+            .unwrap();
+        let sent = peer_request.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!sent.contains(HEADER_RESTORE_GENERATION));
+
+        let routed = client
+            .post(format!("{own}/peer/api/v1/internal/ask-user-question"))
+            .build()
+            .unwrap();
+        assert!(!routed.headers().contains_key(HEADER_RESTORE_GENERATION));
+
+        let standalone = EngineClient {
+            inner: Client::new(),
+            restore_generation: SessionGeneration::new(
+                workspace.path(),
+                NO_RESTORE_GENERATION,
+                false,
+            ),
+        };
+        let request = standalone.post(endpoint).build().unwrap();
+        assert!(!request.headers().contains_key(HEADER_RESTORE_GENERATION));
+    }
+
     #[test]
     fn a_boot_rejection_retries_a_clonable_post_past_the_connect_budget() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let workspace = recorded_workspace(port);
+        let generation = uuid::Uuid::new_v4().to_string();
+        let generation_header = format!("{HEADER_RESTORE_GENERATION}: {generation}\r\n");
+        let url = format!("http://127.0.0.1:{port}/api/v1/mutation");
         let server = thread::spawn(move || {
             for status in [BOOT_RESPONSE, "200 OK"] {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -670,13 +815,16 @@ mod tests {
                 let mut line = String::new();
                 request.read_line(&mut line).unwrap();
                 assert!(line.starts_with("POST "));
+                let mut saw_generation = false;
                 loop {
                     line.clear();
                     assert_ne!(request.read_line(&mut line).unwrap(), 0);
                     if line == "\r\n" {
                         break;
                     }
+                    saw_generation |= line == generation_header;
                 }
+                assert!(saw_generation, "the original generation must survive retry");
                 let mut body = [0; 8];
                 request.read_exact(&mut body).unwrap();
                 assert_eq!(&body, b"mutation");
@@ -687,10 +835,14 @@ mod tests {
                 .unwrap();
             }
         });
-        let request = client_with_timeout(Duration::from_secs(2))
-            .unwrap()
-            .post(url)
-            .body("mutation");
+        let client = EngineClient {
+            inner: Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+            restore_generation: SessionGeneration::new(workspace.path(), &generation, true),
+        };
+        let request = client.post(url).body("mutation");
         let response = send_with_retry_wait(
             request,
             RetryWait {

@@ -1,14 +1,5 @@
 use super::*;
 
-/// INVARIANT: The text of a message event, exactly as `idx_events_message_text_trgm`
-/// indexes it. Any difference and the planner cannot use the index.
-const MESSAGE_TEXT: &str =
-    "(COALESCE(e.payload->>'text', '') || ' ' || COALESCE(e.payload->>'content', ''))";
-
-/// INVARIANT: The predicate of both partial message indexes, verbatim.
-const IS_MESSAGE: &str =
-    "e.event_type IN ('MessageReceived', 'ResponseGenerated') AND e.thread_id IS NOT NULL";
-
 /// INVARIANT: Single definition for thread-search recency decay and exact-title boost,
 /// shared between the SQL candidate cut and the engine ranker.
 pub const EXACT_TITLE_BOOST: f64 = 1.25;
@@ -28,7 +19,7 @@ fn contains_pattern(token: &str) -> String {
     format!("%{}%", super::super::escape_like(token))
 }
 
-pub(super) fn text_search_sql(with_entities: bool) -> String {
+pub(super) fn text_search_sql(with_entities: bool, has_long_tokens: bool) -> String {
     let thread_cols_prefixed = thread_cols("s");
     let min_word_break_pos = FALLBACK_TITLE_MIN_WORD_BREAK + 1;
     let fallback_hard_cut = FALLBACK_TITLE_MAX_CHARS - 1;
@@ -42,53 +33,72 @@ pub(super) fn text_search_sql(with_entities: bool) -> String {
     let age_days = "GREATEST(EXTRACT(EPOCH FROM (NOW() - s.last_activity)) / 86400.0, 0.0)";
     let recency_factor =
         format!("({RECENCY_FLOOR} + {recency_span} * EXP(-{age_days} / {RECENCY_DECAY_DAYS}))");
-    let (entity_cte, entity_arm) = if with_entities {
-        (
-            format!(
-                ", entity_matches AS (\
-                    SELECT m.thread_id, 0.7::float8 AS match_score FROM (\
-                        SELECT e.thread_id, t.pattern \
-                        FROM memory_entries me \
-                        JOIN events e ON e.id = CASE WHEN me.source->>'type' = 'event' THEN (me.source->>'id')::uuid END \
-                        CROSS JOIN unnest($1::text[]) AS t(pattern) \
-                        WHERE me.source->>'type' = 'event' \
-                          AND {IS_MESSAGE} \
-                          AND EXISTS (\
-                              SELECT 1 FROM jsonb_array_elements_text(me.entities) AS ent \
-                              WHERE ent ILIKE t.pattern\
-                          )\
-                    ) m \
-                    GROUP BY m.thread_id \
-                    HAVING COUNT(DISTINCT m.pattern) = cardinality($1::text[])\
-                )"
-            ),
+    let (entity_cte, entity_arm) = match (with_entities, has_long_tokens) {
+        (true, true) => (
+            ", entity_long_threads AS (\
+                SELECT tm.thread_id \
+                FROM memory_entries me \
+                JOIN thread_messages tm \
+                  ON tm.event_id = CASE WHEN me.source->>'type' = 'event' THEN (me.source->>'id')::uuid END \
+                CROSS JOIN unnest($4::text[]) AS t(pattern) \
+                WHERE me.source->>'type' = 'event' \
+                  AND jsonb_array_to_search_text(me.entities) ILIKE t.pattern \
+                GROUP BY tm.thread_id \
+                HAVING COUNT(DISTINCT t.pattern) = cardinality($4::text[])\
+            ), entity_matches AS (\
+                SELECT c.thread_id, 0.7::float8 AS match_score FROM entity_long_threads c \
+                WHERE NOT EXISTS (\
+                    SELECT 1 FROM unnest($5::text[]) AS s(pattern) \
+                    WHERE NOT EXISTS (\
+                        SELECT 1 FROM thread_messages tm \
+                        JOIN memory_entries me \
+                          ON me.source->>'type' = 'event' \
+                         AND me.source->>'id' = tm.event_id::text \
+                        WHERE tm.thread_id = c.thread_id \
+                          AND jsonb_array_to_search_text(me.entities) ILIKE s.pattern\
+                    )\
+                )\
+            )",
             " UNION ALL SELECT thread_id, match_score FROM entity_matches",
-        )
-    } else {
-        (String::new(), "")
+        ),
+        (true, false) => (
+            ", entity_matches AS (\
+                SELECT tm.thread_id, 0.7::float8 AS match_score \
+                FROM memory_entries me \
+                JOIN thread_messages tm \
+                  ON tm.event_id = CASE WHEN me.source->>'type' = 'event' THEN (me.source->>'id')::uuid END \
+                CROSS JOIN unnest($1::text[]) AS t(pattern) \
+                WHERE me.source->>'type' = 'event' \
+                  AND jsonb_array_to_search_text(me.entities) ILIKE t.pattern \
+                GROUP BY tm.thread_id \
+                HAVING COUNT(DISTINCT t.pattern) = cardinality($1::text[])\
+            )",
+            " UNION ALL SELECT thread_id, match_score FROM entity_matches",
+        ),
+        (false, _) => ("", ""),
     };
 
     format!(
         "WITH title_matches AS (\
             SELECT thread_id, 1.0::float8 AS match_score FROM thread_summaries WHERE title ILIKE ALL($1::text[])\
         ), long_token_threads AS (\
-            SELECT e.thread_id \
-            FROM events e CROSS JOIN unnest($4::text[]) AS t(pattern) \
-            WHERE {IS_MESSAGE} AND {MESSAGE_TEXT} ILIKE t.pattern \
-            GROUP BY e.thread_id \
+            SELECT tm.thread_id \
+            FROM thread_messages tm CROSS JOIN unnest($4::text[]) AS t(pattern) \
+            WHERE tm.content ILIKE t.pattern \
+            GROUP BY tm.thread_id \
             HAVING COUNT(DISTINCT t.pattern) = cardinality($4::text[])\
         ), content_matches AS (\
             SELECT c.thread_id, 0.7::float8 AS match_score FROM long_token_threads c \
             WHERE NOT EXISTS (\
                 SELECT 1 FROM unnest($5::text[]) AS t(pattern) \
                 WHERE NOT EXISTS (\
-                    SELECT 1 FROM events e \
-                    WHERE e.thread_id = c.thread_id AND {IS_MESSAGE} AND {MESSAGE_TEXT} ILIKE t.pattern\
+                    SELECT 1 FROM thread_messages tm \
+                    WHERE tm.thread_id = c.thread_id AND tm.content ILIKE t.pattern\
                 )\
             )\
         ){entity_cte}, draft_matches AS (\
             SELECT thread_id, 0.7::float8 AS match_score FROM thread_summaries \
-            WHERE compose_text ILIKE ALL($1::text[])\
+            WHERE compose_text <> '' AND compose_text ILIKE ALL($1::text[])\
         ), scored AS (\
             SELECT thread_id, match_score FROM title_matches \
             UNION ALL \
@@ -161,16 +171,19 @@ impl EventStore {
         }
 
         let has_memory_entries = crate::core::store::memory_table_exists(&self.pool).await?;
-        let rows = sqlx::query_as::<_, SearchRow>(&text_search_sql(has_memory_entries))
-            .bind(&patterns)
-            .bind(limit)
-            .bind(&phrase_pattern)
-            .bind(&long_patterns)
-            .bind(&short_patterns)
-            .bind(&exact_pattern)
-            .bind(&word_start_regex)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query_as::<_, SearchRow>(&text_search_sql(
+            has_memory_entries,
+            !long_patterns.is_empty(),
+        ))
+        .bind(&patterns)
+        .bind(limit)
+        .bind(&phrase_pattern)
+        .bind(&long_patterns)
+        .bind(&short_patterns)
+        .bind(&exact_pattern)
+        .bind(&word_start_regex)
+        .fetch_all(&self.pool)
+        .await?;
 
         rows.into_iter()
             .map(|r| {
@@ -202,17 +215,15 @@ impl EventStore {
         }
         let long_patterns: Vec<String> = long.iter().map(|t| contains_pattern(t)).collect();
         let short_patterns: Vec<String> = short.iter().map(|t| contains_pattern(t)).collect();
-        let sql = format!(
-            "SELECT e.id AS event_id, e.thread_id, e.created, {MESSAGE_TEXT} AS text \
-             FROM events e CROSS JOIN unnest($1::text[]) AS t(pattern) \
-             WHERE {IS_MESSAGE} AND {MESSAGE_TEXT} ILIKE t.pattern \
+        let sql = "SELECT tm.event_id, tm.thread_id, tm.created, tm.content AS text \
+             FROM thread_messages tm CROSS JOIN unnest($1::text[]) AS t(pattern) \
+             WHERE tm.content ILIKE t.pattern \
                AND NOT EXISTS (SELECT 1 FROM unnest($3::text[]) AS s(pattern) \
-                               WHERE {MESSAGE_TEXT} NOT ILIKE s.pattern) \
-             GROUP BY e.id \
+                               WHERE tm.content NOT ILIKE s.pattern) \
+             GROUP BY tm.event_id \
              HAVING COUNT(DISTINCT t.pattern) = cardinality($1::text[]) \
-             ORDER BY e.created DESC LIMIT $2"
-        );
-        Ok(sqlx::query_as::<_, MessageMatch>(&sql)
+             ORDER BY tm.created DESC LIMIT $2";
+        Ok(sqlx::query_as::<_, MessageMatch>(sql)
             .bind(&long_patterns)
             .bind(limit)
             .bind(&short_patterns)

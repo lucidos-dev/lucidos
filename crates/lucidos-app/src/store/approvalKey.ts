@@ -1,4 +1,4 @@
-import { signal } from '@preact/signals';
+import { computed, signal } from '@preact/signals';
 import type { AnswerKind } from './thread-events';
 import { isTauri } from '../utils/platform';
 import { invoke } from '../utils/tauri';
@@ -18,6 +18,9 @@ const AUTH_APPROVAL_KEYS_BASE = '/~/api/v1/auth/approval-keys';
 const EXPIRY_MARGIN_SECS = 60;
 const OOB_POLL_INTERVAL_MS = 1500;
 const GATEWAY_SESSION_TIMEOUT_MS = 5000;
+const WEBAUTHN_CEREMONY_TIMEOUT_MS = 120_000;
+const WEBAUTHN_CHALLENGE_REFRESH_MS = 150_000;
+const WEBAUTHN_REQUEST_TIMEOUT_MS = 10_000;
 
 export type OwnerApprovalCardKind =
   | 'answer-question'
@@ -53,13 +56,29 @@ export type SessionApprovalKey =
     };
 
 export interface ApprovalOobPrompt {
+  kind: 'oob';
   confirmationId: string;
   code: string;
   expiresInSecs: number;
   cancel: () => void;
 }
 
-export const approvalOobPrompt = signal<ApprovalOobPrompt | null>(null);
+export interface ApprovalWebAuthnPrompt {
+  kind: 'webauthn';
+  mode: 'enroll' | 'assert';
+  errorMessage: string | null;
+  busy: boolean;
+  retryWebAuthn: () => void;
+  useOobCode: () => void;
+  cancel: () => void;
+}
+
+export type ApprovalPrompt = ApprovalOobPrompt | ApprovalWebAuthnPrompt;
+
+export const approvalPrompt = signal<ApprovalPrompt | null>(null);
+export const approvalOobPrompt = computed<ApprovalOobPrompt | null>(() =>
+  approvalPrompt.value?.kind === 'oob' ? approvalPrompt.value : null,
+);
 
 let sessionKey: SessionApprovalKey | null = null;
 let inFlightAttestation: Promise<SessionApprovalKey> | null = null;
@@ -67,7 +86,7 @@ let inFlightAttestation: Promise<SessionApprovalKey> | null = null;
 export function resetApprovalKeyForTest(): void {
   sessionKey = null;
   inFlightAttestation = null;
-  approvalOobPrompt.value = null;
+  approvalPrompt.value = null;
 }
 
 export function getActiveApprovalKeyForTest(): SessionApprovalKey | null {
@@ -256,6 +275,40 @@ async function authFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+async function authFetchJsonWithTimeout<T>(
+  path: string,
+  init: RequestInit,
+  timeoutMs: number,
+  timeoutMessage: string,
+  externalSignal?: AbortSignal,
+): Promise<T> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await authFetchJson<T>(path, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(timeoutMessage);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 function canUseWebAuthn(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -340,17 +393,65 @@ interface RegisteredKeyResponse {
   expires_at: number;
 }
 
-async function attestViaWebAuthn(key: SessionApprovalKey): Promise<SessionApprovalKey> {
-  const status = await authFetchJson<ApprovalKeyStatusResponse>('/status', { method: 'GET' });
-  if (status.enrolled && status.credential_ids.length > 0) {
-    const opts = await authFetchJson<WebAuthnAssertOptionsResponse>('/webauthn/assert/options', {
-      method: 'POST',
-      body: JSON.stringify({
-        approval_key_id: key.id,
-        public_key_spki: key.publicKeySpki,
-      }),
-    });
-    const credential = await navigator.credentials.get({
+type WebAuthnMode = 'assert' | 'enroll';
+
+type PreparedWebAuthn =
+  | {
+      mode: 'assert';
+      challengeId: string;
+      publicKey: PublicKeyCredentialRequestOptions;
+      fetchedAt: number;
+    }
+  | {
+      mode: 'enroll';
+      challengeId: string;
+      publicKey: PublicKeyCredentialCreationOptions;
+      fetchedAt: number;
+    };
+
+type WebAuthnFinishOutcome =
+  | { kind: 'attested'; key: SessionApprovalKey }
+  | { kind: 'pending-oob'; pendingOob: OobRequestResponse };
+
+function hasTransientUserActivation(): boolean {
+  const ua = (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation;
+  return ua ? Boolean(ua.isActive) : true;
+}
+
+function describeWebAuthnFailure(err: unknown, mode: WebAuthnMode): string {
+  if (err instanceof DOMException && err.name === 'NotAllowedError') {
+    return mode === 'assert'
+      ? 'Passkey verification did not complete. Try again below, or use a confirmation code instead.'
+      : 'Passkey setup did not complete. Try again below, or use a confirmation code instead.';
+  }
+  if (err instanceof Error && err.message) {
+    return `${err.message}. Try again, or use a confirmation code instead.`;
+  }
+  return 'Passkey verification did not complete. Try again, or use a confirmation code instead.';
+}
+
+async function fetchPreparedWebAuthn(
+  key: SessionApprovalKey,
+  mode: WebAuthnMode,
+  signal?: AbortSignal,
+): Promise<PreparedWebAuthn> {
+  if (mode === 'assert') {
+    const opts = await authFetchJsonWithTimeout<WebAuthnAssertOptionsResponse>(
+      '/webauthn/assert/options',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          approval_key_id: key.id,
+          public_key_spki: key.publicKeySpki,
+        }),
+      },
+      WEBAUTHN_REQUEST_TIMEOUT_MS,
+      'Timed out preparing passkey verification',
+      signal,
+    );
+    return {
+      mode: 'assert',
+      challengeId: opts.challenge_id,
       publicKey: {
         challenge: fromBase64Url(opts.challenge),
         rpId: opts.rp_id,
@@ -359,33 +460,25 @@ async function attestViaWebAuthn(key: SessionApprovalKey): Promise<SessionApprov
           id: fromBase64Url(id),
         })),
         userVerification: 'required',
-        timeout: 120_000,
+        timeout: WEBAUTHN_CEREMONY_TIMEOUT_MS,
       },
-    }) as PublicKeyCredential | null;
-    if (!credential) {
-      throw new DOMException('WebAuthn assertion was cancelled', 'NotAllowedError');
-    }
-    const response = credential.response as AuthenticatorAssertionResponse;
-    const finish = await authFetchJson<RegisteredKeyResponse>('/webauthn/assert/finish', {
-      method: 'POST',
-      body: JSON.stringify({
-        challenge_id: opts.challenge_id,
-        credential_id: toBase64Url(credential.rawId),
-        client_data_json: toBase64Url(response.clientDataJSON),
-        authenticator_data: toBase64Url(response.authenticatorData),
-        signature: toBase64Url(response.signature),
-      }),
-    });
-    key.attested = true;
-    key.expiresAt = finish.expires_at;
-    return key;
+      fetchedAt: Date.now(),
+    };
   }
 
-  const enrollOpts = await authFetchJson<WebAuthnEnrollOptionsResponse>('/webauthn/enroll/options', {
-    method: 'POST',
-    body: JSON.stringify({}),
-  });
-  const created = await navigator.credentials.create({
+  const enrollOpts = await authFetchJsonWithTimeout<WebAuthnEnrollOptionsResponse>(
+    '/webauthn/enroll/options',
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+    WEBAUTHN_REQUEST_TIMEOUT_MS,
+    'Timed out preparing passkey verification',
+    signal,
+  );
+  return {
+    mode: 'enroll',
+    challengeId: enrollOpts.challenge_id,
     publicKey: {
       challenge: fromBase64Url(enrollOpts.challenge),
       rp: { id: enrollOpts.rp_id, name: 'Lucidos' },
@@ -402,33 +495,319 @@ async function attestViaWebAuthn(key: SessionApprovalKey): Promise<SessionApprov
         type: 'public-key' as const,
         id: fromBase64Url(id),
       })),
-      timeout: 120_000,
+      timeout: WEBAUTHN_CEREMONY_TIMEOUT_MS,
     },
-  }) as PublicKeyCredential | null;
-  if (!created) {
-    throw new DOMException('WebAuthn enrollment was cancelled', 'NotAllowedError');
+    fetchedAt: Date.now(),
+  };
+}
+
+function invokePreparedWebAuthn(
+  prepared: PreparedWebAuthn,
+  signal?: AbortSignal,
+): Promise<PublicKeyCredential | null> {
+  if (prepared.mode === 'assert') {
+    return navigator.credentials.get({
+      publicKey: prepared.publicKey,
+      signal,
+    }) as Promise<PublicKeyCredential | null>;
   }
-  const attResp = created.response as AuthenticatorAttestationResponse;
-  const enrolled = await authFetchJson<WebAuthnEnrollFinishResponse>('/webauthn/enroll/finish', {
-    method: 'POST',
-    body: JSON.stringify({
-      challenge_id: enrollOpts.challenge_id,
-      credential_id: toBase64Url(created.rawId),
-      client_data_json: toBase64Url(attResp.clientDataJSON),
-      attestation_object: toBase64Url(attResp.attestationObject),
-      approval_key_id: key.id,
-      approval_public_key_spki: key.publicKeySpki,
-    }),
-  });
+  return navigator.credentials.create({
+    publicKey: prepared.publicKey,
+    signal,
+  }) as Promise<PublicKeyCredential | null>;
+}
+
+async function finishPreparedWebAuthn(
+  key: SessionApprovalKey,
+  prepared: PreparedWebAuthn,
+  credential: PublicKeyCredential,
+  signal?: AbortSignal,
+): Promise<WebAuthnFinishOutcome> {
+  if (prepared.mode === 'assert') {
+    const response = credential.response as AuthenticatorAssertionResponse;
+    const finish = await authFetchJsonWithTimeout<RegisteredKeyResponse>(
+      '/webauthn/assert/finish',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          challenge_id: prepared.challengeId,
+          credential_id: toBase64Url(credential.rawId),
+          client_data_json: toBase64Url(response.clientDataJSON),
+          authenticator_data: toBase64Url(response.authenticatorData),
+          signature: toBase64Url(response.signature),
+        }),
+      },
+      WEBAUTHN_REQUEST_TIMEOUT_MS,
+      'Timed out completing passkey verification',
+      signal,
+    );
+    key.attested = true;
+    key.expiresAt = finish.expires_at;
+    return { kind: 'attested', key };
+  }
+
+  const attResp = credential.response as AuthenticatorAttestationResponse;
+  const enrolled = await authFetchJsonWithTimeout<WebAuthnEnrollFinishResponse>(
+    '/webauthn/enroll/finish',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        challenge_id: prepared.challengeId,
+        credential_id: toBase64Url(credential.rawId),
+        client_data_json: toBase64Url(attResp.clientDataJSON),
+        attestation_object: toBase64Url(attResp.attestationObject),
+        approval_key_id: key.id,
+        approval_public_key_spki: key.publicKeySpki,
+      }),
+    },
+    WEBAUTHN_REQUEST_TIMEOUT_MS,
+    'Timed out completing passkey verification',
+    signal,
+  );
   if (enrolled.pending_oob) {
-    return awaitOobConfirmation(key, enrolled.pending_oob);
+    return { kind: 'pending-oob', pendingOob: enrolled.pending_oob };
   }
   if (!enrolled.enrolled) {
     throw new Error('WebAuthn enrollment was not confirmed');
   }
   key.attested = true;
   key.expiresAt = enrolled.approval_key?.expires_at;
-  return key;
+  return { kind: 'attested', key };
+}
+
+function promptWebAuthnOrOob(
+  key: SessionApprovalKey,
+  mode: WebAuthnMode,
+  initialPrepared: PreparedWebAuthn | null,
+  initialError: string | null,
+): Promise<SessionApprovalKey> {
+  return new Promise<SessionApprovalKey>((resolve, reject) => {
+    let settled = false;
+    let busy = false;
+    let current: PreparedWebAuthn | null = initialPrepared;
+    let errorMessage: string | null = initialError;
+    let activeAbort: AbortController | null = null;
+    let refreshAbort: AbortController | null = null;
+    let refreshPromise: Promise<PreparedWebAuthn> | null = null;
+
+    const clearIfOurs = () => {
+      if (approvalPrompt.value?.cancel === cancel) {
+        approvalPrompt.value = null;
+      }
+    };
+
+    const abortRefresh = () => {
+      refreshAbort?.abort();
+      refreshAbort = null;
+      refreshPromise = null;
+    };
+
+    const startChallengeRefresh = (refreshMode: WebAuthnMode): Promise<PreparedWebAuthn> => {
+      if (refreshPromise) return refreshPromise;
+      const controller = new AbortController();
+      refreshAbort = controller;
+      const pending = fetchPreparedWebAuthn(key, refreshMode, controller.signal)
+        .then((refreshed) => {
+          if (!settled && refreshAbort === controller) {
+            current = refreshed;
+          }
+          return refreshed;
+        })
+        .finally(() => {
+          if (refreshAbort === controller) {
+            refreshAbort = null;
+            refreshPromise = null;
+          }
+        });
+      refreshPromise = pending;
+      return pending;
+    };
+
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
+      activeAbort?.abort();
+      activeAbort = null;
+      abortRefresh();
+      clearIfOurs();
+      reject(new Error('Approval session confirmation was cancelled'));
+    };
+
+    const publish = () => {
+      if (settled) return;
+      approvalPrompt.value = {
+        kind: 'webauthn',
+        mode,
+        errorMessage,
+        busy,
+        retryWebAuthn,
+        useOobCode,
+        cancel,
+      };
+    };
+
+    const useOobCode = () => {
+      if (settled || busy) return;
+      abortRefresh();
+      busy = true;
+      errorMessage = null;
+      publish();
+      const controller = new AbortController();
+      activeAbort = controller;
+      void (async () => {
+        try {
+          const req = await requestOobConfirmation(key, controller.signal);
+          if (settled) return;
+          if (activeAbort === controller) activeAbort = null;
+          settled = true;
+          awaitOobConfirmation(key, req).then(resolve, reject);
+        } catch (err) {
+          if (activeAbort === controller) activeAbort = null;
+          if (settled) return;
+          busy = false;
+          errorMessage = err instanceof Error && err.message
+            ? err.message
+            : 'Could not request a confirmation code.';
+          publish();
+        }
+      })();
+    };
+
+    const retryWebAuthn = () => {
+      if (settled || busy) return;
+      if (!current || Date.now() - current.fetchedAt >= WEBAUTHN_CHALLENGE_REFRESH_MS) {
+        busy = true;
+        errorMessage = null;
+        publish();
+        void startChallengeRefresh(mode).then(
+          () => {
+            if (settled) return;
+            busy = false;
+            errorMessage = 'Verification challenge refreshed. Tap again to continue.';
+            publish();
+          },
+          (err) => {
+            if (settled) return;
+            busy = false;
+            errorMessage = describeWebAuthnFailure(err, mode);
+            publish();
+          },
+        );
+        return;
+      }
+
+      const attempt = current;
+      const controller = new AbortController();
+      activeAbort = controller;
+      let credPromise: Promise<PublicKeyCredential | null>;
+      try {
+        credPromise = invokePreparedWebAuthn(attempt, controller.signal);
+      } catch (err) {
+        if (activeAbort === controller) activeAbort = null;
+        if (err instanceof DOMException && err.name === 'NotSupportedError') {
+          useOobCode();
+          return;
+        }
+        errorMessage = describeWebAuthnFailure(err, attempt.mode);
+        publish();
+        return;
+      }
+
+      busy = true;
+      errorMessage = null;
+      publish();
+
+      void (async () => {
+        let finishCalled = false;
+        try {
+          const credential = await credPromise;
+          if (settled) return;
+          if (!credential) {
+            throw new DOMException(
+              attempt.mode === 'assert'
+                ? 'WebAuthn assertion was cancelled'
+                : 'WebAuthn enrollment was cancelled',
+              'NotAllowedError',
+            );
+          }
+          finishCalled = true;
+          const outcome = await finishPreparedWebAuthn(key, attempt, credential, controller.signal);
+          if (settled) return;
+          if (outcome.kind === 'pending-oob') {
+            settled = true;
+            awaitOobConfirmation(key, outcome.pendingOob).then(resolve, reject);
+            return;
+          }
+          settled = true;
+          clearIfOurs();
+          resolve(outcome.key);
+        } catch (err) {
+          if (settled) return;
+          if (err instanceof DOMException && err.name === 'NotSupportedError') {
+            busy = false;
+            useOobCode();
+            return;
+          }
+          if (finishCalled) {
+            current = { ...attempt, fetchedAt: 0 };
+            void startChallengeRefresh(attempt.mode).catch(() => {});
+          }
+          busy = false;
+          errorMessage = describeWebAuthnFailure(err, attempt.mode);
+          publish();
+        } finally {
+          if (activeAbort === controller) activeAbort = null;
+        }
+      })();
+    };
+
+    if (current && current.fetchedAt === 0) {
+      void startChallengeRefresh(mode).catch(() => {});
+    }
+    publish();
+  });
+}
+
+async function attestViaWebAuthn(key: SessionApprovalKey): Promise<SessionApprovalKey> {
+  const status = await authFetchJson<ApprovalKeyStatusResponse>('/status', { method: 'GET' });
+  const mode: WebAuthnMode = status.enrolled && status.credential_ids.length > 0
+    ? 'assert'
+    : 'enroll';
+  let prepared: PreparedWebAuthn;
+  try {
+    prepared = await fetchPreparedWebAuthn(key, mode);
+  } catch (err) {
+    return promptWebAuthnOrOob(key, mode, null, describeWebAuthnFailure(err, mode));
+  }
+
+  if (!hasTransientUserActivation()) {
+    return promptWebAuthnOrOob(key, mode, prepared, null);
+  }
+
+  let outcome: WebAuthnFinishOutcome;
+  let finishCalled = false;
+  try {
+    const credential = await invokePreparedWebAuthn(prepared);
+    if (!credential) {
+      throw new DOMException(
+        mode === 'assert' ? 'WebAuthn assertion was cancelled' : 'WebAuthn enrollment was cancelled',
+        'NotAllowedError',
+      );
+    }
+    finishCalled = true;
+    outcome = await finishPreparedWebAuthn(key, prepared, credential);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'NotSupportedError') {
+      throw err;
+    }
+    const nextPrepared = finishCalled ? { ...prepared, fetchedAt: 0 } : prepared;
+    return promptWebAuthnOrOob(key, mode, nextPrepared, describeWebAuthnFailure(err, mode));
+  }
+
+  if (outcome.kind === 'pending-oob') {
+    return awaitOobConfirmation(key, outcome.pendingOob);
+  }
+  return outcome.key;
 }
 
 interface OobRequestResponse {
@@ -456,8 +835,11 @@ function awaitOobConfirmation(
         clearTimeout(timer);
         timer = null;
       }
-      if (approvalOobPrompt.value?.confirmationId === req.confirmation_id) {
-        approvalOobPrompt.value = null;
+      if (
+        approvalPrompt.value?.kind === 'oob' &&
+        approvalPrompt.value.confirmationId === req.confirmation_id
+      ) {
+        approvalPrompt.value = null;
       }
     };
 
@@ -477,7 +859,8 @@ function awaitOobConfirmation(
       resolve(key);
     };
 
-    approvalOobPrompt.value = {
+    approvalPrompt.value = {
+      kind: 'oob',
       confirmationId: req.confirmation_id,
       code: req.code,
       expiresInSecs: req.expires_in_secs,
@@ -512,14 +895,27 @@ function awaitOobConfirmation(
   });
 }
 
+async function requestOobConfirmation(
+  key: SessionApprovalKey,
+  signal?: AbortSignal,
+): Promise<OobRequestResponse> {
+  return authFetchJsonWithTimeout<OobRequestResponse>(
+    '/oob/request',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        approval_key_id: key.id,
+        public_key_spki: key.publicKeySpki,
+      }),
+    },
+    WEBAUTHN_REQUEST_TIMEOUT_MS,
+    'Timed out requesting a confirmation code',
+    signal,
+  );
+}
+
 async function attestViaOob(key: SessionApprovalKey): Promise<SessionApprovalKey> {
-  const req = await authFetchJson<OobRequestResponse>('/oob/request', {
-    method: 'POST',
-    body: JSON.stringify({
-      approval_key_id: key.id,
-      public_key_spki: key.publicKeySpki,
-    }),
-  });
+  const req = await requestOobConfirmation(key);
   return awaitOobConfirmation(key, req);
 }
 

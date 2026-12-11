@@ -5,12 +5,22 @@ use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::managed_binary::MAX_DOWNLOAD_BYTES;
+use crate::engine::managed_binary::{fetch_bounded_metadata, InstallError, MAX_DOWNLOAD_BYTES};
 
 pub const SCHEMA: u32 = 1;
 pub(super) const FEED_URL: &str = "https://updates.lucidos.dev/coding-agents/verdicts.json";
 pub(super) const SIGNATURE_URL: &str =
     "https://updates.lucidos.dev/coding-agents/verdicts.json.minisig";
+pub(super) const MAX_FEED_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
+
+/// Fetch the published document and detached signature, without verifying either.
+pub async fn fetch_published() -> Result<(Vec<u8>, Vec<u8>), InstallError> {
+    tokio::try_join!(
+        fetch_bounded_metadata(FEED_URL, MAX_FEED_BYTES, false),
+        fetch_bounded_metadata(SIGNATURE_URL, MAX_SIGNATURE_BYTES, false),
+    )
+}
 
 const TRUSTED_KEYS: &[&str] = &["RWTDl2etHbbAC0jQjT8jPyc/aH4LDu+HeJgh8v+xK+sFYtNlsGHTGOg0"];
 
@@ -120,7 +130,8 @@ impl VerifiedFeed {
     }
 }
 
-pub(super) fn parse_unverified(bytes: &[u8]) -> Result<Feed, Error> {
+/// Parse and validate a feed without establishing trust in its provenance.
+pub fn parse_unverified(bytes: &[u8]) -> Result<Feed, Error> {
     parse(bytes)
 }
 

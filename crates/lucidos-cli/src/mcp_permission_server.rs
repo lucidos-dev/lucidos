@@ -61,7 +61,7 @@ pub(crate) const DENIED_BY_USER: &str = "User denied this permission request";
 
 /// INVARIANT: Asks the one permission core and waits, with no timeout, for its answer.
 pub(crate) fn prompt_permission(
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
     base_url: &str,
     body: &PermissionRequestBody<'_>,
 ) -> Result<PermissionResponseBody, String> {
@@ -120,7 +120,7 @@ pub fn run(tools: ToolSet) -> Result<(), BoxError> {
 
 fn handle(
     req: &JsonRpcRequest,
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
     base_url: &str,
     thread_id: &str,
     tools: ToolSet,
@@ -247,7 +247,7 @@ fn tool_definitions(tools: ToolSet) -> Vec<Value> {
 
 fn call_approve(
     params: &Value,
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
     base_url: &str,
     thread_id: &str,
 ) -> Result<Value, String> {
@@ -308,7 +308,7 @@ struct AskUserQuestionResponseBody {
 
 fn call_ask_user_question(
     params: &Value,
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
     base_url: &str,
     thread_id: &str,
 ) -> Result<Value, String> {
@@ -322,7 +322,7 @@ fn call_ask_user_question(
 pub(crate) fn ask_one_question(
     args: &Value,
     tool_use_id: &str,
-    client: &reqwest::blocking::Client,
+    client: &crate::http::EngineClient,
     base_url: &str,
     thread_id: &str,
 ) -> Result<Value, String> {
@@ -358,13 +358,12 @@ pub(crate) fn ask_one_question(
     Ok(
         match post_question::<AskUserQuestionResponseBody>(client, &endpoint, &body) {
             Ok(resp) => ask_tool_result(&resp, question),
-            Err(cause) => card_not_shown_result(&cause),
+            Err(cause) => tool_error_result(&card_not_shown_reason(
+                TOOL_ASK_USER_QUESTION,
+                cause.as_ref(),
+            )),
         },
     )
-}
-
-fn card_not_shown_result(cause: &str) -> Value {
-    tool_error_result(&card_not_shown_reason(TOOL_ASK_USER_QUESTION, cause))
 }
 
 fn tool_error_result(text: &str) -> Value {
@@ -452,8 +451,8 @@ fn extract_single_answer(answers: &Value, question: &str) -> String {
 mod tests {
     use super::*;
 
-    fn dummy_client() -> reqwest::blocking::Client {
-        reqwest::blocking::Client::new()
+    fn dummy_client() -> crate::http::EngineClient {
+        crate::http::EngineClient::without_generation(reqwest::blocking::Client::new())
     }
 
     #[test]

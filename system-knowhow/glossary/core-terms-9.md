@@ -142,13 +142,18 @@ The *thread drawer*'s default grouping: any *custom folders*, then the Pinned, *
 See also: *custom folder*, *Ongoing grouping*, *thread drawer*.
 
 ### Ongoing grouping
-The *thread drawer* grouping by what is still going on with each *thread*: *Blocked*, *Review*, **Drafts** and *In flight*. Each group is a tile at the top showing its count, always all four and always in that order. One tile is selected, and only its threads are listed below the tiles. Tapping a tile only selects it: the open thread stays where it is, and a tap on a row opens that row. An empty tile is dimmed but can still be selected, and then the list says it is empty. A thread that matches no group is not listed here: find it under the *Folders grouping*.
+The *thread drawer* grouping by what is still going on with each *thread*: *Blocked*, *Review*, *Kept* and *In flight*. Each group is a tile at the top showing its count, always all four and always in that order. One tile is selected, and only its threads are listed below the tiles. Tapping a tile only selects it: the open thread stays where it is, and a tap on a row opens that row. An empty tile is dimmed but can still be selected, and then the list says it is empty. A thread that matches no group is not listed here: find it under the *Folders grouping*.
 
 Opening a thread from Blocked or Review restores where you last read if you already reached the target turn.
 Otherwise it lands on what needs you. Which target depends on the tile you opened it from.
 
 A thread shows in every group it matches, so a failed thread with a ready *change* is in Blocked and in Review. Only one group is listed at a time, so no row shows twice. Every thread type is listed: the thread filter shapes the *Folders grouping* only, and its button hides here. Reached with the drawer header's *grouping button*, which shows an inbox and carries the Blocked count while the Folders grouping is on screen. **Show in Folders** always goes to the Folders grouping, where the thread has its place.
 See also: *Folders grouping*, *thread drawer*.
+
+### Kept
+The *Ongoing grouping* group for pinned *threads* and threads with an unsent *draft*, including never-sent threads. A thread with both counts only as pinned. Archived threads and threads on hold stay out.
+
+The tile breaks down the count by pinned threads and drafts. Press the selected tile again to show only pinned threads, then only drafts, then all. With only one kind, there is nothing to filter. Select another tile to reset the filter.
 
 ### In flight
 The *Ongoing grouping* group for work that is not finished and does not need you. It lists every Current and Saved *thread* whose status reads **Running** or **Waiting**: a turn running now, a thread watching for an *event wait* of its own, or a parent waiting on its *sub-threads*. A sub-thread sits under its parent when both are in flight. A thread waiting for your answer or one that failed is in *Blocked* instead. A finished one with a ready *change* is in *Review*. One whose agent made a *read request* is in Review too, and stays in In flight while it still waits.

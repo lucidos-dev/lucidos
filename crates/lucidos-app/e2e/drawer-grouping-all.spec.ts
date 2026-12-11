@@ -1,14 +1,14 @@
 import { test, expect, type Page, type Locator } from './fixtures';
 import { randomUUID } from 'crypto';
 import { navigateToApp, openThreadDrawer, assertHealthy, isMobileViewport } from './helpers';
-import { psql, clearAllThreads, seedThreadRow } from './db-helpers';
+import { psql, clearAllThreads, seedChatThread, seedThreadRow } from './db-helpers';
 
 const SHOOTING = process.env.DRAWER_SHOTS === '1';
 const SHOTS_DIR = 'test-results/drawer-shots';
 
 const BLOCKED_COUNT = 30;
 
-const TILES = ['Blocked', 'Review', 'Drafts', 'In flight'];
+const TILES = ['Blocked', 'Review', 'Kept', 'In flight'];
 
 function seed(stamp: number): void {
     const base = Date.now();
@@ -120,17 +120,44 @@ test.describe('Drawer grouping', () => {
         await expect(tile(page, 'Review')).toHaveClass(/ongoing-tile-empty/);
         await shoot(page, 'ongoing-blocked');
 
-        await tile(page, 'Drafts').click();
-        await expect(tile(page, 'Drafts')).toHaveAttribute('aria-current', 'true');
+        await tile(page, 'Kept').click();
+        await expect(tile(page, 'Kept')).toHaveAttribute('aria-current', 'true');
+        await expect(tile(page, 'Kept').locator('.ongoing-tile-breakdown')).toHaveText('1 draft');
         await expect(visible(page, '.ongoing-tile[aria-current="true"]')).toHaveCount(1);
         await expect(rowTitles(page)).toHaveCount(1);
         await expect(rowTitles(page)).toHaveText(/^draft-/);
         await expect(visible(page, '.ongoing-grouping [data-thread-nav].thread-row-focused')).toHaveCount(0);
-        await shoot(page, 'ongoing-drafts');
+        await shoot(page, 'ongoing-kept');
 
         await tile(page, 'Review').click();
         await expect(rowTitles(page)).toHaveCount(0);
         await expect(visible(page, '.ongoing-grouping .empty-state')).toHaveText('Nothing to review');
+    });
+
+    test('a reply read in Review stays long enough to pin it into Kept', async ({ page }) => {
+        const id = seedChatThread({ turns: 1, needles: [], title: 'Reply to review' });
+        psql(`UPDATE thread_summaries SET archive_state = 'inbox', read_requested = true WHERE thread_id = '${id}'`);
+        await page.reload();
+        await openThreadDrawer(page);
+        await groupingButton(page).click();
+        await tile(page, 'Review').click();
+        const row = visible(page, `.ongoing-grouping [data-thread-nav="${id}"]`);
+        await expect(tile(page, 'Review').locator('.ongoing-tile-count')).toHaveText('1');
+        const seen = page.waitForResponse(response => response.url().endsWith(`/threads/${id}/read-request/seen`) && response.ok());
+        await row.click();
+        await seen;
+        await openThreadDrawer(page);
+        await expect(row.locator('.thread-row-meta .label')).toHaveText('READ');
+        await expect(tile(page, 'Review').locator('.ongoing-tile-count')).toHaveText('0');
+        const pin = row.getByRole('button', { name: 'Pin thread', exact: true });
+        await expect(pin).toHaveCSS('opacity', '1');
+        await shoot(page, 'ongoing-review-read');
+        await pin.click();
+        await expect(tile(page, 'Kept').locator('.ongoing-tile-breakdown')).toHaveText('1 pinned1 draft');
+        await tile(page, 'Kept').click();
+        await expect(row).toBeVisible();
+        await tile(page, 'Review').click();
+        await expect(row).toHaveCount(0);
     });
 
     test('desktop keeps the tiles in view while the rows scroll; the phone scrolls them', async ({ page }) => {
@@ -154,11 +181,11 @@ test.describe('Drawer grouping', () => {
 
     test('the grouping and the selected group survive a reload', async ({ page }) => {
         await groupingButton(page).click();
-        await tile(page, 'Drafts').click();
-        await expect(tile(page, 'Drafts')).toHaveAttribute('aria-current', 'true');
+        await tile(page, 'Kept').click();
+        await expect(tile(page, 'Kept')).toHaveAttribute('aria-current', 'true');
         await page.reload();
         await openThreadDrawer(page);
         await expect(paneTitle(page)).toHaveText('Ongoing');
-        await expect(tile(page, 'Drafts')).toHaveAttribute('aria-current', 'true');
+        await expect(tile(page, 'Kept')).toHaveAttribute('aria-current', 'true');
     });
 });

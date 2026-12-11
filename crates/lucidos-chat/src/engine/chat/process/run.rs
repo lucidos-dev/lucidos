@@ -843,7 +843,37 @@ pub(super) impl LucidosEngine {
             }
 
             if mode == ActorMode::Human {
-                self.clone_arc().deliver_held_messages(thread_id).await;
+                let has_unreleased =
+                    match super::super::held_messages::has_unreleased_held_messages(
+                        self.pool(),
+                        thread_id,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            log_legacy!(
+                                "[HeldMessages] backlog lookup failed on thread {}: {}; they stay held",
+                                thread_id,
+                                e
+                            );
+                            false
+                        }
+                    };
+                if has_unreleased || super::super::held_messages::has_delivery_in_flight(thread_id)
+                {
+                    // INVARIANT: Held delivery re-enters this router and needs the same gate.
+                    drop(turn_start.take());
+                    self.clone_arc().deliver_held_messages(thread_id).await;
+                    turn_start = Some(self.turn_start_gate.hold(thread_id).await);
+                    resolved = resolve_input_settings(
+                        origin.as_ref(),
+                        use_coding_agent,
+                        requested.clone(),
+                        resolve_pair(pre_emitted_origin, requested.clone()),
+                    )
+                    .await?;
+                }
             }
         }
 
@@ -1724,6 +1754,9 @@ pub(super) impl LucidosEngine {
         // The thread now holds its continue key, so a racing fire finds it.
         drop(input_turn.take());
         drop(turn_start);
+        if let Some(PreEmittedOrigin::Message(message_id)) = pre_emitted_origin {
+            super::super::held_messages::notify_held_dispatch_admitted(message_id);
+        }
         if let Some(TriggerTurn::Fire(fire)) = trigger.as_mut().map(|tc| &mut tc.turn) {
             drop(fire.continue_key.take());
         }

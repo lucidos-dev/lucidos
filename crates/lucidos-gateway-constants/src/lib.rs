@@ -32,6 +32,11 @@ pub const OAUTH_DELIVERY_ROUTE: &str = "/internal/oauth/callback";
 
 pub const OAUTH_WEB_CALLBACK_PATH: &str = "/~/oauth/callback";
 
+pub const ENV_RESTORE_GENERATION: &str = "LUCIDOS_RESTORE_GENERATION";
+pub const HEADER_RESTORE_GENERATION: &str = "x-lucidos-restore-generation";
+pub const NO_RESTORE_GENERATION: &str = "none";
+pub const RESTORE_GENERATION_CHANGED: &str = "restore_generation_changed";
+
 pub const HEADER_LOCAL_BROWSER: &str = "x-lucidos-local-browser";
 
 pub const WORKSPACE_DATABASE_PREFIX: &str = "lucidos_";

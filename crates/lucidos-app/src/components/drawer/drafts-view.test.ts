@@ -1,9 +1,8 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
-import { composingThreads, draftThreads } from './ThreadDrawer';
+import { composingThreads, keptThreads } from './ThreadDrawer';
 import type { ThreadState, ThreadMeta } from '../../store/thread-events';
 import { _resetComposeDraftsForTesting, setDraft, type ComposeDraft } from '../../store/composeDrafts';
-import { threadMap } from '../../store/store';
 
 interface MakeThreadOpts extends Partial<ThreadMeta> {
   composeText?: string;
@@ -13,7 +12,6 @@ interface MakeThreadOpts extends Partial<ThreadMeta> {
 
 beforeEach(() => {
   _resetComposeDraftsForTesting();
-  threadMap.value = new Map();
 });
 
 function makeThread(id: string, overrides: MakeThreadOpts = {}): ThreadState {
@@ -40,7 +38,7 @@ function makeThread(id: string, overrides: MakeThreadOpts = {}): ThreadState {
       codingAgentIsExternalRepo: false,
       lastRevivedAt: '',
       messageCount: 1,
-      section: 'archived',
+      section: 'inbox',
       activeChildrenCount: 0,
       totalChildrenCount: 0,
       blockingDescendantCount: 0, attentionDescendantCount: 0, archivableSubThreadCount: 0,
@@ -63,53 +61,21 @@ function asMap(threads: ThreadState[]): Map<string, ThreadState> {
   return new Map(threads.map(t => [t.meta.id, t]));
 }
 
-describe('draftThreads', () => {
-  it('excludes composing threads with no text and no images', () => {
-    const composing = makeThread('a', { state: 'composing' });
-    const result = draftThreads(asMap([composing]));
-    expect(result).toEqual([]);
+describe('keptThreads', () => {
+  it.each(['composing', 'active'] as const)('includes text or image drafts in a %s thread', (state) => {
+    const text = makeThread('text', { state, composeText: 'hello' });
+    const image = makeThread('image', { state, composeImages: ['data:image/png;base64,xxx'] });
+    const empty = makeThread('empty', { state });
+    expect(keptThreads(asMap([text, image, empty])).map(t => t.meta.id).sort()).toEqual(['image', 'text']);
   });
 
-  it('includes composing threads with composeText', () => {
-    const composing = makeThread('a', { state: 'composing', composeText: 'hi' });
-    const result = draftThreads(asMap([composing]));
-    expect(result.map(t => t.meta.id)).toEqual(['a']);
-  });
-
-  it('includes composing threads with only images', () => {
-    const composing = makeThread('a', {
-      state: 'composing',
-      composeImages: ['data:image/png;base64,xxx'],
+  it('excludes discarded, archived and held threads even with pins and drafts', () => {
+    const discarded = makeThread('discarded', { state: 'discarded', saved: true, composeText: 'orphan' });
+    const archived = makeThread('archived', { section: 'archived', saved: true, composeText: 'old draft' });
+    const held = makeThread('held', {
+      saved: true, composeText: 'later', hold: { reason: 'Waiting', root_thread_id: 'held', placed_at: '2026-05-01T00:00:00Z' },
     });
-    const result = draftThreads(asMap([composing]));
-    expect(result.map(t => t.meta.id)).toEqual(['a']);
-  });
-
-  it('includes active threads with composeText', () => {
-    const active = makeThread('a', { state: 'active', composeText: 'hello' });
-    const result = draftThreads(asMap([active]));
-    expect(result.map(t => t.meta.id)).toEqual(['a']);
-  });
-
-  it('includes active threads with pending compose images', () => {
-    const active = makeThread('a', {
-      state: 'active',
-      composeImages: ['data:image/png;base64,xxx'],
-    });
-    const result = draftThreads(asMap([active]));
-    expect(result.map(t => t.meta.id)).toEqual(['a']);
-  });
-
-  it('excludes active threads with no draft content', () => {
-    const idle = makeThread('a', { state: 'active' });
-    const result = draftThreads(asMap([idle]));
-    expect(result).toEqual([]);
-  });
-
-  it('excludes discarded threads even with stale composeText', () => {
-    const discarded = makeThread('a', { state: 'discarded', composeText: 'orphan' });
-    const result = draftThreads(asMap([discarded]));
-    expect(result).toEqual([]);
+    expect(keptThreads(asMap([discarded, archived, held]))).toEqual([]);
   });
 
   it('puts composing threads first, then drafts on existing threads, each group by updatedAt desc', () => {
@@ -117,14 +83,8 @@ describe('draftThreads', () => {
     const freshDraft = makeThread('fresh-draft', { state: 'active', composeText: 'x', updatedAt: '2026-05-04T00:00:00Z' });
     const oldDraft = makeThread('old-draft', { state: 'active', composeText: 'y', updatedAt: '2026-05-02T00:00:00Z' });
     const freshNew = makeThread('fresh-new', { state: 'composing', composeText: 'b', updatedAt: '2026-05-03T00:00:00Z' });
-    const result = draftThreads(asMap([oldNew, freshDraft, oldDraft, freshNew]));
+    const result = keptThreads(asMap([oldNew, freshDraft, oldDraft, freshNew]));
     expect(result.map(t => t.meta.id)).toEqual(['fresh-new', 'old-new', 'fresh-draft', 'old-draft']);
-  });
-
-  it('returns empty list when no threads have drafts', () => {
-    const a = makeThread('a', { state: 'active' });
-    const b = makeThread('b', { state: 'active' });
-    expect(draftThreads(asMap([a, b]))).toEqual([]);
   });
 });
 
@@ -165,30 +125,5 @@ describe('composingThreads', () => {
   it('excludes composing threads whose only text is whitespace', () => {
     const composing = makeThread('a', { state: 'composing', composeText: '   \n\t' });
     expect(composingThreads(asMap([composing]))).toEqual([]);
-  });
-});
-
-describe('the Drafts group count', () => {
-  it('counts only the draft rows the group renders', () => {
-    threadMap.value = asMap([
-      makeThread('new-draft', { state: 'composing', composeText: 'hi' }),
-      makeThread('follow-up-draft', { state: 'active', composeText: 'follow-up' }),
-      makeThread('image-draft', { state: 'active', composeImages: ['data:image/png;base64,xxx'] }),
-      makeThread('ghost-composing', { state: 'composing' }),
-      makeThread('discarded-stale', { state: 'discarded', composeText: 'orphan' }),
-      makeThread('idle', { state: 'active' }),
-    ]);
-
-    expect(draftThreads(threadMap.value)).toHaveLength(3);
-  });
-
-  it('returns zero when no thread has a visible draft', () => {
-    threadMap.value = asMap([
-      makeThread('ghost-composing', { state: 'composing' }),
-      makeThread('discarded-stale', { state: 'discarded', composeText: 'orphan' }),
-      makeThread('idle', { state: 'active' }),
-    ]);
-
-    expect(draftThreads(threadMap.value)).toHaveLength(0);
   });
 });
