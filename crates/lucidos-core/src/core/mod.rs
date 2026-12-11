@@ -17,6 +17,7 @@ pub use preference_catalog as prefs;
 pub mod draft_submission;
 pub mod event_hooks;
 pub mod event_subscription;
+pub mod pool_release;
 pub use lucidos_agent_sandbox::temp_dirs;
 pub mod webhook_deliveries;
 pub mod workspace_relocation;

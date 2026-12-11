@@ -42,8 +42,11 @@ export interface PairingSession {
   local: boolean;
 }
 
-export async function pairingSession(): Promise<PairingSession> {
-  const res = await fetch(`${AUTH}/session`, { credentials: 'same-origin' });
+export async function pairingSession(signal?: AbortSignal): Promise<PairingSession> {
+  const init: RequestInit = signal
+    ? { credentials: 'same-origin', signal }
+    : { credentials: 'same-origin' };
+  const res = await fetch(`${AUTH}/session`, init);
   if (!res.ok) throw new Error(await gatewayErrorReason(res));
   return res.json() as Promise<PairingSession>;
 }

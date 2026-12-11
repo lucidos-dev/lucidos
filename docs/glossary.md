@@ -6308,7 +6308,9 @@ Code: `engine/model_swap.rs`, `IntelligenceLadder::swap_suggestions`,
 `docs/plans/2026-11-20-successor-rung-runnable-and-fallback-effort.md`.
 
 ### Next-input start
-A handoff whose *successor session* starts on the thread's next input rather than at once: `SessionHandedOff.starts` is `on-next-input`. The next input of any kind spawns the successor, and its first message is the opening plus that input (`PendingHandoff::first_message`). Boot never starts one. A ceiling handoff uses it after a natural turn end, or with an engine brief (ADRs 0629, 0705). An agent narrative after re-entry interrupted running work starts `after-this-turn` instead.
+A handoff whose *successor session* starts on the thread's next input rather than at once: `SessionHandedOff.starts` is `on-next-input`. The next input of any kind spawns the successor, and its first message is the opening plus that input (`PendingHandoff::first_message`). Boot never starts one.
+
+The original session retires, but the handoff does not count as work still in progress. It does not hold a parent callback or change proposal. A ceiling handoff uses it after a natural turn end, or with an engine brief (ADRs 0629, 0705). An agent narrative after re-entry interrupted running work starts `after-this-turn` instead.
 
 ### Turn-end requirement
 One rule the *turn-end gate* enforces. Three kinds today, plus the session re-entries of the *ceiling re-entry* and the *approved-plan re-entry*. The two decisions run together, then the re-entry. The exception is `wake_settles_first`: a forced read on a turn the user did not open waits for the wake decision (ADR 0446).

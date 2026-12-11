@@ -332,3 +332,545 @@ async fn a_hop_caller_names_the_device_as_the_relay_does() {
         crate::relay::namespaced_device_id("pairing-1", "device-1").as_bytes()
     );
 }
+
+#[tokio::test]
+async fn diagnostic_admin_hop_enforces_grant_hold_agent_send_and_owner_headers() {
+    let p = paired().await;
+    p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
+        "broken".into(),
+        "Broken".into(),
+        17180,
+    ));
+
+    // Without may_admin (even with manage + control), diagnostic routes are refused.
+    grant(&p, HopGrant::Manage, true);
+    grant(&p, HopGrant::Control, true);
+    let (status, body) = through_a(
+        &p,
+        &ADMIN,
+        "GET",
+        "/diagnostic-bundles/options?source=broken",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["reason_kind"], "admin-not-granted");
+
+    // With may_admin, the rollout hold applies on the admin hop too.
+    grant(&p, HopGrant::Admin, true);
+    let (status, _) = through_a(
+        &p,
+        &ADMIN,
+        "GET",
+        "/diagnostic-bundles/options?source=broken",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // agent-send is never mounted on the admin hop.
+    let (status, _) = through_a(
+        &p,
+        &ADMIN,
+        "POST",
+        "/diagnostic-bundles/agent-send",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Agent-origin and device-session headers are refused on A before forwarding.
+    for (name, value) in [
+        (auth::HEADER_AGENT_ORIGIN_TOKEN, "agent"),
+        (lucidos_gateway_stamp::HEADER_DEVICE_SESSION, "session"),
+    ] {
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/~/api/v1/remote-gateways/cloud/admin/diagnostic-bundles/options?source=broken")
+            .header(
+                header::COOKIE,
+                format!("{}=cred-abc", p.a.device_cookie_name()),
+            )
+            .header(name, value)
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::server::gateway_router(p.a.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn protocol_7_remote_allows_admin_status_but_refuses_remote_diagnostics() {
+    use crate::gateway_protocol::{ADMIN_PATH, ADMIN_PROTOCOL, GATEWAY_API_PREFIX};
+
+    let b = Router::new()
+        .route(
+            "/~/api/v1/health",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "role": "gateway", "gateway_protocol": ADMIN_PROTOCOL }))
+            }),
+        )
+        .route(
+            &format!("{GATEWAY_API_PREFIX}{ADMIN_PATH}/control/gateway/status"),
+            axum::routing::get(|| async { axum::Json(json!({ "ok": true })) }),
+        );
+    let _server = lucidos_local_token::test_support::serve_https(b);
+    let port = _server.port();
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = GatewayState::for_tests_with_static_dir(Some(dir.path().into()));
+    a.remote_gateways()
+        .add(RemoteGateway {
+            name: "cloud".into(),
+            address: format!("https://localhost:{port}"),
+            pairing_id: "p1".into(),
+            credential: "gw-cred".into(),
+            added_at: "2020-01-01T00:00:00Z".into(),
+            gateway_protocol: ADMIN_PROTOCOL,
+            headers: Default::default(),
+            gateway_id: None,
+            rotation: Default::default(),
+            return_access: None,
+            trusted_pairing: false,
+        })
+        .unwrap();
+    a.seed_device_for_test(auth::PairedDevice {
+        id: "device-1".into(),
+        label: "My Mac".into(),
+        credential_digest: auth::digest("cred-abc"),
+        paired_at: "2020-01-01T00:00:00Z".into(),
+        last_seen_at: None,
+    })
+    .unwrap();
+
+    let call = |rest: &str| {
+        let a = a.clone();
+        let uri = format!("/~/api/v1/remote-gateways/cloud/admin{rest}");
+        async move {
+            let req = axum::http::Request::get(uri)
+                .header(
+                    header::COOKIE,
+                    format!("{}=cred-abc", a.device_cookie_name()),
+                )
+                .body(Body::empty())
+                .unwrap();
+            let res = crate::server::gateway_router(a).oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    let (status, body) = call("/control/gateway/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+
+    let (status, body) = call("/diagnostic-bundles/options?source=broken").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason_kind"], REASON_TOO_OLD);
+}
+
+#[tokio::test]
+async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
+    use crate::engine_hop::test_engine;
+    use crate::gateway_protocol::{ADMIN_PATH, GATEWAY_API_PREFIX, GATEWAY_PROTOCOL};
+    use lucidos_diagnostic_log::sent::SentReports;
+    use lucidos_gateway_stamp::StampKey;
+
+    let _serial = crate::diagnostic_report::ENABLED_REPORT_TESTS.lock().await;
+
+    let b_dir = tempfile::tempdir().unwrap();
+    let b_state = GatewayState::for_tests_with_static_dir(Some(b_dir.path().into()));
+    let source =
+        crate::registry::Workspace::gateway_provisioned("broken".into(), "Broken".into(), 17180);
+    let workspace_path = source.resolve_dir(b_state.app_data());
+    std::fs::create_dir_all(&workspace_path).unwrap();
+    b_state.register_for_test(source);
+    b_state.register_for_test(crate::registry::Workspace::gateway_provisioned(
+        "inbox".into(),
+        "Inbox".into(),
+        17181,
+    ));
+
+    let key = StampKey::generate().unwrap();
+    b_state.set_stamp_key_for_test(
+        "inbox",
+        StampKey::read_handover(key.handover_line().as_bytes()).unwrap(),
+    );
+    let engine = test_engine::scratch();
+    let engine_app = Router::new().route(
+        "/api/v1/diagnostic-bundles",
+        axum::routing::post(|| async { StatusCode::OK }),
+    );
+    b_state.set_route_for_test("inbox", test_engine::serve(&engine, engine_app));
+
+    let b_pairing_id = "pairing-b".to_string();
+    let b_router = Router::new()
+        .nest(
+            &format!("{GATEWAY_API_PREFIX}{ADMIN_PATH}/diagnostic-bundles"),
+            crate::diagnostic_report::user_export_routes()
+                .route_layer(middleware::from_fn_with_state(&ADMIN, require_grant)),
+        )
+        .layer(middleware::from_fn({
+            let pairing_id = b_pairing_id.clone();
+            move |mut req: Request, next: Next| {
+                let pairing_id = pairing_id.clone();
+                async move {
+                    req.extensions_mut().insert(AuthenticatedGateway {
+                        pairing_id,
+                        label: "Gateway A".into(),
+                        may_manage: false,
+                        may_control: false,
+                        may_admin: true,
+                        remote_starts: Default::default(),
+                    });
+                    next.run(req).await
+                }
+            }
+        }))
+        .with_state(b_state);
+
+    let _server = lucidos_local_token::test_support::serve_https(b_router);
+    let port = _server.port();
+
+    let a_dir = tempfile::tempdir().unwrap();
+    let a = GatewayState::for_tests_with_static_dir(Some(a_dir.path().into()));
+    a.remote_gateways()
+        .add(RemoteGateway {
+            name: "cloud".into(),
+            address: format!("https://localhost:{port}"),
+            pairing_id: b_pairing_id.clone(),
+            credential: "gw-cred".into(),
+            added_at: "2020-01-01T00:00:00Z".into(),
+            gateway_protocol: GATEWAY_PROTOCOL,
+            headers: Default::default(),
+            gateway_id: None,
+            rotation: Default::default(),
+            return_access: None,
+            trusted_pairing: false,
+        })
+        .unwrap();
+    a.seed_device_for_test(auth::PairedDevice {
+        id: "device-1".into(),
+        label: "My Mac".into(),
+        credential_digest: auth::digest("cred-abc"),
+        paired_at: "2020-01-01T00:00:00Z".into(),
+        last_seen_at: None,
+    })
+    .unwrap();
+
+    let send_req = |method: &'static str, rest: &str, body: Option<Value>| {
+        let a = a.clone();
+        let uri = format!("/~/api/v1/remote-gateways/cloud/admin/diagnostic-bundles{rest}");
+        async move {
+            let mut b = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(
+                    header::COOKIE,
+                    format!("{}=cred-abc", a.device_cookie_name()),
+                );
+            let payload = match body {
+                Some(json) => {
+                    b = b.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(json.to_string())
+                }
+                None => Body::empty(),
+            };
+            crate::server::gateway_router(a)
+                .oneshot(b.body(payload).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Options lists B's workspaces.
+    let res = send_req("GET", "/options?source=broken", None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(body["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["destination"]["workspace"] == "inbox"));
+
+    // 2. Download returns binary zstd attachment with nosniff and no-store.
+    let draft = json!({
+        "source": "broken",
+        "destination": { "kind": "workspace", "workspace": "inbox" }
+    });
+    let res = send_req("POST", "/download", Some(draft.clone())).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/zstd");
+    assert_eq!(
+        res.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=diagnostics.json.zst"
+    );
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let decoded = zstd::stream::decode_all(bytes.as_ref()).unwrap();
+    let bundle: lucidos_diagnostic_log::bundle::Bundle = serde_json::from_slice(&decoded).unwrap();
+    assert_eq!(bundle.manifest.format_version, 1);
+
+    // 3. Send delivers and records a receipt with the namespaced HopCaller device_id.
+    let res = send_req("POST", "/send", Some(draft)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let receipts = SentReports::new(&workspace_path);
+    let pending = receipts.pending(|_| {}).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].device_id.as_deref(),
+        Some(crate::relay::namespaced_device_id(&b_pairing_id, "device-1").as_str())
+    );
+}
+
+#[tokio::test]
+async fn diagnostic_admin_hop_refuses_claims_without_owner_attestation() {
+    use crate::gateway_protocol::{ADMIN_PATH, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL};
+
+    let b_dir = tempfile::tempdir().unwrap();
+    let b_state = GatewayState::for_tests_with_static_dir(Some(b_dir.path().into()));
+    b_state.register_for_test(crate::registry::Workspace::gateway_provisioned(
+        "broken".into(),
+        "Broken".into(),
+        17180,
+    ));
+
+    let b_router = Router::new()
+        .nest(
+            &format!("{GATEWAY_API_PREFIX}{ADMIN_PATH}/diagnostic-bundles"),
+            crate::diagnostic_report::user_export_routes()
+                .route_layer(middleware::from_fn_with_state(&ADMIN, require_grant)),
+        )
+        .layer(middleware::from_fn(
+            |mut req: Request, next: Next| async move {
+                req.extensions_mut().insert(AuthenticatedGateway {
+                    pairing_id: "pairing-b".into(),
+                    label: "Gateway A".into(),
+                    may_manage: false,
+                    may_control: false,
+                    may_admin: true,
+                    remote_starts: Default::default(),
+                });
+                next.run(req).await
+            },
+        ))
+        .with_state(b_state.clone());
+
+    let credential = "gw-cred";
+    let (claim, base_headers) = relay::signed_claim_headers(
+        &b_state,
+        credential,
+        ADMIN.claim_prefix.to_string(),
+        Some(AuthenticatedDevice {
+            id: "device-1".into(),
+            label: "My Mac".into(),
+        }),
+    )
+    .unwrap();
+    let claim_sig = base_headers[relay::HEADER_RELAY_SIGNATURE]
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let send_with_stamp = |stamp: Option<String>| {
+        let router = b_router.clone();
+        let headers = base_headers.clone();
+        async move {
+            let mut req = axum::http::Request::get(format!(
+                "{GATEWAY_API_PREFIX}{ADMIN_PATH}/diagnostic-bundles/options?source=broken"
+            ))
+            .header(HEADER_GATEWAY_CREDENTIAL, credential);
+            for (k, v) in &headers {
+                req = req.header(k, v);
+            }
+            if let Some(stamp) = stamp {
+                req = req.header(relay::HEADER_RELAY_DIAGNOSTIC_OWNER, stamp);
+            }
+            router
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // Missing attestation (e.g. a protocol-7 forwarding gateway): refused.
+    assert_eq!(send_with_stamp(None).await, StatusCode::FORBIDDEN);
+    // Replaying the base claim signature as owner attestation: refused.
+    assert_eq!(
+        send_with_stamp(Some(claim_sig)).await,
+        StatusCode::FORBIDDEN
+    );
+    // Valid domain-separated owner attestation: accepted.
+    let valid_stamp = relay::sign_diagnostic_owner(credential, &claim);
+    assert_eq!(send_with_stamp(Some(valid_stamp)).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn binary_attachment_passthrough_is_limited_to_diagnostic_download_and_refuses_html() {
+    use crate::gateway_protocol::{ADMIN_PATH, GATEWAY_API_PREFIX, GATEWAY_PROTOCOL};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let status_case = Arc::new(AtomicUsize::new(0));
+    let status_case_clone = status_case.clone();
+    let download_case = Arc::new(AtomicUsize::new(0));
+    let case_clone = download_case.clone();
+    let b = Router::new()
+        .route(
+            &format!("{GATEWAY_API_PREFIX}{ADMIN_PATH}/control/gateway/status"),
+            axum::routing::get(move || {
+                let idx = status_case_clone.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match idx {
+                        0 => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .header(
+                                header::CONTENT_DISPOSITION,
+                                "attachment; filename=unexpected.bin",
+                            )
+                            .body(Body::from(vec![1u8, 2, 3]))
+                            .unwrap(),
+                        1 => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(
+                                header::CONTENT_DISPOSITION,
+                                "attachment; filename=untyped.bin",
+                            )
+                            .body(Body::from(vec![1u8, 2, 3]))
+                            .unwrap(),
+                        _ => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/plain")
+                            .header(
+                                header::CONTENT_DISPOSITION,
+                                "attachment; filename=unexpected.txt",
+                            )
+                            .body(Body::from("hello"))
+                            .unwrap(),
+                    }
+                }
+            }),
+        )
+        .route(
+            &format!("{GATEWAY_API_PREFIX}{ADMIN_PATH}/diagnostic-bundles/download"),
+            axum::routing::post(move || {
+                let idx = case_clone.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match idx {
+                        0 => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/html")
+                            .header(header::CONTENT_DISPOSITION, "attachment; filename=bad.html")
+                            .body(Body::from(&b"<html></html>"[..]))
+                            .unwrap(),
+                        1 => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/javascript")
+                            .header(header::CONTENT_DISPOSITION, "attachment; filename=bad.js")
+                            .body(Body::from(&b"alert(1)"[..]))
+                            .unwrap(),
+                        2 => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/zstd")
+                            .header(header::CONTENT_DISPOSITION, "inline")
+                            .body(Body::from(vec![0u8, 1, 2]))
+                            .unwrap(),
+                        _ => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(
+                                header::CONTENT_DISPOSITION,
+                                "attachment; filename=untyped.zst",
+                            )
+                            .body(Body::from(vec![0u8, 1, 2]))
+                            .unwrap(),
+                    }
+                }
+            }),
+        );
+    let _server = lucidos_local_token::test_support::serve_https(b);
+    let port = _server.port();
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = GatewayState::for_tests_with_static_dir(Some(dir.path().into()));
+    a.remote_gateways()
+        .add(RemoteGateway {
+            name: "cloud".into(),
+            address: format!("https://localhost:{port}"),
+            pairing_id: "p1".into(),
+            credential: "gw-cred".into(),
+            added_at: "2020-01-01T00:00:00Z".into(),
+            gateway_protocol: GATEWAY_PROTOCOL,
+            headers: Default::default(),
+            gateway_id: None,
+            rotation: Default::default(),
+            return_access: None,
+            trusted_pairing: false,
+        })
+        .unwrap();
+    a.seed_device_for_test(auth::PairedDevice {
+        id: "device-1".into(),
+        label: "My Mac".into(),
+        credential_digest: auth::digest("cred-abc"),
+        paired_at: "2020-01-01T00:00:00Z".into(),
+        last_seen_at: None,
+    })
+    .unwrap();
+
+    let call = |method: &'static str, rest: &str| {
+        let a = a.clone();
+        let uri = format!("/~/api/v1/remote-gateways/cloud/admin{rest}");
+        async move {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(
+                    header::COOKIE,
+                    format!("{}=cred-abc", a.device_cookie_name()),
+                )
+                .body(Body::empty())
+                .unwrap();
+            let res = crate::server::gateway_router(a).oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    // Typed, untyped, and text attachments on a non-download admin route are refused.
+    for _ in 0..3 {
+        let (status, body) = call("GET", "/control/gateway/status").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["reason_kind"], REASON_UNEXPECTED_ANSWER);
+    }
+
+    // HTML, JS, inline zstd, and untyped attachments on diagnostic download are refused.
+    for _ in 0..4 {
+        let (status, body) = call("POST", "/diagnostic-bundles/download").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["reason_kind"], REASON_UNEXPECTED_ANSWER);
+    }
+}

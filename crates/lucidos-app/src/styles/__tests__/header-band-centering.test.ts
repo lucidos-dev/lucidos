@@ -170,6 +170,13 @@ describe('on the overlay build the leading control only steps sideways', () => {
     expect(desktopRule(':root').props.get('--brand-trail-end')).toContain('2 * var(--header-icon-box)');
   });
 
+  it('gives the brand trailing edge the same divider clearance it budgets in --brand-trail-end', () => {
+    expect(desktopRule(':root').props.get('--brand-trail-end'))
+      .toContain('var(--brand-divider-clearance)');
+    expect(desktopRule('.app-header .pane-header-brand').props.get('padding-right'))
+      .toBe('var(--brand-divider-clearance)');
+  });
+
   it('the cluster\'s floor IS its natural width, so the chevrons hug the mark', () => {
     expect(desktopRule(':root').props.get('--desktop-nav-min-span'))
       .toBe('calc(2 * var(--header-icon-box) + var(--header-mark-tap))');

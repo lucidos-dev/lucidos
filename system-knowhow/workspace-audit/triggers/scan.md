@@ -68,6 +68,7 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 - **Ceiling handoffs counted as waiting for input.** Check `SessionHandedOff` subscriptions against `system-knowhow/thread-events.md`.
   Read `starts` rather than inferring it from `cause`: interrupted narratives use `after-this-turn`.
   Flag recipes treating every ceiling handoff as `on-next-input` as **stale**.
+  A next-input start does not suppress the normal child report.
 
 - **A ceiling crossing counted as prompt delivery.** Check `ContextCeilingReached` filters against `system-knowhow/thread-events.md`.
   The event records the crossing; safe delivery can happen later.

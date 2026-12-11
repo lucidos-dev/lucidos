@@ -37,6 +37,8 @@ pub static SPEC: UpstreamSpec = UpstreamSpec {
     platform: platform(),
     supported_platforms: SUPPORTED_PLATFORMS,
     latest: || Box::pin(latest()),
+    latest_hint: || Box::pin(async { latest().await.map(Into::into) }),
+    artifact_url,
     release: |version| Box::pin(release(version)),
     release_artifacts: |version| Box::pin(release_artifacts(version)),
 };
@@ -93,26 +95,37 @@ async fn latest() -> Result<ResolvedRelease, InstallError> {
     release(version).await
 }
 
+fn release_base(version: &Version) -> String {
+    format!("https://{HOST}/{FEED}/{version}")
+}
+
+fn artifact_url(version: &Version, platform: &str) -> String {
+    format!("{}/{platform}/{BINARY}", release_base(version))
+}
+
+async fn fetch_manifest(version: &Version) -> Result<Vec<u8>, InstallError> {
+    fetch_release_metadata(
+        &format!("{}/manifest.json", release_base(version)),
+        64 * 1024,
+    )
+    .await
+}
+
 async fn release(version: Version) -> Result<ResolvedRelease, InstallError> {
     let platform = platform().ok_or(InstallError::UnavailablePlatform)?;
-    let release_base = format!("https://{HOST}/{FEED}/{version}");
-    let manifest =
-        fetch_release_metadata(&format!("{release_base}/manifest.json"), 64 * 1024).await?;
-    resolve(version, &release_base, platform, &manifest)
+    let manifest = fetch_manifest(&version).await?;
+    resolve(version, platform, &manifest)
 }
 
 async fn release_artifacts(
     version: Version,
 ) -> Result<BTreeMap<String, ResolvedRelease>, InstallError> {
-    let release_base = format!("https://{HOST}/{FEED}/{version}");
-    let manifest =
-        fetch_release_metadata(&format!("{release_base}/manifest.json"), 64 * 1024).await?;
-    resolve_all(version, &release_base, &manifest)
+    let manifest = fetch_manifest(&version).await?;
+    resolve_all(version, &manifest)
 }
 
 fn resolve(
     version: Version,
-    release_base: &str,
     platform: &str,
     manifest: &[u8],
 ) -> Result<ResolvedRelease, InstallError> {
@@ -121,12 +134,11 @@ fn resolve(
         .platforms
         .get(platform)
         .ok_or(InstallError::UnavailablePlatform)?;
-    resolve_artifact(&version, release_base, platform, artifact)
+    resolve_artifact(&version, platform, artifact)
 }
 
 fn resolve_all(
     version: Version,
-    release_base: &str,
     manifest: &[u8],
 ) -> Result<BTreeMap<String, ResolvedRelease>, InstallError> {
     let manifest = parse_manifest(&version, manifest)?;
@@ -135,7 +147,7 @@ fn resolve_all(
         if let Some(artifact) = manifest.platforms.get(target) {
             resolved.insert(
                 target.to_owned(),
-                resolve_artifact(&version, release_base, target, artifact)?,
+                resolve_artifact(&version, target, artifact)?,
             );
         }
     }
@@ -155,23 +167,22 @@ fn parse_manifest(version: &Version, manifest: &[u8]) -> Result<Manifest, Instal
 
 fn resolve_artifact(
     version: &Version,
-    release_base: &str,
     platform: &str,
     artifact: &Artifact,
 ) -> Result<ResolvedRelease, InstallError> {
     if artifact.binary != BINARY {
         return Err(invalid("unexpected native binary name"));
     }
-    ResolvedRelease::new(
+    ResolvedRelease::from_metadata(
         version.clone(),
-        &format!("{release_base}/{platform}/{BINARY}"),
+        &artifact_url(version, platform),
         &artifact.checksum,
         artifact.size,
     )
 }
 
 fn invalid(error: impl std::fmt::Display) -> InstallError {
-    InstallError::InvalidInstall(format!("Claude Code release metadata: {error}"))
+    InstallError::Metadata(error.to_string())
 }
 
 #[cfg(test)]
@@ -224,7 +235,6 @@ mod tests {
 
     #[test]
     fn the_manifest_must_describe_the_requested_build_and_include_its_digest() {
-        let base = "https://example.com/1.2.3";
         let mut manifest = serde_json::json!({
             "version": "1.2.3",
             "platforms": {"linux-arm64-musl": {"binary": "claude", "size": 4096, "checksum": "a".repeat(64)}}
@@ -232,7 +242,6 @@ mod tests {
         let parse = |value: &serde_json::Value, major| {
             resolve(
                 Version::new(major, 2, 3),
-                base,
                 "linux-arm64-musl",
                 &serde_json::to_vec(value).unwrap(),
             )
@@ -245,7 +254,6 @@ mod tests {
 
     #[test]
     fn resolve_all_collects_supported_targets_and_ignores_unsupported_ones() {
-        let base = "https://example.com/1.2.3";
         let manifest = serde_json::json!({
             "version": "1.2.3",
             "platforms": {
@@ -256,7 +264,6 @@ mod tests {
         });
         let all = resolve_all(
             Version::new(1, 2, 3),
-            base,
             &serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();

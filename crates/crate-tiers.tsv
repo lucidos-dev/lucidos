@@ -7,7 +7,6 @@ lucidos-agent-loop	6	engine
 lucidos-agent-pi	7	leaf
 lucidos-agent-sandbox	-3
 lucidos-agent-session	6	engine
-lucidos-agent-verdicts	-3
 lucidos-api	7	leaf
 lucidos-api-diagnostics	7	leaf
 lucidos-api-proxy	7	leaf

@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.67.0 — 2026-12-11
+
+### Added
+
+- **Remote workspace diagnostics.** Request and download diagnostic reports for workspaces on a paired remote gateway over the admin hop.
+- **Vertical segmented controls.** Workspace apps can opt into a vertical segmented control layout with `.segmented-control-vertical`.
+
+### Changed
+
+- **Signed verdict feed for managed coding agents.** Managed update checks and installs for Claude Code, Codex, Pi, and GitHub Copilot verify against the live signed verdict feed at `updates.lucidos.dev/coding-agents/verdicts.json`, removing GitHub API calls from update checks.
+- **Withdrawal rollback controls.** When a signed verdict withdraws an installed coding-agent release, the Updates popover offers the verified replacement as a rollback and omits the Skip action.
+
+### Fixed
+
+- **Relayed desktop approval attestation.** Desktop approval key attestation on relayed workspaces resolves the local gateway session directly with a bounded timeout and uses the local gateway device ID.
+- **Parent wake after child handoffs.** Completed coding-agent turns settle before next-input successor handoffs so parent threads wake promptly once child work finishes.
+- **Header updates button and Settings chevron.** The header updates button uses a glyph badge with divider clearance and collapses cleanly on narrow viewports, and the binary-override toggle in Settings uses a rotating disclosure chevron without a layout jump.
+- **Cancelled database transactions.** Pooled Postgres connections left inside a transaction after a cancelled `BEGIN` are closed cleanly.
 ## v0.66.0 — 2026-12-10
 
 ### Added

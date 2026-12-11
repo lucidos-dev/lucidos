@@ -3,6 +3,8 @@ use serde_json::json;
 
 const PUBLIC_KEY: &str = "RWRmaXh0dXJlIdCrUBcvO8zIxJ7phZM3NvAxnHTjZqKkQ3mB7PGRnhds";
 const WRONG_KEY: &str = "RWRmaXh0dXJlIdCrUBcvO8zIxJ7phZM3NvAxnHTjZqKkQ3mB7PGRnhdt";
+// Same Ed25519 key bytes as PUBLIC_KEY, with a distinct 8-byte key ID ("otherkey").
+const OTHER_KEY_ID: &str = "RWRvdGhlcmtledCrUBcvO8zIxJ7phZM3NvAxnHTjZqKkQ3mB7PGRnhds";
 const SIGNED_FEED: &[u8] =
     br#"{"schema":1,"serial":42,"issued_at":"2026-01-01T00:00:00Z","agents":{}}"#;
 const SIGNATURE: &str = concat!(
@@ -21,8 +23,18 @@ fn verifies_signed_bytes_and_rejects_a_tampered_cache() {
     let mut tampered = SIGNED_FEED.to_vec();
     let offset = tampered.iter().position(|byte| *byte == b'4').unwrap();
     tampered[offset] = b'5';
-    assert!(verify_with_keys(&tampered, SIGNATURE, &keys).is_err());
-    assert!(verify_with_keys(SIGNED_FEED, SIGNATURE, &[WRONG_KEY]).is_err());
+    assert!(matches!(
+        verify_with_keys(&tampered, SIGNATURE, &keys),
+        Err(VerifyError::Invalid(_))
+    ));
+    assert!(matches!(
+        verify_with_keys(SIGNED_FEED, SIGNATURE, &[WRONG_KEY]),
+        Err(VerifyError::Invalid(_))
+    ));
+    assert!(matches!(
+        verify_with_keys(SIGNED_FEED, SIGNATURE, &[OTHER_KEY_ID]),
+        Err(VerifyError::UntrustedKey)
+    ));
     assert!(VerifiedFeed::verify(SIGNED_FEED, SIGNATURE).is_err());
 }
 
@@ -56,11 +68,12 @@ fn digest(ch: char) -> String {
     std::iter::repeat_n(ch, 64).collect()
 }
 
+fn artifact(ch: char) -> serde_json::Value {
+    json!({"sha256": digest(ch), "size_bytes": 4096})
+}
+
 fn artifacts(darwin: char, linux: char) -> serde_json::Value {
-    json!({
-        "darwin-arm64": {"sha256": digest(darwin)},
-        "linux-x64": {"sha256": digest(linux)}
-    })
+    json!({"darwin-arm64": artifact(darwin), "linux-x64": artifact(linux)})
 }
 
 fn feed() -> VerifiedFeed {
@@ -70,6 +83,7 @@ fn feed() -> VerifiedFeed {
         "issued_at": "2026-01-01T00:00:00Z",
         "agents": {
             "claude-code": {
+                "latest_upstream": "1.0.5",
                 "verified": [
                     {"version": "1.0.1", "protocol_revision": 1, "artifacts": artifacts('1', 'a')},
                     {"version": "1.0.2", "protocol_revision": 1, "artifacts": artifacts('2', 'b')},
@@ -85,13 +99,19 @@ fn feed() -> VerifiedFeed {
 
 #[test]
 fn rejects_missing_or_malformed_artifact_digests() {
+    let mut with_url = artifact('a');
+    with_url["url"] = json!("https://example.org/agent");
     for bad_artifacts in [
         json!({}),
-        json!({"": {"sha256": digest('a')}}),
-        json!({" darwin-arm64": {"sha256": digest('a')}}),
-        json!({"darwin-arm64": {"sha256": "abc"}}),
-        json!({"darwin-arm64": {"sha256": digest('A')}}),
-        json!({"darwin-arm64": {"sha256": digest('g')}}),
+        json!({"": artifact('a')}),
+        json!({" darwin-arm64": artifact('a')}),
+        json!({"darwin-arm64": {"sha256": "abc", "size_bytes": 4096}}),
+        json!({"darwin-arm64": artifact('A')}),
+        json!({"darwin-arm64": artifact('g')}),
+        json!({"darwin-arm64": {"sha256": digest('a')}}),
+        json!({"darwin-arm64": {"sha256": digest('a'), "size_bytes": 0}}),
+        json!({"darwin-arm64": {"sha256": digest('a'), "size_bytes": MAX_DOWNLOAD_BYTES + 1}}),
+        json!({"darwin-arm64": with_url}),
     ] {
         let document = json!({
             "schema": 1,
@@ -152,6 +172,23 @@ fn selection_distinguishes_held_releases_from_update_targets() {
 }
 
 #[test]
+fn selection_uses_the_signed_latest_hint_without_an_upstream_lookup() {
+    let feed = feed();
+    let installed = version(1);
+    let decision = target(
+        "claude-code",
+        Some(&installed),
+        None,
+        1,
+        "darwin-arm64",
+        None,
+        Some(&feed),
+    );
+    assert_eq!(decision.version, Some(&version(2)));
+    assert_eq!(decision.hold, Some((&version(5), HoldReason::NotVerified)));
+}
+
+#[test]
 fn missing_platform_digest_holds_release_and_falls_back_to_signed_target() {
     let document = json!({
         "schema": 1,
@@ -164,15 +201,15 @@ fn missing_platform_digest_holds_release_and_falls_back_to_signed_target() {
                         "version": "1.0.2",
                         "protocol_revision": 1,
                         "artifacts": {
-                            "darwin-arm64": {"sha256": digest('2')},
-                            "linux-arm64": {"sha256": digest('e')}
+                            "darwin-arm64": artifact('2'),
+                            "linux-arm64": artifact('e')
                         }
                     },
                     {
                         "version": "1.0.3",
                         "protocol_revision": 1,
                         "artifacts": {
-                            "darwin-arm64": {"sha256": digest('3')}
+                            "darwin-arm64": artifact('3')
                         }
                     }
                 ],
@@ -194,13 +231,17 @@ fn missing_platform_digest_holds_release_and_falls_back_to_signed_target() {
     );
     assert_eq!(decision.version, Some(&version(2)));
     assert_eq!(decision.sha256, Some(digest('e').as_str()));
+    assert_eq!(decision.size_bytes, Some(4096));
     assert_eq!(decision.hold, Some((&latest, HoldReason::NotVerified)));
     assert_eq!(
-        feed.expected_sha256("claude-code", &version(2), 1, "linux-arm64"),
-        Some(digest('e').as_str())
+        feed.expected_artifact("claude-code", &version(2), 1, "linux-arm64"),
+        Some(&ArtifactDigest {
+            sha256: digest('e'),
+            size_bytes: 4096
+        })
     );
     assert_eq!(
-        feed.expected_sha256("claude-code", &version(3), 1, "linux-arm64"),
+        feed.expected_artifact("claude-code", &version(3), 1, "linux-arm64"),
         None
     );
 }
@@ -259,7 +300,7 @@ fn withdrawal_selects_the_newest_compatible_release_and_ignores_skips() {
     assert_eq!(rollback.hold, Some((&installed, HoldReason::Withdrawn)));
     assert!(!rollback.skipped);
     assert_eq!(
-        feed.expected_sha256("claude-code", &installed, 1, "linux-x64"),
+        feed.expected_artifact("claude-code", &installed, 1, "linux-x64"),
         None
     );
 }
@@ -283,8 +324,16 @@ fn healthy_install_never_selects_a_downgrade() {
 }
 
 #[test]
+fn production_has_valid_trusted_keys() {
+    assert!(has_trusted_keys());
+    for key in TRUSTED_KEYS {
+        PublicKey::from_base64(key).expect("invalid production verdict-feed public key");
+    }
+}
+
+#[test]
 fn trusted_keys_stay_a_compile_time_const_with_no_runtime_override() {
-    let source = include_str!("lib.rs");
+    let source = include_str!("../verdicts.rs");
     assert!(source.contains("const TRUSTED_KEYS: &[&str] ="));
     assert!(!source.contains("std::env"));
     assert!(!source.contains("env::var"));

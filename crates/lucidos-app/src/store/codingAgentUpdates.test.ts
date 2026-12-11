@@ -39,6 +39,7 @@ function makeStatus(overrides: Partial<CodingAgentUpdateStatus>): CodingAgentUpd
     source_host: 'storage.googleapis.com',
     update_pending: true,
     skipped: false,
+    rollback: false,
     provider_missing: false,
     last_error: null,
     check_error: null,
@@ -220,6 +221,40 @@ describe('codingAgentUpdates progress state', () => {
       expect(loaded.data[1].state).toBe('not-installed');
       expect(loaded.data[1].update_pending).toBe(false);
       expect(loaded.data[1].last_error).toBe('network error');
+    }
+  });
+
+  it('preserves rollback on CodingAgentInstallFailed and clears it on CodingAgentInstalled', () => {
+    const rollback = makeStatus({
+      agent: 'claude-code',
+      state: 'installing',
+      installed_version: '2.1.331',
+      latest_version: '2.1.330',
+      update_pending: false,
+      rollback: true,
+    });
+    codingAgentUpdates.value = { status: 'loaded', data: [rollback] };
+    handleCodingAgentInstallEvent('CodingAgentInstallFailed', {
+      agent: 'claude-code',
+      error: 'checksum mismatch',
+    });
+    let loaded = codingAgentUpdates.value;
+    expect(loaded.status).toBe('loaded');
+    if (loaded.status === 'loaded') {
+      expect(loaded.data[0].state).toBe('installed');
+      expect(loaded.data[0].update_pending).toBe(true);
+      expect(loaded.data[0].rollback).toBe(true);
+    }
+
+    handleCodingAgentInstallEvent('CodingAgentInstalled', {
+      agent: 'claude-code',
+      version: '2.1.330',
+    });
+    loaded = codingAgentUpdates.value;
+    expect(loaded.status).toBe('loaded');
+    if (loaded.status === 'loaded') {
+      expect(loaded.data[0].update_pending).toBe(false);
+      expect(loaded.data[0].rollback).toBe(false);
     }
   });
 

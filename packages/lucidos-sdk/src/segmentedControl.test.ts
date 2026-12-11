@@ -280,6 +280,44 @@ describe('installSegmentedControls', () => {
     expect(control.style.getPropertyValue('--segmented-pill-x')).toBe('73px');
   });
 
+  it('tracks vertical pill coordinates and animates y transitions on .segmented-control-vertical', async () => {
+    const control = document.createElement('div');
+    control.className = 'segmented-control segmented-control-vertical';
+    const labels = ['None', 'YouTube', 'X', 'TikTok'];
+    const buttons = labels.map((label, i) => {
+      const btn = document.createElement('button');
+      btn.className = `segmented-btn${i === 1 ? ' active' : ''}`;
+      btn.textContent = label;
+      control.appendChild(btn);
+      return btn;
+    });
+    document.body.appendChild(control);
+
+    setBox(control, { left: 20, top: 40, width: 200, height: 174 });
+    buttons.forEach((btn, i) => {
+      setBox(btn, { left: 24, top: 44 + i * 42, width: 192, height: 40 });
+    });
+
+    cleanup = installSegmentedControls();
+
+    expect(control.getAttribute('data-segmented-ready')).toBe('true');
+    expect(control.hasAttribute('data-segmented-animated')).toBe(false);
+    expect(control.style.getPropertyValue('--segmented-pill-x')).toBe('4px');
+    expect(control.style.getPropertyValue('--segmented-pill-y')).toBe('46px');
+    expect(control.style.getPropertyValue('--segmented-pill-w')).toBe('192px');
+    expect(control.style.getPropertyValue('--segmented-pill-h')).toBe('40px');
+
+    buttons[1].classList.remove('active');
+    buttons[3].classList.add('active');
+    await flushMutations();
+
+    expect(control.getAttribute('data-segmented-animated')).toBe('true');
+    expect(control.style.getPropertyValue('--segmented-pill-x')).toBe('4px');
+    expect(control.style.getPropertyValue('--segmented-pill-y')).toBe('130px');
+    expect(control.style.getPropertyValue('--segmented-pill-w')).toBe('192px');
+    expect(control.style.getPropertyValue('--segmented-pill-h')).toBe('40px');
+  });
+
   it('clears pill state and stops observing after cleanup', async () => {
     const { control, buttons } = makeControl(['A', 'B'], 0);
     cleanup = installSegmentedControls();

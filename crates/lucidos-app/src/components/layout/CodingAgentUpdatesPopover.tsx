@@ -60,6 +60,7 @@ export function CodingAgentUpdatesPopover({ anchor }: { anchor: HTMLButtonElemen
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const targets = rows.flatMap(offerFrom);
+  const skipTargets = rows.filter((row) => !row.rollback).flatMap(offerFrom);
 
   useEffect(() => {
     const dismissIfHidden = () => {
@@ -130,9 +131,11 @@ export function CodingAgentUpdatesPopover({ anchor }: { anchor: HTMLButtonElemen
       panelRole="dialog" panelProps={{ 'aria-label': 'Updates', tabIndex: -1 }}
       panelStyle={{ ...anchoredPanelStyle(position), maxHeight: position?.maxHeight }}>
       <SurfaceHead title={title} actions={showActions ? <>
-        <button type="button" class="action-btn action-btn-secondary" disabled={disabled} onClick={() => void act(false, targets)}>
-          {plural ? 'Skip all' : 'Skip'}
-        </button>
+        {skipTargets.length > 0 && (
+          <button type="button" class="action-btn action-btn-secondary" disabled={disabled} onClick={() => void act(false, skipTargets)}>
+            {skipTargets.length > 1 ? 'Skip all' : 'Skip'}
+          </button>
+        )}
         <button type="button" class="action-btn action-btn-confirm" disabled={disabled} onClick={() => void act(true, targets)}>
           {plural ? 'Update all' : 'Update'}
         </button>
@@ -160,16 +163,18 @@ export function CodingAgentUpdatesPopover({ anchor }: { anchor: HTMLButtonElemen
                     <span class="coding-agent-update-version" role="status">{versionText}</span>
                   </span>
                   <span class="coding-agent-update-row-actions">
-                    <button
-                      type="button"
-                      class="icon-btn row-icon"
-                      disabled={disabled}
-                      aria-label={`Skip ${name}`}
-                      data-tooltip={`Skip ${name}`}
-                      onClick={() => void act(false, rowOffer)}
-                    >
-                      <CloseIcon />
-                    </button>
+                    {!row.rollback && (
+                      <button
+                        type="button"
+                        class="icon-btn row-icon"
+                        disabled={disabled}
+                        aria-label={`Skip ${name}`}
+                        data-tooltip={`Skip ${name}`}
+                        onClick={() => void act(false, rowOffer)}
+                      >
+                        <CloseIcon />
+                      </button>
+                    )}
                     <button
                       type="button"
                       class="icon-btn row-icon coding-agent-update-row-update"

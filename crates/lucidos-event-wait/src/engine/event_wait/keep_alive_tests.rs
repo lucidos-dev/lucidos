@@ -4435,35 +4435,56 @@ async fn a_new_session_never_turns_a_re_armed_switch_off_again() {
 async fn a_pending_handoff_leaves_the_selection() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let thread_id = Uuid::new_v4();
-    start_cc_session(&bus, thread_id, "claude-code/handoff-pending", None).await;
-    let turn = seed_thread_event(&bus, thread_id, turn_capture(1_000)).await;
-    age(&pool, turn, 200.0).await;
-    seed_thread_event(&bus, thread_id, question_asked()).await;
-    set_status(&pool, thread_id, ThreadStatus::WaitingForUserAnswer).await;
-    assert!(candidate_row(&pool, thread_id).await.is_some(), "parked");
+    use crate::engine::thread_events::{HandoffOpening, SessionStart};
 
-    seed_thread_event(
-        &bus,
-        thread_id,
-        ThreadEvent::SessionHandedOff {
-            plan_path: None,
-            cause: None,
-            starts: crate::engine::thread_events::SessionStart::Now,
-            crossing: None,
-            opening: crate::engine::thread_events::HandoffOpening::Narrative,
-            message: "A fresh session starts here.".into(),
-            checkpoint: None,
-            progress: None,
-            coding_agent: crate::runtime::CodingAgent::ClaudeCode,
-            coding_agent_model: None,
-            reasoning_effort: None,
-            request: None,
-        },
-    )
-    .await;
-    set_status(&pool, thread_id, ThreadStatus::WaitingForUserAnswer).await;
-    assert!(candidate_row(&pool, thread_id).await.is_none());
+    let parent = Uuid::new_v4();
+    start_cc_session(&bus, parent, "claude-code/parent", None).await;
+    for starts in [SessionStart::OnNextInput, SessionStart::Now] {
+        let child = Uuid::new_v4();
+        start_cc_session(&bus, child, "claude-code/handoff-pending", None).await;
+        sqlx::query("UPDATE thread_summaries SET parent_thread_id = $2 WHERE thread_id = $1")
+            .bind(child)
+            .bind(parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let turn = seed_thread_event(&bus, child, turn_capture(1_000)).await;
+        age(&pool, turn, 200.0).await;
+        seed_thread_event(&bus, child, question_asked()).await;
+        set_status(&pool, child, ThreadStatus::WaitingForUserAnswer).await;
+        assert!(candidate_row(&pool, child).await.is_some(), "parked");
+
+        seed_thread_event(
+            &bus,
+            child,
+            ThreadEvent::SessionHandedOff {
+                plan_path: None,
+                cause: None,
+                starts,
+                crossing: None,
+                opening: HandoffOpening::Narrative,
+                message: "A fresh session starts here.".into(),
+                checkpoint: None,
+                progress: None,
+                coding_agent: crate::runtime::CodingAgent::ClaudeCode,
+                coding_agent_model: None,
+                reasoning_effort: None,
+                request: None,
+            },
+        )
+        .await;
+        set_status(&pool, child, ThreadStatus::WaitingForUserAnswer).await;
+        assert!(candidate_row(&pool, child).await.is_none(), "{starts:?}");
+        set_status(&pool, child, ThreadStatus::Idle).await;
+        let row = candidate_row(&pool, parent)
+            .await
+            .expect("parent candidate");
+        assert_eq!(
+            row.has_working_children,
+            starts.is_unprompted(),
+            "{starts:?}"
+        );
+    }
 
     pool.close().await;
     teardown_test_db(&db_name).await;

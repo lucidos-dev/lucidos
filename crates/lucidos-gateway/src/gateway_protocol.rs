@@ -20,7 +20,7 @@ use crate::stack::Health;
 use lucidos_gateway_stamp::remote_start::RemoteStartSetting;
 use lucidos_gateway_stamp::WORKSPACE_CALLS_PATH;
 
-pub const GATEWAY_PROTOCOL: u32 = 7;
+pub const GATEWAY_PROTOCOL: u32 = 8;
 
 pub const OPERATIONS_PROTOCOL: u32 = 5;
 
@@ -31,6 +31,9 @@ pub const CONTROL_PROTOCOL: u32 = 6;
 
 /// The first protocol with the admin hop, [`crate::gateway_hop::ADMIN`].
 pub const ADMIN_PROTOCOL: u32 = 7;
+
+/// The first protocol whose admin hop serves diagnostic bundles.
+pub const DIAGNOSTIC_ADMIN_PROTOCOL: u32 = 8;
 
 pub const ROTATE_PATH: &str = "/rotate";
 

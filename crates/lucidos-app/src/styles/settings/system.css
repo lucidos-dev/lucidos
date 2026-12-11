@@ -285,15 +285,9 @@
 }
 
 .managed-binary-disclosure {
-    display: flex;
-    align-items: center;
-    gap: var(--space-xs);
-    align-self: start;
-    margin-top: var(--space-xs);
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--text-secondary);
-    font-size: var(--font-size-sm);
-    cursor: pointer;
+    margin-top: 0;
+}
+
+.managed-binary-override-body {
+    padding-top: var(--space-sm);
 }

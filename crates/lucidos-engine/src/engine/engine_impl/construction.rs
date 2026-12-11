@@ -893,27 +893,29 @@ impl LucidosEngine {
 
         crate::core::migrate_prompts_to_intents(&workspace_path);
 
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(50)
-            .acquire_timeout(std::time::Duration::from_secs(60))
-            // INVARIANT: Every workspace's engine shares one Postgres, and each backend
-            // costs it ~20 MB, so a burst must not keep its backends open.
-            // sqlx hands out the oldest idle connection first, so steady light
-            // traffic keeps every one warm and idle_timeout alone never fires.
-            // The short max_lifetime retires them, and the pool reopens only
-            // what concurrent demand needs.
-            .idle_timeout(std::time::Duration::from_secs(60))
-            .max_lifetime(std::time::Duration::from_secs(300))
-            .after_connect(|conn, _meta| {
-                Box::pin(async move {
-                    sqlx::query("SET hnsw.ef_search = 100")
-                        .execute(&mut *conn)
-                        .await?;
-                    Ok(())
-                })
+        let pool = crate::core::pool_release::discard_leaked_transactions(
+            sqlx::postgres::PgPoolOptions::new(),
+        )
+        .max_connections(50)
+        .acquire_timeout(std::time::Duration::from_secs(60))
+        // INVARIANT: Every workspace's engine shares one Postgres, and each backend
+        // costs it ~20 MB, so a burst must not keep its backends open.
+        // sqlx hands out the oldest idle connection first, so steady light
+        // traffic keeps every one warm and idle_timeout alone never fires.
+        // The short max_lifetime retires them, and the pool reopens only
+        // what concurrent demand needs.
+        .idle_timeout(std::time::Duration::from_secs(60))
+        .max_lifetime(std::time::Duration::from_secs(300))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET hnsw.ef_search = 100")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
             })
-            .connect(database_url)
-            .await?;
+        })
+        .connect(database_url)
+        .await?;
 
         if let Some(message) = crate::core::migration_marker::refuse_wiped_database(
             &workspace_path,

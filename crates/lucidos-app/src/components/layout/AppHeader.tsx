@@ -1,4 +1,3 @@
-import { CodingAgentUpdatesButton } from './CodingAgentUpdatesButton';
 import { useState, useRef, useEffect, useCallback } from 'preact/hooks';
 import { panelOverlay, panelUrl, threadSearchQuery, mobileView } from '../../store/store';
 import { useHideOnScroll } from '../../hooks/useHideOnScroll';
@@ -211,7 +210,6 @@ export function AppHeader() {
                 <ThreadForwardButton showTooltip />
               </span>
               <ThreadHeaderActions />
-              <CodingAgentUpdatesButton />
             </span>
           </div>
           <div class="content-header-elements" onClick={() => focusPane('content')}>

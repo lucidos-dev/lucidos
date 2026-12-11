@@ -7,7 +7,6 @@ lucidos-agent-loop	lucidos-engine-bin
 lucidos-agent-pi	lucidos-engine-bin
 lucidos-agent-sandbox	lucidos-agent-claude-code,lucidos-agent-codex,lucidos-agent-copilot,lucidos-agent-loop,lucidos-agent-pi,lucidos-agent-session,lucidos-api,lucidos-api-diagnostics,lucidos-api-proxy,lucidos-api-threads,lucidos-chat,lucidos-content,lucidos-core,lucidos-e2e,lucidos-engine,lucidos-engine-bin,lucidos-engine-boot,lucidos-event-hooks,lucidos-event-wait,lucidos-git,lucidos-guard,lucidos-landing,lucidos-llm,lucidos-llm-providers,lucidos-memory,lucidos-runtime,lucidos-scheduler,lucidos-snapshot,lucidos-store,lucidos-tools,lucidos-voice
 lucidos-agent-session	lucidos-engine-bin
-lucidos-agent-verdicts	lucidos-engine-bin
 lucidos-api	lucidos-engine-bin
 lucidos-api-diagnostics	lucidos-engine-bin
 lucidos-api-proxy	lucidos-engine-bin

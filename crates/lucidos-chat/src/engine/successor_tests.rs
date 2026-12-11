@@ -300,6 +300,7 @@ fn the_provider_blocked_input_ends_on_the_message() {
 mod db {
     use super::super::*;
     use crate::engine::event_bus::{BusEvent, EventBus};
+    use crate::engine::handoff_sql::pending_handoff_sql;
     use crate::engine::pending_handoff::pending_handoff;
     use crate::engine::thread_events::{EventChannel, EventMeta, HandoffRequest, ThreadEvent};
     use crate::runtime::CodingAgent;
@@ -1051,8 +1052,22 @@ mod db {
         let message =
             || event(serde_json::json!({"type": "MessageReceived", "text": "the opening"}));
 
+        use crate::engine::thread_events::SessionStart;
+
         let pending = coding_thread(&bus, None).await;
         emit(&bus, pending, session_handed_off(None)).await;
+        let after_this_turn = coding_thread(&bus, None).await;
+        let next_input = coding_thread(&bus, None).await;
+        for (thread, mode) in [
+            (after_this_turn, SessionStart::AfterThisTurn),
+            (next_input, SessionStart::OnNextInput),
+        ] {
+            let mut handoff = session_handed_off(None);
+            if let ThreadEvent::SessionHandedOff { starts, .. } = &mut handoff {
+                *starts = mode;
+            }
+            emit(&bus, thread, handoff).await;
+        }
         let redirected = coding_thread(&bus, None).await;
         emit(&bus, redirected, session_handed_off(None)).await;
         emit(&bus, redirected, cancel("superseded_by_followup")).await;
@@ -1070,26 +1085,59 @@ mod db {
         let withdrawn = coding_thread(&bus, None).await;
         emit(&bus, withdrawn, session_handed_off(None)).await;
         emit(&bus, withdrawn, ThreadEvent::SessionHandoffWithdrawn).await;
-        coding_thread(&bus, None).await;
+        let no_handoff = coding_thread(&bus, None).await;
 
-        let mut from_set: Vec<Uuid> =
-            sqlx::query_scalar(&crate::engine::handoff_sql::pending_handoff_threads_sql())
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        let mut from_predicate: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "SELECT s.thread_id FROM thread_summaries s WHERE {}",
-            pending_handoff_sql("s.thread_id")
-        ))
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        from_set.sort();
-        from_predicate.sort();
-        let mut expected = vec![pending, redirected];
-        expected.sort();
-        assert_eq!(from_predicate, expected);
-        assert_eq!(from_set, expected);
+        use crate::engine::handoff_sql::{
+            pending_handoff_threads_sql, unprompted_handoff_sql, unprompted_handoff_threads_sql,
+        };
+        use crate::engine::pending_handoff::{handoff_pending, unprompted_handoff_pending};
+
+        let unprompted = vec![pending, redirected, after_this_turn];
+        let mut any = unprompted.clone();
+        any.push(next_input);
+        for (set_sql, per_thread_sql, mut expected) in [
+            (
+                pending_handoff_threads_sql(),
+                pending_handoff_sql("s.thread_id"),
+                any.clone(),
+            ),
+            (
+                unprompted_handoff_threads_sql(),
+                unprompted_handoff_sql("s.thread_id"),
+                unprompted.clone(),
+            ),
+        ] {
+            let mut from_set: Vec<Uuid> =
+                sqlx::query_scalar(&set_sql).fetch_all(&pool).await.unwrap();
+            let mut from_predicate: Vec<Uuid> = sqlx::query_scalar(&format!(
+                "SELECT s.thread_id FROM thread_summaries s WHERE {per_thread_sql}"
+            ))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            from_set.sort();
+            from_predicate.sort();
+            expected.sort();
+            assert_eq!(from_predicate, expected);
+            assert_eq!(from_set, expected);
+        }
+        for thread in [
+            pending,
+            redirected,
+            after_this_turn,
+            next_input,
+            started,
+            stopped,
+            failed,
+            withdrawn,
+            no_handoff,
+        ] {
+            assert_eq!(handoff_pending(&pool, thread).await, any.contains(&thread));
+            assert_eq!(
+                unprompted_handoff_pending(&pool, thread).await,
+                unprompted.contains(&thread)
+            );
+        }
 
         teardown_test_db(&db).await;
     }
@@ -1114,6 +1162,14 @@ mod db {
             }
         };
         assert_eq!(WakeDuty::of_thread(&pool, child).await, WakeDuty::Decide);
+
+        let mut next_input = session_handed_off(None);
+        if let ThreadEvent::SessionHandedOff { starts, .. } = &mut next_input {
+            *starts = crate::engine::thread_events::SessionStart::OnNextInput;
+        }
+        emit(&bus, child, next_input).await;
+        assert_eq!(WakeDuty::of_thread(&pool, child).await, WakeDuty::Decide);
+        emit(&bus, child, ThreadEvent::SessionHandoffWithdrawn).await;
 
         emit(&bus, child, session_handed_off(None)).await;
         assert_eq!(WakeDuty::of_thread(&pool, child).await, WakeDuty::NoParent);

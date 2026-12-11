@@ -5,11 +5,18 @@ use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA: u32 = 1;
-pub const FEED_URL: &str = "https://updates.lucidos.dev/coding-agents/verdicts.json";
-pub const SIGNATURE_URL: &str = "https://updates.lucidos.dev/coding-agents/verdicts.json.minisig";
+use crate::engine::managed_binary::MAX_DOWNLOAD_BYTES;
 
-const TRUSTED_KEYS: &[&str] = &[];
+pub const SCHEMA: u32 = 1;
+pub(super) const FEED_URL: &str = "https://updates.lucidos.dev/coding-agents/verdicts.json";
+pub(super) const SIGNATURE_URL: &str =
+    "https://updates.lucidos.dev/coding-agents/verdicts.json.minisig";
+
+const TRUSTED_KEYS: &[&str] = &["RWTDl2etHbbAC0jQjT8jPyc/aH4LDu+HeJgh8v+xK+sFYtNlsGHTGOg0"];
+
+pub const fn has_trusted_keys() -> bool {
+    !TRUSTED_KEYS.is_empty()
+}
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -23,6 +30,8 @@ pub struct Feed {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentVerdicts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_upstream: Option<Version>,
     pub verified: Vec<Verdict>,
     pub withdrawn: Vec<Withdrawal>,
 }
@@ -35,8 +44,10 @@ pub struct Verdict {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactDigest {
     pub sha256: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -46,10 +57,29 @@ pub struct Withdrawal {
 }
 
 #[derive(Debug)]
+pub enum VerifyError {
+    UntrustedKey,
+    Invalid(Error),
+}
+
+impl std::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UntrustedKey => {
+                f.write_str("verdict feed signature does not match a trusted key")
+            }
+            Self::Invalid(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+#[derive(Debug)]
 pub struct VerifiedFeed(Feed);
 
 impl VerifiedFeed {
-    pub fn verify(bytes: &[u8], signature: &str) -> Result<Self, Error> {
+    pub fn verify(bytes: &[u8], signature: &str) -> Result<Self, VerifyError> {
         verify_with_keys(bytes, signature, TRUSTED_KEYS)
     }
 
@@ -57,13 +87,13 @@ impl VerifiedFeed {
         &self.0
     }
 
-    pub fn expected_sha256(
+    pub fn expected_artifact(
         &self,
         agent: &str,
         version: &Version,
         protocol_revision: u32,
         platform: &str,
-    ) -> Option<&str> {
+    ) -> Option<&ArtifactDigest> {
         let verdicts = self.0.agents.get(agent)?;
         if verdicts.withdrawal(version).is_some() {
             return None;
@@ -73,31 +103,51 @@ impl VerifiedFeed {
             .iter()
             .find(|entry| &entry.version == version && entry.protocol_revision <= protocol_revision)
             .and_then(|entry| entry.artifacts.get(platform))
-            .map(|digest| digest.sha256.as_str())
     }
 
     pub fn check_successor(&self, cached: &Self) -> Result<(), Error> {
-        if self.0.serial < cached.0.serial {
+        self.check_successor_feed(&cached.0)
+    }
+
+    pub(super) fn check_successor_feed(&self, cached: &Feed) -> Result<(), Error> {
+        if self.0.serial < cached.serial {
             return Err("verdict feed serial is older than the cached serial".into());
         }
-        if self.0.serial == cached.0.serial && self.0 != cached.0 {
+        if self.0.serial == cached.serial && self.0 != *cached {
             return Err("verdict feeds at the same serial disagree".into());
         }
         Ok(())
     }
 }
 
-fn verify_with_keys(bytes: &[u8], signature: &str, keys: &[&str]) -> Result<VerifiedFeed, Error> {
-    let signature = Signature::decode(signature)?;
+pub(super) fn parse_unverified(bytes: &[u8]) -> Result<Feed, Error> {
+    parse(bytes)
+}
+
+fn verify_with_keys(
+    bytes: &[u8],
+    signature: &str,
+    keys: &[&str],
+) -> Result<VerifiedFeed, VerifyError> {
+    let signature =
+        Signature::decode(signature).map_err(|error| VerifyError::Invalid(error.into()))?;
+    let mut matched_key_failed = false;
     for key in keys {
-        if PublicKey::from_base64(key)?
-            .verify(bytes, &signature, false)
-            .is_ok()
-        {
-            return parse(bytes).map(VerifiedFeed);
+        let public_key =
+            PublicKey::from_base64(key).map_err(|error| VerifyError::Invalid(error.into()))?;
+        match public_key.verify(bytes, &signature, false) {
+            Ok(()) => return parse(bytes).map(VerifiedFeed).map_err(VerifyError::Invalid),
+            Err(minisign_verify::Error::UnexpectedKeyId) => {}
+            Err(_) => matched_key_failed = true,
         }
     }
-    Err("verdict feed signature does not match a trusted key".into())
+    if matched_key_failed {
+        Err(VerifyError::Invalid(
+            "verdict feed signature verification failed for a trusted key".into(),
+        ))
+    } else {
+        Err(VerifyError::UntrustedKey)
+    }
 }
 
 fn parse(bytes: &[u8]) -> Result<Feed, Error> {
@@ -120,6 +170,9 @@ fn parse(bytes: &[u8]) -> Result<Feed, Error> {
                 }
                 if !is_valid_sha256(&digest.sha256) {
                     return Err("invalid artifact SHA-256 digest".into());
+                }
+                if !(1..=MAX_DOWNLOAD_BYTES).contains(&digest.size_bytes) {
+                    return Err("artifact size is outside the supported range".into());
                 }
             }
         }
@@ -153,13 +206,14 @@ pub enum HoldReason {
 pub struct Target<'a> {
     pub version: Option<&'a Version>,
     pub sha256: Option<&'a str>,
+    pub size_bytes: Option<u64>,
     pub skipped: bool,
     pub hold: Option<(&'a Version, HoldReason)>,
     pub withdrawal: Option<&'a str>,
 }
 
 impl AgentVerdicts {
-    fn withdrawal(&self, version: &Version) -> Option<&str> {
+    pub(super) fn withdrawal(&self, version: &Version) -> Option<&str> {
         self.withdrawn
             .iter()
             .find(|entry| &entry.version == version)
@@ -208,6 +262,9 @@ pub fn target<'a>(
             ..Target::default()
         };
     };
+    let latest_update = latest
+        .or(verdicts.latest_upstream.as_ref())
+        .filter(|version| newer(version));
     let withdrawal = installed.and_then(|version| verdicts.withdrawal(version));
     let selected = verdicts
         .verified
@@ -217,14 +274,13 @@ pub fn target<'a>(
             entry
                 .artifacts
                 .get(platform)
-                .map(|digest| (&entry.version, digest.sha256.as_str()))
+                .map(|digest| (&entry.version, digest))
         })
         .filter(|(version, _)| withdrawal.is_some() || newer(version))
         .filter(|(version, _)| latest.is_none_or(|latest| !version.cmp_precedence(latest).is_gt()))
         .filter(|(version, _)| verdicts.withdrawal(version).is_none())
         .max_by(|(a, _), (b, _)| a.cmp(b));
     let version = selected.map(|(version, _)| version);
-    let sha256 = selected.map(|(_, sha256)| sha256);
     let hold = if withdrawal.is_some() {
         installed.map(|version| (version, HoldReason::Withdrawn))
     } else {
@@ -236,11 +292,29 @@ pub fn target<'a>(
     };
     Target {
         version,
-        sha256,
+        sha256: selected.map(|(_, digest)| digest.sha256.as_str()),
+        size_bytes: selected.map(|(_, digest)| digest.size_bytes),
         skipped: withdrawal.is_none() && version.is_some() && version == skipped,
         hold,
         withdrawal,
     }
+}
+
+#[cfg(test)]
+pub(super) fn verify_fixture(bytes: &[u8], signature: &str) -> Result<VerifiedFeed, VerifyError> {
+    verify_with_keys(
+        bytes,
+        signature,
+        &[include_str!("verdicts/fixtures/updates.pub").trim()],
+    )
+}
+
+#[cfg(test)]
+pub(super) fn verify_test_feed(
+    bytes: &[u8],
+    _signature: &str,
+) -> Result<VerifiedFeed, VerifyError> {
+    parse(bytes).map(VerifiedFeed).map_err(VerifyError::Invalid)
 }
 
 #[cfg(test)]

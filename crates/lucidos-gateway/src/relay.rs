@@ -30,6 +30,10 @@ pub const HEADER_RELAY_LOCAL_BROWSER: &str = "x-lucidos-relay-local-browser";
 
 const LOCAL_BROWSER_BINDING: &str = "|local-browser";
 
+pub const HEADER_RELAY_DIAGNOSTIC_OWNER: &str = "x-lucidos-relay-diagnostic-owner";
+
+const DIAGNOSTIC_OWNER_BINDING: &str = "|diagnostic-owner";
+
 pub const HEADER_RELAY_USER: &str = "x-lucidos-relay-user";
 
 pub const HEADER_RELAY_USER_SIGNATURE: &str = "x-lucidos-relay-user-signature";
@@ -274,6 +278,21 @@ fn stamped_local_browser(headers: &HeaderMap, credential: &str) -> bool {
     let read = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     match (read(HEADER_RELAY_CLAIM), read(HEADER_RELAY_LOCAL_BROWSER)) {
         (Some(claim), Some(stamp)) => auth::ct_eq(&sign_local_browser(credential, claim), stamp),
+        _ => false,
+    }
+}
+
+pub fn sign_diagnostic_owner(credential: &str, claim: &str) -> String {
+    sign(credential, &format!("{claim}{DIAGNOSTIC_OWNER_BINDING}"))
+}
+
+pub fn stamped_diagnostic_owner(headers: &HeaderMap, credential: &str) -> bool {
+    let read = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    match (
+        read(HEADER_RELAY_CLAIM),
+        read(HEADER_RELAY_DIAGNOSTIC_OWNER),
+    ) {
+        (Some(claim), Some(stamp)) => auth::ct_eq(&sign_diagnostic_owner(credential, claim), stamp),
         _ => false,
     }
 }

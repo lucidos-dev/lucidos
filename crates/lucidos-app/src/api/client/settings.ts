@@ -115,6 +115,7 @@ export interface CodingAgentUpdateStatus {
   source_host: string;
   update_pending: boolean;
   skipped: boolean;
+  rollback?: boolean;
   last_error: string | null;
   check_error: string | null;
 }

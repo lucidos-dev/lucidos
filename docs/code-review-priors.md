@@ -146,6 +146,14 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
 ## Rust engine
 
+- **`now() <> statement_timestamp()` detects an open transaction.** Postgres
+  copies the statement timestamp into the transaction start only for an
+  implicit transaction. An explicit `BEGIN` and the probe each read the clock,
+  at least one client round trip apart. sqlx keeps the ReadyForQuery status
+  `pub(crate)`, so no exact client-side check exists. Re-flag if the probe
+  leaves the simple protocol, where both reads can share one statement start.
+  (`core/pool_release.rs`, `discard_leaked_transactions`.)
+
 - **Git diffstat flags do not run textconv or external diff drivers.**
   `--stat`, `--numstat`, and `--shortstat` compute line counts directly from
   Git blobs without invoking `diff.<driver>.textconv` or `diff.external`, even
@@ -5244,3 +5252,20 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   origin form in the broker tests. Re-flag with a failing parsed response or
   a dependency change that narrows the accessor's match.
   (`core/email/mailbox.rs`, `core/email/mailbox_tests.rs`.)
+
+- **Key rotation keeps the retired cache's serial as a network replay floor.**
+  Once a retired key leaves `TRUSTED_KEYS`, the engine cannot verify its old
+  signature. `read_verified` still rejects that cache, while `publish` enforces
+  its serial against network replays of older replacement-key feeds. Local
+  tampering of `~/.lucidos/coding-agent-verdicts/` can already delete the file
+  or replace binaries directly. Re-flag only if a tampered trusted-key cache
+  escapes `VerifyError::Invalid` or `read_verified` accepts a retired key.
+  (`engine/coding_agent_updates/verdict_cache.rs`, `verdicts.rs`, ADR 0863.)
+
+- **`GithubChecksumRelease::check` requires valid checksums before reporting a release.**
+  Settings checks and the verdict producer share `latest_hint` so neither
+  advertises or records a half-published release whose `SHA256SUMS` file is
+  missing or corrupt. Claude Code's `latest_hint` already validates its full
+  manifest, and `release_artifacts` fails on missing checksums anyway.
+  Re-flag only if a valid release with intact checksums fails `check`.
+  (`engine/managed_binary/github_checksums.rs`, `lucidos-agent-verdicts.rs`.)

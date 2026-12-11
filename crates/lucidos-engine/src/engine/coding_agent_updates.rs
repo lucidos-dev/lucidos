@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
@@ -16,12 +17,22 @@ use crate::core::{
 };
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::managed_binary::{
-    lock_named, newer_than, operation_status, InstallError, InstallEvent, State, UpstreamSpec,
+    lock_named, newer_than, operation_status, InstallError, InstallEvent, InstallPolicy,
+    ResolvedRelease, RootLock, State, UpstreamSpec,
 };
 use crate::engine::thread_events::MessageOrigin;
 use crate::runtime::agent_driver::CodingAgentDriver;
 
 use super::{types::SharedEngine, LucidosEngine};
+
+mod verdict_cache;
+pub mod verdicts;
+use verdict_cache::VerdictSource;
+use verdicts::{target, HoldReason, Target, VerifiedFeed};
+
+#[cfg(test)]
+#[path = "coding_agent_updates/tests.rs"]
+mod verdict_tests;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Skipped = BTreeMap<String, semver::Version>;
@@ -51,26 +62,56 @@ pub struct AgentUpdateStatus {
     pub source_host: String,
     pub update_pending: bool,
     pub skipped: bool,
+    /// The pending or installing replacement is for a withdrawn version and cannot be skipped.
+    pub rollback: bool,
     pub last_error: Option<String>,
     pub provider_missing: bool,
     pub check_error: Option<String>,
 }
 
+/// Presentation and check timing only. Installs resolve their own descriptor.
 #[derive(Default, Serialize, Deserialize)]
 struct Cache {
     checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    source: CheckedSource,
     hints: BTreeMap<String, ReleaseHint>,
 }
 
-/// Shared disk cache is presentation data. Installation always resolves and
-/// verifies a fresh descriptor from the upstream feed.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CheckedSource {
+    #[default]
+    Upstream,
+    Verdicts {
+        error: Option<String>,
+    },
+}
+
+impl Cache {
+    fn is_fresh(&self, verdicts: Option<VerdictSource<'_>>) -> bool {
+        self.checked_at
+            .and_then(|time| (Utc::now() - time).to_std().ok())
+            .is_some_and(|age| age < CACHE_TTL)
+            && match (&self.source, verdicts) {
+                (CheckedSource::Upstream, None) => true,
+                (CheckedSource::Verdicts { error: None }, Some(source)) => {
+                    matches!(source.cached(), Ok(Some(_)))
+                }
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ReleaseHint {
     version: Option<String>,
     size_bytes: Option<u64>,
     error: Option<String>,
     #[serde(default)]
     unavailable: bool,
+    #[serde(skip)]
+    rollback: bool,
 }
 
 impl ReleaseHint {
@@ -81,6 +122,57 @@ impl ReleaseHint {
             ..Self::default()
         }
     }
+
+    fn from_verdict(
+        feed: &VerifiedFeed,
+        spec: &UpstreamSpec,
+        agent: &str,
+        revision: Option<u32>,
+        installed: Option<&Version>,
+    ) -> Result<Self, InstallError> {
+        let (decision, _, _) = verdict_target(feed, spec, agent, revision, installed)?;
+        let error = decision
+            .hold
+            .map(|(version, reason)| match (reason, decision.withdrawal) {
+                (HoldReason::Withdrawn, Some(reason)) => {
+                    format!("Version {version} was withdrawn: {reason}")
+                }
+                (HoldReason::Withdrawn, None) => format!("Version {version} was withdrawn"),
+                (HoldReason::NeedsNewerLucidos, _) => {
+                    format!("Version {version} needs a newer Lucidos version")
+                }
+                (HoldReason::NotVerified, _) => {
+                    format!("Version {version} is not verified for this platform yet")
+                }
+                (HoldReason::VerdictsUnavailable, _) => {
+                    format!("No verdicts are available for version {version}")
+                }
+            });
+        Ok(Self {
+            version: decision.version.map(ToString::to_string),
+            size_bytes: decision.size_bytes,
+            error,
+            rollback: decision.withdrawal.is_some(),
+            ..Self::default()
+        })
+    }
+}
+
+fn verdict_target<'a>(
+    feed: &'a VerifiedFeed,
+    spec: &UpstreamSpec,
+    agent: &str,
+    revision: Option<u32>,
+    installed: Option<&'a Version>,
+) -> Result<(Target<'a>, u32, &'static str), InstallError> {
+    let platform = spec.platform.ok_or(InstallError::UnavailablePlatform)?;
+    let revision = revision
+        .ok_or_else(|| InstallError::Metadata("missing driver protocol revision".into()))?;
+    Ok((
+        target(agent, installed, None, revision, platform, None, Some(feed)),
+        revision,
+        platform,
+    ))
 }
 
 fn install_state(
@@ -98,6 +190,23 @@ fn install_state(
     } else {
         State::NotInstalled
     }
+}
+
+fn pending_flags(
+    state: State,
+    source: &str,
+    installed: Option<&str>,
+    latest: Option<&str>,
+    hint_rollback: bool,
+) -> (bool, bool) {
+    let replacement = source != "override"
+        && latest
+            .zip(installed)
+            .is_some_and(|(latest, installed)| hint_rollback || newer_than(latest, installed));
+    let update_pending = state == State::Installed && replacement;
+    let rollback =
+        hint_rollback && matches!(state, State::Installed | State::Installing) && replacement;
+    (update_pending, rollback)
 }
 
 async fn probe_provider(
@@ -124,8 +233,62 @@ fn driver_and_spec<'a>(
     Some((driver, driver.upstream_install_spec()?))
 }
 
+struct StatusHints {
+    cache: Cache,
+    verdicts: Option<Result<Option<VerifiedFeed>, InstallError>>,
+}
+
+impl StatusHints {
+    fn for_agent(
+        &self,
+        driver: &dyn CodingAgentDriver,
+        spec: &UpstreamSpec,
+        fixture: bool,
+        binary: &crate::runtime::agent_runtime::AgentBinaryStatus,
+    ) -> Option<ReleaseHint> {
+        let id = driver.id().as_str();
+        let Some(verdicts) = self.verdicts.as_ref().filter(|_| !fixture) else {
+            return self.cache.hints.get(id).cloned();
+        };
+        if !spec.supported() || binary.source == "override" {
+            return None;
+        }
+        let installed = binary
+            .version
+            .as_deref()
+            .filter(|_| binary.source == "managed")
+            .and_then(|version| Version::parse(version).ok());
+        let mut hint = match verdicts {
+            Ok(Some(feed)) => ReleaseHint::from_verdict(
+                feed,
+                spec,
+                id,
+                driver.protocol_revision(),
+                installed.as_ref(),
+            )
+            .unwrap_or_else(|error| ReleaseHint::failed(error, driver.display_name())),
+            Ok(None) => ReleaseHint::default(),
+            Err(error) => ReleaseHint {
+                error: Some(error.describe(driver.display_name())),
+                ..ReleaseHint::default()
+            },
+        };
+        if let CheckedSource::Verdicts { error: Some(error) } = &self.cache.source {
+            hint.error = Some(error.clone());
+        }
+        Some(hint)
+    }
+}
+
 pub async fn statuses(engine: &LucidosEngine) -> Result<Vec<AgentUpdateStatus>, Error> {
-    let cache = read_cache();
+    let home = lucidos_home::path();
+    let hints = StatusHints {
+        cache: home.as_deref().map(read_cache).unwrap_or_default(),
+        verdicts: home
+            .as_deref()
+            .and_then(VerdictSource::production)
+            .map(VerdictSource::cached),
+    };
     let skipped = skipped_from(
         CODING_AGENT_SKIPPED_UPDATES
             .try_read(engine.pool())
@@ -139,8 +302,7 @@ pub async fn statuses(engine: &LucidosEngine) -> Result<Vec<AgentUpdateStatus>, 
             .iter()
             .filter_map(|driver| {
                 let spec = driver.upstream_install_spec()?;
-                let hint = cache.hints.get(driver.id().as_str());
-                Some(status_for(engine, driver, spec, hint, &skipped))
+                Some(status_for(engine, driver, spec, &hints, &skipped))
             }),
     )
     .await
@@ -152,7 +314,7 @@ async fn status_for(
     engine: &LucidosEngine,
     driver: &Arc<dyn CodingAgentDriver>,
     spec: &UpstreamSpec,
-    hint: Option<&ReleaseHint>,
+    hints: &StatusHints,
     skipped: &Skipped,
 ) -> Result<AgentUpdateStatus, Error> {
     let id = driver.id().as_str();
@@ -171,23 +333,32 @@ async fn status_for(
             }
         }),
     );
+    let fixture = root
+        .as_ref()
+        .is_ok_and(|root| spec.uses_fixture_source(root));
     let (active, error) = match root {
         Ok(root) => operation_status(&root, driver.display_name()),
         Err(error) => (false, Some(error.describe(driver.display_name()))),
     };
-    let state = install_state(active, binary.valid, spec.supported(), hint);
-    let latest = hint.and_then(|hint| hint.version.clone());
-    let update_pending = state == State::Installed
-        && binary.source != "override"
+    let hint = hints.for_agent(driver.as_ref(), spec, fixture, &binary);
+    let state = install_state(active, binary.valid, spec.supported(), hint.as_ref());
+    let rollback = hint.as_ref().is_some_and(|hint| hint.rollback);
+    let (latest, size, check_error) = hint
+        .map(|hint| (hint.version, hint.size_bytes, hint.error))
+        .unwrap_or_default();
+    let (update_pending, rollback) = pending_flags(
+        state,
+        binary.source,
+        binary.version.as_deref(),
+        latest.as_deref(),
+        rollback,
+    );
+    let skipped = !rollback
         && latest
             .as_deref()
-            .zip(binary.version.as_deref())
-            .is_some_and(|(latest, installed)| newer_than(latest, installed));
-    let skipped = latest
-        .as_deref()
-        .and_then(|version| semver::Version::parse(version).ok())
-        .as_ref()
-        .is_some_and(|version| skipped.get(id) == Some(version));
+            .and_then(|version| Version::parse(version).ok())
+            .as_ref()
+            .is_some_and(|version| skipped.get(id) == Some(version));
     Ok(AgentUpdateStatus {
         agent: id.to_owned(),
         state,
@@ -195,13 +366,14 @@ async fn status_for(
         path: binary.path.map(PathBuf::from),
         installed_version: binary.version,
         latest_version: latest,
-        archive_size_bytes: hint.and_then(|hint| hint.size_bytes),
+        archive_size_bytes: size,
         source_host: spec.source_host.to_owned(),
         update_pending,
         skipped,
+        rollback,
         last_error: binary.error.or(error),
         provider_missing: provider_available != Some(true),
-        check_error: hint.and_then(|hint| hint.error.clone()).or_else(|| {
+        check_error: check_error.or_else(|| {
             provider_available.is_none().then(|| {
                 format!(
                     "Checking {} provider readiness timed out",
@@ -236,11 +408,8 @@ pub async fn skip(engine: &LucidosEngine, versions: &[AgentVersion]) -> Result<(
     Ok(())
 }
 
-fn read_cache() -> Cache {
-    let Some(home) = lucidos_home::path() else {
-        return Cache::default();
-    };
-    let path = lucidos_home::coding_agent_updates_cache_path_in(&home);
+fn read_cache(home: &Path) -> Cache {
+    let path = lucidos_home::coding_agent_updates_cache_path_in(home);
     match fs::read(path) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(cache) => cache,
@@ -260,44 +429,29 @@ fn read_cache() -> Cache {
 pub async fn check(engine: &LucidosEngine, force: bool) -> Result<(), Error> {
     let home = lucidos_home::ensure()?;
     let _lock = lock_named(&home, lucidos_home::CODING_AGENT_UPDATES_LOCK)?;
-    if !force
-        && read_cache()
-            .checked_at
-            .and_then(|time| (Utc::now() - time).to_std().ok())
-            .is_some_and(|age| age < CACHE_TTL)
-    {
+    let verdicts = VerdictSource::production(&home);
+    if !force && read_cache(&home).is_fresh(verdicts) {
         return Ok(());
     }
 
-    let hints = futures::future::join_all(engine.agent_registry().drivers().iter().filter_map(
-        |driver| {
-            let spec = driver.upstream_install_spec()?;
-            if !spec.supported() {
-                return None;
-            }
-            Some(async move {
-                let release = match spec.root() {
-                    Ok(root) => spec.resolve_release(&root, None).await,
-                    Err(error) => Err(error),
-                };
-                let hint = match release {
-                    Ok(release) => ReleaseHint {
-                        version: Some(release.version().to_string()),
-                        size_bytes: Some(release.size_bytes()),
-                        ..ReleaseHint::default()
-                    },
-                    Err(error) => ReleaseHint::failed(error, driver.display_name()),
-                };
-                (driver.id().to_string(), hint)
-            })
-        },
-    ))
-    .await
-    .into_iter()
-    .collect();
-
+    let (hints, verified) = tokio::join!(upstream_hints(engine, verdicts.is_some()), async {
+        match verdicts {
+            Some(source) => source.refresh().await.map(|_| ()),
+            None => Ok(()),
+        }
+    });
     let cache = Cache {
         checked_at: Some(Utc::now()),
+        source: if verdicts.is_some() {
+            CheckedSource::Verdicts {
+                error: verified
+                    .as_ref()
+                    .err()
+                    .map(|error| error.describe("Coding agent")),
+            }
+        } else {
+            CheckedSource::Upstream
+        },
         hints,
     };
     let mut file = tempfile::NamedTempFile::new_in(&home)?;
@@ -305,7 +459,51 @@ pub async fn check(engine: &LucidosEngine, force: bool) -> Result<(), Error> {
     file.persist(lucidos_home::coding_agent_updates_cache_path_in(&home))
         .map_err(|error| error.error)?;
     changed(engine).await;
-    Ok(())
+    Ok(verified?)
+}
+
+async fn upstream_hints(
+    engine: &LucidosEngine,
+    signed_mode: bool,
+) -> BTreeMap<String, ReleaseHint> {
+    futures::future::join_all(
+        engine
+            .agent_registry()
+            .drivers()
+            .iter()
+            .filter_map(|driver| {
+                let spec = driver.upstream_install_spec()?;
+                if !spec.supported() {
+                    return None;
+                }
+                let root = spec.root();
+                if signed_mode
+                    && !root
+                        .as_ref()
+                        .is_ok_and(|root| spec.uses_fixture_source(root))
+                {
+                    return None;
+                }
+                Some(async move {
+                    let hint = match root {
+                        Ok(root) => spec.check_latest(&root).await,
+                        Err(error) => Err(error),
+                    };
+                    let hint = match hint {
+                        Ok(hint) => ReleaseHint {
+                            version: Some(hint.version.to_string()),
+                            size_bytes: Some(hint.size_bytes),
+                            ..ReleaseHint::default()
+                        },
+                        Err(error) => ReleaseHint::failed(error, driver.display_name()),
+                    };
+                    (driver.id().to_string(), hint)
+                })
+            }),
+    )
+    .await
+    .into_iter()
+    .collect()
 }
 
 pub async fn install(
@@ -338,19 +536,122 @@ pub async fn install(
         return Err(InstallError::UnavailablePlatform);
     }
     let root = spec.root()?;
-    let release = spec.resolve_release(&root, expected).await?;
-    let version = release.version().to_string();
-    check_target(expected, &version)?;
+    let home = lucidos_home::path();
+    let verdicts = home.as_deref().and_then(VerdictSource::production);
+    let (release, policy) = resolve_install(
+        spec,
+        &root,
+        agent,
+        driver.protocol_revision(),
+        expected,
+        automatic,
+        verdicts,
+    )
+    .await?;
     let events = InstallEmitter {
         engine,
         driver,
-        version,
+        version: release.version().to_string(),
         actor,
     };
-    spec.install(&root, &release, automatic, driver.display_name(), |event| {
+    spec.install(&root, &release, policy, driver.display_name(), |event| {
         events.emit(event)
     })
     .await
+}
+
+async fn resolve_install(
+    spec: &UpstreamSpec,
+    root: &Path,
+    agent: &str,
+    revision: Option<u32>,
+    expected: Option<&Version>,
+    automatic: bool,
+    verdicts: Option<VerdictSource<'_>>,
+) -> Result<(ResolvedRelease, InstallPolicy), InstallError> {
+    let mut policy = InstallPolicy {
+        require_managed: automatic,
+        rollback_from: None,
+        before_publish: None,
+    };
+    let release = match verdicts.filter(|_| !spec.uses_fixture_source(root)) {
+        Some(source) => {
+            let feed = source.refresh().await?;
+            let installed = match spec.layout.installed(root) {
+                Ok(binary) => binary
+                    .map(|binary| binary.version.parse::<Version>())
+                    .transpose()
+                    .map_err(|error| InstallError::InvalidInstall(error.to_string()))?,
+                Err(error) if automatic => return Err(error),
+                Err(_) => None, // Manual installs can repair a damaged managed copy.
+            };
+            let (decision, revision, platform) =
+                verdict_target(&feed, spec, agent, revision, installed.as_ref())?;
+            let version = decision.version.ok_or_else(|| {
+                InstallError::InvalidInstall("No verified release is available to install".into())
+            })?;
+            let artifact = feed
+                .expected_artifact(agent, version, revision, platform)
+                .ok_or_else(|| InstallError::Metadata("missing signed artifact".into()))?;
+            let release =
+                spec.resolve_from_verdict(version.clone(), &artifact.sha256, artifact.size_bytes)?;
+            let target_version = version.clone();
+            let expected_artifact = artifact.clone();
+            if decision.withdrawal.is_some() {
+                policy.rollback_from = installed;
+                policy.require_managed = true;
+            }
+            let home = source.home().to_path_buf();
+            let verify = source.verify_fn();
+            let agent_id = agent.to_owned();
+            policy.before_publish = Some(Box::new(move || {
+                recheck_verdict_before_publish(
+                    &home,
+                    verify,
+                    &agent_id,
+                    &target_version,
+                    revision,
+                    platform,
+                    &expected_artifact,
+                )
+            }));
+            release
+        }
+        None => spec.resolve_release(root, expected).await?,
+    };
+    check_target(expected, &release.version().to_string())?;
+    Ok((release, policy))
+}
+
+fn recheck_verdict_before_publish(
+    home: &Path,
+    verify: verdict_cache::Verify,
+    agent: &str,
+    version: &Version,
+    revision: u32,
+    platform: &str,
+    expected: &verdicts::ArtifactDigest,
+) -> Result<Option<RootLock>, InstallError> {
+    let lock = verdict_cache::lock_publish(home)?;
+    let feed = verdict_cache::read_verified(home, verify)?.ok_or_else(|| {
+        InstallError::InvalidInstall("signed verdict feed is no longer cached".into())
+    })?;
+    if feed.expected_artifact(agent, version, revision, platform) == Some(expected) {
+        return Ok(Some(lock));
+    }
+    if let Some(reason) = feed
+        .feed()
+        .agents
+        .get(agent)
+        .and_then(|verdicts| verdicts.withdrawal(version))
+    {
+        return Err(InstallError::InvalidInstall(format!(
+            "Version {version} was withdrawn before activation: {reason}"
+        )));
+    }
+    Err(InstallError::InvalidInstall(format!(
+        "Version {version} is no longer verified in the signed verdict feed"
+    )))
 }
 
 fn check_target(expected: Option<&semver::Version>, current: &str) -> Result<(), InstallError> {
@@ -482,6 +783,7 @@ fn disk_state(engine: &LucidosEngine) -> Vec<Option<std::time::SystemTime>> {
     let mut paths = Vec::new();
     if let Some(home) = lucidos_home::path() {
         paths.push(lucidos_home::coding_agent_updates_cache_path_in(&home));
+        paths.push(lucidos_home::coding_agent_verdicts_path_in(&home));
     }
     for driver in engine.agent_registry().drivers() {
         if let Some(root) = driver
@@ -610,6 +912,7 @@ mod tests {
             source_host: String::new(),
             update_pending: true,
             skipped: false,
+            rollback: false,
             last_error: None,
             check_error: None,
             provider_missing: false,
@@ -625,6 +928,64 @@ mod tests {
         status.skipped = false;
         status.update_pending = false;
         assert!(!may_auto_update(&status));
+    }
+
+    #[test]
+    fn rollback_stays_set_while_installing_a_withdrawal_replacement() {
+        assert_eq!(
+            pending_flags(
+                State::Installed,
+                "managed",
+                Some("2.1.331"),
+                Some("2.1.330"),
+                true
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            pending_flags(
+                State::Installing,
+                "managed",
+                Some("2.1.331"),
+                Some("2.1.330"),
+                true
+            ),
+            (false, true)
+        );
+        assert_eq!(
+            pending_flags(State::Installed, "managed", Some("2.1.331"), None, true),
+            (false, false)
+        );
+        assert_eq!(
+            pending_flags(
+                State::Installing,
+                "managed",
+                Some("2.1.331"),
+                Some("2.1.332"),
+                false
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            pending_flags(
+                State::Installed,
+                "override",
+                Some("2.1.331"),
+                Some("2.1.330"),
+                true
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            pending_flags(
+                State::NotInstalled,
+                "not-found",
+                None,
+                Some("2.1.330"),
+                true
+            ),
+            (false, false)
+        );
     }
 
     #[test]

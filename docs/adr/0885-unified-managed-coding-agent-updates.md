@@ -23,6 +23,11 @@ The first Apply extends the verdict producer and macOS launch smoke to all four 
 The second Apply enforces signed verdicts after the live feed and trusted public key are available.
 Until then, managed updates select upstream releases using the existing owner controls.
 
+Once an engine trusts a verdict key, checks use only the signed feed. Each verdict
+binds the archive size and SHA-256 for each platform. The driver constructs the
+official download URL without consulting upstream metadata. The engine keeps the
+last verified feed for display, but every install needs a fresh verified feed.
+
 ## Rationale
 
 One installer keeps verification, release retention, and update behavior consistent across agents.

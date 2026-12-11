@@ -82,6 +82,14 @@ pub fn coding_agent_updates_cache_path_in(lucidos_home: &Path) -> PathBuf {
     lucidos_home.join("coding-agent-updates.json")
 }
 
+pub fn coding_agent_verdicts_dir_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join("coding-agent-verdicts")
+}
+
+pub fn coding_agent_verdicts_path_in(lucidos_home: &Path) -> PathBuf {
+    coding_agent_verdicts_dir_in(lucidos_home).join("envelope.json")
+}
+
 /// The folder in a managed pi tree that holds one profile per pi process.
 pub const MANAGED_PI_PROFILES_DIR: &str = "profiles";
 

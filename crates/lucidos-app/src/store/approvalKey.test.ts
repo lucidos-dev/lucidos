@@ -19,6 +19,7 @@ import {
   signOwnerApprovalHeaders,
 } from './approvalKey';
 import { DEVICE_ID_KEY } from '../utils/deviceIdKey';
+import { setRelayedDeviceId } from '../utils/deviceIdHeader';
 
 function fromB64Url(s: string): Uint8Array<ArrayBuffer> {
   const padded = s.replace(/-/g, '+').replace(/_/g, '/');
@@ -34,8 +35,21 @@ describe('approvalKey', () => {
   const originalTauri = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   const originalFetch = globalThis.fetch;
 
+  function mockGatewaySession(session: { paired: boolean; device_id?: string; local?: boolean }) {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/~/api/v1/auth/session') {
+        return new Response(
+          JSON.stringify({ local: false, ...session }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+  }
+
   beforeEach(() => {
     resetApprovalKeyForTest();
+    setRelayedDeviceId(null);
     delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     localStorage.clear();
     sessionStorage.clear();
@@ -43,6 +57,7 @@ describe('approvalKey', () => {
 
   afterEach(() => {
     resetApprovalKeyForTest();
+    setRelayedDeviceId(null);
     if (originalTauri === undefined) {
       delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     } else {
@@ -107,7 +122,7 @@ describe('approvalKey', () => {
   });
 
   it('generates a non-extractable ECDSA P-256 key in memory with zero browser storage writes', async () => {
-    localStorage.setItem(DEVICE_ID_KEY, 'dev-tauri-1');
+    mockGatewaySession({ paired: true, device_id: 'dev-tauri-1' });
     const localSetSpy = vi.spyOn(localStorage, 'setItem');
     const sessionSetSpy = vi.spyOn(sessionStorage, 'setItem');
     const generateSpy = vi.spyOn(crypto.subtle, 'generateKey');
@@ -197,7 +212,7 @@ describe('approvalKey', () => {
   });
 
   it('lazily attests and retries once on 403 approval_attestation_required', async () => {
-    localStorage.setItem(DEVICE_ID_KEY, 'dev-tauri-2');
+    mockGatewaySession({ paired: true, device_id: 'dev-tauri-2' });
     const invokeMock = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => ({
       approval_key_id: String(args?.approvalKeyId ?? ''),
       expires_at: Math.floor(Date.now() / 1000) + 3600,
@@ -490,6 +505,12 @@ describe('approvalKey', () => {
     let capturedBody: Record<string, unknown> | null = null;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url === '/~/api/v1/auth/session') {
+        return new Response(
+          JSON.stringify({ paired: true, device_id: 'dev-confirmer', local: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       if (url.endsWith('/oob/confirm')) {
         capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
         capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -526,5 +547,121 @@ describe('approvalKey', () => {
         payload as BufferSource,
       ),
     ).toBe(true);
+  });
+
+  it('attests via Tauri with the local gateway session device id when on a relayed workspace', async () => {
+    setRelayedDeviceId('pairing-1:dev-local-1');
+    mockGatewaySession({ paired: true, device_id: 'dev-local-1' });
+    const invokeMock = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => ({
+      approval_key_id: String(args?.approvalKeyId ?? ''),
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    }));
+    (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    const key = await ensureAttestedApprovalKey();
+    expect(key.attested).toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith(
+      'attest_approval_key',
+      expect.objectContaining({
+        deviceId: 'dev-local-1',
+        approvalKeyId: key.id,
+        publicKeySpki: key.publicKeySpki,
+      }),
+    );
+  });
+
+  it('prefers the current gateway session device id over a stale cached localStorage id', async () => {
+    localStorage.setItem(DEVICE_ID_KEY, 'stale-still-paired-id');
+    setRelayedDeviceId('pairing-1:current-session-id');
+    mockGatewaySession({ paired: true, device_id: 'current-session-id' });
+    const invokeMock = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => ({
+      approval_key_id: String(args?.approvalKeyId ?? ''),
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    }));
+    (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    const key = await ensureAttestedApprovalKey();
+    expect(key.attested).toBe(true);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith(
+      'attest_approval_key',
+      expect.objectContaining({ deviceId: 'current-session-id' }),
+    );
+  });
+
+  it('propagates gateway session errors and fails fast when unpaired', async () => {
+    const invokeMock = vi.fn();
+    (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    globalThis.fetch = vi.fn(async () => new Response(
+      JSON.stringify({ error: 'gateway unavailable' }),
+      { status: 503, headers: { 'Content-Type': 'application/json' } },
+    )) as typeof fetch;
+    await expect(ensureAttestedApprovalKey()).rejects.toThrow('gateway unavailable');
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    mockGatewaySession({ paired: false });
+    await expect(ensureAttestedApprovalKey()).rejects.toThrow('not paired');
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('times out a stalled gateway session lookup and allows subsequent attempts to retry', async () => {
+    vi.useFakeTimers();
+    try {
+      let aborted = false;
+      let attempt = 0;
+      let markFetchStarted: (() => void) | undefined;
+      const fetchStarted = new Promise<void>((resolve) => {
+        markFetchStarted = resolve;
+      });
+      const invokeMock = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => ({
+        approval_key_id: String(args?.approvalKeyId ?? ''),
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+      }));
+      (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
+        invoke: invokeMock,
+      };
+      globalThis.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        attempt += 1;
+        if (attempt === 1) {
+          markFetchStarted?.();
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              aborted = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ paired: true, device_id: 'recovered-local-id', local: false }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }) as typeof fetch;
+
+      const first = ensureAttestedApprovalKey();
+      const expectation = expect(first).rejects.toThrow('Timed out reading the local gateway session');
+      await fetchStarted;
+      await vi.advanceTimersByTimeAsync(5000);
+      await expectation;
+      expect(aborted).toBe(true);
+      expect(invokeMock).not.toHaveBeenCalled();
+
+      const second = await ensureAttestedApprovalKey();
+      expect(second.attested).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith(
+        'attest_approval_key',
+        expect.objectContaining({ deviceId: 'recovered-local-id' }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

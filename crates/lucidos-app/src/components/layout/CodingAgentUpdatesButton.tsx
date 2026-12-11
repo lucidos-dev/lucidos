@@ -2,6 +2,7 @@ import { useRef } from 'preact/hooks';
 import {
   codingAgentUpdatesAnchor, codingAgentUpdatesRunning, visibleCodingAgentUpdates,
 } from '../../store/codingAgentUpdates';
+import { GlyphBadge } from '../shared/GlyphBadge';
 import { DownloadIcon } from '../shared/icons';
 
 export function CodingAgentUpdatesButton() {
@@ -28,7 +29,9 @@ export function CodingAgentUpdatesButton() {
       }}
     >
       {running ? <span class="mini-spinner" aria-hidden="true" /> : <DownloadIcon />}
-      {!running && count > 0 && <span class="coding-agent-updates-badge" aria-hidden="true">{count}</span>}
+      {!running && count > 0 && (
+        <GlyphBadge class="badge coding-agent-updates-badge" aria-hidden="true">{count}</GlyphBadge>
+      )}
     </button>
   );
 }

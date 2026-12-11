@@ -3,14 +3,15 @@
 use std::collections::BTreeMap;
 
 use lucidos_engine::engine::managed_binary::{
-    fetch_release_metadata, ArtifactFormat, BinaryLayout, InstallError, ResolvedRelease,
-    UpstreamSpec,
+    fetch_release_metadata, github_latest_version, head_content_length, ArtifactFormat,
+    BinaryLayout, InstallError, LatestReleaseHint, ResolvedRelease, UpstreamSpec, GITHUB_API_HOST,
+    GITHUB_HOST,
 };
 use semver::Version;
 use serde::Deserialize;
 
-const HOST: &str = "api.github.com";
-const RELEASES: &str = "github.com/openai/codex/releases/download";
+const REPO: &str = "openai/codex";
+const TAG_PREFIX: &str = "rust-v";
 
 pub const SUPPORTED_PLATFORMS: &[&str] = &[
     "aarch64-apple-darwin",
@@ -29,12 +30,14 @@ pub static SPEC: UpstreamSpec = UpstreamSpec {
         executable: "bin/codex",
     },
     root_path: lucidos_home::managed_codex_dir_in,
-    source_host: HOST,
+    source_host: GITHUB_HOST,
     remove_subdirectory: None,
     fixture_subpath: None,
     platform: target(),
     supported_platforms: SUPPORTED_PLATFORMS,
-    latest: || Box::pin(latest()),
+    latest: || Box::pin(fetch_release(None)),
+    latest_hint: || Box::pin(latest_hint()),
+    artifact_url,
     release: |version| Box::pin(release(version)),
     release_artifacts: |version| Box::pin(release_artifacts(version)),
 };
@@ -67,8 +70,30 @@ struct Asset {
     browser_download_url: String,
 }
 
-async fn latest() -> Result<ResolvedRelease, InstallError> {
-    fetch_release(None).await
+fn releases_url() -> String {
+    format!("https://{GITHUB_HOST}/{REPO}/releases")
+}
+
+fn archive_name(target: &str) -> String {
+    format!("codex-package-{target}.tar.gz")
+}
+
+fn artifact_url(version: &Version, target: &str) -> String {
+    format!(
+        "{}/download/{TAG_PREFIX}{version}/{}",
+        releases_url(),
+        archive_name(target)
+    )
+}
+
+async fn latest_hint() -> Result<LatestReleaseHint, InstallError> {
+    let target = target().ok_or(InstallError::UnavailablePlatform)?;
+    let version = github_latest_version(&releases_url(), TAG_PREFIX).await?;
+    let size_bytes = head_content_length(&artifact_url(&version, target)).await?;
+    Ok(LatestReleaseHint {
+        version,
+        size_bytes,
+    })
 }
 
 async fn release(version: Version) -> Result<ResolvedRelease, InstallError> {
@@ -90,11 +115,11 @@ async fn fetch_release(expected: Option<&Version>) -> Result<ResolvedRelease, In
 
 async fn fetch_metadata(expected: Option<&Version>) -> Result<Vec<u8>, InstallError> {
     let route = match expected {
-        Some(version) => format!("tags/rust-v{version}"),
+        Some(version) => format!("tags/{TAG_PREFIX}{version}"),
         None => "latest".into(),
     };
     fetch_release_metadata(
-        &format!("https://{HOST}/repos/openai/codex/releases/{route}"),
+        &format!("https://{GITHUB_API_HOST}/repos/{REPO}/releases/{route}"),
         2 * 1024 * 1024,
     )
     .await
@@ -134,7 +159,7 @@ fn parse_release(
     let version = Version::parse(
         release
             .tag_name
-            .strip_prefix("rust-v")
+            .strip_prefix(TAG_PREFIX)
             .ok_or_else(|| invalid("unexpected release tag"))?,
     )
     .map_err(invalid)?;
@@ -149,11 +174,11 @@ fn resolve_target(
     version: &Version,
     target: &str,
 ) -> Result<Option<ResolvedRelease>, InstallError> {
-    let name = format!("codex-package-{target}.tar.gz");
+    let name = archive_name(target);
     let Some(asset) = release.assets.iter().find(|asset| asset.name == name) else {
         return Ok(None);
     };
-    let url = format!("https://{RELEASES}/{}/{name}", release.tag_name);
+    let url = artifact_url(version, target);
     if asset.browser_download_url != url {
         return Err(invalid("unexpected package URL"));
     }
@@ -162,16 +187,18 @@ fn resolve_target(
         .as_deref()
         .and_then(|digest| digest.strip_prefix("sha256:"))
         .ok_or_else(|| invalid("missing package SHA-256"))?;
-    ResolvedRelease::new(version.clone(), &url, sha256, asset.size).map(Some)
+    ResolvedRelease::from_metadata(version.clone(), &url, sha256, asset.size).map(Some)
 }
 
 fn invalid(error: impl std::fmt::Display) -> InstallError {
-    InstallError::InvalidInstall(format!("Codex release metadata: {error}"))
+    InstallError::Metadata(error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RELEASES: &str = "github.com/openai/codex/releases/download";
 
     #[test]
     fn exact_resolution_refuses_metadata_for_another_tag() {
@@ -196,7 +223,7 @@ mod tests {
         );
         assert!(matches!(
             resolve(target, Some(&Version::new(0, 173, 0)), &metadata),
-            Err(InstallError::InvalidInstall(_))
+            Err(InstallError::Metadata(_))
         ));
     }
 

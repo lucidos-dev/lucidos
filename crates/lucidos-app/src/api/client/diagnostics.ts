@@ -1,7 +1,12 @@
 import { API, fetchWithDeadline, json, throwIfNotOk } from './_core';
-import { WORKSPACE_ID, REMOTE_GATEWAY } from '../../utils/basePath';
+import { WORKSPACE_ID, parseWorkspaceRoute } from '../../utils/basePath';
 
 const GATEWAY = '/~/api/v1/diagnostic-bundles';
+const REMOTE_GATEWAYS = '/~/api/v1/remote-gateways';
+const LOCAL_OPTIONS_TIMEOUT_MS = 12_000;
+const REMOTE_OPTIONS_TIMEOUT_MS = 25_000;
+const LOCAL_SUBMIT_TIMEOUT_MS = 120_000;
+const REMOTE_SUBMIT_TIMEOUT_MS = 140_000;
 
 export type DiagnosticDestination =
   | { kind: 'maintainer' }
@@ -37,16 +42,24 @@ export function diagnosticFaultCount(): Promise<{ count: number }> {
   return json(`${API}/diagnostic-bundles/fault-count`);
 }
 
-function source(): string {
-  if (!WORKSPACE_ID || REMOTE_GATEWAY) {
-    throw new Error('Open this workspace directly on its own gateway to send diagnostics.');
+function diagnosticTarget(): { base: string; source: string; remote: boolean } {
+  const route = WORKSPACE_ID === null ? null : parseWorkspaceRoute(WORKSPACE_ID);
+  if (route === null) {
+    throw new Error('Open a workspace to send diagnostics.');
   }
-  return WORKSPACE_ID;
+  const remote = route.gateway !== null;
+  const base =
+    route.gateway === null
+      ? GATEWAY
+      : `${REMOTE_GATEWAYS}/${encodeURIComponent(route.gateway)}/admin/diagnostic-bundles`;
+  return { base, source: route.slug, remote };
 }
 
 export async function diagnosticOptions(contextual: boolean): Promise<DiagnosticOptions> {
-  const query = new URLSearchParams({ source: source(), contextual: String(contextual) });
-  const response = await fetchWithDeadline(`${GATEWAY}/options?${query}`, {}, 12_000);
+  const { base, source, remote } = diagnosticTarget();
+  const query = new URLSearchParams({ source, contextual: String(contextual) });
+  const timeoutMs = remote ? REMOTE_OPTIONS_TIMEOUT_MS : LOCAL_OPTIONS_TIMEOUT_MS;
+  const response = await fetchWithDeadline(`${base}/options?${query}`, {}, timeoutMs);
   await throwIfNotOk(response, { routeMismatch: false });
   return response.json();
 }
@@ -58,11 +71,13 @@ export interface DiagnosticDraft {
 }
 
 async function submit(path: 'send' | 'download', draft: DiagnosticDraft): Promise<Response> {
-  const response = await fetchWithDeadline(`${GATEWAY}/${path}`, {
+  const { base, source, remote } = diagnosticTarget();
+  const timeoutMs = remote ? REMOTE_SUBMIT_TIMEOUT_MS : LOCAL_SUBMIT_TIMEOUT_MS;
+  const response = await fetchWithDeadline(`${base}/${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...draft, source: source() }),
-  }, 120_000);
+    body: JSON.stringify({ ...draft, source }),
+  }, timeoutMs);
   await throwIfNotOk(response, { routeMismatch: false });
   return response;
 }

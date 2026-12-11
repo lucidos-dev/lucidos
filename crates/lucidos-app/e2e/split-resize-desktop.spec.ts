@@ -1,6 +1,7 @@
 import { test, expect, type Page } from './fixtures';
 import { assertHealthy, hideDashboardRail, minThreadPane, navigateToApp, openThreadDrawer, stampOverlayBuild, DRAWER_TOGGLE_LABEL } from './helpers';
-import { THREAD_ROW_LEAD_CONTROLS } from '../src/store/paneMinimums';
+import { INTERACTIVE_SELECTOR } from '../src/utils/dom';
+import { ensureHomeThread, psql } from './db-helpers';
 
 test.use({ reducedMotion: 'no-preference' });
 
@@ -31,32 +32,34 @@ async function drawerWidth(page: Page): Promise<number> {
   return page.evaluate(() => document.querySelector('.thread-drawer')!.getBoundingClientRect().width);
 }
 
-async function threadHeaderGapX(page: Page): Promise<number> {
-  const gap = await page.evaluate((leadSelector) => {
-    const header = document.querySelector('.desktop-header');
-    if (!header) return null;
-    const shown = (els: Iterable<Element | null>) => [...els]
-      .map((el) => el?.getBoundingClientRect())
-      .filter((r): r is DOMRect => !!r && r.width > 0);
-    const leadingRight = Math.max(0, ...shown([header.querySelector('.thread-toggle-slot'), ...document.querySelectorAll(leadSelector)]).map((r) => r.right));
-    const threadSide = header.querySelector('.pane-header-brand')?.getBoundingClientRect();
-    const cluster = header.querySelector('.pane-header-brand-label')?.getBoundingClientRect();
-    if (!cluster || cluster.width === 0 || !threadSide) return null;
-    const trailingLeft = Math.min(threadSide.right, ...shown(header.querySelectorAll('button, a'))
-      .filter((r) => r.left >= cluster.right && r.left < threadSide.right)
-      .map((r) => r.left));
-    const before = { from: Math.max(leadingRight, threadSide.left), to: cluster.left };
-    const after = { from: cluster.right, to: trailingLeft };
-    return before.to - before.from >= after.to - after.from ? before : after;
-  }, THREAD_ROW_LEAD_CONTROLS);
-  expect(gap, 'desktop header: leading cluster / brand cluster not laid out').not.toBeNull();
+const MIN_LANDING_PX = 8;
+
+async function threadHeaderLandingX(page: Page): Promise<number> {
+  const run = await page.evaluate((interactive) => {
+    const brand = document.querySelector('.desktop-header .pane-header-brand')?.getBoundingClientRect();
+    if (!brand) return null;
+    const header = document.querySelector('.app-header')!;
+    const y = header.getBoundingClientRect().top + 20;
+    let widest = { from: 0, to: 0 };
+    let from: number | null = null;
+    for (let x = Math.ceil(brand.left); x <= Math.ceil(brand.right); x++) {
+      const hit = x < brand.right ? document.elementFromPoint(x, y) : null;
+      const open = !!hit && header.contains(hit) && !hit.closest(interactive);
+      if (open && from === null) from = x;
+      if (!open && from !== null) {
+        if (x - from > widest.to - widest.from) widest = { from, to: x };
+        from = null;
+      }
+    }
+    return widest;
+  }, INTERACTIVE_SELECTOR);
+  expect(run, 'desktop header: thread brand row not laid out').not.toBeNull();
   expect(
-    gap!.to - gap!.from,
-    `no non-interactive gap left on the thread header (the widest runs from `
-      + `${gap!.from.toFixed(1)} to ${gap!.to.toFixed(1)}): `
-      + `header dblclick has nowhere left to land`,
-  ).toBeGreaterThan(16);
-  return (gap!.from + gap!.to) / 2;
+    run!.to - run!.from,
+    `no non-interactive run left on the thread header (the widest runs from `
+      + `${run!.from} to ${run!.to}): header dblclick has nowhere left to land`,
+  ).toBeGreaterThanOrEqual(MIN_LANDING_PX);
+  return (run!.from + run!.to) / 2;
 }
 
 async function openDrawerAndSettle(page: Page): Promise<void> {
@@ -289,23 +292,30 @@ test.describe('Split layout: dividers clamp at the pane minimums', () => {
     ).toBe('hidden');
   });
 
-  test('maximizing the thread pane animates the pane body, not just the header', async ({ page }) => {
-    const startWidth = await threadPaneWidth(page);
-    expect(startWidth).toBeLessThan(700);
+  for (const home of ['with', 'without'] as const) {
+    test(`maximizing the thread pane animates the pane body, not just the header (${home} a home thread)`, async ({ page }) => {
+      if (home === 'with') ensureHomeThread();
+      else psql('DELETE FROM thread_summaries WHERE is_home');
+      await navigateToApp(page);
+      await expect(page.locator('.desktop-header .home-thread-btn')).toHaveCount(home === 'with' ? 1 : 0);
 
-    const header = page.locator('.app-header');
-    const headerBox = await header.boundingBox();
-    if (!headerBox) throw new Error('.app-header not visible');
-    const gapX = await threadHeaderGapX(page);
-    await header.dblclick({ position: { x: gapX - headerBox.x, y: 20 } });
+      const startWidth = await threadPaneWidth(page);
+      expect(startWidth).toBeLessThan(700);
 
-    await page.waitForFunction(() => {
-      const w = document.querySelector('.pane-thread')!.getBoundingClientRect().width;
-      return w > 650 && w < 1150;
-    }, undefined, { timeout: 2_000 });
+      const header = page.locator('.app-header');
+      const headerBox = await header.boundingBox();
+      if (!headerBox) throw new Error('.app-header not visible');
+      const gapX = await threadHeaderLandingX(page);
+      await header.dblclick({ position: { x: gapX - headerBox.x, y: 20 } });
 
-    await expect.poll(() => threadPaneWidth(page), { timeout: 5_000 }).toBeGreaterThan(1150);
-  });
+      await page.waitForFunction(() => {
+        const w = document.querySelector('.pane-thread')!.getBoundingClientRect().width;
+        return w > 650 && w < 1150;
+      }, undefined, { timeout: 2_000 });
+
+      await expect.poll(() => threadPaneWidth(page), { timeout: 5_000 }).toBeGreaterThan(1150);
+    });
+  }
 });
 
 const WIDE_DRAWER = 500;

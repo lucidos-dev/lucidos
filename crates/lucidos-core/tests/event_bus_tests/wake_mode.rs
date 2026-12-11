@@ -1,6 +1,8 @@
 use super::super::parent_callback::Delivery;
 use super::*;
-use crate::engine::thread_events::{AbortCause, ChildCompletionStatus};
+use crate::engine::thread_events::{
+    AbortCause, ChildCompletionStatus, CodingAgent, HandoffCause, HandoffOpening, SessionStart,
+};
 
 async fn emit(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) {
     bus.emit(BusEvent::Thread {
@@ -310,6 +312,91 @@ async fn the_last_child_of_a_batch_wakes_its_parent() {
     emit(&bus, second, reply("Second half.")).await;
     assert_eq!(count_on(&pool, parent_id, "ChildThreadCompleted").await, 1);
     assert_eq!(drain_callbacks(&mut callback_rx), 1, "the last one wakes");
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn batch_completion_distinguishes_next_input_from_unprompted_handoffs() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, mut callbacks) = EventBus::new(pool.clone());
+    for (starts, handoff_finishes_first) in [
+        (SessionStart::OnNextInput, false),
+        (SessionStart::OnNextInput, true),
+        (SessionStart::AfterThisTurn, true),
+    ] {
+        let (parent, child) = spawn_parent_child_with_mode(
+            &bus,
+            EventChannel::CodingAgent,
+            Some(WakeMode::WakeWhenAllDone),
+        )
+        .await;
+        emit_cc_session_started(&bus, child).await;
+        let sibling = spawn_child(&bus, parent, WakeMode::WakeWhenAllDone).await;
+        if !handoff_finishes_first {
+            emit(&bus, sibling, reply("Sibling done.")).await;
+            assert_eq!(count_on(&pool, parent, "ChildReportFiled").await, 1);
+        }
+        emit(&bus, child, reply("Review done.")).await;
+        emit(
+            &bus,
+            child,
+            ThreadEvent::SessionHandedOff {
+                plan_path: None,
+                cause: Some(if starts == SessionStart::OnNextInput {
+                    HandoffCause::ContextCeiling
+                } else {
+                    HandoffCause::User
+                }),
+                starts,
+                crossing: None,
+                opening: HandoffOpening::Brief,
+                message: "Continue the review thread.".into(),
+                checkpoint: None,
+                progress: None,
+                coding_agent: CodingAgent::ClaudeCode,
+                coding_agent_model: None,
+                reasoning_effort: None,
+                request: None,
+            },
+        )
+        .await;
+        emit(
+            &bus,
+            child,
+            ThreadEvent::CodingAgentIdled {
+                has_changes: false,
+                is_external_repo: false,
+                requires_restart: false,
+                cc_session_id: None,
+                coding_agent: CodingAgent::ClaudeCode,
+                reason: None,
+                worktree_path: None,
+                worktree_head_sha: None,
+                bg_bash_pending: false,
+                turn_end: None,
+            },
+        )
+        .await;
+        let next_input = starts == SessionStart::OnNextInput;
+        if handoff_finishes_first {
+            assert_eq!(
+                count_on(&pool, parent, "ChildReportFiled").await,
+                i64::from(next_input),
+                "{starts:?}: only the next-input child files before its sibling finishes"
+            );
+            assert_eq!(drain_callbacks(&mut callbacks), 0);
+            emit(&bus, sibling, reply("Sibling done.")).await;
+        }
+        assert_eq!(count_on(&pool, parent, "ChildReportFiled").await, 1);
+        assert_eq!(
+            count_on(&pool, parent, "ChildThreadCompleted").await,
+            i64::from(next_input),
+            "{starts:?}: the batch wakes only when no successor starts unprompted"
+        );
+        assert_eq!(drain_callbacks(&mut callbacks), usize::from(next_input));
+    }
 
     pool.close().await;
     teardown_test_db(&db_name).await;

@@ -1,4 +1,17 @@
+const UNPROMPTED_FILTER: &str =
+    " AND COALESCE(pending_handoff.payload->>'starts', 'now') <> 'on-next-input'";
+
+/// Whether a handoff retired the session, even when the successor waits for input.
 pub fn pending_handoff_sql(thread: &str) -> String {
+    handoff_exists_sql(thread, "")
+}
+
+/// Whether a handoff starts its successor without waiting for input.
+pub fn unprompted_handoff_sql(thread: &str) -> String {
+    handoff_exists_sql(thread, UNPROMPTED_FILTER)
+}
+
+fn handoff_exists_sql(thread: &str, start_filter: &str) -> String {
     format!(
         concat!(
             "EXISTS (SELECT 1 FROM events pending_handoff \
@@ -6,13 +19,14 @@ pub fn pending_handoff_sql(thread: &str) -> String {
                     AND pending_handoff.event_type = 'SessionHandedOff' \
                     AND pending_handoff.sequence > ",
             crate::restore_floor_sql!(),
-            " \
+            "{start_filter} \
                     AND NOT EXISTS (SELECT 1 FROM events handoff_end \
                           WHERE handoff_end.thread_id = {thread} \
                             AND {}))"
         ),
         ends_handoff_sql("handoff_end", "pending_handoff"),
-        thread = thread
+        thread = thread,
+        start_filter = start_filter
     )
 }
 
@@ -36,7 +50,16 @@ pub fn pending_handoff_threads_sql() -> String {
     pending_handoff_rows_sql("pending_handoff.thread_id")
 }
 
+/// The set of thread IDs tested by [`unprompted_handoff_sql`].
+pub fn unprompted_handoff_threads_sql() -> String {
+    handoff_rows_sql("pending_handoff.thread_id", UNPROMPTED_FILTER)
+}
+
 pub fn pending_handoff_rows_sql(columns: &str) -> String {
+    handoff_rows_sql(columns, "")
+}
+
+fn handoff_rows_sql(columns: &str, start_filter: &str) -> String {
     let lifecycle = HANDOFF_LIFECYCLE_EVENT_TYPES
         .iter()
         .map(|event_type| format!("'{event_type}'"))
@@ -53,12 +76,13 @@ pub fn pending_handoff_rows_sql(columns: &str) -> String {
                 AND pending_handoff.thread_id IS NOT NULL \
                 AND pending_handoff.sequence > ",
             crate::restore_floor_sql!(),
-            " \
+            "{start_filter} \
                 AND handoff_ended.ended IS NULL"
         ),
         ends_handoff_sql("handoff_end", "pending_handoff"),
         columns = columns,
-        lifecycle = lifecycle
+        lifecycle = lifecycle,
+        start_filter = start_filter
     )
 }
 

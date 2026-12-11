@@ -44,8 +44,8 @@ fn remove(root: &Path) -> Result<(), InstallError> {
 use axum::{body::Body, http::Response, routing::get, Router};
 use tokio::io::AsyncWriteExt;
 
-struct Server {
-    base: String,
+pub(crate) struct Server {
+    pub(crate) base: String,
     size: u64,
     task: tokio::task::JoinHandle<()>,
 }
@@ -55,9 +55,14 @@ impl Drop for Server {
     }
 }
 
-async fn serve(bytes: Vec<u8>, redirect: Option<String>, extra_length: usize) -> Server {
+pub(crate) async fn serve_router(router: Router, size: u64) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server { base, size, task }
+}
+
+async fn serve(bytes: Vec<u8>, redirect: Option<String>, extra_length: usize) -> Server {
     let size = (bytes.len() + extra_length) as u64;
     let router = Router::new().route(
         "/*path",
@@ -80,8 +85,59 @@ async fn serve(bytes: Vec<u8>, redirect: Option<String>, extra_length: usize) ->
             }
         }),
     );
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Server { base, size, task }
+    serve_router(router, size).await
+}
+
+#[tokio::test]
+async fn release_http_errors_are_metadata_errors_or_rate_limits() {
+    let router = Router::new()
+        .route(
+            "/not-found",
+            get(|| async { axum::http::StatusCode::NOT_FOUND }),
+        )
+        .route(
+            "/forbidden",
+            get(|| async { axum::http::StatusCode::FORBIDDEN }),
+        )
+        .route(
+            "/too-many",
+            get(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
+        )
+        .route(
+            "/exhausted",
+            get(|| async {
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    [("x-ratelimit-remaining", "0")],
+                )
+            }),
+        )
+        .route(
+            "/retry-after",
+            get(|| async { (axum::http::StatusCode::FORBIDDEN, [("retry-after", "10")]) }),
+        )
+        .route("/oversize", get(|| async { "too big" }));
+    let server = serve_router(router, 0).await;
+    for (path, reason) in [
+        ("not-found", "404"),
+        ("forbidden", "403"),
+        ("oversize", "byte limit"),
+    ] {
+        let error = fetch_release_metadata(&format!("{}/{path}", server.base), 4)
+            .await
+            .unwrap_err()
+            .describe("Pi");
+        assert!(error.starts_with("Pi release check failed:"), "{error}");
+        assert!(error.contains(reason), "{error}");
+    }
+    for path in ["too-many", "exhausted", "retry-after"] {
+        let error = fetch_release_metadata(&format!("{}/{path}", server.base), 4)
+            .await
+            .unwrap_err()
+            .describe("Pi");
+        assert!(error.contains("rate limited by 127.0.0.1"), "{error}");
+        assert!(!error.contains("download failed"), "{error}");
+    }
 }
 
 #[derive(Clone, Copy)]

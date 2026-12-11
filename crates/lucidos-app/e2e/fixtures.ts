@@ -80,6 +80,12 @@ async function preflightWebKitContext(context: BrowserContext, baseURL: string |
 
 const coverageRecorders = new WeakMap<BrowserContext, CoverageRecorder>();
 
+export const CODING_AGENT_UPDATES_URL = '**/api/v1/coding-agents/updates';
+
+export function withoutHostUpdates<T extends { update_pending: boolean }>(rows: T[]): T[] {
+  return rows.map((row) => ({ ...row, update_pending: false }));
+}
+
 export const KEEP_WINDOW_ONCE_KEY = 'lucidos-e2e-keep-window-once';
 
 export const test = base.extend({
@@ -153,6 +159,11 @@ export const test = base.extend({
         }
       } catch {  }
     }, [TAB_WINDOW_ID_KEY, KEEP_WINDOW_ONCE_KEY]);
+    await page.route(CODING_AGENT_UPDATES_URL, async (route) => {
+      const response = await route.fetch({ headers: withDeviceStamp(route.request().headers()) });
+      if (!response.ok()) return route.fulfill({ response });
+      return route.fulfill({ response, json: withoutHostUpdates(await response.json()) });
+    });
     await coverageRecorders.get(context)?.started(page);
     try {
       await use(page);

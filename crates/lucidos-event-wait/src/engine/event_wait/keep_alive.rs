@@ -1300,15 +1300,15 @@ fn candidates_sql() -> String {
     let in_session =
         crate::engine::session_scope::in_current_session_sql("ts.thread_id", "e.sequence");
     let unattended_trigger = unattended_trigger_sql("ts");
-    // A child idles for seconds between two successor sessions, and still works.
+    let unprompted = crate::engine::handoff_sql::unprompted_handoff_threads_sql();
     let working_child = format!(
-        "(c.status = $4 OR (c.status = {} AND {}))",
+        "(c.status = $4 OR (c.status = {} AND c.thread_id IN (SELECT thread_id FROM unprompted)))",
         ThreadStatus::Idle.sql_literal(),
-        "c.thread_id IN (SELECT thread_id FROM handed_off)",
     );
     format!(
         r#"
-WITH handed_off AS MATERIALIZED ({handed_off})
+WITH handed_off AS MATERIALIZED ({handed_off}),
+     unprompted AS MATERIALIZED ({unprompted})
 SELECT ts.thread_id,
        ts.is_coding_agent,
        ts.coding_agent,

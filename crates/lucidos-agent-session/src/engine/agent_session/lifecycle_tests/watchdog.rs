@@ -985,7 +985,8 @@ fn the_reentry_turn_holds_input_and_ends_in_a_handoff() {
     let settle = find(
         "if !is_shutdown && (ceiling_read.is_some() || ceiling_end == CeilingTurnEnd::Brief) {\n",
     );
-    let pending = find("handoff_pending: crate::engine::pending_handoff::handoff_pending(");
+    let pending =
+        find("unprompted_handoff: crate::engine::pending_handoff::unprompted_handoff_pending(");
     let idle_emit = find("self.emit_coding_agent_idled(");
     assert!(
         terminal < settle,

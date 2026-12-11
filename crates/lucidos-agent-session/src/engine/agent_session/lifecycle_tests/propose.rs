@@ -302,11 +302,11 @@ fn a_live_event_wait_holds_the_clean_idle_to_a_resync() {
 }
 
 #[test]
-fn a_pending_handoff_never_proposes_at_idle() {
+fn an_unprompted_handoff_never_proposes_at_idle() {
     use crate::engine::thread_events::CancelCause;
     for holds_live_wait in [false, true] {
         let handed_off = IdleSession {
-            handoff_pending: true,
+            unprompted_handoff: true,
             holds_live_wait,
             ..IdleSession::default()
         };

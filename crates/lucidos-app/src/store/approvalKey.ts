@@ -2,7 +2,7 @@ import { signal } from '@preact/signals';
 import type { AnswerKind } from './thread-events';
 import { isTauri } from '../utils/platform';
 import { invoke } from '../utils/tauri';
-import { readDeviceId } from '../utils/deviceIdHeader';
+import { pairingSession, type PairingSession } from '../api/client/pairing';
 import { generateP256KeyPair, signP256 } from '../utils/p256Fallback';
 
 export const HEADER_APPROVAL_KEY_ID = 'x-lucidos-approval-key-id';
@@ -17,6 +17,7 @@ const CLIENT_SIGNATURE_DOMAIN = 'lucidos/owner-approval/v1';
 const AUTH_APPROVAL_KEYS_BASE = '/~/api/v1/auth/approval-keys';
 const EXPIRY_MARGIN_SECS = 60;
 const OOB_POLL_INTERVAL_MS = 1500;
+const GATEWAY_SESSION_TIMEOUT_MS = 5000;
 
 export type OwnerApprovalCardKind =
   | 'answer-question'
@@ -265,8 +266,30 @@ function canUseWebAuthn(): boolean {
   );
 }
 
+async function fetchLocalGatewaySession(): Promise<PairingSession> {
+  const controller = new AbortController();
+  const sessionPromise = pairingSession(controller.signal);
+  sessionPromise.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error('Timed out reading the local gateway session for approval attestation'));
+    }, GATEWAY_SESSION_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([sessionPromise, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function attestViaTauri(key: SessionApprovalKey): Promise<SessionApprovalKey> {
-  const deviceId = readDeviceId();
+  const session = await fetchLocalGatewaySession();
+  if (!session.paired) {
+    throw new Error('Desktop window is not paired with the local gateway');
+  }
+  const deviceId = session.device_id?.trim() || null;
   if (!deviceId) {
     throw new Error('Desktop device identity is unavailable for approval attestation');
   }

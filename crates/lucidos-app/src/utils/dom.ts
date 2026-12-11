@@ -15,9 +15,11 @@ export function isTextInput(el: EventTarget | Element | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
+export const INTERACTIVE_SELECTOR = 'button, a, input, textarea, select, label, [role="button"], [contenteditable]';
+
 export function isInteractiveTarget(el: EventTarget | null): boolean {
   if (!(el instanceof Element)) return false;
-  return !!el.closest('button, a, input, textarea, select, label, [role="button"], [contenteditable]');
+  return !!el.closest(INTERACTIVE_SELECTOR);
 }
 
 export function isThreadTranscript(el: EventTarget | null): boolean {

@@ -3,7 +3,8 @@ use super::*;
 use crate::engine::bash_background::{CompletionDelivery, TaskSpec};
 use crate::engine::bash_background_recovery::completion_event;
 use crate::engine::event_wait::catch_up_from_watermark;
-use crate::test_support::seed_thread_event;
+use crate::engine::thread_events::{CodingAgent, HandoffOpening, SessionStart, ThreadEvent};
+use crate::test_support::{seed_coding_thread_as, seed_thread_event};
 use std::path::Path;
 
 async fn task(s: &Stores, thread_id: Uuid, delivery: CompletionDelivery) -> String {
@@ -252,18 +253,14 @@ async fn a_polled_task_arms_no_competing_wait_while_waking_children_run() {
         .execute(&s.pool)
         .await
         .expect("clear queue");
-    let projected_child = s.thread().await;
-    sqlx::query(
-        "UPDATE thread_summaries \
-            SET parent_thread_id = $2, wake_mode = $3, status = 'running' \
-          WHERE thread_id = $1",
-    )
-    .bind(projected_child)
-    .bind(parent)
-    .bind(WakeMode::WakeWhenAllDone.as_str())
-    .execute(&s.pool)
-    .await
-    .expect("project waking child");
+    let projected_child = queued_child;
+    seed_coding_thread_as(&s.bus, projected_child, Some(parent)).await;
+    sqlx::query("UPDATE thread_summaries SET wake_mode = $2 WHERE thread_id = $1")
+        .bind(projected_child)
+        .bind(WakeMode::WakeWhenAllDone.as_str())
+        .execute(&s.pool)
+        .await
+        .expect("project waking child");
 
     assert!(
         arm(&s, parent, OwnerTurn::Ended).await.wait.is_none(),
@@ -297,6 +294,44 @@ async fn a_polled_task_arms_no_competing_wait_while_waking_children_run() {
         !has_active_waking_children(&s.pool, parent).await,
         "idle child with no live event wait no longer suppresses waits"
     );
+
+    for starts in [SessionStart::OnNextInput, SessionStart::AfterThisTurn] {
+        seed_thread_event(
+            &s.bus,
+            projected_child,
+            ThreadEvent::SessionHandedOff {
+                plan_path: None,
+                cause: None,
+                starts,
+                crossing: None,
+                opening: HandoffOpening::Narrative,
+                message: "Continue the child thread.".into(),
+                checkpoint: None,
+                progress: None,
+                coding_agent: CodingAgent::ClaudeCode,
+                coding_agent_model: None,
+                reasoning_effort: None,
+                request: None,
+            },
+        )
+        .await;
+        sqlx::query("UPDATE thread_summaries SET status = 'idle' WHERE thread_id = $1")
+            .bind(projected_child)
+            .execute(&s.pool)
+            .await
+            .expect("mark child idle between sessions");
+        assert_eq!(
+            has_active_waking_children(&s.pool, parent).await,
+            starts.is_unprompted(),
+            "{starts:?}: only an unprompted handoff suppresses the task wait"
+        );
+        seed_thread_event(
+            &s.bus,
+            projected_child,
+            ThreadEvent::SessionHandoffWithdrawn,
+        )
+        .await;
+    }
 
     // Switching a running child to no-wake also restores the safety-net wait
     // so the parent is never stranded.

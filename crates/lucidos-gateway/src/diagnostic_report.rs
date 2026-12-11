@@ -4,6 +4,7 @@ use crate::{
     diagnostic_drop::{self, Ciphertext},
     diagnostic_transport,
     error::ApiError,
+    gateway_hop::HopCaller,
     registry::Workspace,
     remote_gateways::RemoteGateway,
     server::GatewayState,
@@ -31,8 +32,19 @@ use std::time::Duration;
 
 static OPERATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+#[cfg(test)]
+pub(crate) static ENABLED_REPORT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) fn router() -> Router<GatewayState> {
     export_routes().route_layer(axum::middleware::from_fn(export_availability))
+}
+
+/// Admin-hop routes mounted under `/~/api/gateway/v1/admin/diagnostic-bundles`.
+/// Excludes `agent-send`, which stays local-process-only on the source gateway.
+pub(crate) fn admin_hop_routes() -> Router<GatewayState> {
+    user_export_routes()
+        .layer(DefaultBodyLimit::max(MAX_REPORT_REQUEST_BYTES))
+        .route_layer(axum::middleware::from_fn(export_availability))
 }
 
 async fn export_availability(
@@ -45,34 +57,74 @@ async fn export_availability(
     Ok(next.run(request).await)
 }
 
+pub(crate) fn user_export_routes() -> Router<GatewayState> {
+    Router::new()
+        .route("/options", get(options))
+        .route("/send", post(send))
+        .route("/download", post(download))
+}
+
 fn export_routes() -> Router<GatewayState> {
     Router::new()
-        .route("/~/api/v1/diagnostic-bundles/options", get(options))
-        .route("/~/api/v1/diagnostic-bundles/send", post(send))
-        .route("/~/api/v1/diagnostic-bundles/download", post(download))
+        .nest("/~/api/v1/diagnostic-bundles", user_export_routes())
         .route(diagnostic_send::AGENT_SEND_PATH, post(send_agent))
         .layer(DefaultBodyLimit::max(MAX_REPORT_REQUEST_BYTES))
         .layer(axum::middleware::from_fn(crate::control::control_authz))
 }
 
-fn owner_device(
+pub(crate) fn is_owner_device(
     state: &GatewayState,
-    device: Option<Extension<AuthenticatedDevice>>,
+    device: &AuthenticatedDevice,
     headers: &HeaderMap,
-) -> Result<AuthenticatedDevice, ApiError> {
-    let refusal = || ApiError::forbidden("An owner device must confirm diagnostic reports");
-    let Extension(device) = device.ok_or_else(refusal)?;
-    if headers.contains_key(auth::HEADER_AGENT_ORIGIN_TOKEN)
-        || headers.contains_key(HEADER_DEVICE_SESSION)
-        || !state
+) -> bool {
+    !headers.contains_key(auth::HEADER_AGENT_ORIGIN_TOKEN)
+        && !headers.contains_key(HEADER_DEVICE_SESSION)
+        && state
             .paired_devices()
             .devices
             .iter()
             .any(|pair| pair.id == device.id)
-    {
+}
+
+enum DiagnosticCaller {
+    Local(AuthenticatedDevice),
+    Hop(HopCaller),
+}
+
+impl DiagnosticCaller {
+    fn local_device(&self) -> Option<&AuthenticatedDevice> {
+        match self {
+            Self::Local(device) => Some(device),
+            Self::Hop(_) => None,
+        }
+    }
+
+    fn device_id(self) -> String {
+        match self {
+            Self::Local(device) => device.id,
+            Self::Hop(caller) => caller.device_id,
+        }
+    }
+}
+
+fn owner_caller(
+    state: &GatewayState,
+    device: Option<Extension<AuthenticatedDevice>>,
+    hop_caller: Option<Extension<HopCaller>>,
+    headers: &HeaderMap,
+) -> Result<DiagnosticCaller, ApiError> {
+    let refusal = || ApiError::forbidden("An owner device must confirm diagnostic reports");
+    if let Some(Extension(caller)) = hop_caller {
+        if !caller.diagnostic_owner {
+            return Err(refusal());
+        }
+        return Ok(DiagnosticCaller::Hop(caller));
+    }
+    let Extension(device) = device.ok_or_else(refusal)?;
+    if !is_owner_device(state, &device, headers) {
         return Err(refusal());
     }
-    Ok(device)
+    Ok(DiagnosticCaller::Local(device))
 }
 
 #[derive(Deserialize)]
@@ -101,10 +153,11 @@ struct ReportOptions {
 async fn options(
     State(state): State<GatewayState>,
     device: Option<Extension<AuthenticatedDevice>>,
+    hop_caller: Option<Extension<HopCaller>>,
     headers: HeaderMap,
     Query(request): Query<OptionRequest>,
 ) -> Result<Json<ReportOptions>, ApiError> {
-    let device = owner_device(&state, device, &headers)?;
+    let caller = owner_caller(&state, device, hop_caller, &headers)?;
     let workspaces = state.registered_workspaces();
     if !workspaces.iter().any(|ws| ws.id == request.source) {
         return Err(ApiError::not_found(
@@ -130,7 +183,7 @@ async fn options(
         )
     }));
     let mut unreachable_gateways = Vec::new();
-    for remote in crate::remote_workspaces::list_for_device(&state, Some(&device)).await {
+    for remote in crate::remote_workspaces::list_for_device(&state, caller.local_device()).await {
         match remote.listing {
             crate::remote_workspaces::Listing::Reachable { workspaces } => {
                 destinations.extend(workspaces.into_iter().map(|ws| {
@@ -257,15 +310,16 @@ impl Receiver {
 async fn send(
     State(state): State<GatewayState>,
     device: Option<Extension<AuthenticatedDevice>>,
+    hop_caller: Option<Extension<HopCaller>>,
     headers: HeaderMap,
     Json(request): Json<ReportRequest>,
 ) -> Result<Json<SentResult>, ApiError> {
-    let device = owner_device(&state, device, &headers)?;
-    send_report(state, request, Consent::Device(device)).await
+    let caller = owner_caller(&state, device, hop_caller, &headers)?;
+    send_report(state, request, Consent::Device(caller.device_id())).await
 }
 
 enum Consent {
-    Device(AuthenticatedDevice),
+    Device(String),
     Spent(String),
 }
 
@@ -307,7 +361,7 @@ async fn send_report(
     let receiver = Receiver::resolve(&state, &report.destination)?;
     let permit = OPERATIONS.try_acquire().map_err(|_| busy())?;
     let device_id = match consent {
-        Consent::Device(device) => Some(device.id),
+        Consent::Device(device_id) => Some(device_id),
         Consent::Spent(permission) => {
             state
                 .paired_gateways()
@@ -425,10 +479,11 @@ async fn encrypt(bytes: Vec<u8>) -> Result<Ciphertext, ApiError> {
 async fn download(
     State(state): State<GatewayState>,
     device: Option<Extension<AuthenticatedDevice>>,
+    hop_caller: Option<Extension<HopCaller>>,
     headers: HeaderMap,
     Json(request): Json<ReportRequest>,
 ) -> Result<Response, ApiError> {
-    owner_device(&state, device, &headers)?;
+    owner_caller(&state, device, hop_caller, &headers)?;
     let mut report = Report::new(&state, request)?;
     Receiver::resolve(&state, &report.destination)?;
     let permit = OPERATIONS.try_acquire().map_err(|_| busy())?;

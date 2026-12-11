@@ -118,9 +118,8 @@ pub(super) fn terminate_decision(
 /// change in step with the branch. A wait that ends without re-opening the
 /// thread hands the proposal to `propose_work_a_canceled_wait_held`.
 ///
-/// A session whose handoff is pending proposes nothing, whatever its terminal:
-/// its successor session carries the branch work and decides it at its own
-/// turn end. Proposing now would flash Apply in the gap before that session.
+/// An unprompted handoff leaves the proposal to the successor's turn end.
+/// A next-input start leaves the proposal to this idle.
 pub(super) fn idle_change_write(
     session: IdleSession,
     terminal_kind: &Option<TerminalKind>,
@@ -128,7 +127,7 @@ pub(super) fn idle_change_write(
     if session.is_external_repo || session.is_shutdown || session.is_resolution_session {
         return None;
     }
-    if session.handoff_pending {
+    if session.unprompted_handoff {
         return Some(IdleChangeWrite::HandedOff);
     }
     match terminal_kind {
@@ -152,8 +151,7 @@ pub(super) struct IdleSession {
     /// The thread holds an event wait that has not been delivered, expired or
     /// canceled.
     pub(super) holds_live_wait: bool,
-    /// The session handed off, and its successor session waits to start.
-    pub(super) handoff_pending: bool,
+    pub(super) unprompted_handoff: bool,
 }
 
 /// How an idle may write change state, from [`idle_change_write`].
@@ -330,7 +328,7 @@ pub(super) struct ModelSwapIdle {
     /// Another re-entry went out at this idle.
     pub other_reentry: bool,
     pub ended_cleanly: bool,
-    /// The idle wrote `Complete`, which rules out a pending handoff and a
+    /// The idle wrote `Complete`, which rules out an unprompted handoff and a
     /// live event wait.
     pub idle_complete: bool,
     pub emit_idle: bool,
@@ -628,9 +626,8 @@ pub(super) enum SessionEndAction {
     CrashedKeepBranch,
     KeepCanceledBranch,
     KeepEmptyBranch,
-    /// The session handed off with net work on the branch. Its successor
-    /// session carries the work and decides it at its own turn end, so
-    /// nothing is proposed or announced now.
+    /// The unprompted successor carries the branch work and decides whether
+    /// to propose it at its own turn end.
     CarriedBySuccessor,
 }
 
@@ -640,13 +637,13 @@ pub(super) fn classify_session_end_action(
     is_external_repo: bool,
     safety_net_fired: bool,
     cancel: TurnCancel,
-    handoff_pending: bool,
+    unprompted_handoff: bool,
 ) -> SessionEndAction {
     let proposable = has_commits && !proposal_files_empty;
     match (has_commits, is_external_repo, safety_net_fired, cancel) {
         (true, true, _, _) => SessionEndAction::KeepExternalBranch,
         (true, false, true, _) => SessionEndAction::CrashedKeepBranch,
-        _ if handoff_pending && proposable => SessionEndAction::CarriedBySuccessor,
+        _ if unprompted_handoff && proposable => SessionEndAction::CarriedBySuccessor,
         (_, _, _, TurnCancel::Stopped | TurnCancel::Failed) if proposable => {
             SessionEndAction::WithholdUnfinished
         }

@@ -1,4 +1,4 @@
-use crate::engine::handoff_sql::pending_handoff_sql;
+use crate::engine::handoff_sql::unprompted_handoff_sql;
 pub use crate::engine::handoff_state::*;
 use crate::engine::pending_handoff::successor_first_message;
 pub use crate::engine::pending_handoff::Implementer;
@@ -133,14 +133,14 @@ pub async fn start_pending_successor_sessions(engine: std::sync::Arc<super::Luci
     let threads: Vec<Uuid> = match sqlx::query_scalar(&format!(
         "SELECT ts.thread_id FROM thread_summaries ts \
          WHERE ts.is_coding_agent AND {}",
-        pending_handoff_sql("ts.thread_id")
+        unprompted_handoff_sql("ts.thread_id")
     ))
     .fetch_all(engine.pool())
     .await
     {
         Ok(threads) => threads,
         Err(e) => {
-            crate::log_legacy!("[Successor] Could not list pending handoffs: {}", e);
+            crate::log_legacy!("[Successor] Could not list unprompted handoffs: {}", e);
             return;
         }
     };

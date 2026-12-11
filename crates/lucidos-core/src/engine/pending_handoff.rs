@@ -125,13 +125,20 @@ pub async fn pending_handoff<'e>(
 }
 
 pub async fn handoff_pending(pool: &PgPool, thread_id: Uuid) -> bool {
-    pending_handoff(pool, thread_id)
+    read_pending_handoff(pool, thread_id).await.is_some()
+}
+
+pub async fn unprompted_handoff_pending(pool: &PgPool, thread_id: Uuid) -> bool {
+    read_pending_handoff(pool, thread_id)
         .await
-        .unwrap_or_else(|e| {
-            crate::log_legacy!("[Successor] pending handoff of {}: {}", thread_id, e);
-            None
-        })
-        .is_some()
+        .is_some_and(|handoff| handoff.starts_unprompted())
+}
+
+async fn read_pending_handoff(pool: &PgPool, thread_id: Uuid) -> Option<PendingHandoff> {
+    pending_handoff(pool, thread_id).await.unwrap_or_else(|e| {
+        crate::log_legacy!("[Successor] pending handoff of {}: {}", thread_id, e);
+        None
+    })
 }
 
 pub const ALREADY_HANDED_OFF: &str = "the thread already continued in a legacy successor thread";
@@ -240,4 +247,15 @@ async fn successor_wake_on(
         }
     }
     Ok(Some(SuccessorWake { handoff, hold }))
+}
+
+/// INVARIANT: A legacy successor counts in place of its predecessor once its row exists.
+pub fn child_still_working_sql(alias: &str, statuses_param: &str) -> String {
+    let working = crate::core::store::still_working_sql(alias, statuses_param);
+    let handoff = super::handoff_sql::unprompted_handoff_sql(&format!("{alias}.thread_id"));
+    format!(
+        "(CASE WHEN {alias}.successor_thread_id IS NULL THEN ({working} OR {handoff}) \
+               ELSE NOT EXISTS (SELECT 1 FROM thread_summaries successor \
+                                 WHERE successor.thread_id = {alias}.successor_thread_id) END)"
+    )
 }

@@ -142,7 +142,15 @@ pub fn build_spawn_command(
 
     apply_lucidos_env(&mut cmd, args, cli_dir, sandbox.compile_cache(), "Copilot");
     if let Some(review_root) = review_temp_dir {
-        apply_review_temp_env(&mut cmd, review_root)?;
+        let review_root = apply_review_temp_env(&mut cmd, review_root)?;
+        // On macOS, Copilot's SEA loader ignores XDG_CACHE_HOME and extracts
+        // into `~/Library/Caches/copilot/pkg/...`. `StrictReview` denies that
+        // path with EPERM whenever a new version has not been extracted yet.
+        // Point both cache overrides inside the review tempdir so neither
+        // `~/Library/Caches` nor a user-set `COPILOT_PKG_CACHE_HOME` escapes.
+        let copilot_cache = review_root.join("cache").join("copilot");
+        cmd.env("COPILOT_CACHE_HOME", &copilot_cache)
+            .env("COPILOT_PKG_CACHE_HOME", &copilot_cache);
     }
 
     // INVARIANT: Strip all ambient auth tokens AFTER apply_lucidos_env so even
@@ -298,5 +306,90 @@ mod tests {
             }
         }
         assert!(secrets.iter().any(|s| s == fake_token));
+    }
+
+    #[test]
+    fn review_spawn_redirects_copilot_cache_inside_review_tempdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let managed_root = tmp.path().join("managed");
+        let workspace = tmp.path().join("ws");
+        let worktree = tmp.path().join("wt");
+        let review_dir = tmp.path().join("review");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&review_dir).unwrap();
+
+        let thread_id = Uuid::new_v4();
+        let profile = CopilotProfile::prepare(
+            &managed_root,
+            &workspace,
+            thread_id,
+            None,
+            Some(&review_dir),
+        )
+        .unwrap();
+        let user_env = vec![
+            (
+                "COPILOT_CACHE_HOME".to_string(),
+                "/outside/copilot-cache".to_string(),
+            ),
+            (
+                "COPILOT_PKG_CACHE_HOME".to_string(),
+                "/outside/copilot-pkg-cache".to_string(),
+            ),
+        ];
+
+        let args = SpawnArgs {
+            worktree_path: &worktree,
+            coding_agent_kind: CodingAgentKind::Lucidos,
+            workspace_path: &workspace,
+            allowed_tools: None,
+            system_prompt: None,
+            session_context: None,
+            resume_session_id: None,
+            model: Some("fusion"),
+            reasoning_effort: Some("high"),
+            thread_id,
+            spawning_event_id: None,
+            repo_name: Some("Lucidos"),
+            interactive: false,
+            user_env_vars: &user_env,
+            build_slot_class: lucidos_build_slot::SlotClass::Ordinary,
+            account_pin: None,
+            binary_override: None,
+            permission_mode: None,
+            additional_directories: &[],
+            auto_compact: None,
+            keep_alive: false,
+            agent_run: AgentRun::unrecorded(),
+            sandbox: Sandbox::unsandboxed(),
+            read_only_review: true,
+        };
+
+        let (cmd, _) = build_spawn_command(
+            Path::new("/usr/local/bin/copilot"),
+            &profile,
+            &args,
+            &args.sandbox,
+            Some(&review_dir),
+            None,
+            "",
+        )
+        .unwrap();
+
+        let envs = command_env_snapshot(&cmd);
+        let env_val = |name: &str| {
+            envs.iter()
+                .find(|(k, _)| k == name)
+                .and_then(|(_, v)| v.as_ref())
+                .map(PathBuf::from)
+        };
+        let expected_cache = review_dir
+            .canonicalize()
+            .unwrap()
+            .join("cache")
+            .join("copilot");
+        assert_eq!(env_val("COPILOT_CACHE_HOME"), Some(expected_cache.clone()));
+        assert_eq!(env_val("COPILOT_PKG_CACHE_HOME"), Some(expected_cache));
     }
 }

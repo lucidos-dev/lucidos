@@ -92,7 +92,8 @@ pub async fn committed_event_horizon_within(
     // INVARIANT: `lock_timeout` bounds one statement, so each key gets only what is left
     // of one deadline. At least 1 ms, because zero would disable the timeout.
     // The checkout shares that deadline too. Dropping a checkout is safe,
-    // where dropping a lock statement could strand its session lock.
+    // because the pool closes a connection left inside a transaction
+    // (`pool_release`). Dropping a lock statement could strand its session lock.
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let checkout_left = deadline.saturating_duration_since(Instant::now());
     let mut tx = tokio::time::timeout(checkout_left, pool.begin())

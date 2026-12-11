@@ -11,6 +11,7 @@ import {
 import { providerAnchor } from '../../store/modelProviders';
 import { preferences } from '../../store/store';
 import { Disclosure } from '../shared/Disclosure';
+import { DisclosureChevron } from '../shared/DisclosureChevron';
 import { LoadableError } from '../shared/LoadableError';
 import { ProviderBlock } from './ProviderBlock';
 
@@ -142,7 +143,7 @@ function SignInRows({ loaded, failedError, initialDomain }: {
           aria-expanded={domainOpen}
           onClick={() => setDomainOpen(!domainOpen)}
         >
-          <span aria-hidden="true">{domainOpen ? '⌄' : '›'}</span> GitHub Enterprise domain
+          <DisclosureChevron open={domainOpen} /> GitHub Enterprise domain
         </button>
       </div>
       <Disclosure open={domainOpen}>

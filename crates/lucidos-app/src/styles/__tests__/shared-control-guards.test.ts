@@ -44,6 +44,32 @@ describe('shared controls in the shell and app frames', () => {
     expect(props('.segmented-btn.active', forced)?.get('background')).toBe('SelectedItem');
   });
 
+  it('stacks the opt-in vertical segmented variant with theme-aware corners, equal-width rows, touch targets and lifted active state', () => {
+    const vertical = props('.segmented-control.segmented-control-vertical');
+    expect(vertical?.get('display')).toBe('flex');
+    expect(vertical?.get('flex-direction')).toBe('column');
+    expect(vertical?.get('flex-wrap')).toBe('nowrap');
+    expect(vertical?.get('align-items')).toBe('stretch');
+    expect(vertical?.get('border-radius')).toBe('var(--radius-surface)');
+
+    const pill = props('.segmented-control.segmented-control-vertical[data-segmented-ready]::before');
+    expect(pill?.get('border-radius')).toBe('var(--radius-control)');
+    expect(pill?.get('box-shadow')).toBe('var(--shadow-sm)');
+
+    const btn = props('.segmented-control.segmented-control-vertical > .segmented-btn');
+    expect(btn?.get('width')).toBe('100%');
+    expect(btn?.get('min-height')).toBe('2.5rem');
+    expect(btn?.get('border-radius')).toBe('var(--radius-control)');
+    expect(btn?.get('justify-content')).toBe('flex-start');
+    expect(btn?.get('text-align')).toBe('left');
+
+    const coarseBtn = props('.segmented-control.segmented-control-vertical > .segmented-btn', '@media (pointer: coarse)');
+    expect(coarseBtn?.get('min-height')).toBe('2.75rem');
+
+    const fallbackActive = props('.segmented-control.segmented-control-vertical:not([data-segmented-ready]) > .segmented-btn.active:not(:focus-visible)');
+    expect(fallbackActive?.get('box-shadow')).toBe('var(--shadow-sm)');
+  });
+
   it('reserves the pill bar’s touch reach without pushing its sides past the container', () => {
     const coarse = '@media (pointer: coarse)';
     const slop = '--pill-bar-hit-slop';

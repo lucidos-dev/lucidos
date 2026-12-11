@@ -14,10 +14,18 @@ test('the chat pill shows the shipped default band with unset preferences', asyn
     delete body.preferences.chat_reasoning_efforts;
     await route.fulfill({ response, json: body });
   });
+  let skeletonSeen = false;
+  let ladderHeld = false;
   await page.route('**/api/v1/intelligence-ladder**', async (route) => {
     const response = await route.fetch();
     const body = await response.json();
     if (body.surface === 'chat') {
+      if (!ladderHeld) {
+        ladderHeld = true;
+        await page.locator('.rung-label-fade .loading-fade-skeleton').first()
+          .waitFor({ state: 'attached', timeout: 10_000 })
+          .then(() => { skeletonSeen = true; }, () => {});
+      }
       body.rungs = body.rungs.map((rung: { model: string; effort: string }) => ({
         ...rung,
         on: estimates.surfaces.chat.some((p) => p.model === rung.model && p.effort === rung.effort && p.on),
@@ -30,8 +38,9 @@ test('the chat pill shows the shipped default band with unset preferences', asyn
     await newThread(page);
     await pickComposeDestination(page, 'Lucidos Agent');
     const pill = page.locator('.rung-control:visible');
-    await expect(pill.locator('.rung-name')).toContainText('Opus 5.5');
+    await expect(pill.locator('.loading-fade-content .rung-name')).toContainText('Opus 5.5');
     await expect(pill.locator('.rung-intelligence')).toHaveText('1.0×');
+    expect(skeletonSeen, 'the ladder answered before the pill drew its skeleton').toBe(true);
     await pill.locator('.rung-trigger').click();
     await expect(page.locator('.control-option-current:visible')).toContainText('Opus 5.5 · medium');
   } finally {

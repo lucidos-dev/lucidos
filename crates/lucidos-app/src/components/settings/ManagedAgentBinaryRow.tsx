@@ -9,6 +9,7 @@ import {
 import { openProviderBlock, openProviderSettings } from '../../store/actions/menu';
 import { errorDetail } from '../../utils/errorDetail';
 import { Disclosure } from '../shared/Disclosure';
+import { DisclosureChevron } from '../shared/DisclosureChevron';
 import { progressFillWidth } from '../shared/progressBar';
 import { SkText } from '../shared/Skeleton';
 import { AgentBinaryPath } from './AgentBinaryPath';
@@ -60,12 +61,14 @@ function BinaryPathDisclosure({ name, open, onToggle, children }: {
   onToggle: () => void;
   children: ComponentChildren;
 }) {
-  return <>
-    <button class="managed-binary-disclosure" aria-expanded={open} onClick={onToggle}>
-      <span aria-hidden="true">{open ? '⌄' : '›'}</span> Use my own {name} binary
-    </button>
-    <Disclosure open={open}>{children}</Disclosure>
-  </>;
+  return (
+    <div class="managed-binary-override">
+      <button type="button" class="settings-disclosure-toggle managed-binary-disclosure" aria-expanded={open} onClick={onToggle}>
+        <DisclosureChevron open={open} /> Use my own {name} binary
+      </button>
+      <Disclosure open={open} bodyClass="managed-binary-override-body">{children}</Disclosure>
+    </div>
+  );
 }
 
 export function ManagedAgentBinaryRow({ agent, status }: {

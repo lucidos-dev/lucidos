@@ -27,7 +27,7 @@ One part of `system-knowhow/building-an-app`, which lists every part.
      The trap: `.action-btn` alone works, because the base **is** the primary button (unlike Bootstrap's neutral bare `.btn`). A lone `.action-btn-secondary` does **not**: it matches no `.action-btn` rule and falls back to a plain grey browser button.
 
      **A choice is state, not an action.** A view switch, a sort or a filter shows the current choice. It is not a button to press. Never show "selected" by swapping `.action-btn` variants: users read the blue one as the button to press.
-     - One of two or three options: `.segmented-control`, with `.active` on the current `.segmented-btn`.
+     - One of two or three options: `.segmented-control`, with `.active` on the current `.segmented-btn`. Add `.segmented-control-vertical` (`class="segmented-control segmented-control-vertical"`) when stacking options in a narrow column so the group uses theme-aware rounded corners and equal-width rows instead of a tall pill.
      - Tabs, or one of more options: `.pill-bar` (see `system-knowhow/js-sdk/setup-2.md` § Component classes for its markup).
      - An on/off filter: `.pill-bar-btn` with `aria-pressed="true"` while it is on.
 

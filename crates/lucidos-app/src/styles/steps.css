@@ -359,8 +359,8 @@
 .disclosure-chevron {
     flex: 0 0 auto;
     display: inline-flex;
-    width: var(--disclosure-chevron-size);
-    height: var(--disclosure-chevron-size);
+    width: var(--disclosure-chevron-size, 1rem);
+    height: var(--disclosure-chevron-size, 1rem);
     transition: transform var(--duration-fast) ease, color var(--duration-fast) ease;
 }
 

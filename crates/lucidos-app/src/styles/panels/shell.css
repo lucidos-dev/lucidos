@@ -579,7 +579,8 @@ html[data-theme-mode="light"] .pane-header {
         --divider-x-in-window: calc(var(--divider-x) - var(--sr) * var(--dashboard-rail-room));
         --header-icon-box: 2.25rem;
         --header-lead-inset: 0.5rem;
-        --brand-trail-end: calc(0.5rem + 2 * var(--header-icon-box) + 0.25rem);
+        --brand-divider-clearance: 0.5rem;
+        --brand-trail-end: calc(var(--brand-divider-clearance) + 2 * var(--header-icon-box) + 0.25rem);
         --brand-side-reserve: max(
             calc(var(--header-lead-inset) + 2 * var(--header-icon-box) + 0.25rem),
             var(--brand-trail-end)
@@ -851,6 +852,7 @@ html[data-theme-mode="light"] .pane-header {
         clip-path: inset(-100% calc(-1 * var(--focus-ring-width)));
         justify-content: flex-end;
         padding-left: var(--pane-header-gap);
+        padding-right: var(--brand-divider-clearance);
         transition: left var(--duration-slow) ease, width var(--duration-slow) ease,
                     padding-left var(--duration-slow) ease, padding-right var(--duration-slow) ease,
                     opacity var(--duration-slow) ease, visibility var(--duration-slow);

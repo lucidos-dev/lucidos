@@ -232,7 +232,7 @@ under it:
 | tabs the app draws itself | `<div class="pill-bar" role="tablist">` with a `<button class="pill-bar-btn" role="tab" aria-selected>` per view, then delete the app's own tab CSS | coding agent |
 | filter pills the app draws itself | the same `.pill-bar`, with `role="group"` and `aria-pressed` on each button | coding agent |
 | a widget's own choice buttons, ring gauge or bar series | `.choice-row` with a `<button class="choice">` per item, `.ring`, or `.bar-run` (`system-knowhow/js-sdk/setup-2.md` § Widget shapes), then delete the widget's own CSS for them | coding agent |
-| `.action-btn` variants swapped to mark the current choice | `.segmented-control` with `.active` on the current `.segmented-btn` for two or three options, else the `.pill-bar` rows above | coding agent |
+| `.action-btn` variants swapped to mark the current choice | `.segmented-control` (add `.segmented-control-vertical` when stacking in a narrow column) with `.active` on the current `.segmented-btn` for two or three options, else the `.pill-bar` rows above | coding agent |
 | a `:hover` rule outside any gate | the same rule inside `@media (hover: hover) { … }` | inline |
 | a left-edge stripe on a card, callout, banner or notice | bold text, a raised `--bg-tertiary` surface, spacing or an inline icon. Delete the stripe | inline |
 | a lone `.action-btn-X` variant | `class="action-btn action-btn-X"` | inline |

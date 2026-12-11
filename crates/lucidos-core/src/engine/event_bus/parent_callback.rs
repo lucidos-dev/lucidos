@@ -27,7 +27,7 @@ struct ChildRow {
     wake_mode: Option<String>,
     batch_still_working: bool,
     keep_alive_turn: bool,
-    handed_off: bool,
+    successor_still_owed: bool,
 }
 
 impl ChildRow {
@@ -48,13 +48,13 @@ fn child_row_sql() -> String {
             c.coding_agent_change_state, c.coding_agent_integrated, c.parent_wake_requested, c.wake_mode, \
             c.keep_alive_turn, \
             COALESCE(c.coding_agent_unproposed_reason = $4, FALSE) AS hardening_hold, \
-            (c.successor_thread_id IS NOT NULL OR {}) AS handed_off, \
+            (c.successor_thread_id IS NOT NULL OR {}) AS successor_still_owed, \
             p.is_coding_agent AS parent_is_coding_agent, \
             {} AS batch_still_working \
      FROM thread_summaries c \
      LEFT JOIN thread_summaries p ON p.thread_id = c.parent_thread_id \
      WHERE c.thread_id = $1",
-        crate::engine::handoff_sql::pending_handoff_sql("c.thread_id"),
+        crate::engine::handoff_sql::unprompted_handoff_sql("c.thread_id"),
         batch_still_working_sql("c", "$2", "$3")
     )
 }
@@ -63,20 +63,15 @@ fn child_row_sql() -> String {
 /// is still working": the batch [`Delivery::for_report`] waits on. Bind
 /// `active_thread_statuses` to `statuses_param` and the batch mode's name to
 /// `mode_param`. The fan-in and the turn-end gate both read it, so the read
-/// decision's forecast matches the delivery. A sibling whose handoff is
-/// pending works on: its successor session is about to start. A sibling that
-/// handed off to a legacy successor thread works on until that thread's row exists,
-/// since the Thread Queue may hold the spawn. From then on the successor counts
-/// as the sibling. A sibling still in `thread_queue` with no `thread_summaries`
-/// row yet also holds the batch open until its thread exists.
+/// decision's forecast matches the delivery. An unprompted handoff holds the
+/// batch open. A handoff that waits for input does not. A queued sibling also
+/// holds the batch open until its thread exists.
 pub fn batch_still_working_sql(child: &str, statuses_param: &str, mode_param: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM thread_summaries s \
                    WHERE s.parent_thread_id = {child}.parent_thread_id \
                      AND s.thread_id <> {child}.thread_id AND s.wake_mode = {mode_param} \
-                     AND CASE WHEN s.successor_thread_id IS NULL THEN ({} OR {}) \
-                         ELSE NOT EXISTS (SELECT 1 FROM thread_summaries n \
-                                          WHERE n.thread_id = s.successor_thread_id) END) \
+                     AND {}) \
           OR EXISTS (SELECT 1 FROM thread_queue q \
                       WHERE q.thread_id IS DISTINCT FROM {child}.thread_id \
                         AND q.request->>'parent_thread_id' = {child}.parent_thread_id::text \
@@ -84,8 +79,7 @@ pub fn batch_still_working_sql(child: &str, statuses_param: &str, mode_param: &s
                         AND (q.thread_id IS NULL \
                              OR NOT EXISTS (SELECT 1 FROM thread_summaries s2 \
                                             WHERE s2.thread_id = q.thread_id))))",
-        crate::core::store::still_working_sql("s", statuses_param),
-        crate::engine::handoff_sql::pending_handoff_sql("s.thread_id")
+        crate::engine::pending_handoff::child_still_working_sql("s", statuses_param)
     )
 }
 
@@ -417,7 +411,7 @@ impl EventBus {
         let Some(row) = self.load_child_row(child_thread_id).await else {
             return;
         };
-        if row.keep_alive_turn || row.handed_off {
+        if row.keep_alive_turn || row.successor_still_owed {
             return;
         }
         let wake_mode = row.wake_mode();

@@ -116,7 +116,11 @@ describe('managed coding agent progress UI', () => {
     const cc = makeStatus({ agent: 'claude-code' });
     codingAgentUpdates.value = { status: 'loaded', data: [cc] };
     render(<CodingAgentUpdatesButton />, host);
-    expect(host.querySelector('.coding-agent-updates-badge')?.textContent).toBe('1');
+    const badge = host.querySelector<HTMLElement>('.coding-agent-updates-badge');
+    expect(badge?.textContent).toBe('1');
+    expect(badge?.classList.contains('badge')).toBe(true);
+    expect(badge?.hasAttribute('data-badge-single')).toBe(true);
+    expect(badge?.querySelector('.badge-ink')?.textContent).toBe('1');
     expect(host.querySelector('.mini-spinner')).toBeNull();
 
     act(() => {
@@ -255,6 +259,31 @@ describe('managed coding agent progress UI', () => {
     expect(host.querySelector('.managed-progress-bar-indeterminate')).not.toBeNull();
   });
 
+  it('uses a rotating DisclosureChevron and non-flex-gap wrapper for the binary override toggle', () => {
+    const piEntry = AGENT_CATALOG.find((a) => a.id === 'pi')!;
+    const status = makeStatus({ agent: 'pi', state: 'installed', update_pending: false });
+    render(<ManagedAgentBinaryRow agent={piEntry} status={status} />, host);
+
+    const toggle = host.querySelector<HTMLButtonElement>('.managed-binary-disclosure');
+    expect(toggle).not.toBeNull();
+    expect(toggle!.classList.contains('settings-disclosure-toggle')).toBe(true);
+    expect(toggle!.getAttribute('type')).toBe('button');
+    expect(toggle!.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle!.querySelector('.disclosure-chevron svg')).not.toBeNull();
+    expect(toggle!.querySelector('.disclosure-chevron')?.getAttribute('data-open')).toBe('false');
+    expect(toggle!.textContent?.trim()).toBe('Use my own pi binary');
+
+    act(() => {
+      toggle!.click();
+    });
+    expect(toggle!.getAttribute('aria-expanded')).toBe('true');
+    expect(toggle!.querySelector('.disclosure-chevron')?.getAttribute('data-open')).toBe('true');
+    const disclosure = host.querySelector('.disclosure');
+    expect(disclosure).not.toBeNull();
+    expect(disclosure!.parentElement?.classList.contains('managed-binary-override')).toBe(true);
+    expect(disclosure!.parentElement?.classList.contains('managed-binary-info')).toBe(false);
+  });
+
   it('uses singular Skip/Update without per-row actions when one update is pending', () => {
     const anchor = document.createElement('button');
     document.body.appendChild(anchor);
@@ -315,6 +344,40 @@ describe('managed coding agent progress UI', () => {
       expect(host.querySelector('.coding-agent-update-row-actions')).toBeNull();
       const dialog = host.querySelector<HTMLElement>('[role="dialog"]');
       expect(dialog?.contains(document.activeElement)).toBe(true);
+    } finally {
+      anchor.remove();
+    }
+  });
+
+  it.each([false, true])('never skips a withdrawal replacement (mixed: %s)', async (mixed) => {
+    const anchor = document.createElement('button');
+    document.body.appendChild(anchor);
+    try {
+      const rollback = { ...makeStatus({ latest_version: '2.1.330' }), rollback: true };
+      const ordinary = makeStatus({ agent: 'codex', latest_version: '0.174.0' });
+      const data = mixed ? [rollback, ordinary] : [rollback];
+      codingAgentUpdates.value = { status: 'loaded', data };
+      codingAgentUpdatesAnchor.value = anchor;
+      render(<CodingAgentUpdatesPopover anchor={anchor} />, host);
+      expect(host.querySelector('[aria-label="Skip Claude Code"]')).toBeNull();
+      const buttons = [...host.querySelectorAll<HTMLButtonElement>('.surface-head button')];
+      expect(buttons.map((button) => button.textContent)).toEqual(mixed ? ['Skip', 'Update all'] : ['Update']);
+      if (mixed) {
+        getCodingAgentUpdatesMock.mockResolvedValueOnce(data);
+        await act(async () => {
+          buttons[0].click();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        expect(skipCodingAgentUpdatesMock).toHaveBeenCalledExactlyOnceWith([{ agent: 'codex', version: '0.174.0' }]);
+      }
+      await act(async () => {
+        const currentButtons = [...host.querySelectorAll<HTMLButtonElement>('.surface-head button')];
+        currentButtons[currentButtons.length - 1].click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(installCodingAgentUpdatesMock).toHaveBeenCalledExactlyOnceWith(
+        data.map((row) => ({ agent: row.agent, version: row.latest_version })),
+      );
     } finally {
       anchor.remove();
     }

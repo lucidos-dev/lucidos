@@ -58,7 +58,7 @@ pub struct ResolvedRelease {
     size_bytes: u64,
 }
 
-const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EXPANDED_TAR_BYTES: u64 = 1024 * 1024 * 1024;
 
 impl ResolvedRelease {
@@ -90,6 +90,22 @@ impl ResolvedRelease {
             url,
             sha256: sha256.to_ascii_lowercase(),
             size_bytes,
+        })
+    }
+
+    pub fn from_metadata(
+        version: semver::Version,
+        url: &str,
+        sha256: &str,
+        size_bytes: u64,
+    ) -> Result<Self, InstallError> {
+        Self::new(version, url, sha256, size_bytes).map_err(|error| match error {
+            InstallError::InvalidUrl => InstallError::Metadata("invalid archive URL".into()),
+            InstallError::InvalidInstall(reason) => InstallError::Metadata(reason),
+            InstallError::TooLarge { limit } => InstallError::Metadata(format!(
+                "declared archive size exceeds the {limit} byte limit"
+            )),
+            error => error,
         })
     }
 
@@ -133,6 +149,8 @@ pub enum InstallError {
     Busy,
     InvalidUrl,
     Download(reqwest::Error),
+    Metadata(String),
+    RateLimited { host: String },
     TooLarge { limit: u64 },
     SizeMismatch { expected: u64, actual: u64 },
     HashMismatch { expected: String, actual: String },
@@ -162,6 +180,13 @@ impl InstallError {
                 "{name} downloads require HTTPS (HTTP is allowed only on loopback)"
             ),
             Self::Download(e) => write!(f, "{name} download failed: {}", with_causes(e)),
+            Self::Metadata(reason) => write!(f, "{name} release check failed: {reason}"),
+            Self::RateLimited { host } => {
+                write!(
+                    f,
+                    "{name} release check was rate limited by {host}. Try again later."
+                )
+            }
             Self::TooLarge { limit } => write!(
                 f,
                 "{name} download stopped: it is larger than the {limit} byte limit"
@@ -245,6 +270,17 @@ impl BinaryLayout {
         release: &ResolvedRelease,
         progress: impl FnMut(DownloadProgress),
     ) -> Result<InstalledBinary, InstallError> {
+        self.install_resolved_checked(root, release, progress, None)
+            .await
+    }
+
+    pub(super) async fn install_resolved_checked(
+        self,
+        root: &Path,
+        release: &ResolvedRelease,
+        progress: impl FnMut(DownloadProgress),
+        before_publish: Option<BeforePublish>,
+    ) -> Result<InstalledBinary, InstallError> {
         let lock = lock_root(root)?;
         clean_staging(root, &self.staging_prefix())?;
         if let Some(binary) = self
@@ -316,7 +352,7 @@ impl BinaryLayout {
         fs::create_dir_all(&releases)?;
         let release = releases.join(uuid::Uuid::new_v4().to_string());
         fs::rename(stage.path().join("payload"), &release)?;
-        let mut candidate = Candidate {
+        let candidate = Candidate {
             path: release.clone(),
             published: false,
         };
@@ -330,9 +366,25 @@ impl BinaryLayout {
         symlink(&relative, &link)?;
         // Read and validate the exact candidate before committing the pointer.
         let result = self.read_release(&release)?;
-        fs::rename(&link, root.join("current"))?;
-        candidate.published = true;
-        File::open(root)?.sync_all()?;
+        let target = root.join("current");
+        let root_dir = root.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let _lock = _lock;
+            let _stage = stage;
+            let mut candidate = candidate;
+            // Hold the publish guard through symlink swap and directory sync so a
+            // concurrent verdict cache publication cannot race activation.
+            let _publish_guard = match before_publish {
+                Some(before_publish) => before_publish()?,
+                None => None,
+            };
+            fs::rename(&link, &target)?;
+            candidate.published = true;
+            File::open(&root_dir)?.sync_all()?;
+            Ok::<_, InstallError>(())
+        })
+        .await
+        .map_err(InstallError::Worker)??;
         Ok(result)
     }
 }
@@ -346,7 +398,7 @@ impl ResolvedRelease {
         let url = &self.url;
         let expected_hash = &self.sha256;
         let max_bytes = self.size_bytes;
-        let client = release_client(url.scheme() == "https")?;
+        let client = release_client(url.scheme() == "https", true)?;
         let mut response = client.get(url.clone()).send().await?.error_for_status()?;
         let total_bytes = response.content_length();
         // INVARIANT: No byte past the size bound reaches disk.
@@ -403,25 +455,33 @@ impl ResolvedRelease {
     }
 }
 
-fn release_client(require_tls: bool) -> Result<reqwest::Client, InstallError> {
-    Ok(reqwest::Client::builder()
+fn release_client(
+    require_tls: bool,
+    follow_redirects: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let redirects = if follow_redirects {
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if !allowed_url(attempt.url())
+                || (require_tls && attempt.url().scheme() != "https")
+            {
+                attempt.error("redirected to an insecure URL")
+            } else {
+                attempt.follow()
+            }
+        })
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+    reqwest::Client::builder()
         .use_native_tls()
         .https_only(require_tls)
         .user_agent("Lucidos")
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                attempt.error("too many download redirects")
-            } else if !allowed_url(attempt.url())
-                || (require_tls && attempt.url().scheme() != "https")
-            {
-                attempt.error("download redirected to an insecure URL")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()?)
+        .redirect(redirects)
+        .build()
 }
 
 fn sync_tree(directory: &Path) -> io::Result<()> {
@@ -477,14 +537,24 @@ fn lock_root(root: &Path) -> Result<RootLock, InstallError> {
     lock_named(root, ".install.lock")
 }
 
-pub(crate) fn lock_named(root: &Path, name: &str) -> Result<RootLock, InstallError> {
+fn open_lock(root: &Path, name: &str) -> io::Result<File> {
     fs::create_dir_all(root)?;
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(name))?;
+        .open(root.join(name))
+}
+
+pub(crate) fn lock_named_wait(root: &Path, name: &str) -> Result<RootLock, InstallError> {
+    let file = open_lock(root, name)?;
+    FileExt::lock_exclusive(&file)?;
+    Ok(RootLock(file))
+}
+
+pub(crate) fn lock_named(root: &Path, name: &str) -> Result<RootLock, InstallError> {
+    let file = open_lock(root, name)?;
     FileExt::try_lock_exclusive(&file).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
             InstallError::Busy
@@ -738,14 +808,17 @@ mod github_checksums;
 mod installer;
 mod upstream;
 pub use github_checksums::{
-    github_archive_platform, GithubChecksumRelease, DARWIN_ARM64, GITHUB_API_HOST,
-    GITHUB_ARCHIVE_PLATFORMS,
+    github_archive_platform, github_latest_version, GithubChecksumRelease, DARWIN_ARM64,
+    GITHUB_ARCHIVE_PLATFORMS, GITHUB_HOST,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use installer::begin;
-pub(crate) use installer::{newer_than, operation_status};
+pub(crate) use installer::{newer_than, operation_status, BeforePublish, InstallPolicy};
 pub use installer::{Binary, InstallEvent, State};
-pub use upstream::{fetch_release_metadata, UpstreamSpec};
+pub(crate) use upstream::fetch_bounded_metadata;
+pub use upstream::{
+    fetch_release_metadata, head_content_length, LatestReleaseHint, UpstreamSpec, GITHUB_API_HOST,
+};
 
 #[cfg(test)]
 mod tests;

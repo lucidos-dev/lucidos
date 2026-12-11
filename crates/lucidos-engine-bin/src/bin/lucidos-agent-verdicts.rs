@@ -11,7 +11,9 @@ use lucidos_agent_claude_code::ClaudeCodeDriver;
 use lucidos_agent_codex::CodexDriver;
 use lucidos_agent_copilot::CopilotDriver;
 use lucidos_agent_pi::PiDriver;
-use lucidos_agent_verdicts::{ArtifactDigest, Feed, Verdict, Withdrawal, SCHEMA};
+use lucidos_engine::engine::coding_agent_updates::verdicts::{
+    ArtifactDigest, Feed, Verdict, Withdrawal, SCHEMA,
+};
 use lucidos_engine::engine::managed_binary::{ResolvedRelease, UpstreamSpec, DARWIN_ARM64};
 use lucidos_engine::runtime::agent_driver::CodingAgentDriver;
 use semver::Version;
@@ -372,17 +374,89 @@ fn load_or_init_feed(path: &Path) -> Result<Feed, Error> {
     Ok(feed)
 }
 
-fn write_feed_atomic(path: &Path, feed: &Feed) -> Result<(), Error> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+struct FeedLock(fs::File);
+
+impl Drop for FeedLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
+}
+
+fn feed_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn lock_feed(path: &Path) -> Result<FeedLock, Error> {
+    let dir = feed_dir(path);
+    fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .map(|name| format!(".{}.lock", name.to_string_lossy()))
+        .unwrap_or_else(|| ".verdicts.lock".into());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))?;
+    file.lock()?;
+    Ok(FeedLock(file))
+}
+
+fn write_feed_atomic(path: &Path, feed: &Feed) -> Result<(), Error> {
+    let dir = feed_dir(path);
+    fs::create_dir_all(dir)?;
     let mut bytes = serde_json::to_vec_pretty(feed)?;
     bytes.push(b'\n');
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut tmp, &bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn save_next_feed(path: &Path, mut feed: Feed) -> Result<u64, Error> {
+    feed.serial = feed
+        .serial
+        .checked_add(1)
+        .ok_or("verdict feed serial exhausted")?;
+    feed.issued_at = Utc::now();
+    write_feed_atomic(path, &feed)?;
+    Ok(feed.serial)
+}
+
+fn mutate_feed<F>(path: &Path, mutate: F) -> Result<Option<u64>, Error>
+where
+    F: FnOnce(&mut Feed) -> Result<bool, Error>,
+{
+    let _lock = lock_feed(path)?;
+    let mut feed = load_or_init_feed(path)?;
+    if !mutate(&mut feed)? {
+        return Ok(None);
+    }
+    save_next_feed(path, feed).map(Some)
+}
+
+fn record_latest_upstream(path: &Path, agent: &str, version: &Version) -> Result<(), Error> {
+    mutate_feed(path, |feed| {
+        let latest = &mut feed
+            .agents
+            .entry(agent.to_owned())
+            .or_default()
+            .latest_upstream;
+        if latest
+            .as_ref()
+            .is_none_or(|old| version.cmp_precedence(old).is_gt())
+        {
+            *latest = Some(version.clone());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })?;
     Ok(())
 }
 
@@ -422,22 +496,23 @@ fn record_verdict(
     protocol_revision: u32,
     artifacts: BTreeMap<String, ArtifactDigest>,
 ) -> Result<u64, Error> {
-    let mut feed = load_or_init_feed(feed_path)?;
-    let entry = feed.agents.entry(agent.to_owned()).or_default();
-    if entry.withdrawn.iter().any(|w| w.version == version) {
-        return Err(format!("refusing to verify withdrawn version {version} for {agent}").into());
-    }
-    entry.verified.retain(|v| v.version != version);
-    entry.verified.push(Verdict {
-        version,
-        protocol_revision,
-        artifacts,
-    });
-    entry.verified.sort_by(|a, b| a.version.cmp(&b.version));
-    feed.serial += 1;
-    feed.issued_at = Utc::now();
-    write_feed_atomic(feed_path, &feed)?;
-    Ok(feed.serial)
+    mutate_feed(feed_path, |feed| {
+        let entry = feed.agents.entry(agent.to_owned()).or_default();
+        if entry.withdrawn.iter().any(|w| w.version == version) {
+            return Err(
+                format!("refusing to verify withdrawn version {version} for {agent}").into(),
+            );
+        }
+        entry.verified.retain(|v| v.version != version);
+        entry.verified.push(Verdict {
+            version,
+            protocol_revision,
+            artifacts,
+        });
+        entry.verified.sort_by(|a, b| a.version.cmp(&b.version));
+        Ok(true)
+    })?
+    .ok_or_else(|| "verdict mutation unexpectedly skipped".into())
 }
 
 fn record_withdrawal(
@@ -449,15 +524,14 @@ fn record_withdrawal(
     if reason.trim().is_empty() {
         return Err("withdrawal reason must not be empty".into());
     }
-    let mut feed = load_or_init_feed(feed_path)?;
-    let entry = feed.agents.entry(agent.to_owned()).or_default();
-    entry.withdrawn.retain(|w| w.version != version);
-    entry.withdrawn.push(Withdrawal { version, reason });
-    entry.withdrawn.sort_by(|a, b| a.version.cmp(&b.version));
-    feed.serial += 1;
-    feed.issued_at = Utc::now();
-    write_feed_atomic(feed_path, &feed)?;
-    Ok(feed.serial)
+    mutate_feed(feed_path, |feed| {
+        let entry = feed.agents.entry(agent.to_owned()).or_default();
+        entry.withdrawn.retain(|w| w.version != version);
+        entry.withdrawn.push(Withdrawal { version, reason });
+        entry.withdrawn.sort_by(|a, b| a.version.cmp(&b.version));
+        Ok(true)
+    })?
+    .ok_or_else(|| "withdrawal mutation unexpectedly skipped".into())
 }
 
 struct VerdictCandidate {
@@ -579,7 +653,11 @@ async fn run_check_command(
         .ok_or("current host platform is unsupported for this agent")?;
     let version = match version_arg {
         Some(version) => version,
-        None => (target.spec.latest)().await?.version().clone(),
+        None => {
+            let version = (target.spec.latest_hint)().await?.version;
+            record_latest_upstream(feed_path, &target.id, &version)?;
+            version
+        }
     };
     let existing = load_or_init_feed(feed_path)?;
     if let Some(reason) = withdrawn_reason(&existing, &target.id, &version) {
@@ -668,6 +746,7 @@ fn artifacts_map(resolved: &BTreeMap<String, ResolvedRelease>) -> BTreeMap<Strin
                 platform.clone(),
                 ArtifactDigest {
                     sha256: release.sha256().to_owned(),
+                    size_bytes: release.size_bytes(),
                 },
             )
         })
@@ -818,15 +897,33 @@ mod tests {
                 "darwin-arm64".into(),
                 ArtifactDigest {
                     sha256: "a".repeat(64),
+                    size_bytes: 4096,
                 },
             ),
             (
                 "linux-x64".into(),
                 ArtifactDigest {
                     sha256: "b".repeat(64),
+                    size_bytes: 8192,
                 },
             ),
         ])
+    }
+
+    #[test]
+    fn latest_observation_is_monotonic_and_does_not_verify_a_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verdicts.json");
+        for patch in [1, 1, 0, 2] {
+            record_latest_upstream(&path, "codex", &Version::new(1, 0, patch)).unwrap();
+        }
+        let feed = load_or_init_feed(&path).unwrap();
+        assert_eq!(feed.serial, 2);
+        assert_eq!(
+            feed.agents["codex"].latest_upstream,
+            Some(Version::new(1, 0, 2))
+        );
+        assert!(feed.agents["codex"].verified.is_empty());
     }
 
     #[test]
@@ -1047,5 +1144,37 @@ mod tests {
                 .join(target.verification_script)
                 .is_file());
         }
+    }
+
+    #[test]
+    fn concurrent_observation_and_withdrawal_preserve_both_with_monotonic_serials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verdicts.json");
+        record_verdict(&path, "pi", Version::new(1, 0, 0), 1, sample_artifacts()).unwrap();
+
+        let lock = lock_feed(&path).unwrap();
+        let obs_path = path.clone();
+        let obs_thread = std::thread::spawn(move || {
+            record_latest_upstream(&obs_path, "codex", &Version::new(2, 0, 0)).unwrap();
+        });
+        let wd_path = path.clone();
+        let wd_thread = std::thread::spawn(move || {
+            record_withdrawal(&wd_path, "pi", Version::new(1, 0, 0), "regression".into()).unwrap()
+        });
+        drop(lock);
+
+        obs_thread.join().unwrap();
+        let wd_serial = wd_thread.join().unwrap();
+        assert!(wd_serial >= 2);
+        let feed = load_or_init_feed(&path).unwrap();
+        assert_eq!(feed.serial, 3);
+        assert_eq!(
+            feed.agents["codex"].latest_upstream,
+            Some(Version::new(2, 0, 0))
+        );
+        assert_eq!(
+            withdrawn_reason(&feed, "pi", &Version::new(1, 0, 0)),
+            Some("regression")
+        );
     }
 }

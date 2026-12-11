@@ -23,7 +23,8 @@ use axum::Router;
 use crate::auth::AuthenticatedDevice;
 use crate::gateway_protocol::{
     AuthenticatedGateway, ADMIN_PATH, ADMIN_PROTOCOL, CONTROL_PATH, CONTROL_PROTOCOL,
-    GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL, MANAGE_PATH, MANAGE_PROTOCOL,
+    DIAGNOSTIC_ADMIN_PROTOCOL, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL, MANAGE_PATH,
+    MANAGE_PROTOCOL,
 };
 use crate::relay::{self, ClaimRefusal, RelayClaim};
 use crate::remote_gateways::RemoteGateway;
@@ -89,8 +90,9 @@ pub static CONTROL: Hop = Hop {
     routes: crate::control::hop_routes,
 };
 
-/// The rest of B's Settings Gateway group: status, updates, network, and
-/// gateway pairing. Grant switches stay off it, so nothing on A sets a grant.
+/// The rest of B's Settings Gateway group: status, updates, network,
+/// diagnostics, and gateway pairing. Grant switches stay off it, so nothing on
+/// A sets a grant.
 pub static ADMIN: Hop = Hop {
     path: ADMIN_PATH,
     claim_prefix: "/~/admin/",
@@ -99,12 +101,12 @@ pub static ADMIN: Hop = Hop {
     grant_scope: "manage it as a device paired with it would",
     capability: "managing it from here",
     granted: |gateway| gateway.may_admin,
-    // Every allowed call sends a setting, a name or an id.
+    // Every allowed call sends a setting, a name, an id, or a report request.
     max_body_bytes: 64 * 1024,
-    // An update check polls the release feed before it answers.
-    timeout: Duration::from_secs(60),
+    // Covers 120s diagnostic report builds/uploads plus hop overhead.
+    timeout: Duration::from_secs(135),
     request_headers: &[],
-    response_headers: &[],
+    response_headers: &[header::CONTENT_DISPOSITION, header::CACHE_CONTROL],
     routes: admin_routes,
 };
 
@@ -135,6 +137,10 @@ fn admin_routes() -> Router<GatewayState> {
             "/auth",
             manage_routes().merge(crate::gateway_protocol::admin_hop_routes()),
         )
+        .nest(
+            "/diagnostic-bundles",
+            crate::diagnostic_report::admin_hop_routes(),
+        )
 }
 
 /// Who called through a hop, for a handler that records it.
@@ -145,6 +151,9 @@ pub struct HopCaller {
     pub device_id: String,
     pub device: String,
     pub gateway: String,
+    /// True when the forwarding gateway signed a diagnostic owner attestation
+    /// for this claim.
+    pub diagnostic_owner: bool,
 }
 
 /// B's router for `hop`, nested at its path behind `require_gateway`.
@@ -255,11 +264,13 @@ async fn require_grant(State(hop): State<&'static Hop>, mut req: Request, next: 
     ) {
         crate::log_legacy!("{line}");
     }
+    let diagnostic_owner = relay::stamped_diagnostic_owner(req.headers(), credential);
     req.extensions_mut().remove::<AuthenticatedDevice>();
     req.extensions_mut().insert(HopCaller {
         device_id: relay::namespaced_device_id(&gateway.pairing_id, &device.id),
         device: device.label,
         gateway: gateway.label.clone(),
+        diagnostic_owner,
     });
     next.run(req).await
 }
@@ -337,6 +348,19 @@ async fn forward(
             "only a paired device may act on a remote gateway".into(),
         );
     };
+    let is_diagnostics = hop.path == ADMIN_PATH
+        && (rest == "/diagnostic-bundles" || rest.starts_with("/diagnostic-bundles/"));
+    let allow_binary_download = hop.path == ADMIN_PATH
+        && req.method() == Method::POST
+        && rest == "/diagnostic-bundles/download";
+    if is_diagnostics && !crate::diagnostic_report::is_owner_device(&state, &device, req.headers())
+    {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "no-device",
+            "An owner device must confirm diagnostic reports".into(),
+        );
+    }
     let Some(remote) = state
         .remote_gateways()
         .list()
@@ -349,7 +373,12 @@ async fn forward(
             format!("no remote gateway called '{name}'"),
         );
     };
-    if let Err(response) = ensure_protocol(hop, &state, &remote).await {
+    let (min_protocol, capability) = if is_diagnostics {
+        (DIAGNOSTIC_ADMIN_PROTOCOL, "sending diagnostics from here")
+    } else {
+        (hop.min_protocol, hop.capability)
+    };
+    if let Err(response) = ensure_protocol(min_protocol, capability, &state, &remote).await {
         return response;
     }
     // Sign only once the body is in, so a slow upload cannot age the claim.
@@ -357,7 +386,7 @@ async fn forward(
     let Ok(body) = axum::body::to_bytes(body, hop.max_body_bytes).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let Some((_, claim_headers)) = relay::signed_claim_headers(
+    let Some((claim, mut claim_headers)) = relay::signed_claim_headers(
         &state,
         &remote.credential,
         hop.claim_prefix.to_string(),
@@ -369,6 +398,18 @@ async fn forward(
             "the hop claim is not a header value".into(),
         );
     };
+    if is_diagnostics {
+        let Ok(stamp) =
+            HeaderValue::from_str(&relay::sign_diagnostic_owner(&remote.credential, &claim))
+        else {
+            return refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the diagnostic owner stamp is not a header value".into(),
+            );
+        };
+        claim_headers.insert(relay::HEADER_RELAY_DIAGNOSTIC_OWNER, stamp);
+    }
     let b_root = format!("{GATEWAY_API_PREFIX}{}", hop.path);
     let path = match original.query() {
         Some(query) => format!("{b_root}{rest}?{query}"),
@@ -414,12 +455,11 @@ async fn forward(
         );
     }
     let headers = response.headers().clone();
-    let content_type = headers.get(header::CONTENT_TYPE);
-    if !content_type.is_none_or(is_inert) {
+    if !is_inert(&headers, allow_binary_download) {
         crate::log_legacy!(
             "[Gateway] refused a {} answer from remote gateway '{name}': {:?}",
             hop.name(),
-            content_type
+            headers.get(header::CONTENT_TYPE)
         );
         // A proxy's own page for a body cap. Keep the 413, so the client
         // halves its chunk (ADR 0810).
@@ -460,27 +500,54 @@ async fn forward(
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
-/// Can a browser on A take this answer without running anything of B's? JSON
-/// and plain text, both sent with `nosniff`.
-fn is_inert(content_type: &HeaderValue) -> bool {
+/// Can a browser on A take this answer without running anything of B's? JSON,
+/// plain text, or an untyped body without `Content-Disposition`; plus a typed
+/// binary attachment on diagnostic download, sent with `nosniff`.
+fn is_inert(headers: &HeaderMap, allow_binary_download: bool) -> bool {
+    let has_disposition = headers.contains_key(header::CONTENT_DISPOSITION);
+    if has_disposition && !allow_binary_download {
+        return false;
+    }
+    let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
+        return !has_disposition;
+    };
     let Ok(value) = content_type.to_str() else {
         return false;
     };
     let media = value.split(';').next().unwrap_or_default().trim();
-    media.eq_ignore_ascii_case("application/json") || media.eq_ignore_ascii_case("text/plain")
+    if !has_disposition
+        && (media.eq_ignore_ascii_case("application/json")
+            || media.eq_ignore_ascii_case("text/plain"))
+    {
+        return true;
+    }
+    if !allow_binary_download {
+        return false;
+    }
+    let attachment = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let lower = v.trim_start().to_ascii_lowercase();
+            lower == "attachment" || lower.starts_with("attachment;")
+        });
+    attachment
+        && (media.eq_ignore_ascii_case("application/octet-stream")
+            || media.eq_ignore_ascii_case("application/zstd"))
 }
 
-/// Refuse with [`REASON_TOO_OLD`] unless B serves `hop`.
+/// Refuse with [`REASON_TOO_OLD`] unless B serves `min_protocol`.
 ///
 /// A learns B's protocol at pairing and on each rotation, so a B updated
 /// since then still reads as old. A then asks B's health and keeps the newer
 /// number, so it asks only until B is new enough.
 async fn ensure_protocol(
-    hop: &Hop,
+    min_protocol: u32,
+    capability: &'static str,
     state: &GatewayState,
     remote: &RemoteGateway,
 ) -> Result<(), Response> {
-    if remote.gateway_protocol >= hop.min_protocol {
+    if remote.gateway_protocol >= min_protocol {
         return Ok(());
     }
     let name = &remote.name;
@@ -501,16 +568,13 @@ async fn ensure_protocol(
             );
         }
     }
-    if protocol >= hop.min_protocol {
+    if protocol >= min_protocol {
         return Ok(());
     }
     Err(refusal(
         StatusCode::CONFLICT,
         REASON_TOO_OLD,
-        format!(
-            "The remote gateway '{name}' is too old for {}. Update it first.",
-            hop.capability
-        ),
+        format!("The remote gateway '{name}' is too old for {capability}. Update it first.",),
     ))
 }
 

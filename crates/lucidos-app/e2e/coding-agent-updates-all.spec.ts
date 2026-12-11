@@ -12,18 +12,18 @@ const agents: CodingAgentUpdateStatus[] = [
   {
     agent: 'codex', state: 'installed', source: 'path', path: '/opt/codex',
     installed_version: '0.172.0', latest_version: '0.174.0', archive_size_bytes: 165_000_000,
-    source_host: 'api.github.com', update_pending: true, skipped: false, provider_missing: false, last_error: null, check_error: null,
+    source_host: 'github.com', update_pending: true, skipped: false, provider_missing: false, last_error: null, check_error: null,
   },
   {
     agent: 'pi', state: 'installed', source: 'managed', path: '/opt/pi',
     installed_version: '0.78.0', latest_version: '0.79.0', archive_size_bytes: 36_000_000,
-    source_host: 'api.github.com', update_pending: true, skipped: false, provider_missing: false,
+    source_host: 'github.com', update_pending: true, skipped: false, provider_missing: false,
     last_error: null, check_error: null,
   },
   {
     agent: 'copilot', state: 'installed', source: 'managed', path: '/opt/copilot',
     installed_version: '1.0.0', latest_version: '1.1.0', archive_size_bytes: 67_000_000,
-    source_host: 'api.github.com', update_pending: true, skipped: false, provider_missing: false,
+    source_host: 'github.com', update_pending: true, skipped: false, provider_missing: false,
     last_error: null, check_error: null,
   },
 ];

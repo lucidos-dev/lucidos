@@ -7,12 +7,13 @@ import { confirmAndStartSetupInterview } from '../shared/setupInterview';
 import { focusSearchInput } from '../search/searchEverywhereActions';
 import { ComposeIcon, HelpIcon, HomeIcon, SearchIcon } from '../shared/icons';
 import { CollapsingActions, renderHeaderAction, type HeaderActionSpec } from './headerActions';
+import { CodingAgentUpdatesButton } from './CodingAgentUpdatesButton';
 import { useHeaderActionCollapse, type HeaderCollapseTargets } from '../../hooks/useHeaderActionCollapse';
 
 const COLLAPSE_TARGETS: HeaderCollapseTargets = {
   container: '.pane-header-brand',
   centre: '.pane-header-brand-label',
-  anchor: '.recovery-indicator',
+  anchor: '.recovery-indicator, .coding-agent-updates-trigger',
 };
 
 export function threadHeaderActions(): HeaderActionSpec[] {
@@ -90,6 +91,7 @@ export function ThreadHeaderActions() {
             <span class="mini-spinner" aria-hidden="true" />
           </span>
         )}
+        <CodingAgentUpdatesButton />
       </CollapsingActions>
     </span>
   );

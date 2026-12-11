@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::managed_binary::{
     github_archive_platform, ArtifactFormat, Binary, BinaryLayout, GithubChecksumRelease,
-    InstallError, UpstreamSpec, GITHUB_API_HOST, GITHUB_ARCHIVE_PLATFORMS,
+    InstallError, UpstreamSpec, GITHUB_ARCHIVE_PLATFORMS, GITHUB_HOST,
 };
 use crate::llm::ProviderKind;
 use crate::runtime::intelligence_ladder::ModelRoutes;
@@ -25,12 +25,14 @@ pub static UPSTREAM: UpstreamSpec = UpstreamSpec {
         executable: BINARY_NAME,
     },
     root_path: lucidos_home::managed_copilot_dir_in,
-    source_host: GITHUB_API_HOST,
+    source_host: GITHUB_HOST,
     remove_subdirectory: Some(PROFILES_DIR),
     fixture_subpath: Some(".lucidos/e2e-copilot-install"),
     platform: github_archive_platform(),
     supported_platforms: GITHUB_ARCHIVE_PLATFORMS,
     latest: || Box::pin(RELEASES.host_release(None)),
+    latest_hint: || Box::pin(RELEASES.latest_hint()),
+    artifact_url: |version, platform| RELEASES.artifact_url(version, platform),
     release: |version| Box::pin(RELEASES.host_release(Some(version))),
     release_artifacts: |version| Box::pin(RELEASES.artifacts(version)),
 };

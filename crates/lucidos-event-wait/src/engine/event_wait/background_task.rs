@@ -306,11 +306,9 @@ impl Uncovered<'_> {
 }
 
 /// INVARIANT: True when `thread_id` has an active or queued child whose wake
-/// mode will re-open it (`wake` or `wake-when-all-done`). Reuses
-/// `still_working_sql` and `pending_handoff_sql` from
-/// `parent_callback::batch_still_working_sql`. Children parked on live event
-/// waits or pending handoffs still suppress competing waits (ADR 0854). Fails
-/// safe (`false`) on read error so no thread is stranded.
+/// mode will re-open it (`wake` or `wake-when-all-done`). A live event wait or
+/// unprompted handoff still suppresses competing waits (ADR 0854). A read
+/// error returns `false` so the parent can arm its wait.
 async fn has_active_waking_children(pool: &sqlx::PgPool, thread_id: Uuid) -> bool {
     let waking_modes = [WakeMode::Wake.as_str(), WakeMode::WakeWhenAllDone.as_str()];
     let sql = format!(
@@ -318,9 +316,7 @@ async fn has_active_waking_children(pool: &sqlx::PgPool, thread_id: Uuid) -> boo
              SELECT 1 FROM thread_summaries c \
               WHERE c.parent_thread_id = $1 \
                 AND c.wake_mode = ANY($2) \
-                AND CASE WHEN c.successor_thread_id IS NULL THEN ({} OR {}) \
-                    ELSE NOT EXISTS (SELECT 1 FROM thread_summaries n \
-                                      WHERE n.thread_id = c.successor_thread_id) END \
+                AND {} \
          ) OR EXISTS ( \
              SELECT 1 FROM thread_queue q \
               WHERE q.request->>'parent_thread_id' = $1::text \
@@ -329,8 +325,7 @@ async fn has_active_waking_children(pool: &sqlx::PgPool, thread_id: Uuid) -> boo
                      OR NOT EXISTS (SELECT 1 FROM thread_summaries c2 \
                                      WHERE c2.thread_id = q.thread_id)) \
          )",
-        crate::core::store::still_working_sql("c", "$3"),
-        crate::engine::handoff_sql::pending_handoff_sql("c.thread_id"),
+        lucidos_core::engine::pending_handoff::child_still_working_sql("c", "$3"),
     );
     sqlx::query_scalar::<_, bool>(&sql)
         .bind(thread_id)

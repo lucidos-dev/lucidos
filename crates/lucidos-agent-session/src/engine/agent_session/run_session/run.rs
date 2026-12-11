@@ -3129,7 +3129,7 @@ pub(crate) impl LucidosEngine {
                                                 is_shutdown,
                                                 is_resolution_session,
                                                 holds_live_wait,
-                                                handoff_pending: crate::engine::pending_handoff::handoff_pending(self.pool(), thread_id).await,
+                                                unprompted_handoff: crate::engine::pending_handoff::unprompted_handoff_pending(self.pool(), thread_id).await,
                                             },
                                             &last_terminal_kind,
                                         )
@@ -3226,8 +3226,6 @@ pub(crate) impl LucidosEngine {
 
                                         // INVARIANT: Read before this turn's idle is written: the
                                         // query counts approvals since the latest idle.
-                                        // Complete already rules out a Stop, a failure, a
-                                        // live event wait and a pending handoff.
                                         let approved_plan_unstarted = idle_write == Some(IdleChangeWrite::Complete)
                                             && emit_idle
                                             && !bg_bash_running

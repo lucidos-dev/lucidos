@@ -71,6 +71,18 @@ export function measuredCollapseInput(row: MeasuredHeaderRow): HeaderCollapseInp
   };
 }
 
+export function anchorsSpanWidth(widths: readonly number[], gapPx: number): number {
+  let count = 0;
+  let total = 0;
+  for (const w of widths) {
+    if (w > 0) {
+      total += w;
+      count += 1;
+    }
+  }
+  return count === 0 ? 0 : total + (count - 1) * gapPx;
+}
+
 export function mobileCollapseCount(actionCount: number): number {
   return actionCount === 1 ? 0 : actionCount;
 }
@@ -107,7 +119,10 @@ export function useHeaderActionCollapse(
     const measure = () => {
       const stick = host.querySelector<HTMLElement>('.icon-btn');
       const iconWidth = stick ? stick.getBoundingClientRect().width : 0;
-      const anchor = targets.anchor ? host.querySelector<HTMLElement>(targets.anchor) : null;
+      const gapPx = gapRem * getRemPx();
+      const anchorWidths = targets.anchor
+        ? Array.from(host.querySelectorAll<HTMLElement>(targets.anchor), el => el.getBoundingClientRect().width)
+        : [];
       const titleWidth = titleZone ? titleZone.getBoundingClientRect().width : 0;
       const { collapsed: next } = computeHeaderCollapse(measuredCollapseInput({
         clientWidth: container.clientWidth,
@@ -115,8 +130,8 @@ export function useHeaderActionCollapse(
         titleWidth,
         iconWidth,
         actionCount,
-        anchorWidth: anchor ? anchor.getBoundingClientRect().width : 0,
-        gapPx: gapRem * getRemPx(),
+        anchorWidth: anchorsSpanWidth(anchorWidths, gapPx),
+        gapPx,
       }));
       setCollapsed(next);
     };

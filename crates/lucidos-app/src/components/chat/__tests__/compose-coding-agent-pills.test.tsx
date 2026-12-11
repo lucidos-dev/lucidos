@@ -35,7 +35,7 @@ function managedStatus(agent: 'pi' | 'copilot'): CodingAgentUpdateStatus {
     installed_version: '1.0.0',
     latest_version: null,
     archive_size_bytes: null,
-    source_host: 'api.github.com',
+    source_host: 'github.com',
     update_pending: false,
     skipped: false,
     last_error: null,

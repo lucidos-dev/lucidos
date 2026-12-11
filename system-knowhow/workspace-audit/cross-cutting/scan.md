@@ -71,7 +71,7 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 
 - **Ceiling handoffs assumed to need Continue.** Check recipes against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos successor start`.
   Interrupted work continues after the agent's narrative turn; natural turn ends and engine briefs wait for input.
-  Flag unconditional Continue instructions as **stale**.
+  Flag unconditional Continue instructions as **stale**. Also flag recipes that count a next-input start as a child still working.
 
 - **Ordinary owner questions from integrated sub-threads.** Flag recipes that
   rely on an integrated sub-thread opening an ordinary owner card as **broken**.

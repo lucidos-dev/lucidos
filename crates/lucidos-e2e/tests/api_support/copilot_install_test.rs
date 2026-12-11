@@ -109,7 +109,7 @@ async fn copilot_settings_reports_disk_status_when_not_installed() {
     assert_eq!(status["state"], "not-installed", "{status}");
     assert_eq!(status["source"], "not-found");
     assert_eq!(status["provider_missing"], false);
-    assert_eq!(status["source_host"], "api.github.com");
+    assert_eq!(status["source_host"], "github.com");
 }
 
 #[tokio::test]

@@ -30,7 +30,6 @@ CODEGEN_INPUT_ROOTS=(
     crates/lucidos-agent-pi
     crates/lucidos-agent-sandbox
     crates/lucidos-agent-session
-    crates/lucidos-agent-verdicts
     crates/lucidos-api
     crates/lucidos-api-diagnostics
     crates/lucidos-api-proxy

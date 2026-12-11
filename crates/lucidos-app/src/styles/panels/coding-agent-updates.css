@@ -9,20 +9,6 @@
 }
 
 .coding-agent-updates-badge {
-    position: absolute;
-    inset-block-start: 0;
-    inset-inline-end: 0;
-    min-inline-size: 0.9rem;
-    block-size: 0.9rem;
-    display: grid;
-    place-items: center;
-    padding-inline: var(--space-xs);
-    border-radius: var(--radius-round);
-    color: var(--text-on-accent);
-    background: var(--accent);
-    font-size: var(--font-size-2xs);
-    font-weight: 600;
-    line-height: 1;
     pointer-events: none;
 }
 

@@ -291,7 +291,13 @@ pub(crate) impl LucidosEngine {
 
                 if !discard {
                     match proposal_files_for_branch(repo_root, &branch_name).await {
-                        Some(_) if crate::engine::pending_handoff::handoff_pending(self.pool(), thread_id).await => {
+                        Some(_)
+                            if crate::engine::pending_handoff::unprompted_handoff_pending(
+                                self.pool(),
+                                thread_id,
+                            )
+                            .await =>
+                        {
                             branch_has_work = true;
                             match crate::engine::change_ops::withhold_handed_off_work(
                                 self.pool(),

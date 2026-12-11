@@ -859,7 +859,8 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                     is_external_repo,
                     safety_net_fired,
                     TurnCancel::of(&last_terminal_kind),
-                    crate::engine::pending_handoff::handoff_pending(self.pool(), thread_id).await,
+                    crate::engine::pending_handoff::unprompted_handoff_pending(self.pool(), thread_id)
+                        .await,
                 ) {
                     SessionEndAction::CarriedBySuccessor => {
                         match crate::engine::change_ops::withhold_handed_off_work(

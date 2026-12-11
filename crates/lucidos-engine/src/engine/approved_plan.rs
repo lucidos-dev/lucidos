@@ -29,9 +29,9 @@ pub async fn approved_this_turn_and_idle(pool: &sqlx::PgPool, thread_id: Uuid) -
              AND NOT EXISTS (SELECT 1 FROM events a \
                WHERE a.thread_id = $1 AND a.event_type = 'UserQuestionAnswered' \
                  AND a.payload->>'tool_use_id' = q.payload->>'tool_use_id')) \
-         AND NOT {pending}",
+         AND NOT {unprompted}",
         scope = crate::engine::session_scope::in_current_session_sql("$1", "q.sequence"),
-        pending = crate::engine::handoff_sql::pending_handoff_sql("$1"),
+        unprompted = crate::engine::handoff_sql::unprompted_handoff_sql("$1"),
     ))
     .bind(thread_id)
     .fetch_one(pool)

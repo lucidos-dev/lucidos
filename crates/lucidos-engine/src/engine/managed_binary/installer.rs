@@ -100,6 +100,7 @@ async fn run_install<F, Fut>(
     display_name: &str,
     updating: bool,
     release: &ResolvedRelease,
+    before_publish: Option<BeforePublish>,
     mut emit: F,
 ) -> Result<InstalledBinary, InstallError>
 where
@@ -112,7 +113,8 @@ where
     let notify = |progress| {
         let _ = send.try_send(progress);
     };
-    let mut download = std::pin::pin!(layout.install_resolved(root, release, notify));
+    let mut download =
+        std::pin::pin!(layout.install_resolved_checked(root, release, notify, before_publish));
     let result = loop {
         tokio::select! {
             result = &mut download => break result,
@@ -158,12 +160,20 @@ fn remove_subdirectory(root: &Path, subdirectory: Option<&str>) -> Result<(), In
     Ok(())
 }
 
+pub(crate) type BeforePublish = Box<dyn FnOnce() -> Result<Option<RootLock>, InstallError> + Send>;
+
+pub(crate) struct InstallPolicy {
+    pub require_managed: bool,
+    pub rollback_from: Option<semver::Version>,
+    pub before_publish: Option<BeforePublish>,
+}
+
 impl UpstreamSpec {
     pub(crate) async fn install<F, Fut>(
         &self,
         root: &Path,
         release: &ResolvedRelease,
-        require_managed: bool,
+        policy: InstallPolicy,
         display_name: &str,
         emit: F,
     ) -> Result<(), InstallError>
@@ -177,16 +187,18 @@ impl UpstreamSpec {
         // manual install can repair a damaged managed copy.
         let current = match current {
             Ok(current) => current,
-            Err(error) if require_managed => return Err(error),
+            Err(error) if policy.require_managed => return Err(error),
             Err(_) => None,
         };
-        if require_managed && current.is_none() {
+        if policy.require_managed && current.is_none() {
             return Ok(());
         }
         if current.as_ref().is_some_and(|binary| {
             release.matches(binary)
-                || semver::Version::parse(&binary.version)
-                    .is_ok_and(|version| version.cmp_precedence(release.version()).is_gt())
+                || semver::Version::parse(&binary.version).is_ok_and(|version| {
+                    version.cmp_precedence(release.version()).is_gt()
+                        && policy.rollback_from.as_ref() != Some(&version)
+                })
         }) {
             return Ok(());
         }
@@ -196,6 +208,7 @@ impl UpstreamSpec {
             display_name,
             current.is_some(),
             release,
+            policy.before_publish,
             emit,
         )
         .await
@@ -248,10 +261,18 @@ mod tests {
             ResolvedRelease::new(semver::Version::new(1, 0, 0), &url, &"0".repeat(64), 1).unwrap();
         let mut events = Vec::new();
         let _lock = operation_lock(root.path()).unwrap();
-        let result = run_install(root.path(), layout, "Example", false, &release, |event| {
-            events.push(event);
-            std::future::ready(())
-        })
+        let result = run_install(
+            root.path(),
+            layout,
+            "Example",
+            false,
+            &release,
+            None,
+            |event| {
+                events.push(event);
+                std::future::ready(())
+            },
+        )
         .await;
         server.abort();
         assert!(matches!(result, Err(InstallError::Download(_))));

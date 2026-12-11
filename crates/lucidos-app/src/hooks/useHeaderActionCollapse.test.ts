@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  anchorsSpanWidth,
   computeHeaderCollapse,
   iconsRowWidth,
   measuredCollapseInput,
@@ -230,6 +231,29 @@ describe('measuredCollapseInput', () => {
     const docked = measuredCollapseInput({ ...row, trailingPadding: ICON + GAP });
     expect(docked.leadingWidth).toBe((570 - 320) / 2);
     expect(computeHeaderCollapse(docked).collapsed).toBe(2);
+  });
+
+  it('folds actions at 552px when divider clearance and the updates button share the trailing edge', () => {
+    const input = measuredCollapseInput({
+      clientWidth: 552,
+      trailingPadding: 8,
+      titleWidth: 320,
+      iconWidth: ICON,
+      actionCount: 2,
+      anchorWidth: ICON,
+      gapPx: GAP,
+    });
+    expect(computeHeaderCollapse(input).collapsed).toBe(2);
+  });
+});
+
+describe('anchorsSpanWidth', () => {
+  it('sums visible anchor widths and the gaps between them', () => {
+    expect(anchorsSpanWidth([], GAP)).toBe(0);
+    expect(anchorsSpanWidth([0, 0], GAP)).toBe(0);
+    expect(anchorsSpanWidth([ICON], GAP)).toBe(ICON);
+    expect(anchorsSpanWidth([ICON, ICON], GAP)).toBe(2 * ICON + GAP);
+    expect(anchorsSpanWidth([0, ICON, 0, ICON], GAP)).toBe(2 * ICON + GAP);
   });
 });
 

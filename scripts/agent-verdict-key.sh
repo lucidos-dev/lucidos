@@ -151,5 +151,5 @@ chmod 0644 "$PUB"
 
 echo "Secret key: $RESOLVED_OUT (mode 0600)"
 echo "Public key file: $PUB"
-echo "Bake this line into TRUSTED_KEYS in crates/lucidos-agent-verdicts/src/lib.rs:"
+echo "Bake this line into TRUSTED_KEYS in crates/lucidos-engine/src/engine/coding_agent_updates/verdicts.rs:"
 print_pubkey_line "$PUB"

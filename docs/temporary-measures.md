@@ -57,6 +57,18 @@ entry's removal condition should name them).
 
 ## 1. Temporary measures & workarounds
 
+### Upstream fallback before verdict key rollout
+
+- **Added:** 2026-12-10
+- **Lives in:** `VerdictSource::production` and the upstream check and install routes in
+  `crates/lucidos-engine/src/engine/coding_agent_updates.rs`.
+- **Impermanent because:** binaries must stay installable before Lucidos publishes
+  a signed feed and ships its public key. See [ADR 0885](adr/0885-unified-managed-coding-agent-updates.md).
+- **Removal condition:** the live feed verifies with the key in a shipped Lucidos
+  build and includes a compatible release for each agent and supported platform.
+  Make the signed path unconditional for production. Keep explicit e2e fixtures.
+- **Status:** active
+
 ### `LUCIDOS_ENFORCE_OWNER_APPROVAL` dual-support rollback toggle
 
 - **Added:** 2026-12-09

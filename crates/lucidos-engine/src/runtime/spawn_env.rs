@@ -1350,9 +1350,8 @@ mod tests {
     #[test]
     fn an_idle_sccache_dir_needs_both_a_closed_port_and_old_writes() {
         let tmp = tempfile::tempdir().unwrap();
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let daemon = SccacheDaemon {
-            port: listener.local_addr().unwrap().port(),
+            port: 0,
             dir_name: "cache",
         };
         let dir = tmp.path().join(daemon.dir_name);
@@ -1365,20 +1364,33 @@ mod tests {
         for path in [&dir, &dir.join("a"), &bucket, &entry] {
             age_cache_entry(path, old);
         }
-        prune_idle_sccache_daemon(tmp.path(), &daemon, now).unwrap();
+        let prune = |port_refused: bool| {
+            prune_idle_sccache_daemon_with_probe(tmp.path(), &daemon, now, || port_refused)
+                .unwrap();
+        };
+        prune(false);
         assert!(entry.exists(), "a listener keeps even an old cache");
 
-        drop(listener);
         age_cache_entry(&entry, now);
-        prune_idle_sccache_daemon(tmp.path(), &daemon, now).unwrap();
+        prune(true);
         assert!(entry.exists(), "a fresh object keeps its cache");
 
         age_cache_entry(&entry, old);
-        prune_idle_sccache_daemon(tmp.path(), &daemon, now).unwrap();
+        prune(true);
         assert!(
             !dir.exists(),
             "a stopped daemon with only old writes is pruned"
         );
+    }
+
+    #[test]
+    fn the_port_probe_does_not_call_a_listening_port_refused() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listening = SccacheDaemon {
+            port: listener.local_addr().unwrap().port(),
+            dir_name: "cache",
+        };
+        assert!(!daemon_port_refused(&listening));
     }
 
     #[test]

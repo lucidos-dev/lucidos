@@ -834,15 +834,17 @@ fn topology_policy(data_dirs: &[PathBuf], workspace: &Path) -> Policy {
     policy
 }
 
-/// INVARIANT: Managed executables are read-only to agents. Per-session pi and
-/// Copilot profiles stay hidden until [`Sandbox::opening_read_only`] opens one.
+/// INVARIANT: Agents cannot write managed executables or reset the verdict serial floor.
+/// Pi and Copilot profiles stay hidden until [`Sandbox::opening_read_only`] opens one.
 fn guard_managed_agents(policy: &mut Policy, lucidos_home: &Path) {
     policy
         .read_only
         .extend(lucidos_home::managed_agent_dirs_in(lucidos_home));
+    let real_home = lucidos_home.canonicalize();
     policy.read_only.extend([
         lucidos_home::coding_agent_updates_cache_path_in(lucidos_home),
         lucidos_home.join(lucidos_home::CODING_AGENT_UPDATES_LOCK),
+        lucidos_home::coding_agent_verdicts_dir_in(real_home.as_deref().unwrap_or(lucidos_home)),
     ]);
     policy.hidden.extend([
         lucidos_home::managed_pi_profiles_dir_in(lucidos_home),

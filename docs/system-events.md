@@ -72,6 +72,7 @@ event history until the background fill commits its completion marker.
   Its payload carries only the route and card kind. An addressed event wait can spend on it.
 - **A background wait can update its timing in place.** `EventWaitTimingUpdated` preserves the original subscription, watermark, and wait ID.
 - **An unchanged integrated report files on the parent.** The fan-in compares the latest child report with the current payload and confirms the reply came from this turn. A match can emit `ChildReportFiled` instead of `ChildThreadCompleted` (ADR 0742). It owes no parent turn. A held parent files every report this way and raises no card.
+- **A next-input handoff does not delay a child report.** An unprompted successor inherits the duty to report. A child waiting for its next input reports at idle and does not hold its batch open.
 - **An integrated hardening hold reports a failed handoff.** The parent's report includes retry instructions and carries no branch. It wakes the parent in every wake mode and files if the parent is held.
 - **An ordinary hardening hold prefixes the parent's report.** A non-integrated child resting on `hardening_missing` keeps its `success` status and normal wake-mode delivery, with a note that its work waits on `/harden`.
 - **`ChildThreadDetached` is the only parent-and-child event that writes the child's row.** It cuts the edge (ADR 0278). The other three land on the parent only.

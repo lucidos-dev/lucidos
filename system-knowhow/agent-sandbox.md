@@ -77,6 +77,7 @@ The shared policy is defined in `crates/lucidos-store/src/core/agent_sandbox.rs`
 | Each gateway's data dir | hidden; only the active, verified legacy workspace can reopen inside it |
 | `~/.lucidos/workspaces/` | outside private gateway data; normal workspace access rules apply |
 | `~/.lucidos/claude-code/`, `~/.lucidos/codex/`, `~/.lucidos/pi/`, `~/.lucidos/copilot/` | read-only: agents can read and execute the managed binaries |
+| `~/.lucidos/coding-agent-verdicts/` | read-only: agents can read cached signed verdicts, never overwrite or reset the serial floor |
 | `~/.lucidos/pi/profiles/`, `~/.lucidos/copilot/profiles/` | hidden, except a session's own profile, which it can read but not write |
 | A workspace's `.lucidos/` | read-only |
 | A workspace's `.lucidos/worktrees`, `pi-sessions`, `copilot-sessions`, `runtime`, `tmp`, `exhaust` and `staging` | writable |

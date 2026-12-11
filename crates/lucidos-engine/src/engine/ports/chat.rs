@@ -571,7 +571,7 @@ impl WakeDuty {
             "SELECT CASE WHEN successor_thread_id IS NULL AND NOT {} THEN parent_thread_id END, \
                     wake_mode \
              FROM thread_summaries WHERE thread_id = $1",
-            crate::engine::handoff_sql::pending_handoff_sql("$1")
+            crate::engine::handoff_sql::unprompted_handoff_sql("$1")
         ))
         .bind(thread_id)
         .fetch_optional(pool)

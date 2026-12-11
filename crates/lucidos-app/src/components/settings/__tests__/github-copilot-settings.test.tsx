@@ -85,12 +85,14 @@ describe('GitHubCopilotSettings', () => {
     await vi.waitFor(() => expect(buttonNamed('Sign in with GitHub')?.disabled).toBe(false));
     const disclosure = host.querySelector('.settings-disclosure-toggle');
     expect(disclosure?.getAttribute('aria-expanded')).toBe('false');
+    expect(disclosure?.querySelector('.disclosure-chevron')?.getAttribute('data-open')).toBe('false');
     expect(host.querySelector('input.settings-text-input')).toBeNull();
 
     await act(async () => {
       (disclosure as HTMLButtonElement).click();
     });
     expect(disclosure?.getAttribute('aria-expanded')).toBe('true');
+    expect(disclosure?.querySelector('.disclosure-chevron')?.getAttribute('data-open')).toBe('true');
     const input = host.querySelector('input.settings-text-input') as HTMLInputElement;
     expect(input).not.toBeNull();
 

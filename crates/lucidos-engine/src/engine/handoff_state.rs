@@ -598,12 +598,12 @@ impl super::LucidosEngine {
             "SELECT COALESCE(c.title, LEFT(c.first_message, 80), c.thread_id::text) \
                FROM thread_summaries c \
               WHERE c.parent_thread_id = $1 AND c.archive_state <> 'archived' \
-                AND (c.status = $2 OR {}) \
+                AND {} \
               ORDER BY c.created_at",
-            pending_handoff_sql("c.thread_id")
+            crate::engine::pending_handoff::child_still_working_sql("c", "$2")
         ))
         .bind(thread_id)
-        .bind(super::thread_lifecycle::ThreadStatus::Running.as_str())
+        .bind([super::thread_lifecycle::ThreadStatus::Running.as_str()])
         .fetch_all(self.pool())
         .await
         .unwrap_or_else(|e| {

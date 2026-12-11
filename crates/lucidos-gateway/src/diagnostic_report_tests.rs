@@ -6,8 +6,6 @@ use lucidos_gateway_stamp::{StampKey, HEADER_GATEWAY_STAMP};
 use std::sync::Arc;
 use tower::ServiceExt;
 
-static ENABLED_REPORT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[tokio::test]
 async fn browser_and_agent_exports_are_unavailable_during_the_rollout_hold() {
     let dir = tempfile::tempdir().unwrap();

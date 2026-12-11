@@ -212,6 +212,7 @@ export function handleCodingAgentInstallEvent(type: string, data: Record<string,
         state: 'installed',
         source: 'managed',
         update_pending: false,
+        rollback: false,
         last_error: null,
         ...(version ? { installed_version: version } : {}),
       });

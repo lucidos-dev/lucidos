@@ -84,7 +84,7 @@ impl BranchWorkScope<'_> {
             "SELECT COALESCE(is_coding_agent AND archive_state <> 'archived' \
                     AND status = 'idle' AND live_event_wait_count = 0 AND NOT {}, FALSE) \
              FROM thread_summaries WHERE thread_id = $1",
-            crate::engine::handoff_sql::pending_handoff_sql("$1")
+            crate::engine::handoff_sql::unprompted_handoff_sql("$1")
         ))
         .bind(thread_id)
         .fetch_optional(self.pool)

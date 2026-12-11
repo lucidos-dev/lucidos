@@ -1667,6 +1667,7 @@ mod authz_tests {
             device_id: "pairing-1:device-1".into(),
             device: "My iPhone".into(),
             gateway: "Gateway A".into(),
+            diagnostic_owner: false,
         };
         assert_eq!(
             requesting_device(None, Some(&caller)),

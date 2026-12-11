@@ -5,13 +5,34 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use reqwest::{header, Method, Response, StatusCode, Url};
 use semver::Version;
 
-use super::{release_client, Binary, BinaryLayout, InstallError, InstalledBinary, ResolvedRelease};
+use super::{
+    allowed_url, release_client, with_causes, Binary, BinaryLayout, InstallError, InstalledBinary,
+    ResolvedRelease, MAX_DOWNLOAD_BYTES,
+};
 use crate::runtime::agent_runtime::AgentBinaryStatus;
 
 pub type ReleaseArtifactsFuture =
     BoxFuture<'static, Result<BTreeMap<String, ResolvedRelease>, InstallError>>;
+
+pub const GITHUB_API_HOST: &str = "api.github.com";
+
+#[derive(Debug)]
+pub struct LatestReleaseHint {
+    pub version: Version,
+    pub size_bytes: u64,
+}
+
+impl From<ResolvedRelease> for LatestReleaseHint {
+    fn from(release: ResolvedRelease) -> Self {
+        Self {
+            version: release.version,
+            size_bytes: release.size_bytes,
+        }
+    }
+}
 
 pub struct UpstreamSpec {
     pub layout: BinaryLayout,
@@ -24,6 +45,8 @@ pub struct UpstreamSpec {
     pub platform: Option<&'static str>,
     pub supported_platforms: &'static [&'static str],
     pub latest: fn() -> BoxFuture<'static, Result<ResolvedRelease, InstallError>>,
+    pub latest_hint: fn() -> BoxFuture<'static, Result<LatestReleaseHint, InstallError>>,
+    pub artifact_url: fn(&Version, &str) -> String,
     pub release: fn(Version) -> BoxFuture<'static, Result<ResolvedRelease, InstallError>>,
     pub release_artifacts: fn(Version) -> ReleaseArtifactsFuture,
 }
@@ -51,12 +74,41 @@ impl UpstreamSpec {
             .map(|workspace| PathBuf::from(workspace).join(subpath))
     }
 
-    pub fn fixture_provider_available(&self, _root: &Path) -> Option<bool> {
+    pub(crate) fn uses_fixture_source(&self, _root: &Path) -> bool {
         #[cfg(feature = "e2e-test-hooks")]
-        if self.fixture_root().as_deref() == Some(_root) {
-            return Some(_root.join("fixture-provider-ready").is_file());
+        {
+            self.fixture_root().as_deref() == Some(_root)
         }
-        None
+        #[cfg(not(feature = "e2e-test-hooks"))]
+        {
+            false
+        }
+    }
+
+    pub fn fixture_provider_available(&self, root: &Path) -> Option<bool> {
+        self.uses_fixture_source(root)
+            .then(|| root.join("fixture-provider-ready").is_file())
+    }
+
+    pub(crate) async fn check_latest(
+        &self,
+        root: &Path,
+    ) -> Result<LatestReleaseHint, InstallError> {
+        if self.uses_fixture_source(root) {
+            return self.resolve_release(root, None).await.map(Into::into);
+        }
+        (self.latest_hint)().await
+    }
+
+    pub(crate) fn resolve_from_verdict(
+        &self,
+        version: Version,
+        sha256: &str,
+        size_bytes: u64,
+    ) -> Result<ResolvedRelease, InstallError> {
+        let platform = self.platform.ok_or(InstallError::UnavailablePlatform)?;
+        let url = (self.artifact_url)(&version, platform);
+        ResolvedRelease::new(version, &url, sha256, size_bytes)
     }
 
     pub(crate) async fn resolve_release(
@@ -65,7 +117,7 @@ impl UpstreamSpec {
         version: Option<&Version>,
     ) -> Result<ResolvedRelease, InstallError> {
         #[cfg(feature = "e2e-test-hooks")]
-        if self.fixture_root().as_deref() == Some(_root) {
+        if self.uses_fixture_source(_root) {
             #[derive(serde::Deserialize)]
             struct FixtureSource {
                 version: Version,
@@ -204,26 +256,116 @@ impl UpstreamSpec {
     }
 }
 
-/// Bound release documents in both time and memory before parsing them.
-pub async fn fetch_release_metadata(url: &str, max_bytes: u64) -> Result<Vec<u8>, InstallError> {
-    let mut response = release_client(true)?
-        .get(url)
+fn metadata_transport(error: reqwest::Error) -> InstallError {
+    InstallError::Metadata(with_causes(&error))
+}
+
+async fn metadata_request(
+    method: Method,
+    url: &str,
+    follow_redirects: bool,
+) -> Result<Response, InstallError> {
+    let url = Url::parse(url)
+        .ok()
+        .filter(allowed_url)
+        .ok_or_else(|| InstallError::Metadata("release lookups require HTTPS".into()))?;
+    let response = release_client(url.scheme() == "https", follow_redirects)
+        .map_err(metadata_transport)?
+        .request(method, url)
         .timeout(Duration::from_secs(20))
         .send()
-        .await?
-        .error_for_status()?;
+        .await
+        .map_err(metadata_transport)?;
+    let host = response.url().host_str().unwrap_or("the release server");
+    let headers = response.headers();
+    let rate_limited = response.status() == StatusCode::TOO_MANY_REQUESTS
+        || (response.status() == StatusCode::FORBIDDEN
+            && (host == GITHUB_API_HOST
+                || headers.contains_key(header::RETRY_AFTER)
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0")));
+    if rate_limited {
+        return Err(InstallError::RateLimited {
+            host: host.to_owned(),
+        });
+    }
+    Ok(response)
+}
+
+fn unexpected_status(response: &Response) -> InstallError {
+    InstallError::Metadata(format!(
+        "HTTP {} from {}",
+        response.status(),
+        response.url()
+    ))
+}
+
+pub async fn fetch_release_metadata(url: &str, max_bytes: u64) -> Result<Vec<u8>, InstallError> {
+    fetch_bounded_metadata(url, max_bytes, true).await
+}
+
+pub(crate) async fn fetch_bounded_metadata(
+    url: &str,
+    max_bytes: u64,
+    follow_redirects: bool,
+) -> Result<Vec<u8>, InstallError> {
+    let mut response = metadata_request(Method::GET, url, follow_redirects).await?;
+    if !response.status().is_success() {
+        return Err(unexpected_status(&response));
+    }
+    let too_large = || InstallError::Metadata(format!("{url} exceeds the {max_bytes} byte limit"));
     if response
         .content_length()
         .is_some_and(|size| size > max_bytes)
     {
-        return Err(InstallError::TooLarge { limit: max_bytes });
+        return Err(too_large());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(metadata_transport)? {
         if (body.len() + chunk.len()) as u64 > max_bytes {
-            return Err(InstallError::TooLarge { limit: max_bytes });
+            return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+pub(super) async fn resolve_redirect_location(url: &str) -> Result<Url, InstallError> {
+    let response = metadata_request(Method::HEAD, url, false).await?;
+    if response.status() != StatusCode::FOUND {
+        return Err(unexpected_status(&response));
+    }
+    let origin = response.url();
+    response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|location| origin.join(location).ok())
+        .filter(|location| {
+            location.origin() == origin.origin()
+                && location.username().is_empty()
+                && location.password().is_none()
+                && location.query().is_none()
+                && location.fragment().is_none()
+        })
+        .ok_or_else(|| InstallError::Metadata(format!("unexpected release redirect from {url}")))
+}
+
+pub async fn head_content_length(url: &str) -> Result<u64, InstallError> {
+    let response = metadata_request(Method::HEAD, url, true).await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err(InstallError::UnavailablePlatform);
+    }
+    if !response.status().is_success() {
+        return Err(unexpected_status(&response));
+    }
+    response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .filter(|size| (1..=MAX_DOWNLOAD_BYTES).contains(size))
+        .ok_or_else(|| {
+            InstallError::Metadata(format!("missing or invalid archive size from {url}"))
+        })
 }

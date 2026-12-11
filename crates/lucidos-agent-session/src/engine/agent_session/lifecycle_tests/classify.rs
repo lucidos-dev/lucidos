@@ -1033,7 +1033,7 @@ fn a_model_swap_reentry_waits_for_a_clean_idle_with_nothing_else_due() {
             },
         ),
         (
-            "a pending handoff or live event wait",
+            "an unprompted handoff or live event wait",
             ModelSwapIdle {
                 idle_complete: false,
                 ..ready

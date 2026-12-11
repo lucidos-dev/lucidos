@@ -4889,17 +4889,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lucidos-agent-verdicts"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "minisign-verify",
- "semver",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "lucidos-api"
 version = "0.1.0"
 dependencies = [
@@ -5398,6 +5387,7 @@ dependencies = [
  "lucidos-tailscale",
  "lucidos-update-channel",
  "mail-parser",
+ "minisign-verify",
  "native-tls",
  "openssl",
  "p256",
@@ -5457,7 +5447,6 @@ dependencies = [
  "lucidos-agent-loop",
  "lucidos-agent-pi",
  "lucidos-agent-session",
- "lucidos-agent-verdicts",
  "lucidos-api",
  "lucidos-api-diagnostics",
  "lucidos-api-proxy",

@@ -1244,6 +1244,16 @@ async fn managed_agents_are_readable_executable_and_not_agent_writable() {
 }
 
 #[test]
+fn an_agent_cannot_write_or_remove_the_verdict_serial_floor() {
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path();
+    let path = lucidos_home::coding_agent_verdicts_path_in(home);
+    let policy = home_only_policy(home.to_path_buf()).resolved();
+    assert!(policy.forbids_write_resolved(path.parent().unwrap()));
+    assert!(policy.forbids_write_resolved(&path));
+}
+
+#[test]
 fn frontend_preview_socket_dir_is_not_agent_writable_until_explicitly_opened() {
     let ws = PathBuf::from("/tmp/lucidos-test-ws");
     let preview_dir = ws.join(".lucidos/frontend-preview");
