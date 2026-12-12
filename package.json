@@ -1,0 +1,12 @@
+{
+  "name": "lucidos",
+  "private": true,
+  "workspaces": [
+    "crates/lucidos-app",
+    "packages/lucidos-sdk"
+  ],
+  "devDependencies": {
+    "picomatch": "^4.0.4",
+    "yaml": "^2.9.0"
+  }
+}

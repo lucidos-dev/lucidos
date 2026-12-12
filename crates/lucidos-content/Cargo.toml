@@ -1,0 +1,62 @@
+[package]
+name = "lucidos-content"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = ["lucidos-store/test-support"]
+e2e-test-hooks = ["lucidos-store/e2e-test-hooks"]
+
+[dependencies]
+lucidos-events = { path = "../lucidos-events" }
+lucidos-store = { path = "../lucidos-store" }
+lucidos-capabilities = { path = "../lucidos-capabilities" }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-engine-socket = { path = "../lucidos-engine-socket" }
+lucidos-gateway-constants = { path = "../lucidos-gateway-constants" }
+lucidos-home = { path = "../lucidos-home" }
+lucidos-local-token = { path = "../lucidos-local-token", features = ["client"] }
+lucidos-secret-store = { path = "../lucidos-secret-store" }
+lucidos-tailscale = { path = "../lucidos-tailscale" }
+async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
+async-trait = "0.1"
+axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cron = "0.15"
+fs2 = "0.4"
+futures = "0.3"
+git2 = { version = "0.20", features = ["vendored-openssl"] }
+glob = "0.3"
+hmac = "0.12"
+image = "0.25"
+kamadak-exif = "0.6"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "builder", "smtp-transport"] }
+libc = "0.2"
+mail-parser = "0.9"
+native-tls = "0.2"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha1 = "0.10"
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-native-tls = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.8"
+unicode-normalization = "0.1"
+urlencoding = "2.1.3"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+lucidos-store = { path = "../lucidos-store", features = ["test-support"] }
+lucidos-local-token = { path = "../lucidos-local-token", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }

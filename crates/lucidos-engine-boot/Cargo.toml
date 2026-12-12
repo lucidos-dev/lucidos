@@ -1,0 +1,47 @@
+[package]
+name = "lucidos-engine-boot"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = ["lucidos-engine/test-support"]
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
+fs2 = "0.4"
+futures = "0.3"
+libc = "0.2"
+lucidos-build-slot = { path = "../lucidos-build-slot" }
+lucidos-capabilities = { path = "../lucidos-capabilities" }
+lucidos-core = { path = "../lucidos-core" }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-engine = { path = "../lucidos-engine" }
+lucidos-events = { path = "../lucidos-events" }
+lucidos-gateway-constants = { path = "../lucidos-gateway-constants" }
+lucidos-gateway-stamp = { path = "../lucidos-gateway-stamp" }
+lucidos-home = { path = "../lucidos-home" }
+lucidos-installs = { path = "../lucidos-installs" }
+lucidos-local-token = { path = "../lucidos-local-token", features = ["client"] }
+lucidos-owner-lock = { path = "../lucidos-owner-lock" }
+lucidos-store = { path = "../lucidos-store" }
+lucidos-update-channel = { path = "../lucidos-update-channel" }
+lucidos-wire-codegen = { path = "../lucidos-wire-codegen" }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "migrate", "uuid", "chrono", "json"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+lucidos-engine = { path = "../lucidos-engine", features = ["test-support"] }
+lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }

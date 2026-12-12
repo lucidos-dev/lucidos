@@ -1,0 +1,25 @@
+[package]
+name = "lucidos-api-diagnostics"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+age = "0.12"
+axum = { version = "0.7", features = ["macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-engine = { path = "../lucidos-engine" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+futures = "0.3"
+lucidos-engine = { path = "../lucidos-engine", features = ["test-support"] }
+lucidos-gateway-stamp = { path = "../lucidos-gateway-stamp" }
+tower = { version = "0.5", features = ["util"] }
+zstd = "0.13"
