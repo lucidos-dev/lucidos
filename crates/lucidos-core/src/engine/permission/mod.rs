@@ -2,9 +2,11 @@ pub mod device_session;
 pub use device_session::GrantBreadthDeviceSession;
 pub mod legacy;
 pub mod menu;
+pub mod metered_billing;
 pub mod prepare;
 pub mod remote_start;
 pub mod tool_grants;
+pub mod trigger_start;
 
 pub use crate::engine::thread_events::permission::Action;
 
@@ -107,7 +109,10 @@ pub async fn resolve_answer(
         );
         return Ok(Resolution::Ignored);
     }
-    if request.lines.is_some() {
+    if request.lines.is_some()
+        || request.action == Action::StartTriggerCodingAgent
+        || request.action == Action::ContinueOnMeteredBilling
+    {
         return Ok(Resolution::Ignored);
     }
     // INVARIANT: Sending diagnostics requires a direct tap on an exact once grant.
@@ -190,9 +195,12 @@ pub async fn resolve_answer(
             .await?;
             Ok(Resolution::RawCredentialGranted)
         }
-        Some(PermissionChoice::Revoke | PermissionChoice::RetiredUnpause) | None => {
-            Ok(Resolution::Ignored)
-        }
+        Some(
+            PermissionChoice::Revoke
+            | PermissionChoice::RetiredUnpause
+            | PermissionChoice::GrantTriggerCodingAgent { .. },
+        )
+        | None => Ok(Resolution::Ignored),
     }
 }
 

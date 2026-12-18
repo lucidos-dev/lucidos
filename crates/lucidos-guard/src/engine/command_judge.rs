@@ -3,10 +3,13 @@ use std::time::Duration;
 use crate::engine::aux_purpose::{judge_unresolved, recommended, AuxCall};
 use crate::engine::command_guard::{JudgeInput, RiskLane, SideEffectCategory};
 use crate::engine::command_judge_questions;
+use crate::engine::thread_events::permission::JudgeFailureInfo;
 use crate::engine::{AuxCapture, ContextPurpose};
 use crate::llm::judgment::{
     for_site, system_one_for, ChatJudgmentProvider, JudgmentProvider, JudgmentSite,
 };
+use crate::llm::not_served;
+use crate::llm::provider_error::{ProviderError, ProviderErrorKind};
 use crate::llm::ModelNotServed;
 use crate::ports::guard::GuardHost;
 
@@ -16,6 +19,7 @@ pub struct JudgeVerdict {
     pub category: Option<SideEffectCategory>,
     pub summary: String,
     pub reason: String,
+    pub judge_failure: Option<JudgeFailureInfo>,
 }
 
 impl JudgeVerdict {
@@ -25,33 +29,58 @@ impl JudgeVerdict {
             category: Some(SideEffectCategory::Other),
             summary: "Could not classify this command; treating it as a possible irreversible side-effect.".to_string(),
             reason: "the judge gave no readable lane".to_string(),
+            judge_failure: None,
         }
     }
 
-    /// INVARIANT: The verdict when the judge never answered: ask, and say why on the card.
-    /// The reason starts with [`JUDGE_FAILED_REASON`].
-    /// Running the command on the static list instead would weaken the guard
-    /// the user turned on, with nothing to show for it.
+    /// INVARIANT: A judge failure must still gate the command. Provider text may echo secrets.
     pub(crate) fn judge_failed(err: &(dyn std::error::Error + Send + Sync + 'static)) -> Self {
-        let why = if err.is::<ModelNotServed>() {
-            "its model is no longer served; pick another under Settings, Models".to_string()
+        let unresolved = err.downcast_ref::<JudgeUnresolved>();
+        let permanent = unresolved.is_some() || is_permanent_judge_failure(err);
+        let reason = if let Some(JudgeUnresolved(reason)) = unresolved {
+            reason.clone()
+        } else if permanent {
+            "The selected model is no longer served by its provider.".into()
+        } else if err.is::<tokio::time::error::Elapsed>() {
+            "The command judge timed out.".into()
+        } else if let Some(error) = err.downcast_ref::<ProviderError>() {
+            match error.kind {
+                ProviderErrorKind::Unknown(_) => {
+                    "The provider returned an unrecognized error.".into()
+                }
+                _ => error.kind.meaning(&error.provider),
+            }
         } else {
-            let text = err.to_string();
-            let first = text.lines().next().unwrap_or_default();
-            first[..first.floor_char_boundary(FAILURE_SUMMARY_CHARS)].to_string()
+            "The command judge could not reach a verdict.".into()
         };
         Self {
             lane: RiskLane::IrreversibleDanger,
             category: Some(SideEffectCategory::Other),
-            summary: format!(
-                "The command judge could not run ({why}), so this command needs your approval."
-            ),
-            reason: format!("{JUDGE_FAILED_REASON}: {err}"),
+            summary: "The command guard could not classify this command.".into(),
+            reason: JUDGE_FAILED_REASON.into(),
+            judge_failure: Some(JudgeFailureInfo { reason, permanent }),
         }
     }
 }
 
-const FAILURE_SUMMARY_CHARS: usize = 120;
+/// No configured model can run the judge. The engine writes the message, so the card may show it.
+#[derive(Debug)]
+struct JudgeUnresolved(String);
+
+impl std::fmt::Display for JudgeUnresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JudgeUnresolved {}
+
+fn is_permanent_judge_failure(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    err.is::<ModelNotServed>()
+        || err
+            .downcast_ref::<ProviderError>()
+            .is_some_and(not_served::is_model_unavailable)
+}
 
 pub(crate) const JUDGE_FAILED_REASON: &str = "the judge failed";
 
@@ -160,7 +189,7 @@ pub(crate) async fn judge_command(
     .await;
     let provider = match (system_one, unresolved) {
         (Some(system_one), Some(_)) => system_one,
-        (None, Some(reason)) => return Err(reason.into()),
+        (None, Some(reason)) => return Err(Box::new(JudgeUnresolved(reason))),
         (system_one, None) => for_site(
             system_one,
             ChatJudgmentProvider::new(call.provider(), call.reasoning().map(str::to_string)),
@@ -168,15 +197,7 @@ pub(crate) async fn judge_command(
     };
     let deadline = call.deadline();
     let capture = AuxCapture::new(host.event_bus(), thread_id, ContextPurpose::CommandJudge);
-    judge_with(provider.as_ref(), input, deadline, &capture)
-        .await
-        .map_err(|e| {
-            if e.is::<tokio::time::error::Elapsed>() {
-                format!("command judge timed out after {:?}", deadline).into()
-            } else {
-                e
-            }
-        })
+    judge_with(provider.as_ref(), input, deadline, &capture).await
 }
 
 #[cfg(test)]
@@ -592,23 +613,37 @@ mod tests {
         let retired: Box<dyn std::error::Error + Send + Sync> = Box::new(ModelNotServed::new(
             "Vertex has no `claude-haiku-4-5` in region `eu`",
         ));
-        let down: Box<dyn std::error::Error + Send + Sync> =
-            format!("network down {}\nsecond line", "é".repeat(200)).into();
-        for err in [&retired, &down] {
-            let v = JudgeVerdict::judge_failed(err.as_ref());
-            assert_eq!(v.lane, RiskLane::IrreversibleDanger);
-            assert_eq!(v.category, Some(SideEffectCategory::Other));
-            assert!(v.summary.starts_with("The command judge could not run ("));
-        }
-        let retired = JudgeVerdict::judge_failed(retired.as_ref());
-        assert!(
-            retired.summary.contains("no longer served"),
-            "{}",
-            retired.summary
+        let deprecated = ProviderError::from_http(
+            "GitHub Copilot",
+            400,
+            r#"{"error":{"code":"model_deprecated","message":"request included private text"}}"#,
         );
-        let down = JudgeVerdict::judge_failed(down.as_ref());
-        assert!(down.summary.contains("network down"), "{}", down.summary);
-        assert!(!down.summary.contains("second line"), "{}", down.summary);
+        let timeout = ProviderError::from_http("GitHub Copilot", 504, "private text");
+        let busy = ProviderError::from_http("GitHub Copilot", 429, "private text");
+        let other: Box<dyn std::error::Error + Send + Sync> = "private text".into();
+        let unresolved: Box<dyn std::error::Error + Send + Sync> = Box::new(JudgeUnresolved(
+            "No configured provider serves a command judge model (gpt-6-luna).".into(),
+        ));
+        for (err, permanent, reason) in [
+            (
+                unresolved.as_ref(),
+                true,
+                "command judge model (gpt-6-luna)",
+            ),
+            (retired.as_ref(), true, "no longer served"),
+            (&deprecated, true, "no longer served"),
+            (&timeout, false, "timed out"),
+            (&busy, false, "rate limit"),
+            (other.as_ref(), false, "could not reach a verdict"),
+        ] {
+            let verdict = JudgeVerdict::judge_failed(err);
+            assert_eq!(verdict.lane, RiskLane::IrreversibleDanger);
+            assert_eq!(verdict.category, Some(SideEffectCategory::Other));
+            let info = verdict.judge_failure.unwrap();
+            assert_eq!(info.permanent, permanent);
+            assert!(info.reason.contains(reason), "{info:?}");
+            assert!(!info.reason.contains("private text"), "{info:?}");
+        }
     }
 
     #[tokio::test]

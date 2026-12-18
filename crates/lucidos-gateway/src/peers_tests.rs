@@ -1,6 +1,6 @@
 use super::*;
-use crate::registry::Workspace;
 use axum::{routing::get, Router};
+use lucidos_gateway_base::registry::Workspace;
 use lucidos_installs::{RunningProcess, ScanRoots};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ impl Fixture {
     fn register(&self, data: &Path, entries: &[Entry]) {
         std::fs::create_dir_all(data).unwrap();
         let registry = Registry {
-            version: crate::registry::REGISTRY_VERSION,
+            version: lucidos_gateway_base::registry::REGISTRY_VERSION,
             workspaces: entries
                 .iter()
                 .map(|(id, name)| Workspace {

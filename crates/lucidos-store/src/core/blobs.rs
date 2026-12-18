@@ -10,6 +10,10 @@ pub const ALLOWED_IMAGE_MIME_EXT: &[(&str, &str)] = &[
     ("image/webp", "webp"),
     ("image/gif", "gif"),
     ("image/heic", "heic"),
+    ("image/tiff", "tiff"),
+    ("image/bmp", "bmp"),
+    ("image/x-icon", "ico"),
+    ("image/avif", "avif"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,14 +63,8 @@ pub fn read_blob_as_base64(workspace: &Path, hash: &str) -> Option<(String, Stri
     ))
 }
 
-pub const UNSUPPORTED_IMAGE_FORMATS: &[(&str, &str)] = &[
-    ("TIFF", "a TIFF image"),
-    ("BMP", "a BMP image"),
-    ("AVIF", "an AVIF image"),
-    ("SVG", "an SVG vector image"),
-    ("PDF", "a PDF document"),
-    ("ICO", "an icon file"),
-];
+pub const UNSUPPORTED_IMAGE_FORMATS: &[(&str, &str)] =
+    &[("SVG", "an SVG vector image"), ("PDF", "a PDF document")];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsupportedImage {
@@ -96,6 +94,7 @@ impl std::fmt::Display for UnsupportedImage {
 #[derive(Debug)]
 pub enum BlobError {
     UnsupportedMime(UnsupportedImage),
+    UndecodableImage(String),
     BadEncoding(String),
     Io(std::io::Error),
 }
@@ -104,6 +103,7 @@ impl std::fmt::Display for BlobError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BlobError::UnsupportedMime(found) => write!(f, "{found}"),
+            BlobError::UndecodableImage(detail) => write!(f, "{detail}"),
             BlobError::BadEncoding(detail) => write!(f, "invalid base64 in image: {detail}"),
             BlobError::Io(e) => write!(f, "blob io error: {e}"),
         }
@@ -131,16 +131,46 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
         return Some("image/gif");
     }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        let brand = &bytes[8..12];
-        if matches!(
-            brand,
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
-        ) {
-            return Some("image/heic");
-        }
+    if bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a") {
+        return Some("image/tiff");
     }
-    None
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.starts_with(b"\x00\x00\x01\x00") {
+        return Some("image/x-icon");
+    }
+    sniff_ftyp(bytes)
+}
+
+const HEIC_BRANDS: &[&[u8; 4]] = &[b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"];
+const AVIF_BRANDS: &[&[u8; 4]] = &[b"avif", b"avis"];
+
+fn sniff_ftyp(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let size = u32::from_be_bytes(bytes[..4].try_into().ok()?) as usize;
+    let (major_offset, end) = match size {
+        0 => (8, bytes.len()),
+        1 => {
+            let size = u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?);
+            (16, usize::try_from(size).ok()?.min(bytes.len()))
+        }
+        _ => (8, size.min(bytes.len())),
+    };
+    let payload = bytes.get(major_offset..end)?;
+    let major = payload.get(..4)?;
+    let compatible = payload.get(8..).unwrap_or_default().chunks_exact(4);
+    let mut heic = false;
+    for brand in std::iter::once(major).chain(compatible) {
+        let brand: &[u8; 4] = brand.try_into().ok()?;
+        if AVIF_BRANDS.contains(&brand) {
+            return Some("image/avif");
+        }
+        heic |= HEIC_BRANDS.contains(&brand);
+    }
+    heic.then_some("image/heic")
 }
 
 const SVG_SNIFF_LIMIT: usize = 512;
@@ -149,21 +179,8 @@ const SVG_SNIFF_LIMIT: usize = 512;
 /// are. Diagnosis only: every id here stays a refusal. Mirrored by
 /// `describeUnsupportedImage` in `utils/imageBytes.ts`.
 pub fn describe_unsupported_image(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
-    {
-        return Some("TIFF");
-    }
-    if bytes.starts_with(b"BM") {
-        return Some("BMP");
-    }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis") {
-        return Some("AVIF");
-    }
     if bytes.starts_with(b"%PDF-") {
         return Some("PDF");
-    }
-    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
-        return Some("ICO");
     }
     if looks_like_svg(bytes) {
         return Some("SVG");
@@ -194,6 +211,12 @@ pub fn ext_for_mime(mime: &str) -> Option<&'static str> {
     ALLOWED_IMAGE_MIME_EXT
         .iter()
         .find_map(|(m, ext)| (*m == mime).then_some(*ext))
+}
+
+/// Legacy uploads sniffed `mif1`/`msf1` AVIF files as `image/heic` and stored
+/// them under `.heic`. Accept that stored pair when verifying blob integrity.
+pub fn stored_mime_matches(stored_mime: &str, sniffed_mime: &str) -> bool {
+    stored_mime == sniffed_mime || (stored_mime == "image/heic" && sniffed_mime == "image/avif")
 }
 
 /// INVARIANT: Write `bytes` to the content-addressed location under

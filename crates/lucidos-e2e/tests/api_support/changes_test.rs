@@ -42,6 +42,26 @@ async fn seed_change_for_test(
     );
 }
 
+async fn certify_branch(repo_root: &str, branch: &str) -> String {
+    let head =
+        String::from_utf8(git_in(std::path::Path::new(repo_root), &["rev-parse", branch]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+    let response = local_process_client()
+        .post(format!("{}/api/v1/internal/mark-hardened", base_url()))
+        .json(&json!({ "repo_root": repo_root, "branch_name": branch, "head_sha": head }))
+        .send()
+        .await
+        .expect("mark-hardened POST failed");
+    assert!(
+        response.status().is_success(),
+        "mark-hardened returned {}",
+        response.status()
+    );
+    head
+}
+
 #[tokio::test]
 async fn apply_unhardened_change_emits_missing_hardening_detected() {
     let client = user_client().await;
@@ -626,6 +646,8 @@ async fn sequential_apply_two_changes_succeeds() {
     .await;
 
     let _tree = crate::support::workspace_tree_lock().write().await;
+    certify_branch(repo_root, &branch1).await;
+    certify_branch(repo_root, &branch2).await;
 
     let url1 = format!("{}/api/v1/changes/{}/apply", base_url(), change1_id);
     let resp1 = as_stamped_device(client.post(&url1), E2E_DEVICE_ID)
@@ -866,18 +888,7 @@ async fn a_parents_commits_after_an_apply_come_back_as_a_new_change() {
         true,
     )
     .await;
-    let head = String::from_utf8(git_in(wt_dir, &["rev-parse", "HEAD"]).stdout).unwrap();
-    let mark = local_process_client()
-        .post(format!("{}/api/v1/internal/mark-hardened", base_url()))
-        .json(&json!({ "repo_root": repo_root, "branch_name": branch, "head_sha": head.trim() }))
-        .send()
-        .await
-        .expect("mark-hardened POST failed");
-    assert!(
-        mark.status().is_success(),
-        "mark-hardened returned {}",
-        mark.status()
-    );
+    let head = certify_branch(repo_root, &branch).await;
     assert_eq!(
         marker_state(&client, "planned-state", repo_root, &branch).await,
         "SATISFIED"
@@ -895,7 +906,7 @@ async fn a_parents_commits_after_an_apply_come_back_as_a_new_change() {
         .json()
         .await
         .expect("hardened-state non-JSON");
-    assert_eq!(hardened["head_sha"].as_str(), Some(head.trim()));
+    assert_eq!(hardened["head_sha"].as_str(), Some(head.as_str()));
 
     apply_ok(&client, first).await;
 
@@ -928,6 +939,7 @@ async fn a_parents_commits_after_an_apply_come_back_as_a_new_change() {
     )
     .await;
 
+    certify_branch(repo_root, &branch).await;
     let body2 = apply_ok(&client, second).await;
     assert_eq!(body2["files_changed"], 1, "second apply: {body2:?}");
     let range = format!(
@@ -1322,6 +1334,7 @@ async fn a_set_aside_change_waits_out_of_the_way_until_brought_back() {
         .contains(&change_id.to_string()));
 
     let _tree = crate::support::workspace_tree_lock().write().await;
+    certify_branch(ws.to_str().unwrap(), &branch).await;
     let applied = apply_ok(&client, change_id).await;
     assert_eq!(applied["status"], "applied", "{applied}");
     assert!(ws.join(&file).exists(), "the set-aside work merged intact");
@@ -1628,4 +1641,620 @@ async fn planning_start_requires_process_authority_and_a_calling_thread() {
         .unwrap();
     assert_eq!(threadless.status(), 400);
     assert!(threadless.text().await.unwrap().contains("calling thread"));
+}
+
+fn init_temp_git_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("temp git repo");
+    let root = std::fs::canonicalize(dir.path()).expect("canonicalize temp repo");
+    let out = git_in(&root, &["init", "-b", "main"]);
+    assert!(out.status.success(), "git init failed");
+    git_in(&root, &["config", "user.name", "E2E"]);
+    git_in(&root, &["config", "user.email", "e2e@example.com"]);
+    std::fs::write(root.join("README.md"), "base\n").unwrap();
+    git_in(&root, &["add", "README.md"]);
+    let commit = git_in(&root, &["commit", "-m", "init"]);
+    assert!(commit.status.success(), "git init commit failed");
+    (dir, root)
+}
+
+fn make_branch_commit(repo: &std::path::Path, branch: &str, file: &str, body: &str) -> String {
+    let co = git_in(repo, &["checkout", "-b", branch, "main"]);
+    assert!(co.status.success(), "checkout -b {branch} failed");
+    std::fs::write(repo.join(file), body).unwrap();
+    git_in(repo, &["add", file]);
+    let ci = git_in(repo, &["commit", "-m", &format!("add {file}")]);
+    assert!(ci.status.success(), "commit on {branch} failed");
+    let sha = String::from_utf8(git_in(repo, &["rev-parse", branch]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let back = git_in(repo, &["checkout", "main"]);
+    assert!(back.status.success(), "checkout main failed");
+    sha
+}
+
+async fn mark_planned_simple(repo_root: &str, branch: &str, head_sha: &str) {
+    let resp = local_process_client()
+        .post(format!("{}/api/v1/internal/mark-planned", base_url()))
+        .json(&json!({
+            "repo_root": repo_root,
+            "branch_name": branch,
+            "head_sha": head_sha,
+            "state": "acknowledged_simple",
+            "reason": "e2e apply test",
+        }))
+        .send()
+        .await
+        .expect("mark-planned POST failed");
+    assert!(
+        resp.status().is_success(),
+        "mark-planned returned {}: {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+}
+
+#[tokio::test]
+async fn client_disconnect_mid_apply_completes_and_records_outcome() {
+    let client = user_client().await;
+    let pool = sqlx::PgPool::connect(&db_url())
+        .await
+        .expect("Failed to connect to E2E workspace database");
+
+    let (_repo_tmp, repo_root) = init_temp_git_repo();
+    let repo_str = repo_root.to_str().unwrap();
+    let suffix = Uuid::new_v4().as_simple().to_string()[..8].to_string();
+    let branch = format!("e2e-test/disconnect-apply-{suffix}");
+    let file = format!("disconnect-{suffix}.txt");
+    let head_sha = make_branch_commit(&repo_root, &branch, &file, "branch content\n");
+
+    std::fs::write(repo_root.join("main-advance.txt"), "main moved\n").unwrap();
+    git_in(&repo_root, &["add", "main-advance.txt"]);
+    let ci = git_in(&repo_root, &["commit", "-m", "advance main"]);
+    assert!(ci.status.success(), "advance main failed");
+
+    let thread_id = Uuid::new_v4();
+    let change_id = Uuid::new_v4();
+    seed_cc_thread_summary(&pool, thread_id, "idle").await;
+    seed_change_for_test(
+        &client,
+        change_id,
+        thread_id,
+        &branch,
+        repo_str,
+        "E2E client disconnect apply",
+        &[&file],
+        false,
+        true,
+    )
+    .await;
+    mark_planned_simple(repo_str, &branch, &head_sha).await;
+    certify_branch(repo_str, &branch).await;
+
+    let apply_url = format!("{}/api/v1/changes/{}/apply", base_url(), change_id);
+    let client_for_req = client.clone();
+    let req_task = tokio::spawn(async move {
+        let _ = client_for_req.post(&apply_url).send().await;
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let seen: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events \
+             WHERE thread_id = $1 AND event_type = 'ChangeApplyRequested' \
+               AND payload->>'change_id' = $2",
+        )
+        .bind(thread_id)
+        .bind(change_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if seen > 0 {
+            req_task.abort();
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ChangeApplyRequested never appeared"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+
+    let answer_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let answer: serde_json::Value = loop {
+        let row: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM events \
+             WHERE thread_id = $1 AND event_type = 'ChangeApplyAnswered' \
+               AND payload->>'change_id' = $2 \
+             ORDER BY sequence DESC LIMIT 1",
+        )
+        .bind(thread_id)
+        .bind(change_id.to_string())
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        if let Some(payload) = row {
+            break payload;
+        }
+        assert!(
+            tokio::time::Instant::now() < answer_deadline,
+            "ChangeApplyAnswered never appeared after client disconnect"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+
+    assert_eq!(answer["status"], "applied", "answer payload: {answer:?}");
+    let status: String = sqlx::query_scalar("SELECT status FROM changes WHERE id = $1")
+        .bind(change_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "applied");
+    assert!(
+        repo_root.join(&file).exists(),
+        "branch commit must have landed on main despite client disconnect"
+    );
+
+    let _ = sqlx::query("DELETE FROM events WHERE aggregate_id = $1::text")
+        .bind(thread_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM changes WHERE id = $1")
+        .bind(change_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM thread_summaries WHERE thread_id = $1")
+        .bind(thread_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM planned_branches WHERE branch_name = $1")
+        .bind(&branch)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM hardened_branches WHERE branch_name = $1")
+        .bind(&branch)
+        .execute(&pool)
+        .await;
+    pool.close().await;
+}
+
+struct DisposableEngine {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl DisposableEngine {
+    async fn start(
+        engine_bin: &std::path::Path,
+        workspace: &std::path::Path,
+        database_url: &str,
+        port: u16,
+    ) -> Self {
+        let log_path = workspace.join(".lucidos/engine-e2e.log");
+        std::fs::create_dir_all(workspace.join(".lucidos")).unwrap();
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let err_log = log.try_clone().unwrap();
+        let mut cmd = std::process::Command::new(engine_bin);
+        cmd.env("LUCIDOS_WORKSPACE", workspace)
+            .env("DATABASE_URL", database_url)
+            .env("LUCIDOS_API_PORT", port.to_string())
+            .env("LUCIDOS_BIND_ADDR", "127.0.0.1")
+            .env("LUCIDOS_ALLOW_WORKTREE_STACK", "1")
+            .env_remove("LUCIDOS_TLS_CERT")
+            .env_remove("LUCIDOS_TLS_KEY")
+            .env_remove("LUCIDOS_GATEWAY_PORT")
+            .env_remove("LUCIDOS_WORKSPACE_ID")
+            .env_remove("LUCIDOS_STAMP_KEY_ON_STDIN")
+            .stdout(std::process::Stdio::from(log))
+            .stderr(std::process::Stdio::from(err_log));
+        let child = cmd.spawn().expect("failed to spawn disposable engine");
+        let mut engine = Self { child, port };
+        engine.wait_healthy(&log_path).await;
+        engine
+    }
+
+    async fn wait_healthy(&mut self, log_path: &std::path::Path) {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{}/api/v1/health", self.port);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                let tail = std::fs::read_to_string(log_path).unwrap_or_default();
+                panic!("disposable engine exited early ({status}):\n{tail}");
+            }
+            if let Ok(resp) = client.get(&url).send().await {
+                if resp.status().is_success() {
+                    return;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let tail = std::fs::read_to_string(log_path).unwrap_or_default();
+                panic!("disposable engine never became healthy:\n{tail}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for DisposableEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn database_url_with_name(base_db_url: &str, db_name: &str) -> (String, String) {
+    let (prefix, _) = base_db_url
+        .rsplit_once('/')
+        .expect("DATABASE_URL must contain /dbname");
+    (format!("{prefix}/postgres"), format!("{prefix}/{db_name}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_disposable_pending_change(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    change_id: Uuid,
+    branch: &str,
+    repo_root: &str,
+    file: &str,
+    head_sha: &str,
+    attempt: u32,
+    request_sha: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO thread_summaries (thread_id, title, source, status, state, archive_state) \
+         VALUES ($1, 'E2E recover', 'coding_agent', 'idle', 'active', 'active') \
+         ON CONFLICT (thread_id) DO NOTHING",
+    )
+    .bind(thread_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, aggregate, aggregate_id, thread_id, event_type, payload) \
+         VALUES ($1, 'thread', $2, $3, 'ChangeProposed', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(thread_id.to_string())
+    .bind(thread_id)
+    .bind(json!({
+        "type": "ChangeProposed",
+        "change_id": change_id.to_string(),
+        "description": "E2E recovery change",
+        "files": [file],
+        "requires_restart": false,
+        "commit_sha": head_sha,
+        "branch_name": branch,
+        "repo_root": repo_root,
+        "hardened": true,
+        "incomplete": false,
+        "set_aside": false,
+        "path": "",
+        "diff": "",
+    }))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO changes \
+         (id, request_id, thread_id, branch_name, repo_root, description, file_count, files, requires_restart, status, hardened) \
+         VALUES ($1, $2, $3, $4, $5, 'E2E recovery change', 1, $6, false, 'pending', true)",
+    )
+    .bind(change_id)
+    .bind(Uuid::new_v4())
+    .bind(thread_id)
+    .bind(branch)
+    .bind(repo_root)
+    .bind(&[file][..])
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO planned_branches (repo_root, branch_name, head_sha, state, kind, reason) \
+         VALUES ($1, $2, $3, 'acknowledged_simple', 'implementation', 'e2e recovery')",
+    )
+    .bind(repo_root)
+    .bind(branch)
+    .bind(head_sha)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hardened_branches (repo_root, branch_name, head_sha, tier) \
+         VALUES ($1, $2, $3, 'full')",
+    )
+    .bind(repo_root)
+    .bind(branch)
+    .bind(head_sha)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let mut req_payload = json!({
+        "type": "ChangeApplyRequested",
+        "change_id": change_id.to_string(),
+        "branch_name": branch,
+        "repo_root": repo_root,
+        "attempt": attempt,
+        "actor": { "kind": "device", "device_id": E2E_DEVICE_ID },
+    });
+    if let Some(sha) = request_sha {
+        req_payload["commit_sha"] = json!(sha);
+    }
+    sqlx::query(
+        "INSERT INTO events (id, aggregate, aggregate_id, thread_id, event_type, payload) \
+         VALUES ($1, 'thread', $2, $3, 'ChangeApplyRequested', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(thread_id.to_string())
+    .bind(thread_id)
+    .bind(&req_payload)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn restart_recovers_open_apply_request_and_surfaces_failed_copies() {
+    use lucidos_engine::engine::restore_boot_settlement::{
+        APPLY_INTERRUPTED_BRANCH_CHANGED, APPLY_INTERRUPTED_SNAPSHOT_RESTORED,
+        APPLY_INTERRUPTED_THREAD_WORKING, APPLY_INTERRUPTED_TWICE,
+    };
+
+    let engine_bin = std::path::PathBuf::from(
+        std::env::var_os("E2E_SNAPSHOT_ENGINE_BIN")
+            .expect("E2E_SNAPSHOT_ENGINE_BIN must be set by e2e-api.sh"),
+    );
+    let ws_tmp = tempfile::tempdir().expect("temp workspace");
+    let (_repo_tmp, repo_root) = init_temp_git_repo();
+    let repo_str = repo_root.to_str().unwrap();
+
+    let suffix = Uuid::new_v4().as_simple().to_string()[..8].to_string();
+    let db_name = format!("lucidos_e2e_recover_{suffix}");
+    let (admin_url, test_db_url) = database_url_with_name(&db_url(), &db_name);
+    let admin_pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {db_name}"))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    // Boot 1: initialize schema on the disposable database, then stop cleanly.
+    let mut engine = DisposableEngine::start(&engine_bin, ws_tmp.path(), &test_db_url, port).await;
+    engine.stop();
+
+    let pool = sqlx::PgPool::connect(&test_db_url).await.unwrap();
+
+    let b_ok = format!("e2e-recover/ok-{suffix}");
+    let f_ok = format!("ok-{suffix}.txt");
+    let sha_ok = make_branch_commit(&repo_root, &b_ok, &f_ok, "recovered\n");
+    let t_ok = Uuid::new_v4();
+    let c_ok = Uuid::new_v4();
+    insert_disposable_pending_change(
+        &pool,
+        t_ok,
+        c_ok,
+        &b_ok,
+        repo_str,
+        &f_ok,
+        &sha_ok,
+        1,
+        Some(&sha_ok),
+    )
+    .await;
+
+    let b_moved = format!("e2e-recover/moved-{suffix}");
+    let f_moved = format!("moved-{suffix}.txt");
+    let sha_moved_old = make_branch_commit(&repo_root, &b_moved, &f_moved, "v1\n");
+    let _ = git_in(&repo_root, &["checkout", &b_moved]);
+    std::fs::write(repo_root.join(&f_moved), "v2\n").unwrap();
+    git_in(&repo_root, &["add", &f_moved]);
+    let ci = git_in(&repo_root, &["commit", "-m", "move branch"]);
+    assert!(ci.status.success());
+    let _ = git_in(&repo_root, &["checkout", "main"]);
+    let t_moved = Uuid::new_v4();
+    let c_moved = Uuid::new_v4();
+    insert_disposable_pending_change(
+        &pool,
+        t_moved,
+        c_moved,
+        &b_moved,
+        repo_str,
+        &f_moved,
+        &sha_moved_old,
+        1,
+        Some(&sha_moved_old),
+    )
+    .await;
+
+    let b_twice = format!("e2e-recover/twice-{suffix}");
+    let f_twice = format!("twice-{suffix}.txt");
+    let sha_twice = make_branch_commit(&repo_root, &b_twice, &f_twice, "twice\n");
+    let t_twice = Uuid::new_v4();
+    let c_twice = Uuid::new_v4();
+    insert_disposable_pending_change(
+        &pool,
+        t_twice,
+        c_twice,
+        &b_twice,
+        repo_str,
+        &f_twice,
+        &sha_twice,
+        2,
+        Some(&sha_twice),
+    )
+    .await;
+
+    let b_work = format!("e2e-recover/working-{suffix}");
+    let f_work = format!("working-{suffix}.txt");
+    let sha_work = make_branch_commit(&repo_root, &b_work, &f_work, "working\n");
+    let t_work = Uuid::new_v4();
+    let c_work = Uuid::new_v4();
+    insert_disposable_pending_change(
+        &pool,
+        t_work,
+        c_work,
+        &b_work,
+        repo_str,
+        &f_work,
+        &sha_work,
+        1,
+        Some(&sha_work),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO events (id, aggregate, aggregate_id, thread_id, event_type, payload) \
+         VALUES ($1, 'thread', $2, $3, 'ResponseAborted', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(t_work.to_string())
+    .bind(t_work)
+    .bind(json!({
+        "type": "ResponseAborted",
+        "cause": "engine_shutdown",
+        "text": "interrupted",
+        "images": [],
+        "actor": { "kind": "device", "device_id": E2E_DEVICE_ID },
+    }))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Boot 2: restart the disposable engine and verify recovery outcomes.
+    let mut engine = DisposableEngine::start(&engine_bin, ws_tmp.path(), &test_db_url, port).await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let ok_status: String = sqlx::query_scalar("SELECT status FROM changes WHERE id = $1")
+            .bind(c_ok)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let failed_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE event_type = 'ChangeApplyFailed' \
+             AND payload->>'change_id' = ANY($1)",
+        )
+        .bind(&[c_moved.to_string(), c_twice.to_string(), c_work.to_string()][..])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if ok_status == "applied" && failed_count == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "recovery did not settle in time (ok={ok_status}, failed={failed_count})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert!(repo_root.join(&f_ok).exists());
+    let ok_attempts: Vec<i64> = sqlx::query_scalar(
+        "SELECT (payload->>'attempt')::bigint FROM events \
+         WHERE thread_id = $1 AND event_type = 'ChangeApplyRequested' ORDER BY sequence",
+    )
+    .bind(t_ok)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ok_attempts, vec![1, 2]);
+
+    for (cid, expected_copy) in [
+        (c_moved, APPLY_INTERRUPTED_BRANCH_CHANGED),
+        (c_twice, APPLY_INTERRUPTED_TWICE),
+        (c_work, APPLY_INTERRUPTED_THREAD_WORKING),
+    ] {
+        let err: String = sqlx::query_scalar(
+            "SELECT payload->>'error' FROM events \
+             WHERE event_type = 'ChangeApplyFailed' AND payload->>'change_id' = $1",
+        )
+        .bind(cid.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(err, expected_copy);
+        let st: String = sqlx::query_scalar("SELECT status FROM changes WHERE id = $1")
+            .bind(cid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(st, "pending");
+    }
+
+    engine.stop();
+
+    // Boot 3: restored snapshot settles an archived open request without queuing.
+    let b_snap = format!("e2e-recover/snap-{suffix}");
+    let f_snap = format!("snap-{suffix}.txt");
+    let sha_snap = make_branch_commit(&repo_root, &b_snap, &f_snap, "snap\n");
+    let t_snap = Uuid::new_v4();
+    let c_snap = Uuid::new_v4();
+    insert_disposable_pending_change(
+        &pool,
+        t_snap,
+        c_snap,
+        &b_snap,
+        repo_str,
+        &f_snap,
+        &sha_snap,
+        1,
+        Some(&sha_snap),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO snapshot_restore_boundary (restore_id, snapshot, restored_at, event_sequence) \
+         SELECT $1, 'e2e-snap', now(), MAX(sequence) FROM events",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut engine = DisposableEngine::start(&engine_bin, ws_tmp.path(), &test_db_url, port).await;
+    let snap_err: String = sqlx::query_scalar(
+        "SELECT payload->>'error' FROM events \
+         WHERE event_type = 'ChangeApplyFailed' AND payload->>'change_id' = $1",
+    )
+    .bind(c_snap.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(snap_err, APPLY_INTERRUPTED_SNAPSHOT_RESTORED);
+    let snap_queued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE event_type IN ('ChangeQueued', 'ChangeApplied') AND payload->>'change_id' = $1",
+    )
+    .bind(c_snap.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(snap_queued, 0);
+
+    engine.stop();
+    pool.close().await;
+    let _ = sqlx::query(&format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
+    ))
+    .execute(&admin_pool)
+    .await;
+    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
 }

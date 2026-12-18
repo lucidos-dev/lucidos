@@ -717,6 +717,25 @@ pub const WATCHDOG_INACTIVITY_LIMIT_MS: i64 = 10 * 60 * 1000;
 
 pub(crate) const WATCHDOG_HUNG_TOOL_CEILING_MS: i64 = 45 * 60 * 1000;
 
+/// Persistent reasoning turns carry a 24-hour hosted clock budget and may sleep
+/// quietly between checks. Extend watchdog limits by 24 hours while live.
+pub(crate) const WATCHDOG_PERSISTENT_BUDGET_MS: i64 = 24 * 60 * 60 * 1000;
+
+pub(crate) fn watchdog_limits_for_session(
+    base_limit_ms: i64,
+    base_ceiling_ms: i64,
+    is_persistent: bool,
+) -> (i64, i64) {
+    if is_persistent {
+        (
+            base_limit_ms + WATCHDOG_PERSISTENT_BUDGET_MS,
+            base_ceiling_ms.max(base_limit_ms) + WATCHDOG_PERSISTENT_BUDGET_MS,
+        )
+    } else {
+        (base_limit_ms, base_ceiling_ms)
+    }
+}
+
 /// How often the agentic loop's `select!` re-evaluates the watchdog. Coarse on
 /// purpose: the limit is 10 min, so detection latency on a hung subprocess is at
 /// most `WATCHDOG_INACTIVITY_LIMIT_MS` plus one tick. Smaller values would burn

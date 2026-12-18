@@ -6,9 +6,11 @@ import { collectPageText } from '@lucidos/find';
 import { ChatExchange } from '../../components/chat/ChatExchange';
 import { SideQuestionCard } from '../../components/chat/SideQuestionCard';
 import { makeThreadState } from '../__tests__/thread-events-helpers';
-import { detailsExpanded, openSubAgentGroups, stepsExpanded, threadMap } from '../store';
-import { computeExchanges } from '../thread-events/exchange-grouping';
+import { activeMenuItem, detailsExpanded, openSubAgentGroups, settingsScrollTarget, settingsSubview, stepsExpanded, threadMap } from '../store';
+import { computeExchanges, handleEvent, isOpenQuestionCard } from '../thread-events/exchange-grouping';
+import { renderExchanges } from '../../components/chat/CreateThreadView';
 import { exchangeKey } from '../thread-events/exchange';
+import { queuedFollowupRun } from '../thread-events/exchange-queue';
 import type { SideQuestion } from '../sideQuestions';
 import type { StoredEvent, ThreadEvent } from '../thread-events';
 import { freshText, transcriptPassages, type TranscriptPassage } from './transcript-passages';
@@ -133,19 +135,19 @@ describe('thread find passages', () => {
     }
   });
 
-  it('reads the displayed permission choice, not the raw option label', () => {
+  it('has no find passage for the removed permission note', () => {
     const passages = transcriptPassages(threadState([
       {
         type: 'UserQuestionAsked', tool_use_id: 'apply-card', cc_session_id: '', question: 'Apply the change?',
-        multi_select: false, options: [{ id: 'no', label: 'Refuse' }],
+        multi_select: false, options: [{ id: 'no', label: "Don't allow" }],
         permission_request: { action: 'apply', choices: { no: { kind: 'refuse' } } },
       },
       { type: 'UserQuestionAnswered', tool_use_id: 'apply-card', answer: { kind: 'Selected', option_id: 'no' }, quiet: true },
     ]), freshText);
     drawThread([]);
-    const note = passages.find(passage => passage.text === 'Choice recorded: Deny.');
-    expect(note).toBeDefined();
-    expect(drawnText(note!)).toBe(note!.text);
+    expect(host.querySelector('button[aria-pressed="true"]')?.textContent).toBe('✓ Deny');
+    expect(host.querySelector('.permission-resolution-note')).toBeNull();
+    expect(passages.some(passage => passage.where.selector.endsWith('.permission-resolution-note'))).toBe(false);
   });
 
   it('count the turn-limit card, as drawn', () => {
@@ -178,7 +180,7 @@ describe('thread find passages', () => {
       'Implement here',
       'Approves the plan.',
       'Do both',
-      'Replaced by your next message',
+      'No longer active',
       'Closed when Lucidos restarted. Nobody denied it.',
       'Why the plan?',
       'Because it approves.',
@@ -198,6 +200,185 @@ describe('thread find passages', () => {
     expect(unfoldOf('Plan review')).not.toHaveProperty('subAgent');
     expect(unfoldOf('approve')).toMatchObject({ steps: true, subAgent: 'ag' });
     expect(unfoldOf('Because it approves.')).toEqual({ sideQuestion: 'sq1' });
+  });
+});
+
+describe('command judge failure in the transcript', () => {
+  const command: ThreadEvent = {
+    type: 'CommandPermissionRequested', request_id: 'r', tool_use_id: 'tu', tool_name: 'run_bash',
+    command: 'git status', summary: 'The command guard could not classify this command.', grant_offer: {},
+  };
+
+  it.each([true, false])('renders the chat and trigger notices with permanent=%s', (permanent) => {
+    const reason = permanent ? 'The selected model is no longer served by its provider.' : 'The command judge timed out.';
+    const judge_failure = { reason, permanent };
+    const state = threadState([
+      { ...command, judge_failure },
+      {
+        type: 'UserQuestionAsked', cc_session_id: '', tool_use_id: 'trigger-permission', channel: 'trigger',
+        question: 'Allow the trigger to run this command?', multi_select: false, options: [{ id: 'once', label: 'Allow once' }],
+        permission_request: {
+          action: 'run-batch', judge_failure,
+          choices: { once: { kind: 'grant', lifetime: 'once', holder: { kind: 'thread', thread_id: ID } } },
+        },
+      },
+    ]);
+    drawThread([]);
+    for (const requestId of ['r', 'trigger-permission']) {
+      const card = host.querySelector(`.permission-body[data-request-id="${requestId}"]`)!;
+      const notice = card.querySelector('.permission-text + .judge-fail-notice:has(+ .permission-actions)');
+      expect(notice?.querySelector('strong')?.textContent).toBe('Command judge failed — asking you instead');
+      expect(notice?.querySelector('p')?.textContent).toBe(reason);
+      const button = notice?.querySelector<HTMLButtonElement>('button.action-btn');
+      expect(button?.textContent).toBe('Change judge model');
+      expect(button?.classList.contains('action-btn-secondary')).toBe(!permanent);
+      expect(button?.hasAttribute('data-not-choice')).toBe(true);
+    }
+    const passages = transcriptPassages(state, freshText);
+    for (const text of ['Command judge failed — asking you instead', reason]) {
+      const matches = passages.filter(p => p.text === text);
+      expect(matches.map(p => p.userSeq)).toEqual([1, 2]);
+      for (const match of matches) expect(drawnText(match)).toBe(text);
+    }
+  });
+
+  it('opens the Command judge row from a command card', () => {
+    threadState([{ ...command, judge_failure: { reason: 'The command judge timed out.', permanent: false } }]);
+    drawThread([]);
+    try {
+      const button = host.querySelector<HTMLButtonElement>('.judge-fail-notice button');
+      expect(button).not.toBeNull();
+      act(() => button?.click());
+      expect(activeMenuItem.value).toBe('settings');
+      expect(settingsSubview.value).toBe('models');
+      expect(settingsScrollTarget.value).toBe('models:command-judge');
+    } finally {
+      settingsScrollTarget.value = null;
+      settingsSubview.value = 'main';
+      activeMenuItem.value = 'files';
+    }
+  });
+
+  it('leaves historical cards without a failure notice', () => {
+    threadState([command]);
+    drawThread([]);
+    expect(host.querySelector('.permission-body')).not.toBeNull();
+    expect(host.querySelector('.judge-fail-notice')).toBeNull();
+  });
+});
+
+describe('script retry outcome in the transcript', () => {
+  const refused = 'The trigger was refused a write in artifacts/reports.';
+  type Report = Extract<ThreadEvent, { type: 'ScriptTriggerRetryFinished' }>;
+
+  it.each<{ outcome: Report['outcome']; title: string; detail: string }>([
+    { outcome: { kind: 'success', summary: 'Wrote the report.' }, title: 'Retry completed (exit 0)', detail: 'Wrote the report.' },
+    { outcome: { kind: 'failure', reason: 'The script exited with code 1.' }, title: 'Retry failed', detail: 'The script exited with code 1.' },
+  ])('shows $title live and on reload without taking the foreground turn', ({ outcome, title, detail }) => {
+    const history: ThreadEvent[] = [
+      { type: 'MessageReceived', text: 'Run the report script.', mode: 'engine', channel: 'trigger' },
+      { type: 'ResponseFailed', error: refused, request_event_id: 'e1', channel: 'trigger' },
+      {
+        type: 'UserQuestionAsked', cc_session_id: '', tool_use_id: 'folder-permission', channel: 'trigger',
+        question: 'Let the trigger write to this folder?', multi_select: false,
+        options: [{ id: 'grant', label: 'Grant and run again' }],
+        permission_request: {
+          action: 'run-batch',
+          choices: { grant: { kind: 'grant', lifetime: 'once', holder: { kind: 'thread', thread_id: ID } } },
+        },
+      },
+      { type: 'UserQuestionAnswered', tool_use_id: 'folder-permission', answer: { kind: 'Selected', option_id: 'grant' }, quiet: true },
+      { type: 'MessageReceived', text: 'Explain the refusal.' },
+      { type: 'TextStreamed', text: 'Foreground reply', request_event_id: 'e5' },
+    ];
+    const report: Report = { type: 'ScriptTriggerRetryFinished', trigger_id: 'report', queue_entry_id: 'retry-entry', outcome };
+    const finalText: ThreadEvent = { type: 'TextStreamed', text: ' finished.', request_event_id: 'e5' };
+    const done: ThreadEvent = { type: 'ResponseGenerated', text: 'Foreground reply finished.', images: [], request_event_id: 'e5' };
+    const state = threadState(history);
+    state.meta = { ...state.meta, status: 'running' };
+    const append = (seq: number, event: ThreadEvent) => handleEvent(threadMap.value, ID, seq, event, at(seq - 1), `e${seq}`);
+    const draw = (current: typeof state) => act(() => render(
+      <div class="thread-feed">{renderExchanges(computeExchanges(current), ID, current.streamingBuffer)}</div>, host,
+    ));
+    const row = (seq: number) => host.querySelector(`.chat-exchange[data-user-seq="${seq}"]`);
+
+    draw(state);
+    handleEvent(threadMap.value, ID, null, { type: 'CumulativeTextUpdated', text: 'Foreground reply still streaming' });
+    append(7, report);
+    draw(state);
+    expect(state.streamingBuffer).toBe('Foreground reply still streaming');
+    const running = computeExchanges(state);
+    expect(running[queuedFollowupRun(running, true).activeIndex]?.userSeq).toBe(5);
+    expect(row(5)?.textContent).toContain('Foreground reply');
+    expect(row(7)?.textContent).not.toContain('Foreground reply');
+    expect(row(7)?.textContent).toContain(title);
+    expect(row(7)?.textContent).toContain(detail);
+
+    append(8, finalText);
+    append(9, done);
+    state.meta = { ...state.meta, status: 'idle' };
+    for (const reload of [false, true]) {
+      const current = reload ? threadState([...history, report, finalText, done]) : state;
+      draw(current);
+      expect(row(1)?.querySelector('.exchange-error')?.textContent).toContain(refused);
+      expect(row(5)?.textContent).toContain('Foreground reply finished.');
+      expect(row(7)?.textContent).toContain(title);
+      expect(row(7)?.textContent).toContain(detail);
+      expect(row(7)?.querySelector('.exchange-status-label, .exchange-status-dot')).toBeNull();
+      expect(row(7)?.querySelector('.exchange-error') !== null).toBe(outcome.kind === 'failure');
+      const passage = transcriptPassages(current, freshText).find(p => p.userSeq === 7 && p.text.includes(detail));
+      expect(passage).toBeDefined();
+      expect(drawnText(passage!)).toBe(passage!.text);
+      expect(host.querySelector('.permission-actions button[aria-pressed="true"]')?.textContent).toBe('✓ Grant and run again');
+      expect(host.querySelector('.permission-resolution-note')).toBeNull();
+    }
+  });
+
+  it('draws the retry result while the foreground card is still open', () => {
+    const state = threadState([
+      { type: 'MessageReceived', text: 'Explain the refusal.' },
+      {
+        type: 'UserQuestionAsked', tool_use_id: 'foreground', cc_session_id: '',
+        question: 'What should I explain?', multi_select: false, request_event_id: 'e1',
+        options: [{ id: 'first', label: 'The first run' }],
+      },
+    ]);
+    state.meta = { ...state.meta, status: 'waiting_for_user_answer' };
+    computeExchanges(state);
+    handleEvent(threadMap.value, ID, 3, {
+      type: 'ScriptTriggerRetryFinished', trigger_id: 'report', queue_entry_id: 'retry-entry',
+      outcome: { kind: 'success', summary: 'Wrote the report.' },
+    }, at(2), 'e3');
+    const exchanges = computeExchanges(state);
+    act(() => render(<div>{renderExchanges(exchanges, ID, '')}</div>, host));
+    expect(exchanges.find(isOpenQuestionCard)?.userSeq).toBe(2);
+    expect(host.textContent).toContain('What should I explain?');
+    expect(host.textContent).toContain('Retry completed (exit 0)');
+  });
+
+  it('draws a side question asked after the retry result below it', () => {
+    const state = threadState([
+      { type: 'MessageReceived', text: 'Run the report script.', mode: 'engine', channel: 'trigger' },
+      { type: 'ResponseFailed', error: 'The trigger was refused.', request_event_id: 'e1', channel: 'trigger' },
+      {
+        type: 'ScriptTriggerRetryFinished', trigger_id: 'report', queue_entry_id: 'retry-entry',
+        outcome: { kind: 'success', summary: 'Wrote the report.' },
+      },
+    ]);
+    const side: SideQuestion = {
+      id: 'after-retry', threadId: ID, question: 'Where did it write?', imageHashes: [], afterSeq: 3,
+      dismissed: false, asks: 1, status: 'answered', answer: 'To artifacts/reports.',
+    };
+    const exchanges = computeExchanges(state);
+    act(() => render(<div class="thread-feed">{renderExchanges(exchanges, ID, '', 0, 0, [side])}</div>, host));
+    const retryRow = host.querySelector('.chat-exchange[data-user-seq="3"]');
+    expect(retryRow?.textContent).toContain('Retry completed (exit 0)');
+    const card = retryRow?.querySelector('.side-question-card[data-side-question-id="after-retry"]');
+    expect(card?.textContent).toContain('Where did it write?');
+    expect(card?.textContent).toContain('To artifacts/reports.');
+    const passage = transcriptPassages(state, freshText, [side]).find(p => p.text.includes('To artifacts/reports.'));
+    expect(passage).toBeDefined();
+    expect(drawnText(passage!)).toBe(passage!.text);
   });
 });
 

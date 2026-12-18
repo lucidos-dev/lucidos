@@ -136,6 +136,7 @@ fn a_reply_row_written_before_adr_0201_still_reads() {
 #[test]
 fn indexable_text_covers_what_the_caller_said_on_a_call() {
     let spoken = ThreadEvent::SpokenMessageReceived {
+        permission_sequence: None,
         session_id: uuid::Uuid::new_v4(),
         text: "what did we decide about the release cadence".into(),
     };
@@ -225,6 +226,7 @@ fn indexable_text_returns_none_for_non_chat_events() {
         coding_agent_folder: String::new(),
         app_id: None,
         integrated: false,
+        fork_sha: None,
         review: None,
         auto_compact_window: None,
         auto_compact_arm: None,

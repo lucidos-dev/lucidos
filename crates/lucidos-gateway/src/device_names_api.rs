@@ -6,10 +6,10 @@ use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::AuthenticatedLocalProcess;
-use crate::error::ApiError;
-use crate::gateway_event_log::{DeviceIdentity, ImportedDeviceName};
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth::AuthenticatedLocalProcess;
+use lucidos_gateway_base::error::ApiError;
+use lucidos_gateway_base::gateway_event_log::{DeviceIdentity, ImportedDeviceName};
 
 pub const DEVICE_NAMES_PATH: &str = "/device-names";
 
@@ -79,7 +79,7 @@ async fn import(
         .map_err(ApiError::internal)?
         .map_err(ApiError::bad_request)?;
     if !imported.is_empty() {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] imported {} device name(s) from a workspace",
             imported.len()
         );

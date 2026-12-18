@@ -342,6 +342,7 @@ async fn test_cc_activity_after_idled_bumps_status_back_to_running() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,

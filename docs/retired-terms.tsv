@@ -39,7 +39,7 @@ Settings\s*(?:→|->|>|,)\s*People\b	Settings → Users	docs/adr/0655-user-renam
 \brc\s+channel\b	Local channel	docs/adr/0715-update-channels.md
 \bautomation[\s-]+pause[sd]?\b	hold, or thread on hold	docs/adr/0805-hold-replaces-the-automation-pause.md
 \*\*(?-i:Set aside)\*\*	Hold (a change is set aside only with its thread)	docs/adr/0805-hold-replaces-the-automation-pause.md
-\*\*(?-i:Bring back)\*\*	Resume, or Unarchive for archived work	docs/adr/0805-hold-replaces-the-automation-pause.md
+\*\*(?-i:Bring back)\*\*	Resume, or Move to Current for archived work	docs/adr/0805-hold-replaces-the-automation-pause.md
 \bagent[ -]brand[ -]colou?rs\b	agent icon colors (`agent-icon-colors`: brand, theme or muted)	docs/adr/0869-agent-icon-colors-replaces-brand-colours.md
 \bcall\s+tickets?\b	socket ticket	docs/adr/0820-thread-terminal-for-every-thread.md
 \bintegrated[-_]heads\b	reviewed-heads (`lucidos hardened reviewed-heads`)	docs/adr/0829-lane-members-certified-heads.md
@@ -47,3 +47,17 @@ Settings\s*(?:→|->|>|,)\s*People\b	Settings → Users	docs/adr/0655-user-renam
 \bsecret\s+mention\s+injection\b	credential proxy or mail broker (naming a credential never injects it)	docs/adr/0698-agent-credentials-go-through-the-proxy-by-default.md
 \bPi\s+pin\b	upstream release metadata	docs/adr/0885-unified-managed-coding-agent-updates.md
 \bCopilot\s+pin\b	upstream release metadata	docs/adr/0885-unified-managed-coding-agent-updates.md
+\bLUCIDOS_LIB_BASE_URL\b	nothing: the front doors inline their helper libs and fetch none	docs/adr/0889-self-contained-installer-signed-checksums.md
+\b_source_libs\b	the inlined lib blocks (scripts/sync-installer-libs.sh)	docs/adr/0889-self-contained-installer-signed-checksums.md
+(?<![/\w-])ask-user-question\b(?!-)	prepare-question followed by the native question tool	docs/adr/0902-prepared-question-cards.md
+\bmain_check_setting\b	Factory coverage probe or landing setting, depending on intent	docs/adr/0464-main-check-on-github.md
+\blucidos\s+main-check\b|/api/v1/main-check\b	Software Factory status reader or generic scoped event query	docs/adr/0464-main-check-on-github.md
+\bmain-check setting\b	main-check coverage	docs/adr/0464-main-check-on-github.md
+\*\*Unarchive\*\*	Move to Current	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
+\b(?:Saved\s+section|Current\s+and\s+Saved)\b	Pinned section, or Current and Pinned	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
+\b(?:notifications?\s+inbox|inbox\s+(?:modal|detail|notice|badge))\b	Notifications panel, notification detail, notification, or notification badge	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
+\bAnswer\s+coding-agent\s+questions\b	Auto-answer coding-agent cards	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
+\bSettings\s*(?:→|->|>)\s*(?-i:Coding\s+agents)\b	Settings → Coding Agents	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
+\bSettings\s*(?:→|->|>)\s*System\s*(?:→|->|>)\s*(?-i:Environment\s+variables)\b	Settings → System → Environment Variables	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
+\bSettings\s*(?:→|->|>)\s*Appearance\b(?!\s*&)	Settings → Appearance & Behavior	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
+\bSettings\s*(?:→|->|>)\s*Models\s*(?:→|->|>)\s*Command\s+judge\b	Settings → Models → Background tasks → Command judge	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md

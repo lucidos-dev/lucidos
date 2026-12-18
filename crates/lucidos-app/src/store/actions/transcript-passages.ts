@@ -7,15 +7,16 @@ import {
   findPermissionResolution, findQuestionAnswer, isUserBubbleEvent, type Exchange,
 } from '../thread-events/exchange';
 import { exchangeError } from '../thread-events/exchange-anchors';
-import { exchangeResponseEvents } from '../thread-events/exchange-render';
+import { exchangeResponseEvents, scriptRetryCopy } from '../thread-events/exchange-render';
 import type { ThreadState } from '../thread-events/thread-meta';
 import type { ResponseEvent } from '../types';
+import type { JudgeFailureInfo } from '../../generated/thread-event-wire';
 import type { SideQuestion } from '../sideQuestions';
 import { getCollapsedVisibleEvents, headClampApplies, isMeaningfulText } from '../event-rendering';
 import { markdownEngine, renderMarkdown, renderMarkdownInline } from '../../utils/renderMarkdown';
 import { QUESTION_SUPERSEDED_NOTE, typedAnswerText } from '../../components/chat/QuestionCard';
 import {
-  engineAnswerNote, enginePermissionButtons, engineResolutionNote, renderCommandQuestion, renderMcpQuestion, renderQuestion,
+  engineAnswerNote, engineResolutionNote, JUDGE_FAILURE_NOTICE_TITLE, renderCommandQuestion, renderMcpQuestion, renderQuestion,
 } from '../../components/chat/PermissionCard';
 import { stepRowText, waitDetail } from '../../components/chat/chat-exchange-parts';
 import { agentExitReason } from '../../components/chat/agentExitCopy';
@@ -104,8 +105,15 @@ export function transcriptPassages(
     const add = (where: TranscriptPassage['where'], unfold: Unfold, text: string) => {
       if (text.trim()) passages.push({ ...at, where, unfold, text });
     };
-    if (drawsInitiatorPanel(exchange)) initiatorPassages(exchange, read, add);
-    responsePassages(exchange, read, add);
+    if (exchange.userEvent.type === 'ScriptTriggerRetryFinished') {
+      const { outcome } = exchange.userEvent;
+      const text = scriptRetryCopy(outcome);
+      if (outcome.kind === 'success') add({ selector: '.response-content' }, {}, read.markdown(text));
+      else add({ selector: '.exchange-error > p' }, {}, text);
+    } else {
+      if (drawsInitiatorPanel(exchange)) initiatorPassages(exchange, read, add);
+      responsePassages(exchange, read, add);
+    }
     for (const card of owned.get(i) ?? []) sideQuestionPassages(card, read, add);
   }
   return passages;
@@ -150,7 +158,7 @@ function initiatorPassages(exchange: Exchange, read: PassageText, add: Add): voi
       return;
     case 'CommandPermissionRequested':
       permissionPassages(ev.request_id, findCommandPermissionResolution(exchange, ev.request_id), read,
-        () => renderCommandQuestion(ev.command, ev.summary), add);
+        () => renderCommandQuestion(ev.command, ev.summary), add, ev.judge_failure);
       return;
     case 'McpPermissionRequested':
       permissionPassages(ev.request_id, findMcpPermissionResolution(exchange, ev.request_id), read,
@@ -167,13 +175,12 @@ function engineQuestionPassages(
 ): void {
   const card = `.initiator-body .permission-body[data-tool-use-id=${css(ev.tool_use_id)}]`;
   add({ selector: `${card} > .permission-text .question-text` }, INITIATOR, read.markdown(ev.question));
+  const request = ev.permission_request;
+  judgeFailurePassages(card, request?.judge_failure, add);
   const answer = findQuestionAnswer(exchange, ev.tool_use_id)?.answer;
   const typed = answer ? typedAnswerText(answer) : exchange.typedAnswer?.text;
   if (typed) add({ selector: `${card} .question-freetext-text` }, INITIATOR, read.markdown(typed));
-  const request = ev.permission_request;
-  const note = answer && request && engineAnswerNote(
-    answer, request, enginePermissionButtons(ev.options ?? [], request, () => {}),
-  );
+  const note = request && engineAnswerNote(answer, request);
   if (note) add({ selector: `${card} > .permission-resolution-note` }, INITIATOR, note);
 }
 
@@ -183,11 +190,20 @@ function permissionPassages(
   read: PassageText,
   question: () => ComponentChildren,
   add: Add,
+  judgeFailure?: JudgeFailureInfo,
 ): void {
   const card = `.initiator-body .permission-body[data-request-id=${css(requestId)}]`;
   add({ selector: `${card} > .permission-text` }, INITIATOR, read.drawing(`permission:${requestId}`, question));
+  judgeFailurePassages(card, judgeFailure, add);
   const note = engineResolutionNote(resolved);
   if (note) add({ selector: `${card} > .permission-resolution-note` }, INITIATOR, note);
+}
+
+function judgeFailurePassages(card: string, failure: JudgeFailureInfo | undefined, add: Add): void {
+  if (!failure) return;
+  const copy = `${card} .judge-fail-notice-copy`;
+  add({ selector: `${copy} > strong` }, INITIATOR, JUDGE_FAILURE_NOTICE_TITLE);
+  add({ selector: `${copy} > p` }, INITIATOR, failure.reason);
 }
 
 type StepEvent = Extract<ResponseEvent, { type: 'step' }>;

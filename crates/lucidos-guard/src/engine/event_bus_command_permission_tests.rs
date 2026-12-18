@@ -30,6 +30,7 @@ async fn emit_command_request(bus: &EventBus, thread_id: Uuid, request_id: &str)
         thread_id,
         event: ThreadEvent::CommandPermissionRequested {
             decision_trace: None,
+            judge_failure: None,
             request_id: request_id.into(),
             tool_use_id: format!("tu-{request_id}"),
             tool_name: "run_bash".into(),

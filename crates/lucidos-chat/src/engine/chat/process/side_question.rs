@@ -10,7 +10,7 @@ use crate::engine::LucidosEngine;
 use crate::llm::{ContentBlock, Message, MessageContent};
 use uuid::Uuid;
 
-use super::super::images::build_user_content_with_images;
+use super::super::images::prepare_user_content_with_images;
 use crate::engine::side_question_policy::{
     kept_reaching_for_tools, side_question_timeout_message, SIDE_QUESTION_INSTRUCTIONS,
     SIDE_QUESTION_MAX_TURNS, SIDE_QUESTION_TOOL_REFUSAL,
@@ -107,13 +107,18 @@ pub(crate) impl LucidosEngine {
             role: "user".to_string(),
             content: views.lead(
                 String::new(),
-                build_user_content_with_images(
-                    text,
-                    &self.workspace_path,
-                    &history.history_image_hashes,
-                    Some(images),
-                    &[],
-                ),
+                tokio::time::timeout_at(
+                    deadline,
+                    prepare_user_content_with_images(
+                        text,
+                        &self.workspace_path,
+                        history.history_image_hashes,
+                        Some(images),
+                    ),
+                )
+                .await
+                .map_err(|_| side_question_timeout_message(AGENT))?
+                .map_err(|error| format!("{AGENT} could not prepare images: {error}"))?,
             ),
         });
 

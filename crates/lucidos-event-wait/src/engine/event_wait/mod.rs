@@ -252,17 +252,23 @@ const CATCH_UP_PAGE: i64 = 200;
 /// are what the model meant.
 const ARMING_LOOKBACK_MAX_PAGES: usize = 3;
 
+fn ordinary_wait_event_types(on: &[EventSubscription]) -> Vec<&str> {
+    // A persisted wait can predate a transcript-only name's registration.
+    on.iter()
+        .flat_map(EventSubscription::event_type_candidates)
+        .filter(|name| {
+            *name != SystemEvent::SUB_THREAD_CARD_OPENED
+                && !ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES.contains(name)
+        })
+        .collect()
+}
+
 pub async fn catch_up_from_watermark(
     pool: &sqlx::PgPool,
     wait: &LiveWait,
 ) -> Result<Option<(Uuid, String, Value, usize)>, Box<dyn std::error::Error + Send + Sync>> {
     let relay = SystemEvent::SUB_THREAD_CARD_OPENED;
-    let ordinary_types: Vec<_> = wait
-        .on
-        .iter()
-        .flat_map(EventSubscription::event_type_candidates)
-        .filter(|name| *name != relay)
-        .collect();
+    let ordinary_types = ordinary_wait_event_types(&wait.on);
     let watches_relay = wait.watches(relay);
     if ordinary_types.is_empty() && !watches_relay {
         return Ok(None);
@@ -340,11 +346,7 @@ pub async fn arming_lookback_matches(
     already_delivered: &std::collections::HashSet<Uuid>,
     limit: usize,
 ) -> Result<ArmingLookback, Box<dyn std::error::Error + Send + Sync>> {
-    let types: Vec<_> = on
-        .iter()
-        .flat_map(EventSubscription::event_type_candidates)
-        .filter(|name| *name != SystemEvent::SUB_THREAD_CARD_OPENED)
-        .collect();
+    let types = ordinary_wait_event_types(on);
     if types.is_empty() {
         return Ok(ArmingLookback::default());
     }
@@ -621,7 +623,7 @@ fn reentry_origin(wait: &LiveWait, delivered: bool) -> MessageOrigin {
 /// against a real database without standing up an engine.
 ///
 /// A resolution's re-entry **never ran** when the very next event on its thread
-/// is that resolution's own anchor and nothing follows it. Side-question events
+/// is that resolution's own anchor and nothing follows it. Transcript-only events
 /// are skipped both ways, since none of them is a turn. `emit_resolution`
 /// writes exactly one anchor shape, so that is the whole exclusion list.
 /// Anything else after the resolution means the re-entry WAS consumed, and
@@ -668,7 +670,7 @@ pub async fn lost_wait_reentries(
            ) \
          ORDER BY e.sequence"
     ))
-    .bind(crate::engine::thread_events::ThreadEvent::SIDE_QUESTION_EVENT_TYPES)
+    .bind(crate::engine::thread_events::ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES)
     .fetch_all(pool)
     .await?;
 

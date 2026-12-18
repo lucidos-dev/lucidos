@@ -34,7 +34,7 @@ One stretch of slowness is an *episode*. It opens when a workspace answered slow
 Dismissing the bar hides it on that device until the next episode. The gateway measures it once for the whole machine.
 
 ### Skipped slot
-A cron slot of a *trigger* that passed with no run, because the computer was asleep or Lucidos was not running. A slot from the past hour still fires once when Lucidos wakes or starts. An older one never runs. Lucidos posts one inbox notice instead, with a push, per trigger per gap. It names how many runs it skipped, and the tap opens the trigger. A gap the trigger ran in after all gets no notice.
+A cron slot of a *trigger* that passed without a run because the computer was asleep or Lucidos was not running. A slot from the past hour still fires once when Lucidos wakes or starts. An older one never runs. Lucidos sends one notification with a push per trigger per gap. It names how many runs Lucidos skipped, and tapping it opens the trigger. If the trigger ran during the gap after all, Lucidos sends no notification.
 
 ### Source event
 The specific *event* a notification points to, stored as `notifications.event_id`. The *in-app surface* uses it to tell whether the user is looking at that very thing. If the page is on its thread AND it is in viewport, the notification is auto-marked read with no toast and no badge increment. A notification with `tap = { kind: 'navigate', to: { target: 'thread', id: '...', event_id: '...' } }` also lands on it (scroll + pulse).
@@ -73,16 +73,16 @@ If the rules are unavailable when a coding agent requests approval, its card exp
 
 It is a **command rule, not file protection**. It matches the program's name wherever it runs in the line, so a script that calls the program inside itself is not stopped. To keep a file from being read or changed, use a *private path*.
 
-Claude Code and Codex read the current rules on their pre-execution hook and permission paths, and Pi on its permission path. A rule set during a session applies on its next check, in either *agent sandbox* mode.
+Claude Code, Codex, Pi and Copilot check the current rules when Lucidos evaluates a command. A rule set during a session applies on its next check, in either *agent sandbox* mode.
 
 ### Status filter
 The `--status` flag on `lucidos threads list` / `count`, and the matching `status` parameter on `GET /api/v1/threads/{list,count}`, the `threads` tool and `lucidos.threads`. It names exactly the *thread* statuses to keep, out of `idle`, `running`, `waiting`, `waiting_for_user_answer`, `paused`, `failed`. These are the values each returned *thread summary* carries in `status`, so a caller filters on what it reads. It is the precise form of the *Active (thread state)* union: `status=running` asks whether the workspace is busy, `status=waiting_for_user_answer` whether anything waits on you, and `active=true` both. Passing `status` with `active` is refused rather than intersected, as is an unrecognized or empty value. A *held* thread parked on a question matches neither `status=waiting_for_user_answer` nor `active=true`, since the Blocked section hides it.
 See also: `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos threads list`.
 
 ### Superseded question
-A *question card* the engine resolved because a follow-up arrived that could not be its answer. Unlike a canceled one, the user did reply, just not to this question, and that reply drives the next turn. The card reads "Replaced by your next message" with its buttons spent; on the wire it is `UserQuestionAnswered { answer: { kind: "Superseded" } }`.
+A *question card* the engine closed without an owner's answer. The card reads "No longer active" and its buttons are disabled. The wire answer is `UserQuestionAnswered { answer: { kind: "Superseded" } }`.
 
-Coding-agent lane only, to break a deadlock only that lane has. The agent is parked inside the call that asked, so only an answer releases it, and the follow-up's prompt event has already killed the card. A chat thread keeps its question live, queuing the follow-up as an injection until the user answers.
+A coding-agent follow-up can supersede a question when the agent needs to leave the call that asked it. The engine also supersedes obsolete permission cards when it retires them.
 See also: `system-knowhow/coding-agent-events/billing-evidence.md` § `UserQuestionAsked`.
 
 ### Protected surface
@@ -106,7 +106,7 @@ Any descendant in the *thread* tree (transitive): a *child thread* or a grandchi
 ### Thread
 A single conversation: a stream of events sharing one `aggregate_id`. Every chat reply, trigger run, and *coding-agent thread* run is a thread. Its persisted `source` is `chat`, `trigger`, or `coding_agent`. The coding-agent wire channel is `claude_code`. User-facing and API source filters call the coding-agent bucket `coding-agent` and accept legacy `claude_code`.
 
-A thread has a compose state (`composing` / `active` / `discarded`; at runtime running / idled / failed). Its archive flag (`inbox` / `archived`) is orthogonal: an archived thread keeps `state='active'` and only flips `archive_state`. A thread may spawn other threads.
+A thread has a compose state (`composing`, `active` or `discarded`). Whether it is archived is separate: Archive changes `archive_state`, not the compose state. A thread may spawn other threads.
 
 ### Event wait
 The internal name for a **thread subscription** (see *event subscription*): a *thread* asking to be re-opened when something happens, instead of polling. The word survives on disk, in the persisted `EventWait*` events and the `await_event` tool's name. The screen says neither: the conversation row is a **Waiting for** card with the agent's reason, and its state word says how the wait ended.
@@ -134,11 +134,11 @@ Each subscription reads **watching for** and the event in plain words ("backgrou
 The subscriptions section is headed **EVENTS**, since people wait for things to happen, not for subscriptions.
 
 ### Grouping button
-The *thread drawer* header button that swaps between the *Folders grouping* and the *Ongoing grouping*. It shows where a tap goes: a folder while you are in Ongoing, an inbox while you are in Folders. Under Folders it carries the *Blocked* count. A tap into Ongoing selects Blocked when the button carried that count. Otherwise it keeps your last pick while that group has threads, or moves to the first group that has some.
+The *thread drawer* header button that swaps between the *Folders grouping* and the *Ongoing grouping*. Its icon shows where a tap goes: a folder for Folders and a tray for Ongoing. Under Folders it carries the *Blocked* count. Tapping it selects Blocked in Ongoing when the button carried that count. Otherwise it keeps your last pick while that group has threads, or moves to the first group that has some.
 See also: *thread drawer*.
 
 ### Folders grouping
-The *thread drawer*'s default grouping: any *custom folders*, then the Pinned, *Current* and Archive sections. Each section collapses on its own, and the thread filter shapes what they list. Reached with the drawer header's *grouping button*, which shows a folder while the Ongoing grouping is on screen.
+The *thread drawer*'s default grouping: any *custom folders*, then **Pinned**, **On hold**, **Current** and **Archive**. Each section collapses on its own, and the thread filter shapes what they list. Open this grouping with the folder icon in the drawer header.
 See also: *custom folder*, *Ongoing grouping*, *thread drawer*.
 
 ### Ongoing grouping
@@ -147,7 +147,7 @@ The *thread drawer* grouping by what is still going on with each *thread*: *Bloc
 Opening a thread from Blocked or Review restores where you last read if you already reached the target turn.
 Otherwise it lands on what needs you. Which target depends on the tile you opened it from.
 
-A thread shows in every group it matches, so a failed thread with a ready *change* is in Blocked and in Review. Only one group is listed at a time, so no row shows twice. Every thread type is listed: the thread filter shapes the *Folders grouping* only, and its button hides here. Reached with the drawer header's *grouping button*, which shows an inbox and carries the Blocked count while the Folders grouping is on screen. **Show in Folders** always goes to the Folders grouping, where the thread has its place.
+A thread shows in every group it matches, so a failed thread with a ready *change* is in Blocked and in Review. Only one group is listed at a time, so no row shows twice. Ongoing lists all thread types and hides the thread filter, which applies only to the *Folders grouping*. Open Ongoing with the drawer header's *grouping button*. **Show in Folders** opens the thread's place in the Folders grouping.
 See also: *Folders grouping*, *thread drawer*.
 
 ### Kept
@@ -156,12 +156,12 @@ The *Ongoing grouping* group for pinned *threads* and threads with an unsent *dr
 The tile breaks down the count by pinned threads and drafts. Press the selected tile again to show only pinned threads, then only drafts, then all. With only one kind, there is nothing to filter. Select another tile to reset the filter.
 
 ### In flight
-The *Ongoing grouping* group for work that is not finished and does not need you. It lists every Current and Saved *thread* whose status reads **Running** or **Waiting**: a turn running now, a thread watching for an *event wait* of its own, or a parent waiting on its *sub-threads*. A sub-thread sits under its parent when both are in flight. A thread waiting for your answer or one that failed is in *Blocked* instead. A finished one with a ready *change* is in *Review*. One whose agent made a *read request* is in Review too, and stays in In flight while it still waits.
+The *Ongoing grouping* group for unfinished work that does not need you. It lists *threads* in **Current**, **Pinned** or custom folders that read **Running** or **Waiting**, including parents waiting on *sub-threads*. A sub-thread sits under its parent when both are in flight. Threads waiting for your answer or that failed are in *Blocked* instead. Finished threads with a ready *change* are in *Review*. A *read request* also puts a thread in Review, but the thread stays in In flight while it still waits.
 
 Its tile also works as a filter. Press the selected In flight tile again to list only the running threads, again for only the waiting ones, and once more for all. The filter skips a kind with no threads, and with only one kind there is nothing to filter. The tile marks the count it lists. When the listed kind runs out, or you select another group, the whole group lists again.
 
 ### Blocked
-The *Ongoing grouping* group for threads that cannot go on without you. It lists every Current and Saved *thread* waiting for your answer or permission, one that failed, and a stopped *sub-thread*. It also lists one resting with *unproposed work* that is not hardened, whose *Not ready* strip offers **Harden**. An *integrated sub-thread* with only a hardening hold stays out of Blocked. Its parent receives a failed handoff with retry instructions, and the child still shows the *Not ready* strip.
+The *Ongoing grouping* group for threads that cannot go on without you. It lists *threads* in **Current**, **Pinned** or custom folders that need your answer or permission. Failed threads and stopped *sub-threads* in those sections also appear here. It also lists threads with *unproposed work* that is not hardened, whose *Not ready* strip offers **Harden**. An *integrated sub-thread* with only a hardening hold stays out of Blocked. Its parent receives a failed handoff with retry instructions, and the child still shows the *Not ready* strip.
 
 Questions come first, then the newest. Its count rides the *grouping button* under Folders, and the thread-drawer toggle while the list is hidden. Opening a thread from Blocked lands on the open question or permission card, or on the failure.
 A saved position in that turn or later, including the live edge, restores instead. It was called Needs attention until ADR 0409.

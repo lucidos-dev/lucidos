@@ -120,7 +120,7 @@ interface ThreadSummary {
    *  response, an idle, a trigger fire/complete, or asking the user. */
   last_agent_action: string;
   message_count: number;
-  /** Whether the user parked this thread in the Saved section (stored in
+  /** Whether the user pinned this thread (stored in
    *  thread_summaries.is_saved). */
   saved: boolean;
   /** 'inbox' | 'archived', stored in thread_summaries.archive_state. */

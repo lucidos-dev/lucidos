@@ -88,8 +88,9 @@ in the hook folder too.
 Give each hook its own workspace slug and use only the events Lucidos asks
 about. Keep installer data out of the definition. Use plugin setup for values
 that depend on the workspace. If a hook needs setup values, allow the setup
-thread to start before those values exist. See `system-knowhow/event-hooks`
-for hook definitions, arming and refusals.
+thread to start before those values exist. An unchanged armed hook keeps its
+enforcing or observing mode across plugin updates. See `system-knowhow/event-hooks`
+for hook definitions, arming, observing mode and refusals.
 
 ## `manifest.toml` schema
 

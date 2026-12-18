@@ -201,6 +201,9 @@ export default defineConfig({
         manualChunks(id) {
           const shell = smallLazyChunk(id);
           if (shell) return shell;
+          if (id.endsWith('/src/components/settings/SettingsView.tsx')
+            || id.endsWith('/src/components/settings/NotifyWhenNeededRow.tsx')
+            || id.endsWith('/src/store/actions/notify-when-needed-offer.ts')) return 'SettingsView';
           if (id.endsWith('/src/components/picker/WorkspacePicker.tsx')
             || id.endsWith('/src/components/shared/WorkspaceClientMismatchDialog.ts')
             || id.endsWith('/src/utils/remoteWorkspaceOpen.ts')) return 'workspace-picker';

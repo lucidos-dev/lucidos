@@ -99,6 +99,15 @@ got2="$(install_tarball_url "$base/" "$VERSION" "$TRIPLE")"
 if [ "$got2" = "$want" ]; then pass "trailing slash on base tolerated"; else fail "trailing slash not handled: $got2"; fi
 
 echo ""
+echo "test: install_stem_version undoes headless_tarball_stem for every published triple"
+for triple in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+    for v in "$VERSION" "$VERSION-rc.1"; do
+        got="$(install_stem_version "$(headless_tarball_stem "$v" "$triple")")"
+        if [ "$got" = "$v" ]; then pass "$v from $triple"; else fail "stem version wrong for $triple: $got (want $v)"; fi
+    done
+done
+
+echo ""
 echo "test: install_checksum_url is the tarball url + .sha256"
 got="$(install_checksum_url "$base" "$VERSION" "$TRIPLE")"
 want="$(install_tarball_url "$base" "$VERSION" "$TRIPLE").sha256"
@@ -143,7 +152,7 @@ echo "test: the dash re-exec pins the version it was piped with"
 GUARD_DIR="$(mktemp -d)"
 # Extract from the baked-version constant through the guard's closing `fi`.
 awk '/^LUCIDOS_DEFAULT_VERSION=/{on=1} on{print} on && /^fi$/{exit}' "$INSTALL" > "$GUARD_DIR/guard.sh"
-if ! grep -q 'exec bash -c' "$GUARD_DIR/guard.sh"; then
+if ! grep -q 'exec bash -s' "$GUARD_DIR/guard.sh"; then
     fail "could not extract the re-exec guard from install.sh (shape changed)"
 else
     cat > "$GUARD_DIR/curl" <<'SH'
@@ -163,6 +172,27 @@ SH
     else
         fail "piped re-exec did not pin the version: got '$out', want 'SEEN=$baked_now'"
     fi
+    # The default re-fetch URL pins the release tag matching LUCIDOS_DEFAULT_VERSION
+    # so a piped tag run cannot fall back to an older copy on main before main advances.
+    cat > "$GUARD_DIR/curl" <<'SH'
+#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+printf '#!/usr/bin/env bash\necho "FETCHED=%s"\n' "$last"
+SH
+    chmod +x "$GUARD_DIR/curl"
+    want_url="https://raw.githubusercontent.com/lucidos-dev/lucidos/v$baked_now/install.sh"
+    out="$(PATH="$GUARD_DIR:$PATH" sh -c 'unset BASH_VERSION; . '"$GUARD_DIR"'/guard.sh' 2>&1 || true)"
+    if [ "$out" = "FETCHED=$want_url" ]; then
+        pass "piped re-exec fetches the tag matching LUCIDOS_DEFAULT_VERSION ($want_url)"
+    else
+        fail "piped re-exec fetched wrong URL: got '$out', want 'FETCHED=$want_url'"
+    fi
+    cat > "$GUARD_DIR/curl" <<'SH'
+#!/bin/sh
+printf '#!/usr/bin/env bash\necho "SEEN=${LUCIDOS_VERSION:-unset}"\n'
+SH
+    chmod +x "$GUARD_DIR/curl"
     # An explicit LUCIDOS_VERSION must still win over the baked default.
     out="$(PATH="$GUARD_DIR:$PATH" LUCIDOS_VERSION=1.2.3 sh -c 'unset BASH_VERSION; . '"$GUARD_DIR"'/guard.sh' 2>&1 || true)"
     if [ "$out" = "SEEN=1.2.3" ]; then
@@ -170,8 +200,27 @@ SH
     else
         fail "explicit LUCIDOS_VERSION lost across the re-exec: $out"
     fi
+    # A payload as large as the real installer must survive the re-exec. Linux
+    # caps one exec argument at 128 KiB, which `bash -c "$payload"` exceeded
+    # once the libs were inlined. Arguments must still arrive as "$@".
+    {
+        printf '#!/usr/bin/env bash\n'
+        awk -v n="$(wc -c < "$INSTALL")" 'BEGIN { for (i = 0; i < n; i += 80) printf "#%079d\n", 0 }'
+        printf 'echo "ARGS=$*"\n'
+    } > "$GUARD_DIR/big-payload.sh"
+    cat > "$GUARD_DIR/curl" <<SH
+#!/bin/sh
+cat "$GUARD_DIR/big-payload.sh"
+SH
+    chmod +x "$GUARD_DIR/curl"
+    out="$(PATH="$GUARD_DIR:$PATH" sh -c 'unset BASH_VERSION; g=$1; shift; . "$g"' piped "$GUARD_DIR/guard.sh" --name demo 2>&1 || true)"
+    if [ "$out" = "ARGS=--name demo" ]; then
+        pass "an installer-sized payload re-execs and keeps its arguments"
+    else
+        fail "an installer-sized payload did not survive the re-exec: $(printf '%s' "$out" | head -c 300)"
+    fi
     # Soft-404 on the installer ITSELF. The lib sniff cannot help here: this runs
-    # before a single lib is fetched, and the payload goes to `exec bash -c`.
+    # before a single lib is fetched, and the payload goes to `exec bash -s`.
     cat > "$GUARD_DIR/curl" <<'SH'
 #!/bin/sh
 printf '<!DOCTYPE html>\n<html><head><title>Lucidos</title></head></html>\n'
@@ -180,7 +229,7 @@ SH
     out="$(PATH="$GUARD_DIR:$PATH" sh -c 'unset BASH_VERSION; . '"$GUARD_DIR"'/guard.sh' 2>&1 || true)"
     if echo "$out" | grep -q "did not return a shell script" \
        && ! echo "$out" | grep -qiE "syntax error|unexpected token"; then
-        pass "an HTML re-fetch is refused before it reaches exec bash -c"
+        pass "an HTML re-fetch is refused before it reaches exec bash -s"
     else
         fail "expected the re-exec guard to refuse an HTML payload: $out"
     fi
@@ -209,32 +258,20 @@ if echo "$got" | grep -qx '/etc/pki/tls/certs/ca-bundle.crt'; then pass "Fedora/
 # /bin/sh IS bash 3.2, so the guard deliberately does not fire and these files
 # must survive bash 3.2 in posix mode. Nothing enforced that until this check.
 echo ""
-echo "test: install.sh, uninstall.sh and the piped-install libs stay bash-3.2 clean"
+echo "test: install.sh and uninstall.sh, inlined libs included, stay bash-3.2 clean"
 
-# What a piped install actually runs: both front doors, install.sh's own
-# LUCIDOS_LIBS list read out of the file so a new lib is covered the day it is
-# added, and service.sh, which both front doors source lazily. The build and
-# release libs are out of scope on purpose: they only ever run under a real
-# bash, where their bash 4 features are correct.
-#
-# Two ways that derivation fails silently, so the floor checks both rather than
-# a file count: the sed matching nothing, and a named lib that is not on disk.
-# A count would also red on a legitimate consolidation of the lib list, and
-# blame the parse for it.
+# What a piped install actually runs: the two front doors, which carry every
+# helper lib inline (scripts/sync-installer-libs.sh). The build and release
+# libs are out of scope on purpose: they only ever run under a real bash,
+# where their bash 4 features are correct.
 POSIX_SCOPE=("$INSTALL" "$PROJECT_DIR/uninstall.sh")
-posix_libs="$(sed -n 's/^LUCIDOS_LIBS="\(.*\)"$/\1/p' "$INSTALL")"
-for lib in $posix_libs service.sh; do
-    POSIX_SCOPE+=("$SCRIPT_DIR/$lib")
-done
-posix_missing=""
 for f in "${POSIX_SCOPE[@]}"; do
-    [ -f "$f" ] || posix_missing="$posix_missing $f"
+    if grep -q '^# >>> inlined from scripts/lib/' "$f"; then
+        pass "$(basename "$f") carries its libs inline, so the scan covers them"
+    else
+        fail "$(basename "$f") has no inlined lib block, so the scan would miss its libs"
+    fi
 done
-if [ -n "$posix_libs" ] && [ -z "$posix_missing" ]; then
-    pass "scope resolved to ${#POSIX_SCOPE[@]} files"
-else
-    fail "scope did not resolve (LUCIDOS_LIBS='$posix_libs', missing:${posix_missing:- none})"
-fi
 
 # Constructs bash 3.2 cannot run, as one ERE. This scan sits BESIDE the parse
 # check below because most of them are invisible to any `-n`: the bash 4
@@ -558,12 +595,20 @@ fi
 rm -rf "$BROKENRES" "$BROKENOUT" "$PREFIX"
 
 # ── INTEGRATION: full download path over file:// (offline) ───────────────────
+# The plain download cases below test the checksum path. They run a copy that
+# requires no signature, whatever the committed installer bakes.
+# shellcheck source=scripts/lib/release_sums_fixtures.sh
+source "$SCRIPT_DIR/release_sums_fixtures.sh"
+PLAIN_DIR="$(mktemp -d)"
+PLAIN_INSTALL="$PLAIN_DIR/install.sh"
+release_fixture_installer "$INSTALL" "$PLAIN_INSTALL" ""
+
 echo ""
 echo "test: default download path over file:// resolves, verifies, and extracts"
 REL="$(new_release_dir)"
 PREFIX="$(mktemp -d)"
 out="$(LUCIDOS_RELEASE_BASE_URL="file://$REL" LUCIDOS_VERSION="$VERSION" \
-        bash "$INSTALL" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+        bash "$PLAIN_INSTALL" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
 RUNTIME="$PREFIX/runtime/$STEM"
 if [ $rc -eq 0 ] && [ -x "$RUNTIME/lucidos-gateway" ]; then
     pass "file:// download installed the runtime"
@@ -578,7 +623,7 @@ echo "test: download path fails closed on a tampered file:// artifact"
 PREFIX="$(mktemp -d)"
 printf 'tampered' >> "$REL/$STEM.tar.gz"
 out="$(LUCIDOS_RELEASE_BASE_URL="file://$REL" LUCIDOS_VERSION="$VERSION" \
-        bash "$INSTALL" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+        bash "$PLAIN_INSTALL" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -qi "checksum verification failed"; then
     pass "tampered download refused"
 else
@@ -591,7 +636,7 @@ echo ""
 echo "test: a missing release (404) surfaces an actionable message pointing at --dev"
 PREFIX="$(mktemp -d)"; EMPTY="$(mktemp -d)"
 out="$(LUCIDOS_RELEASE_BASE_URL="file://$EMPTY" LUCIDOS_VERSION="$VERSION" \
-        bash "$INSTALL" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+        bash "$PLAIN_INSTALL" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -qi "download failed" && echo "$out" | grep -q -- "--dev"; then
     pass "missing release points the user at --dev / --from-tarball"
 else
@@ -599,74 +644,608 @@ else
 fi
 rm -rf "$PREFIX" "$EMPTY"
 
-# ── INTEGRATION: fetched helper libs — a soft-404 HTML payload is refused ─────
+# ── INTEGRATION: the release signature (ADR 0889) ────────────────────────────
+# These cases bake generated test keys into a temporary COPY of install.sh,
+# never through the environment: no variable may change which keys are trusted.
+# The copy trusts only those keys, whatever the committed installer bakes.
+SIGWORK="$(mktemp -d)"
+# sig_key <name>: a P-256 key pair in $SIGWORK, <name>.key and <name>.pem.
+sig_key() { release_fixture_key "$SIGWORK" "$1"; }
+# signed_installer <dest> <first-signed-version> [<key-name>...]: a copy of
+# install.sh that trusts exactly the named keys.
+signed_installer() {
+    local dest="$1" first="$2" k
+    local -a pems=()
+    shift 2
+    for k in "$@"; do pems+=("$SIGWORK/$k.pem"); done
+    release_fixture_installer "$INSTALL" "$dest" "$first" ${pems[@]+"${pems[@]}"}
+}
+# sign_release <release-dir> <key-name>: write SHA256SUMS + .sig for its tarball.
+sign_release() { release_fixture_sign "$1" "$SIGWORK/$2.key"; }
+# run_signed <installer> <release-dir> [extra args]: the download path over file://.
+run_signed() {
+    local installer="$1" rel="$2"
+    shift 2
+    LUCIDOS_RELEASE_BASE_URL="file://$rel" LUCIDOS_VERSION="$VERSION" \
+        bash "$installer" --prefix "$PREFIX" --no-launch "$@" 2>&1
+}
+if ! { sig_key primary && sig_key recovery && sig_key stranger; }; then
+    echo "FAIL: openssl could not generate a P-256 test key" >&2
+    exit 1
+fi
+SIGNED="$SIGWORK/install.sh"
+signed_installer "$SIGNED" "0.10.0" primary recovery
+PRIMARY_FP="$(release_key_fingerprint "$SIGWORK/primary.pem")"
+
 echo ""
-echo "test: a fetched helper lib that is HTML is refused and never sourced"
-# REGRESSION (clean-machine smoke, 2026-07-29): a fresh ubuntu:22.04 running
-# `curl -fsSL lucidos.dev/install.sh | sh` died with
-#   stage_runtime.sh: line 1: syntax error near unexpected token `newline'
-#   stage_runtime.sh: line 1: `<!DOCTYPE html>'
-# Cloudflare Pages answers any path it doesn't have with the landing page and a
-# 200 status, so `curl -fsSL` SUCCEEDED and the non-empty check passed — and the
-# installer sourced the landing page as a shell script. _source_libs must sniff
-# the payload BEFORE `.` runs, and fail closed. The fetch branch is taken only
-# when install.sh has no adjacent scripts/lib, so the installer is copied to a
-# checkout-less dir and the "origin" is a file:// directory.
-NOCHECKOUT="$(mktemp -d)"
-cp "$INSTALL" "$NOCHECKOUT/install.sh"
-# Every lib install.sh fetches when piped: LUCIDOS_LIBS + the lazily sourced
-# service pair (source_service_lib).
-LIBS_FETCHED="stage_runtime.sh headless_tarball.sh install_common.sh service.sh storage_root.sh loopback_curl.sh"
-for shape in doctype indented-html; do
-    LIBDIR="$(mktemp -d)"; PREFIX="$(mktemp -d)"
-    # An SPA fallback serves the landing page for EVERY unknown path, so every
-    # lib comes back as HTML — seeding just one would make the run die on the
-    # next lib's honest 404 instead of on the payload under test.
-    for f in $LIBS_FETCHED; do
-        if [ "$shape" = doctype ]; then
-            printf '<!DOCTYPE html>\n<html><head><title>Lucidos</title></head></html>\n' > "$LIBDIR/$f"
-        else
-            # Leading blank lines + indentation: the sniff looks at the first
-            # NON-BLANK line, not literally line 1.
-            printf '\n\n   <html lang="en">\n<body>not shell</body>\n' > "$LIBDIR/$f"
-        fi
+echo "test: a signed release installs and names the verifying key"
+REL="$(new_release_dir)"; sign_release "$REL" primary; PREFIX="$(mktemp -d)"
+out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && [ -x "$PREFIX/runtime/$STEM/lucidos-gateway" ]; then pass "signed release installed"; else fail "signed release did not install (rc=$rc): $out"; fi
+if echo "$out" | grep -q "Checksum verified"; then pass "the sha256 checksum still ran"; else fail "no checksum line: $out"; fi
+if echo "$out" | grep -q "Signature verified (key $PRIMARY_FP)"; then pass "prints the primary key's fingerprint"; else fail "no signature line naming $PRIMARY_FP: $out"; fi
+rm -rf "$PREFIX"
+
+echo ""
+echo "test: the recovery key verifies too"
+sign_release "$REL" recovery; PREFIX="$(mktemp -d)"
+out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "Signature verified (key $(release_key_fingerprint "$SIGWORK/recovery.pem"))"; then
+    pass "recovery-key signature accepted"
+else
+    fail "recovery-key signature refused (rc=$rc): $out"
+fi
+rm -rf "$PREFIX"
+
+# expect_refusal <label> <pattern> <installer> <release-dir>: the run fails,
+# prints <pattern>, and extracts nothing.
+expect_refusal() {
+    local label="$1" pattern="$2" installer="$3" rel="$4" out rc
+    PREFIX="$(mktemp -d)"
+    out="$(run_signed "$installer" "$rel")"; rc=$?
+    if [ $rc -ne 0 ] && echo "$out" | grep -q "$pattern"; then
+        pass "$label: refused"
+    else
+        fail "$label: expected a refusal matching '$pattern' (rc=$rc): $out"
+    fi
+    if [ -e "$PREFIX/runtime/$STEM" ]; then fail "$label: a runtime was extracted"; else pass "$label: nothing extracted"; fi
+    rm -rf "$PREFIX"
+}
+
+echo ""
+echo "test: every signature failure the network can cause fails closed"
+sign_release "$REL" primary
+mv "$REL/SHA256SUMS" "$SIGWORK/held"
+expect_refusal "missing SHA256SUMS" "Could NOT fetch the signed checksum manifest" "$SIGNED" "$REL"
+mv "$SIGWORK/held" "$REL/SHA256SUMS"; mv "$REL/SHA256SUMS.sig" "$SIGWORK/held"
+expect_refusal "missing SHA256SUMS.sig" "Could NOT fetch the signed checksum manifest" "$SIGNED" "$REL"
+expect_refusal "a mirror with one file missing" "A mirror must copy SHA256SUMS and SHA256SUMS.sig" "$SIGNED" "$REL"
+expect_refusal "a fork's unsigned release" "A fork bakes its own keys: see SECURITY.md" "$SIGNED" "$REL"
+mv "$SIGWORK/held" "$REL/SHA256SUMS.sig"
+sign_release "$REL" stranger
+expect_refusal "unknown key" "Signature verification FAILED for SHA256SUMS. Refusing to install." "$SIGNED" "$REL"
+expect_refusal "unknown key on a custom base URL" "A mirror must copy SHA256SUMS and SHA256SUMS.sig" "$SIGNED" "$REL"
+sign_release "$REL" primary
+printf '%s  lucidos-9.9.9-evil.tar.gz\n' "$(printf 'a%.0s' $(seq 1 64))" >> "$REL/SHA256SUMS"
+expect_refusal "tampered manifest" "Signature verification FAILED" "$SIGNED" "$REL"
+release_sums_line "$(printf 'a%.0s' $(seq 1 64))" "lucidos-other.tar.gz" > "$REL/SHA256SUMS"
+openssl dgst -sha256 -sign "$SIGWORK/primary.key" -out "$REL/SHA256SUMS.sig" "$REL/SHA256SUMS"
+expect_refusal "manifest without the tarball" "has no single line for $STEM.tar.gz" "$SIGNED" "$REL"
+release_sums_line "$(printf 'a%.0s' $(seq 1 64))" "$STEM.tar.gz" > "$REL/SHA256SUMS"
+openssl dgst -sha256 -sign "$SIGWORK/primary.key" -out "$REL/SHA256SUMS.sig" "$REL/SHA256SUMS"
+expect_refusal "manifest hash differs" "does not match its line in the signed SHA256SUMS" "$SIGNED" "$REL"
+NOKEYS="$SIGWORK/nokeys.sh"; signed_installer "$NOKEYS" "0.10.0"
+sign_release "$REL" primary
+expect_refusal "first-signed version set, no key baked" "Signature verification FAILED" "$NOKEYS" "$REL"
+
+echo ""
+echo "test: a release before the first signed version installs on the checksum, with a warning"
+PREDATES="$SIGWORK/predates.sh"; signed_installer "$PREDATES" "0.20.0" primary
+rm -f "$REL/SHA256SUMS" "$REL/SHA256SUMS.sig"; PREFIX="$(mktemp -d)"
+out="$(run_signed "$PREDATES" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "Lucidos $VERSION predates release signing: checksum only."; then
+    pass "older version warned and installed"
+else
+    fail "expected a predates warning and an install (rc=$rc): $out"
+fi
+rm -rf "$PREFIX"
+
+echo ""
+echo "test: with no openssl the install warns and continues on the checksum"
+NOSSL="$SIGWORK/nossl-bin"; mkdir -p "$NOSSL"
+old_ifs="$IFS"; IFS=":"
+for d in $PATH; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+        b="${f##*/}"
+        [ "$b" = "openssl" ] && continue
+        [ -x "$f" ] && [ ! -e "$NOSSL/$b" ] && ln -s "$f" "$NOSSL/$b"
     done
-    out="$(LUCIDOS_LIB_BASE_URL="file://$LIBDIR" LUCIDOS_VERSION="$VERSION" \
-            bash "$NOCHECKOUT/install.sh" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
-    if [ $rc -ne 0 ] && echo "$out" | grep -q "is HTML, not shell" \
-       && echo "$out" | grep -q "stage_runtime.sh" && echo "$out" | grep -qF "file://$LIBDIR"; then
-        pass "$shape payload refused, naming the lib and the origin"
+done
+IFS="$old_ifs"
+sign_release "$REL" primary; PREFIX="$(mktemp -d)"
+out="$(PATH="$NOSSL" run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "openssl not found: skipping the signature check." \
+    && echo "$out" | grep -q "The sha256 checksum was still verified."; then
+    pass "no openssl: warned and installed"
+else
+    fail "expected the no-openssl warning and an install (rc=$rc): $out"
+fi
+
+echo ""
+echo "test: a checksum-only runtime is verified once openssl exists"
+MARK="$PREFIX/runtime/$STEM/.checksum-only"
+if [ -f "$MARK" ]; then pass "the unverified runtime is marked"; else fail "no .checksum-only mark after a no-openssl install"; fi
+out="$(PATH="$NOSSL" run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "Runtime already installed" && [ -f "$MARK" ]; then
+    pass "still no openssl: reused, and still marked"
+else
+    fail "a no-openssl re-run did not reuse the marked runtime (rc=$rc): $out"
+fi
+sign_release "$REL" stranger
+out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "Downloading it again to verify" && [ -f "$MARK" ]; then
+    pass "openssl present, bad signature: refused, never reused"
+else
+    fail "a marked runtime with a bad signature was not refused (rc=$rc): $out"
+fi
+sign_release "$REL" primary
+out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "Signature verified (key $PRIMARY_FP)" \
+    && [ ! -e "$MARK" ] && [ -x "$PREFIX/runtime/$STEM/lucidos-gateway" ]; then
+    pass "openssl present: downloaded again, verified, mark gone"
+else
+    fail "a marked runtime was not re-verified (rc=$rc): $out"
+fi
+out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "Runtime already installed"; then
+    pass "a verified runtime is reused"
+else
+    fail "a verified runtime was downloaded again (rc=$rc): $out"
+fi
+rm -rf "$PREFIX"
+
+echo ""
+echo "test: --from-tarball verifies a signed manifest beside the tarball"
+PREFIX="$(mktemp -d)"
+out="$(bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "Signature verified (key $PRIMARY_FP)"; then pass "local signed manifest verified"; else fail "local signed manifest not verified (rc=$rc): $out"; fi
+rm -rf "$PREFIX"
+
+echo ""
+echo "test: --from-tarball replaces a checksum-only runtime only after verifying a signature"
+for initial_mode in download local; do
+    PREFIX="$(mktemp -d)"
+    MARK="$PREFIX/runtime/$STEM/.checksum-only"
+    if [ "$initial_mode" = download ]; then
+        out="$(PATH="$NOSSL" run_signed "$SIGNED" "$REL")"; rc=$?
     else
-        fail "expected an HTML refusal naming lib + origin for $shape (rc=$rc): $out"
+        out="$(PATH="$NOSSL" bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
     fi
-    # Positive proof it never reached `.`: sourcing the landing page is what
-    # produced the shell syntax error in the original failure.
-    if echo "$out" | grep -qiE "syntax error|unexpected token"; then
-        fail "the HTML lib was sourced anyway ($shape): $out"
+    if [ $rc -ne 0 ] || [ ! -f "$MARK" ]; then
+        fail "$initial_mode did not install a marked runtime without openssl (rc=$rc): $out"
+        rm -rf "$PREFIX"
+        continue
+    fi
+    stale="$PREFIX/runtime/$STEM/not-in-tarball"
+    : > "$stale"
+    out="$(PATH="$NOSSL" bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+    if [ $rc -eq 0 ] && [ -f "$stale" ] && [ -f "$MARK" ] && echo "$out" | grep -q "Runtime already installed"; then
+        pass "without openssl, the marked runtime from $initial_mode is still reused"
     else
-        pass "$shape payload never reached the shell"
+        fail "the marked runtime was not reused without openssl (rc=$rc): $out"
     fi
-    rm -rf "$LIBDIR" "$PREFIX"
+    out="$(bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+    if [ $rc -eq 0 ] && [ ! -e "$MARK" ] && [ ! -e "$stale" ] \
+        && [ -x "$PREFIX/runtime/$STEM/lucidos-gateway" ] \
+        && echo "$out" | grep -q "Signature verified (key $PRIMARY_FP)"; then
+        pass "local signature verified and the marked runtime from $initial_mode was replaced"
+    else
+        fail "the verified local tarball did not replace the marked runtime (rc=$rc): $out"
+    fi
+    out="$(PATH="$NOSSL" bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+    if [ $rc -eq 0 ] && [ ! -e "$MARK" ] && echo "$out" | grep -q "Runtime already installed"; then
+        pass "a verified runtime is not marked when reused without openssl"
+    else
+        fail "reusing a verified runtime without openssl changed its provenance (rc=$rc): $out"
+    fi
+    rm -rf "$PREFIX"
 done
 
 echo ""
-echo "test: real helper libs fetched over file:// still source and install"
-# The other half of fail-closed: the sniff must not reject legitimate shell. This
-# is also the only coverage of _source_libs' FETCH branch end to end (the piped
-# `curl … | sh` path), driven offline over file://.
-LIBDIR="$(mktemp -d)"; PREFIX="$(mktemp -d)"; REL="$(new_release_dir)"
-for f in $LIBS_FETCHED; do
-    cp "$SCRIPT_DIR/$f" "$LIBDIR/$f"
+echo "test: an unverified local runtime is never reused as a signed install"
+LOCAL_ONLY="$(mktemp -d)"
+cp "$REL/$STEM.tar.gz" "$LOCAL_ONLY/$STEM.tar.gz"
+for verify_mode in download local; do
+    PREFIX="$(mktemp -d)"
+    out="$(bash "$SIGNED" --from-tarball "$LOCAL_ONLY/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+    if [ $rc -ne 0 ] || [ ! -x "$PREFIX/runtime/$STEM/lucidos-gateway" ]; then
+        fail "unsigned --from-tarball failed (rc=$rc): $out"
+        rm -rf "$PREFIX"
+        continue
+    fi
+    stale="$PREFIX/runtime/$STEM/not-in-tarball"
+    : > "$stale"
+    if [ "$verify_mode" = download ]; then
+        out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+    else
+        out="$(bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+    fi
+    if [ $rc -eq 0 ] && [ ! -e "$stale" ] \
+        && [ -f "$PREFIX/runtime/$STEM/.signature-verified" ] \
+        && echo "$out" | grep -q "Signature verified (key $PRIMARY_FP)"; then
+        pass "unverified local runtime replaced by signed $verify_mode install"
+    else
+        fail "unverified local runtime was reused on signed $verify_mode install (rc=$rc): $out"
+    fi
+    rm -rf "$PREFIX"
 done
-out="$(LUCIDOS_LIB_BASE_URL="file://$LIBDIR" LUCIDOS_RELEASE_BASE_URL="file://$REL" \
-        LUCIDOS_VERSION="$VERSION" bash "$NOCHECKOUT/install.sh" \
-        --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
-if [ $rc -eq 0 ] && [ -x "$PREFIX/runtime/$STEM/lucidos-gateway" ]; then
-    pass "fetched helper libs sourced; the piped-install path completed"
+# A forged .signature-verified inside an unsigned tarball must not survive extraction,
+# even when the archive's top-level directory is read-only.
+FORGED_STAGE="$(mktemp -d)"
+tar -xzf "$REL/$STEM.tar.gz" -C "$FORGED_STAGE"
+: > "$FORGED_STAGE/$STEM/.signature-verified"
+tar -czf "$LOCAL_ONLY/forged.tar.gz" -C "$FORGED_STAGE" "$STEM"
+chmod 0555 "$FORGED_STAGE/$STEM"
+tar -czf "$LOCAL_ONLY/forged-ro.tar.gz" -C "$FORGED_STAGE" "$STEM"
+chmod 0755 "$FORGED_STAGE/$STEM"
+rm -rf "$FORGED_STAGE"
+for forged_name in forged.tar.gz forged-ro.tar.gz; do
+    PREFIX="$(mktemp -d)"
+    out="$(bash "$SIGNED" --from-tarball "$LOCAL_ONLY/$forged_name" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+    if [ $rc -eq 0 ] && [ ! -e "$PREFIX/runtime/$STEM/.signature-verified" ]; then
+        pass "forged .signature-verified inside $forged_name is stripped"
+    else
+        fail "forged .signature-verified survived extraction of $forged_name (rc=$rc): $out"
+    fi
+    chmod -R u+w "$PREFIX" 2>/dev/null || true
+    rm -rf "$PREFIX"
+done
+
+has_paired_sig_proof() {
+    local prefix="$1" stem="$2" tok
+    [ -f "$prefix/runtime/$stem/.signature-verified" ] || return 1
+    tok="$(cat "$prefix/runtime/$stem/.signature-verified" 2>/dev/null)" || return 1
+    [ "${#tok}" -eq 32 ] || return 1
+    [ -f "$prefix/runtime/.$stem.signature-verified.$tok" ] || return 1
+    [ "$(cat "$prefix/runtime/.$stem.signature-verified.$tok" 2>/dev/null)" = "$tok" ]
+}
+
+# An older installer could unpack a tarball containing .signature-verified without
+# stripping it, leaving an inner marker with no matching sibling proof. Both signed
+# paths must reject that leftover marker and replace the runtime.
+for verify_mode in download local; do
+    PREFIX="$(mktemp -d)"
+    out="$(bash "$SIGNED" --from-tarball "$LOCAL_ONLY/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+    if [ $rc -ne 0 ]; then
+        fail "pre-fix setup install failed (rc=$rc): $out"
+        rm -rf "$PREFIX"
+        continue
+    fi
+    : > "$PREFIX/runtime/$STEM/.signature-verified"
+    stale="$PREFIX/runtime/$STEM/not-in-tarball"
+    : > "$stale"
+    if [ "$verify_mode" = download ]; then
+        out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+    else
+        out="$(bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+    fi
+    if [ $rc -eq 0 ] && [ ! -e "$stale" ] \
+        && has_paired_sig_proof "$PREFIX" "$STEM" \
+        && echo "$out" | grep -q "Signature verified (key $PRIMARY_FP)"; then
+        pass "leftover inner .signature-verified without sibling proof replaced by signed $verify_mode"
+    else
+        fail "leftover inner .signature-verified was trusted by signed $verify_mode (rc=$rc): $out"
+    fi
+    rm -rf "$PREFIX"
+done
+
+# A signed runtime whose inner token no longer matches its sibling proof (for
+# example after an older --force install replaced the directory) is replaced too.
+PREFIX="$(mktemp -d)"
+out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && has_paired_sig_proof "$PREFIX" "$STEM"; then
+    old_tok="$(cat "$PREFIX/runtime/$STEM/.signature-verified")"
+    printf '00000000000000000000000000000000\n' > "$PREFIX/runtime/$STEM/.signature-verified"
+    stale="$PREFIX/runtime/$STEM/not-in-tarball"
+    : > "$stale"
+    out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+    if [ $rc -eq 0 ] && [ ! -e "$stale" ] \
+        && has_paired_sig_proof "$PREFIX" "$STEM" \
+        && [ "$(cat "$PREFIX/runtime/$STEM/.signature-verified")" != "$old_tok" ] \
+        && echo "$out" | grep -q "Signature verified (key $PRIMARY_FP)"; then
+        pass "mismatched inner/sibling provenance tokens trigger replacement"
+    else
+        fail "mismatched provenance tokens were trusted (rc=$rc): $out"
+    fi
 else
-    fail "expected the fetch path to install cleanly (rc=$rc): $out"
+    fail "initial signed install for mismatch test failed (rc=$rc): $out"
 fi
-rm -rf "$LIBDIR" "$PREFIX" "$REL" "$NOCHECKOUT"
+rm -rf "$PREFIX"
+
+# A failed sibling proof publish during a signed --force reinstall must leave the
+# previous verified runtime intact instead of discarding the rollback copy.
+PREFIX="$(mktemp -d)"
+FAIL_BIN="$(mktemp -d)"
+REAL_MV="$(command -v mv)"
+out="$(run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && has_paired_sig_proof "$PREFIX" "$STEM"; then
+    prev_tok="$(cat "$PREFIX/runtime/$STEM/.signature-verified")"
+    : > "$PREFIX/runtime/$STEM/keep-me"
+    cat > "$FAIL_BIN/mv" <<'FAIL_MV'
+#!/bin/sh
+case "$1" in
+    */.sibling-signature-verified)
+        : > "$FAIL_MV_FIRED"
+        exit 1 ;;
+esac
+exec "$REAL_MV" "$@"
+FAIL_MV
+    chmod +x "$FAIL_BIN/mv"
+    out="$(PATH="$FAIL_BIN:$PATH" \
+        FAIL_MV_FIRED="$FAIL_BIN/fired" \
+        REAL_MV="$REAL_MV" \
+        bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --force --no-launch 2>&1)"; rc=$?
+    if [ $rc -ne 0 ] && [ -f "$FAIL_BIN/fired" ] \
+        && [ -f "$PREFIX/runtime/$STEM/keep-me" ] \
+        && has_paired_sig_proof "$PREFIX" "$STEM" \
+        && [ "$(cat "$PREFIX/runtime/$STEM/.signature-verified")" = "$prev_tok" ]; then
+        pass "failed sibling proof publish preserves previous runtime and its proof"
+    else
+        fail "failed sibling proof publish broke previous runtime (rc=$rc): $out"
+    fi
+else
+    fail "initial signed install for proof-failure test failed (rc=$rc): $out"
+fi
+rm -rf "$PREFIX" "$FAIL_BIN"
+
+# Concurrent signed installs must leave a valid matching token pair so a later
+# install recognizes the active runtime as verified without re-downloading.
+PREFIX="$(mktemp -d)"
+CONC_BIN="$(mktemp -d)"
+REAL_MV="$(command -v mv)"
+CLEAN_PATH="$PATH"
+cat > "$CONC_BIN/mv" <<'CONC_MV'
+#!/bin/sh
+"$REAL_MV" "$@" || exit $?
+if [ ! -f "$CONC_FIRED" ] && [ "$2" = "$CONC_PREFIX/runtime/$CONC_STEM" ]; then
+    : > "$CONC_FIRED"
+    if PATH="$CONC_CLEAN_PATH" bash "$CONC_INSTALLER" \
+        --from-tarball "$CONC_TARBALL" --prefix "$CONC_PREFIX" --force --no-launch >/dev/null 2>&1 \
+        && [ -f "$CONC_PREFIX/runtime/$CONC_STEM/.signature-verified" ]; then
+        cat "$CONC_PREFIX/runtime/$CONC_STEM/.signature-verified" > "$CONC_B_TOKEN"
+    else
+        exit 1
+    fi
+fi
+CONC_MV
+chmod +x "$CONC_BIN/mv"
+out="$(PATH="$CONC_BIN:$PATH" \
+    REAL_MV="$REAL_MV" \
+    CONC_FIRED="$CONC_BIN/fired" \
+    CONC_PREFIX="$PREFIX" \
+    CONC_STEM="$STEM" \
+    CONC_CLEAN_PATH="$CLEAN_PATH" \
+    CONC_INSTALLER="$SIGNED" \
+    CONC_TARBALL="$REL/$STEM.tar.gz" \
+    CONC_B_TOKEN="$CONC_BIN/b-token" \
+    run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && [ -s "$CONC_BIN/b-token" ] && has_paired_sig_proof "$PREFIX" "$STEM" \
+    && [ "$(cat "$PREFIX/runtime/$STEM/.signature-verified")" = "$(cat "$CONC_BIN/b-token")" ]; then
+    out2="$(run_signed "$SIGNED" "$REL")"; rc2=$?
+    if [ $rc2 -eq 0 ] && echo "$out2" | grep -q "Runtime already installed"; then
+        pass "concurrent signed installs preserve matching provenance proof"
+    else
+        fail "follow-up signed install rejected concurrent runtime proof (rc=$rc2): $out2"
+    fi
+else
+    fail "concurrent signed installs corrupted provenance proof (rc=$rc): $out"
+fi
+rm -rf "$PREFIX" "$CONC_BIN"
+
+# A concurrent unsigned install arriving while a signed download is in flight must
+# not be reused by extract_tarball after the download verifies its signature.
+PREFIX="$(mktemp -d)"
+RACE_BIN="$(mktemp -d)"
+REAL_CURL="$(command -v curl)"
+cat > "$RACE_BIN/curl" <<'RACE_CURL'
+#!/bin/sh
+if [ ! -f "$RACE_FIRED" ]; then
+    : > "$RACE_FIRED"
+    if bash "$RACE_INSTALLER" --from-tarball "$RACE_TARBALL" --prefix "$RACE_PREFIX" --no-launch >/dev/null 2>&1 \
+        && [ -x "$RACE_PREFIX/runtime/$RACE_STEM/lucidos-gateway" ] \
+        && : > "$RACE_PREFIX/runtime/$RACE_STEM/not-in-tarball"; then
+        : > "$RACE_SEEDED"
+    else
+        exit 1
+    fi
+fi
+exec "$RACE_REAL_CURL" "$@"
+RACE_CURL
+chmod +x "$RACE_BIN/curl"
+out="$(PATH="$RACE_BIN:$PATH" \
+    RACE_FIRED="$RACE_BIN/fired" \
+    RACE_SEEDED="$RACE_BIN/seeded" \
+    RACE_INSTALLER="$SIGNED" \
+    RACE_TARBALL="$LOCAL_ONLY/$STEM.tar.gz" \
+    RACE_PREFIX="$PREFIX" \
+    RACE_STEM="$STEM" \
+    RACE_REAL_CURL="$REAL_CURL" \
+    run_signed "$SIGNED" "$REL")"; rc=$?
+if [ $rc -eq 0 ] && [ -f "$RACE_BIN/seeded" ] \
+    && [ ! -e "$PREFIX/runtime/$STEM/not-in-tarball" ] \
+    && has_paired_sig_proof "$PREFIX" "$STEM"; then
+    pass "signed download replaces a concurrent unsigned runtime installed mid-download"
+else
+    fail "signed download reused a concurrent unsigned runtime (rc=$rc): $out"
+fi
+rm -rf "$PREFIX" "$RACE_BIN" "$LOCAL_ONLY"
+
+sign_release "$REL" stranger; PREFIX="$(mktemp -d)"
+out="$(bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && [ ! -e "$PREFIX/runtime/$STEM" ] && echo "$out" | grep -q "Signature verification FAILED"; then
+    pass "local manifest signed by an unknown key refused"
+else
+    fail "expected a local signature refusal (rc=$rc): $out"
+fi
+if echo "$out" | grep -q "A mirror must"; then
+    fail "a local refusal talks about mirrors: $out"
+else
+    pass "a local refusal does not talk about mirrors"
+fi
+rm -rf "$PREFIX"
+rm -f "$REL/SHA256SUMS.sig"; PREFIX="$(mktemp -d)"
+out="$(bash "$SIGNED" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "found only one of"; then pass "a lone SHA256SUMS refused"; else fail "expected a lone-manifest refusal (rc=$rc): $out"; fi
+rm -rf "$PREFIX"
+
+echo ""
+echo "test: --from-tarball with no manifest says the signature was not checked"
+rm -f "$REL/SHA256SUMS" "$REL/SHA256SUMS.sig"
+# local_unsigned <installer>: install $REL's tarball with no manifest beside it.
+local_unsigned() {
+    PREFIX="$(mktemp -d)"
+    out="$(bash "$1" --from-tarball "$REL/$STEM.tar.gz" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+    [ -x "$PREFIX/runtime/$STEM/lucidos-gateway" ] || rc=1
+    rm -rf "$PREFIX"
+}
+local_unsigned "$SIGNED"
+if [ $rc -eq 0 ] && echo "$out" | grep -q "The release signature was NOT checked"; then
+    pass "warned and installed"
+else
+    fail "expected a not-checked warning and an install (rc=$rc): $out"
+fi
+for quiet in "$PREDATES" "$PLAIN_INSTALL"; do
+    local_unsigned "$quiet"
+    if [ $rc -eq 0 ] && ! echo "$out" | grep -q "NOT checked"; then
+        pass "no warning when the release needs no signature"
+    else
+        fail "warned about a signature the release does not need (rc=$rc): $out"
+    fi
+done
+rm -rf "$REL"
+
+echo ""
+echo "test: no variable or flag changes the trusted keys or the first signed version"
+if grep -qE '^LUCIDOS_FIRST_SIGNED_VERSION="[0-9.]*"$' "$INSTALL"; then
+    pass "LUCIDOS_FIRST_SIGNED_VERSION is a plain literal"
+else
+    fail "LUCIDOS_FIRST_SIGNED_VERSION is not a plain literal assignment"
+fi
+if grep -nE 'LUCIDOS_FIRST_SIGNED_VERSION=' "$INSTALL" | grep -vqE '^[0-9]+:LUCIDOS_FIRST_SIGNED_VERSION="[0-9.]*"$'; then
+    fail "LUCIDOS_FIRST_SIGNED_VERSION is assigned somewhere else"
+else
+    pass "LUCIDOS_FIRST_SIGNED_VERSION is assigned once"
+fi
+if [ "$(grep -vE '^[[:space:]]*#' "$INSTALL" | grep -c "release_signing_keys")" -eq 2 ] \
+    && grep -q "release_signing_keys > \"\$keys\"" "$INSTALL"; then
+    pass "the keys come only from the baked release_signing_keys"
+else
+    fail "release_signing_keys is defined or read somewhere unexpected"
+fi
+if grep -q "    cat <<'LUCIDOS_RELEASE_KEYS'" "$INSTALL"; then
+    pass "the key block is a quoted heredoc (nothing expands into it)"
+else
+    fail "the key block is not a quoted heredoc"
+fi
+
+echo ""
+echo "test: SECURITY.md lists exactly the baked keys' fingerprints"
+baked_fps="$(sed -n "/^    cat <<'LUCIDOS_RELEASE_KEYS'\$/,/^LUCIDOS_RELEASE_KEYS\$/p" "$INSTALL" \
+    | sed '1d;$d' > "$SIGWORK/baked.pem"
+    awk -v dir="$SIGWORK" '
+        $0 == "-----BEGIN PUBLIC KEY-----" { n++; f = dir "/baked" n ".pem" }
+        f != "" { print > f }
+        $0 == "-----END PUBLIC KEY-----" { close(f); f = "" }' "$SIGWORK/baked.pem"
+    for pem in "$SIGWORK"/baked[0-9]*.pem; do
+        [ -f "$pem" ] && release_key_fingerprint "$pem"
+    done | sort)"
+# shellcheck disable=SC2016 # the backticks are literal markdown, not a command
+listed_fps="$(sed -n '/^<!-- release-key-fingerprints/,/^<!-- \/release-key-fingerprints -->/p' "$PROJECT_DIR/SECURITY.md" \
+    | sed -n 's/^- `\([0-9a-f]\{64\}\)`.*/\1/p' | sort)"
+if [ "$baked_fps" = "$listed_fps" ]; then
+    pass "SECURITY.md and install.sh agree (${baked_fps:-no keys yet})"
+else
+    fail "SECURITY.md lists '$listed_fps' but install.sh bakes '$baked_fps'"
+fi
+if [ -z "$baked_fps" ] && ! grep -qE '^LUCIDOS_FIRST_SIGNED_VERSION=""$' "$INSTALL"; then
+    fail "a first signed version is set but no key is baked: every install would fail"
+else
+    pass "a first signed version is set only with a baked key"
+fi
+
+echo ""
+echo "test: the committed install.sh refuses a release signed by any other key"
+# Runs install.sh itself, never a fixture copy: the real baked keys must refuse.
+FIRST_SIGNED="$(sed -n 's/^LUCIDOS_FIRST_SIGNED_VERSION="\([^"]*\)"$/\1/p' "$INSTALL")"
+if [ -z "$FIRST_SIGNED" ]; then
+    pass "this tree does not sign (SECURITY.md, Mirrors and forks): nothing to refuse"
+else
+    REL="$(VERSION="$FIRST_SIGNED" new_release_dir)"
+    FIRST_STEM="$(headless_tarball_stem "$FIRST_SIGNED" "$TRIPLE")"
+    VERSION="$FIRST_SIGNED" STEM="$FIRST_STEM" expect_refusal "committed installer, unsigned release" \
+        "Could NOT fetch the signed checksum manifest" "$INSTALL" "$REL"
+    sign_release "$REL" stranger
+    VERSION="$FIRST_SIGNED" STEM="$FIRST_STEM" expect_refusal "committed installer, unknown key" \
+        "Signature verification FAILED" "$INSTALL" "$REL"
+    # The same release installs once its key is trusted, so only the key refused it.
+    signed_installer "$SIGWORK/trusts-stranger.sh" "$FIRST_SIGNED" stranger
+    PREFIX="$(mktemp -d)"
+    out="$(VERSION="$FIRST_SIGNED" run_signed "$SIGWORK/trusts-stranger.sh" "$REL")"; rc=$?
+    if [ $rc -eq 0 ] && [ -x "$PREFIX/runtime/$FIRST_STEM/lucidos-gateway" ]; then
+        pass "the same release installs when its key is baked"
+    else
+        fail "the control install failed (rc=$rc): $out"
+    fi
+    rm -rf "$PREFIX" "$REL"
+fi
+rm -rf "$SIGWORK"
+
+# ── INTEGRATION: a piped install runs only what its reader read (I1) ─────────
+echo ""
+echo "test: the front doors fetch, source and execute no helper code"
+# A piped `curl … | sh` has no checkout. The front doors used to fetch their
+# helper libs from the origin and source them, so the code that ran was not
+# the code a reader had read. They now carry those libs inline. Neither may
+# source anything or name a lib URL.
+for f in "$INSTALL" "$PROJECT_DIR/uninstall.sh"; do
+    name="$(basename "$f")"
+    hits="$(grep -vE '^[[:space:]]*#' "$f" \
+        | grep -nE '^[[:space:]]*(\.|source)[[:space:]]|scripts/lib' || true)"
+    if [ -z "$hits" ]; then
+        pass "$name sources nothing and names no lib URL"
+    else
+        fail "$name still sources or fetches helper code:
+$hits"
+    fi
+done
+if "$PROJECT_DIR/scripts/sync-installer-libs.sh" --check "$PROJECT_DIR" >/dev/null 2>&1; then
+    pass "the inlined blocks equal scripts/lib"
+else
+    fail "the inlined blocks drifted from scripts/lib: run scripts/sync-installer-libs.sh"
+fi
+
+echo ""
+echo "test: install.sh installs from a directory with no scripts/lib and a dead origin"
+# The piped shape, offline: no checkout beside the script, and an installer
+# URL that answers nothing. A run that still needed the origin for code
+# would die here. The release itself comes over file://.
+NOCHECKOUT="$(mktemp -d)"; PREFIX="$(mktemp -d)"; REL="$(new_release_dir)"
+cp "$PLAIN_INSTALL" "$NOCHECKOUT/install.sh"
+out="$(LUCIDOS_INSTALL_URL="file://$NOCHECKOUT/dead/install.sh" \
+        LUCIDOS_RELEASE_BASE_URL="file://$REL" LUCIDOS_VERSION="$VERSION" \
+        bash "$NOCHECKOUT/install.sh" --prefix "$PREFIX" --no-launch 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && [ -x "$PREFIX/runtime/$STEM/lucidos-gateway" ]; then
+    pass "the self-contained installer completed with nothing to fetch but the release"
+else
+    fail "expected the checkout-less install to complete (rc=$rc): $out"
+fi
+if echo "$out" | grep -qi "helper lib"; then
+    fail "the installer still announced a helper-lib fetch: $out"
+else
+    pass "no helper-lib fetch was announced"
+fi
+rm -rf "$PREFIX" "$REL" "$NOCHECKOUT"
 
 # ── uninstall_hint: never name a file the user does not have ─────────────────
 echo ""
@@ -784,13 +1363,13 @@ rm -rf "$STOP_DIR"
 # ── INTEGRATION: the FETCHED UNINSTALLER gets the same soft-404 treatment ─────
 echo ""
 echo "test: a fetched uninstaller that is HTML is refused and never exec'd"
-# The lib sniff above guards `.` (source). dispatch_uninstall guards the OTHER
-# place unknown remote content reaches a shell: `exec bash -c "$payload"`. It was
-# unguarded until the 2026-07-30 docs audit, and it was NOT hypothetical: the
-# site publisher then uploaded install.sh and scripts/lib/*.sh but not uninstall.sh,
-# so <origin>/uninstall.sh soft-404ed and a piped `install.sh --uninstall` handed the
-# landing page to bash. Same shape as the lib test: a checkout-less install.sh
-# (so the sibling-uninstall.sh branch is skipped) against a file:// "origin".
+# dispatch_uninstall is where unknown remote content reaches a shell:
+# `exec bash -s`. It was unguarded until a docs audit, and it was
+# NOT hypothetical: the site publisher then uploaded install.sh but not
+# uninstall.sh, so <origin>/uninstall.sh soft-404ed and a piped
+# `install.sh --uninstall` handed the landing page to bash. A checkout-less
+# install.sh (so the sibling-uninstall.sh branch is skipped) runs against a
+# file:// "origin".
 NOCHECKOUT="$(mktemp -d)"
 cp "$INSTALL" "$NOCHECKOUT/install.sh"
 for flag in --uninstall --list; do
@@ -804,7 +1383,7 @@ for flag in --uninstall --list; do
     else
         fail "expected an HTML refusal naming the origin for $flag (rc=$rc): $out"
     fi
-    # Positive proof it never reached `exec bash -c`: that is what turns the
+    # Positive proof it never reached `exec bash -s`: that is what turns the
     # landing page into shell syntax errors.
     if echo "$out" | grep -qiE "syntax error|unexpected token"; then
         fail "the HTML uninstaller was exec'd anyway ($flag): $out"
@@ -819,36 +1398,16 @@ echo "test: the real uninstaller fetched over file:// is exec'd and runs"
 # Fail-closed's other half: the sniff must not reject legitimate shell. --list on
 # an empty prefix is read-only (it touches no service, no data dir), so this is
 # the safe end-to-end proof that the fetch+exec path still works.
-UDIR="$(mktemp -d)"; PREFIX="$(mktemp -d)"; LIBDIR="$(mktemp -d)"
+UDIR="$(mktemp -d)"; PREFIX="$(mktemp -d)"
 cp "$PROJECT_DIR/uninstall.sh" "$UDIR/uninstall.sh"
-cp "$SCRIPT_DIR/service.sh" "$SCRIPT_DIR/install_common.sh" "$LIBDIR/"
-out="$(LUCIDOS_UNINSTALL_URL="file://$UDIR/uninstall.sh" LUCIDOS_LIB_BASE_URL="file://$LIBDIR" \
+out="$(LUCIDOS_UNINSTALL_URL="file://$UDIR/uninstall.sh" \
         bash "$NOCHECKOUT/install.sh" --list --prefix "$PREFIX" 2>&1)"; rc=$?
 if [ $rc -eq 0 ] && echo "$out" | grep -qi "Lucidos uninstaller"; then
     pass "the fetched uninstaller was exec'd and produced its own banner"
 else
     fail "expected the fetched uninstaller to run (rc=$rc): $out"
 fi
-rm -rf "$PREFIX" "$LIBDIR"
-
-echo ""
-echo "test: uninstall.sh refuses a soft-404 service.sh instead of sourcing it"
-# uninstall.sh has its own lib fetch (source_service_lib), separate from
-# install.sh's _source_libs, and it is the likeliest of all these sites to meet a
-# soft-404: the standalone `curl … /uninstall.sh | sh` path derives its lib base
-# from the same origin that already soft-404s uninstall.sh itself. Reached here
-# through install.sh --list, which execs the fetched uninstaller.
-PREFIX="$(mktemp -d)"; LIBDIR="$(mktemp -d)"
-printf '<!DOCTYPE html>\n<html><head><title>Lucidos</title></head></html>\n' > "$LIBDIR/service.sh"
-out="$(LUCIDOS_UNINSTALL_URL="file://$UDIR/uninstall.sh" LUCIDOS_LIB_BASE_URL="file://$LIBDIR" \
-        bash "$NOCHECKOUT/install.sh" --list --prefix "$PREFIX" 2>&1)"; rc=$?
-if [ $rc -ne 0 ] && echo "$out" | grep -q "is not a shell script" \
-   && ! echo "$out" | grep -qiE "syntax error|unexpected token"; then
-    pass "an HTML service.sh is refused before it reaches the shell"
-else
-    fail "expected uninstall.sh to refuse an HTML service.sh (rc=$rc): $out"
-fi
-rm -rf "$UDIR" "$PREFIX" "$LIBDIR" "$NOCHECKOUT"
+rm -rf "$UDIR" "$PREFIX" "$NOCHECKOUT"
 
 # ── INTEGRATION: --dev routing (no compile — just assert the branch is taken) ─
 echo ""

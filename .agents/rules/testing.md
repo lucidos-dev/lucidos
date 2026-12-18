@@ -49,7 +49,7 @@ Every e2e script sends a whole suite to GitHub's runners when it can (ADRs 0382,
 - **What runs where.** Linux runs API, WASM, embedder, `chromium` and `mobile`. macOS runs the WebKit projects. A spec with a `@real-claude-code` test runs on this host as the local leg. Every other spec meets the *fake Claude Code*.
 - **Tag a test `@real-claude-code` when it needs real model behaviour**: resume memory, interrupts, mid-turn messages, session recall in side questions, tool use. An untagged test gets only `Say exactly: "X"` answered and the fake's `no rule` reply otherwise (ADR 0388). A side-question card test may script its answer through the fake (ADR 0687).
 - **What gets pushed.** HEAD, or the commit `--commit <sha>` names, stripped and scanned like a release, as a parentless commit on an `e2e/<run-id>` branch of the mirror. A named commit runs no local leg.
-- **Main check.** The engine runs `e2e-github.sh main-check --commit <sha>` with no local fallback. Exit 76 means no verdict (ADR 0464). ADR 0748 lists the frontend checks.
+- **Main check.** Software Factory (`scripts/main-check-factory/README.md`) dispatches the post-landing GitHub check with no local fallback (ADR 0464, ADR 0748).
 - **No secrets in the workflow, ever.** `./scripts/check-e2e-workflow.sh` enforces its limits.
 - **Harness changes stay runner-safe.** A shard reaches Postgres only through `shared_pg_psql` and `LUCIDOS_EXTERNAL_PG_PORT`, since macOS runners have no Docker. Shell must work under GNU and BSD tools.
 

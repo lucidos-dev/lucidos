@@ -28,6 +28,20 @@ fn stub_driver_prompted(
     script_tail: &str,
     resume: Option<&str>,
 ) -> StubSession {
+    stub_driver_with_context(
+        system_prompt,
+        Some(STUB_SESSION_CONTEXT.into()),
+        script_tail,
+        resume,
+    )
+}
+
+fn stub_driver_with_context(
+    system_prompt: &str,
+    session_context: Option<crate::runtime::agent_runtime::SessionContextBlock>,
+    script_tail: &str,
+    resume: Option<&str>,
+) -> StubSession {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let args_log = tmp.path().join("args.log");
     let stdin_log = tmp.path().join("stdin.log");
@@ -44,7 +58,7 @@ fn stub_driver_prompted(
         codex_bin: script.into_os_string(),
         worktree_path: tmp.path().to_path_buf(),
         system_prompt: Some(system_prompt.into()),
-        session_context: Some(STUB_SESSION_CONTEXT.into()),
+        session_context,
         model: None,
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
@@ -715,4 +729,152 @@ async fn rejected_before_the_result(agent: &mut RunningAgent) -> uuid::Uuid {
         }
     }
     rejected.expect("the rejected input is named before the Result")
+}
+
+#[tokio::test]
+async fn run_turn_honors_cancel_and_interrupt_before_spawning_codex() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let spawned_marker = tmp.path().join("spawned");
+    let script = tmp.path().join("codex-stub.sh");
+    write_stub_executable(
+        &script,
+        &format!("#!/bin/sh\ntouch {}\n", spawned_marker.display()),
+    );
+    let config = CodexConfig {
+        codex_bin: script.into_os_string(),
+        worktree_path: tmp.path().to_path_buf(),
+        system_prompt: None,
+        session_context: None,
+        model: None,
+        reasoning_effort: None,
+        sandbox_writable_roots: Vec::new(),
+        sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+        login_shell: true,
+        env_removed: Vec::new(),
+        env: Vec::new(),
+    };
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (_input_tx, mut input_rx) = mpsc::unbounded_channel();
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    let (_withdraw_tx, mut withdraw_rx) = mpsc::unbounded_channel();
+    let mut queue = VecDeque::new();
+    let mut tracker = TurnTracker::new(None);
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let cancelled_outcome = run_turn(
+        &config,
+        &mut tracker,
+        AgentInput {
+            defer_on_steer_failure: false,
+            text: "should not spawn".into(),
+            images: vec![],
+            uuid: uuid::Uuid::new_v4(),
+        },
+        &events_tx,
+        &mut input_rx,
+        &mut control_rx,
+        &mut withdraw_rx,
+        &mut queue,
+        &cancel,
+    )
+    .await;
+    assert!(matches!(cancelled_outcome, TurnOutcome::Shutdown));
+    assert!(
+        !spawned_marker.exists(),
+        "cancelled turn must not spawn codex"
+    );
+
+    let live_cancel = CancellationToken::new();
+    let interrupted_uuid = uuid::Uuid::new_v4();
+    control_tx.send(ControlRequest::Interrupt).unwrap();
+    let interrupted_outcome = run_turn(
+        &config,
+        &mut tracker,
+        AgentInput {
+            defer_on_steer_failure: false,
+            text: "interrupted".into(),
+            images: vec![],
+            uuid: interrupted_uuid,
+        },
+        &events_tx,
+        &mut input_rx,
+        &mut control_rx,
+        &mut withdraw_rx,
+        &mut queue,
+        &live_cancel,
+    )
+    .await;
+    assert!(matches!(interrupted_outcome, TurnOutcome::Continue));
+    assert!(
+        !spawned_marker.exists(),
+        "interrupted turn must not spawn codex"
+    );
+    let mut saw_rejected = false;
+    let mut saw_interrupted = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        match ev {
+            AgentEvent::InputRejected { input } if input == interrupted_uuid => {
+                saw_rejected = true;
+            }
+            AgentEvent::Result { turn_end, .. }
+                if turn_end.as_ref().map(|f| f.status) == Some(TurnEndStatus::Interrupted) =>
+            {
+                saw_interrupted = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_rejected, "expected InputRejected before Result");
+    assert!(saw_interrupted, "expected Interrupted Result");
+}
+
+#[tokio::test]
+async fn first_turn_attaches_session_context_images() {
+    let context = crate::runtime::agent_runtime::SessionContextBlock {
+        text: STUB_SESSION_CONTEXT.into(),
+        images: vec![crate::engine::types::ChatImage {
+            base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC".into(),
+            mime_type: "image/png".into(),
+        }],
+    };
+    let mut session = stub_driver_with_context(
+        "SYSPROMPT",
+        Some(context),
+        &format!("cat <<'JSONL_EOF'\n{HAPPY_TURN}\nJSONL_EOF\n"),
+        None,
+    );
+    session
+        .agent
+        .input_tx
+        .send(AgentInput {
+            defer_on_steer_failure: false,
+            text: "Continue from earlier image".into(),
+            images: vec![],
+            uuid: uuid::Uuid::new_v4(),
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            next_event(&mut session.agent).await,
+            AgentEvent::Result { .. }
+        ) {
+            break;
+        }
+    }
+    drop(session.agent.input_tx);
+    assert!(matches!(
+        recv(&mut session.agent.events_rx).await,
+        AgentEvent::Exited { .. }
+    ));
+    let invocations = logged_invocations(&session.args_log);
+    assert_eq!(invocations.len(), 1);
+    assert!(
+        invocations[0].contains("-i ") && invocations[0].contains(".png"),
+        "expected session context image flag on first turn: {:?}",
+        invocations[0]
+    );
+    let stdin = std::fs::read_to_string(&session.stdin_log).unwrap();
+    assert!(stdin.contains(STUB_SESSION_CONTEXT));
+    assert!(stdin.contains("Continue from earlier image"));
 }

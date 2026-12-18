@@ -25,6 +25,19 @@ pub struct QuestionOption {
     pub quiet: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emits: Option<OptionDomainEvent>,
+}
+
+/// A domain event recorded only when a device picks this option.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct OptionDomainEvent {
+    pub event_type: String,
+    pub payload: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_event_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

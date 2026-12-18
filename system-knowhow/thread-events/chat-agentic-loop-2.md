@@ -25,9 +25,11 @@ Two checks apply. The in-memory `AgentSession::external_terminal_emitted` flag i
 
 The session payload enums use these wire values. `SessionContinuity` is tagged by `kind`.
 Its `fresh` variant carries a `FreshSessionReason` in `reason`.
-`workspace-relocated` means the gateway moved the workspace and could not carry over that Claude Code session.
-The Lucidos conversation and original Claude Code files remain intact.
+`workspace-relocated` means the gateway moved the workspace and could not carry over the coding-agent session.
+The Lucidos conversation and original session files remain intact.
 Its `handoff` variant carries a `HandoffOpening` in `opening` and the opening text in `message`.
+Optional `fork_sha` on `SessionStarted` records the parent branch HEAD a fresh integrated sub-thread forked from.
+It projects monotonically onto `thread_summaries.coding_agent_fork_sha` so resumes and handoffs keep the original fork point.
 
 <!-- generated:begin SandboxMode -->
 SandboxMode wire values:
@@ -95,9 +97,9 @@ SessionStart wire values:
 - `on-next-input`
 <!-- generated:end -->
 
-## Coding agent (Claude Code / Codex / Pi)
+## Coding agent events
 
-The `CodingAgent*` family covers Claude Code, Codex and Pi. Variants carry `coding_agent: CodingAgent`, default `ClaudeCode`, with `#[serde(alias = "agent")]` so pre-rename rows decode. Each variant has a `#[serde(alias = "ClaudeCode<X>")]` for its pre-rename name. Write new code against the `CodingAgent*` form.
+The `CodingAgent*` family covers Claude Code, Codex, Pi and Copilot. Most variants carry `coding_agent: CodingAgent`, default `ClaudeCode`, with `#[serde(alias = "agent")]` where pre-rename rows used `agent`. Some variants, such as `CodingAgentPermissionRequest`, omit `coding_agent`. Pre-rename variants keep legacy serde aliases (`ClaudeCode<X>`, `CCSettingsChanged`, and `CcThreadSpawned`). Write new code against the `CodingAgent*` form.
 
 **`system-knowhow/coding-agent-events.md` has the full payload shapes, the `CodingAgentIdled` field reference, the `UserQuestion` vs `CodingAgentPermission` distinction, and the no-`CodingAgentErrored` gap.** This table is the index.
 

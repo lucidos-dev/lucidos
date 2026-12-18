@@ -60,7 +60,7 @@ seconds, bound to one device and one thread, held in memory. The query
 - A restart drops live tickets. The cost is one retry, inside a call setup the
   person is watching.
 - Agents and scripts are refused at the mint, as they were at the upgrade.
-- A workspace opened through another gateway still cannot call (ADR 0591).
+- Both gateways must support socket relay (ADR 0591). A new call mints a fresh ticket through the same paired route.
 
 ## Alternatives considered
 

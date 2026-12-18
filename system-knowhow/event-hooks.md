@@ -63,8 +63,9 @@ busy event costs a script start only when the event matches.
 
 **Arming binds every file in the folder.** A helper the script imports is
 content too. After any edit in the folder, an armed hook is *changed*. A
-changed hook refuses its events until the owner arms the new content or
-disarms it. A link anywhere in the folder makes the hook invalid.
+changed enforcing hook refuses its events, and a changed observing hook stops
+running without blocking, until the owner arms the new content or disarms it. A
+link anywhere in the folder makes the hook invalid.
 
 **A hook keeps no state in its folder.** Each ask copies the folder, checks
 the copy against the arming, and runs the copy. The agent sandbox makes that
@@ -80,7 +81,7 @@ Only the owner can confirm a plugin install that includes hooks.
 
 An update asks again when it adds a hook or changes its event type.
 A hook on the same event keeps the owner's arming choice. If the update
-receipt asks you to review a hook, open **Settings > Event Hooks** and review
+receipt asks you to review a hook, open **Settings → Event Hooks** and review
 its installed content before arming it. The list shows which plugin owns
 the hook. Uninstall the plugin to remove its hooks and end their armings.
 
@@ -232,13 +233,39 @@ What the actor sees:
   stopped it".
 - **An Apply**: it fails, and the API answers `400` with the hook's reason.
 
+## Observing mode (dry-run)
+
+Arm a hook in **observing** mode to test it on live events without blocking
+work. Pick **Observe** in Settings → Event Hooks, or run
+`lucidos hooks arm --slug <slug> --observe`. Promoting an observing hook to
+enforcing, or stepping an enforcing hook down to observing, takes one owner
+action and no file edits.
+
+Observing hooks run off the critical path. Once all enforcing hooks allow an
+event, Lucidos runs matching observing hooks in the background under a 4-slot
+concurrency limit. An observing hook never blocks the event, commits returned
+domain events, or parks a `needs-input` card. It also adds no arguments to the
+composer or agent tools.
+
+Every non-skipped observing run records `EventHookObserved` with `slug`,
+`event_type`, `duration_ms`, `returned_event_count`, `outcome`, optional
+`argument`, and a bounded secret-masked `reason`. Condition-mismatched skips
+emit nothing. The outcomes are `allowed`, `refused`, `needs-input`,
+`timed-out`, `crashed`, `invalid-answer`, `changed` and `unavailable`.
+
+Read observations with `lucidos events query --type EventHookObserved`.
+Settings → Event Hooks also shows a 7-day summary on each observing row. If a
+file in an observing hook's folder changes, Lucidos marks it *changed*, stops
+running the unapproved script without blocking, and records `outcome: changed`.
+
 ## Arming
 
-The owner arms a hook in Settings > Event Hooks, or with
-`lucidos hooks arm --slug <slug>`. An agent can ask: its arm needs a
-`--reason` and the owner's Allow once. No hook can stop arming, disarming or
-removing a hook. The commands are in `system-knowhow/lucidos-cli/subcommands-9.md`
-§ `lucidos hooks list | arm | disarm | remove`.
+The owner arms a hook in Settings → Event Hooks, or with
+`lucidos hooks arm --slug <slug>` (add `--observe` for dry-run). An agent can
+ask: its arm needs a `--reason` and the owner's Allow once, bound to both the
+content hash and the mode. No hook can stop arming, disarming or removing a
+hook. The commands are in `system-knowhow/lucidos-cli/subcommands-9.md` §
+`lucidos hooks list | choices | arm | disarm | remove`.
 
 Test the script before you arm it. Pipe a sample object into it, and check
 that it prints an answer:
@@ -307,13 +334,87 @@ can trust it.
 
 ### Shadow checks for changes
 
-Proposal and Apply shadow checks let an armed hook observe the candidate
-a built-in plan check evaluated. They run for held and clear candidates,
-including proposals evaluated during recovery. The request
-includes `thread_id` and `change_context`. Paths that cannot be passed
-unchanged through secret masking cause an unavailable verdict.
+Two observation paths run alongside the built-in gates:
 
-Shadow replies are diagnostic. They neither gate a change nor append
-events. The engine logs both decisions and the armed hook content hash
-under `[ChangeHookShadow]`. An unavailable verdict does not count as a
-match.
+- The legacy plan probes (ChangeProposalChecked and ChangeApplyChecked)
+  compare plan decisions only. They include `thread_id` and `change_context`.
+  The engine logs the verdicts and armed hash under `[ChangeHookShadow]`.
+  An unavailable verdict does not count as a match.
+- The `ChangeProposed` and `ChangeApplyRequested` observing hooks receive the
+  exact `commit_sha` and `snapshot_sha`, respectively. The observing request
+  carries `built_in_refused` when the built-in verdict is available. Compare it
+  with the hook verdict even when the built-in gate holds the candidate.
+  Read the observation outcomes with `lucidos events query --type EventHookObserved`.
+
+Neither path can block a change, nudge an agent, or append events returned by
+its hook. Paths that cannot pass through secret masking unchanged cause an
+unavailable verdict. An observing result does not replace the built-in gate.
+
+### Software Factory evidence during shadow verification
+
+<!-- domain-event: SoftwareFactoryPlanProposed: repository plan or acknowledgment -->
+<!-- domain-event: SoftwareFactoryPlanApproved: device-selected plan option -->
+<!-- domain-event: HardeningPassed: repository suite runner certificate -->
+<!-- domain-event: HardeningCarried: landing hook certificate -->
+
+The Lucidos repository writes domain evidence alongside legacy markers.
+Use canonical `repo_root` and exact `branch_name` in every evidence payload.
+Do not supply `actor`; the engine stamps it.
+
+`SoftwareFactoryPlanProposed` records `kind: "proposed"`, `plan_kind`,
+`plan_path` and `plan_version`. The version is a SHA-256 of the committed plan
+with its Proposed or Approved status normalized to Approved. List tappable
+fork versions in `variants` before showing the card. This is an example of
+one option, with the proposal ID returned by the event writer:
+
+```json
+{
+  "label": "Commit plan for later",
+  "emits": {
+    "event_type": "SoftwareFactoryPlanApproved",
+    "ref_event_id": "5181a730-5b86-4230-a907-8c6043e9ca93",
+    "digest": "1111111111111111111111111111111111111111111111111111111111111111",
+    "payload": {
+      "summary": "Selected plan-only approval",
+      "repo_root": "/example/repo",
+      "branch_name": "agent/plan",
+      "proposal_id": "5181a730-5b86-4230-a907-8c6043e9ca93",
+      "plan_path": "docs/plans/example.md",
+      "plan_version": "1111111111111111111111111111111111111111111111111111111111111111",
+      "scope": "plan-only"
+    }
+  }
+}
+```
+
+Use `implement` for approval here, an implementation fork, or a fresh-session
+implementation pick. Use `plan-only` for design approval or saving for later.
+Only a device answering the configured option records approval evidence.
+Typed and inherited approvals can still satisfy legacy policy but are not
+option-bound evidence. A typed approval can therefore disagree in shadow data.
+
+For simple changes or bounded security fixes, the agent reports
+`SoftwareFactoryPlanProposed` with `kind: "acknowledged_simple"` or
+`"bounded_security_fix"`, exact `commit_sha` and a `reason`. A bounded fix
+also supplies `file_bound` from the legacy marker. Neither is an approval.
+
+The verified suite runner adds `HardeningPassed` at the reviewed commit:
+
+```json
+{
+  "summary": "Passed fast hardening",
+  "repo_root": "/example/repo",
+  "branch_name": "agent/plan",
+  "commit_sha": "2222222222222222222222222222222222222222",
+  "tier": "fast",
+  "reviewed_head": "2222222222222222222222222222222222222222",
+  "suites": { "lint-static": "pass", "vitest": "pass" }
+}
+```
+
+Fast hardening covers integrated children, not standalone Apply or landing.
+The review lookup accepts a local lane member's full certificate only at
+its queued snapshot. It never uses remote members' local lookalikes. It
+reads the legacy marker only when no trusted domain certificate exists.
+`HardeningCarried` is reserved for the landing hook. An observing hook can
+report what it would decide but cannot record a carry.

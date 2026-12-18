@@ -4,30 +4,32 @@ use std::process::Command;
 #[test]
 fn gateway_logging_wiring() {
     if let Some(root) = std::env::var_os("DIAGNOSTIC_WIRING_CHILD") {
-        crate::diagnostic_log::start(std::path::Path::new(&root)).unwrap();
+        lucidos_gateway_base::diagnostic_log::start(std::path::Path::new(&root)).unwrap();
         if std::env::var_os("DIAGNOSTIC_FATAL_BOOT").is_some() {
-            crate::diagnostic_log::boot_failure("[gateway] boot failed: PRIVATE_BOOT_MARKER");
+            lucidos_gateway_base::diagnostic_log::boot_failure(
+                "[gateway] boot failed: PRIVATE_BOOT_MARKER",
+            );
             return;
         }
         if std::env::var_os("DIAGNOSTIC_FATAL_PANIC").is_some() {
             panic!("PRIVATE_FATAL_PANIC_MARKER");
         }
-        crate::log!(
+        lucidos_gateway_base::log!(
             "[Wiring] typed count={} private={}",
             7,
             lucidos_diagnostic_log::private("PRIVATE_TYPED_MARKER")
         );
-        crate::log_legacy!("[Wiring] PRIVATE_LEGACY_MARKER");
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!("[Wiring] PRIVATE_LEGACY_MARKER");
+        lucidos_gateway_base::log_legacy!(
             "[Wiring] credential {}",
             std::env::var("GATEWAY_TEST_SECRET").unwrap()
         );
-        let credential = crate::auth::mint_credential().unwrap();
-        crate::log_legacy!("minted {credential}");
-        crate::log_legacy!("minted-again {credential}");
+        let credential = lucidos_gateway_base::auth::mint_credential().unwrap();
+        lucidos_gateway_base::log_legacy!("minted {credential}");
+        lucidos_gateway_base::log_legacy!("minted-again {credential}");
         std::io::Write::write_all(&mut std::io::stderr(), b"PRIVATE_STDERR_MARKER\n").unwrap();
         let _ = std::panic::catch_unwind(|| panic!("PRIVATE_PANIC_MARKER"));
-        let path = crate::diagnostic_log::dir_for(std::path::Path::new(&root))
+        let path = lucidos_gateway_base::diagnostic_log::dir_for(std::path::Path::new(&root))
             .join(lucidos_diagnostic_log::writer::FILE_NAME);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -63,7 +65,8 @@ fn gateway_logging_wiring() {
         .contains("[Wiring] typed count=7 private=PRIVATE_TYPED_MARKER"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("PRIVATE_STDERR_MARKER"));
     let text = std::fs::read_to_string(
-        crate::diagnostic_log::dir_for(tmp.path()).join(lucidos_diagnostic_log::writer::FILE_NAME),
+        lucidos_gateway_base::diagnostic_log::dir_for(tmp.path())
+            .join(lucidos_diagnostic_log::writer::FILE_NAME),
     )
     .unwrap();
     assert!(!text.contains("opaque-registered-credential"));
@@ -105,7 +108,8 @@ fn fatal_panics_are_written_before_the_process_exits() {
         .unwrap();
     assert!(!output.status.success());
     let text = std::fs::read_to_string(
-        crate::diagnostic_log::dir_for(tmp.path()).join(lucidos_diagnostic_log::writer::FILE_NAME),
+        lucidos_gateway_base::diagnostic_log::dir_for(tmp.path())
+            .join(lucidos_diagnostic_log::writer::FILE_NAME),
     )
     .unwrap();
     let panic = text
@@ -136,7 +140,8 @@ fn fatal_boots_flush_and_preserve_the_shell_marker() {
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("[gateway] boot failed: PRIVATE_BOOT_MARKER"));
     let text = std::fs::read_to_string(
-        crate::diagnostic_log::dir_for(tmp.path()).join(lucidos_diagnostic_log::writer::FILE_NAME),
+        lucidos_gateway_base::diagnostic_log::dir_for(tmp.path())
+            .join(lucidos_diagnostic_log::writer::FILE_NAME),
     )
     .unwrap();
     let records: Vec<Record> = text

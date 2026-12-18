@@ -1544,10 +1544,7 @@ fn two_route_registry() -> crate::llm::ModelRegistry {
                 RouteEntry::new(ProviderKind::Vertex, "claude-opus-5"),
                 RouteEntry::new(ProviderKind::Anthropic, "claude-opus-5"),
             ],
-            preferred: None,
-            vision: false,
-            default_effort: None,
-            successor: None,
+            ..ModelRouting::default()
         },
     );
     registry

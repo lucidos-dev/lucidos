@@ -857,7 +857,16 @@ pub(super) async fn create_model(
         sort_order,
     };
     let actor = crate::api::actor::user_actor(&headers, None);
-    match ModelStore::create(&state.pool, &state.engine.event_bus, &id, &fields, actor).await {
+    match crate::llm::model_registry::create_and_reload(
+        &state.pool,
+        state.engine.model_registry(),
+        &state.engine.event_bus,
+        &id,
+        &fields,
+        actor,
+    )
+    .await
+    {
         Ok(_) => ApiResult::ok(),
         Err(e) => ApiResult::err(format!(
             "Failed to create model (id may already exist): {}",
@@ -930,8 +939,9 @@ async fn update_model_fields(
         }
     }
     let ladder_changed = on_chat_ladder == Some(false);
-    if let Err(e) = ModelStore::update(
+    if let Err(e) = crate::llm::model_registry::update_and_reload(
         &state.pool,
+        state.engine.model_registry(),
         &state.engine.event_bus,
         &existing.id,
         &fields,
@@ -2213,6 +2223,7 @@ mod model_picker_metadata_tests {
             successor: None,
             sort_order: 0,
             source: "user".into(),
+            enabled: true,
             created_at: chrono::Utc::now(),
         };
         let info = model_info(model, true, Some(&["openai".into()]));
@@ -2452,6 +2463,7 @@ mod model_update_tests {
             successor: None,
             sort_order: 5,
             source: source.to_string(),
+            enabled: true,
             created_at: chrono::Utc::now(),
         }
     }
@@ -2730,11 +2742,11 @@ mod credential_and_grant_rule_tests {
         before(
             edit,
             "set_on_chat_ladder(state, &existing.id, false",
-            "ModelStore::update(",
+            "model_registry::update_and_reload(",
         );
         before(
             edit,
-            "ModelStore::update(",
+            "model_registry::update_and_reload(",
             "set_on_chat_ladder(state, &existing.id, true",
         );
         let delete = body_of("pub(super) async fn delete_model(");

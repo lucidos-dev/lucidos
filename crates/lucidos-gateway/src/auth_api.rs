@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use lucidos_frame_capability as frame_capability;
 
-use crate::auth::{self, Authorization};
-use crate::error::ApiError;
 use crate::pairing_qr;
-use crate::registry::SIGIL;
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth::{self, Authorization};
+use lucidos_gateway_base::error::ApiError;
+use lucidos_gateway_base::registry::SIGIL;
 use lucidos_gateway_tls as tls;
 
 pub fn router() -> Router<GatewayState> {

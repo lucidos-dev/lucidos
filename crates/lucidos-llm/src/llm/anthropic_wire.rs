@@ -123,13 +123,24 @@ fn message_content_to_claude_value(content: &MessageContent) -> ClaudeContent {
                         source_type,
                         media_type,
                         data,
-                    } => serde_json::json!({
-                        "type": "image",
-                        "source": {
-                            "type": source_type,
-                            "media_type": media_type,
-                            "data": data,
-                        },
+                    } if source_type == "base64"
+                        && !data.is_empty()
+                        && lucidos_events::engine::chat_image::is_llm_supported_image_mime(
+                            media_type,
+                        ) =>
+                    {
+                        serde_json::json!({
+                            "type": "image",
+                            "source": {
+                                "type": source_type,
+                                "media_type": media_type,
+                                "data": data,
+                            },
+                        })
+                    }
+                    ContentBlock::Image { .. } => serde_json::json!({
+                        "type": "text",
+                        "text": "[An image could not be included in this request.]",
                     }),
                 });
             }
@@ -1514,6 +1525,20 @@ mod tests {
         let arr = value.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["type"], "image");
+    }
+
+    #[test]
+    fn an_unsupported_image_is_replaced_by_nonempty_text() {
+        let message = MessageContent::Blocks(vec![ContentBlock::Image {
+            source_type: "base64".into(),
+            media_type: "image/heic".into(),
+            data: "AAAA".into(),
+        }]);
+        let value = message_content_to_claude_value(&message).value;
+        assert_eq!(value[0]["type"], "text");
+        assert!(value[0]["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
     }
 
     #[test]

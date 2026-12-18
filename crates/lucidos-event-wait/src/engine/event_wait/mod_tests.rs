@@ -606,6 +606,7 @@ async fn seed_coding_agent_idle(
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
@@ -951,6 +952,44 @@ async fn catch_up_finds_matches_after_the_watermark_and_ignores_earlier_ones() {
 }
 
 #[tokio::test]
+async fn a_retry_report_never_matches_a_waits_stored_scan() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread_id = Uuid::new_v4();
+    let report = ThreadEvent::ScriptTriggerRetryFinished {
+        trigger_id: "daily-report".into(),
+        queue_entry_id: Uuid::new_v4(),
+        outcome: crate::engine::thread_events::ScriptTriggerRetryOutcome::Success {
+            summary: "Done".into(),
+        },
+    };
+    // A wait can predate registration of the event name as transcript-only.
+    let wait = wait_with(
+        Uuid::new_v4(),
+        vec![sub(report.event_type(), None)],
+        max_sequence(&pool).await,
+    );
+    seed_thread_event(&bus, thread_id, report).await;
+    assert!(catch_up_from_watermark(&pool, &wait)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(arming_lookback_matches(
+        &pool,
+        &wait.on,
+        max_sequence(&pool).await,
+        ARMING_LOOKBACK_SECS,
+        &std::collections::HashSet::new(),
+        3,
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
 async fn catch_up_applies_the_condition_not_just_the_event_name() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
@@ -1077,6 +1116,56 @@ async fn a_persisted_system_event_resolves_a_wait_live_and_on_replay() {
     assert_eq!(idx, 0);
     assert_eq!(payload, live);
 
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn factory_verdicts_deliver_to_carried_repair_waits() {
+    use crate::core::event_subscription::matchable_system_payload;
+    use crate::engine::event_bus::SystemEvent;
+
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let owner = Uuid::new_v4();
+    for kind in ["MainCheckFailed", "MainCheckPassed", "MainCheckRedClosed"] {
+        let factory_kind = format!("Factory{kind}");
+        let watermark = max_sequence(&pool).await;
+        let wait = wait_with(
+            Uuid::new_v4(),
+            vec![sub(kind, Some(json!({"fix_thread_id": owner})))],
+            watermark,
+        );
+        for fix_thread_id in [Uuid::new_v4(), owner] {
+            let event = SystemEvent::DomainEvent {
+                event_type: factory_kind.clone(),
+                payload: json!({"summary": "main check updated", "fix_thread_id": fix_thread_id}),
+                depth: 1,
+                transient: false,
+                actor: None,
+            };
+            let id = bus
+                .emit(BusEvent::System(event.clone()))
+                .await
+                .unwrap()
+                .unwrap()
+                .event_id;
+            let payload = matchable_system_payload(&event);
+            let matches = fix_thread_id == owner;
+            assert_eq!(
+                waits_matching(std::slice::from_ref(&wait), &factory_kind, &payload).len(),
+                usize::from(matches)
+            );
+            let replayed = catch_up_from_watermark(&pool, &wait).await.unwrap();
+            if matches {
+                assert_eq!(replayed, Some((id, factory_kind.clone(), payload, 0)));
+            } else {
+                assert!(replayed.is_none());
+            }
+        }
+        let factory_sub = sub(&factory_kind, None);
+        assert!(!factory_sub.matches_type(kind));
+    }
     pool.close().await;
     teardown_test_db(&db_name).await;
 }
@@ -2185,20 +2274,29 @@ async fn the_lost_reentry_sweep_skips_a_reentry_that_already_ran() {
 }
 
 #[tokio::test]
-async fn the_lost_reentry_sweep_looks_past_side_questions() {
+async fn the_lost_reentry_sweep_looks_past_transcript_only_events() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
 
     let thread_id = Uuid::new_v4();
     subscribe_and_resolve_without_waking(&bus, &pool, thread_id).await;
-    for event in crate::test_support::every_side_question_event() {
+    for event in crate::test_support::every_side_question_event()
+        .into_iter()
+        .chain([ThreadEvent::ScriptTriggerRetryFinished {
+            trigger_id: "daily-report".into(),
+            queue_entry_id: Uuid::new_v4(),
+            outcome: crate::engine::thread_events::ScriptTriggerRetryOutcome::Success {
+                summary: "Done".into(),
+            },
+        }])
+    {
         seed_thread_event(&bus, thread_id, event).await;
     }
 
     assert_eq!(
         lost_wait_reentries(&pool).await.unwrap().len(),
         1,
-        "a side question does not consume the re-entry"
+        "transcript-only events do not consume the re-entry"
     );
 
     pool.close().await;
@@ -3137,11 +3235,11 @@ async fn sub_thread_card_report_pages_current_open_cards_below_the_relay_waterma
         async move {
             let id = Uuid::new_v4();
             sqlx::query(
-                "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created)
-                 VALUES ($1, 'thread', $2, $3, $4, now() - interval '7 days')",
+                "INSERT INTO events (id, aggregate, aggregate_id, thread_id, event_type, payload, created)
+                 VALUES ($1, 'thread', $2::text, $2, $3, $4, now() - interval '7 days')",
             )
             .bind(id)
-            .bind(thread.to_string())
+            .bind(thread)
             .bind(kind)
             .bind(json!({"tool_use_id": id, "request_id": id}))
             .execute(&pool)
@@ -3194,14 +3292,14 @@ async fn sub_thread_card_report_pages_current_open_cards_below_the_relay_waterma
     assert_eq!(first.cards[0]["child_thread_id"], parent.to_string());
 
     // An answer before continuation removes this card from the remaining page.
-    let source: String = sqlx::query_scalar("SELECT aggregate_id FROM events WHERE id = $1")
+    let source: Uuid = sqlx::query_scalar("SELECT thread_id FROM events WHERE id = $1")
         .bind(ids[8])
         .fetch_one(&pool)
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload)
-         VALUES ($1, 'thread', $2, 'UserQuestionAnswered', $3)",
+        "INSERT INTO events (id, aggregate, aggregate_id, thread_id, event_type, payload)
+         VALUES ($1, 'thread', $2::text, $2, 'UserQuestionAnswered', $3)",
     )
     .bind(Uuid::new_v4())
     .bind(source)

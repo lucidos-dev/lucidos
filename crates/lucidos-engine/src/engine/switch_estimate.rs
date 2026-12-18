@@ -63,7 +63,8 @@ pub enum CacheRemaining {
     Unknown,
 }
 
-pub(crate) fn estimate(
+#[doc(hidden)]
+pub fn estimate(
     context_tokens: Option<u64>,
     warmth: CacheRemaining,
     changes: bool,
@@ -157,7 +158,8 @@ pub async fn switch_estimate(
     ))
 }
 
-fn remaining_of(age_secs: Option<f64>, ttl: CacheTtl) -> CacheRemaining {
+#[doc(hidden)]
+pub fn remaining_of(age_secs: Option<f64>, ttl: CacheTtl) -> CacheRemaining {
     let Some(age) = age_secs else {
         return CacheRemaining::Cold;
     };
@@ -231,7 +233,3 @@ pub async fn last_cache_write(
         model,
     }))
 }
-
-#[cfg(test)]
-#[path = "switch_estimate_tests.rs"]
-mod tests;

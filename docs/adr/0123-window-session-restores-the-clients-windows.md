@@ -9,7 +9,7 @@ A user with two workspaces open took an update. One window came back.
 
 The engine half already works. A packaged restart tears the stack down, and the
 teardown records the workspaces it stopped in `<app-data>/.next-boot.json`
-(ADR 0014's topology; `crates/lucidos-gateway/src/next_boot.rs`). The next
+(ADR 0014's topology; `crates/lucidos-gateway-base/src/next_boot.rs`). The next
 gateway boot starts exactly those, whatever their `autostart` says.
 
 Nothing did the same for the client's WINDOWS. Only `main` is declared in

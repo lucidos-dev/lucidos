@@ -20,11 +20,24 @@ pub(super) async fn describe_images(
     let mut blocks: Vec<ContentBlock> = vec![ContentBlock::Text {
         text: IMAGE_DESCRIPTION_PROMPT.to_string(),
     }];
-    for img in images {
-        blocks.push(super::images::image_content_block(
-            img.clone().fit_for_llm(),
-        ));
+    let images = images.to_vec();
+    let image_blocks = tokio::task::spawn_blocking(move || {
+        images
+            .into_iter()
+            .filter_map(|image| match image.try_fit_for_llm() {
+                Ok(fitted) => Some(super::images::image_content_block(fitted)),
+                Err(error) => {
+                    log_legacy!("[Chat] Omitted image from description: {error}");
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await?;
+    if image_blocks.is_empty() {
+        return Err("No attached image could be included for description".into());
     }
+    blocks.extend(image_blocks);
 
     let messages = vec![Message {
         role: "user".to_string(),
@@ -738,9 +751,33 @@ mod tests {
 
     fn tiny_image() -> crate::engine::types::ChatImage {
         crate::engine::types::ChatImage {
-            base64: "AAAA".to_string(),
+            base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".to_string(),
             mime_type: "image/png".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn describe_images_keeps_good_images_and_never_calls_the_model_without_one() {
+        let provider = CallRecorder::new();
+        let capture =
+            crate::engine::AuxCapture::discarding(crate::engine::ContextPurpose::ImageDescribe);
+        let corrupt = crate::engine::types::ChatImage {
+            base64: "AAAA".into(),
+            mime_type: "image/heic".into(),
+        };
+        assert!(
+            describe_images(&provider, std::slice::from_ref(&corrupt), None, &capture)
+                .await
+                .is_err()
+        );
+        assert!(provider.efforts.lock().unwrap().is_empty());
+        describe_images(&provider, &[corrupt, tiny_image()], None, &capture)
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.image_lens.lock().unwrap().as_slice(),
+            &[tiny_image().base64.len()]
+        );
     }
 
     #[tokio::test]

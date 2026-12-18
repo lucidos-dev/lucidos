@@ -9,12 +9,12 @@ mod snapshot;
 mod state;
 
 pub use crate::engine::ports::landing::{
-    lane_batch_ended, lane_batch_of_stale_session, queued_changes, queued_snapshot,
-    takes_landing_lane, unanswered_run_end, LaneDuty, LaneHoldRelease, LaneMember, LaneRemoval,
-    LaneSnapshot, LaneThreadEnd, LaneWorktree, LANE_THREAD_CLOSED,
+    handoff_started, lane_batch_ended, lane_batch_of_stale_session, queued_changes,
+    queued_snapshot, takes_landing_lane, unanswered_run_end, LaneDuty, LaneHoldRelease, LaneMember,
+    LaneRemoval, LaneSnapshot, LaneThreadEnd, LaneWorktree, LANE_THREAD_CLOSED,
 };
 pub(crate) use crate::engine::restore_boot_settlement::settle_restored_lane;
-pub(crate) use driver::{LaneMsg, Submission};
+pub(crate) use driver::{LaneMsg, RetryQueuedOutcome, Submission};
 pub use lane_thread::{ensure_lane_worktree, lane_duty_for_run};
 
 use uuid::Uuid;
@@ -50,19 +50,6 @@ pub(crate) async fn lane_held_changes(
 
 pub(crate) const HELD_BY_LANDER: &str = "This change is held by the lander.";
 
-pub(crate) async fn handoff_started(pool: &sqlx::PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
-    let latest: Option<String> = sqlx::query_scalar(
-        "SELECT event_type FROM events
-         WHERE event_type IN ('ChangeHandoffStarted', 'ChangeUnqueued', 'ChangeApplied')
-           AND payload->>'change_id' = $1
-         ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(id.to_string())
-    .fetch_optional(pool)
-    .await?;
-    Ok(latest.as_deref() == Some("ChangeHandoffStarted"))
-}
-
 /// INVARIANT: The thread `change_id`'s latest `ChangeQueued` went on, when it has one.
 /// Its `ChangeUnqueued` goes on the same thread, or the change reads queued.
 async fn queued_thread(pool: &sqlx::PgPool, change_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
@@ -94,9 +81,6 @@ pub(crate) async fn landing_merge_of(
     .await
     .map(Option::flatten)
 }
-
-#[cfg(test)]
-pub(crate) use landing::{publish_clean_pass, LandingInput};
 
 #[cfg(test)]
 #[path = "lane_tests.rs"]

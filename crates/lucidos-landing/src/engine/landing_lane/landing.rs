@@ -185,7 +185,9 @@ pub(crate) async fn publish_clean_pass(
     order: &LandingOrder,
     inputs: &[LandingInput],
 ) -> Result<CleanPass, String> {
-    let _merge = locks.lock_merge().await;
+    let _merge = locks
+        .lock_merge_named("landing_lane:publish_clean_pass")
+        .await;
     let mut rejected = String::new();
     for _ in 0..MAX_PUSH_ATTEMPTS {
         let order = if remote.is_empty() {
@@ -249,7 +251,7 @@ pub(super) async fn move_local_main(
     if tip == base.local {
         return None;
     }
-    let held = locks.lock_repo().await;
+    let held = locks.lock_repo_named("landing_lane:move_local_main").await;
     let moved = ff_main_to_locked(&held, repo_root, tip, &base.local).await;
     match moved {
         Ok(_) => None,

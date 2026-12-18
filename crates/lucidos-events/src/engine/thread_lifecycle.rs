@@ -208,7 +208,7 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
     Some(match event_type {
         "ThreadTitleGenerated" | "ThreadTitleRenamed" => EventClass::Metadata,
         "ThreadSaved" | "ThreadUnsaved" | "ThreadMovedToFolder" => EventClass::Metadata,
-        "TriggerRunInterrupted" => EventClass::Metadata,
+        "TriggerRunInterrupted" | "ScriptTriggerRetryFinished" => EventClass::Metadata,
         "ThreadArchiveRequested" => EventClass::Metadata,
         "ThreadUnarchived" => EventClass::Metadata,
         "ThreadTriageProposed" => EventClass::Metadata,
@@ -231,12 +231,15 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
         | "PermissionRestored"
         | "PermissionRevoked"
         | "PermissionRequestPrepared"
+        | "QuestionCardPrepared"
         | "BatchItemRan" => EventClass::Metadata,
         "ThreadReadRequested" | "ThreadReadNotRequested" | "ThreadReplySeen" => {
             EventClass::Metadata
         }
         "ParentWakeRequested" | "ParentWakeNotRequested" => EventClass::Metadata,
-        "ChangeApplyRequested" | "ApplyNowStarted" | "ApplyNowEnded" => EventClass::Metadata,
+        "ChangeApplyRequested" | "ChangeApplyAnswered" | "ApplyNowStarted" | "ApplyNowEnded" => {
+            EventClass::Metadata
+        }
         "QueuedMessageRemoved" => EventClass::Metadata,
         "MessageHeld" | "HeldMessageReleased" => EventClass::Metadata,
         // INVARIANT: A read acknowledges an input already recorded, so it opens no
@@ -431,6 +434,7 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "ParentWakeNotRequested",
         "ApplyNowStarted",
         "ChangeApplyRequested",
+        "ChangeApplyAnswered",
         "ApplyNowEnded",
         "ThreadReplySeen",
         "ThreadTriageProposed",
@@ -451,6 +455,7 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "PermissionRestored",
         "PermissionRevoked",
         "PermissionRequestPrepared",
+        "QuestionCardPrepared",
         "BatchItemRan",
         "ThreadStarted",
         "ThreadDiscarded",
@@ -459,6 +464,7 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "HookStartParked",
         "TriggerStarted",
         "TriggerRunInterrupted",
+        "ScriptTriggerRetryFinished",
         "TriggerCompleted",
         "ChangeProposed",
         "ChangeApplied",
@@ -761,6 +767,7 @@ pub fn resolve_transition(
         | "ParentWakeNotRequested"
         | "ApplyNowStarted"
         | "ChangeApplyRequested"
+        | "ChangeApplyAnswered"
         | "ApplyNowEnded"
         | "ThreadReplySeen"
         | "ThreadTriageProposed"
@@ -786,6 +793,7 @@ pub fn resolve_transition(
         | "PermissionRestored"
         | "PermissionRevoked"
         | "PermissionRequestPrepared"
+        | "QuestionCardPrepared"
         | "BatchItemRan"
         | "TriggerStarted"
         | "TriggerCompleted"
@@ -876,6 +884,7 @@ pub fn resolve_transition(
         | "SideQuestionAnswered"
         | "SideQuestionFailed"
         | "SideQuestionDismissed"
+        | "ScriptTriggerRetryFinished"
         | "WidgetShown"
         | "WidgetPinned"
         | "WidgetUnpinned"

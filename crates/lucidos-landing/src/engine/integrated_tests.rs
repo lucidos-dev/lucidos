@@ -2,19 +2,30 @@ use crate::core::store::integrated::handed_up_branch;
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::git_ops::{record_hardened, HardenTier};
 use crate::engine::integrated::{
-    expected_harden_tier, integrated_child_heads, integrated_spawn_refusal, thread_is_integrated,
-    IntegratedSpawn,
+    branch_fork_sha, expected_harden_tier, integrated_child_heads, integrated_spawn_refusal,
+    thread_is_integrated, IntegratedSpawn,
 };
 use crate::engine::thread_events::queue::ThreadQueueRequest;
 use crate::engine::thread_events::{
     ActorMode, EventChannel, EventMeta, IntegratedBranch, ThreadEvent, UnproposedReason,
 };
 use crate::test_support::{
-    message_received, seed_thread_event, setup_test_db, start_cc_session, teardown_test_db,
+    message_received, seed_pending_change, seed_thread_event, setup_test_db, start_cc_session,
+    teardown_test_db,
 };
 use uuid::Uuid;
 
 async fn start_session(bus: &EventBus, thread_id: Uuid, branch: &str, integrated: bool) {
+    start_session_with_fork(bus, thread_id, branch, integrated, None).await;
+}
+
+async fn start_session_with_fork(
+    bus: &EventBus,
+    thread_id: Uuid,
+    branch: &str,
+    integrated: bool,
+    fork_sha: Option<&str>,
+) {
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::SessionStarted {
@@ -27,6 +38,7 @@ async fn start_session(bus: &EventBus, thread_id: Uuid, branch: &str, integrated
             coding_agent_folder: String::new(),
             app_id: None,
             integrated,
+            fork_sha: fork_sha.map(str::to_string),
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
@@ -383,4 +395,69 @@ fn an_integrated_spawn_needs_a_lucidos_coding_agent_child_and_parent() {
         let refused = refusal(unfit);
         assert!(refused.contains(names), "{refused}");
     }
+}
+
+#[tokio::test]
+async fn fork_sha_is_monotone_across_resumes_and_emits_ranged_reviewed_heads() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let repo = tempfile::tempdir().expect("repo dir");
+    let (parent, forked, main_based) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    start_cc_session(&bus, parent, "claude-code/parent", None).await;
+    start_session_with_fork(&bus, forked, "claude-code/forked", true, Some("fork111")).await;
+    set_parent(&pool, forked, parent).await;
+    // Resumes and handoffs with a different or empty fork_sha must keep the original value.
+    start_session_with_fork(&bus, forked, "claude-code/forked", true, Some("other222")).await;
+    start_session_with_fork(&bus, forked, "claude-code/forked", true, None).await;
+    start_session(&bus, main_based, "claude-code/main-based", true).await;
+    set_parent(&pool, main_based, parent).await;
+
+    assert_eq!(
+        branch_fork_sha(&pool, "claude-code/forked").await,
+        Some("fork111".to_string())
+    );
+    assert_eq!(branch_fork_sha(&pool, "claude-code/main-based").await, None);
+    assert_eq!(branch_fork_sha(&pool, "claude-code/parent").await, None);
+
+    record_hardened(
+        &pool,
+        repo.path(),
+        "claude-code/forked",
+        "head999",
+        HardenTier::Fast,
+    )
+    .await
+    .expect("record forked marker");
+    record_hardened(
+        &pool,
+        repo.path(),
+        "claude-code/main-based",
+        "head888",
+        HardenTier::Fast,
+    )
+    .await
+    .expect("record main-based marker");
+
+    assert_eq!(
+        integrated_child_heads(&pool, "claude-code/parent")
+            .await
+            .expect("heads"),
+        vec!["head888".to_string(), "fork111..head999".to_string()]
+    );
+    assert_eq!(
+        crate::engine::reviewed_heads::reviewed_heads(&pool, "claude-code/parent")
+            .await
+            .expect("reviewed heads"),
+        vec!["fork111..head999".to_string(), "head888".to_string()]
+    );
+
+    seed_pending_change(&bus, forked, "claude-code/forked").await;
+    assert_eq!(
+        expected_harden_tier(&pool, "claude-code/forked").await,
+        HardenTier::Full
+    );
+    assert_eq!(branch_fork_sha(&pool, "claude-code/forked").await, None);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
 }

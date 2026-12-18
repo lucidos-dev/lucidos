@@ -117,6 +117,17 @@ impl MemoryHost for EngineMemoryHost {
     fn notifications(&self) -> &Arc<dyn NotificationSink> {
         &self.notifications
     }
+
+    async fn dashboard_tile_app_ids(&self) -> Result<Vec<String>, BoxError> {
+        let dashboards =
+            lucidos_engine::engine::dashboard::folded_dashboards(self.engine.pool()).await?;
+        Ok(dashboards
+            .phone
+            .into_iter()
+            .chain(dashboards.desktop)
+            .map(|tile| tile.app_id)
+            .collect())
+    }
 }
 
 pub struct WiredMemory {

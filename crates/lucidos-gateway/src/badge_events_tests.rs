@@ -1,10 +1,10 @@
 use super::*;
-use crate::auth;
 use crate::gateway_protocol::{GatewayRedemption, HEADER_GATEWAY_CREDENTIAL};
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::routing::get;
 use axum::Router;
+use lucidos_gateway_base::auth;
 use lucidos_local_token::test_support::serve_https;
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};

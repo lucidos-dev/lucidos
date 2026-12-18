@@ -10,6 +10,9 @@ use crate::engine::InjectedPrompt;
 use crate::llm::tool_names as tn;
 use crate::llm::{ContentBlock, Message, MessageContent};
 use crate::tokio_util::sync::CancellationToken;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::sync::{mpsc, Notify};
 use uuid::Uuid;
 
 use super::super::LucidosEngine;
@@ -17,12 +20,12 @@ use crate::engine::context_curation::working_understanding as wu;
 
 pub(crate) use crate::engine::ports::agent_loop::{
     cancel_cause_for_turn, emit_prompt_injected_event, filter_removed_queued_prompts,
-    framed_injected_prompt, meta_with_cancel_actor, terminal_result, ContextCaptureSeed,
-    InjectionDelivery, TurnTools,
+    framed_injected_prompt, meta_with_cancel_actor, terminal_result, until_canceled,
+    ContextCaptureSeed, InjectionDelivery, TurnTools,
 };
 #[cfg(test)]
 pub(crate) use crate::engine::ports::agent_loop::{
-    coalesced_images_for_reprocess, coalesced_user_text_for_reprocess, until_canceled,
+    coalesced_images_for_reprocess, coalesced_user_text_for_reprocess,
 };
 
 /// INVARIANT: Race a tool execution future against the per-thread cancel token. On
@@ -280,7 +283,8 @@ pub(crate) impl LucidosEngine {
             tool_use_id: call.id.clone(),
             text: split.llm_text,
             event_id,
-            images: Vec::new(),
+            answer_images: Vec::new(),
+            source: ToolResultSource::Internal,
             outcome,
             summary,
         }
@@ -331,7 +335,8 @@ pub(crate) impl LucidosEngine {
                     tool_use_id: call.id.clone(),
                     text: split.llm_text,
                     event_id: tool_called_event_id,
-                    images: Vec::new(),
+                    answer_images: Vec::new(),
+                    source: ToolResultSource::Internal,
                     outcome,
                     summary,
                 },
@@ -402,49 +407,46 @@ pub(crate) fn prompts_have_images(prompts: &[InjectedPrompt]) -> bool {
         .any(|prompt| prompt.images.as_ref().is_some_and(|imgs| !imgs.is_empty()))
 }
 
-pub(crate) fn coalesced_user_text_message(
-    workspace: &std::path::Path,
-    prompts: &[InjectedPrompt],
-) -> Message {
-    let has_images = prompts_have_images(prompts);
-
-    let content = if prompts.len() == 1 && !has_images {
-        MessageContent::Text(framed_injected_prompt(
-            &prompts[0],
-            InjectionDelivery::MidTurn,
-        ))
-    } else {
-        let mut blocks = Vec::new();
-        for prompt in prompts {
-            let mut text = framed_injected_prompt(prompt, InjectionDelivery::MidTurn);
-            if let Some(imgs) = prompt.images.as_deref().filter(|imgs| !imgs.is_empty()) {
-                let noun = if imgs.len() == 1 { "image" } else { "images" };
-                let handles: Vec<String> =
-                    crate::engine::ports::chat::current_image_handles(workspace, imgs)
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                let note = crate::engine::ports::chat::handles_note(&handles);
-                text.push_str(&format!("\n\n[{noun} attached to this message{note}]"));
+fn prepare_injected_message(workspace: &std::path::Path, prompt: &InjectedPrompt) -> Message {
+    let mut text = framed_injected_prompt(prompt, InjectionDelivery::MidTurn);
+    let images = prompt.images.as_deref().unwrap_or_default();
+    if images.is_empty() {
+        return Message {
+            role: "user".into(),
+            content: MessageContent::Text(text),
+        };
+    }
+    let handles = crate::engine::ports::chat::current_image_handles(workspace, images);
+    let mut fitted_blocks = Vec::new();
+    let mut sent_handles = Vec::new();
+    for (image, handle) in images.iter().zip(handles) {
+        match fit_image_block(image.clone()) {
+            Ok(block) => {
+                fitted_blocks.push(block);
+                sent_handles.extend(handle);
             }
-            blocks.push(ContentBlock::Text { text });
-            if let Some(imgs) = &prompt.images {
-                for img in imgs {
-                    let fitted = img.clone().fit_for_llm();
-                    blocks.push(ContentBlock::Image {
-                        source_type: "base64".to_string(),
-                        media_type: fitted.mime_type,
-                        data: fitted.base64,
-                    });
-                }
-            }
+            Err(error) => log_legacy!("[Inject] Omitted attached image: {error}"),
         }
-        MessageContent::Blocks(blocks)
-    };
-
+    }
+    if !fitted_blocks.is_empty() {
+        let noun = if fitted_blocks.len() == 1 {
+            "image"
+        } else {
+            "images"
+        };
+        let note = crate::engine::ports::chat::handles_note(&sent_handles);
+        text.push_str(&format!("\n\n[{noun} attached to this message{note}]"));
+    }
+    let omitted = images.len() - fitted_blocks.len();
+    if omitted != 0 {
+        let noun = if omitted == 1 { "image" } else { "images" };
+        text.push_str(&format!("\n\n[{omitted} attached {noun} could not be included. Ask the user to attach them again if needed.]"));
+    }
+    let mut blocks = vec![ContentBlock::Text { text }];
+    blocks.extend(fitted_blocks);
     Message {
-        role: "user".to_string(),
-        content,
+        role: "user".into(),
+        content: MessageContent::Blocks(blocks),
     }
 }
 
@@ -461,9 +463,13 @@ pub async fn append_injected_prompts_to_messages(
     meta: &crate::engine::thread_events::EventMeta,
     messages: &mut Vec<Message>,
     prompts: Vec<InjectedPrompt>,
+    cancel_token: &CancellationToken,
 ) -> AppendedInjections {
     let mut result = AppendedInjections::default();
     for group in group_injected_prompts(prompts) {
+        if cancel_token.is_cancelled() {
+            break;
+        }
         match group {
             InjectedPromptGroup::Standalone(prompt) => {
                 if prompt.text.trim().is_empty() {
@@ -487,31 +493,97 @@ pub async fn append_injected_prompts_to_messages(
                 result.appended = true;
             }
             InjectedPromptGroup::UserText(queued) => {
-                let mut batch = Vec::with_capacity(queued.len());
-                for prompt in queued {
-                    crate::log_legacy!(
-                        "[Inject] Mid-flight {:?} prompt injected into thread {}: {}",
-                        prompt.mode,
-                        thread_id,
-                        &prompt.text[..prompt.text.floor_char_boundary(80)]
-                    );
-                    if emit_prompt_injected_event(bus, thread_id, meta, &prompt).await {
-                        batch.push(prompt);
+                let queued = std::sync::Arc::new(queued);
+                // PromptInjected claims the input. Do not emit it while Stop
+                // can still interrupt the slow image preparation.
+                let prepared = if prompts_have_images(&queued) {
+                    let workspace = workspace.to_path_buf();
+                    let to_prepare = queued.clone();
+                    let Some(prepared) = until_canceled(cancel_token, async move {
+                        tokio::task::spawn_blocking(move || {
+                            prepare_injected_messages(&workspace, &to_prepare)
+                        })
+                        .await
+                    })
+                    .await
+                    else {
+                        break;
+                    };
+                    prepared.unwrap_or_else(|error| {
+                        log_legacy!("[Inject] Image preparation failed: {error}");
+                        queued
+                            .iter()
+                            .map(|prompt| {
+                                let mut text =
+                                    framed_injected_prompt(prompt, InjectionDelivery::MidTurn);
+                                if prompts_have_images(std::slice::from_ref(prompt)) {
+                                    text.push_str("\n\n[Attached images could not be included.]");
+                                }
+                                Message {
+                                    role: "user".into(),
+                                    content: MessageContent::Text(text),
+                                }
+                            })
+                            .collect()
+                    })
+                } else {
+                    prepare_injected_messages(workspace, &queued)
+                };
+                let mut claimed = Vec::with_capacity(prepared.len());
+                for (prompt, message) in queued.iter().zip(prepared) {
+                    if cancel_token.is_cancelled() {
+                        break;
+                    }
+                    if emit_prompt_injected_event(bus, thread_id, meta, prompt).await {
+                        log_legacy!(
+                            "[Inject] Mid-flight {:?} prompt injected into thread {}: {}",
+                            prompt.mode,
+                            thread_id,
+                            &prompt.text[..prompt.text.floor_char_boundary(80)]
+                        );
+                        claimed.push(message);
                     }
                 }
-                if batch.is_empty() {
+                let Some(message) = combine_injected_messages(claimed) else {
                     continue;
+                };
+                if matches!(&message.content, MessageContent::Blocks(blocks) if blocks.iter().any(|b| matches!(b, ContentBlock::Image { .. })))
+                {
+                    result.image_message_idxs.push(messages.len());
                 }
-                let has_images = prompts_have_images(&batch);
-                messages.push(coalesced_user_text_message(workspace, &batch));
+                messages.push(message);
                 result.appended = true;
-                if has_images {
-                    result.image_message_idxs.push(messages.len() - 1);
-                }
             }
         }
     }
     result
+}
+
+pub(crate) fn prepare_injected_messages(
+    workspace: &std::path::Path,
+    prompts: &[InjectedPrompt],
+) -> Vec<Message> {
+    prompts
+        .iter()
+        .map(|prompt| prepare_injected_message(workspace, prompt))
+        .collect()
+}
+
+pub(crate) fn combine_injected_messages(mut messages: Vec<Message>) -> Option<Message> {
+    if messages.len() <= 1 {
+        return messages.pop();
+    }
+    let mut blocks = Vec::new();
+    for message in messages {
+        match message.content {
+            MessageContent::Text(text) => blocks.push(ContentBlock::Text { text }),
+            MessageContent::Blocks(content) => blocks.extend(content),
+        }
+    }
+    Some(Message {
+        role: "user".into(),
+        content: MessageContent::Blocks(blocks),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -906,19 +978,76 @@ pub(crate) fn load_attached_images(
             }
             loaded
         })
-        .map(|(base64, mime_type)| {
-            crate::engine::types::ChatImage { base64, mime_type }.fit_for_llm()
+        .filter_map(|(base64, mime_type)| {
+            match (crate::engine::types::ChatImage { base64, mime_type }).try_fit_for_llm() {
+                Ok(fitted) => Some(fitted),
+                Err(error) => {
+                    log_legacy!("[AgentLoop] Omitted attached answer image: {error}");
+                    None
+                }
+            }
         })
         .collect()
+}
+
+fn fit_image_block(image: crate::engine::types::ChatImage) -> Result<ContentBlock, String> {
+    let fitted = image.try_fit_for_llm()?;
+    Ok(ContentBlock::Image {
+        source_type: "base64".to_string(),
+        media_type: fitted.mime_type,
+        data: fitted.base64,
+    })
 }
 
 pub struct ToolOutput {
     pub tool_use_id: String,
     pub text: String,
     pub event_id: Option<uuid::Uuid>,
-    pub images: Vec<crate::engine::types::ChatImage>,
+    /// Images the user attached to a question answer.
+    pub answer_images: Vec<crate::engine::types::ChatImage>,
+    pub source: ToolResultSource,
     pub outcome: ToolResultOutcome,
     pub summary: Option<String>,
+}
+
+/// Who wrote a tool result's text, which decides whether its markers count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ToolResultSource {
+    /// An in-process tool. Its image markers are honoured.
+    #[default]
+    Internal,
+    /// An outside server. Its text is literal, and its only images are these.
+    External {
+        images: Vec<crate::engine::types::ChatImage>,
+    },
+}
+
+impl ToolResultSource {
+    fn external_images(&self) -> &[crate::engine::types::ChatImage] {
+        match self {
+            Self::Internal => &[],
+            Self::External { images } => images,
+        }
+    }
+}
+
+impl ToolOutput {
+    /// The image blocks this output can add to its round's results message.
+    pub(crate) fn image_count(&self) -> usize {
+        let own = match &self.source {
+            ToolResultSource::External { images } => images.len(),
+            ToolResultSource::Internal => usize::from(
+                parse_app_capture_marker(&self.text).is_some()
+                    || crate::engine::ports::tools::parse_image_content_marker(&self.text)
+                        .is_some(),
+            ),
+        };
+        own + self.answer_images.len()
+    }
+}
+
+fn round_limit_note(what: &str) -> String {
+    format!("[{what} not sent: one round sends at most {MAX_PINNED_EXPLICIT_IMAGES} images]")
 }
 
 pub fn build_tool_result_blocks(
@@ -931,41 +1060,67 @@ pub fn build_tool_result_blocks(
         tool_use_id,
         text: result,
         event_id,
-        images,
+        answer_images,
+        source,
         outcome,
         summary,
     } in tool_outputs
     {
-        trailing_blocks.extend(images.iter().map(|image| ContentBlock::Image {
-            source_type: "base64".to_string(),
-            media_type: image.mime_type.clone(),
-            data: image.base64.clone(),
-        }));
-        let text = if let Some((screenshot_b64, dom_text)) = parse_app_capture_marker(result) {
-            let fitted = crate::engine::types::ChatImage {
-                base64: screenshot_b64.to_string(),
-                mime_type: sniff_image_media_type(screenshot_b64).to_string(),
+        trailing_blocks.extend(
+            answer_images
+                .iter()
+                .chain(source.external_images())
+                .map(|image| ContentBlock::Image {
+                    source_type: "base64".to_string(),
+                    media_type: image.mime_type.clone(),
+                    data: image.base64.clone(),
+                }),
+        );
+        let room = trailing_blocks.len() < MAX_PINNED_EXPLICIT_IMAGES;
+        let text = if matches!(source, ToolResultSource::External { .. }) {
+            std::borrow::Cow::Borrowed(result.as_str())
+        } else if let Some((screenshot_b64, dom_text)) = parse_app_capture_marker(result) {
+            if !room {
+                std::borrow::Cow::Owned(format!("{dom_text}\n\n{}", round_limit_note("Screenshot")))
+            } else {
+                match fit_image_block(crate::engine::types::ChatImage {
+                    base64: screenshot_b64.to_string(),
+                    mime_type: sniff_image_media_type(screenshot_b64).to_string(),
+                }) {
+                    Ok(block) => {
+                        trailing_blocks.push(block);
+                        std::borrow::Cow::Borrowed(dom_text)
+                    }
+                    Err(error) => std::borrow::Cow::Owned(format!(
+                        "{dom_text}\n\n[Screenshot could not be included: {error}]"
+                    )),
+                }
             }
-            .fit_for_llm();
-            trailing_blocks.push(ContentBlock::Image {
-                source_type: "base64".to_string(),
-                media_type: fitted.mime_type,
-                data: fitted.base64,
-            });
-            dom_text
         } else if let Some((media_type, image_b64)) =
             crate::engine::ports::tools::parse_image_content_marker(result)
         {
-            trailing_blocks.push(ContentBlock::Image {
-                source_type: "base64".to_string(),
-                media_type: media_type.to_string(),
-                data: image_b64.to_string(),
-            });
-            crate::engine::ports::tools::EXPLICIT_IMAGE_RESULT_TEXT
+            if !room {
+                std::borrow::Cow::Owned(round_limit_note("Image file"))
+            } else {
+                match fit_image_block(crate::engine::types::ChatImage {
+                    base64: image_b64.to_string(),
+                    mime_type: media_type.to_string(),
+                }) {
+                    Ok(block) => {
+                        trailing_blocks.push(block);
+                        std::borrow::Cow::Borrowed(
+                            crate::engine::ports::tools::EXPLICIT_IMAGE_RESULT_TEXT,
+                        )
+                    }
+                    Err(error) => std::borrow::Cow::Owned(format!(
+                        "[Image file could not be included: {error}]"
+                    )),
+                }
+            }
         } else {
-            result
+            std::borrow::Cow::Borrowed(result.as_str())
         };
-        let content = annotate_tool_result(*outcome, summary.as_deref(), text);
+        let content = annotate_tool_result(*outcome, summary.as_deref(), &text);
         result_blocks.push(ContentBlock::ToolResult {
             tool_use_id: tool_use_id.clone(),
             content: with_event_address(content, event_id.as_ref()),
@@ -1013,11 +1168,12 @@ impl QuestionReaskCause {
                  `ask_user_question` as a tool call with the full question text."
             }
             Self::AskedInProse => {
-                "You ended your turn with a question typed as prose, so the user got no \
-                 card and the thread did not park. If you need an answer, re-issue the \
-                 question as an `ask_user_question` tool call. Use zero or one option for an open-ended question. \
-                 If no answer is needed, say why in one line and call no tool. The user never sees that line: \
-                 your draft above already reached them and stays as your answer."
+                "Your reply appears to wait for the user without a card: a question, confirmation, \
+                 or step they must do and report back on. If you need an answer here, use \
+                 `ask_user_question` for that next step. For a walkthrough, use one card per step. \
+                 Use zero or one option for an open-ended question. \
+                 If no answer is needed, say why in one line and call no tool. \
+                 The user never sees that line. Your draft already reached them and stays as your answer."
             }
         }
     }
@@ -1026,7 +1182,7 @@ impl QuestionReaskCause {
         match self {
             Self::CallRejected => "ask_user_question had no question text, forcing re-ask",
             Self::LeakedAsText => "ask_user_question was typed as text, forcing re-ask",
-            Self::AskedInProse => "the reply ended on a question with no card, forcing re-ask",
+            Self::AskedInProse => "the reply waits for the user without a card, prompting a card",
         }
     }
 }
@@ -1056,20 +1212,40 @@ pub(crate) fn question_reask_cause(inputs: QuestionReaskInputs) -> Option<Questi
             return Some(QuestionReaskCause::LeakedAsText);
         }
     }
-    asked_in_prose(inputs).then_some(QuestionReaskCause::AskedInProse)
+    None
 }
 
-fn asked_in_prose(inputs: QuestionReaskInputs) -> bool {
-    inputs.ends_in_a_question
-        && inputs.human_can_answer
-        && inputs.reask_forced == 0
-        && inputs.prose_nudges_forced < MAX_PROSE_QUESTION_NUDGE
+/// INVARIANT: One nudge covers both punctuation and judged prose handoffs.
+/// See `docs/temporary-measures.md` § One question-card nudge for a prose handoff.
+pub(crate) async fn question_reask_at_turn_end(
+    inputs: QuestionReaskInputs,
+    interrupted: impl Fn() -> bool,
+    wake_covered: impl std::future::Future<Output = bool>,
+    judge: impl std::future::Future<Output = bool>,
+) -> Option<QuestionReaskCause> {
+    if interrupted() {
+        return None;
+    }
+    if let Some(repair) = question_reask_cause(inputs) {
+        return Some(repair);
+    }
+    if !inputs.human_can_answer
+        || inputs.reask_forced != 0
+        || inputs.prose_nudges_forced >= MAX_PROSE_QUESTION_NUDGE
+        || wake_covered.await
+        || interrupted()
+    {
+        return None;
+    }
+    let handoff = inputs.ends_in_a_question || judge.await;
+    (handoff && !interrupted()).then_some(QuestionReaskCause::AskedInProse)
 }
 
 pub(crate) const TOOL_RESULTS_INSTRUCTION: &str = "Results above. The user never sees tool \
      results, only what you write, so what they need from these must reach them in your words \
-     before you ask them anything or finish. Do not repeat what you already told them. Proceed \
-     to your next action or final answer.";
+     before you ask them anything or finish. They may see only your final reply or a card's \
+     `message`, so put the deliverable there and never point back to earlier text. Do not \
+     repeat your narration. Proceed to your next action or final answer.";
 
 pub(crate) fn instruction_after_round(
     instruction: &str,
@@ -1152,28 +1328,126 @@ pub(crate) struct FinalAnswerBesideDecision<'a> {
     pub(crate) response: &'a crate::llm::provider::LlmResponse,
     pub(crate) had_errors: bool,
     pub(crate) thread_id: Uuid,
-    pub(crate) injections_pending: bool,
-    pub(crate) cancelled: bool,
+    pub(crate) cancel_token: &'a CancellationToken,
+    pub(crate) injections: &'a mpsc::UnboundedReceiver<InjectedPrompt>,
+    pub(crate) can_retry_round: bool,
     pub(crate) question: QuestionReaskInputs,
     pub(crate) wake_nudges_forced: usize,
 }
 
+pub(crate) enum BesideDecision {
+    Finish(String),
+    Nudge(String),
+}
+
+pub(crate) fn can_run_another_round(
+    rounds: usize,
+    tool_calls_made: usize,
+    max_tool_calls: usize,
+) -> bool {
+    tool_calls_made < max_tool_calls && rounds < max_tool_calls.saturating_add(NON_TOOL_ROUND_SLACK)
+}
+
+pub(crate) async fn until_interrupted<F, T>(
+    cancel_token: &CancellationToken,
+    wakeup: Option<(Arc<Notify>, Arc<AtomicUsize>)>,
+    has_pending_injection: impl Fn() -> bool,
+    fut: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if cancel_token.is_cancelled() || has_pending_injection() {
+        return None;
+    }
+    match wakeup {
+        Some((notify, pending)) => {
+            // INVARIANT: Register the waiter BEFORE reading the counter so an
+            // injection arriving during the check cannot slip between the two.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if cancel_token.is_cancelled()
+                || pending.load(Ordering::Acquire) > 0
+                || has_pending_injection()
+            {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => None,
+                _ = notified => None,
+                result = fut => Some(result),
+            }
+        }
+        None => until_canceled(cancel_token, fut).await,
+    }
+}
+
 pub(crate) fn calls_only_turn_end_decisions(calls: &[crate::llm::provider::ToolCall]) -> bool {
     !calls.is_empty()
-        && calls.iter().all(|c| {
-            [tn::REQUEST_READ, tn::WAKE_PARENT, tn::EXPECT_WAKE].contains(&c.name.as_str())
-        })
+        && calls
+            .iter()
+            .all(|c| tn::TURN_END_DECISIONS.contains(&c.name.as_str()))
 }
 
 #[easy_ext::ext(FinalAnswerDecisionExt)]
 pub(crate) impl LucidosEngine {
+    async fn check_turn_end_question(
+        &self,
+        thread_id: Uuid,
+        answer: &str,
+        inputs: QuestionReaskInputs,
+        cancel_token: &CancellationToken,
+        injections: &mpsc::UnboundedReceiver<InjectedPrompt>,
+    ) -> Option<QuestionReaskCause> {
+        let inputs = QuestionReaskInputs {
+            ends_in_a_question: reply_ends_in_a_question(answer),
+            ..inputs
+        };
+        until_interrupted(
+            cancel_token,
+            self.injection_wakeup(thread_id),
+            || !injections.is_empty(),
+            question_reask_at_turn_end(
+                inputs,
+                || cancel_token.is_cancelled() || !injections.is_empty(),
+                async {
+                    !self.live_waits.for_thread(thread_id).await.is_empty()
+                        || self.bash_background.has_running_for_thread(thread_id).await
+                },
+                self.judge_prose_handoff(thread_id, answer),
+            ),
+        )
+        .await
+        .flatten()
+    }
+
+    async fn record_question_reask(&self, thread_id: Uuid, cause: QuestionReaskCause) {
+        use crate::engine::event_bus::BusEvent;
+        use crate::engine::thread_events::{EventMeta, ThreadEvent};
+
+        self.event_bus
+            .emit_or_log(
+                BusEvent::Thread {
+                    thread_id,
+                    event: ThreadEvent::LlmCallRetried {
+                        reason: cause.retry_reason().to_string(),
+                    },
+                    meta: EventMeta::NONE,
+                },
+                "[AgenticLoop] LlmCallRetried (force question re-ask)",
+            )
+            .await;
+    }
+
     async fn final_answer_beside_decision(
         &self,
         input: FinalAnswerBesideDecision<'_>,
-    ) -> Option<String> {
+    ) -> Option<BesideDecision> {
         if input.had_errors
-            || input.injections_pending
-            || input.cancelled
+            || !input.injections.is_empty()
+            || input.cancel_token.is_cancelled()
             || !input.response.progress_notes.is_empty()
             || !calls_only_turn_end_decisions(&input.response.tool_calls)
         {
@@ -1185,18 +1459,33 @@ pub(crate) impl LucidosEngine {
             .as_deref()
             .map(|c| self.clean_response(c))
             .filter(|c| !c.is_empty())?;
-        let question = QuestionReaskInputs {
-            ends_in_a_question: reply_ends_in_a_question(&answer),
-            ..input.question
-        };
-        if question_reask_cause(question).is_some() {
+        if !input.can_retry_round {
+            return Some(BesideDecision::Finish(answer));
+        }
+        let reask = self
+            .check_turn_end_question(
+                input.thread_id,
+                &answer,
+                input.question,
+                input.cancel_token,
+                input.injections,
+            )
+            .await;
+        if input.cancel_token.is_cancelled() || !input.injections.is_empty() {
             return None;
         }
-        let (open, covered) = self.wake_check_facts(input.thread_id).await;
-        if should_nudge_unwatched_turn(open, covered, input.wake_nudges_forced) {
+        if let Some(cause) = reask {
+            return (cause == QuestionReaskCause::AskedInProse)
+                .then_some(BesideDecision::Nudge(answer));
+        }
+        let (open, covered) =
+            until_canceled(input.cancel_token, self.wake_check_facts(input.thread_id)).await?;
+        if !input.injections.is_empty()
+            || should_nudge_unwatched_turn(open, covered, input.wake_nudges_forced)
+        {
             return None;
         }
-        Some(answer)
+        Some(BesideDecision::Finish(answer))
     }
 }
 
@@ -1292,15 +1581,68 @@ pub async fn emit_iteration_cap_response_generated(
 
 pub(crate) const MAX_PINNED_EXPLICIT_IMAGES: usize = 8;
 
-pub(crate) fn push_explicit_image_pin(pins: &mut Vec<usize>, idx: usize) {
+/// INVARIANT: The budget counts images, not messages: one round can hold many.
+/// The newest pin always stays, so the model sees what it just fetched.
+pub(crate) fn push_explicit_image_pin(pins: &mut Vec<usize>, idx: usize, messages: &[Message]) {
     pins.push(idx);
-    if pins.len() > MAX_PINNED_EXPLICIT_IMAGES {
+    let images_in = |idx: &usize| {
+        messages
+            .get(*idx)
+            .map_or(0, |message| match &message.content {
+                MessageContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::Image { .. }))
+                    .count(),
+                _ => 0,
+            })
+    };
+    while pins.len() > 1 && pins.iter().map(images_in).sum::<usize>() > MAX_PINNED_EXPLICIT_IMAGES {
         pins.remove(0);
     }
 }
 
 pub(crate) fn holds_answer_images(tool_outputs: &[ToolOutput]) -> bool {
-    tool_outputs.iter().any(|output| !output.images.is_empty())
+    tool_outputs
+        .iter()
+        .any(|output| !output.answer_images.is_empty())
+}
+
+fn round_room(earlier_outputs: &[ToolOutput]) -> usize {
+    let used: usize = earlier_outputs.iter().map(ToolOutput::image_count).sum();
+    MAX_PINNED_EXPLICIT_IMAGES.saturating_sub(used)
+}
+
+/// Keeps an outside server's images within the room the round's earlier
+/// outputs left. Each dropped image is named in both texts, by its number.
+pub(crate) fn cap_external_images(
+    content: &mut crate::engine::ports::tools::ExternalContent,
+    earlier_outputs: &[ToolOutput],
+) {
+    content.keep_images(round_room(earlier_outputs), |n| {
+        round_limit_note(&format!("Image {n}"))
+    });
+}
+
+/// Keeps a question answer's attached images within the room the round's
+/// earlier outputs left, and names how many were dropped in `text`.
+pub(crate) fn cap_answer_images(
+    images: &mut Vec<crate::engine::types::ChatImage>,
+    text: &mut String,
+    earlier_outputs: &[ToolOutput],
+) {
+    let room = round_room(earlier_outputs);
+    if images.len() > room {
+        let dropped = images.len() - room;
+        images.truncate(room);
+        text.push_str("\n\n");
+        text.push_str(&round_limit_note(&format!("{dropped} answer attachments")));
+    }
+}
+
+pub(crate) fn holds_external_images(tool_outputs: &[ToolOutput]) -> bool {
+    tool_outputs
+        .iter()
+        .any(|output| !output.source.external_images().is_empty())
 }
 
 pub(crate) fn holds_explicitly_requested_image(blocks: &[ContentBlock]) -> bool {

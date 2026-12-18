@@ -8,11 +8,22 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
 
-CAP = 50_000
-# A ceiling may rise to this much above its crate's largest target, so feature
-# work goes on until the crate is split (ADR 0738).
+SOFT_CAP = 50_000
+# Hard merge-gate ceiling gives 10% burst headroom over SOFT_CAP so ordinary
+# feature work lands while async cleanup splits over-target crates (ADR 0738).
+HARD_CAP = 55_000
+# Legacy oversized ceilings may rise to this much above the crate's peak target.
 HEADROOM_PERCENT = 10
+# Kernel crates keep a shrink-only soft target row in CEILINGS (with 1% on
+# --reset) and get 5% burst headroom before failing the hard merge gate.
+KERNEL_CRATES = {"lucidos-engine"}
+KERNEL_HEADROOM_PERCENT = 1
+KERNEL_BURST_PERCENT = 5
 DEPTH_CAP = 6
 NEW_CRATE_RADIUS_CAP = 150_000
 FOUNDATION_SPLIT_SOURCE = "lucidos-core"
@@ -119,9 +130,15 @@ def physical_lines(path):
         return sum(1 for _ in source)
 
 
-def standalone_sources(entry, tracked):
+def _bytes_line_count(data):
+    return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+
+
+def standalone_sources(entry, tracked, read_text=None):
     # Count potential cfg variants together. Libraries use the entire src tree
     # by policy. A standalone target follows file modules and literal includes.
+    if read_text is None:
+        read_text = lambda path: path.read_text(encoding="utf-8")
     seen = set()
     pending = [(entry, entry.parent)]
     while pending:
@@ -129,7 +146,7 @@ def standalone_sources(entry, tracked):
         if path not in tracked or path in seen:
             continue
         seen.add(path)
-        text = path.read_text(encoding="utf-8")
+        text = read_text(path)
         for declaration in FILE_MODULE.finditer(text):
             attrs, name = declaration.group("attrs", "name")
             explicit = MODULE_PATH.search(attrs)
@@ -144,7 +161,7 @@ def standalone_sources(entry, tracked):
     return seen
 
 
-def target_sizes(package, tracked):
+def target_sizes(package, tracked, read_text=None, count_lines=physical_lines):
     root = Path(package["manifest_path"]).parent
     src = root / "src"
     targets = package["targets"]
@@ -158,8 +175,156 @@ def target_sizes(package, tracked):
                 set(other["kind"]) & libraries for other in targets)):
             files = shared_src
         else:
-            files = standalone_sources(entry, tracked)
-        yield target["name"], ", ".join(target["kind"]), sum(map(physical_lines, files))
+            files = standalone_sources(entry, tracked, read_text=read_text)
+        yield target["name"], ", ".join(target["kind"]), sum(map(count_lines, files))
+
+
+def _resolve_main_sha():
+    proc = subprocess.run(["git", "rev-parse", "--verify", "main"],
+                          text=True, capture_output=True)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _main_tracked_sources(root, main_ref):
+    ls = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", "--name-only", main_ref],
+        text=True, capture_output=True,
+    )
+    if ls.returncode != 0:
+        return None
+    return {root / p for p in ls.stdout.split("\0") if p.endswith(".rs")}
+
+
+def _toml_target_paths(toml_data, pkg_root):
+    paths = {}
+    lib = toml_data.get("lib")
+    if isinstance(lib, dict) and "path" in lib:
+        paths[("lib", lib.get("name"))] = (pkg_root / lib["path"]).resolve()
+    for section in ("bin", "test", "bench", "example"):
+        for entry in toml_data.get(section, ()):
+            if isinstance(entry, dict) and "path" in entry:
+                paths[(section, entry.get("name"))] = (pkg_root / entry["path"]).resolve()
+    return paths
+
+
+def _is_default_target_path(kind, name, path, pkg_root, pkg_name):
+    if kind == "lib":
+        return path == (pkg_root / "src/lib.rs").resolve()
+    if kind == "bin":
+        candidates = [(pkg_root / f"src/bin/{name}.rs").resolve(),
+                      (pkg_root / f"src/bin/{name}/main.rs").resolve()]
+        if name == pkg_name:
+            candidates.append((pkg_root / "src/main.rs").resolve())
+        return path in candidates
+    folder = {"test": "tests", "bench": "benches", "example": "examples"}.get(kind)
+    if folder:
+        return path in ((pkg_root / f"{folder}/{name}.rs").resolve(),
+                        (pkg_root / f"{folder}/{name}/main.rs").resolve())
+    return False
+
+
+def _unchanged_main_target_keys(package, root, main_ref):
+    all_keys = {(t["name"], ", ".join(t["kind"])) for t in package["targets"]}
+    manifest = Path(package["manifest_path"])
+    if not manifest.is_file():
+        return all_keys
+    pkg_root = manifest.parent
+    rel_manifest = manifest.relative_to(root).as_posix()
+    main_toml_proc = subprocess.run(
+        ["git", "show", f"{main_ref}:{rel_manifest}"], capture_output=True,
+    )
+    if main_toml_proc.returncode != 0:
+        return set()
+    branch_bytes = manifest.read_bytes()
+    if main_toml_proc.stdout == branch_bytes:
+        return all_keys
+    if tomllib is None:
+        return set()
+    main_toml = tomllib.loads(main_toml_proc.stdout.decode("utf-8"))
+    branch_toml = tomllib.loads(branch_bytes.decode("utf-8"))
+    main_pkg = main_toml.get("package", {}) if isinstance(main_toml.get("package"), dict) else {}
+    auto_keys = {"bin": "autobins", "test": "autotests",
+                 "bench": "autobenches", "example": "autoexamples"}
+    main_paths = _toml_target_paths(main_toml, pkg_root)
+    branch_paths = _toml_target_paths(branch_toml, pkg_root)
+    libraries = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+    kept = set()
+    for target in package["targets"]:
+        changed = False
+        for raw_kind in target["kind"]:
+            kind = "lib" if raw_kind in libraries else raw_kind
+            b_path = branch_paths.get((kind, target["name"]))
+            m_path = main_paths.get((kind, target["name"]))
+            if kind == "lib":
+                b_path = b_path or branch_paths.get(("lib", None))
+                m_path = m_path or main_paths.get(("lib", None))
+            main_auto = main_pkg.get(auto_keys.get(kind), True)
+            if m_path is None and not main_auto:
+                changed = True
+                break
+            if b_path is None and m_path is not None and _is_default_target_path(
+                    kind, target["name"], m_path, pkg_root, package["name"]):
+                m_path = None
+            elif m_path is None and b_path is not None and _is_default_target_path(
+                    kind, target["name"], b_path, pkg_root, package["name"]):
+                b_path = None
+            if b_path != m_path:
+                changed = True
+                break
+        if not changed:
+            kept.add((target["name"], ", ".join(target["kind"])))
+    return kept
+
+
+def _main_package_target_sizes(package, root, main_ref, main_tracked):
+    if not main_ref or main_tracked is None:
+        return None
+    unchanged_keys = _unchanged_main_target_keys(package, root, main_ref)
+    if not unchanged_keys:
+        return {}
+    pkg_root = Path(package["manifest_path"]).parent
+    rel_paths = [
+        p.relative_to(root).as_posix()
+        for p in main_tracked
+        if p.is_relative_to(pkg_root)
+    ]
+    blobs = {}
+    if rel_paths:
+        batch_in = "".join(f"{main_ref}:{p}\n" for p in rel_paths).encode("utf-8")
+        proc = subprocess.run(
+            ["git", "cat-file", "--batch"], input=batch_in, capture_output=True, check=True,
+        )
+        out = proc.stdout
+        pos = 0
+        for rel in rel_paths:
+            nl = out.index(b"\n", pos)
+            header = out[pos:nl]
+            pos = nl + 1
+            if header.endswith(b" missing"):
+                continue
+            size = int(header.rsplit(b" ", 1)[1])
+            blobs[root / rel] = out[pos:pos + size]
+            pos += size + 1
+
+    def load_blob(path):
+        if path not in blobs:
+            rel = path.relative_to(root).as_posix()
+            shown = subprocess.run(
+                ["git", "show", f"{main_ref}:{rel}"], capture_output=True, check=True,
+            )
+            blobs[path] = shown.stdout
+        return blobs[path]
+
+    return {
+        (name, kind): count
+        for name, kind, count in target_sizes(
+            package,
+            main_tracked,
+            read_text=lambda p: load_blob(p).decode("utf-8"),
+            count_lines=lambda p: _bytes_line_count(load_blob(p)),
+        )
+        if (name, kind) in unchanged_keys
+    }
 
 
 def tracked_sources(root):
@@ -183,15 +348,15 @@ def read_graph_baseline(text):
     return int(depth), rows
 
 
-def main_baseline(path):
-    committed = subprocess.run(["git", "show", f"main:{path}"], text=True,
+def main_baseline(path, ref="main"):
+    committed = subprocess.run(["git", "show", f"{ref}:{path}"], text=True,
                                capture_output=True)
     if committed.returncode == 0:
         return committed.stdout
-    if (subprocess.run(["git", "rev-parse", "--verify", "main"],
+    if (subprocess.run(["git", "rev-parse", "--verify", ref],
                        capture_output=True).returncode
-            or command("git", "ls-tree", "main", "--", str(path))):
-        raise ValueError(f"cannot read {path} from main: {committed.stderr.strip()}")
+            or command("git", "ls-tree", ref, "--", str(path))):
+        raise ValueError(f"cannot read {path} from {ref}: {committed.stderr.strip()}")
     return None
 
 
@@ -331,12 +496,62 @@ def graph_errors(snapshot, packages, root):
                        f"({crate['blast_radius']})")
 
 
-def with_headroom(peak):
-    return (peak * (100 + HEADROOM_PERCENT) + 99) // 100
+def with_headroom(peak, percent=HEADROOM_PERCENT):
+    return (peak * (100 + percent) + 99) // 100
+
+
+def crate_limits(name, ceilings):
+    row = ceilings.get(name)
+    if name in KERNEL_CRATES:
+        if row is None:
+            return SOFT_CAP, HARD_CAP
+        value = row[0]
+        if value <= SOFT_CAP:
+            return value, min(HARD_CAP, with_headroom(value, KERNEL_BURST_PERCENT))
+        return SOFT_CAP, max(HARD_CAP, value)
+    if row is not None:
+        return SOFT_CAP, row[0]
+    return SOFT_CAP, HARD_CAP
+
+
+def size_snapshot(packages, root):
+    current = read_map(CEILINGS.read_text(), CEILINGS) if CEILINGS.exists() else {}
+    tracked = tracked_sources(root)
+    crates = []
+    for name, package in sorted(packages.items()):
+        targets = list(target_sizes(package, tracked))
+        peak_target, peak_kind, peak_lines = max(
+            targets, key=lambda item: item[2], default=("", "", 0),
+        )
+        soft_target, hard_ceiling = crate_limits(name, current)
+        over_soft_by = max(0, peak_lines - soft_target)
+        crates.append({
+            "name": name,
+            "is_kernel": name in KERNEL_CRATES,
+            "peak_target": peak_target,
+            "peak_kind": peak_kind,
+            "peak_lines": peak_lines,
+            "soft_target": soft_target,
+            "hard_ceiling": hard_ceiling,
+            "over_soft": peak_lines > soft_target,
+            "over_hard": peak_lines > hard_ceiling,
+            "over_soft_by": over_soft_by,
+            "hard_headroom": hard_ceiling - peak_lines,
+        })
+    crates.sort(key=lambda item: (-item["over_soft_by"], item["name"]))
+    return {
+        "soft_cap": SOFT_CAP,
+        "hard_cap": HARD_CAP,
+        "kernel_burst_percent": KERNEL_BURST_PERCENT,
+        "over_soft_count": sum(1 for item in crates if item["over_soft"]),
+        "over_hard_count": sum(1 for item in crates if item["over_hard"]),
+        "crates": crates,
+    }
 
 
 def size_check(packages, root, reset=None):
-    committed = main_baseline(CEILINGS)
+    main_ref = _resolve_main_sha()
+    committed = main_baseline(CEILINGS, ref=main_ref or "main")
     prior = read_map(committed or "", CEILINGS)
     current = read_map(CEILINGS.read_text(), CEILINGS) if CEILINGS.exists() else {}
     tracked = tracked_sources(root)
@@ -347,34 +562,77 @@ def size_check(packages, root, reset=None):
         if reset not in sizes:
             raise ValueError(f"unknown package: {reset}")
         peak = max(count for _, _, count in sizes[reset])
-        if peak <= CAP:
+        if reset in KERNEL_CRATES:
+            target = (min(SOFT_CAP, with_headroom(peak, KERNEL_HEADROOM_PERCENT))
+                      if peak <= SOFT_CAP else with_headroom(peak))
+            existing = [m[reset][0] for m in (prior, current) if reset in m]
+            if existing and target > min(existing):
+                raise ValueError(
+                    f"{reset}: reset would raise kernel budget from {min(existing)} to {target}"
+                )
+            current[reset] = (target, "")
+        elif peak <= HARD_CAP:
             current.pop(reset, None)
         else:
             if committed is not None and reset not in prior:
-                raise ValueError(f"{reset}: reset would raise the {CAP} line cap")
+                raise ValueError(f"{reset}: reset would raise the {HARD_CAP} line hard cap")
             current[reset] = (with_headroom(peak), "")
         CEILINGS.write_text("# Package and maximum physical lines per compilation target\n" +
                             "".join(f"{name}\t{value}\n"
                                     for name, (value, _) in sorted(current.items())))
-        return []
+        return [], []
 
     errors = []
+    soft_overruns = []
+    for name in sorted(KERNEL_CRATES & sizes.keys()):
+        if name not in current:
+            errors.append(f"{name}: missing kernel budget row in {CEILINGS}")
     for name, (ceiling, _) in current.items():
-        if name not in sizes or ceiling <= CAP:
-            errors.append(f"{name}: invalid ceiling {ceiling}")
-        if committed is not None and name not in prior:
-            errors.append(f"{name}: new ceiling {ceiling} would raise the {CAP} line cap")
-        elif name in prior and ceiling > prior[name][0] and name in sizes:
-            allowed = with_headroom(max(count for _, _, count in sizes[name]))
-            if ceiling > allowed:
-                errors.append(f"{name}: ceiling rose from {prior[name][0]} to {ceiling}, "
-                              f"past {allowed} ({HEADROOM_PERCENT}% over the largest target)")
+        if name in KERNEL_CRATES:
+            if name not in sizes or ceiling <= 0:
+                errors.append(f"{name}: invalid ceiling {ceiling}")
+            elif name in prior and ceiling > prior[name][0]:
+                errors.append(f"{name}: kernel budget rose from {prior[name][0]} to {ceiling}")
+        else:
+            if name not in sizes or ceiling <= HARD_CAP:
+                errors.append(f"{name}: invalid ceiling {ceiling}")
+            if committed is not None and name not in prior:
+                errors.append(
+                    f"{name}: new ceiling {ceiling} would raise the {HARD_CAP} line hard cap"
+                )
+            elif name in prior and ceiling > prior[name][0] and name in sizes:
+                allowed = with_headroom(max(count for _, _, count in sizes[name]))
+                if ceiling > allowed:
+                    errors.append(f"{name}: ceiling rose from {prior[name][0]} to {ceiling}, "
+                                  f"past {allowed} ({HEADROOM_PERCENT}% over the largest target)")
+    main_sizes_cache = {}
+    main_tracked = None
     for name, targets in sorted(sizes.items()):
-        limit = current.get(name, (CAP, ""))[0]
+        soft_target, hard_ceiling = crate_limits(name, current)
+        peak = max((count for _, _, count in targets), default=0)
+        if peak > soft_target:
+            soft_overruns.append((name, peak, soft_target))
         for target, kind, count in targets:
-            if count > limit:
-                errors.append(f"{name} {target} ({kind}): {count} lines exceeds {limit}")
-    return errors
+            if count <= hard_ceiling:
+                continue
+            if name not in main_sizes_cache:
+                if main_tracked is None and main_ref:
+                    main_tracked = _main_tracked_sources(root, main_ref)
+                main_sizes_cache[name] = _main_package_target_sizes(
+                    packages[name], root, main_ref, main_tracked,
+                )
+            main_targets = main_sizes_cache[name]
+            main_count = (main_targets or {}).get((target, kind), 0)
+            _, main_hard_ceiling = crate_limits(name, prior)
+            if main_targets is not None and main_count > main_hard_ceiling:
+                if count > main_count:
+                    errors.append(
+                        f"{name} {target} ({kind}): {count} lines exceeds {hard_ceiling} "
+                        f"(grew from {main_count} on main)"
+                    )
+            else:
+                errors.append(f"{name} {target} ({kind}): {count} lines exceeds {hard_ceiling}")
+    return errors, soft_overruns
 
 
 def _strip_cfg_test_blocks(source):
@@ -457,13 +715,18 @@ def main():
     args = parser.parse_args()
     if args.reset and args.check != "size":
         parser.error("--reset requires the size check")
-    if (args.json or args.baseline) and args.check != "graph":
-        parser.error("--json and --baseline require the graph check")
+    if args.baseline and args.check != "graph":
+        parser.error("--baseline requires the graph check")
+    if args.json and args.check not in ("graph", "size"):
+        parser.error("--json requires the graph or size check")
+    if args.reset and args.json:
+        parser.error("--reset and --json cannot be combined")
     try:
         root = Path(command("git", "rev-parse", "--show-toplevel").strip())
         # Run Cargo and git relative to the same checkout, including in fixtures.
         os.chdir(root)
         packages = workspace_packages()
+        soft_overruns = []
         if args.check == "engine-packages":
             tiers = read_map(TIER_MAP.read_text(), TIER_MAP, ("engine", "leaf"))
             for name, (_, role) in tiers.items():
@@ -494,14 +757,22 @@ def main():
                 return 0
             errors = list(graph_errors(snapshot, packages, root))
         else:
-            errors = size_check(packages, root, args.reset)
+            if args.json:
+                print(json.dumps(size_snapshot(packages, root), indent=2))
+                return 0
+            errors, soft_overruns = size_check(packages, root, args.reset)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 1
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"Crate {args.check} check passed ({len(packages)} packages)")
+    if soft_overruns:
+        summary = ", ".join(f"{name} {peak}/{soft}" for name, peak, soft in soft_overruns)
+        print(f"Crate {args.check} check passed ({len(packages)} packages; "
+              f"{len(soft_overruns)} over soft target: {summary})")
+    else:
+        print(f"Crate {args.check} check passed ({len(packages)} packages)")
     return 0
 
 

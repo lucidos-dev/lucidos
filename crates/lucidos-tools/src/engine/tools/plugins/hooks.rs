@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::core::event_hooks::{
-    armed_hooks, ArmedHook, EventHooks, HookListing, HOOKS_DIR, HOOK_DEFINITION_FILE,
+    armed_hooks, is_observe_only_event_type, ArmedHook, EventHooks, HookArmMode, HookListing,
+    HOOKS_DIR, HOOK_DEFINITION_FILE,
 };
 use crate::core::plugins::PlannedFile;
 use crate::core::DATA_DIR;
@@ -204,10 +205,16 @@ impl Install<'_> {
             if installed != Some(expected.as_str()) {
                 skipped.push(hook.slug.clone());
             } else if rearm {
+                let mode = if is_observe_only_event_type(&hook.event_type) {
+                    HookArmMode::Observing
+                } else {
+                    armed.map(|a| a.mode).unwrap_or_default()
+                };
                 events.push(SystemEvent::EventHookArmed {
                     slug: hook.slug.clone(),
                     event_type: hook.event_type.clone(),
                     content_hash: hook.content_hash.clone(),
+                    mode,
                     actor: actor.clone(),
                 });
             }

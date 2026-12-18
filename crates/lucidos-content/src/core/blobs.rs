@@ -1,9 +1,15 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use lucidos_events::engine::chat_image::is_llm_supported_image_mime;
+
+use super::image_decode;
 
 pub use lucidos_store::core::blobs::{
     blob_path, classify_unsupported_image, compute_hash, describe_unsupported_image, ext_for_mime,
-    read_blob_as_base64, resolve_blob, sniff_image_mime, write_blob, BlobError, ResolvedBlob,
-    UnsupportedImage, ALLOWED_IMAGE_MIME_EXT, BLOBS_SUBDIR, UNSUPPORTED_IMAGE_FORMATS,
+    read_blob_as_base64, resolve_blob, sniff_image_mime, stored_mime_matches, write_blob,
+    BlobError, ResolvedBlob, UnsupportedImage, ALLOWED_IMAGE_MIME_EXT, BLOBS_SUBDIR,
+    UNSUPPORTED_IMAGE_FORMATS,
 };
 
 const PREVIEWS_SUBDIR: &str = ".lucidos/blob-previews";
@@ -55,6 +61,19 @@ pub fn apply_exif_orientation(raw: &[u8], img: image::DynamicImage) -> image::Dy
     }
 }
 
+pub fn decode_image_with_orientation(
+    bytes: &[u8],
+) -> Result<(&'static str, Arc<image::DynamicImage>), BlobError> {
+    let mime = sniff_image_mime(bytes)
+        .ok_or_else(|| BlobError::UnsupportedMime(classify_unsupported_image(bytes)))?;
+    let image = image_decode::decode(bytes, mime).map_err(BlobError::UndecodableImage)?;
+    Ok((mime, image))
+}
+
+pub fn validate_upload_bytes(bytes: &[u8]) -> Result<(), BlobError> {
+    decode_image_with_orientation(bytes).map(drop)
+}
+
 fn preview_cache_path(workspace: &Path, hash: &str, max_edge: u32) -> PathBuf {
     workspace
         .join(PREVIEWS_SUBDIR)
@@ -87,19 +106,21 @@ pub fn get_or_create_preview(
     }
 
     let original_bytes = std::fs::read(&original.path)?;
-    let img = match image::load_from_memory(&original_bytes) {
-        Ok(i) => i,
+    let (mime, img) = match decode_image_with_orientation(&original_bytes) {
+        Ok(decoded) => decoded,
         Err(_) => return Ok(Some(original)),
     };
-    let img = apply_exif_orientation(&original_bytes, img);
-
-    if img.width().max(img.height()) <= max_edge {
+    let oversized = img.width().max(img.height()) > max_edge;
+    if !oversized && is_llm_supported_image_mime(mime) {
         return Ok(Some(original));
     }
 
-    let rgb = img
-        .resize(max_edge, max_edge, image::imageops::FilterType::Lanczos3)
-        .to_rgb8();
+    let rgb = if oversized {
+        img.resize(max_edge, max_edge, image::imageops::FilterType::Lanczos3)
+            .to_rgb8()
+    } else {
+        img.to_rgb8()
+    };
 
     let mut buf: Vec<u8> = Vec::new();
     {
@@ -134,11 +155,33 @@ pub fn write_blob_from_base64(
     workspace: &Path,
     base64_str: &str,
 ) -> Result<ResolvedBlob, BlobError> {
+    write_blob(workspace, &decode_base64(base64_str)?)
+}
+
+pub fn write_uploaded_blobs_from_base64<'a>(
+    workspace: &Path,
+    images: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>, BlobError> {
+    // Validate the whole batch before creating any content-addressed file.
+    let batch = images
+        .into_iter()
+        .map(|encoded| {
+            let bytes = decode_base64(encoded)?;
+            validate_upload_bytes(&bytes)?;
+            Ok(bytes)
+        })
+        .collect::<Result<Vec<_>, BlobError>>()?;
+    batch
+        .iter()
+        .map(|bytes| write_blob(workspace, bytes).map(|blob| blob.hash))
+        .collect()
+}
+
+fn decode_base64(encoded: &str) -> Result<Vec<u8>, BlobError> {
     use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64_str)
-        .map_err(|e| BlobError::BadEncoding(e.to_string()))?;
-    write_blob(workspace, &bytes)
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| BlobError::BadEncoding(e.to_string()))
 }
 
 #[cfg(test)]
@@ -331,11 +374,67 @@ mod tests {
         );
     }
 
-    fn tiff_bytes() -> Vec<u8> {
-        let mut v = vec![0x49, 0x49, 0x2A, 0x00];
-        v.extend_from_slice(&[0x08, 0x00, 0x00, 0x00]);
-        v.extend_from_slice(&[0x00; 16]);
-        v
+    #[test]
+    fn sniff_image_mime_prefers_compatible_avif_but_stays_inside_ftyp() {
+        assert_eq!(
+            sniff_image_mime(b"\x00\x00\x00\x14ftypmif1\0\0\0\0avif"),
+            Some("image/avif")
+        );
+        assert_eq!(
+            sniff_image_mime(b"\x00\x00\x00\x10ftypmif1\0\0\0\0avif"),
+            Some("image/heic")
+        );
+    }
+
+    #[test]
+    fn upload_gate_rejects_corrupt_images_with_recognized_signatures() {
+        assert!(matches!(
+            validate_upload_bytes(&png_bytes()),
+            Err(BlobError::UndecodableImage(_))
+        ));
+        assert!(matches!(
+            validate_upload_bytes(&heic_bytes()),
+            Err(BlobError::UndecodableImage(_))
+        ));
+    }
+
+    #[test]
+    fn every_allowlisted_format_has_a_real_fixture_and_jpeg_previews_for_non_llm_formats() {
+        use std::io::Cursor;
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = image::DynamicImage::new_rgba8(4, 2);
+        for &(mime, ext) in ALLOWED_IMAGE_MIME_EXT {
+            let bytes = match mime {
+                "image/heic" | "image/avif" if !cfg!(target_os = "macos") => continue,
+                "image/heic" => include_bytes!("image-fixtures/grid.heic").to_vec(),
+                "image/avif" => include_bytes!("image-fixtures/still.avif").to_vec(),
+                _ => {
+                    let mut buffer = Cursor::new(Vec::new());
+                    let format = image::ImageFormat::from_extension(ext).unwrap();
+                    if format == image::ImageFormat::Jpeg {
+                        pixels.to_rgb8().write_to(&mut buffer, format).unwrap();
+                    } else {
+                        pixels.write_to(&mut buffer, format).unwrap();
+                    }
+                    buffer.into_inner()
+                }
+            };
+            let (sniffed, _) = decode_image_with_orientation(&bytes).unwrap();
+            assert_eq!(mime, sniffed);
+            let original = write_blob(dir.path(), &bytes).unwrap();
+            let preview = get_or_create_preview(dir.path(), &original.hash, PREVIEW_MAX_EDGE)
+                .unwrap()
+                .unwrap();
+            if is_llm_supported_image_mime(mime) {
+                assert_eq!(preview, original);
+            } else {
+                assert_eq!(preview.mime, "image/jpeg");
+                assert_eq!(
+                    sniff_image_mime(&std::fs::read(preview.path).unwrap()),
+                    Some("image/jpeg")
+                );
+            }
+        }
     }
 
     #[test]
@@ -353,27 +452,17 @@ mod tests {
     }
 
     #[test]
-    fn write_blob_names_tiff_instead_of_reciting_the_allowlist() {
+    fn write_blob_names_pdf_instead_of_reciting_the_allowlist() {
         let dir = tempfile::tempdir().unwrap();
-        let err = write_blob(dir.path(), &tiff_bytes()).expect_err("TIFF must be refused");
+        let err = write_blob(dir.path(), b"%PDF-1.7").expect_err("PDF must be refused");
         assert_eq!(
             err.to_string(),
-            "unsupported image: that's a TIFF image, save it as PNG or JPEG first"
+            "unsupported image: that's a PDF document, save it as PNG or JPEG first"
         );
         assert!(
             !err.to_string().contains("allowed:"),
             "the rejection must not recite the allowlist"
         );
-    }
-
-    #[test]
-    fn write_blob_ignores_a_declared_mime_and_reads_the_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = write_blob(dir.path(), &tiff_bytes()).expect_err("TIFF must be refused");
-        assert!(matches!(
-            err,
-            BlobError::UnsupportedMime(UnsupportedImage::Named("a TIFF image"))
-        ));
     }
 
     #[test]
@@ -388,17 +477,7 @@ mod tests {
 
     #[test]
     fn describe_unsupported_image_names_the_formats_in_the_table() {
-        assert_eq!(describe_unsupported_image(&tiff_bytes()), Some("TIFF"));
-        assert_eq!(
-            describe_unsupported_image(&[0x4D, 0x4D, 0x00, 0x2A, 0x00]),
-            Some("TIFF")
-        );
-        assert_eq!(describe_unsupported_image(b"BM\x36\x00"), Some("BMP"));
         assert_eq!(describe_unsupported_image(b"%PDF-1.7\n"), Some("PDF"));
-        assert_eq!(
-            describe_unsupported_image(&[0x00, 0x00, 0x01, 0x00, 0x01]),
-            Some("ICO")
-        );
         assert_eq!(
             describe_unsupported_image(b"<svg width=\"1\"/>"),
             Some("SVG")
@@ -407,10 +486,6 @@ mod tests {
             describe_unsupported_image(b"<?xml version=\"1.0\"?><svg/>"),
             Some("SVG")
         );
-        let mut avif = vec![0x00, 0x00, 0x00, 0x1C];
-        avif.extend_from_slice(b"ftypavif");
-        avif.extend_from_slice(&[0x00; 8]);
-        assert_eq!(describe_unsupported_image(&avif), Some("AVIF"));
     }
 
     #[test]

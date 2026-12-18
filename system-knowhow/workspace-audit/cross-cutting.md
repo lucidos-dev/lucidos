@@ -13,6 +13,17 @@ the report. This file carries its scan, its checks and its fixes.
 Permission-card routes require a verified approval key from the Lucidos shell.
 Standalone app tabs run sandboxed without shell permission authority.
 Use `lucidos approvals confirm` when a browser needs out-of-band confirmation.
+Prepared question cards also require agent attestation, but grant no permission.
+A standalone script or app cannot prepare a card for another thread.
+
+`run_coding_agent` accepts `reasoning_effort: "persistent"` only for Codex with `gpt-6.3-astra`. Other backends, models, and `run_thread` reject it.
+
+`ThreadSummary.proposal_hook_refusal` is an additive optional summary field and removes no existing fields.
+
+For still-active scripts, flag calls to retired built-in check commands or
+routes as **broken**. Read live status with the [Factory status reader](../lucidos-cli/subcommands-10.md#reading-the-software-factory-main-check).
+
+Only a local trigger can seal or open its event projection. Check that tools treat a refused checkpoint as a signal to replay events.
 
 ## Parts
 

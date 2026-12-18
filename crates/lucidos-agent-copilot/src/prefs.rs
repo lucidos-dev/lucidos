@@ -2,10 +2,6 @@ use lucidos_core::core::preference_catalog::{
     Optional, Pref, PrefAccess, PrefDefault, PrefScope, PrefSideEffect, PrefSpec, PrefValue, Text,
 };
 
-fn validate_copilot_model(value: &str) -> Result<(), String> {
-    crate::models::validate_copilot_model_id(value)
-}
-
 pub const CODING_AGENT_COPILOT_PATH: Pref<Optional> = Pref::optional(PrefSpec {
     key: "coding_agent_copilot_path",
     label: "Copilot binary path",
@@ -21,11 +17,10 @@ pub const MODEL_COPILOT: Pref<Text> = Pref::text(PrefSpec {
     key: "model_copilot",
     label: "Copilot default model",
     access: PrefAccess::Human {
-        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
+        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::AgentModel {
-        validate: validate_copilot_model,
         allowed_hint: "a model id Copilot offers",
     },
     default: PrefDefault::Value("fusion"),
@@ -37,7 +32,7 @@ pub const REASONING_COPILOT: Pref<Text> = Pref::text(PrefSpec {
     key: "reasoning_copilot",
     label: "Copilot default effort",
     access: PrefAccess::Human {
-        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
+        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::DynamicEnum(crate::models::copilot_effort_vocabulary),
@@ -50,7 +45,7 @@ pub const INTELLIGENCE_LADDER_COPILOT: Pref<Optional> = Pref::optional(PrefSpec 
     key: "intelligence_ladder_copilot",
     label: "Copilot intelligence ladder",
     access: PrefAccess::Human {
-        hint: "the intelligence ladder binds agents, so only the owner sets it, in Settings → Coding agents",
+        hint: "the intelligence ladder binds agents, so only the owner sets it, in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::IntelligenceLadder(crate::models::copilot_effort_vocabulary),
@@ -65,16 +60,3 @@ pub const ALL_SPECS: &[&PrefSpec] = &[
     &REASONING_COPILOT.spec,
     &INTELLIGENCE_LADDER_COPILOT.spec,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lucidos_core::core::preference_catalog::validate;
-
-    #[test]
-    fn copilot_model_spec_validates_against_copilot_catalog() {
-        assert!(validate(&MODEL_COPILOT.spec, "fusion").is_ok());
-        assert!(validate(&MODEL_COPILOT.spec, "claude-opus-5-5").is_ok());
-        assert!(validate(&MODEL_COPILOT.spec, "no-such-model").is_err());
-    }
-}

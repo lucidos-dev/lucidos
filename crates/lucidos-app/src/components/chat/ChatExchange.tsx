@@ -21,7 +21,7 @@ import { currentCacheCards } from '../../store/actions/preferences';
 import { unsentMessages } from '../../store/unsentMessages';
 import { withScrollAnchor } from './CreateThreadView';
 import { QuestionBody } from './QuestionCard';
-import { isEngineRaisedCard, isTriggerGrantSelection } from '../../store/thread-events';
+import { exchangeIsWorking, isEngineRaisedCard, isTriggerGrantSelection, scriptRetryCopy } from '../../store/thread-events';
 import { agentExitCopy } from './agentExitCopy';
 import { providerBlockCopy, providerCodeLine } from './providerBlockCopy';
 import { ProviderBlockActions } from './ProviderBlockActions';
@@ -154,7 +154,6 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   );
 
   const hasEvents = events.length > 0;
-  const hasSteps = steps.length > 0 || events.some(e => e.type === 'step');
 
   const isResume = isResumeTurn(exchange);
   const canCollapse = hasResponse || events.some((e) => drawsResponseRow(e, showSteps)) || isResume;
@@ -176,7 +175,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const isCanceling = exchangeActive && threadCanceling;
   const sl = isCanceling
     ? { label: 'Canceling', className: 'working' }
-    : getStatusLabel(status, hasSteps);
+    : getStatusLabel(status, exchangeIsWorking(exchange, steps, events));
   const statusLabelText = sl.label;
   const statusClass = sl.className;
   const showStatus = exchangeActive || hasResponse || hasEvents || status === 'queued' || status === 'interrupted' || status === 'canceled' || status === 'error' || status === 'aborted';
@@ -649,6 +648,8 @@ export function chatExchangePropsEqual(prev: ImplProps, next: ImplProps): boolea
   if (a.questionOvertaken !== b.questionOvertaken) return false;
   if (a.cardWaiting !== b.cardWaiting) return false;
   if (a.continuationMoved !== b.continuationMoved) return false;
+  if (a.supersededByContinuation !== b.supersededByContinuation) return false;
+  if (a.turnWorking !== b.turnWorking) return false;
   if (a.releasedFromHold !== b.releasedFromHold) return false;
   if (a.typedAnswer?.text !== b.typedAnswer?.text) return false;
   if (a.typedAnswer?.state !== b.typedAnswer?.state) return false;
@@ -668,9 +669,32 @@ type ImplProps = Props & { cacheCards: boolean };
 const MemoChatExchange = memo(ChatExchangeImpl, chatExchangePropsEqual);
 
 export function ChatExchange(props: Props) {
+  const { userEvent, userSeq } = props.exchange;
+  const { sideQuestions = NO_SIDE_QUESTIONS } = props;
+  const laterSideQuestions = sideQuestions.length > 0
+    ? <SideQuestionGroup key="side-questions:after:turn" items={sideQuestions} />
+    : null;
+  if (userEvent.type === 'ScriptTriggerRetryFinished') {
+    const { outcome } = userEvent;
+    const text = scriptRetryCopy(outcome);
+    return (
+      <div class="chat-exchange" data-event-id={userEvent._eventId} data-user-seq={userSeq} data-thread-id={props.threadId}>
+        {outcome.kind === 'failure'
+          ? <div class="exchange-error"><p>{text}</p></div>
+          : <ScriptRetrySummary text={text} />}
+        {laterSideQuestions}
+      </div>
+    );
+  }
   const cacheCards = currentCacheCards();
-  if (!cacheCards && props.exchange.userEvent.type === 'CacheKeepAliveStatusChanged') return null;
+  if (!cacheCards && userEvent.type === 'CacheKeepAliveStatusChanged') return laterSideQuestions;
   return <MemoChatExchange {...props} cacheCards={cacheCards} />;
+}
+
+function ScriptRetrySummary({ text }: { text: string }) {
+  const appList = loadedOr(appsList.value, NO_APPS);
+  const html = linkifyPaths(renderMarkdown(text), loadedOr(artifacts.value, NO_ARTIFACTS), appList);
+  return <MarkdownBlock className="response-content" html={html} onClick={e => handleMarkdownLinkClick(e, appList)} />;
 }
 
 export function shouldShowResponseStatusBadge(
@@ -1104,6 +1128,7 @@ export function describeInitiator(
               summary: ev.summary,
               grant_head: ev.grant_head,
               grant_offer: ev.grant_offer,
+              judge_failure: ev.judge_failure,
             }}
             resolved={resolved}
             terminated={responseTerminated}

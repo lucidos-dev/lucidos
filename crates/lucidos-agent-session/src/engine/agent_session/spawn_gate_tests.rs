@@ -4,7 +4,8 @@ use std::sync::RwLock;
 use uuid::Uuid;
 
 use super::{
-    enforce_spawn_gate, spawn_provenance, spawn_verdict, RefusedOrigin, SpawnRefusal, SpawnRoot,
+    describe_spawn_refusal, record_spawn_refusal, spawn_provenance, spawn_verdict, RefusedOrigin,
+    SpawnGateExt, SpawnRefusal, SpawnRoot,
 };
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::thread_events::{
@@ -15,6 +16,25 @@ use crate::test_support::{message_received, setup_test_db, teardown_test_db};
 use crate::triggers::TriggerConfig;
 
 const TRIGGER: &str = "trig-gate";
+
+struct SpawnRefused {
+    refusal: SpawnRefusal,
+    notice: Option<crate::scheduler::user_tasks::TriggerNotification>,
+}
+
+async fn enforce_spawn_gate(
+    bus: &EventBus,
+    configs: &RwLock<HashMap<String, TriggerConfig>>,
+    thread_id: Uuid,
+    origin_id: Uuid,
+) -> Result<(), SpawnRefused> {
+    let provenance = spawn_provenance(bus.pool(), thread_id).await;
+    let Some(refusal) = describe_spawn_refusal(bus.pool(), provenance, configs).await else {
+        return Ok(());
+    };
+    let notice = record_spawn_refusal(bus, thread_id, origin_id, &refusal).await;
+    Err(SpawnRefused { refusal, notice })
+}
 
 #[tokio::test]
 async fn saved_draft_first_send_keeps_its_submitting_trigger_provenance() {
@@ -74,7 +94,7 @@ async fn saved_draft_feeding_an_owner_thread_keeps_the_submitting_trigger_grant_
         .iter()
         .any(|(id, _)| id == TRIGGER));
     assert!(matches!(
-        super::spawn_refusal(provenance, &RwLock::new(HashMap::new())),
+        super::describe_spawn_refusal(&pool, provenance, &RwLock::new(HashMap::new())).await,
         Some(SpawnRefusal::DeletedTrigger { .. })
     ));
     pool.close().await;
@@ -151,7 +171,7 @@ async fn saved_draft_from_an_unattested_submitter_keeps_the_trigger_root_gated()
         .iter()
         .any(|(id, _)| id == TRIGGER));
     assert!(matches!(
-        super::spawn_refusal(provenance, &RwLock::new(HashMap::new())),
+        super::describe_spawn_refusal(&pool, provenance, &RwLock::new(HashMap::new())).await,
         Some(SpawnRefusal::DeletedTrigger { .. })
     ));
     pool.close().await;
@@ -590,47 +610,37 @@ async fn notifications(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec<serde_json::
 }
 
 #[tokio::test]
-async fn an_ungranted_trigger_run_fails_loudly() {
+async fn a_deleted_trigger_run_fails_loudly() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let trigger_run = seed_trigger_run(&pool).await;
 
-    let revoked = SpawnRefusal::UngrantedTrigger {
-        trigger_id: TRIGGER.into(),
-        trigger_name: "Nightly fix".into(),
-    };
     let deleted = SpawnRefusal::DeletedTrigger {
         trigger_id: TRIGGER.into(),
         trigger_name: Some("Nightly fix".into()),
     };
-    for (configs, expected, remedy) in [
-        (registry(Some(false)), revoked, "Allow coding agents"),
-        (
-            registry(None),
-            deleted,
-            "start the work again in a new thread",
-        ),
-    ] {
-        let (thread_id, origin_id) = seed_coding_turn(&bus, cli_caller(Some(trigger_run))).await;
-        let refused = enforce_spawn_gate(&bus, &configs, thread_id, origin_id)
-            .await
-            .expect_err("an ungranted trigger never starts a coding agent");
-        assert_eq!(refused.refusal, expected);
-        assert!(refused.notice.is_some(), "the caller pushes the notice");
+    let (thread_id, origin_id) = seed_coding_turn(&bus, cli_caller(Some(trigger_run))).await;
+    let refused = enforce_spawn_gate(&bus, &registry(None), thread_id, origin_id)
+        .await
+        .expect_err("a deleted trigger never starts a coding agent");
+    assert_eq!(refused.refusal, deleted);
+    assert!(refused.notice.is_some(), "the caller pushes the notice");
 
-        let failures = failures(&pool, thread_id).await;
-        assert_eq!(failures.len(), 1);
-        let error = failures[0]["error"].as_str().unwrap();
-        assert!(error.contains("Nightly fix"), "{error}");
-        assert!(error.contains(remedy), "{error}");
-        assert_eq!(failures[0]["request_event_id"], origin_id.to_string());
-        let notifications = notifications(&pool, thread_id).await;
-        assert_eq!(notifications.len(), 1);
-        assert_eq!(notifications[0]["task_id"], TRIGGER);
-        assert_eq!(notifications[0]["title"], "Nightly fix failed");
-        assert_eq!(notifications[0]["message"], error);
-        assert!(!error.contains("Archive"));
-    }
+    let failures = failures(&pool, thread_id).await;
+    assert_eq!(failures.len(), 1);
+    let error = failures[0]["error"].as_str().unwrap();
+    assert!(error.contains("Nightly fix"), "{error}");
+    assert!(
+        error.contains("start the work again in a new thread"),
+        "{error}"
+    );
+    assert_eq!(failures[0]["request_event_id"], origin_id.to_string());
+    let notifications = notifications(&pool, thread_id).await;
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["task_id"], TRIGGER);
+    assert_eq!(notifications[0]["title"], "Nightly fix failed");
+    assert_eq!(notifications[0]["message"], error);
+    assert!(!error.contains("Archive"));
 
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -701,7 +711,6 @@ fn a_start_waits_for_the_trigger_registry() {
     crate::test_support::run_on_engine_runtime(
         "engine::agent_session::spawn_gate::tests::a_start_waits_for_the_trigger_registry",
         || async {
-            use super::SpawnGateExt;
             let (pool, db) = setup_test_db().await;
             let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
             let trigger_run = seed_trigger_run(&pool).await;
@@ -916,31 +925,32 @@ async fn a_verified_start_passes_with_no_card() {
     teardown_test_db(&db_name).await;
 }
 
-#[tokio::test]
-async fn an_ungranted_trigger_refusal_takes_precedence() {
-    let (pool, db_name) = setup_test_db().await;
-    let (bus, _rx) = EventBus::new(pool.clone());
-    let (thread_id, origin_id) = seed_coding_turn(&bus, typed_device_caller()).await;
-    insert_origin(
-        &pool,
-        thread_id,
-        "PromptInjected",
-        &scheduler(TRIGGER),
-        None,
-    )
-    .await;
+#[test]
+fn a_coding_agent_parked_by_a_feeding_trigger_posts_one_card() {
+    crate::test_support::run_on_engine_runtime(
+        "engine::agent_session::spawn_gate::tests::a_coding_agent_parked_by_a_feeding_trigger_posts_one_card",
+        || async {
+            let (pool, db_name) = setup_test_db().await;
+            let (engine, _workspace) = crate::test_support::boot_mock_engine(&db_name).await;
+            *engine.trigger_configs.write().unwrap() = registry(Some(false)).into_inner().unwrap();
+            let (thread_id, origin_id) =
+                seed_coding_turn(&engine.event_bus, device()).await;
+            insert_origin(&pool, thread_id, "PromptInjected", &scheduler(TRIGGER), None).await;
 
-    let refused = enforce_spawn_gate(&bus, &registry(Some(false)), thread_id, origin_id)
-        .await
-        .expect_err("the fed trigger has no grant");
-    assert!(matches!(
-        refused.refusal,
-        SpawnRefusal::UngrantedTrigger { .. }
-    ));
-    assert!(start_cards(&pool, thread_id).await.is_empty());
+            for _ in 0..2 {
+                let error = engine.gate_coding_agent_spawn(thread_id, origin_id)
+                    .await.expect_err("the fed trigger has no grant");
+                assert!(crate::engine::start_failure::awaits_owner(error.as_ref()));
+            }
+            assert_eq!(start_cards(&pool, thread_id).await.len(), 1);
+            assert!(failures(&pool, thread_id).await.is_empty());
+            assert!(notifications(&pool, thread_id).await.is_empty());
 
-    pool.close().await;
-    teardown_test_db(&db_name).await;
+            engine.pool().close().await;
+            pool.close().await;
+            teardown_test_db(&db_name).await;
+        },
+    );
 }
 
 #[test]
@@ -1025,6 +1035,74 @@ async fn a_refused_call_fails_naming_the_caller_and_its_reason() {
         "{error}"
     );
     assert!(start_cards(&pool, thread).await.is_empty());
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_trigger_start_grant_covers_its_thread_and_descendants_only() {
+    use crate::engine::permission::{Action, Holder, Lifetime, PickedBy};
+    use crate::engine::ports::agent_session::{thread_spawn_verdict, trigger_start_card};
+    use crate::engine::thread_events::permission::request::raise_request_for_turn;
+
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (calling, origin_id) = seed_coding_turn(&bus, scheduler(TRIGGER)).await;
+    let unrelated = seed_trigger_run(&pool).await;
+    let child = Uuid::new_v4();
+    insert_origin(
+        &pool,
+        child,
+        "MessageReceived",
+        &link(calling),
+        Some(calling),
+    )
+    .await;
+    let configs = registry(Some(false));
+    let card = trigger_start_card(&configs, calling, TRIGGER, false).unwrap();
+    let tool_use_id =
+        raise_request_for_turn(&bus, calling, card, EventChannel::CODING_AGENT, origin_id)
+            .await
+            .unwrap();
+    bus.emit(BusEvent::Thread {
+        thread_id: calling,
+        event: ThreadEvent::PermissionGranted {
+            permission_id: Uuid::new_v4(),
+            action: Action::StartTriggerCodingAgent,
+            breadth: Some(TRIGGER.into()),
+            lifetime: Lifetime::ThisThread,
+            holder: Holder::Thread { thread_id: calling },
+            request_tool_use_id: tool_use_id,
+            picked_by: PickedBy::Tap,
+            pattern: None,
+        },
+        meta: EventMeta::with_actor(Some(device())),
+    })
+    .await
+    .unwrap();
+
+    for thread in [calling, child] {
+        assert_eq!(
+            thread_spawn_verdict(&pool, &configs, thread).await,
+            SpawnVerdict::Allowed,
+            "the grant should cover {thread} through {calling}"
+        );
+    }
+    assert!(matches!(
+        thread_spawn_verdict(&pool, &configs, unrelated).await,
+        SpawnVerdict::Refused { .. }
+    ));
+    assert!(!configs.read().unwrap()[TRIGGER].coding_agent_grant);
+    let mut changed = configs.read().unwrap()[TRIGGER].to_created_payload();
+    changed["run"]["intent"] = serde_json::json!("review today's results");
+    configs.write().unwrap().insert(
+        TRIGGER.into(),
+        TriggerConfig::from_created_payload(&changed).unwrap(),
+    );
+    assert!(matches!(
+        thread_spawn_verdict(&pool, &configs, child).await,
+        SpawnVerdict::Refused { .. }
+    ));
     pool.close().await;
     teardown_test_db(&db_name).await;
 }

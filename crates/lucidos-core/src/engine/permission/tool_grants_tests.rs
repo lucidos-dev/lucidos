@@ -181,6 +181,7 @@ async fn boot_retires_open_and_queued_legacy_reviews_without_changing_grants() {
             })),
             holds_a_turn: false,
             wakes_thread: false,
+            judge_failure: None,
         });
         seed_thread_event(
             &bus,
@@ -195,6 +196,7 @@ async fn boot_retires_open_and_queued_legacy_reviews_without_changing_grants() {
                 multi_select: false,
                 owner_approval: None,
                 permission_request,
+                prepared_card: None,
                 hook_input: None,
             },
         )
@@ -636,7 +638,9 @@ async fn retire_legacy_reviews_sets_done_marker_on_zero_row_pass_and_skips_resca
                 })),
                 holds_a_turn: false,
                 wakes_thread: false,
+                judge_failure: None,
             }),
+            prepared_card: None,
             hook_input: None,
         },
     )
@@ -692,7 +696,9 @@ async fn retire_legacy_reviews_leaves_marker_unset_when_rows_were_retired_until_
                 })),
                 holds_a_turn: false,
                 wakes_thread: false,
+                judge_failure: None,
             }),
+            prepared_card: None,
             hook_input: None,
         },
     )

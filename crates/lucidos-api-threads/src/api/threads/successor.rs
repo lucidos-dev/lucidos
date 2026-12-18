@@ -489,7 +489,7 @@ fn block_refusal(state: &AppState, block: HandoffBlock, title: &str) -> ApiError
         ),
         HandoffBlock::Archived => (
             "archived",
-            format!("\"{title}\" is archived. Unarchive it first."),
+            format!("\"{title}\" is archived. Restore it with Move to Current before handing off."),
         ),
         HandoffBlock::LaneEnded => (
             "lane-ended",
@@ -743,6 +743,7 @@ async fn hand_off(
             ),
             implementer.model.as_deref(),
             implementer.reasoning_effort.as_deref(),
+            None,
         )
         .await?;
     }

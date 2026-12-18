@@ -106,14 +106,26 @@ interface PriceCard extends PriceRates {
   origin: 'shipped' | 'override';
 }
 
+type VoiceRates = { input: number; cached: number; output: number };
+type VoicePrice = { from: string; source: string } & (
+  | { per_minute: number }
+  | { text: VoiceRates; audio: VoiceRates; image: VoiceRates }
+);
+
 interface PriceTable {
   currency: string;
   checked: string;           // YYYY-MM-DD the prices in force were last checked
   unpriced_cache_shares: { read: number; write_5m: number; write_1h: number };
   models: Record<string, PriceCard[]>;
+  voice_models: Record<string, VoicePrice[]>;
   override: { path: string; present: boolean; checked: string | null; error: string | null };
 }
 ```
+
+Use shipped `voice_models` for voice captures. A duration card prices `usage.voice_ms / 60000` minutes.
+For each modality, subtract cached tokens from input before applying rates per million tokens.
+A missing card, incomplete split or `voice_incomplete` means the total is unknown.
+Group reports by `usage.voice_session_id`. Never infer charges from elapsed time or nearby calls.
 
 The override file holds `currency` (optional, must match), `checked`
 (optional, YYYY-MM-DD) and `models`, in the same card format without
@@ -268,8 +280,8 @@ interface NavigateUi {
   folder?: string;
 }
 
-/** What a notification tap does. `modal` (default) opens the inbox detail
- *  showing the message body. `navigate` delegates to the same router the
+/** What a notification tap does. `modal` opens the notification detail
+ *  and shows the message body. `navigate` delegates to the same router the
  *  `navigate_ui` LLM tool uses; `to` is its arg shape. Both mark the source
  *  notification read on tap. Every notification is openable: the old passive
  *  `none` kind is retired, and a historical `{kind:'none'}` is coerced to
@@ -291,8 +303,8 @@ interface Notification {
   id: string;
   task_id?: string;
   app_id?: string;
-  /** Originating thread, when the notification has one. Drives the inbox
-   *  modal's "Open thread" button. */
+  /** Originating thread, when the notification has one. Drives the
+   *  "Open thread" button in the notification detail. */
   thread_id?: string;
   /** Specific event UUID inside `thread_id` that raised this notification.
    *  The §4 in-app matrix uses it to silently mark-read when the user is
@@ -303,7 +315,9 @@ interface Notification {
   message: string;
   created_at: string;
   read: boolean;
-  /** What happens on tap. See `Tap`. Default `{kind:'modal'}` when absent. */
+  /** What happens on tap. When absent on a stored notification, the client
+   *  opens the notification detail. On creation, omitting `tap` with both IDs
+   *  set stores a thread-event navigation tap. */
   tap?: Tap;
 }
 
@@ -316,13 +330,12 @@ interface NotificationListResult {
 
 ### Tap shapes: examples
 
-The SDK exposes `list` / `markRead` / `markAllRead` for reading the inbox. Create a notification with `lucidos.request('/notifications', …)`. Each `body` below is the wire shape the `lucidos notify` CLI and the `send_notification` LLM tool also take. The examples run from an app frame, including an app popout.
+The SDK exposes `list`, `markRead` and `markAllRead` for notifications in the Notifications panel. Create a notification with `lucidos.request('/notifications', …)`. Each `body` below uses the `POST /api/v1/notifications` wire shape. The `send_notification` tool takes the same `tap` shape without a top-level `thread_id`, and `lucidos notify` exposes modal, thread, and app flags. The examples run from an app frame, including an app popout.
 
 ```js
-// Default: open the inbox detail showing the message body. Use this for any
-// info-only notification too ("OAuth completed", "Build succeeded"): every
-// notification is openable, and there is no passive kind. For ephemeral
-// status that should NOT land in the inbox at all, use a plain `showToast`.
+// Default: show the message body in the notification detail.
+// Use this for informational notifications too, such as "Build succeeded".
+// For status that should not appear in the Notifications panel, use `showToast`.
 await lucidos.request('/notifications', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },

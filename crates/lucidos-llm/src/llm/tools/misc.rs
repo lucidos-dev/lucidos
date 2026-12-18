@@ -265,13 +265,13 @@ pub(super) fn ask_user_question_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: tn::ASK_USER_QUESTION.to_string(),
-            description: "Ask the user a question on a card and wait for the answer. Batch up to 4 questions only if they need answers in sequence. Returns a JSON object mapping each question text to the chosen label or typed answer.\n\nNEVER add an \"Other\" / \"Something else\" / \"Let me type it\" option: Lucidos has no text-entry option, so tapping one hands that label back as the answer, a dead end. Both escapes are already there, without you: the user can type in the prompt textarea and it arrives as their answer, and Cancel dismisses the question. An option carrying a decision you can act on is different and still welcome (\"None of these\").\n\nNever ask purely to get resumed while something you could subscribe to is pending.".to_string(),
+            description: "Ask on a card and wait. Batch up to four dependent questions. Returns a JSON map from questions to chosen labels or typed answers.\n\nNEVER add an \"Other\", \"Something else\", or \"Let me type it\" option. There is no text-entry option. Picks return their labels. The user can type in the prompt textarea. Cancel dismisses the question. Actionable picks like \"None of these\" are still welcome.\n\nUse an event wait for pending work you can subscribe to.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "message": {
                         "type": "string",
-                        "description": "Markdown shown in full as your reply, above the first card: the answer, steps, links, pictures or draft it follows."
+                        "description": "Full Markdown reply above the first card. Include any answer, links, pictures or draft here."
                     },
                     "questions": {
                         "type": "array",
@@ -283,7 +283,7 @@ pub(super) fn ask_user_question_tools() -> Vec<ToolDefinition> {
                             "properties": {
                                 "question": {
                                     "type": "string",
-                                    "description": "REQUIRED, in the user's language: the full text shown on the card. Never empty: the engine rejects that and makes you re-ask. Markdown: short paragraphs or a list, the question last."
+                                    "description": "Nonempty Markdown in the user's language. Use short paragraphs or a list, with the question last."
                                 },
                                 "options": {
                                     "type": "array",
@@ -300,6 +300,17 @@ pub(super) fn ask_user_question_tools() -> Vec<ToolDefinition> {
                                                 "type": "string",
                                                 "description": "Optional inline markdown under the label: a one-line explanation, this option's own picture `![A](artifacts/a.png)`, or a widget embed `![A](app:<id>?params={…})`."
                                             },
+                                            "emits": {
+                                                "type": "object",
+                                                "description": "Record this domain event if a verified device picks the option.",
+                                                "properties": {
+                                                    "event_type": { "type": "string" },
+                                                    "payload": { "type": "object", "additionalProperties": true },
+                                                    "ref_event_id": { "type": "string", "format": "uuid" },
+                                                    "digest": { "type": "string" }
+                                                },
+                                                "required": ["event_type", "payload"]
+                                            },
                                             "quiet": {
                                                 "type": "boolean",
                                                 "description": "Ends turn with no work (\"Not now\"); requires quiet_reply."
@@ -314,7 +325,7 @@ pub(super) fn ask_user_question_tools() -> Vec<ToolDefinition> {
                                 },
                                 "multiSelect": {
                                     "type": "boolean",
-                                    "description": "When true the user can pick several before submitting. Default false."
+                                    "description": "Allow several picks. Default false."
                                 }
                             },
                             "required": ["question"]

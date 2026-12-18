@@ -39,8 +39,7 @@ impl std::fmt::Display for StartAwaitsOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "An agent on a paired gateway started this thread, so it waits for the owner's \
-             answer on its card."
+            "This run is waiting for the owner's answer on its permission card."
         )
     }
 }

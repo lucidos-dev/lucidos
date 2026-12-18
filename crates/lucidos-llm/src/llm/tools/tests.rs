@@ -381,7 +381,7 @@ fn ask_user_question_schema_parses_with_cc_parser() {
             }
         ]
     });
-    let parsed = parse_ask_user_question_inputs(&sample);
+    let parsed = parse_ask_user_question_inputs(&sample).unwrap();
     assert_eq!(
         parsed.len(),
         1,
@@ -413,7 +413,7 @@ fn ask_user_question_parser_accepts_free_text_cards() {
             1,
         ),
     ] {
-        let parsed = parse_ask_user_question_inputs(&json!({"questions": [question]}));
+        let parsed = parse_ask_user_question_inputs(&json!({"questions": [question]})).unwrap();
         assert_eq!(parsed[0].question, "What name should I use?");
         assert_eq!(parsed[0].options.len(), expected_options);
     }

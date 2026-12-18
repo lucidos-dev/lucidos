@@ -126,7 +126,7 @@ impl ReceiveClock {
     pub fn finish(self, response: Response) -> Response {
         let total = self.arrived.elapsed();
         if total > SLOW_RELAY {
-            crate::diagnostic_log::typed(self.slow_line(total));
+            lucidos_gateway_base::diagnostic_log::typed(self.slow_line(total));
         }
         response
     }
@@ -240,7 +240,7 @@ impl InFlight {
             t.summary()
         });
         if let Some(summary) = summary {
-            crate::diagnostic_log::typed(stream_line(self.number, true, summary));
+            lucidos_gateway_base::diagnostic_log::typed(stream_line(self.number, true, summary));
         }
     }
 }
@@ -249,7 +249,7 @@ impl Drop for InFlight {
     fn drop(&mut self) {
         let summary = self.traffic.leave(self);
         if let (true, Some(summary)) = (self.stream, summary) {
-            crate::diagnostic_log::typed(stream_line(self.number, false, summary));
+            lucidos_gateway_base::diagnostic_log::typed(stream_line(self.number, false, summary));
         }
     }
 }
@@ -282,7 +282,7 @@ pub fn timed_response(mut clock: RelayClock, mut flight: InFlight, response: Res
                 StageMs::default(),
                 flight.summary(),
             );
-            crate::diagnostic_log::typed(line);
+            lucidos_gateway_base::diagnostic_log::typed(line);
         }
     }
     let clock = (!event_stream).then_some(clock);
@@ -309,7 +309,7 @@ impl Drop for Finish {
             let end = StageMs(Some(total));
             let line =
                 slow_relay_line(self.flight.number, clock, total, end, self.flight.summary());
-            crate::diagnostic_log::typed(line);
+            lucidos_gateway_base::diagnostic_log::typed(line);
         }
     }
 }

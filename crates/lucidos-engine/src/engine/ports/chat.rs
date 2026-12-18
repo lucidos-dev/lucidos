@@ -35,7 +35,6 @@ use crate::engine::{
     AgentUserInput, FollowUpUrgency, InputTurn, LucidosEngine, PreAdmission, PreEmittedOrigin,
 };
 use crate::llm::tools::WAKE_ARG;
-use crate::llm::ToolCapabilities;
 use crate::runtime::CodingAgent;
 use crate::scheduler::user_tasks::TriggerRunGrants;
 use crate::triggers::continue_key::FireTarget;
@@ -55,25 +54,7 @@ pub const RESTART_INTERRUPTED_TEXT: &str = "This response was interrupted by an 
 
 pub const SPAWN_PLACEHOLDER_CHARS: usize = 60;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContextMode {
-    Off,
-    On,
-}
-
-impl ContextMode {
-    pub fn from_capabilities(caps: &ToolCapabilities) -> Self {
-        if caps.context_mode {
-            ContextMode::On
-        } else {
-            ContextMode::Off
-        }
-    }
-
-    pub fn is_on(self) -> bool {
-        self == ContextMode::On
-    }
-}
+pub use crate::engine::context_curation::context_mode::ContextMode;
 
 #[derive(Debug, Clone)]
 pub struct FollowUpSummary {
@@ -102,9 +83,10 @@ pub enum AgentArchivePortAck {
     Requested { thread_id: Uuid },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatSettingsOutcome {
     Recorded,
+    OffLadder(String),
 }
 
 pub enum OrphanLane {
@@ -1035,6 +1017,7 @@ pub trait ChatPort: Send + Sync {
         thread_id: Uuid,
         pick: ResolvedModelSelection,
         actor: Option<MessageOrigin>,
+        require_ladder_pick: bool,
     ) -> Result<ChatSettingsOutcome, BoxError>;
 
     async fn mid_turn_override_differs(
@@ -1083,6 +1066,13 @@ pub trait ChatPort: Send + Sync {
         args: &serde_json::Value,
     ) -> Result<(bool, &'static str), String>;
 
+    async fn judge_prose_handoff(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        reply: &str,
+    ) -> bool;
+
     async fn gate_chat_turn_end(
         &self,
         engine: &LucidosEngine,
@@ -1115,7 +1105,7 @@ pub trait ChatPort: Send + Sync {
         pool: &PgPool,
         thread_id: Uuid,
         tool_use_id: &str,
-        questions: &serde_json::Value,
+        card: crate::engine::permission::prepare::ResolvedCard<'_>,
         message: Option<&str>,
         round: Option<ChatRound<'_>>,
     ) -> Option<QuestionCardRefusal>;

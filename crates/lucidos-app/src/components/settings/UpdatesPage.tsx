@@ -157,7 +157,7 @@ export function UpdatesPage() {
               : (
                 <button
                   class="action-btn"
-                  onClick={() => { void followUpdateRoute(pageRoute); }}
+                  onClick={() => { void followUpdateRoute(pageRoute, offeredVersion); }}
                   disabled={checking}
                 >
                   {updateControlLabel(pageRoute, checking)}

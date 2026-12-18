@@ -22,11 +22,14 @@ export function openPluginInstallRequest(request: PluginInstallRequest): void {
   revealContentPane();
 }
 
-export async function installMarketplacePlugin(plugin: MarketplacePlugin): Promise<void> {
+export async function installMarketplacePlugin(
+  plugin: MarketplacePlugin,
+  onError = (error: unknown) => showToast(`Failed to stage plugin install: ${errorDetail(error)}`, 'error'),
+): Promise<void> {
   try {
     openPluginInstallRequest(await stagePluginInstall(plugin.source));
   } catch (e) {
-    showToast(`Failed to stage plugin install: ${errorDetail(e)}`, 'error');
+    onError(e);
   }
 }
 

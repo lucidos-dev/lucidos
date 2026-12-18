@@ -42,6 +42,11 @@ describe('sniffImageMime accepts exactly what the engine stores', () => {
     ['webp', WEBP, 'image/webp'],
     ['gif', GIF, 'image/gif'],
     ['heic', HEIC, 'image/heic'],
+    ['little-endian TIFF', TIFF_LE, 'image/tiff'],
+    ['big-endian TIFF', TIFF_BE, 'image/tiff'],
+    ['BMP', BMP, 'image/bmp'],
+    ['ICO', ICO, 'image/x-icon'],
+    ['AVIF', AVIF, 'image/avif'],
   ])('reads %s from its magic bytes', (_name, input, mime) => {
     expect(sniffImageMime(input as Uint8Array)).toBe(mime);
   });
@@ -53,7 +58,15 @@ describe('sniffImageMime accepts exactly what the engine stores', () => {
     }
   });
 
-  it('rejects an ftyp box with a brand outside the HEIC family', () => {
+  it.each(['avif', 'avis'])('prefers compatible %s over generic mif1', (brand) => {
+    expect(sniffImageMime(bytes(0, 0, 0, 20, 'ftypmif1', 0, 0, 0, 0, brand))).toBe('image/avif');
+  });
+
+  it('does not read compatible brands beyond the ftyp box', () => {
+    expect(sniffImageMime(bytes(0, 0, 0, 16, 'ftypmif1', 0, 0, 0, 0, 'avif'))).toBe('image/heic');
+  });
+
+  it('rejects an ftyp box with an unknown brand', () => {
     expect(sniffImageMime(bytes(0x00, 0x00, 0x00, 0x18, 'ftypmp42', 0x00))).toBeNull();
   });
 
@@ -68,12 +81,7 @@ describe('sniffImageMime accepts exactly what the engine stores', () => {
 
 describe('describeUnsupportedImage names what the bytes really are', () => {
   it.each([
-    ['little-endian TIFF', TIFF_LE, 'TIFF'],
-    ['big-endian TIFF', TIFF_BE, 'TIFF'],
-    ['BMP', BMP, 'BMP'],
-    ['AVIF', AVIF, 'AVIF'],
     ['PDF', PDF, 'PDF'],
-    ['ICO', ICO, 'ICO'],
     ['SVG', SVG, 'SVG'],
   ])('names %s', (_name, input, id) => {
     expect(describeUnsupportedImage(input as Uint8Array)).toBe(id);
@@ -89,7 +97,7 @@ describe('describeUnsupportedImage names what the bytes really are', () => {
   });
 
   it('never names a format the engine accepts', () => {
-    for (const accepted of [PNG, JPEG, WEBP, GIF, HEIC]) {
+    for (const accepted of [PNG, JPEG, WEBP, GIF, HEIC, TIFF_LE, TIFF_BE, BMP, ICO, AVIF]) {
       expect(describeUnsupportedImage(accepted)).toBeNull();
     }
   });
@@ -105,10 +113,10 @@ describe('sniffImageBytes', () => {
   });
 
   it('carries a label for a format it recognizes', () => {
-    expect(sniffImageBytes(TIFF_LE)).toEqual({
+    expect(sniffImageBytes(PDF)).toEqual({
       kind: 'unsupported',
-      id: 'TIFF',
-      label: 'a TIFF image',
+      id: 'PDF',
+      label: 'a PDF document',
     });
   });
 
@@ -142,8 +150,8 @@ describe('imageRejectionMessage', () => {
   });
 
   it('names the real format instead of the allowlist', () => {
-    const msg = rejection(TIFF_LE, 'shot.tiff', 'image/tiff');
-    expect(msg).toBe(`Can't attach "shot.tiff": that's a TIFF image. Save it as PNG or JPEG first.`);
+    const msg = rejection(PDF, 'shot.pdf', 'application/pdf');
+    expect(msg).toBe(`Can't attach "shot.pdf": that's a PDF document. Save it as PNG or JPEG first.`);
   });
 
   it('reports the declared mime when the bytes are unplaceable', () => {
@@ -157,7 +165,7 @@ describe('imageRejectionMessage', () => {
   });
 
   it('never recites the allowlist', () => {
-    for (const shape of [new Uint8Array(0), TIFF_LE, BMP, PDF, SVG, bytes(0x13, 0x37)]) {
+    for (const shape of [new Uint8Array(0), PDF, SVG, bytes(0x13, 0x37)]) {
       const msg = rejection(shape, 'x', 'image/png');
       expect(msg).not.toContain('allowed:');
       expect(msg).not.toContain('webp');

@@ -455,7 +455,7 @@ async fn unpair_on_b_refuses_the_very_next_call() {
 async fn an_ended_pairing_takes_its_relayed_users() {
     let (state, _dir) = gateway();
     let answer = pair_a_gateway(&state).await;
-    let seen = crate::gateway_event_log::RelayedDevice {
+    let seen = lucidos_gateway_base::gateway_event_log::RelayedDevice {
         device_id: crate::relay::namespaced_device_id(&answer.pairing_id, "d1"),
         user_id: crate::relay::namespaced_device_id(&answer.pairing_id, "op"),
         name: "Sam".into(),
@@ -483,7 +483,7 @@ async fn an_ended_pairing_takes_its_relayed_users() {
 async fn a_retried_unpair_still_forgets_the_relayed_users() {
     let (state, _dir) = gateway();
     let answer = pair_a_gateway(&state).await;
-    let seen = crate::gateway_event_log::RelayedDevice {
+    let seen = lucidos_gateway_base::gateway_event_log::RelayedDevice {
         device_id: crate::relay::namespaced_device_id(&answer.pairing_id, "d1"),
         user_id: crate::relay::namespaced_device_id(&answer.pairing_id, "op"),
         name: "Sam".into(),

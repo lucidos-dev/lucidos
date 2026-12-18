@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use crate::error::ApiError;
 use crate::gateway_protocol::AuthenticatedGateway;
 use crate::server::GatewayState;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
+use lucidos_gateway_base::error::ApiError;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const PROOF_CAPABILITY: &str = "return_route_proof";
@@ -63,7 +63,7 @@ impl<T: AsRef<str>> Receipts<T> {
                 "Too many pending return operations, or the operation is too large.".into(),
             );
         }
-        let receipt = crate::auth::mint_credential().map_err(|e| e.to_string())?;
+        let receipt = lucidos_gateway_base::auth::mint_credential().map_err(|e| e.to_string())?;
         self.0.insert(
             receipt.clone(),
             Pending {
@@ -118,7 +118,7 @@ pub(crate) async fn register_route(
             })?;
         let health = state.peer_connection().health(&route.address).await;
         if let Err(reason) = &health {
-            crate::log!(
+            lucidos_gateway_base::log!(
                 "[Gateway] return address probe failed: {}",
                 lucidos_diagnostic_log::private(reason.as_str())
             );
@@ -184,7 +184,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()));
         let request = Request::put("/~/api/v1/remote-gateways/cloud/return-access")
-            .header(crate::auth::HEADER_LOCAL_TOKEN, state.local_token())
+            .header(
+                lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+                state.local_token(),
+            )
             .header("x-lucidos-device-id", "claimed-device")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"enabled":true}"#))

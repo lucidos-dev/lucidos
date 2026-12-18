@@ -1,4 +1,5 @@
 use super::idle_snapshot::{CodingAgentIdleSnapshot, IdleTurn};
+use crate::engine::agent_session::apply_now::ApplyNowExt;
 use crate::engine::agent_session::lifecycle::{
     auto_resume_after_api_error, classify_session_end_action, conflict_abort_deletes_temp_state,
     conflict_resolution_cleanup_action, discarded_worktree_removal, held_completion_release,
@@ -9,12 +10,12 @@ use crate::engine::agent_session::lifecycle::{
 use crate::engine::agent_session::resume::api_error_auto_resumes_spent;
 use crate::engine::agent_session::run_session::idle_snapshot::IdleSnapshotExt;
 use crate::engine::agent_session::runtime_helpers::RuntimeHelpersExt;
-use crate::engine::change_ops::{branch_is_hardened, ProposeOutcome};
+use crate::engine::change_ops::ProposeOutcome;
 use crate::engine::git_ops::{
-    auto_commit_preserving_marker, branch_changed_files, commits_in_range, consume_harden_marker,
-    default_local_branch, describe_branch_changes, ff_merge_to_main, files_have_client_update,
-    files_require_restart, git_cmd, git_commit_no_edit, git_ran_ok, has_branch_commits,
-    push_main_in_background, worktree_current_branch,
+    auto_commit_preserving_marker, branch_changed_files, branch_head_sha, commits_in_range,
+    default_local_branch, describe_branch_changes, ff_merge_to_main, ff_merge_to_main_pinned,
+    files_have_client_update, files_require_restart, git_cmd, git_commit_no_edit, git_ran_ok,
+    has_branch_commits, push_main_in_background, worktree_current_branch,
 };
 use crate::engine::session_follow_ups::{drain_lost_followups, lost_followups_to_orphans};
 use crate::engine::session_queries::change_description_fallback;
@@ -684,6 +685,7 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                         change.id,
                         message,
                         apply_actor,
+                        apply_claim.apply_all_batch_id(),
                     )
                     .await;
                 }
@@ -712,12 +714,48 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                             &branch_name,
                         )
                         .await;
-                    let merge_result = match bound_refusal {
+                    let resolved_hook = match bound_refusal {
                         Some(msg) => Err(msg.into()),
                         None => {
-                            ff_merge_to_main(&repo_root, &wt_str, &branch_name, &change.branch_name)
-                                .await
+                            self.ask_resolved_apply_hooks(
+                                change.thread_id.unwrap_or(thread_id),
+                                change.id,
+                                &repo_root,
+                                Path::new(wt_str.as_ref()),
+                                &change.branch_name,
+                                &branch_name,
+                                apply_actor.clone(),
+                            )
+                            .await
                         }
+                    };
+                    let mut skipped_merge_cleanup = false;
+                    let (merge_result, resolved_seq) = match resolved_hook {
+                        Err(e) => {
+                            skipped_merge_cleanup = true;
+                            (Err(e), None)
+                        }
+                        Ok(Some((resolved_sha, seq))) => (
+                            ff_merge_to_main_pinned(
+                                &repo_root,
+                                &wt_str,
+                                &branch_name,
+                                &change.branch_name,
+                                Some(&resolved_sha),
+                            )
+                            .await,
+                            Some(seq),
+                        ),
+                        Ok(None) => (
+                            ff_merge_to_main(
+                                &repo_root,
+                                &wt_str,
+                                &branch_name,
+                                &change.branch_name,
+                            )
+                            .await,
+                            None,
+                        ),
                     };
                     match merge_result {
                         Ok((pre_sha, post_sha)) => {
@@ -732,19 +770,36 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                             if !kind_ctx.is_app() {
                                 push_main_in_background(&repo_root, &self.event_bus);
                             }
-                            self.emit_change_applied(
-                                apply_claim,
-                                change.thread_id.unwrap_or(thread_id),
-                                requires_restart_effective,
-                                files_have_client_update(&change.files),
-                                commits,
-                                change.thread_title.clone(),
-                                apply_actor.clone(),
-                                Some(crate::engine::change_ops::AppliedMerge::new(
-                                    &pre_sha, &post_sha,
-                                )),
-                            )
-                            .await?;
+                            let applied = self
+                                .emit_change_applied(
+                                    apply_claim,
+                                    change.thread_id.unwrap_or(thread_id),
+                                    requires_restart_effective,
+                                    files_have_client_update(&change.files),
+                                    commits,
+                                    change.thread_title.clone(),
+                                    apply_actor.clone(),
+                                    Some(crate::engine::change_ops::AppliedMerge::new(
+                                        &pre_sha, &post_sha,
+                                    )),
+                                )
+                                .await;
+                            if let Some(seq) = resolved_seq {
+                                let status = if applied.is_ok() {
+                                    crate::engine::thread_events::ApplyAnswerStatus::Applied
+                                } else {
+                                    crate::engine::thread_events::ApplyAnswerStatus::Error
+                                };
+                                crate::engine::thread_events::emit_change_apply_answered(
+                                    &self.event_bus,
+                                    change.thread_id.unwrap_or(thread_id),
+                                    change.id,
+                                    status,
+                                    Some(seq),
+                                )
+                                .await;
+                            }
+                            applied?;
                             self.maybe_emit_app_ui_refresh(
                                 &kind_ctx,
                                 &change.files,
@@ -771,6 +826,40 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                             );
                         }
                         Err(e) => {
+                            if let Some(seq) = resolved_seq {
+                                crate::engine::thread_events::emit_change_apply_answered(
+                                    &self.event_bus,
+                                    change.thread_id.unwrap_or(thread_id),
+                                    change.id,
+                                    crate::engine::thread_events::ApplyAnswerStatus::Error,
+                                    Some(seq),
+                                )
+                                .await;
+                            }
+                            if skipped_merge_cleanup
+                                && conflict_abort_deletes_temp_state(
+                                    change.merge_worktree().map(|m| m.temp_branch.as_str()),
+                                    &branch_name,
+                                )
+                                && branch_name != change.branch_name
+                            {
+                                if let Err(clear_err) =
+                                    crate::engine::git_ops::clear_temp_merge_state(
+                                        &repo_root,
+                                        &cwd,
+                                        &branch_name,
+                                        &change.branch_name,
+                                        "[ConflictResolution]",
+                                    )
+                                    .await
+                                {
+                                    log_legacy!(
+                                        "[ConflictResolution] Failed to clear temp merge state {}: {}",
+                                        wt_str,
+                                        clear_err
+                                    );
+                                }
+                            }
                             self.emit_merge_resolution_cleared(
                                 change.thread_id.unwrap_or(thread_id),
                                 change.id,
@@ -786,6 +875,7 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                                 change.id,
                                 &format!("Merge failed after conflict resolution: {}", e),
                                 apply_actor,
+                                apply_claim.apply_all_batch_id(),
                             )
                             .await;
                         }
@@ -858,14 +948,12 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                 let effective_branch =
                     effective_session_branch(&branch_name, actual_branch.as_deref(), &base);
 
-                let was_hardened =
-                    branch_is_hardened(&self.pool, self.changes(), &repo_root, effective_branch)
-                        .await;
-                let has_commits = has_branch_commits(&repo_root, effective_branch).await;
-                let changed_files = if has_commits {
-                    branch_changed_files(&repo_root, effective_branch).await
-                } else {
-                    Vec::new()
+                let head = branch_head_sha(&repo_root, effective_branch).await;
+                let (has_commits, changed_files) = match &head {
+                    Some(sha) if has_branch_commits(&repo_root, sha).await => {
+                        (true, branch_changed_files(&repo_root, sha).await)
+                    }
+                    _ => (false, Vec::new()),
                 };
 
                 match classify_session_end_action(
@@ -932,7 +1020,7 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                             change_description_fallback(self.pool(), thread_id, effective_branch)
                                 .await;
                         let base = default_local_branch(&repo_root).await;
-                        let log_range = format!("{}..{}", base, effective_branch);
+                        let log_range = format!("{}..{}", base, head.as_deref().unwrap_or(effective_branch));
                         let description =
                             describe_branch_changes(&repo_root, &log_range, &fallback, None).await;
 
@@ -946,7 +1034,7 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                                     files: &changed_files,
                                     requires_restart,
                                     channel: EventChannel::CODING_AGENT,
-                                    hardened: was_hardened,
+                                    head_sha: head.as_deref(),
                                     origin: None,
                                 },
                                 action == SessionEndAction::Propose,
@@ -956,11 +1044,18 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                         {
                             Ok(ProposeOutcome::Proposed(_)) => {
                                 proposed_change = true;
-                                if was_hardened {
-                                    consume_harden_marker(&self.pool, &repo_root, effective_branch)
-                                        .await;
-                                }
                                 if !last_emitted_idle {
+                                    // INVARIANT: Drop the `agent_sessions` guard before awaiting
+                                    // `emit_coding_agent_idled`, which acquires `agent_sessions`
+                                    // itself. Evaluating `.lock().await` inside the call's argument
+                                    // list keeps the temporary guard alive across `.await` and
+                                    // self-deadlocks the workspace.
+                                    let in_ceiling_reentry = self
+                                        .agent_sessions
+                                        .lock()
+                                        .await
+                                        .get(&thread_id)
+                                        .is_some_and(|s| s.in_ceiling_reentry);
                                     self.emit_coding_agent_idled(
                                         thread_id,
                                         CodingAgentIdleSnapshot {
@@ -971,11 +1066,7 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                                             worktree_path: worktree_path.as_deref(),
                                             turn: IdleTurn::of(
                                                 self.event_bus.in_keep_alive_turn(thread_id),
-                                                self.agent_sessions
-                                                    .lock()
-                                                    .await
-                                                    .get(&thread_id)
-                                                    .is_some_and(|s| s.in_ceiling_reentry),
+                                                in_ceiling_reentry,
                                             ),
                                             turn_end: None,
                                         },
@@ -2126,5 +2217,488 @@ mod tests {
             !none_arm.contains("end_stale_waiting_session("),
             "a run that claimed the thread first is resuming into this worktree"
         );
+    }
+
+    struct ProposingLandingStub {
+        proposed: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::engine::ports::landing::LandingPort for ProposingLandingStub {
+        async fn broadcast_changes_updated(&self) {
+            unimplemented!()
+        }
+        async fn emit_merge_resolution_cleared(
+            &self,
+            _thread_id: Uuid,
+            _change_id: Uuid,
+            _log_tag: &str,
+        ) {
+            unimplemented!()
+        }
+        async fn emit_apply_failed_unhardened(
+            &self,
+            _thread_id: Uuid,
+            _change_id: &str,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+            _log_tag: &str,
+            _batch_id: Option<Uuid>,
+        ) {
+            unimplemented!()
+        }
+        async fn emit_change_hardened(&self, _thread_id: Uuid, _change_id: Uuid, _log_tag: &str) {
+            unimplemented!()
+        }
+        async fn emit_change_applied(
+            &self,
+            _claim: &crate::engine::change_ops::apply_claim::ApplyClaim,
+            _thread_id: Uuid,
+            _requires_restart: bool,
+            _client_update: bool,
+            _commits: Vec<String>,
+            _thread_title: Option<String>,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+            _merge: Option<crate::engine::ports::landing::AppliedMerge>,
+        ) -> Result<crate::engine::build_deferral::BuildRequest, String> {
+            unimplemented!()
+        }
+        async fn emit_entity_events_for_change_apply(
+            &self,
+            _files: &[String],
+            _pre_merge_sha: Option<&str>,
+            _post_merge_sha: Option<&str>,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+            _writer_thread_id: Option<Uuid>,
+        ) {
+            unimplemented!()
+        }
+        async fn emit_apply_failed(
+            &self,
+            _thread_id: Uuid,
+            _change_id: Uuid,
+            _error: &str,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+            _batch_id: Option<Uuid>,
+        ) {
+            unimplemented!()
+        }
+        async fn start_merge_and_get_prompt(
+            &self,
+            _thread_id: Uuid,
+            _change_id: Uuid,
+            _files: Vec<String>,
+            _target_branch: &str,
+            _body_intro: Option<&str>,
+            _description: Option<&str>,
+            _batch_id: Option<Uuid>,
+        ) -> String {
+            unimplemented!()
+        }
+        async fn apply_change(
+            &self,
+            _change_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<crate::engine::ApplyResult, crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn apply_change_for_batch(
+            &self,
+            _batch_id: Uuid,
+            _change_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<crate::engine::ApplyResult, crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn queue_in_landing_lane(
+            &self,
+            _change: crate::core::changes::Change,
+            _claim: crate::engine::change_ops::apply_claim::ApplyClaim,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+            _snapshot_sha: String,
+        ) -> Result<crate::engine::ApplyResult, crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn retry_queued_in_landing_lane(
+            &self,
+            _change: crate::core::changes::Change,
+            _claim: crate::engine::change_ops::apply_claim::ApplyClaim,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+            _snapshot_sha: String,
+        ) -> Result<crate::engine::ApplyResult, crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn bounded_fix_refusal_for_resolution(
+            &self,
+            _repo_root: &Path,
+            _worktree_path: &Path,
+            _branch_name: &str,
+            _log_label: &str,
+        ) -> Option<String> {
+            unimplemented!()
+        }
+        async fn bounded_plan_candidate(
+            &self,
+            _repo_root: &Path,
+            _branch_name: &str,
+            _file_bound: Option<&[String]>,
+            _dirty: Result<Vec<String>, String>,
+        ) -> (Option<Vec<String>>, Option<String>) {
+            unimplemented!()
+        }
+        async fn landing_files(
+            &self,
+            _repo_root: &Path,
+            _branch_name: &str,
+        ) -> Option<Vec<String>> {
+            unimplemented!()
+        }
+        async fn plan_floor(
+            &self,
+            _kind: &crate::engine::ports::landing::ApplyKindContext,
+            _repo_root: &Path,
+            _branch_name: &str,
+        ) -> (
+            crate::engine::ports::landing::PlanFloor,
+            crate::engine::git_ops::PlanMarkerSnapshot,
+        ) {
+            unimplemented!()
+        }
+        async fn observe_apply_plan(
+            &self,
+            _thread_id: Uuid,
+            _kind: crate::engine::thread_events::CodingAgentKind,
+            _marker: &crate::engine::git_ops::PlanMarkerSnapshot,
+            _landing: Option<&[String]>,
+            _refused: bool,
+        ) {
+            unimplemented!()
+        }
+        async fn is_external_repo_thread(&self, _thread_id: Uuid) -> Result<bool, sqlx::Error> {
+            unimplemented!()
+        }
+        async fn discard_open_changes_for_thread(
+            &self,
+            _thread_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) {
+            unimplemented!()
+        }
+        async fn discard_orphaned_pending_siblings(
+            &self,
+            _thread_id: Uuid,
+            _applied_change_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) {
+            unimplemented!()
+        }
+        async fn discard_change(
+            &self,
+            _change_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<(), crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn revert_change(
+            &self,
+            _change_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<String, crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn set_aside_change(
+            &self,
+            _change_id: Uuid,
+            _hold_id: Option<Uuid>,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<(), crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn bring_back_change(
+            &self,
+            _change_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<(), crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn propose_turn_work(
+            &self,
+            _input: crate::engine::change_ops::ProposeChangeInput<'_>,
+            _finished: bool,
+            _reentry: crate::engine::change_ops::HoldReentry,
+        ) -> Result<ProposeOutcome, crate::engine::ports::landing::BoxError> {
+            self.proposed.notify_one();
+            Ok(ProposeOutcome::Proposed(Uuid::new_v4()))
+        }
+        async fn propose_change(
+            &self,
+            _input: crate::engine::change_ops::ProposeChangeInput<'_>,
+            _reentry: crate::engine::change_ops::HoldReentry,
+        ) -> Result<ProposeOutcome, crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn branch_has_open_change(&self, _branch_name: &str) -> bool {
+            unimplemented!()
+        }
+        async fn reconcile_emptied_pending_change(
+            &self,
+            _thread_id: Uuid,
+            _repo_root: &Path,
+            _branch_name: &str,
+        ) {
+            unimplemented!()
+        }
+        async fn request_hardening_in_session(
+            &self,
+            _thread_id: Uuid,
+            _msg_tx: &tokio::sync::mpsc::UnboundedSender<AgentUserInput>,
+        ) -> Result<
+            tokio::sync::oneshot::Receiver<crate::engine::InputAnswered>,
+            crate::engine::ports::landing::BoxError,
+        > {
+            unimplemented!()
+        }
+        async fn harden_held_work(
+            &self,
+            _thread_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<(), crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn nudge_held_proposal_in_session(
+            &self,
+            _thread_id: Uuid,
+            _hold: crate::engine::ports::landing::ProposalHold,
+            _msg_tx: &tokio::sync::mpsc::UnboundedSender<AgentUserInput>,
+        ) -> Result<(), crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn apply_all_batch_snapshot(
+            &self,
+        ) -> Option<crate::engine::ports::landing::ApplyAllBatchSnapshot> {
+            unimplemented!()
+        }
+        async fn run_apply_all(
+            &self,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+            _keep_going: bool,
+        ) -> Result<crate::engine::ports::landing::ApplyAllOutcome, sqlx::Error> {
+            unimplemented!()
+        }
+        async fn cancel_apply_all_batches(
+            &self,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> usize {
+            unimplemented!()
+        }
+        fn armed_standing_apply_threads(&self) -> Vec<Uuid> {
+            unimplemented!()
+        }
+        async fn arm_standing_apply(
+            &self,
+            _arm: crate::engine::ports::landing::StandingApply,
+        ) -> Result<(), crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+        async fn drop_standing_apply(
+            &self,
+            _thread_id: Uuid,
+            _reason: &str,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<bool, sqlx::Error> {
+            unimplemented!()
+        }
+        async fn drop_standing_applies(
+            &self,
+            _scope: crate::engine::ports::landing::DisarmScope,
+            _reason: &str,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<usize, sqlx::Error> {
+            unimplemented!()
+        }
+        fn landing_lane_snapshot(&self) -> crate::engine::ports::landing::LaneSnapshot {
+            unimplemented!()
+        }
+        fn report_lane_thread_end(
+            &self,
+            _batch_id: Uuid,
+            _thread_id: Uuid,
+            _end: crate::engine::ports::landing::LaneThreadEnd,
+        ) {
+            unimplemented!()
+        }
+        async fn cancel_lane_batch(
+            &self,
+            _batch_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<(), String> {
+            unimplemented!()
+        }
+        async fn remove_from_landing_lane(
+            &self,
+            _change_id: Uuid,
+            _actor: Option<crate::engine::thread_events::MessageOrigin>,
+        ) -> Result<Result<(), crate::engine::ports::landing::LaneRemoval>, String> {
+            unimplemented!()
+        }
+        fn notify_origin_answered(&self) {
+            unimplemented!()
+        }
+        async fn lane_duty_for_run(
+            &self,
+            _repo_root: &Path,
+            _thread_id: Uuid,
+            _request_event_id: Uuid,
+        ) -> Result<
+            Option<crate::engine::landing_lane::LaneDuty>,
+            crate::engine::ports::landing::BoxError,
+        > {
+            unimplemented!()
+        }
+        async fn ensure_lane_worktree(
+            &self,
+            _duty: &crate::engine::landing_lane::LaneDuty,
+            _repo_root: &Path,
+        ) -> Result<(), String> {
+            unimplemented!()
+        }
+        async fn landing_setting(
+            &self,
+        ) -> Result<crate::engine::thread_events::landing_lane::LandingSetting, String> {
+            unimplemented!()
+        }
+        async fn landing_order(&self) -> crate::engine::git_ops::LandingOrder {
+            unimplemented!()
+        }
+        fn landing_setting_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+            unimplemented!()
+        }
+        async fn apply_estimates(
+            &self,
+        ) -> sqlx::Result<crate::engine::thread_events::apply::ApplyEstimates> {
+            unimplemented!()
+        }
+        async fn reviewed_heads(&self, _branch_name: &str) -> Result<Vec<String>, sqlx::Error> {
+            unimplemented!()
+        }
+        async fn send_approved_plan_reentry(
+            &self,
+            _thread_id: Uuid,
+            _msg_tx: &tokio::sync::mpsc::UnboundedSender<AgentUserInput>,
+        ) -> Result<(), crate::engine::ports::landing::BoxError> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_direct_agent_proposing_without_prior_idle_does_not_deadlock() {
+        use crate::engine::thread_events::{EventMeta, CEILING_REENTRY_IDLE_REASON};
+        use crate::test_support::{
+            boot_mock_engine, make_repo_and_worktree, seed_coding_thread, setup_test_db,
+            teardown_test_db,
+        };
+        use std::time::Duration;
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let proposed = Arc::new(tokio::sync::Notify::new());
+        engine.register_landing_service(Arc::new(ProposingLandingStub {
+            proposed: proposed.clone(),
+        }));
+
+        let branch = "claude-code/propose-without-prior-idle";
+        let (_repo, root, worktree) = make_repo_and_worktree(branch).await;
+        std::fs::write(worktree.join("change.txt"), "hello\n").unwrap();
+        git_ran_ok(&["add", "."], &worktree).await.unwrap();
+        git_ran_ok(&["commit", "-m", "feat: add change"], &worktree)
+            .await
+            .unwrap();
+
+        let thread_id = seed_coding_thread(&engine.event_bus, None).await;
+        let (mut session, terminal, mut inputs) = session_with(false);
+        session.backend_session_id = Some("cc-sess-1".into());
+        session.in_ceiling_reentry = true;
+        let continuation = session.external_continuation_requested.clone();
+        engine
+            .agent_sessions
+            .lock()
+            .await
+            .insert(thread_id, session);
+
+        let outcome = {
+            let meta = EventMeta::NONE;
+            let mut last_emitted_idle = false;
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut finalize = std::pin::pin!(engine.finalize_direct_agent(
+                thread_id,
+                Uuid::new_v4(),
+                &meta,
+                None,
+                None,
+                &mut last_emitted_idle,
+                worktree.clone(),
+                root,
+                branch.into(),
+                Some(worktree),
+                vec![],
+                &mut inputs,
+                String::new(),
+                Some(TerminalKind::Generated),
+                None,
+                terminal,
+                continuation,
+                &cancel,
+                true,
+                false,
+                AgentExitFacts::default(),
+                true,
+                false,
+                false,
+                false,
+                crate::runtime::CodingAgent::ClaudeCode,
+            ));
+            tokio::select! {
+                res = &mut finalize => Ok(res),
+                _ = proposed.notified() => {
+                    // Start the deadline after `propose_turn_work` returns so slow Git probes
+                    // never trip a false deadlock before `emit_coding_agent_idled` runs.
+                    tokio::time::timeout(Duration::from_secs(10), &mut finalize).await
+                }
+            }
+        };
+        let result = match outcome {
+            Ok(res) => res.unwrap(),
+            Err(_) => {
+                drop(engine);
+                pool.close().await;
+                teardown_test_db(&db).await;
+                panic!("finalize_direct_agent must not self-deadlock on agent_sessions");
+            }
+        };
+
+        assert!(result.proposed_change);
+        let row: Option<(bool, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT (payload->>'has_changes')::boolean, \
+                    payload->>'cc_session_id', \
+                    payload->>'reason' \
+             FROM events WHERE thread_id = $1 AND event_type = 'CodingAgentIdled' \
+             ORDER BY sequence DESC LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            Some((
+                true,
+                Some("cc-sess-1".into()),
+                Some(CEILING_REENTRY_IDLE_REASON.into()),
+            ))
+        );
+        assert!(engine.agent_sessions.lock().await.is_empty());
+
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
     }
 }

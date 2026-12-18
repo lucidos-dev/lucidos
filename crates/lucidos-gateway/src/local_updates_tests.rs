@@ -1,7 +1,10 @@
 use super::*;
-use crate::auth;
 use axum::body::{to_bytes, Body};
+use lucidos_gateway_base::auth;
+use lucidos_gateway_releases::release_check::read_feed;
 use serde_json::json;
+use serde_json::Value;
+use std::path::PathBuf;
 
 fn staged(state: &GatewayState) -> PathBuf {
     let dir = state.release_check().local_channel_dir().unwrap();
@@ -242,5 +245,72 @@ async fn missing_local_bundle_is_loud_and_symlinks_cannot_escape() {
         std::fs::write(&secret, "private").unwrap();
         std::os::unix::fs::symlink(secret, dir.join("Lucidos.tar.gz")).unwrap();
         assert!(read_feed(&dir, "https://127.0.0.1:12345").is_err());
+    }
+}
+
+async fn local_get(state: &GatewayState, path: &str) -> (StatusCode, Vec<u8>) {
+    let response = crate::server::gateway_router(state.clone())
+        .oneshot(request(
+            &format!("/~/updates/local/{path}"),
+            "test-local-token",
+            "127.0.0.1",
+            12345,
+        ))
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    (status, body.to_vec())
+}
+
+#[tokio::test]
+async fn missing_or_invalid_staged_files_fail_both_routes() {
+    for (case, file, invalid) in [
+        ("missing feed", "latest.json", false),
+        ("invalid feed", "latest.json", true),
+        ("missing bundle", "Lucidos.tar.gz", false),
+        ("bundle is a directory", "Lucidos.tar.gz", true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let state = GatewayState::for_tests_with_static_dir(Some(temp.path().into()));
+        let path = staged(&state).join(file);
+        std::fs::remove_file(&path).unwrap();
+        match (invalid, file) {
+            (false, _) => {}
+            (true, "latest.json") => std::fs::write(&path, b"{not json").unwrap(),
+            (true, _) => std::fs::create_dir(&path).unwrap(),
+        }
+        let (status, body) = local_get(&state, "latest.json").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        assert!(!body.is_empty(), "{case}");
+        let (status, body) = local_get(&state, "Lucidos.tar.gz").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{case}");
+        assert!(!body.is_empty(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn bundle_downloads_when_its_feed_lacks_a_version_or_signature() {
+    for (case, field) in [("no version", "version"), ("no signature", "signature")] {
+        let temp = tempfile::tempdir().unwrap();
+        let state = GatewayState::for_tests_with_static_dir(Some(temp.path().into()));
+        let dir = staged(&state);
+        let mut feed: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("latest.json")).unwrap()).unwrap();
+        let removed = if field == "version" {
+            feed.as_object_mut().unwrap().remove(field)
+        } else {
+            feed["platforms"]["darwin-aarch64"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+        };
+        assert!(removed.is_some(), "{case}");
+        std::fs::write(dir.join("latest.json"), feed.to_string()).unwrap();
+        let (status, _) = local_get(&state, "latest.json").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        let (status, body) = local_get(&state, "Lucidos.tar.gz").await;
+        assert_eq!(status, StatusCode::OK, "{case}");
+        assert_eq!(body, b"one bundle", "{case}");
     }
 }

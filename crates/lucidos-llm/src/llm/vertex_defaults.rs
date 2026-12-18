@@ -126,7 +126,7 @@ pub fn vertex_host(location: &str) -> String {
     }
 }
 
-pub const GROUNDING_MODEL: &str = "gemini-3.1-flash-lite";
+pub const GROUNDING_MODEL: &str = "gemini-4-hydrogen";
 
 pub const GLOBAL_LOCATION: &str = "global";
 

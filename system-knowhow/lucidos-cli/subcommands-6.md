@@ -15,8 +15,11 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 ### `lucidos background-task run [--poll] [--description <T>] [--timeout-secs <N>] -- <command>` / `wait <task_id> [--max-secs <N>]` / `output <task_id>` / `stop <task_id>`
 
 Run work longer than one foreground call. The engine runs the command as a
-*background task* in this thread's worktree. Pick the wait by how long the work
-should take:
+*background task* in this thread's worktree. It refuses before launch if the
+workspace floor blocks the command or a standing deny matches it. If the
+standing denies cannot be read, it refuses rather than running without them.
+
+Pick the wait by how long the work should take:
 
 - **About 3 minutes or less:** no background task. Run it as one foreground
   call, with an explicit `timeout: 240000` in Claude Code.

@@ -67,7 +67,7 @@ pub(super) fn plan_refusal(body: &serde_json::Value) -> Option<String> {
 
 type PlanRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
 
-pub(super) const PLAN_MODELS: &str = r#"{"models":[{"slug":"gpt-6.1-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"}]}"#;
+pub(super) const PLAN_MODELS: &str = r#"{"models":[{"slug":"gpt-6.1-sol","visibility":"list"},{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"}]}"#;
 
 pub(super) async fn serve_plan(answer: fn(usize) -> (u16, &'static str)) -> (String, PlanRequests) {
     let requests = PlanRequests::default();

@@ -351,12 +351,16 @@ fn the_session_context_stays_owed_until_an_input_carries_it() {
 
     let mut guarded = tracker(None);
     handshake(&mut guarded, 0);
-    let names_the_gate = format!("/{PROOF_KEY} now");
-    assert_eq!(
-        start(&mut guarded, &names_the_gate),
-        format!(" {names_the_gate}")
-    );
-    settle(&mut guarded, false);
+    for names_the_gate in [
+        format!("/{PROOF_KEY} now"),
+        format!("/{PROOF_KEY}\n\n[An attachment was omitted.]"),
+    ] {
+        assert_eq!(
+            start(&mut guarded, &names_the_gate),
+            format!(" {names_the_gate}")
+        );
+        settle(&mut guarded, false);
+    }
     assert_eq!(start(&mut guarded, "go on"), led);
 }
 
@@ -1116,4 +1120,33 @@ fn every_pi_tool_has_a_presentable_step_label() {
             "PiTool::{tool:?} ({name}) echoed its raw pi_name as the step label"
         );
     }
+}
+
+#[test]
+fn startup_failure_emits_error_result_while_driver_fits_input() {
+    let mut t = tracker(None);
+    let start_steps = t.start();
+    let get_state_id = sent(&start_steps)[0]["id"].as_str().unwrap().to_string();
+    t.set_driver_pending_inputs(true);
+    let line = json!({
+        "type": "response",
+        "id": get_state_id,
+        "command": "get_state",
+        "success": false,
+        "error": "bad startup state",
+    })
+    .to_string();
+    let steps = t.on_line(&line);
+    let events = emitted(steps);
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::Result {
+                error: Some(err),
+                turn_end: Some(facts),
+                ..
+            } if err.contains("Lucidos gate") && facts.status == TurnEndStatus::Synthesized
+        )),
+        "expected synthesized error Result while driver holds a fitting input, got: {events:?}"
+    );
 }

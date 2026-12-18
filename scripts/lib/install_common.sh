@@ -4,7 +4,7 @@
 # download URL, how the version is resolved, and where the runtime extracts. Step 3
 # of docs/plans/2026-06-30-installer-step3-download-and-run.md.
 #
-# These live in a lib (not inlined in install.sh) so they're unit-testable by
+# These live in a lib, which install.sh inlines, so they're unit-testable by
 # sourcing, the same way stage_runtime.sh / headless_tarball.sh are — and so there
 # is exactly ONE source of truth for the artifact name install.sh downloads and the
 # build scripts emit. The tarball STEM comes from headless_tarball_stem and the
@@ -12,8 +12,8 @@
 # from the artifact a release actually ships.
 #
 # Pure shell — no network, no filesystem writes (install_resolve_version only READS
-# an optional RELEASE file). Depends on headless_tarball_stem, so the caller sources
-# scripts/lib/headless_tarball.sh first (install.sh and the test both do).
+# an optional RELEASE file). Depends on headless_tarball_stem, so the caller
+# also loads scripts/lib/headless_tarball.sh (install.sh inlines both).
 
 # install_default_base_url <version> — the default base URL where the per-platform
 # tarball + .sha256 live: the GitHub Releases download path for the umbrella version
@@ -85,4 +85,29 @@ install_runtime_dir() {
     local prefix="${1%/}" version="$2" triple="$3" stem
     stem="$(headless_tarball_stem "$version" "$triple")"
     printf '%s/runtime/%s' "$prefix" "$stem"
+}
+
+# install_stem_version <stem>: the version in a lucidos-<version>-<triple> stem,
+# the inverse of headless_tarball_stem. Every published triple starts with one of
+# these two architectures (stage_runtime_arch).
+install_stem_version() {
+    local version="${1#lucidos-}"
+    version="${version%-aarch64-*}"
+    printf '%s' "${version%-x86_64-*}"
+}
+
+# install_version_lt <a> <b>: true when release <a> sorts before <b>. Compares
+# the dotted numbers and ignores a pre-release suffix, so 0.70.0-rc.1 is not
+# before 0.70.0. Returns 2 for a part that is not a number.
+install_version_lt() {
+    local a="${1%%-*}" b="${2%%-*}" x y
+    while [ -n "$a" ] || [ -n "$b" ]; do
+        x="${a%%.*}"; y="${b%%.*}"
+        case "${x:-0}${y:-0}" in *[!0-9]*) return 2 ;; esac
+        if [ "${x:-0}" -lt "${y:-0}" ]; then return 0; fi
+        if [ "${x:-0}" -gt "${y:-0}" ]; then return 1; fi
+        case "$a" in *.*) a="${a#*.}" ;; *) a="" ;; esac
+        case "$b" in *.*) b="${b#*.}" ;; *) b="" ;; esac
+    done
+    return 1
 }

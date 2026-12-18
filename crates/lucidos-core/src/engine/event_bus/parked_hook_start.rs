@@ -11,6 +11,8 @@ fn occupied() -> BoxError {
         cause: crate::core::event_hooks::RefusalCause::MissingInput,
         reason: "This thread is waiting for an earlier event hook answer.".into(),
         input: None,
+        reenter_prompt: None,
+        action: None,
     })
 }
 

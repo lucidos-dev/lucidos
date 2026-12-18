@@ -160,7 +160,8 @@ pub async fn thread_context(pool: &PgPool, thread_id: Uuid) -> Result<ThreadCont
     Ok(context)
 }
 
-pub(crate) async fn latest_offer_decline(
+#[doc(hidden)]
+pub async fn latest_offer_decline(
     pool: &PgPool,
     thread_id: Uuid,
 ) -> Result<Option<u64>, sqlx::Error> {
@@ -355,7 +356,7 @@ pub fn missing_narrative_sections(narrative: &str) -> Vec<&'static str> {
 
 /// INVARIANT: Whether `thread_id` has a change waiting in the landing lane. The lane
 /// holds its snapshot, so the thread cannot hand off until it lands.
-pub(crate) async fn awaits_landing(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
+pub async fn awaits_landing(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
     Ok(!super::landing_lane::queued_changes(pool, thread_id)
         .await?
         .is_empty())

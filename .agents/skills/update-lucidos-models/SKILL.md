@@ -6,7 +6,7 @@ description: Required for every Lucidos model addition across chat, Claude Code 
 # Update Lucidos models
 
 Every model addition ships registration, estimates, ladder review and default review together (ADR 0732).
-Use this ordered workflow across chat, Claude Code and Codex.
+Use this ordered workflow across chat, Claude Code, Codex, Pi and Copilot.
 A picker repair can use its conditional section; a model addition must complete every shared step.
 
 ## Required workflow
@@ -14,12 +14,12 @@ A picker repair can use its conditional section; a model addition must complete 
 1. **Establish the contract.** Read the provider's model documentation and each affected CLI's discovery response.
    Record sources, supported ids, context windows, route-specific capabilities and documented effort defaults.
    Leave an undocumented API default effort absent; distinguish it from a CLI's model-only default.
-2. **Register and route.** Update `llm/model_registry.rs` and the affected provider's wire-id and capability mappings.
+2. **Register and route.** Seed or update the builtin `models` row in a migration. Record its routes, wire ids, windows and default effort.
    Preserve account-specific eligibility, explicit provider pins and older model selections.
 3. **Price and reason.** Add dated cards in `llm/model_prices.json` from official prices, including cache and long-context tiers.
    Update route-specific reasoning support and request serialization, with protocol regressions.
-4. **Update menus.** Update `runtime/codex_menu_options.json` for Codex and the conditional Claude Code section below when affected.
-   Keep catalogue discovery separate from whether the workspace can run the model.
+4. **Verify menus.** Drivers derive curated options from the live registry. A builtin must have no successor and meet the driver's route or family rules.
+   Do not maintain a second model list. Keep registry visibility separate from account discovery and provider availability.
 5. **Refresh comparable evidence.** Follow **Refreshing the rung estimates** below for every affected ladder surface.
    Archive source records privately, validate the cohort and regenerate bands plus dominance metadata.
    Missing coding observations use the documented estimation path and remain explicitly estimated.
@@ -56,10 +56,9 @@ A picker repair can use its conditional section; a model addition must complete 
 
 Read this section when Claude Code is affected.
 
-The Claude Code `/model` picker in Lucidos is **discovered from Claude Code
-itself** (ADR 0325), and the curated file fills what it omits (ADR 0488).
-Nobody resyncs the discovered half by hand. What still needs hands is the
-curated file, and the context windows it declares.
+Claude Code's `/model` picker uses its live discovery response (ADR 0325) and
+fills gaps from the model registry (ADR 0488). The registry also supplies the
+context window for historical pins.
 
 ## Where the list comes from
 
@@ -71,15 +70,15 @@ curated file, and the context windows it declares.
 - **Cache:** `<workspace>/.lucidos/cc-models.json`. Loaded at boot, refreshed
   in the background when missing, a day old, or when a session's handshake
   names a new Claude Code version.
-- **Curated rows:** `runtime/cc_menu_options.json`. Each row with `offered`
-  true (the default) follows Claude Code's own rows, unless Claude Code listed
-  that value. Before the first probe succeeds they are the whole list.
+- **Curated rows:** current Claude builtins in `models`, with `default`, moving
+  aliases and 1M companions for eligible Opus and Sonnet models. These fill
+  gaps in discovery and supply the whole picker before the first probe.
 
-The offered list is Claude Code's rows, then the offered curated rows it did not
-list. A model Claude Code accepts but omits is therefore still offered. A new
-Claude model reaches the picker when Claude Code lists it, usually after
-`claude update`, or when you add a curated row for it. The `run_coding_agent`
-tool, the `chat_submit` route and the picker all read this list.
+Discovery supplies labels, alias resolutions and model-specific effort tiers.
+It cannot revive retired pins, or a versioned Claude model missing
+from the registry. A moving alias can still run a user's configured model
+without making that pin separately selectable. The picker, `chat_submit` and
+`run_coding_agent` all use this list.
 
 ## When the picker looks wrong
 
@@ -89,60 +88,29 @@ tool, the `chat_submit` route and the picker all read this list.
 3. Check the engine log for `[CcModels]` lines.
 4. A list that follows the user's pins is correct. `ANTHROPIC_DEFAULT_SONNET_MODEL`
    and friends change what `sonnet` resolves to, and the picker says so.
-5. A curated row missing from the picker may be a *learned refusal*.
-   `.lucidos/cc-refused-models.json` holds each model Claude Code ran another
-   model in place of, with the version and account that did it (ADR 0674).
-   It clears when Claude Code lists the model, a probe finds another version,
-   or a session reports another live account.
+5. A *learned refusal* skips a model for automatic picks, not in the picker.
+   `.lucidos/cc-refused-models.json` records each substitution with its version
+   and account (ADR 0674). A model listing, version change or account change
+   clears the corresponding refusal.
 6. To force a re-probe, delete the cache file and restart the engine. Delete
    the refusals file too to drop the refusals.
 
-## The curated file
+## Retiring a pin and keeping its window
 
-`cc_menu_options.json` has three jobs: the picker before discovery, the models
-Claude Code accepts but omits, and the **context-window overlay** that discovery
-cannot supply. Keep its rows roughly current.
+Retire the builtin to a current successor. Keep its registry row and price card
+for historical sessions. The coding-agent window lookup reads the pin's route
+metadata, not picker membership. An explicit `[1m]` suffix still gives Claude
+Code its 1M window. Discovery, not the registry, resolves the moving aliases.
 
-- Set `"offered": false` on a model that should leave the picker. The row stays
-  as overlay only, so a thread already on it keeps its window, and a new spawn
-  refuses it. Opus 5, Fable 5 and Fable 5.1 are overlay only.
-- A curated row never carries a `resolvedModel`. An alias shows "runs X" only
-  from a discovered row.
-
-- Rows run **newest version first**, `default` at the head and version-free
-  aliases at the tail. `the_model_rows_run_newest_version_first` enforces it.
-- The `reasoning_efforts` list is still the effort vocabulary for validation.
-- `STATIC_MODEL_LABELS` in `store/thread-events/exchange.ts` names models a
-  thread was pinned to but no picker offers any more. Add a label there when a
-  model leaves Claude Code's list.
-- Run `./scripts/test-engine.sh -- -- runtime::claude_code::` after an edit.
-
-## Declaring a context window
-
-`context_window` says what window a Claude Code session on that model actually
-runs under. Lucidos infers 200k for most bare `claude-` ids, because 1M mode is
-gated on our own `[1m]` suffix. Claude Code picks its own context mode, so
-without the declaration a real 240k prompt rendered as "203k / 200k (100%)".
-
-An alias is never followed to the model it runs, because a legacy id folds
-onto its alias. A session reports its concrete model at Init, and that id finds
-its own curated row. Three rules when you add one:
-
-- **Declare it on a pinned id, never on an alias row.** `normalize_cc_model_id`
-  folds old dated ids onto `sonnet` / `opus` / `haiku`.
-- **Leave the `[1m]` rows absent.** The id-shape rule already answers 1M.
-- **Leave it absent when you do not know.** Too low reads over 100%; too high
-  hides the running-out warning.
-
-Read it through `runtime::coding_agent_context_window`, never by reaching into
-the option. The chat model registry (`llm/model_registry.rs`) is a separate
-answer for Lucidos's own calls.
+`STATIC_MODEL_LABELS` in `store/thread-events/exchange.ts` supplies labels for
+older threads whose models no longer appear in a picker. Run the affected
+`lucidos-agent-*` package tests after changes.
 
 ## Refreshing the rung estimates
 
 `crates/lucidos-events/src/llm/rung_estimates.json` holds the *rung
 estimates* (ADR 0525). It bands every estimated (model, effort) pair, and
-lists each *ladder surface*'s shipped pairs (chat, Claude Code, Codex, Pi) in
+lists each *ladder surface*'s shipped pairs (chat, Claude Code, Codex, Pi, Copilot) in
 order, each with `on`. Each pair carries a `general_band` and a `coding_band`,
 one per *intelligence profile*, plus token, cost and time bands. It also records every dominating pair identity for each surface pair.
 Lucidos Agent runtime filters these identities by route availability. It holds no
@@ -157,18 +125,10 @@ Keep the inputs in `docs/plans/rung-estimate-inputs/`. The release drops
 `docs/plans/**`, so they stay in the private repository and never ship. Its
 README names each file's source.
 
-1. **List the pairs.** Claude Code: the discovered list
-   (`.lucidos/cc-models.json`) plus the curated rows. Codex: run
-   `codex app-server`, send `initialize`, then `model/list`. Copy each model's
-   `defaultReasoningEffort` into its row's `default_effort` in
-   `runtime/codex_menu_options.json`. A model the list no longer offers keeps
-   `medium`. Chat: every
-   builtin registry model that is not retired, at the tiers
-   `llm::reasoning::supported_efforts` gives it on any of its routes. Add each
-   model to `MODELS` in the script, with its AA release name and each
-   surface's efforts. Pi reads the curated ids from `llm/pi_menu_options.json`.
-   For these Vertex Gemini rows the chat estimate pairs use the same efforts.
-   The Rust ladder tests verify them against Vertex's `supported_efforts`.
+1. **List the observations.** Add each measured model to `MODELS` in the
+   script with the AA release name and observed tiers. Keep historical names
+   and tiers for evidence import. The migrated registry and the driver rules,
+   not this mapping or one account's discovery response, decide surface membership.
 2. **Pull AA's Intelligence Index figures into `aa_rungs.csv`.** AA has one
    page per model and effort, `https://artificialanalysis.ai/models/<slug>-<effort>`,
    and the bare slug is the top effort. A page embeds only some models'
@@ -219,10 +179,20 @@ README names each file's source.
      name or copy one observation across efforts. A duplicate pair is an error.
      Historical rows without this evidence remain unverified; do not manufacture
      provenance retroactively.
-6. **Run the script.** `PYTHONDONTWRITEBYTECODE=1 python3
-   .claude/skills/update-lucidos-models/estimate_rungs.py
-   docs/plans/rung-estimate-inputs` rewrites the file. Add `--print` to read
-   the estimates first. Its docstring states the blend and both profiles.
+6. **Export the migrated catalogue and run the script.** From the worktree root:
+
+   ```bash
+   LUCIDOS_RUNG_CATALOG="$PWD/.lucidos/rung-catalog.json" \
+     ./scripts/test-engine.sh --package lucidos-engine-bin --tests-only -- \
+       --test runtime_integration_tests --ignored export_rung_catalog
+   PYTHONDONTWRITEBYTECODE=1 python3 .claude/skills/update-lucidos-models/estimate_rungs.py \
+     docs/plans/rung-estimate-inputs --catalog .lucidos/rung-catalog.json
+   ```
+
+   Use `--print` instead of `--catalog` to inspect estimates without writing.
+   When only membership changes, pass `--as-of` with the shipped `estimated`
+   date to keep the original price cards and bands.
+   The script's docstring states the blend and both profiles.
    Review every normalization diagnostic against the source variant and harness.
    The operational estimates use a cumulative maximum over effort within each
    model, on both profiles, before sorting and frontier selection. This permits

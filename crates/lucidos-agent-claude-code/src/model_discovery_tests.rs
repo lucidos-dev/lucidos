@@ -55,10 +55,10 @@ fn account(name: &str) -> AccountPin {
 }
 
 fn picker_offers(state: &Discovery, value: &str) -> bool {
-    state
-        .options
-        .as_deref()
-        .is_none_or(|options| options.iter().any(|o| o.value == value))
+    let registry = crate::llm::model_registry_db::migrated_test_registry();
+    crate::models::offered_cc_model_options(&registry, state.options.as_deref())
+        .iter()
+        .any(|o| o.value == value)
 }
 
 #[test]

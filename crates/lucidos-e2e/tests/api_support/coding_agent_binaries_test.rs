@@ -41,20 +41,32 @@ async fn coding_agent_binaries_reports_both_agents_with_a_sane_version() {
             .and_then(Value::as_str)
             .unwrap_or_else(|| panic!("{agent}: source missing from {status}"));
         assert!(
-            matches!(source, "override" | "detected" | "path" | "not-found"),
+            matches!(
+                source,
+                "managed" | "override" | "detected" | "path" | "not-found"
+            ),
             "{agent}: unexpected source {source}"
         );
-        assert!(
-            status.get("valid").and_then(Value::as_bool).is_some(),
-            "{agent}: valid missing from {status}"
-        );
+        let valid = status
+            .get("valid")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| panic!("{agent}: valid missing from {status}"));
+        let expects_path = match source {
+            "managed" => {
+                assert_eq!(status.get("version").is_some(), valid);
+                assert_eq!(status.get("error").is_some(), !valid);
+                valid
+            }
+            "not-found" => false,
+            _ => true,
+        };
         assert_eq!(
             status.get("path").is_some_and(|p| p.is_string()),
-            source != "not-found",
+            expects_path,
             "{agent}: path presence must follow the source ({source})"
         );
         assert_version_contract(agent, status);
-        if status.get("valid").and_then(Value::as_bool) == Some(false) {
+        if !valid {
             assert!(
                 status.get("version").is_none(),
                 "{agent}: an unusable binary must not be probed for a version"

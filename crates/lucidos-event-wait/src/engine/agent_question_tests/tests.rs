@@ -645,6 +645,7 @@ async fn lookup_question_channel_returns_chat_for_chat_emitter() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta {
@@ -1369,6 +1370,7 @@ async fn chat_text_streamed_orphans_active_lookup_on_chat_thread() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta {
@@ -1820,6 +1822,7 @@ fn one_option(description: &str) -> Vec<crate::engine::question_parsing::ParsedQ
             "options": [{"label": "Marin", "description": description}, {"label": "Ash"}]
         }]
     }))
+    .unwrap()
 }
 
 #[test]
@@ -1883,6 +1886,7 @@ fn stop_card(labels: &[&str]) -> Vec<crate::engine::question_parsing::ParsedQues
     crate::engine::question_parsing::parse_ask_user_question_inputs(&serde_json::json!({
         "questions": [{ "question": "Save where we are?", "options": options }]
     }))
+    .unwrap()
 }
 
 #[test]
@@ -1914,7 +1918,8 @@ fn a_quiet_option_without_a_quiet_reply_is_refused() {
                     { "label": "Skip", "quiet": true },
                 ],
             }]
-        }));
+        }))
+        .unwrap();
     let err = check_quiet_options(&missing_field).unwrap_err().to_string();
     assert!(err.contains("\"Skip\" has no quiet_reply"), "{err}");
 
@@ -1927,7 +1932,8 @@ fn a_quiet_option_without_a_quiet_reply_is_refused() {
                     { "label": "Skip", "quiet": true, "quiet_reply": "   " },
                 ],
             }]
-        }));
+        }))
+        .unwrap();
     let err = check_quiet_options(&blank_field).unwrap_err().to_string();
     assert!(err.contains("\"Skip\" has no quiet_reply"), "{err}");
 }
@@ -1943,7 +1949,8 @@ fn a_quiet_reply_on_a_working_option_is_refused() {
                     { "label": "Skip", "quiet": true, "quiet_reply": "Skipped." },
                 ],
             }]
-        }));
+        }))
+        .unwrap();
     let err = check_quiet_options(&parsed).unwrap_err().to_string();
     assert!(err.contains("\"Save it\" has a quiet reply"), "{err}");
 }
@@ -2088,6 +2095,7 @@ async fn question_walk_persists_batch_position_only_for_multiple_questions() {
                 cc_session_id: String::new(),
                 channel: EventChannel::Chat,
                 permission_request: None,
+                prepared_card: None,
             },
         );
         let answer = async {
@@ -2153,12 +2161,18 @@ async fn non_final_batch_question_answer_does_not_release_held_messages() {
     let thread_id = Uuid::new_v4();
     seed_cc_thread(&engine.event_bus, thread_id).await;
     let q0 = synth_question_id("toolu-batch", 0);
-    emit_user_question(&engine.event_bus, thread_id, &q0).await;
+    emit_user_question_with_batch(
+        &engine.event_bus,
+        thread_id,
+        &q0,
+        Some(QuestionBatch {
+            index: 0,
+            headers: vec![None, None],
+        }),
+    )
+    .await;
 
-    let mut waiter = engine
-        .question_wait_registry
-        .register_with_more(&q0, true)
-        .await;
+    let mut waiter = engine.question_wait_registry.register(thread_id, &q0).await;
 
     let result = answer_pending_question(
         &engine,

@@ -399,8 +399,8 @@ fn hardest_finding_family(
         .map(|p| p.coding_agent)
 }
 
-/// Reassess Round 2+ (`scope=delta`) depth from prior review verdicts and
-/// fix-delta diff facts (ADR 0854).
+/// A delta runs one reviewer by default. Skip mechanical edits only when
+/// the base was reviewed cleanly (ADR 0854).
 pub(crate) fn reassess_delta_round(
     base_sha: &str,
     delta_stats: Option<&[DiffFileStat]>,
@@ -412,9 +412,9 @@ pub(crate) fn reassess_delta_round(
     let preferred_family = hardest_finding_family(prior, parent_agent);
     let Some(delta_stats) = delta_stats else {
         return DeltaDecision::Run {
-            tier: ReviewTier::Standard,
+            tier: ReviewTier::Light,
             preferred_family,
-            reason: "delta diff stats unavailable; escalating to standard".to_string(),
+            reason: "single reviewer; delta diff stats unavailable".to_string(),
         };
     };
 
@@ -457,58 +457,10 @@ pub(crate) fn reassess_delta_round(
         }
     }
 
-    if (delta_has_high_risk && delta_lines >= 200) || delta_lines >= 400 {
-        return DeltaDecision::Run {
-            tier: ReviewTier::Deep,
-            preferred_family,
-            reason: format!(
-                "large or high-risk fix delta ({delta_files} files, {delta_lines} lines)"
-            ),
-        };
-    }
-
-    if prior.iter().any(|p| p.no_verdict) {
-        return DeltaDecision::Run {
-            tier: ReviewTier::Standard,
-            preferred_family,
-            reason: "prior review round had NO VERDICT".to_string(),
-        };
-    }
-
-    let total_correctness: usize = prior.iter().map(|p| p.correctness_findings).sum();
-    let max_single_correctness = prior
-        .iter()
-        .map(|p| p.correctness_findings)
-        .max()
-        .unwrap_or(0);
-    if total_correctness >= 3 || max_single_correctness >= 2 {
-        return DeltaDecision::Run {
-            tier: ReviewTier::Standard,
-            preferred_family,
-            reason: format!("dense prior correctness findings ({total_correctness} total)"),
-        };
-    }
-
-    if delta_lines >= 150 || delta_files >= 6 {
-        return DeltaDecision::Run {
-            tier: ReviewTier::Standard,
-            preferred_family,
-            reason: format!("heavy fix-delta rework ({delta_files} files, {delta_lines} lines)"),
-        };
-    }
-
-    if delta_has_high_risk {
-        return DeltaDecision::Run {
-            tier: ReviewTier::Standard,
-            preferred_family,
-            reason: "fix delta touches security, migration, or concurrency code".to_string(),
-        };
-    }
-
     DeltaDecision::Run {
         tier: ReviewTier::Light,
         preferred_family,
-        reason: format!("clean small fix delta ({delta_files} files, {delta_lines} lines)"),
+        reason: format!("single reviewer by default ({delta_files} files, {delta_lines} lines)"),
     }
 }
 
@@ -693,10 +645,10 @@ mod tests {
     }
 
     #[test]
-    fn reassess_delta_escalates_on_dense_findings_rework_no_verdict_or_missing_diff() {
+    fn reassess_delta_defaults_to_one_reviewer_even_after_dense_findings_or_rework() {
         let small_delta = vec![stat("crates/lucidos-app/src/store/chat.ts", 10, 4)];
 
-        // Dense correctness findings -> Standard
+        // Dense correctness findings stay Light.
         let dense = vec![PriorReviewVerdict {
             coding_agent: CodingAgent::Codex,
             review_head_sha: Some("base1".to_string()),
@@ -715,12 +667,12 @@ mod tests {
                 false
             ),
             DeltaDecision::Run {
-                tier: ReviewTier::Standard,
+                tier: ReviewTier::Light,
                 ..
             }
         ));
 
-        // Prior NO VERDICT -> Standard
+        // A prior NO VERDICT does not change the panel size.
         let missing = vec![PriorReviewVerdict {
             coding_agent: CodingAgent::Pi,
             review_head_sha: Some("base1".to_string()),
@@ -739,12 +691,12 @@ mod tests {
                 false
             ),
             DeltaDecision::Run {
-                tier: ReviewTier::Standard,
+                tier: ReviewTier::Light,
                 ..
             }
         ));
 
-        // Unmeasured delta (git diff failure) never skips and escalates to Standard.
+        // An unmeasured delta never skips.
         let clean = vec![PriorReviewVerdict {
             coding_agent: CodingAgent::Codex,
             review_head_sha: Some("base1".to_string()),
@@ -763,12 +715,12 @@ mod tests {
                 false
             ),
             DeltaDecision::Run {
-                tier: ReviewTier::Standard,
+                tier: ReviewTier::Light,
                 ..
             }
         ));
 
-        // Heavy rework -> Standard
+        // The caller can request a larger panel for heavy rework.
         let heavy_delta = vec![stat("crates/lucidos-app/src/store/chat.ts", 140, 40)];
         let single_finding = vec![PriorReviewVerdict {
             coding_agent: CodingAgent::Codex,
@@ -788,7 +740,7 @@ mod tests {
                 false
             ),
             DeltaDecision::Run {
-                tier: ReviewTier::Standard,
+                tier: ReviewTier::Light,
                 ..
             }
         ));

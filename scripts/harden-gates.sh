@@ -3,6 +3,7 @@
 # harden-gates.sh: run `/harden`'s cheap gates, the checks every diff runs.
 #
 #   ./scripts/harden-gates.sh
+#   ./scripts/harden-gates.sh review-budget [<base> <head>]
 #   ./scripts/harden-gates.sh round-start <iteration> <full|fast>
 #   ./scripts/harden-gates.sh suite-retry <attempt> <full|fast>
 #   ./scripts/harden-gates.sh reset-rounds
@@ -25,7 +26,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 LOGS="$ROOT/.lucidos/harden-gates"
 ROUNDS_DIR="$ROOT/.lucidos/harden-rounds"
-DEFAULT_ROUND_BUDGET=6
+REVIEW_BUDGET="$ROUNDS_DIR/budget.json"
 DEFAULT_SUITE_RETRY_BUDGET=3
 
 # One "<name> <command>" line per gate, in harden.md's order.
@@ -58,6 +59,10 @@ audit-fixtures ./scripts/lib/check_audit_scans_test.sh
 knowhow-refs-fixtures ./scripts/lib/check_knowhow_refs_test.sh
 knowhow-generated-fixtures ./scripts/lib/check_knowhow_generated_test.sh
 default-flows ./scripts/check-default-flows.sh
+harden-gate-fixtures ./scripts/lib/harden_gates_test.sh
+review-budget-fixtures ./scripts/lib/review_budget_test.sh
+review-roster-fixtures ./scripts/lib/review_roster_test.sh
+review-rounds-fixtures ./scripts/lib/review_rounds_test.sh
 non-rust-guards ./scripts/check-non-rust-guards.sh
 non-rust-guards-fixtures ./scripts/lib/check_non_rust_guards_test.sh
 workspace-client-contract ./scripts/check-workspace-client-contract.sh
@@ -72,14 +77,43 @@ reset_rounds() {
     rm -rf "$ROUNDS_DIR"
 }
 
-extend_budget() {
-    local n="${1:-}"
-    if [[ ! "$n" =~ ^[1-9][0-9]*$ ]]; then
-        echo "harden-gates: extend-budget needs a positive integer." >&2
+review_budget() {
+    if [ "$#" != 0 ] && [ "$#" != 2 ]; then
+        echo "harden-gates: review-budget takes both base and head, or neither." >&2
         return 1
     fi
-    mkdir -p "$ROUNDS_DIR"
-    printf '%s\n' "$n" > "$ROUNDS_DIR/budget"
+    if [ ! -f "$REVIEW_BUDGET" ]; then
+        if [ "$#" = 0 ]; then
+            echo "harden-gates: no review budget yet; pass the initial base and head." >&2
+            return 1
+        fi
+        local budget
+        budget="$(cd "$ROOT" && ./scripts/review-budget.sh change "$1" "$2")" || return 1
+        mkdir -p "$ROUNDS_DIR" || return 1
+        printf '%s\n' "$budget" > "$REVIEW_BUDGET" || return 1
+    fi
+    cat "$REVIEW_BUDGET"
+}
+
+extend_budget() {
+    python3 - "$REVIEW_BUDGET" "${1:-}" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+try:
+    budget = json.loads(path.read_text())
+    cap = int(sys.argv[2])
+    if not budget["cap"] < cap < 2**32:
+        raise ValueError("the new cap must increase the current cap and fit an unsigned 32-bit integer")
+    budget["cap"] = cap
+    updated = path.with_suffix(".tmp")
+    updated.write_text(json.dumps(budget, sort_keys=True) + "\n")
+    updated.replace(path)
+except (OSError, ValueError) as error:
+    sys.exit(f"harden-gates: extend-budget: {error}")
+PYTHON
 }
 
 extend_suite_retries() {
@@ -120,7 +154,7 @@ record_suite_retry() {
 }
 
 record_round_start() {
-    local iteration="${1:-}" tier="${2:-}" branch head payload budget last_line
+    local iteration="${1:-}" tier="${2:-}" branch head payload last_line
     if [[ ! "$iteration" =~ ^[1-9][0-9]*$ ]] || [[ "$tier" != full && "$tier" != fast ]]; then
         echo "harden-gates: round-start needs an iteration and tier (full or fast)." >&2
         return 1
@@ -132,15 +166,6 @@ record_round_start() {
         if [ "$last_line" = "$iteration $head $tier" ]; then
             return 0
         fi
-    fi
-    budget="$DEFAULT_ROUND_BUDGET"
-    if [ -f "$ROUNDS_DIR/budget" ]; then
-        budget="$(tr -d '[:space:]' < "$ROUNDS_DIR/budget")"
-        [[ "$budget" =~ ^[1-9][0-9]*$ ]] || budget="$DEFAULT_ROUND_BUDGET"
-    fi
-    if [ "$iteration" -gt "$budget" ]; then
-        echo "ESCALATE reason=round-budget iteration=$iteration budget=$budget"
-        return 2
     fi
     [ -n "$head" ] && printf '%s %s %s\n' "$iteration" "$head" "$tier" >> "$ROUNDS_DIR/history"
     [ -n "${LUCIDOS_THREAD_ID:-}" ] || return 0
@@ -161,6 +186,11 @@ PYTHON
 }
 
 case "${1:-}" in
+    review-budget)
+        shift
+        review_budget "$@"
+        exit $?
+        ;;
     round-start)
         shift
         record_round_start "$@"
@@ -191,7 +221,7 @@ case "${1:-}" in
         exit 0
         ;;
     *)
-        echo "harden-gates: use round-start, suite-retry, reset-rounds, extend-budget, extend-suite-retries, or run with no arguments." >&2
+        echo "harden-gates: see --help for commands." >&2
         exit 1
         ;;
 esac
@@ -207,9 +237,13 @@ if base=$(git -C "$ROOT" merge-base main HEAD 2> "$LOGS/change-discovery-input.l
         GATES="$GATES
 recover-billing python3 scripts/recover-billing_test.py"
     fi
-    if printf '%s\n' "$changed" "$untracked" | grep -E '^scripts/main-check-shadow/' > /dev/null; then
+    if printf '%s\n' "$changed" "$untracked" | grep -E '^scripts/(main-check-shadow/|lib/main-check-read-run\.sh)' > /dev/null; then
         GATES="$GATES
 main-check-shadow env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/main-check-shadow"
+    fi
+    if printf '%s\n' "$changed" "$untracked" | grep -E '^scripts/(main-check-factory/|lib/main-check-read-run\.sh)' > /dev/null; then
+        GATES="$GATES
+main-check-factory env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/main-check-factory"
     fi
 else
     GATES="$GATES

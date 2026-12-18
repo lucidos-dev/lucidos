@@ -154,12 +154,10 @@ async fn post_blob_names_the_uploaded_format_in_its_415() {
     let client = user_client().await;
     let thread_id = create_thread(&client, "lucidos").await;
 
-    let mut tiff = vec![0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00];
-    tiff.resize(64, 0);
     let form = Form::new().part(
         "file",
-        Part::bytes(tiff)
-            .file_name("screenshot.tiff")
+        Part::bytes(b"%PDF-1.7".to_vec())
+            .file_name("report.pdf")
             .mime_str("image/png")
             .unwrap(),
     );
@@ -169,17 +167,52 @@ async fn post_blob_names_the_uploaded_format_in_its_415() {
         .send()
         .await
         .expect("POST failed");
-    assert_eq!(resp.status(), 415, "a TIFF is outside the allowlist");
+    assert_eq!(resp.status(), 415, "a PDF is outside the allowlist");
 
     let body: serde_json::Value = resp.json().await.unwrap();
     let error = body["error"].as_str().unwrap_or_default();
     assert!(
-        error.contains("TIFF"),
+        error.contains("PDF"),
         "the 415 must name the format, got: {error}"
     );
     assert!(
         !error.contains("webp"),
         "the 415 must not recite the allowlist, got: {error}"
+    );
+}
+
+#[tokio::test]
+async fn post_blob_preserves_tiff_bytes_and_serves_a_jpeg_preview() {
+    let client = user_client().await;
+    let thread_id = create_thread(&client, "lucidos").await;
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(4, 2)
+        .write_to(&mut buffer, image::ImageFormat::Tiff)
+        .unwrap();
+    let tiff = buffer.into_inner();
+    let hash = sha256_hex(&tiff);
+    let part = Part::bytes(tiff.clone()).file_name("tiny.tiff");
+    let response = client
+        .post(blobs_url(&thread_id))
+        .multipart(Form::new().part("file", part))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["hash"], hash);
+    assert_eq!(body["mime"], "image/tiff");
+
+    let original = client.get(blob_url(&hash)).send().await.unwrap();
+    assert_eq!(original.bytes().await.unwrap().as_ref(), tiff.as_slice());
+    let preview = client.get(blob_preview_url(&hash)).send().await.unwrap();
+    assert_eq!(preview.status(), 200);
+    assert_eq!(preview.headers()["content-type"], "image/jpeg");
+    assert_eq!(
+        image::load_from_memory(&preview.bytes().await.unwrap())
+            .unwrap()
+            .width(),
+        4
     );
 }
 
@@ -578,14 +611,13 @@ fn inline_image(bytes: &[u8]) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn chat_stream_refuses_an_inline_tiff_like_an_upload_and_starts_nothing() {
+async fn chat_stream_refuses_an_inline_pdf_like_an_upload_and_starts_nothing() {
     let client = user_client().await;
     let pool = sqlx::PgPool::connect(&db_url())
         .await
         .expect("connect to e2e db");
     let thread_id = Uuid::new_v4();
-    let mut tiff = vec![0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00];
-    tiff.resize(64, 0);
+    let pdf = b"%PDF-1.7";
 
     let resp = client
         .post(chat_url())
@@ -594,16 +626,16 @@ async fn chat_stream_refuses_an_inline_tiff_like_an_upload_and_starts_nothing() 
             "mode": "human",
             "thread_id": thread_id,
             "new_thread": true,
-            "images": [inline_image(&png_bytes()), inline_image(&tiff)],
+            "images": [inline_image(&png_bytes()), inline_image(pdf)],
         }))
         .send()
         .await
         .expect("POST /chat/stream failed");
-    assert_eq!(resp.status(), 415, "a TIFF is outside the allowlist");
+    assert_eq!(resp.status(), 415, "a PDF is outside the allowlist");
     let body: serde_json::Value = resp.json().await.unwrap();
     let error = body["error"].as_str().unwrap_or_default();
     assert!(
-        error.contains("TIFF"),
+        error.contains("PDF"),
         "the 415 names the format, got: {error}"
     );
 

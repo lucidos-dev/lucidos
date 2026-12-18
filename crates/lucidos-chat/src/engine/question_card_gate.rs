@@ -18,6 +18,7 @@
 //! only the provider's summary of what the agent wrote, and the agent believes
 //! they read all of it. The stream marks a note, so this rule guesses nothing.
 //!
+//! A successful turn-end decision records bookkeeping, not findings.
 //! A permission request card always passes: the engine writes it.
 //!
 //! A model-tolerance measure: `docs/temporary-measures.md` § "A question card
@@ -29,6 +30,8 @@
 
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use crate::engine::permission::prepare::{QuestionCardKind, ResolvedCard};
 
 const REFUSAL_MARKER: &str = "Question card not shown.";
 
@@ -179,7 +182,9 @@ impl Refusal {
 fn card_text(questions: &serde_json::Value) -> String {
     let input = serde_json::json!({ "questions": questions });
     let mut text = String::new();
-    for q in crate::engine::question_parsing::parse_ask_user_question_inputs(&input) {
+    for q in
+        crate::engine::question_parsing::parse_ask_user_question_inputs(&input).unwrap_or_default()
+    {
         text.push_str(&q.question);
         for o in &q.options {
             let fields = [Some(&o.label), o.description.as_ref(), o.preview.as_ref()];
@@ -196,6 +201,7 @@ fn card_text(questions: &serde_json::Value) -> String {
 fn longest_card_question(questions: &serde_json::Value) -> String {
     let input = serde_json::json!({ "questions": questions });
     crate::engine::question_parsing::parse_ask_user_question_inputs(&input)
+        .unwrap_or_default()
         .into_iter()
         .map(|q| q.question)
         .max_by_key(|question| question.trim().chars().count())
@@ -424,21 +430,22 @@ pub(crate) fn should_refuse(s: &SinceLastInput, card: &str) -> Option<Refusal> {
 /// A card already shown always passes, so a crash-recovery re-POST is safe.
 /// A query error shows the card: blocking a question on a DB blip helps nobody.
 ///
-/// A permission request always passes. The engine writes that card, and it
-/// names the act the agent's ask-permission call prepared. `questions` must be
-/// the ask as the agent sent it, before the engine's card replaced it.
+/// A permission request always passes. The engine writes that card.
 pub(crate) async fn refuse_card(
     pool: &PgPool,
     thread_id: Uuid,
     tool_use_id: &str,
-    questions: &serde_json::Value,
+    card: ResolvedCard<'_>,
     message: Option<&str>,
     round: Option<ChatRound<'_>>,
 ) -> Option<Refusal> {
-    if crate::engine::permission::prepare::names_permission_request(questions) {
-        return None;
-    }
-    match read_since_last_input(pool, thread_id, tool_use_id).await {
+    let prepared_card = match card.kind {
+        QuestionCardKind::Ordinary => None,
+        QuestionCardKind::PermissionRequest => return None,
+        QuestionCardKind::Prepared(id) => Some(id),
+    };
+    let questions = card.questions;
+    match read_since_last_input(pool, thread_id, tool_use_id, prepared_card).await {
         Ok(Some(since)) => {
             let since = match round {
                 Some(round) => since.with_round(round),
@@ -474,13 +481,25 @@ pub(crate) async fn refuse_coding_agent_card(
     text_persisted: impl std::future::Future<Output = ()>,
 ) -> Option<Refusal> {
     text_persisted.await;
-    refuse_card(pool, thread_id, tool_use_id, questions, None, None).await
+    refuse_card(
+        pool,
+        thread_id,
+        tool_use_id,
+        ResolvedCard {
+            questions,
+            kind: QuestionCardKind::Ordinary,
+        },
+        None,
+        None,
+    )
+    .await
 }
 
 async fn read_since_last_input(
     pool: &PgPool,
     thread_id: Uuid,
     tool_use_id: &str,
+    prepared_card: Option<&str>,
 ) -> Result<Option<SinceLastInput>, sqlx::Error> {
     type Row = (
         bool,
@@ -502,7 +521,7 @@ async fn read_since_last_input(
                  AND event_type IN ('MessageReceived', 'PromptInjected', 'UserQuestionAnswered') \
                ORDER BY sequence DESC LIMIT 1 \
              ), since AS ( \
-               SELECT sequence, event_type, payload FROM events \
+               SELECT id, sequence, event_type, payload FROM events \
                WHERE thread_id = $1 \
                  AND sequence > COALESCE((SELECT sequence FROM last_input), 0) \
                  AND event_type IN ('TextStreamed', 'CodingAgentTextStreamed', 'ToolCalled', \
@@ -511,6 +530,18 @@ async fn read_since_last_input(
                SELECT MAX(sequence) AS sequence FROM since \
                WHERE event_type IN ('TextStreamed', 'CodingAgentTextStreamed') \
                  AND btrim(payload->>'text', E' \\t\\r\\n') <> '' \
+             ), prepare_call AS ( \
+               SELECT called.id FROM since AS result JOIN since AS called ON ( \
+                 (result.event_type = 'CodingAgentToolResult' \
+                  AND called.event_type = 'CodingAgentToolCalled' \
+                  AND result.payload->>'tool_use_id' = called.payload->>'tool_use_id') \
+                 OR (result.event_type = 'ToolResult' AND called.event_type = 'ToolCalled' \
+                  AND called.payload->>'name' = ANY($9) \
+                  AND result.payload->>'tool_called_event_id' = called.id::text)) \
+               WHERE btrim(result.payload->>'result', E' \\t\\r\\n') = $8 \
+                 AND COALESCE(result.payload->>'success', 'true') = 'true' \
+                 AND result.sequence > called.sequence \
+               ORDER BY result.sequence DESC LIMIT 1 \
              ) \
              SELECT \
                EXISTS (SELECT 1 FROM events WHERE thread_id = $1 \
@@ -519,10 +550,15 @@ async fn read_since_last_input(
                (SELECT event_type FROM last_input), \
                (SELECT answer FROM last_input), \
                (SELECT text FROM last_input), \
-               (SELECT COUNT(*) FROM since \
-                 WHERE event_type IN ('ToolCalled', 'CodingAgentToolCalled') \
-                   AND NOT (payload->>'name' = ANY($3)) \
-                   AND sequence > COALESCE((SELECT sequence FROM last_words), 0)), \
+               (SELECT COUNT(*) FROM since AS called \
+                 WHERE called.event_type IN ('ToolCalled', 'CodingAgentToolCalled') \
+                   AND NOT (called.payload->>'name' = ANY($3)) \
+                   AND called.id IS DISTINCT FROM (SELECT id FROM prepare_call) \
+                   AND called.sequence > COALESCE((SELECT sequence FROM last_words), 0) \
+                   AND NOT (called.event_type = 'ToolCalled' AND called.payload->>'name' = ANY($7) \
+                     AND EXISTS (SELECT 1 FROM since AS result WHERE result.event_type = 'ToolResult' \
+                       AND result.payload->>'tool_called_event_id' = called.id::text \
+                       AND result.payload->>'success' = 'true'))), \
                EXISTS (SELECT 1 FROM since \
                  WHERE event_type IN ('ToolResult', 'CodingAgentToolResult') \
                    AND strpos(left(payload->>'result', $5), $4) > 0), \
@@ -550,6 +586,9 @@ async fn read_since_last_input(
     .bind(REFUSAL_MARKER)
     .bind(REFUSAL_WINDOW_CHARS)
     .bind(format!("{REFUSAL_MARKER} {ARTIFACT_REFUSAL_LEAD}"))
+    .bind(crate::llm::tool_names::TURN_END_DECISIONS)
+    .bind(prepared_card)
+    .bind([crate::llm::tool_names::RUN_BASH, crate::llm::tool_names::RUN_PYTHON])
     .fetch_one(pool)
     .await?;
     let (

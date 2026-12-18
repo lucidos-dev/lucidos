@@ -32,6 +32,8 @@ const response: CodingAgentCommandsResponse = {
 } as unknown as CodingAgentCommandsResponse;
 
 let hasActiveSession = true;
+let ladderRungs = response.ladder_rungs;
+let commandsReloadHangs = false;
 const sendCodingAgentControl = vi.fn(() => Promise.resolve(true));
 const fetchSwitchEstimate = vi.fn<() => Promise<SwitchEstimate>>();
 const continueInSuccessor = vi.fn((_threadId: string, _message: string | undefined, _implementer?: unknown) =>
@@ -41,7 +43,9 @@ const focusThreadOrBootstrap = vi.fn();
 
 vi.mock('../../../api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../api/client')>()),
-  fetchCodingAgentCommands: vi.fn(() => Promise.resolve({ ...response, has_active_session: hasActiveSession })),
+  fetchCodingAgentCommands: vi.fn(() => commandsReloadHangs
+    ? new Promise<CodingAgentCommandsResponse>(() => {})
+    : Promise.resolve({ ...response, has_active_session: hasActiveSession, ladder_rungs: ladderRungs })),
   fetchSwitchEstimate,
   continueInSuccessor,
 }));
@@ -62,8 +66,10 @@ const { RungControl } = await import('../RungControl');
 const { passSendGate, sendGateAsks } = await import('../rungSwitch');
 const { ConfirmDialog } = await import('../../shared/ConfirmDialog');
 const { controlMenuParts } = await import('../controlMenuParts');
-const { confirmState, settleConfirm, successorCardPick, successorCardThreadId, threadMap, toasts } =
+const { configuredProviders, confirmState, settleConfirm, successorCardPick, successorCardThreadId, threadMap, toasts } =
   await import('../../../store/store');
+const { LADDER_PREFS } = await import('../../../store/intelligenceLadderPrefs');
+const ladderVersion = LADDER_PREFS['claude-code'].version;
 const { patchDraft, clearDraft } = await import('../../../store/composeDrafts');
 const { makeThreadState } = await import('../../../store/actions/threads-test-helpers');
 
@@ -99,6 +105,8 @@ async function pickHigh(): Promise<void> {
 beforeEach(() => {
   vi.clearAllMocks();
   hasActiveSession = true;
+  ladderRungs = response.ladder_rungs;
+  commandsReloadHangs = false;
   seedThread();
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -113,6 +121,8 @@ afterEach(() => {
   threadMap.value = new Map();
   successorCardThreadId.value = null;
   successorCardPick.value = null;
+  ladderVersion.value = 0;
+  configuredProviders.value = null;
   toasts.value = [];
 });
 
@@ -168,6 +178,17 @@ describe('a rung pick on a started idle thread', () => {
     expect(continueInSuccessor).not.toHaveBeenCalled();
   });
 
+  it.each(['confirm-extra', 'confirm-ok'])('rejects %s after the ladder changes during confirmation', async (role) => {
+    await startedPick(REBUILD);
+    ladderVersion.value++;
+    await settle();
+    click(`[data-role="${role}"]`);
+    await settle();
+    expect(sendCodingAgentControl).not.toHaveBeenCalled();
+    expect(continueInSuccessor).not.toHaveBeenCalled();
+    expect(toasts.value.some(toast => toast.message.includes('ladder changed'))).toBe(true);
+  });
+
   it('records the pick, model and effort in one request, only on Switch anyway', async () => {
     await startedPick(REBUILD);
     click('[data-role="confirm-extra"]');
@@ -205,7 +226,9 @@ describe('a rung pick on a started idle thread', () => {
     expect(fetchSwitchEstimate).not.toHaveBeenCalled();
     expect(confirmState.value.visible).toBe(false);
     expect(sendCodingAgentControl).not.toHaveBeenCalled();
-    expect(successorCardPick.value).toEqual({ threadId: 't1', model: 'claude-opus-5-6', effort: 'high' });
+    expect(successorCardPick.value).toEqual({
+      threadId: 't1', agent: 'claude-code', model: 'claude-opus-5-6', effort: 'high', ladderVersion: ladderVersion.peek(),
+    });
     expect(document.querySelector('.rung-trigger')!.textContent).toContain('high');
   });
 
@@ -225,6 +248,29 @@ describe('a rung pick on a started idle thread', () => {
       click('[data-role="confirm-cancel"]');
       expect(await sent).toBe(false);
       expect(sendCodingAgentControl).not.toHaveBeenCalled();
+    });
+
+    it('cancels the send on expiry and lets the user retry on the current rung', async () => {
+      await underCardPick();
+      const firstSend = passSendGate('t1');
+      await settle();
+      ladderRungs = response.ladder_rungs?.filter(rung => rung.effort !== 'high');
+      ladderVersion.value++;
+      await settle();
+      click('[data-role="confirm-extra"]');
+      expect(await firstSend).toBe(false);
+      expect(successorCardPick.value).toBeNull();
+      expect(toasts.value.some(toast => toast.message.includes('ladder changed'))).toBe(true);
+      expect(await passSendGate('t1')).toBe(true);
+      expect(fetchSwitchEstimate).toHaveBeenCalledTimes(1);
+      expect(sendCodingAgentControl).not.toHaveBeenCalled();
+
+      click('.rung-trigger');
+      await settle();
+      const labels = [...document.querySelectorAll('.control-option-label')].map(row => row.textContent);
+      expect(labels.some(label => label?.includes('Edit the intelligence ladder'))).toBe(true);
+      expect(document.querySelector('[data-value="claude-opus-5-6|high"]')).toBeNull();
+      expect(host.querySelector('.rung-trigger')?.textContent).not.toContain('high');
     });
 
     it('records the pick here, then lets the send go, on Switch here', async () => {
@@ -255,6 +301,24 @@ describe('a rung pick on a started idle thread', () => {
       await settle();
       click('[data-role="confirm-extra"]');
       expect(await sent).toBe(false);
+    });
+
+    it('expires the pick before asking, and lets the retry send, while a provider change reloads the model list', async () => {
+      await underCardPick();
+      const changeAProviderWithTheReloadHanging = async () => {
+        commandsReloadHangs = true;
+        configuredProviders.value = ['openrouter'];
+        await settle();
+      };
+
+      await changeAProviderWithTheReloadHanging();
+      expect(await passSendGate('t1')).toBe(false);
+      expect(fetchSwitchEstimate).not.toHaveBeenCalled();
+      expect(confirmState.value.visible).toBe(false);
+      expect(successorCardPick.value).toBeNull();
+      expect(toasts.value.some(toast => toast.message.includes('model list has not loaded'))).toBe(true);
+      expect(await passSendGate('t1')).toBe(true);
+      expect(sendCodingAgentControl).not.toHaveBeenCalled();
     });
 
     it('hands off in place of the send, and cancels it', async () => {

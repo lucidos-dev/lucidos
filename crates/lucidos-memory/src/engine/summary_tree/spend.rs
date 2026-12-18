@@ -2,19 +2,19 @@
 //!
 //! **A backfill episode** runs from `TreeBackfillStarted` to
 //! `TreeBackfillEnded` or `TreeBackfillReset`. Its spend is every compactor
-//! call recorded since it started, priced by [`COMPACTOR_MODELS`]. Its cap is
-//! the one the newest `TreeBackfillStarted` or `TreeBackfillCapRaised` names.
+//! call recorded since it started, priced by the model price table. A model
+//! the compactor catalog has since dropped still counts. Its cap is the one the
+//! newest `TreeBackfillStarted` or `TreeBackfillCapRaised` names.
 //!
 //! **Events are the authority.** The compactor keeps a running total between
 //! seeds, and each seed reads the episode again from the events. So a restart
 //! holds a backfill that had reached its cap.
-//!
-//! [`COMPACTOR_MODELS`]: super::compactor_models::COMPACTOR_MODELS
 
 use sqlx::PgPool;
 
-use super::compactor_models::{priced, Tokens};
+use super::compactor_models::{call_usd, Tokens};
 use super::estimate::compaction_captures_where;
+use crate::llm::model_prices::price_of;
 use crate::llm::ServiceTier;
 
 const CAP_MULTIPLE: f64 = 1.5;
@@ -34,10 +34,10 @@ pub(crate) fn record_spend(
     tier: Option<ServiceTier>,
     tokens: Tokens,
 ) -> bool {
-    let Some(priced) = priced(model) else {
+    let Some(price) = price_of(model) else {
         return false;
     };
-    episode.spent_usd += priced.usd(tokens, tier);
+    episode.spent_usd += call_usd(price, tokens, tier);
     let reached = episode.held() && !episode.cap_announced;
     episode.cap_announced |= reached;
     reached
@@ -115,13 +115,14 @@ pub(crate) async fn spent_since(pool: &PgPool, seq: i64) -> Result<f64, sqlx::Er
                 output: output.unwrap_or_default(),
             };
             let tier = tier.as_deref().and_then(ServiceTier::from_wire);
-            Some(priced(&model?)?.usd(tokens, tier))
+            Some(call_usd(price_of(&model?)?, tokens, tier))
         })
         .sum())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::compactor_models::priced;
     use super::*;
 
     fn episode(cap: Option<f64>, spent: f64) -> Episode {
@@ -155,22 +156,38 @@ mod tests {
             output: 10.0,
             ..Tokens::default()
         };
-        let one = priced("gpt-6.1-sol").expect("priced").usd(call, None);
+        let one = priced("gpt-6.2-sol").expect("priced").usd(call, None);
         let mut e = episode(Some(one * 1.5), 0.0);
         assert!(
-            !record_spend(&mut e, "gpt-6.1-sol", None, call),
+            !record_spend(&mut e, "gpt-6.2-sol", None, call),
             "one call is under the cap"
         );
         assert!(
-            record_spend(&mut e, "gpt-6.1-sol", None, call),
+            record_spend(&mut e, "gpt-6.2-sol", None, call),
             "two cross it"
         );
         assert!(
-            !record_spend(&mut e, "gpt-6.1-sol", None, call),
+            !record_spend(&mut e, "gpt-6.2-sol", None, call),
             "already announced"
         );
         assert!(!record_spend(&mut e, "an-unpriced-model", None, call));
         assert!((e.spent_usd - 3.0 * one).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_model_the_catalog_dropped_still_counts_toward_the_cap() {
+        let call = Tokens {
+            input: 100.0,
+            output: 10.0,
+            ..Tokens::default()
+        };
+        assert!(
+            priced("gpt-6.1-sol").is_none(),
+            "pick a retired compactor model"
+        );
+        let mut e = episode(Some(1e9), 0.0);
+        record_spend(&mut e, "gpt-6.1-sol", None, call);
+        assert!(e.spent_usd > 0.0, "a backfill begun on it keeps its spend");
     }
 
     #[test]
@@ -181,14 +198,14 @@ mod tests {
             cache_write: 300.0,
             output: 100.0,
         };
-        let sol = priced("gpt-6.1-sol").expect("Sol is priced");
-        let share = sol.price().flex.expect("Sol has a Flex rate");
-        let standard = sol.usd(call, None);
-        assert!((sol.usd(call, Some(ServiceTier::Flex)) - standard * share).abs() < 1e-12);
-        let flash = priced("gemini-3.8-flash").expect("Flash is priced");
+        let sol = price_of("gpt-6.1-sol").expect("Sol 6.1 is priced");
+        let share = sol.flex.expect("Sol 6.1 has a Flex rate");
+        let standard = call_usd(sol, call, None);
+        assert!((call_usd(sol, call, Some(ServiceTier::Flex)) - standard * share).abs() < 1e-12);
+        let hydrogen = priced("gemini-4-hydrogen").expect("Hydrogen is priced");
         assert_eq!(
-            flash.usd(call, Some(ServiceTier::Flex)),
-            flash.usd(call, None),
+            hydrogen.usd(call, Some(ServiceTier::Flex)),
+            hydrogen.usd(call, None),
             "no Flex rate prices at the standard rate"
         );
     }

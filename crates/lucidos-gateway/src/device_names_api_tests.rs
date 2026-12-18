@@ -1,8 +1,8 @@
 use super::*;
-use crate::auth;
 use axum::body::Body;
 use axum::http::{header, StatusCode};
 use axum::response::Response;
+use lucidos_gateway_base::auth;
 use tower::ServiceExt as _;
 
 async fn call(

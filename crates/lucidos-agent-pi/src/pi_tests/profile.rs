@@ -1,4 +1,6 @@
 use super::*;
+use crate::llm::model_registry_db::migrated_test_registry;
+use crate::models::pi_model_options;
 
 const API_V1_ORIGIN: &str = "http://127.0.0.1:4100/api/v1";
 
@@ -12,7 +14,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self::with_registry(model_registry::empty(), ProviderKind::ALL.to_vec())
+        Self::with_registry(migrated_test_registry(), ProviderKind::ALL.to_vec())
     }
 
     fn with_registry(registry: ModelRegistry, configured: Vec<ProviderKind>) -> Self {
@@ -42,6 +44,7 @@ impl Fixture {
             system_prompt,
             model_registry: &self.registry,
             configured_providers: &self.configured,
+            pinned_model: None,
         })
         .unwrap()
     }
@@ -101,9 +104,17 @@ fn the_model_file_names_only_the_engine_routes_and_the_session_key() {
     .unwrap();
     let providers = models["providers"].as_object().unwrap();
     assert_eq!(providers.len(), 4);
-    assert_eq!(
-        providers["google-vertex"],
-        json!({ "baseUrl": format!("{API_V1_ORIGIN}{VERTEX_ROUTE}"), "apiKey": "key-one" })
+    let vertex = &providers["google-vertex"];
+    assert_eq!(vertex["baseUrl"], format!("{API_V1_ORIGIN}{VERTEX_ROUTE}"));
+    assert_eq!(vertex["api"], "google-vertex");
+    assert_eq!(vertex["apiKey"], "key-one");
+    let vertex_models = vertex["models"].as_array().unwrap();
+    assert!(!vertex_models.is_empty());
+    assert!(
+        vertex_models
+            .iter()
+            .all(|m| m["id"].as_str().is_some_and(|id| id.starts_with("gemini-"))),
+        "google-vertex must list only Vertex Gemini models, got: {vertex_models:?}"
     );
     for (id, api, route) in [
         ("lucidos-anthropic", "anthropic-messages", ANTHROPIC_ROUTE),
@@ -123,7 +134,7 @@ fn the_model_file_names_only_the_engine_routes_and_the_session_key() {
         assert_eq!(entry["api"], api);
         assert_eq!(entry["apiKey"], "key-one");
         let list = entry["models"].as_array().unwrap();
-        assert_eq!(list.len(), pi_model_options().len());
+        assert_eq!(list.len(), pi_model_options(&f.registry).len());
     }
     assert!(profile
         .agent_dir
@@ -212,8 +223,101 @@ fn adaptive_claude_models_declare_adaptive_thinking_compat_and_thinking_levels()
 
     for list in [completions_models, responses_models] {
         assert_eq!(find(list, "gemini-4-neon")["maxTokens"], 65_536);
-        assert_eq!(find(list, "gemini-4-argon")["maxTokens"], 32_768);
+        assert_eq!(find(list, "gemini-4-hydrogen")["maxTokens"], 65_536);
+        assert!(list.iter().all(|model| model["id"] != "gemini-4-argon"));
         assert_eq!(find(list, "gemini-4-carbon")["maxTokens"], 32_768);
+    }
+}
+
+#[test]
+fn vertex_profile_filters_out_vertex_claude_and_sets_gemini_thinking_levels() {
+    let f = Fixture::new();
+    let profile = f.write("key-one", None);
+    let models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+    let vertex_models = models["providers"]["google-vertex"]["models"]
+        .as_array()
+        .unwrap();
+    let ids: Vec<&str> = vertex_models
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"gemini-4-hydrogen"), "{ids:?}");
+    assert!(ids.contains(&"gemini-4-neon"), "{ids:?}");
+    assert!(ids.contains(&"gemini-4-carbon"), "{ids:?}");
+    assert!(
+        !ids.iter().any(|id| id.starts_with("claude-")),
+        "Vertex Claude models must not appear under google-vertex: {ids:?}"
+    );
+
+    let find = |id: &str| {
+        vertex_models
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("missing vertex model {id}"))
+    };
+    for id in ["gemini-4-neon", "gemini-4-hydrogen"] {
+        let m = find(id);
+        assert_eq!(m["maxTokens"], 65_536, "{id}");
+        assert!(m["thinkingLevelMap"]["off"].is_null(), "{id}");
+        assert!(m["thinkingLevelMap"]["minimal"].is_null(), "{id}");
+        assert_eq!(m["thinkingLevelMap"]["xhigh"], "xhigh", "{id}");
+    }
+    let carbon = find("gemini-4-carbon");
+    assert_eq!(carbon["maxTokens"], 32_768);
+    assert!(carbon["thinkingLevelMap"]["off"].is_null());
+    assert!(carbon["thinkingLevelMap"]["minimal"].is_null());
+    assert!(carbon["thinkingLevelMap"].get("xhigh").is_none());
+}
+
+#[test]
+fn openai_completions_xhigh_follows_resolved_provider_route() {
+    let registry = migrated_test_registry();
+
+    // Copilot configured: gemini-4-hydrogen and gemini-4-neon resolve to GitHubCopilot and get xhigh.
+    let copilot_fixture =
+        Fixture::with_registry(registry.clone(), vec![ProviderKind::GitHubCopilot]);
+    let copilot_profile = copilot_fixture.write("key-copilot", None);
+    let copilot_models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(copilot_profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+    let copilot_completions = copilot_models["providers"]["lucidos-openai-completions"]["models"]
+        .as_array()
+        .unwrap();
+    for id in ["gemini-4-hydrogen", "gemini-4-neon"] {
+        let entry = copilot_completions
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(
+            entry["thinkingLevelMap"]["xhigh"], "xhigh",
+            "Copilot route for {id} must enable xhigh"
+        );
+    }
+
+    // OpenRouter only: gemini-4-hydrogen resolves to OpenRouter (low..high) and must NOT enable xhigh.
+    let openrouter_fixture = Fixture::with_registry(registry, vec![ProviderKind::OpenRouter]);
+    let openrouter_profile = openrouter_fixture.write("key-openrouter", None);
+    let openrouter_models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(openrouter_profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+    let openrouter_completions = openrouter_models["providers"]["lucidos-openai-completions"]
+        ["models"]
+        .as_array()
+        .unwrap();
+    for id in ["gemini-4-hydrogen", "gemini-4-neon"] {
+        let entry = openrouter_completions
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(
+            entry.get("thinkingLevelMap").is_none(),
+            "OpenRouter route for {id} must not enable xhigh: {entry}"
+        );
     }
 }
 
@@ -617,6 +721,7 @@ fn review_state_dir_override_keeps_sessions_and_scratch_in_private_dir() {
         system_prompt: None,
         model_registry: &f.registry,
         configured_providers: &f.configured,
+        pinned_model: None,
     })
     .unwrap();
     let canonical = private.path().canonicalize().unwrap();
@@ -636,6 +741,8 @@ fn custom_models_inherit_context_window_from_model_registry() {
     map.insert(
         "gemini-4-neon".to_string(),
         ModelRouting {
+            is_builtin: true,
+            enabled: true,
             routes: vec![
                 RouteEntry {
                     provider: ProviderKind::GitHubCopilot,
@@ -648,10 +755,7 @@ fn custom_models_inherit_context_window_from_model_registry() {
                     context_window: Some(500_000),
                 },
             ],
-            preferred: None,
-            vision: false,
-            default_effort: None,
-            successor: None,
+            ..ModelRouting::default()
         },
     );
     let registry = Arc::new(RwLock::new(map));
@@ -707,7 +811,7 @@ async fn profile_models_json_carries_every_pi_models_real_context_window() {
     )
     .unwrap();
 
-    for opt in pi_model_options().iter() {
+    for opt in pi_model_options(&registry).iter() {
         let route = model_registry::resolve_route(&registry, &opt.value, None, |_| true)
             .unwrap_or_else(|e| {
                 panic!(
@@ -759,4 +863,82 @@ async fn profile_models_json_carries_every_pi_models_real_context_window() {
 
     pool.close().await;
     lucidos_core::test_support::teardown_test_db(&db_name).await;
+}
+
+#[test]
+fn custom_models_thinking_level_map_reflects_configured_route_xhigh_support() {
+    let registry = migrated_test_registry();
+
+    // OpenRouter-only: no custom loopback route supports xhigh.
+    let or_fixture = Fixture::with_registry(registry.clone(), vec![ProviderKind::OpenRouter]);
+    let or_profile = or_fixture.write("key-or", None);
+    let or_models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(or_profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+    for provider in [
+        "lucidos-anthropic",
+        "lucidos-openai-responses",
+        "lucidos-openai-completions",
+    ] {
+        let list = or_models["providers"][provider]["models"]
+            .as_array()
+            .unwrap();
+        for id in ["claude-opus-5-5", "gpt-6.2-sol", "gemini-4-neon"] {
+            let entry = list.iter().find(|m| m["id"] == id).unwrap();
+            assert!(
+                entry
+                    .get("thinkingLevelMap")
+                    .and_then(|m| m.get("xhigh"))
+                    .is_none(),
+                "{provider}/{id} on OpenRouter-only must not declare xhigh in thinkingLevelMap"
+            );
+        }
+    }
+    // Without a configured Vertex route, google-vertex never opts a model into xhigh.
+    for entry in or_models["providers"]["google-vertex"]["models"]
+        .as_array()
+        .unwrap()
+    {
+        assert!(
+            entry
+                .get("thinkingLevelMap")
+                .and_then(|m| m.get("xhigh"))
+                .is_none(),
+            "google-vertex on OpenRouter-only must not declare xhigh: {entry}"
+        );
+    }
+
+    // GitHubCopilot: gemini-4-neon on lucidos-openai-completions supports xhigh,
+    // claude-opus-5-5 on lucidos-anthropic supports xhigh, gpt-6.2-sol on
+    // lucidos-openai-responses supports xhigh.
+    let gh_fixture = Fixture::with_registry(registry, vec![ProviderKind::GitHubCopilot]);
+    let gh_profile = gh_fixture.write("key-gh", None);
+    let gh_models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(gh_profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+    let find_xhigh = |provider: &str, id: &str| {
+        gh_models["providers"][provider]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap()
+            .get("thinkingLevelMap")
+            .and_then(|m| m.get("xhigh"))
+            .and_then(|v| v.as_str())
+    };
+    assert_eq!(
+        find_xhigh("lucidos-openai-completions", "gemini-4-neon"),
+        Some("xhigh")
+    );
+    assert_eq!(
+        find_xhigh("lucidos-anthropic", "claude-opus-5-5"),
+        Some("xhigh")
+    );
+    assert_eq!(
+        find_xhigh("lucidos-openai-responses", "gpt-6.2-sol"),
+        Some("xhigh")
+    );
 }

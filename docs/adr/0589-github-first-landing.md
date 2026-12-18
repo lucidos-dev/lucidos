@@ -47,6 +47,10 @@ change has landed only once `origin/main` holds its landing merge. This is
   the tip is new. Under the main locks it fast-forwards local `main`, then
   joins or starts a background build. "Switch to new version" still waits for
   a tap, so a pulled version never restarts the engine by itself.
+- **A handed-off change shortens the poll to 30 seconds.** The landing nudge
+  reaches only gateways the lander's gateway added, so a source host may get
+  none. Its landed change then read as waiting for a full interval. A
+  switch to Here keeps the short poll while a recorded hand-off is open.
 - **A follow never discards and never merges.** A checkout on `main` moves by
   `merge --ff-only`, so git keeps an uncommitted edit or refuses when the new
   commits touch it. A checkout on another branch keeps its HEAD and tree, and

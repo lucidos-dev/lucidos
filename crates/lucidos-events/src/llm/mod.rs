@@ -20,6 +20,7 @@ pub mod served_model;
 pub mod spend_cap;
 pub mod tool_capabilities;
 pub mod tool_names;
+mod usage_reader;
 pub mod usage_wire;
 pub mod validate;
 

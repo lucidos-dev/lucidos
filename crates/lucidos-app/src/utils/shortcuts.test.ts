@@ -234,6 +234,13 @@ describe('mnemonics', () => {
   it('name no modifier glyph, since the page shows them on every platform', () => {
     for (const def of SHORTCUT_DEFS) expect(def.mnemonic ?? '', def.id).not.toMatch(/[⌘⌃⌥⇧]|Ctrl|Cmd/);
   });
+
+  it('avoid text-editing chords and shifted digits that collide with ISO punctuation shortcuts', () => {
+    const reserved = new Set(['mod+shift+v', 'mod+shift+z', 'mod+shift+0', 'mod+shift+7']);
+    for (const def of SHORTCUT_DEFS) {
+      expect(reserved.has(serializeBinding(def.defaultBinding)), def.id).toBe(false);
+    }
+  });
 });
 
 describe('isBindableChord', () => {

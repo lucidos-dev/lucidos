@@ -143,6 +143,17 @@ export default function (pi: any) {
               label: Type.String(),
               description: Type.Optional(Type.String({ description: "Markdown under the label" })),
               preview: Type.Optional(Type.String()),
+              emits: Type.Optional(
+                Type.Object(
+                  {
+                    event_type: Type.String(),
+                    payload: Type.Record(Type.String(), Type.Unknown()),
+                    ref_event_id: Type.Optional(Type.String({ format: "uuid" })),
+                    digest: Type.Optional(Type.String()),
+                  },
+                  { description: "Record this domain event if a verified device picks the option." },
+                ),
+              ),
               quiet: Type.Optional(
                 Type.Boolean({
                   description:
@@ -187,30 +198,7 @@ export default function (pi: any) {
         "Submit the final structured review verdict JSON. " +
         "Call this once when your read-only review is complete.",
       promptSnippet: "Submit the final structured review verdict",
-      parameters: Type.Object(
-        {
-          status: Type.Union([Type.Literal("reviewed"), Type.Literal("unable")]),
-          summary: Type.String(),
-          changed_files: Type.Array(Type.String()),
-          findings: Type.Array(
-            Type.Object(
-              {
-                file: Type.String(),
-                line: Type.Integer(),
-                summary: Type.String(),
-                failure_scenario: Type.String(),
-                category: Type.Union([
-                  Type.Literal("correctness"),
-                  Type.Literal("compliance"),
-                  Type.Literal("cleanup"),
-                ]),
-              },
-              { additionalProperties: false },
-            ),
-          ),
-        },
-        { additionalProperties: false },
-      ),
+      parameters: Type.Unsafe({ $id: "LUCIDOS_REVIEW_VERDICT_SCHEMA" }),
       async execute(_toolCallId: string, params: unknown) {
         return {
           content: [{ type: "text", text: "Review verdict recorded." }],

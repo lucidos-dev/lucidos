@@ -4,17 +4,17 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import './terminal.css';
 import {
-  getTerminalStatus, isTerminalDisabled, killTerminal, mintTerminalTicket, openTerminal,
+  getTerminalStatus, isTerminalDisabled, mintTerminalTicket, openTerminal,
   type TerminalSize,
 } from '../../api/client/terminal';
 import { errorDetail } from '../../utils/errorDetail';
-import { showConfirm, showToast, threadMap } from '../../store/store';
+import { isTextInput } from '../../utils/dom';
+import { focusedPane, showConfirm, threadMap } from '../../store/store';
 import { appearanceVersion, currentTerminalEnabled } from '../../store/actions/preferences';
 import { openSettingsSubview } from '../../store/actions/menu';
 import { takeTerminalOpenIntent, threadCanHaveTerminal } from '../../store/actions/terminal';
 import { viewportIsMobile } from '../../utils/viewport';
 import { onPageWake } from '../../utils/pageVisit';
-import { copyToClipboard } from '../../utils/clipboard';
 import { terminalSocketUrl } from '../../utils/socketUrl';
 import { blockedRelayGateway, RelayBlockedError } from '../../utils/socketProbe';
 import { RelayBlockedExplainer } from './RelayBlockedExplainer';
@@ -25,23 +25,13 @@ import { installHyperlinks, labelShowsTarget } from '../../terminal/hyperlinks';
 import { openUrlOutsideApp } from '../../store/actions/artifacts';
 import { CTRL_KEY_ID, PASTE_KEY_ID, withControl, type KeyRowKey } from '../../terminal/keyRow';
 import { exitCauseText, terminalStatusText, type TerminalPhase } from '../../terminal/phase';
-import { CopyIcon } from '../shared/icons';
+import { hostCanFit, waitForPaneSettle } from '../../terminal/layout';
 
 const RESIZE_DEBOUNCE_MS = 100;
 
 interface Live {
   terminalId: string;
   connection: TerminalConnection;
-}
-
-function visibleText(term: Terminal): string {
-  if (term.hasSelection()) return term.getSelection();
-  const buffer = term.buffer.active;
-  const lines: string[] = [];
-  for (let row = 0; row < term.rows; row++) {
-    lines.push(buffer.getLine(buffer.viewportY + row)?.translateToString(true) ?? '');
-  }
-  return lines.join('\n').replace(/\s+$/, '');
 }
 
 function appearanceOptions(host: HTMLElement): Pick<ITerminalOptions, 'fontFamily' | 'fontSize' | 'theme'> {
@@ -80,11 +70,11 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const liveRef = useRef<Live | null>(null);
+  const checkAbortRef = useRef<AbortController | null>(null);
   const attachedRef = useRef(false);
   const focusOnAttach = useRef(false);
   const ctrlRef = useRef(false);
   const [phase, setPhase] = useState<TerminalPhase>({ kind: 'checking' });
-  const [attachments, setAttachments] = useState(0);
   const [ctrlArmed, setCtrlArmed] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
 
@@ -97,9 +87,20 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     setCtrlArmed(armed);
   }
 
+  function fitToHost(): boolean {
+    const host = hostRef.current;
+    const term = termRef.current;
+    const fit = fitRef.current;
+    if (!host || !term || !fit || !hostCanFit(host)) return false;
+    const prevCols = term.cols;
+    fit.fit();
+    if (term.cols !== prevCols) term.clearSelection();
+    return true;
+  }
+
   function ownSize(): TerminalSize {
     const term = termRef.current;
-    fitRef.current?.fit();
+    fitToHost();
     return { cols: term?.cols ?? 80, rows: term?.rows ?? 24 };
   }
 
@@ -112,6 +113,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     detach();
     const term = termRef.current;
     if (!term) return;
+    term.clearSelection();
     const connection = new TerminalConnection(
       {
         mintTicket: async () => (await mintTerminalTicket(threadId, terminalId)).ticket,
@@ -124,10 +126,19 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
       },
       {
         write: (data) => term.write(data),
-        reset: () => term.reset(),
-        size: ({ cols, rows }) => { if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows); },
-        attachments: setAttachments,
-        state: (state: ConnectionState) => setPhase(state.kind === 'disabled' ? { kind: 'off' } : { kind: 'live', state }),
+        reset: () => { term.clearSelection(); term.reset(); },
+        size: ({ cols, rows }) => {
+          if (cols === term.cols && rows === term.rows) return;
+          const colsChanged = cols !== term.cols;
+          term.resize(cols, rows);
+          if (colsChanged) term.clearSelection();
+        },
+        attachments: () => {},
+        state: (state: ConnectionState) => {
+          if (state.kind === 'attached') term.clearSelection();
+          if (state.kind === 'ended' || state.kind === 'gone') term.reset();
+          setPhase(state.kind === 'disabled' ? { kind: 'off' } : { kind: 'live', state });
+        },
       },
       ownSize(),
       ticket,
@@ -150,32 +161,37 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     }
   }
 
-  async function check(): Promise<void> {
+  function runCheck(): void {
+    checkAbortRef.current?.abort();
+    const abort = new AbortController();
+    checkAbortRef.current = abort;
+    void check(abort.signal);
+  }
+
+  async function check(signal?: AbortSignal): Promise<void> {
+    const host = hostRef.current;
     try {
-      const status = await getTerminalStatus(threadId);
+      const [status] = await Promise.all([
+        getTerminalStatus(threadId),
+        host && signal ? waitForPaneSettle(host, signal) : Promise.resolve(),
+      ]);
+      if (signal?.aborted) return;
+      const openedByUser = takeTerminalOpenIntent(threadId);
       if (!status.enabled) {
         setPhase({ kind: 'off' });
       } else if (status.terminal) {
         const gateway = await blockedRelayGateway();
+        if (signal?.aborted) return;
         if (gateway) setPhase({ kind: 'relay-blocked', gateway });
-        else attach(status.terminal.terminal_id, null);
-      } else if (takeTerminalOpenIntent(threadId)) {
+        else attach(status.terminal.terminal_id, null, openedByUser || (!mobile && focusedPane.value === 'content'));
+      } else if (openedByUser) {
         await startShell();
       } else {
         setPhase({ kind: 'none' });
       }
     } catch (err) {
+      if (signal?.aborted) return;
       setPhase({ kind: 'failed', message: errorDetail(err) });
-    }
-  }
-
-  async function kill(): Promise<void> {
-    const live = liveRef.current;
-    if (!live) return;
-    try {
-      await killTerminal(threadId, live.terminalId);
-    } catch (err) {
-      showToast(`Could not end the shell: ${errorDetail(err)}`, 'error');
     }
   }
 
@@ -234,6 +250,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     const textarea = term.textarea;
     if (textarea) {
       textarea.disabled = true;
+      textarea.setAttribute('data-escape-self', '');
       textarea.setAttribute('autocapitalize', 'off');
       textarea.setAttribute('autocorrect', 'off');
       textarea.setAttribute('autocomplete', 'off');
@@ -241,7 +258,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     }
     termRef.current = term;
     fitRef.current = fit;
-    fit.fit();
+    fitToHost();
 
     const send = (data: string) => {
       const typed = ctrlRef.current ? withControl(data) : data;
@@ -253,18 +270,26 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
       liveRef.current?.connection.input(Uint8Array.from(data, (c) => c.charCodeAt(0)));
     });
     const onFocus = () => {
-      fit.fit();
-      const connection = liveRef.current?.connection;
-      connection?.resize({ cols: term.cols, rows: term.rows });
-      connection?.focus();
+      if (fitToHost()) {
+        liveRef.current?.connection.resize({ cols: term.cols, rows: term.rows });
+      }
+      liveRef.current?.connection.focus();
     };
     textarea?.addEventListener('focus', onFocus);
 
+    let fitFrame = 0;
     let resizeTimer: ReturnType<typeof setTimeout> | undefined;
     const observer = new ResizeObserver(() => {
+      if (!hostCanFit(host)) return;
+      if (!fitFrame) {
+        fitFrame = requestAnimationFrame(() => {
+          fitFrame = 0;
+          fitToHost();
+        });
+      }
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
-        fit.fit();
+        if (!fitToHost()) return;
         liveRef.current?.connection.resize({ cols: term.cols, rows: term.rows });
       }, RESIZE_DEBOUNCE_MS);
     });
@@ -275,9 +300,12 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     const stopResume = onPageWake(resume);
     window.addEventListener('focus', resume);
 
-    void check();
+    runCheck();
 
     return () => {
+      checkAbortRef.current?.abort();
+      checkAbortRef.current = null;
+      if (fitFrame) cancelAnimationFrame(fitFrame);
       clearTimeout(resizeTimer);
       observer.disconnect();
       stopResume();
@@ -302,8 +330,9 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     if (fontFamily === term.options.fontFamily && fontSize === term.options.fontSize) return;
     term.options.fontFamily = fontFamily;
     term.options.fontSize = fontSize;
-    fitRef.current?.fit();
-    liveRef.current?.connection.resize({ cols: term.cols, rows: term.rows });
+    if (fitToHost()) {
+      liveRef.current?.connection.resize({ cols: term.cols, rows: term.rows });
+    }
   }, [appearanceVersion.value]);
 
   const shown: TerminalPhase = switchOn ? phase : { kind: 'off' };
@@ -323,48 +352,53 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     textarea.disabled = !live;
     if (live && focusOnAttach.current) {
       focusOnAttach.current = false;
-      term.focus();
+      const canFocus = mobile ? !isTextInput(document.activeElement) : focusedPane.value === 'content';
+      if (canFocus) term.focus();
     }
   }, [live]);
 
-  const where = meta?.channel === 'claude_code' ? 'Worktree' : 'Workspace data';
-  const status = terminalStatusText(shown, { where, attachments, mobile });
+  const status = terminalStatusText(shown);
   const ended = shown.kind === 'live' && (shown.state.kind === 'ended' || shown.state.kind === 'gone');
   const offerNewShell = canRespawn && (shown.kind === 'none' || shown.kind === 'failed' || ended);
 
   return (
     <div class="content-view-full-bleed active terminal-view" data-phase={shown.kind === 'live' ? shown.state.kind : shown.kind}>
-      <div class="terminal-status-line">
-        <span class="terminal-status-text" data-role="terminal-status">
-          {live && <span class="terminal-live-dot" aria-hidden="true" />}
-          {status}
-          {shown.kind === 'live' && shown.state.kind === 'ended' && (
-            <span class="terminal-exit-cause"> {exitCauseText(shown.state.cause, shown.state.status)}</span>
+      {status && (
+        <div key="status" class="terminal-status-line">
+          <span class="terminal-status-text" data-role="terminal-status">
+            {status}
+            {shown.kind === 'live' && shown.state.kind === 'ended' && (
+              <span class="terminal-exit-cause"> {exitCauseText(shown.state.cause, shown.state.status)}</span>
+            )}
+          </span>
+          {shown.kind === 'relay-blocked' && <RelayBlockedExplainer gateway={shown.gateway} />}
+          {shown.kind === 'off' && (
+            <button type="button" class="accent-link" onClick={() => openSettingsSubview('developer')}>
+              Open Settings
+            </button>
           )}
-        </span>
-        {shown.kind === 'relay-blocked' && <RelayBlockedExplainer gateway={shown.gateway} />}
-        {shown.kind === 'off' && (
-          <button type="button" class="accent-link" onClick={() => openSettingsSubview('developer')}>
-            Open Settings
-          </button>
-        )}
-        {(live || ended) && (
-          <button type="button" class="icon-btn" aria-label="Copy" data-tooltip="Copy the selection or the screen"
-            onClick={() => { const term = termRef.current; if (term) copyToClipboard(visibleText(term)); }}>
-            <CopyIcon />
-          </button>
-        )}
-        {live && <button type="button" class="action-btn action-btn-danger" onClick={() => void kill()}>Kill</button>}
-        {shown.kind === 'relay-blocked' && (
-          <button type="button" class="action-btn" onClick={() => { setPhase({ kind: 'checking' }); void check(); }}>
-            Try again
-          </button>
-        )}
-        {offerNewShell && (
-          <button type="button" class="action-btn" onClick={() => void startShell()}>New shell</button>
-        )}
+          {shown.kind === 'relay-blocked' && (
+            <button type="button" class="action-btn" onClick={() => { setPhase({ kind: 'checking' }); runCheck(); }}>
+              Try again
+            </button>
+          )}
+          {offerNewShell && (
+            <button type="button" class="action-btn" onClick={() => void startShell()}>New shell</button>
+          )}
+        </div>
+      )}
+      <div
+        key="screen"
+        class="terminal-screen"
+        onPointerDown={(e) => {
+          if (e.target === e.currentTarget && live) {
+            e.preventDefault();
+            termRef.current?.focus();
+          }
+        }}
+      >
+        <div class="terminal-host" ref={hostRef} />
       </div>
-      <div class="terminal-screen" ref={hostRef} />
       {mobile && live && (
         pasteOpen
           ? <TerminalPasteBar canSend={attached} onPaste={pasteIntoTerminal} onCancel={closePasteBar} />

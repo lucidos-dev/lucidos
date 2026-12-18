@@ -1,6 +1,6 @@
 # 0738: Keep engine crates small and wide
 
-- **Status**: Accepted, amended 2026-11-20, 2026-12-07
+- **Status**: Accepted, amended 2026-11-20, 2026-12-07, 2026-12-08, 2026-12-13
 - **Date**: 2026-11-19
 
 **Amendment (2026-11-20).** The ceiling was shrink-only at first. That froze
@@ -14,6 +14,29 @@ edge. Such a new tier 0 to 2 `engine` crate is exempt from the 150,000 line
 radius cap under one strict rule. Every existing `main` dependent must be
 `lucidos-core` or already in `lucidos-core`'s `main` dependents. The 150,000
 line cap stays unchanged for tier 3 and above.
+
+**Amendment (2026-12-08).** Crates in `KERNEL_CRATES` (currently
+`lucidos-engine`) keep a shrink-only budget row in
+[the ceiling file](../../crates/crate-size-ceilings.tsv) even below 50,000
+lines. `--reset` writes peak target lines plus 1% headroom, capped at
+50,000, instead of deleting the row. It refuses to raise an existing kernel
+budget row. Removing or raising the row fails `check-crate-size.sh`, stopping
+gradual kernel regrowth.
+
+**Amendment (2026-12-13).** The size gate now splits each crate into a soft
+target and a hard ceiling. Normal crates keep a 50,000-line soft target and
+a 55,000-line hard ceiling (10% burst headroom). Kernel crates keep their
+shrink-only row as their soft target, with 5% burst headroom (capped at
+55,000) as their hard ceiling. Legacy oversized crates keep their ceiling
+row as their hard ceiling, and `--reset` drops a non-kernel row once peak
+lines fit within 55,000.
+
+Hard-ceiling checks are diff-aware against `main`: if `main` already exceeds
+its hard ceiling, only branches adding lines to that target fail.
+`./scripts/check-crate-size.sh --json` reports soft and hard status without
+failing. The daily `improvement-loop` skill reads that report and opens
+deduplicated extraction-plan threads (`Improvement proposal: Split <crate>`)
+for over-target crates.
 
 ## Context
 

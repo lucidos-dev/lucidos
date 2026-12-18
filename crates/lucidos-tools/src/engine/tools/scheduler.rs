@@ -249,21 +249,21 @@ pub(crate) impl LucidosEngine {
                 )? {
                     event_payload["provider"] = serde_json::json!(provider);
                 }
-                crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
+                let continue_key = ContinueKeySpec::parse(args.get("continue_key"))?;
+                ContinueKeySpec::check_run(continue_key.as_ref(), &run)?;
+                crate::runtime::intelligence_ladder::check_trigger_agent_pick(
                     &self.pool,
                     &self.model_routes(),
-                    self.agent_registry(),
-                    crate::runtime::intelligence_ladder::LadderSurface::Chat,
                     event_payload["model"].as_str(),
                     event_payload["reasoning_effort"].as_str(),
+                    event_payload["provider"].as_str(),
+                    continue_key.is_some(),
                 )
                 .await?;
                 let mcp_servers = mcp_servers_arg(args.get("mcp_servers"))?.unwrap_or_default();
                 if !mcp_servers.is_empty() {
                     event_payload["mcp_servers"] = serde_json::json!(mcp_servers);
                 }
-                let continue_key = ContinueKeySpec::parse(args.get("continue_key"))?;
-                ContinueKeySpec::check_run(continue_key.as_ref(), &run)?;
                 if let Some(spec) = continue_key {
                     event_payload["continue_key"] = serde_json::json!(spec);
                 }
@@ -413,21 +413,6 @@ pub(crate) impl LucidosEngine {
                     provider: new_provider,
                 } = route_pin_update(&self.model_registry, &existing, args)?;
 
-                if new_model.is_some() || new_reasoning_effort.is_some() {
-                    let model = new_model.clone().unwrap_or_else(|| existing.model.clone());
-                    let effort = new_reasoning_effort
-                        .clone()
-                        .unwrap_or_else(|| existing.reasoning_effort.clone());
-                    crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
-                        &self.pool,
-                        &self.model_routes(),
-                        self.agent_registry(),
-                        crate::runtime::intelligence_ladder::LadderSurface::Chat,
-                        model.as_deref(),
-                        effort.as_deref(),
-                    )
-                    .await?;
-                }
                 let new_mcp_servers = mcp_servers_arg(args.get("mcp_servers"))?;
                 let new_continue_key = continue_key_update_arg(args)?;
                 let new_actor = args
@@ -528,6 +513,20 @@ pub(crate) impl LucidosEngine {
                 }
                 let mut next = existing.clone();
                 next.apply_update(&update_payload);
+                if crate::runtime::intelligence_ladder::trigger_update_needs_ladder_check(
+                    &update_payload,
+                    next.continue_key.is_some(),
+                ) {
+                    crate::runtime::intelligence_ladder::check_trigger_agent_pick(
+                        &self.pool,
+                        &self.model_routes(),
+                        next.model.as_deref(),
+                        next.reasoning_effort.as_deref(),
+                        next.provider.as_deref(),
+                        next.continue_key.is_some(),
+                    )
+                    .await?;
+                }
                 ContinueKeySpec::check_run(next.continue_key.as_ref(), &next.run)?;
                 ActorField::check_run(next.actor.as_ref(), &next.run)?;
                 let grant_notice = existing.unowned_edit_clears_grants(&next).then(|| {

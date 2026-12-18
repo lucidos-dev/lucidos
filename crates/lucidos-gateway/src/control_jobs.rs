@@ -7,10 +7,10 @@
 //! then answers `202` while the job carries on. A repeat request with the same
 //! key attaches to that job instead of starting a second one.
 
-use crate::error::ApiError;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use lucidos_gateway_base::error::ApiError;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;

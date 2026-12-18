@@ -14,6 +14,14 @@ async fn diagnostic_send_requires_a_gateway_managed_engine_without_rollout_hold(
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
 
+    // Other tests install a process-wide gateway stamp authority.
+    if !crate::test_support::in_engine_child(
+        "api::diagnostic_send::tests::diagnostic_send_requires_a_gateway_managed_engine_without_rollout_hold",
+    )
+    .await
+    {
+        return;
+    }
     let (pool, db) = setup_test_db().await;
     let (engine, workspace) = boot_mock_engine(&db).await;
     let caller = agent_thread(&engine.event_bus).await;
@@ -25,7 +33,19 @@ async fn diagnostic_send_requires_a_gateway_managed_engine_without_rollout_hold(
         ))
         .unwrap();
     request.headers_mut().extend(agent_headers(Some(caller)));
-    let response = router().with_state(state).oneshot(request).await.unwrap();
+    let test_router = Router::new()
+        .route(
+            "/diagnostic-bundles/send",
+            post(
+                |State(state): State<AppState>,
+                 headers: HeaderMap,
+                 Json(req): Json<AgentRequest>| async move {
+                    send_with(state, headers, req, None, None).await
+                },
+            ),
+        )
+        .with_state(state);
+    let response = test_router.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = axum::body::to_bytes(response.into_body(), 1024)
         .await

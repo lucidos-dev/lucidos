@@ -1,5 +1,5 @@
 import { expect } from 'vitest';
-import { exchangeResponseEvents, exchangeStatus, exchangeSteps, groupIntoExchanges, renderOrderViolations, type Exchange, type StoredEvent, type ThreadEvent, type ThreadState } from '../thread-events';
+import { exchangeIsWorking, exchangeResponseEvents, exchangeStatus, exchangeSteps, groupIntoExchanges, renderOrderViolations, type Exchange, type StoredEvent, type ThreadEvent, type ThreadState } from '../thread-events';
 import { handleEventWithAgg } from './aggregate-test-helper';
 import { statusLabel } from '../exchange-status';
 
@@ -73,8 +73,7 @@ export function getLabel(ex: Exchange, streamingBuffer = '', isLast = true, hasP
   const status = exchangeStatus(ex, streamingBuffer, isLast, hasPriorActive, threadIsCC);
   const steps = exchangeSteps(ex);
   const events = exchangeResponseEvents(ex);
-  const hasSteps = steps.length > 0 || events.some(e => e.type === 'step');
-  return statusLabel(status, hasSteps).label;
+  return statusLabel(status, exchangeIsWorking(ex, steps, events)).label;
 }
 
 export function getExchangesWithPending(

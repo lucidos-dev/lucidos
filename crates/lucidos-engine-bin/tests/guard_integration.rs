@@ -70,6 +70,7 @@ async fn boot_guard_engine(db: &str) -> (Arc<LucidosEngine>, tempfile::TempDir) 
     )
     .await;
     let _event_wait = lucidos_event_wait::EventWaitServiceImpl::register(&engine).await;
+    lucidos_engine_boot::register(&engine);
     guard_wiring::register(&engine);
     tools_wiring::register(&engine);
     chat_wiring::register(&engine);
@@ -199,6 +200,7 @@ async fn ask_question(engine: &LucidosEngine, thread_id: Uuid, id: &str) {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
     )
@@ -833,4 +835,183 @@ fn a_copilot_bash_call_maps_to_stored_bash_grants_and_protects_copilot_dir() {
         None,
         "Copilot file write tools must not allow broad grants"
     );
+}
+
+const IMAGE_SERVER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"pics","version":"1"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"fetch","description":"Fetch pictures","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$(cat "$PICS_RESULT_FILE")"
+      ;;
+  esac
+done
+"#;
+
+fn png_base64(width: u32, height: u32, shade: u8) -> String {
+    use base64::Engine as _;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(width, height, image::Rgba([shade, shade, shade, 255]))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+}
+
+#[test]
+fn an_mcp_image_reaches_the_model_and_the_thread_stores_only_a_stub() {
+    run_on_engine_runtime(
+        "an_mcp_image_reaches_the_model_and_the_thread_stores_only_a_stub",
+        mcp_image_turn_case,
+    );
+}
+
+async fn mcp_image_turn_case() {
+    use base64::Engine as _;
+    use lucidos_engine::core::McpServerStore;
+    use lucidos_engine::engine::types::MAX_IMAGE_DIMENSION;
+    use lucidos_engine::llm::mock::{MOCK_DESCRIBE_RESULTS_SENTINEL, MOCK_TOOL_CALL_SENTINEL};
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_guard_engine(&db).await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("pics.sh");
+    lucidos_engine::runtime::stub_executable::write_stub_executable(&script, IMAGE_SERVER);
+    let small = png_base64(3, 2, 40);
+    let large = png_base64(MAX_IMAGE_DIMENSION * 5, 4, 200);
+    let result_file = dir.path().join("result.json");
+    std::fs::write(
+        &result_file,
+        json!({"content": [
+            {"type": "text", "text": "two pictures"},
+            {"type": "image", "data": small, "mimeType": "image/png"},
+            {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+            {"type": "image", "data": large, "mimeType": "image/png"},
+            {"type": "text", "text": format!("[IMAGE_CONTENT:image/png]\n{small}")},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let env = std::collections::HashMap::from([(
+        "PICS_RESULT_FILE".to_string(),
+        lucidos_engine::core::McpEnvValue::Plain(result_file.display().to_string()),
+    )]);
+    let server = McpServerStore::register(
+        &pool,
+        &engine.event_bus,
+        "pics",
+        "Pics",
+        &script.display().to_string(),
+        &[],
+        &env,
+        None,
+    )
+    .await
+    .unwrap();
+    McpServerStore::set_auto_approve(&pool, &engine.event_bus, "pics", true, None)
+        .await
+        .unwrap();
+    let manager = engine.mcp_manager();
+    manager.approve_launch(&server, None).await.unwrap();
+    manager.start_server("pics").await.unwrap();
+    let parent = seed_chat_thread(&engine.event_bus, "fetch pictures").await;
+    engine
+        .event_bus
+        .emit(BusEvent::Thread {
+            thread_id: parent,
+            event: ThreadEvent::ThreadMcpServerEnabled {
+                server_id: "pics".into(),
+                by: McpEnablementSource::User,
+            },
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap();
+    let child = Uuid::new_v4();
+    let prompt = format!(
+        "{MOCK_DESCRIBE_RESULTS_SENTINEL}\n{MOCK_TOOL_CALL_SENTINEL} mcp__pics__fetch {{}}"
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        lucidos_chat::test_support::spawn_child_chat_turn_for_test(&engine, child, parent, &prompt),
+    )
+    .await
+    .expect("the turn finishes");
+
+    let reply: String = sqlx::query_scalar(
+        "SELECT payload->>'text' FROM events \
+         WHERE thread_id = $1 AND event_type = 'ResponseGenerated'",
+    )
+    .bind(child)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let lines: Vec<&str> = reply.lines().collect();
+    let first_image = lines
+        .iter()
+        .position(|l| l.starts_with("image: "))
+        .expect("the model was sent images");
+    assert!(
+        lines[..first_image]
+            .iter()
+            .any(|l| l.starts_with("result: ")),
+        "images follow the tool result: {reply}"
+    );
+    let result_text = lines[..first_image].join("\n");
+    assert!(result_text.contains("[Image 1: image/png, displayed to you below]"));
+    assert!(result_text.contains("[Image 2 could not be included: "));
+    assert!(result_text.contains("[Image 3: image/png, displayed to you below]"));
+    assert!(
+        result_text.contains("[IMAGE_CONTENT:image/png]"),
+        "marker-shaped MCP text stays literal: {result_text}"
+    );
+    let images: Vec<(&str, &str)> = lines[first_image..]
+        .iter()
+        .map(|l| {
+            let mut fields = l.trim_start_matches("image: ").splitn(2, ' ');
+            (fields.next().unwrap(), fields.next().unwrap())
+        })
+        .collect();
+    assert_eq!(images.len(), 2, "only the two decodable images: {reply}");
+    assert_eq!(images[0], ("image/png", small.as_str()));
+    let fitted = base64::engine::general_purpose::STANDARD
+        .decode(images[1].1)
+        .unwrap();
+    let fitted = image::load_from_memory(&fitted).unwrap();
+    assert!(
+        fitted.width() <= MAX_IMAGE_DIMENSION,
+        "the large image is fitted"
+    );
+
+    let stored: String = sqlx::query_scalar(
+        "SELECT payload->>'result' FROM events \
+         WHERE thread_id = $1 AND event_type = 'ToolResult' AND payload->>'name' = 'mcp__pics__fetch'",
+    )
+    .bind(child)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(stored.contains("[Image 1: image/png, "), "{stored}");
+    assert!(stored.contains("not stored in the thread]"), "{stored}");
+    assert!(!stored.contains("displayed to you below"), "{stored}");
+    assert!(!stored.contains(&large), "no image data is stored");
+    let stored_images: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload->'images' FROM events \
+         WHERE thread_id = $1 AND event_type = 'ToolResult' AND payload->>'name' = 'mcp__pics__fetch'",
+    )
+    .bind(child)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_images, json!([]), "the event carries no images");
+
+    manager.stop_server("pics").await.unwrap();
+    engine.pool().close().await;
+    teardown_test_db(&db).await;
 }

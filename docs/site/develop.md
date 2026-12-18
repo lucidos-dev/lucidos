@@ -11,8 +11,9 @@ Only a checkout includes the platform source, so only a checkout can change it.
 To run Lucidos, use the [desktop app or the one-line installer](quickstart.md).
 
 Lucidos is a Rust engine, a TypeScript frontend, and PostgreSQL with pgvector as
-the event store. You pick Claude Code, Codex or Pi as the coding agent per thread. Pi runs Gemini 4 models through Vertex.
-Lucidos is MIT licensed.
+the event store. You can pick Claude Code, Codex, Pi or Copilot per thread.
+Pi routes the selected model through the engine to a configured provider that
+serves it. Lucidos is MIT licensed.
 
 ## What happens when you Apply
 
@@ -73,10 +74,9 @@ engine port and its own database in the shared PostgreSQL cluster.
 ## What a coding-agent thread can work on
 
 When you start a thread, the **Coding agent on…** group in the compose
-destination picker offers three kinds of target. The target you pick is the
-agent's default write scope. Its worktree is a throwaway checkout of that target
-only. Writing outside it needs your approval (see
-[Permission cards](#permission-cards)).
+destination picker offers three kinds of target. Each thread gets a separate
+worktree for that target. See [Permission cards](#permission-cards) for when
+Lucidos asks before letting an action run.
 
 | Target | What the worktree is | How the work lands |
 |---|---|---|
@@ -95,21 +95,10 @@ The engine refuses any other target, with a message naming what to use instead:
 
 ### Permission cards
 
-Inside its worktree, the agent writes without asking. Three things raise a
-permission card instead:
-
-- a shell command that the agent's own gate flags
-- a write outside the worktree, anywhere else on your machine
-- a write into the worktree's `.git` directory, whose contents do not appear in
-  the diff you review
-
-The thread waits until you answer. A card offers four answers:
-
-- **Allow once**
-- **Allow for this thread**: remembered for that thread's lifetime.
-- **Always allow**: remembered for every future thread, and editable under
-  **Settings → Permissions**.
-- **Deny**
+The [coding-agent guide](run-a-coding-agent.md#what-an-agent-can-touch) explains
+which writes and commands can run without a card. For other actions, Lucidos
+may ask for permission. The thread waits until you answer. The card offers
+**Deny** and **Allow once**, plus **Remember** options when available.
 
 ## Contributing
 

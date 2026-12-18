@@ -4,13 +4,13 @@ import { effect, signal, untracked } from '@preact/signals';
 import { ApiError } from '../../api/client';
 import { fetchEventLocation } from '../../api/threads';
 import { EVENT_RESOLVE_DEADLINE_MS } from '../../components/chat/deepLinkBudget';
-import { UNANCHORABLE_ASYNC_EVENTS, landingTarget, computeExchanges, deepLinkAnchorInThread } from '../thread-events';
+import { UNANCHORABLE_ASYNC_EVENTS, landingTarget, computeExchanges, deepLinkAnchorInThread, unreadReadRequestTurns } from '../thread-events';
 import type { LandingGroup, LandingTarget } from '../thread-events';
-import { showToast, threadMap, focusedThreadId, effectiveThreadStatus, changeAwaitsApply, drawerGrouping, selectedOngoingGroup, threadSearchQuery, mobileView } from '../store';
+import { showToast, threadMap, focusedThreadId, effectiveThreadStatus, changeAwaitsApply, readRequestedForMe, readerDevices, drawerGrouping, selectedOngoingGroup, threadSearchQuery, mobileView } from '../store';
 import type { DrawerGrouping, OngoingGroup } from '../store';
 import { drawnSplitRatio } from '../../components/layout/drawnLayout';
 import { viewportIsMobile } from '../../utils/viewport';
-import { threadPaneOnScreen } from './seen-target';
+import { holdReadSeenWhileLanding, threadPaneOnScreen } from './seen-target';
 import { errorDetail } from '../../utils/errorDetail';
 import { ensureThreadByIdInMap, ensureWholeThreadLoaded, loadThreadEvents, threadEventsStillArriving } from './thread-loading';
 import { currentCacheCards } from './preferences';
@@ -209,28 +209,48 @@ export function openListedThread(threadId: string, options?: Pick<FocusThreadOpt
 }
 
 async function landOnTarget(threadId: string, group: LandingGroup): Promise<void> {
-  const stillOpen = () => focusedThreadId.value === threadId;
-  if (threadEventsStillArriving(threadId)) {
-    await awaitThreadEvents(threadId);
-    if (!stillOpen() || threadEventsStillArriving(threadId)) return;
+  const release = holdReadSeenWhileLanding(threadId);
+  try {
+    const stillOpen = () => focusedThreadId.value === threadId;
+    if (threadEventsStillArriving(threadId)) {
+      await awaitThreadEvents(threadId);
+      if (!stillOpen() || threadEventsStillArriving(threadId)) return;
+    }
+    let target = landingTargetIn(threadId, group);
+    if (target?.kind === 'card-not-loaded' && threadMap.value.get(threadId)?.hasOlderEvents) {
+      await ensureWholeThreadLoaded(threadId);
+      if (!stillOpen()) return;
+      target = landingTargetIn(threadId, group);
+    }
+    const thread = threadMap.value.get(threadId);
+    if (target && thread && readerHasReached(computeExchanges(thread), target, readSavedScroll(threadScrollKey(threadId)))) return;
+    const eventId = target?.kind === 'card-not-loaded' ? target.newestTurnId : target?.eventId;
+    if (eventId) landOnEvent(threadId, eventId);
+  } finally {
+    release();
   }
-  let target = landingTargetIn(threadId, group);
-  if (target?.kind === 'card-not-loaded' && threadMap.value.get(threadId)?.hasOlderEvents) {
-    await ensureWholeThreadLoaded(threadId);
-    if (!stillOpen()) return;
-    target = landingTargetIn(threadId, group);
-  }
-  const thread = threadMap.value.get(threadId);
-  if (target && thread && readerHasReached(computeExchanges(thread), target, readSavedScroll(threadScrollKey(threadId)))) return;
-  const eventId = target?.kind === 'card-not-loaded' ? target.newestTurnId : target?.eventId;
-  if (eventId) landOnEvent(threadId, eventId);
 }
 
 function landingTargetIn(threadId: string, group: LandingGroup): LandingTarget | null {
   const thread = threadMap.value.get(threadId);
   if (!thread?.eventsLoaded) return null;
+  const exchanges = computeExchanges(thread);
   const changeReady = group === 'review' && changeAwaitsApply(thread.meta);
-  return landingTarget(computeExchanges(thread), effectiveThreadStatus(thread), group, changeReady);
+  if (group === 'review' && !changeReady && readRequestedForMe(thread.meta)) {
+    const reader = readerDevices.value;
+    const myDevices = reader.status === 'loaded' ? reader.data.devices : null;
+    const { firstTurnId, lastTurnId, clearedBeforeFirst } = unreadReadRequestTurns(
+      thread.events,
+      exchanges,
+      { readerDeviceIds: myDevices, integrated: Boolean(thread.meta.codingAgentIntegrated) },
+    );
+    return landingTarget(exchanges, effectiveThreadStatus(thread), group, false, {
+      firstTurnId,
+      lastTurnId,
+      mayBeOlder: !!thread.hasOlderEvents && (!clearedBeforeFirst || !firstTurnId),
+    });
+  }
+  return landingTarget(exchanges, effectiveThreadStatus(thread), group, changeReady);
 }
 
 async function awaitThreadEvents(threadId: string): Promise<void> {

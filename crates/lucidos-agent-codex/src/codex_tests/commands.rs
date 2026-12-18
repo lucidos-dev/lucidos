@@ -520,9 +520,15 @@ fn compose_first_turn_prompt_prepends_instructions() {
     assert_eq!(compose_first_turn_prompt(Some(""), "x"), "x");
 }
 
+fn codex_with_models() -> crate::CodexDriver {
+    crate::CodexDriver::new()
+        .with_model_registry(crate::llm::model_registry_db::migrated_test_registry())
+}
+
 #[test]
 fn codex_command_definitions_shape() {
-    let defs = codex_command_definitions();
+    use crate::runtime::CodingAgentDriver;
+    let defs = codex_with_models().command_definitions();
     let arr = defs.as_array().expect("array");
     let subtypes: Vec<&str> = arr.iter().map(|d| d["subtype"].as_str().unwrap()).collect();
     assert_eq!(subtypes, ["set_model", "set_reasoning_effort"]);
@@ -534,8 +540,8 @@ fn codex_command_definitions_shape() {
         options.iter().any(|o| o["value"] == "default"),
         "default sentinel must be offered"
     );
-    assert!(options.iter().any(|o| o["value"] == "gpt-5.5"));
-    for value in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
+    assert!(!options.iter().any(|o| o["value"] == "gpt-5.5"));
+    for value in ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"] {
         assert!(
             options.iter().any(|o| o["value"] == value),
             "{value} must be in the codex /model picker"
@@ -560,7 +566,8 @@ fn codex_command_definitions_shape() {
 
 #[test]
 fn each_codex_model_row_carries_the_efforts_it_accepts() {
-    let defs = codex_command_definitions();
+    use crate::runtime::CodingAgentDriver;
+    let defs = codex_with_models().command_definitions();
     let options = defs.as_array().expect("array")[0]["params"][0]["options"]
         .as_array()
         .expect("options")
@@ -576,22 +583,10 @@ fn each_codex_model_row_carries_the_efforts_it_accepts() {
             .map(|e| e.as_str().expect("tier").to_string())
             .collect()
     };
-    for sixer in [
-        "gpt-6.2-sol",
-        "gpt-6.2-astra",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-    ] {
+    for sixer in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"] {
         assert!(
             efforts_of(sixer).contains(&"max".to_string()),
             "{sixer} accepts max"
-        );
-    }
-    for earlier in ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"] {
-        assert!(
-            !efforts_of(earlier).contains(&"max".to_string()),
-            "{earlier} does not accept max"
         );
     }
     assert!(!efforts_of("default").contains(&"max".to_string()));
@@ -599,25 +594,107 @@ fn each_codex_model_row_carries_the_efforts_it_accepts() {
 }
 
 #[test]
-fn the_codex_menu_json_still_declares_the_matrix_on_the_effort_rows() {
-    assert!(
-        codex_model_options()
-            .iter()
-            .all(|m| m.supported_models.is_none()),
-        "a model row must not declare compatibility; the effort rows do"
-    );
-    assert!(
-        codex_reasoning_effort_options()
-            .iter()
-            .any(|e| e.supported_models.is_some()),
-        "at least one effort must still name its models, or the matrix is gone"
+fn max_requires_a_named_codex_model_with_the_tier() {
+    use crate::runtime::CodingAgentDriver;
+    let driver = codex_with_models();
+    for model in [None, Some(""), Some("default")] {
+        assert!(driver.validate_effort(model, Some("max")).is_err());
+    }
+    assert_eq!(
+        driver.validate_effort(Some("gpt-6.3-astra"), Some("max")),
+        Ok(Some("max".into()))
     );
 }
 
 #[test]
-fn menu_options_json_parses() {
-    assert!(!codex_model_options().is_empty());
-    assert!(!codex_reasoning_effort_options().is_empty());
+fn codex_persistent_effort_requires_gpt_6_3_astra() {
+    use crate::runtime::CodingAgentDriver;
+    let driver = codex_with_models();
+    let astra = "gpt-6.3-astra";
+    let effort = Some("persistent");
+    assert_eq!(
+        driver.validate_effort(Some(astra), effort),
+        Ok(effort.map(str::to_string))
+    );
+    let models = driver.model_options();
+    let offered_on: Vec<_> = models
+        .iter()
+        .filter(|row| {
+            row.reasoning_efforts
+                .as_ref()
+                .is_some_and(|tiers| tiers.iter().any(|tier| tier == "persistent"))
+        })
+        .map(|row| row.value.as_str())
+        .collect();
+    assert_eq!(offered_on, [astra]);
+    let options = driver.effort_options();
+    let option = options
+        .iter()
+        .find(|row| row.value == "persistent")
+        .unwrap();
+    assert_eq!(option.label, "Persistent");
+    assert_eq!(
+        option.supported_models.as_deref(),
+        Some([astra.to_string()].as_slice())
+    );
+    assert_eq!(validate_codex_effort(Some(astra), effort), effort);
+    for model in [
+        None,
+        Some(""),
+        Some("default"),
+        Some("gpt-6.2-sol"),
+        Some("gpt-6.2-astra"),
+        Some("gpt-6-luna"),
+    ] {
+        let err = driver.validate_effort(model, effort).unwrap_err();
+        assert!(err.contains(astra), "{model:?}: {err}");
+        assert_eq!(validate_codex_effort(model, effort), None, "{model:?}");
+    }
+}
+
+#[test]
+fn codex_preferences_accept_persistent() {
+    use lucidos_core::core::preference_catalog::validate;
+    assert_eq!(
+        validate(&crate::prefs::REASONING_CODEX.spec, "persistent"),
+        Ok(())
+    );
+    assert_eq!(
+        validate(
+            &crate::prefs::INTELLIGENCE_LADDER_CODEX.spec,
+            "gpt-6.3-astra=persistent"
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn codex_exec_forwards_persistent_only_for_gpt_6_3_astra() {
+    let config = test_config(Path::new("/tmp/wt"));
+    for (model, forwarded) in [
+        (Some("gpt-6.3-astra"), true),
+        (Some("gpt-6.2-sol"), false),
+        (None, false),
+    ] {
+        let cmd = build_codex_turn_command(&config, model, Some("persistent"), None, &[])
+            .expect("command");
+        let args = collect_args(&cmd);
+        let effort = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("model_reasoning_effort="));
+        assert_eq!(effort, forwarded.then_some("\"persistent\""), "{model:?}");
+    }
+}
+
+#[test]
+fn codex_playback_preserves_previously_offered_max_pins() {
+    use crate::runtime::CodingAgentDriver;
+    let driver = codex_with_models();
+    for id in ["gpt-6-sol", "gpt-6-luna"] {
+        assert!(driver.validate_effort(Some(id), Some("max")).is_err());
+        assert_eq!(validate_codex_effort(Some(id), Some("max")), Some("max"));
+    }
+    assert_eq!(validate_codex_effort(Some("gpt-5.4"), Some("max")), None);
 }
 
 #[test]
@@ -657,28 +734,166 @@ fn resolve_codex_binary_falls_back_to_bare_name() {
         .starts_with(&*tmp.path().to_string_lossy()));
 }
 
-#[test]
-fn write_image_files_decodes_and_names_by_mime() {
+fn png_attachment() -> crate::engine::types::ChatImage {
+    crate::engine::types::ChatImage {
+        base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC".into(),
+        mime_type: "image/png".into(),
+    }
+}
+
+#[tokio::test]
+async fn prepare_images_keeps_bytes_and_cleans_up_temp_files() {
     use base64::Engine as _;
-    let png = crate::engine::types::ChatImage {
-        base64: base64::engine::general_purpose::STANDARD.encode(b"fakepng"),
-        mime_type: "image/png".into(),
-    };
-    let jpg = crate::engine::types::ChatImage {
-        base64: base64::engine::general_purpose::STANDARD.encode(b"fakejpg"),
-        mime_type: "image/jpeg".into(),
-    };
-    let bad = crate::engine::types::ChatImage {
+    let png = png_attachment();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&png.base64)
+        .unwrap();
+    let prepared = prepare_images(&[png]).await;
+    assert_eq!(prepared.paths.len(), 1);
+    assert!(prepared.paths[0].ends_with(prepared.guards[0].file_name().unwrap()));
+    assert_eq!(prepared.paths[0].extension().unwrap(), "png");
+    assert_eq!(std::fs::read(&prepared.paths[0]).unwrap(), bytes);
+    let path = prepared.paths[0].clone();
+    drop(prepared);
+    assert!(!path.exists(), "temp files are cleaned up on drop");
+}
+
+#[test]
+fn prepare_images_does_not_confuse_io_errors_with_unreadable_images() {
+    let valid = png_attachment();
+    let invalid = crate::engine::types::ChatImage {
         base64: "!!!not-base64!!!".into(),
-        mime_type: "image/png".into(),
+        ..valid.clone()
     };
-    let (paths, guards) = write_image_files(&[png, jpg, bad]);
-    assert_eq!(paths.len(), 2, "undecodable image is dropped, not fatal");
-    assert!(paths[0].to_string_lossy().ends_with(".png"));
-    assert!(paths[1].to_string_lossy().ends_with(".jpg"));
-    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"fakepng");
-    drop(guards);
-    assert!(!paths[0].exists(), "temp files are cleaned up on drop");
+    let mut attempts = 0;
+    let prepared = fit_and_write_images(vec![invalid, valid], |_| {
+        attempts += 1;
+        Err("failed to create temp image file: permission denied".into())
+    });
+    assert_eq!(attempts, 1, "only a decodable image reaches the filesystem");
+    assert_eq!(
+        prepared.write_error.as_deref(),
+        Some("failed to create temp image file: permission denied")
+    );
+    assert_eq!(prepared.omitted, 2);
+}
+
+fn text_input(text: &str) -> AgentInput {
+    AgentInput {
+        uuid: uuid::Uuid::new_v4(),
+        text: text.into(),
+        images: Vec::new(),
+        defer_on_steer_failure: false,
+    }
+}
+
+#[tokio::test]
+async fn prepare_input_images_drops_input_when_withdrawn_during_preparation() {
+    let (_input_tx, mut input_rx) = mpsc::unbounded_channel();
+    let (_control_tx, mut control_rx) = mpsc::unbounded_channel();
+    let (withdraw_tx, mut withdraw_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let target = text_input("follow-up");
+    let target_uuid = target.uuid;
+    let mut queue = VecDeque::from([target]);
+
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<PreparedImages>();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    withdraw_tx
+        .send(WithdrawRequest {
+            input_uuid: target_uuid,
+            reply: reply_tx,
+        })
+        .unwrap();
+
+    let outcome = prepare_input_images_with_control(
+        target_uuid,
+        async move { release_rx.await.unwrap_or_default() },
+        &mut input_rx,
+        &mut control_rx,
+        &mut withdraw_rx,
+        &mut queue,
+        true,
+        &cancel,
+    )
+    .await;
+
+    assert!(matches!(outcome, ImagePrepOutcome::Withdrawn));
+    assert_eq!(reply_rx.await.unwrap(), InputWithdrawal::Withdrawn);
+    assert!(queue.is_empty());
+}
+
+#[tokio::test]
+async fn prepare_input_images_prefers_pending_withdraw_over_ready_preparation() {
+    let (_input_tx, mut input_rx) = mpsc::unbounded_channel();
+    let (_control_tx, mut control_rx) = mpsc::unbounded_channel();
+    let (withdraw_tx, mut withdraw_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let target = text_input("follow-up");
+    let target_uuid = target.uuid;
+    let mut queue = VecDeque::from([target]);
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    withdraw_tx
+        .send(WithdrawRequest {
+            input_uuid: target_uuid,
+            reply: reply_tx,
+        })
+        .unwrap();
+
+    let outcome = prepare_input_images_with_control(
+        target_uuid,
+        std::future::ready(PreparedImages::default()),
+        &mut input_rx,
+        &mut control_rx,
+        &mut withdraw_rx,
+        &mut queue,
+        true,
+        &cancel,
+    )
+    .await;
+
+    assert!(matches!(outcome, ImagePrepOutcome::Withdrawn));
+    assert_eq!(reply_rx.await.unwrap(), InputWithdrawal::Withdrawn);
+    assert!(queue.is_empty());
+}
+
+#[tokio::test]
+async fn prepare_input_images_answers_other_withdrawal_without_aborting_active_prep() {
+    let (_input_tx, mut input_rx) = mpsc::unbounded_channel();
+    let (_control_tx, mut control_rx) = mpsc::unbounded_channel();
+    let (withdraw_tx, mut withdraw_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let first = text_input("first");
+    let second = text_input("second");
+    let first_uuid = first.uuid;
+    let second_uuid = second.uuid;
+    let mut queue = VecDeque::from([first, second]);
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    withdraw_tx
+        .send(WithdrawRequest {
+            input_uuid: second_uuid,
+            reply: reply_tx,
+        })
+        .unwrap();
+
+    let outcome = prepare_input_images_with_control(
+        first_uuid,
+        std::future::ready(PreparedImages::default()),
+        &mut input_rx,
+        &mut control_rx,
+        &mut withdraw_rx,
+        &mut queue,
+        true,
+        &cancel,
+    )
+    .await;
+
+    assert!(matches!(outcome, ImagePrepOutcome::Prepared(_)));
+    assert_eq!(reply_rx.await.unwrap(), InputWithdrawal::Withdrawn);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].uuid, first_uuid);
 }
 
 fn spawn_args(workspace: &Path) -> SpawnArgs<'_> {
@@ -709,6 +924,7 @@ fn spawn_args(workspace: &Path) -> SpawnArgs<'_> {
         agent_run: AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
         read_only_review: false,
+        approved_billing_provider: None,
     }
 }
 

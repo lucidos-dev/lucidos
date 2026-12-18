@@ -703,8 +703,14 @@ fn a_live_session_harden_re_enters_the_apply() {
     let unsettled = &after[after.find("HardeningRun::Unsettled =>").unwrap()..];
     let unsettled = &unsettled[..unsettled.find("return;").unwrap()];
     assert!(
-        unsettled.contains("emit_apply_failed(") && !unsettled.contains("apply_change("),
+        unsettled.contains("emit_apply_failed(")
+            && !unsettled.contains("apply_change(")
+            && !unsettled.contains("apply_change_for_batch("),
         "an unsettled hardening turn reports the apply failed. Arm was:\n{unsettled}"
+    );
+    assert!(
+        after.contains(".apply_change_for_batch("),
+        "post-hardening apply preserves batch_id for Apply All members"
     );
 }
 
@@ -739,16 +745,19 @@ fn api_handlers_never_drive_a_coding_agent_session_directly() {
 
 fn apply_change_call_offsets(source: &str) -> Vec<usize> {
     let mut calls = Vec::new();
-    let mut cursor = 0;
-    while let Some(hit) = source[cursor..].find(".apply_change(") {
-        let call = cursor + hit;
-        cursor = call + 1;
-        let line_start = source[..call].rfind('\n').map_or(0, |i| i + 1);
-        if source[line_start..call].contains("//") {
-            continue;
+    for needle in [".apply_change(", ".apply_change_for_batch("] {
+        let mut cursor = 0;
+        while let Some(hit) = source[cursor..].find(needle) {
+            let call = cursor + hit;
+            cursor = call + 1;
+            let line_start = source[..call].rfind('\n').map_or(0, |i| i + 1);
+            if source[line_start..call].contains("//") {
+                continue;
+            }
+            calls.push(call);
         }
-        calls.push(call);
     }
+    calls.sort_unstable();
     calls
 }
 
@@ -1068,15 +1077,26 @@ async fn thread_rows(pool: &sqlx::PgPool, thread_id: Uuid, event_type: &str) -> 
 #[tokio::test]
 async fn a_refusing_hook_stops_an_apply_before_its_request_is_recorded() {
     use crate::test_support::{
-        hook_refusals, install_refusing_hook, seed_pending_change, setup_test_db, teardown_test_db,
+        hook_refusals, install_refusing_hook, setup_test_db, start_cc_session, teardown_test_db,
     };
+    use apply_outcome_tracking::{make_committed_branch, seed_proposed};
     let (pool, db) = setup_test_db().await;
     let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
-    crate::LandingServiceImpl::register(&engine);
+    let branch = "claude-code/gated-apply";
+    let (_tmp, repo, _wt, head) = make_committed_branch(branch, "note.txt", "work").await;
+    let service = crate::LandingServiceImpl::for_repo(&engine, repo.clone());
     let thread_id = Uuid::new_v4();
-    let change_id =
-        seed_pending_change(&engine.event_bus, thread_id, "claude-code/gated-apply").await;
-    install_refusing_hook(
+    start_cc_session(&engine.event_bus, thread_id, branch, None).await;
+    let change_id = seed_proposed(
+        &engine.event_bus,
+        thread_id,
+        branch,
+        &repo,
+        vec!["note.txt".into()],
+        Some(head.clone()),
+    )
+    .await;
+    let asker = install_refusing_hook(
         &engine.event_bus,
         "require-a-plan",
         "ChangeApplyRequested",
@@ -1084,11 +1104,18 @@ async fn a_refusing_hook_stops_an_apply_before_its_request_is_recorded() {
     )
     .await;
 
-    let error = engine.apply_change(change_id, None).await.unwrap_err();
+    let error = service.apply_change(change_id, None).await.unwrap_err();
 
     assert!(error.to_string().contains("No plan approved."), "{error}");
+    let asks = asker.asked();
+    assert_eq!(asks[0].payload["snapshot_sha"], head);
+    assert_eq!(asks[0].payload["files"], serde_json::json!(["note.txt"]));
     assert_eq!(
         thread_rows(&pool, thread_id, "ChangeApplyRequested").await,
+        0
+    );
+    assert_eq!(
+        thread_rows(&pool, thread_id, "ChangeApplyAnswered").await,
         0
     );
     let announced: Vec<String> = sqlx::query_scalar(
@@ -1111,4 +1138,415 @@ async fn a_refusing_hook_stops_an_apply_before_its_request_is_recorded() {
     assert!(change.is_pending(), "{:?}", change.state);
 
     teardown_test_db(&db).await;
+}
+
+mod apply_outcome_tracking {
+    use super::*;
+    use crate::engine::event_bus::BusEvent;
+    use crate::engine::git_ops::{
+        branch_head_sha, git_cmd, record_hardened, record_planned, HardenTier, PlanMarkerKind,
+    };
+    use crate::engine::thread_events::{EventChannel, EventMeta, ThreadEvent};
+    use crate::test_support::{
+        boot_mock_engine, make_repo_and_worktree, setup_test_db, start_cc_session, teardown_test_db,
+    };
+
+    async fn read_events(
+        pool: &sqlx::PgPool,
+        thread_id: Uuid,
+        event_type: &str,
+    ) -> Vec<serde_json::Value> {
+        sqlx::query_scalar(
+            "SELECT payload FROM events WHERE thread_id = $1 AND event_type = $2 ORDER BY sequence",
+        )
+        .bind(thread_id)
+        .bind(event_type)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    pub(super) async fn seed_proposed(
+        bus: &crate::engine::event_bus::EventBus,
+        thread_id: Uuid,
+        branch: &str,
+        repo_root: &std::path::Path,
+        files: Vec<String>,
+        commit_sha: Option<String>,
+    ) -> Uuid {
+        let change_id = Uuid::new_v4();
+        bus.emit(BusEvent::Thread {
+            thread_id,
+            event: ThreadEvent::ChangeProposed {
+                content: Default::default(),
+                change_id: change_id.to_string(),
+                description: Some("test change".into()),
+                files,
+                requires_restart: false,
+                origin: None,
+                commit_sha,
+                branch_name: branch.into(),
+                repo_root: repo_root.to_string_lossy().into_owned(),
+                hardened: false,
+                incomplete: false,
+                set_aside: false,
+                path: String::new(),
+                diff: String::new(),
+            },
+            meta: EventMeta {
+                channel: Some(EventChannel::CodingAgent),
+                ..EventMeta::NONE
+            },
+        })
+        .await
+        .unwrap();
+        change_id
+    }
+
+    pub(super) async fn make_committed_branch(
+        branch: &str,
+        file: &str,
+        content: &str,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+    ) {
+        let (tmp, repo, wt) = make_repo_and_worktree(branch).await;
+        std::fs::write(wt.join(file), content).unwrap();
+        git_cmd(&["add", "."], &wt).await.unwrap();
+        git_cmd(&["commit", "-m", "work"], &wt).await.unwrap();
+        let sha = branch_head_sha(&repo, branch).await.unwrap();
+        (tmp, repo, wt, sha)
+    }
+
+    #[tokio::test]
+    async fn apply_change_records_request_and_answer_for_applied_return() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let branch = "claude-code/track-applied";
+        let (_tmp, repo, _wt, head_sha) = make_committed_branch(branch, "note.txt", "hello").await;
+        let service = crate::LandingServiceImpl::for_repo(&engine, repo.clone());
+        service.start_landing_lane_driver();
+        service.recover_landing_lane().await;
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&engine.event_bus, thread_id, branch, None).await;
+        record_planned(
+            &pool,
+            &repo,
+            branch,
+            PlanMarkerKind::AcknowledgedSimple,
+            None,
+            Some("test simple"),
+            &[],
+            &head_sha,
+        )
+        .await
+        .unwrap();
+        record_hardened(&pool, &repo, branch, &head_sha, HardenTier::Full)
+            .await
+            .unwrap();
+        let change_id = seed_proposed(
+            &engine.event_bus,
+            thread_id,
+            branch,
+            &repo,
+            vec!["note.txt".into()],
+            Some(head_sha.clone()),
+        )
+        .await;
+
+        let result = service.apply_change(change_id, None).await.unwrap();
+        assert_eq!(result.status, ApplyStatus::Applied);
+
+        let reqs = read_events(&pool, thread_id, "ChangeApplyRequested").await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["attempt"], 1);
+        assert_eq!(reqs[0]["commit_sha"], head_sha);
+        assert_eq!(reqs[0]["snapshot_sha"], head_sha);
+        assert_eq!(reqs[0]["files"], serde_json::json!(["note.txt"]));
+
+        let answers = read_events(&pool, thread_id, "ChangeApplyAnswered").await;
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["change_id"], change_id.to_string());
+        assert_eq!(answers[0]["status"], "applied");
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn apply_change_records_request_and_answer_for_error_return() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let branch = "claude-code/track-error";
+        let (_tmp, repo, _wt, head_sha) =
+            make_committed_branch(branch, "lib.rs", "fn a() {}").await;
+        let service = crate::LandingServiceImpl::for_repo(&engine, repo.clone());
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&engine.event_bus, thread_id, branch, None).await;
+        let change_id = seed_proposed(
+            &engine.event_bus,
+            thread_id,
+            branch,
+            &repo,
+            vec!["lib.rs".into()],
+            Some(head_sha.clone()),
+        )
+        .await;
+
+        let err = service.apply_change(change_id, None).await.unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        let reqs = read_events(&pool, thread_id, "ChangeApplyRequested").await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["attempt"], 1);
+        assert_eq!(reqs[0]["commit_sha"], head_sha);
+
+        let answers = read_events(&pool, thread_id, "ChangeApplyAnswered").await;
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["change_id"], change_id.to_string());
+        assert_eq!(answers[0]["status"], "error");
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn apply_change_records_request_and_answer_for_conflict_return() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let branch = "claude-code/track-conflict";
+        let (_tmp, repo, _wt, head_sha) = make_committed_branch(branch, "a.txt", "work").await;
+        let service = crate::LandingServiceImpl::for_repo(&engine, repo.clone());
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&engine.event_bus, thread_id, branch, None).await;
+        let change_id = seed_proposed(
+            &engine.event_bus,
+            thread_id,
+            branch,
+            &repo,
+            vec!["a.txt".into()],
+            Some(head_sha.clone()),
+        )
+        .await;
+
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::MergeConflictDetected {
+                    change_id: change_id.to_string(),
+                    files: vec!["a.txt".into()],
+                    origin: None,
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+        let (session, _rx) = crate::engine::AgentSession::for_test();
+        engine
+            .agent_sessions
+            .lock()
+            .await
+            .insert(thread_id, session);
+        service
+            .bind_session_to_conflict_resolution(thread_id, change_id)
+            .await;
+
+        let result = service.apply_change(change_id, None).await.unwrap();
+        assert_eq!(result.status, ApplyStatus::Conflict);
+
+        let reqs = read_events(&pool, thread_id, "ChangeApplyRequested").await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["attempt"], 1);
+        assert_eq!(reqs[0]["commit_sha"], head_sha);
+
+        let answers = read_events(&pool, thread_id, "ChangeApplyAnswered").await;
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["change_id"], change_id.to_string());
+        assert_eq!(answers[0]["status"], "conflict");
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn apply_change_records_request_and_answer_for_hardening_return() {
+        let (pool, db) = setup_test_db().await;
+        let (harden_tx, mut harden_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = std::sync::Arc::new(crate::engine::agent_host::NoAgentHost {
+            hardening_tx: Some(harden_tx),
+            ..Default::default()
+        });
+        let (engine, _workspace) = crate::test_support::boot_mock_engine_with_host(&db, host).await;
+        let branch = "claude-code/track-hardening";
+        let (_tmp, repo, _wt, head_sha) = make_committed_branch(branch, "a.rs", "fn x() {}").await;
+        let service = crate::LandingServiceImpl::for_repo(&engine, repo.clone());
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&engine.event_bus, thread_id, branch, None).await;
+        record_planned(
+            &pool,
+            &repo,
+            branch,
+            PlanMarkerKind::AcknowledgedSimple,
+            None,
+            Some("test simple"),
+            &[],
+            &head_sha,
+        )
+        .await
+        .unwrap();
+        let change_id = seed_proposed(
+            &engine.event_bus,
+            thread_id,
+            branch,
+            &repo,
+            vec!["a.rs".into()],
+            Some(head_sha.clone()),
+        )
+        .await;
+
+        let result = service.apply_change(change_id, None).await.unwrap();
+        assert_eq!(result.status, ApplyStatus::Hardening);
+        assert_eq!(harden_rx.try_recv().unwrap(), Some(change_id));
+
+        let reqs = read_events(&pool, thread_id, "ChangeApplyRequested").await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["attempt"], 1);
+        assert_eq!(reqs[0]["commit_sha"], head_sha);
+
+        let answers = read_events(&pool, thread_id, "ChangeApplyAnswered").await;
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["change_id"], change_id.to_string());
+        assert_eq!(answers[0]["status"], "hardening");
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn apply_change_records_request_and_answer_for_queued_return() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let branch = "claude-code/track-queued";
+        let (_tmp, repo, _wt, head_sha) =
+            make_committed_branch(branch, "conflict.txt", "branch-version\n").await;
+        std::fs::write(repo.join("conflict.txt"), "main-version\n").unwrap();
+        git_cmd(&["add", "conflict.txt"], &repo).await.unwrap();
+        git_cmd(&["commit", "-m", "main edit"], &repo)
+            .await
+            .unwrap();
+
+        let service = crate::LandingServiceImpl::for_repo(&engine, repo.clone());
+        service.start_landing_lane_driver();
+        service.recover_landing_lane().await;
+
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&engine.event_bus, thread_id, branch, None).await;
+        record_planned(
+            &pool,
+            &repo,
+            branch,
+            PlanMarkerKind::AcknowledgedSimple,
+            None,
+            Some("test simple"),
+            &[],
+            &head_sha,
+        )
+        .await
+        .unwrap();
+        record_hardened(&pool, &repo, branch, &head_sha, HardenTier::Full)
+            .await
+            .unwrap();
+        let change_id = seed_proposed(
+            &engine.event_bus,
+            thread_id,
+            branch,
+            &repo,
+            vec!["conflict.txt".into()],
+            Some(head_sha.clone()),
+        )
+        .await;
+
+        let result = service.apply_change(change_id, None).await.unwrap();
+        assert_eq!(result.status, ApplyStatus::Queued);
+
+        let reqs = read_events(&pool, thread_id, "ChangeApplyRequested").await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["attempt"], 1);
+        assert_eq!(reqs[0]["commit_sha"], head_sha);
+
+        let answers = read_events(&pool, thread_id, "ChangeApplyAnswered").await;
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["change_id"], change_id.to_string());
+        assert_eq!(answers[0]["status"], "queued");
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn apply_change_records_request_and_answer_when_branch_ref_is_missing() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let existing_branch = "claude-code/existing-repo-base";
+        let (_tmp, repo, _wt, _head_sha) =
+            make_committed_branch(existing_branch, "base.txt", "base\n").await;
+        let missing_branch = "claude-code/missing-branch-ref";
+
+        let service = crate::LandingServiceImpl::for_repo(&engine, repo.clone());
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&engine.event_bus, thread_id, missing_branch, None).await;
+        record_planned(
+            &pool,
+            &repo,
+            missing_branch,
+            PlanMarkerKind::AcknowledgedSimple,
+            None,
+            Some("test simple"),
+            &[],
+            "",
+        )
+        .await
+        .unwrap();
+        let change_id = seed_proposed(
+            &engine.event_bus,
+            thread_id,
+            missing_branch,
+            &repo,
+            vec!["missing.txt".into()],
+            None,
+        )
+        .await;
+
+        let err = service.apply_change(change_id, None).await.unwrap_err();
+        assert!(err.to_string().contains("no longer exists"), "{err}");
+
+        let event_types: Vec<String> = sqlx::query_scalar(
+            "SELECT event_type FROM events \
+             WHERE thread_id = $1 \
+               AND event_type IN ('ChangeApplyRequested', 'ChangeApplyFailed', 'ChangeApplyAnswered') \
+             ORDER BY sequence",
+        )
+        .bind(thread_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            event_types,
+            vec![
+                "ChangeApplyRequested",
+                "ChangeApplyFailed",
+                "ChangeApplyAnswered",
+            ]
+        );
+
+        let reqs = read_events(&pool, thread_id, "ChangeApplyRequested").await;
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0]["commit_sha"].is_null());
+        assert!(reqs[0]["snapshot_sha"].is_null());
+
+        let answers = read_events(&pool, thread_id, "ChangeApplyAnswered").await;
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["status"], "error");
+
+        teardown_test_db(&db).await;
+    }
 }

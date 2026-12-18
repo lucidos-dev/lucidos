@@ -251,7 +251,11 @@ async fn preview_html_modules_and_hmr_cross_both_gateways() {
     let dir = test_engine::scratch();
     let socket = dir.path().join(".lucidos/frontend-preview/vite.sock");
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-    let mut ws = crate::registry::Workspace::gateway_provisioned("dev".into(), "Dev".into(), 5173);
+    let mut ws = lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+        "dev".into(),
+        "Dev".into(),
+        5173,
+    );
     ws.dir = dir.path().to_str().unwrap().into();
     p.b.register_for_test(ws);
     let listener = tokio::net::UnixListener::bind(socket).unwrap();

@@ -1,4 +1,5 @@
-import { visibleFocusables } from '../layout/paneFocus';
+import { firstPaneTabStop, visibleFocusables } from '../layout/paneFocus';
+import { isMobile } from '../../utils/viewport';
 
 const EXIT_SCOPE = '[data-overlay-panel], .pane-content';
 
@@ -17,6 +18,7 @@ export function onIframeTabExitFocus(e: Pick<FocusEvent, 'currentTarget' | 'rela
   const scope = stop.closest<HTMLElement>(EXIT_SCOPE);
   if (!scope) return;
   const rest = visibleFocusables(scope).filter((el) => el !== stop);
-  const next = rest.find((el) => stop.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) ?? rest[0];
-  next?.focus({ preventScroll: true });
+  const next = rest.find((el) => stop.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const paneStart = scope.matches('.pane-content') && !isMobile() ? firstPaneTabStop('content') : undefined;
+  (next ?? (paneStart === stop ? undefined : paneStart) ?? rest[0])?.focus({ preventScroll: true });
 }

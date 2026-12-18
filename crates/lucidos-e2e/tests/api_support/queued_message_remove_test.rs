@@ -227,10 +227,9 @@ async fn a_coding_message_held_by_a_permission_card_can_be_taken_back() {
     let client = user_client().await;
     let thread_id = Uuid::new_v4();
     crate::support::seed_cc_thread_summary(&pool, thread_id, "waiting_for_user_answer").await;
-    insert_event(
+    crate::support::seed_open_card(
         &pool,
         thread_id,
-        Uuid::new_v4(),
         "CodingAgentPermissionRequest",
         serde_json::json!({"request_id": "permission-test", "channel": "claude_code"}),
     )

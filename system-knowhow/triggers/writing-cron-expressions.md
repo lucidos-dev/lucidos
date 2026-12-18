@@ -130,7 +130,7 @@ The same catch-up runs when the computer wakes from sleep past a slot. In both c
 
 ### Skipped slots
 
-A slot older than the 60-minute grace never runs. It becomes a **skipped slot**: Lucidos posts one inbox notice, with a push, per trigger per gap. The title reads "Morning brief: scheduled run skipped", or "Morning brief: 5 scheduled runs skipped". The body names the first and last slot in the trigger's timezone, and the tap opens the trigger.
+A slot older than the 60-minute grace never runs. It becomes a **skipped slot**: Lucidos posts one notification per trigger per gap and sends a push. The title reads "Morning brief: scheduled run skipped", or "Morning brief: 5 scheduled runs skipped". The body names the first and last slot in the trigger's timezone, and the tap opens the trigger.
 
 A notice goes out only when the trigger did not run at all for the gap. A 15-minute poller that catches up once after a night asleep stays quiet. A 07:00 daily brief opened at 09:00 gets its notice.
 
@@ -143,7 +143,7 @@ These bound the gap, so their slots never count as skipped:
 
 The notice records a `TriggerSlotsSkipped` event, so a trigger can watch for it. To get the missed result, run the trigger once.
 
-A run already in progress may finish before shutdown cuts it. On boot, an **interrupted run** gets a failed last-run status, one notification, and an inbox thread showing the retry decision. Boot reports cut runs from the past seven days. A working automatic resume after a user-initiated switch is excluded.
+A run already in progress may finish before shutdown cuts it. On boot, an **interrupted run** gets a failed last-run status, one notification, and an unarchived thread showing the retry decision. Boot reports cut runs from the past seven days. A working automatic resume after a user-initiated switch is excluded.
 
 A qualifying interrupted run retries once through the Thread Queue in a **new thread**. It must have started less than 24 hours ago, before its next cron slot is due, with no newer fire of that trigger. It must not have completed, spawned sub-threads, or already been a retry. The trigger must still exist, be enabled and unpaused, and its original queued request must be recoverable. An already queued fire can cover the work instead.
 

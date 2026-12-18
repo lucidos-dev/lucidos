@@ -3,7 +3,36 @@
   "checked": "2026-10-16",
   "currency": "USD",
   "unpriced_cache_shares": { "read": 0.1, "write_5m": 1.25, "write_1h": 2.0, "write_12h": 2.5 },
+  "voice_models": {
+    "gpt-live-1": [{"source": "https://developers.openai.com/api/docs/models/gpt-live-1 checked 2026-12-12", "from": "2026-12-12", "per_minute": 0.05}],
+    "gpt-transcribe": [{"source": "https://developers.openai.com/api/docs/models/gpt-transcribe checked 2026-12-12", "from": "2026-12-12", "per_minute": 0.0045}],
+    "gpt-live-transcribe": [{"source": "https://developers.openai.com/api/docs/models/gpt-live-transcribe checked 2026-12-12", "from": "2026-12-12", "per_minute": 0.017}],
+    "gpt-realtime-whisper": [{"source": "https://developers.openai.com/api/docs/models/gpt-realtime-whisper checked 2026-12-12", "from": "2026-12-12", "per_minute": 0.017}],
+    "gpt-realtime-2.1": [{"source": "https://developers.openai.com/api/docs/models/gpt-realtime-2.1 checked 2026-12-12", "from": "2026-12-12", "text": {"input": 4, "cached": 0.4, "output": 24}, "audio": {"input": 32, "cached": 0.4, "output": 64}, "image": {"input": 5, "cached": 0.5, "output": 0}}],
+    "gpt-realtime-2.1-mini": [{"source": "https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini checked 2026-12-12", "from": "2026-12-12", "text": {"input": 0.6, "cached": 0.06, "output": 2.4}, "audio": {"input": 10, "cached": 0.3, "output": 20}, "image": {"input": 0.8, "cached": 0.08, "output": 0}}],
+    "gpt-realtime-2": [{"source": "https://developers.openai.com/api/docs/models/gpt-realtime-2 checked 2026-12-12", "from": "2026-12-12", "text": {"input": 4, "cached": 0.4, "output": 24}, "audio": {"input": 32, "cached": 0.4, "output": 64}, "image": {"input": 5, "cached": 0.5, "output": 0}}],
+    "gpt-realtime-1.5": [{"source": "https://developers.openai.com/api/docs/models/gpt-realtime-1.5 checked 2026-12-12", "from": "2026-12-12", "text": {"input": 4, "cached": 0.4, "output": 16}, "audio": {"input": 32, "cached": 0.4, "output": 64}, "image": {"input": 5, "cached": 0.5, "output": 0}}]
+  },
   "models": {
+    "gpt-6.3-astra": [
+      {
+        "uncached_in": 8,
+        "cache_write": 10.0,
+        "cache_write_12h": 20.0,
+        "cache_read": 0.4,
+        "out": 40,
+        "long": {
+          "threshold_tokens": 272000,
+          "uncached_in": 16,
+          "cache_write": 20.0,
+          "cache_write_12h": 40,
+          "cache_read": 0.8,
+          "out": 60.0
+        },
+        "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra; https://developers.openai.com/api/docs/pricing. Checked 2026-12-11. Standard rates; cache writes cover 30 minutes. Flex table does not list this model.",
+        "from": "2026-12-11"
+      }
+    ],
     "gpt-6.2-astra": [
       {
         "uncached_in": 8,
@@ -38,8 +67,7 @@
           "cache_read": 0.2,
           "out": 15.0
         },
-        "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol; https://developers.openai.com/api/docs/pricing. Checked 2026-11-17. Standard rates; cache writes cover 30 minutes. Flex table does not list this model.",
-        "from": "2026-11-17"
+        "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol; https://developers.openai.com/api/docs/pricing. Checked 2026-11-17. Standard rates; cache writes cover 30 minutes. Flex table does not list this model."
       }
     ],
     "claude-fable-5-2": [
@@ -56,6 +84,9 @@
     "gemini-4-carbon": [
       {"uncached_in": 2.0, "cache_write": 2.0, "cache_read": 0.1, "out": 10.0, "source": "https://cloud.google.com/model-garden/pricing. Global standard tier; introductory effective rates include promotional credits through November 30. Implicit caching writes at no premium."},
       {"uncached_in": 4.0, "cache_write": 4.0, "cache_read": 0.2, "out": 20.0, "source": "https://cloud.google.com/model-garden/pricing. Global standard tier; introductory effective rates include promotional credits through November 30. Implicit caching writes at no premium.", "from": "2026-12-01"}
+    ],
+    "gemini-4-hydrogen": [
+      {"uncached_in": 1.5, "cache_write": 1.5, "cache_read": 0.075, "out": 7.5, "source": "https://ai.google.dev/gemini-api/docs/pricing. Standard tier; implicit caching writes at no premium."}
     ],
     "gpt-6.1-sol": [
       {

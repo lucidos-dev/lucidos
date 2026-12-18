@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { panelOverlay, pinnedApps, credentials, environmentVariables, oauthAccounts, repositories, artifacts, marketplaceCatalog, marketplaceScanning, mcpServersVersion, webhooksVersion, eventHooksVersion, permissionGrantsVersion, memoryEntriesVersion, llmConfigured, triggerGroups } from '../store';
+import { panelOverlay, pinnedApps, credentials, environmentVariables, chatModels, codingAgentSessionVersion, intelligenceLadderVersion, oauthAccounts, repositories, artifacts, marketplaceCatalog, marketplaceScanning, mcpServersVersion, webhooksVersion, eventHooksVersion, permissionGrantsVersion, memoryEntriesVersion, llmConfigured, triggerGroups } from '../store';
 import type { App, PluginInstallRequest, PluginInstallReceipt } from '../types';
 
 vi.mock('./apps', () => ({ loadApps: vi.fn() }));
@@ -7,6 +7,7 @@ vi.mock('./thread-loading', () => ({ reloadFilterFacetsIfLoaded: vi.fn() }));
 vi.mock('./triggers', () => ({ loadTriggers: vi.fn(), loadHistoricalTriggers: vi.fn() }));
 vi.mock('./artifacts', () => ({ loadArtifacts: vi.fn(), refreshArtifacts: vi.fn(), invalidateFilePreview: vi.fn() }));
 vi.mock('./credentials', () => ({ loadCredentials: vi.fn() }));
+vi.mock('./models', () => ({ loadChatModels: vi.fn() }));
 vi.mock('./environmentVariables', () => ({ loadEnvironmentVariables: vi.fn() }));
 vi.mock('./oauth', () => ({ loadOAuthAccounts: vi.fn(), handleOAuthAccountConnected: vi.fn() }));
 vi.mock('./repositoriesLoader', () => ({ loadRepositories: vi.fn() }));
@@ -37,6 +38,7 @@ import { reloadFilterFacetsIfLoaded } from './thread-loading';
 import { loadTriggers, loadHistoricalTriggers } from './triggers';
 import { loadArtifacts, refreshArtifacts, invalidateFilePreview } from './artifacts';
 import { loadCredentials } from './credentials';
+import { loadChatModels } from './models';
 import { loadEnvironmentVariables } from './environmentVariables';
 import { loadOAuthAccounts, handleOAuthAccountConnected } from './oauth';
 import { loadRepositories } from './repositoriesLoader';
@@ -73,6 +75,7 @@ describe('processSSEForReferences', () => {
     panelOverlay.value = null;
     pinnedApps.value = { status: 'loaded', data: [] };
     credentials.value = { status: 'not-loaded' };
+    chatModels.value = { status: 'not-loaded' };
     environmentVariables.value = { status: 'not-loaded' };
     oauthAccounts.value = { status: 'not-loaded' };
     repositories.value = { status: 'not-loaded' };
@@ -457,12 +460,12 @@ describe('processSSEForReferences', () => {
       expect(webhooksVersion.value).toBe(before + 3);
     });
 
-    it('bumps eventHooksVersion for every arming frame', () => {
+    it('bumps eventHooksVersion for every arming and observation frame', () => {
       const before = eventHooksVersion.value;
-      for (const type of ['EventHookArmed', 'EventHookDisarmed', 'EventHookRemoved']) {
+      for (const type of ['EventHookArmed', 'EventHookDisarmed', 'EventHookRemoved', 'EventHookObserved']) {
         processSSEForReferences(type, { slug: 'deploy-guard' });
       }
-      expect(eventHooksVersion.value).toBe(before + 3);
+      expect(eventHooksVersion.value).toBe(before + 4);
     });
 
     it('bumps memoryEntriesVersion when a memory is corrected', () => {
@@ -819,5 +822,22 @@ describe('processSSEForReferences', () => {
       processSSEForReferences('DeviceHandedOver', { device_id: 'd2', old_device_id: 'd1' });
       expect(loadDevices).toHaveBeenCalledTimes(5);
     });
+  });
+
+  describe('Model* events', () => {
+    it.each(['ModelCreated', 'ModelUpdated', 'ModelDeleted'])(
+      '%s bumps coding-agent and intelligence-ladder versions and reloads loaded chat models',
+      (type) => {
+        chatModels.value = { status: 'loaded', data: [] };
+        const sessionBefore = codingAgentSessionVersion.value;
+        const ladderBefore = intelligenceLadderVersion.value;
+
+        processSSEForReferences(type, { id: 'gemini-4-neon' });
+
+        expect(loadChatModels).toHaveBeenCalledTimes(1);
+        expect(codingAgentSessionVersion.value).toBe(sessionBefore + 1);
+        expect(intelligenceLadderVersion.value).toBe(ladderBefore + 1);
+      },
+    );
   });
 });

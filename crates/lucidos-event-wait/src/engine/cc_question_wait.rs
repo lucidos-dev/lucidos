@@ -1,7 +1,7 @@
 //! INVARIANT: Rendezvous between a blocked agent waiting for the user's answer and
 //! the answer-submission API (POST /api/v1/threads/{thread_id}/answer-question).
-//! One broadcast channel per pending tool_use_id: the waiter subscribes;
-//! the answer handler sends. Waiters include coding-agent hook and MCP
+//! One broadcast channel per pending (thread_id, tool_use_id). The waiter
+//! subscribes and the answer handler sends. Waiters include coding-agent hook and MCP
 //! question tools (waiting on POST /api/v1/internal/ask-user-question) and the
 //! chat agent's in-process `ask_user_question` tool (waiting inside the
 //! agentic loop).
@@ -28,17 +28,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
+use uuid::Uuid;
 
 pub use crate::engine::ports::event_wait::AnswerPayload;
 
-struct WaitEntry {
-    tx: broadcast::Sender<AnswerPayload>,
-    has_more_in_batch: bool,
-}
+type ThreadWaiters = HashMap<Uuid, HashMap<String, broadcast::Sender<AnswerPayload>>>;
 
 #[derive(Clone, Default)]
 pub struct QuestionWaitRegistry {
-    inner: Arc<RwLock<HashMap<String, WaitEntry>>>,
+    inner: Arc<RwLock<ThreadWaiters>>,
 }
 
 impl QuestionWaitRegistry {
@@ -46,27 +44,22 @@ impl QuestionWaitRegistry {
         Self::default()
     }
 
-    pub async fn register(&self, tool_use_id: &str) -> broadcast::Receiver<AnswerPayload> {
-        self.register_with_more(tool_use_id, false).await
-    }
-
-    pub async fn register_with_more(
+    pub async fn register(
         &self,
+        thread_id: Uuid,
         tool_use_id: &str,
-        has_more_in_batch: bool,
     ) -> broadcast::Receiver<AnswerPayload> {
-        let mut map = self.inner.write().await;
-        let entry = map
+        self.inner
+            .write()
+            .await
+            .entry(thread_id)
+            .or_default()
             .entry(tool_use_id.to_string())
-            .or_insert_with(|| WaitEntry {
-                tx: broadcast::channel(1).0,
-                has_more_in_batch,
-            });
-        entry.has_more_in_batch |= has_more_in_batch;
-        entry.tx.subscribe()
+            .or_insert_with(|| broadcast::channel(1).0)
+            .subscribe()
     }
 
-    /// INVARIANT: Wake every waiter on `tool_use_id`. Returns whether a LIVE in-process
+    /// INVARIANT: Wake only the waiters on this thread and tool call. Returns whether a live in-process
     /// waiter actually received the payload. `false` means no live loop is
     /// blocked on this id — either nothing is registered (the answer arrived
     /// before the hook re-subscribed after a crash) or the registered channel
@@ -76,32 +69,52 @@ impl QuestionWaitRegistry {
     /// loop instead of relying on an in-memory wake that no longer lands. The
     /// coding-agent path ignores the return (it decides resume via
     /// `agent_sessions` / the DB crash-recovery lookup instead).
-    pub async fn notify(&self, tool_use_id: &str, payload: AnswerPayload) -> bool {
+    pub async fn notify(&self, thread_id: Uuid, tool_use_id: &str, payload: AnswerPayload) -> bool {
         let map = self.inner.read().await;
-        match map.get(tool_use_id) {
-            Some(entry) => entry.tx.send(payload).is_ok(),
+        match map
+            .get(&thread_id)
+            .and_then(|entries| entries.get(tool_use_id))
+        {
+            Some(sender) => sender.send(payload).is_ok(),
             None => false,
         }
     }
 
-    pub async fn has_waiter(&self, tool_use_id: &str) -> bool {
+    pub async fn has_waiter(&self, thread_id: Uuid, tool_use_id: &str) -> bool {
         self.inner
             .read()
             .await
-            .get(tool_use_id)
-            .is_some_and(|entry| entry.tx.receiver_count() > 0)
+            .get(&thread_id)
+            .and_then(|entries| entries.get(tool_use_id))
+            .is_some_and(|sender| sender.receiver_count() > 0)
     }
 
-    pub async fn has_more_in_batch(&self, tool_use_id: &str) -> bool {
-        self.inner
-            .read()
-            .await
-            .get(tool_use_id)
-            .is_some_and(|entry| entry.has_more_in_batch && entry.tx.receiver_count() > 0)
+    pub async fn forget(&self, thread_id: Uuid, tool_use_id: &str) {
+        self.remove_entry(thread_id, tool_use_id, |_| true).await;
     }
 
-    pub async fn forget(&self, tool_use_id: &str) {
-        self.inner.write().await.remove(tool_use_id);
+    pub async fn forget_if_unsubscribed(&self, thread_id: Uuid, tool_use_id: &str) {
+        self.remove_entry(thread_id, tool_use_id, |sender| {
+            sender.receiver_count() == 0
+        })
+        .await;
+    }
+
+    async fn remove_entry(
+        &self,
+        thread_id: Uuid,
+        tool_use_id: &str,
+        remove: impl FnOnce(&broadcast::Sender<AnswerPayload>) -> bool,
+    ) {
+        let mut threads = self.inner.write().await;
+        if let Some(entries) = threads.get_mut(&thread_id) {
+            if entries.get(tool_use_id).is_some_and(remove) {
+                entries.remove(tool_use_id);
+            }
+            if entries.is_empty() {
+                threads.remove(&thread_id);
+            }
+        }
     }
 }
 
@@ -111,14 +124,36 @@ mod tests {
     use tokio::time::{timeout, Duration};
 
     #[tokio::test]
-    async fn register_and_wake_round_trip() {
+    async fn the_same_tool_use_id_on_two_threads_has_two_waiters() {
         let registry = QuestionWaitRegistry::new();
-        let mut waiter = registry.register("toolu_test_1").await;
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let id = "same-tool-use#q0";
+        let mut one = registry.register(first, id).await;
+        let mut two = registry.register(second, id).await;
+        let payload = AnswerPayload {
+            answers: serde_json::json!("First thread only"),
+        };
+        assert!(registry.notify(first, id, payload).await);
+        registry.forget(first, id).await;
+        assert_eq!(one.try_recv().unwrap().answers, "First thread only");
+        assert_eq!(
+            two.try_recv().unwrap_err(),
+            broadcast::error::TryRecvError::Empty
+        );
+    }
+
+    #[tokio::test]
+    async fn register_and_wake_round_trip() {
+        let thread = Uuid::new_v4();
+        let registry = QuestionWaitRegistry::new();
+        let mut waiter = registry.register(thread, "toolu_test_1").await;
 
         let r2 = registry.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
             r2.notify(
+                thread,
                 "toolu_test_1",
                 AnswerPayload {
                     answers: serde_json::json!({"q?": "Red"}),
@@ -137,24 +172,27 @@ mod tests {
 
     #[tokio::test]
     async fn has_waiter_is_true_only_while_a_receiver_is_live() {
+        let thread = Uuid::new_v4();
         let registry = QuestionWaitRegistry::new();
-        assert!(!registry.has_waiter("toolu_test_2").await);
+        assert!(!registry.has_waiter(thread, "toolu_test_2").await);
 
-        let waiter = registry.register("toolu_test_2").await;
-        assert!(registry.has_waiter("toolu_test_2").await);
+        let waiter = registry.register(thread, "toolu_test_2").await;
+        assert!(registry.has_waiter(thread, "toolu_test_2").await);
 
         drop(waiter);
         assert!(
-            !registry.has_waiter("toolu_test_2").await,
+            !registry.has_waiter(thread, "toolu_test_2").await,
             "a channel whose hook died wakes nobody"
         );
     }
 
     #[tokio::test]
     async fn notify_unknown_id_is_noop() {
+        let thread = Uuid::new_v4();
         let registry = QuestionWaitRegistry::new();
         registry
             .notify(
+                thread,
                 "never-registered",
                 AnswerPayload {
                     answers: serde_json::json!({}),
@@ -165,52 +203,39 @@ mod tests {
 
     #[tokio::test]
     async fn notify_reports_live_waiter_presence() {
+        let thread = Uuid::new_v4();
         let registry = QuestionWaitRegistry::new();
         let payload = || AnswerPayload {
             answers: serde_json::json!({"q?": "A"}),
         };
 
         assert!(
-            !registry.notify("toolu_gone", payload()).await,
+            !registry.notify(thread, "toolu_gone", payload()).await,
             "no registered waiter must report no live loop"
         );
 
-        let waiter = registry.register("toolu_live").await;
+        let waiter = registry.register(thread, "toolu_live").await;
         assert!(
-            registry.notify("toolu_live", payload()).await,
+            registry.notify(thread, "toolu_live", payload()).await,
             "a live in-process waiter must be reported"
         );
 
         drop(waiter);
         assert!(
-            !registry.notify("toolu_live", payload()).await,
+            !registry.notify(thread, "toolu_live", payload()).await,
             "a registered id whose receiver is gone must report no live loop"
         );
     }
 
     #[tokio::test]
     async fn forget_drops_the_channel() {
+        let thread = Uuid::new_v4();
         let registry = QuestionWaitRegistry::new();
-        let _waiter = registry.register("toolu_x").await;
-        registry.forget("toolu_x").await;
-        assert!(registry.inner.read().await.get("toolu_x").is_none());
-    }
-
-    #[tokio::test]
-    async fn has_more_in_batch_is_true_only_for_live_non_final_waiter() {
-        let registry = QuestionWaitRegistry::new();
-        assert!(!registry.has_more_in_batch("toolu_batch#q0").await);
-
-        let waiter = registry.register_with_more("toolu_batch#q0", true).await;
-        assert!(registry.has_more_in_batch("toolu_batch#q0").await);
-
-        drop(waiter);
-        assert!(
-            !registry.has_more_in_batch("toolu_batch#q0").await,
-            "a dead waiter will not ask the next question"
+        let mut waiter = registry.register(thread, "toolu_x").await;
+        registry.forget(thread, "toolu_x").await;
+        assert_eq!(
+            waiter.try_recv().unwrap_err(),
+            broadcast::error::TryRecvError::Closed
         );
-
-        let _last = registry.register_with_more("toolu_batch#q1", false).await;
-        assert!(!registry.has_more_in_batch("toolu_batch#q1").await);
     }
 }

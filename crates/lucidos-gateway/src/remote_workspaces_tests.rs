@@ -1,10 +1,10 @@
 use super::*;
-use crate::auth;
 use crate::gateway_protocol::GatewayRedemption;
 use crate::gateway_protocol::HEADER_GATEWAY_CREDENTIAL;
-use crate::registry::Workspace;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
+use lucidos_gateway_base::auth;
+use lucidos_gateway_base::registry::Workspace;
 use lucidos_local_token::test_support::serve_https;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
@@ -137,8 +137,11 @@ async fn remote_counts_match_the_namespaced_inbox_instead_of_the_shared_count() 
 async fn a_failed_remote_inbox_probe_keeps_the_workspace_but_omits_its_shared_count() {
     let p = pair().await;
     let _engine = crate::notification_count_tests::install_inbox(&p.b, "unused".into()).await;
-    let dead = crate::engine_hop::test_engine::scratch();
-    p.b.set_route_for_test("dev", crate::engine_hop::test_engine::unreachable(&dead));
+    let dead = lucidos_gateway_base::engine_hop::test_engine::scratch();
+    p.b.set_route_for_test(
+        "dev",
+        lucidos_gateway_base::engine_hop::test_engine::unreachable(&dead),
+    );
     let (status, rows) = listed_on_a(&p).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(rows[0]["state"], "reachable");
@@ -344,7 +347,7 @@ async fn cached_remote_unread_hits_peer_engine_once_until_invalidated() {
     let p = pair().await;
     let hits = Arc::new(AtomicUsize::new(0));
     let count = Arc::new(AtomicUsize::new(4));
-    let dir = crate::engine_hop::test_engine::scratch();
+    let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
     let key = lucidos_gateway_stamp::StampKey::generate().unwrap();
     p.b.set_stamp_key_for_test("dev", key);
     let hits_for_route = Arc::clone(&hits);
@@ -364,7 +367,10 @@ async fn cached_remote_unread_hits_peer_engine_once_until_invalidated() {
             }
         }),
     );
-    p.b.set_route_for_test("dev", crate::engine_hop::test_engine::serve(&dir, app));
+    p.b.set_route_for_test(
+        "dev",
+        lucidos_gateway_base::engine_hop::test_engine::serve(&dir, app),
+    );
     p.b.install_notification_stack_for_test(dir.path()).await;
 
     let (status, first) = listed_on_a(&p).await;
@@ -483,7 +489,7 @@ async fn older_peer_without_device_unread_header_falls_back_to_inbox_count() {
 async fn unread_total_for_device_includes_local_and_reachable_remote_counts() {
     let p = pair().await;
     // Local workspace on A: device-1 has 2 unread.
-    let local_dir = crate::engine_hop::test_engine::scratch();
+    let local_dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
     let local_key = lucidos_gateway_stamp::StampKey::generate().unwrap();
     p.a.set_stamp_key_for_test("dev", local_key);
     let local_app = axum::Router::new().route(
@@ -494,7 +500,7 @@ async fn unread_total_for_device_includes_local_and_reachable_remote_counts() {
     );
     p.a.set_route_for_test(
         "dev",
-        crate::engine_hop::test_engine::serve(&local_dir, local_app),
+        lucidos_gateway_base::engine_hop::test_engine::serve(&local_dir, local_app),
     );
     p.a.install_notification_stack_for_test(local_dir.path())
         .await;
@@ -505,7 +511,10 @@ async fn unread_total_for_device_includes_local_and_reachable_remote_counts() {
     // Push caller (local process + recipient-device-id) gets 2 + 3 = 5.
     let push_req = Request::builder()
         .uri("/~/api/v1/control/unread-total?recipient-device-id=device-1")
-        .header(crate::auth::HEADER_LOCAL_TOKEN, p.a.local_token())
+        .header(
+            lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+            p.a.local_token(),
+        )
         .body(Body::empty())
         .unwrap();
     let (status, body) = send(&p.a, push_req).await;
@@ -608,7 +617,7 @@ async fn unread_total_for_device_keeps_local_total_when_remote_peer_hangs() {
     })
     .unwrap();
 
-    let local_dir = crate::engine_hop::test_engine::scratch();
+    let local_dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
     let local_key = lucidos_gateway_stamp::StampKey::generate().unwrap();
     a.set_stamp_key_for_test("dev", local_key);
     let local_app = axum::Router::new().route(
@@ -619,7 +628,7 @@ async fn unread_total_for_device_keeps_local_total_when_remote_peer_hangs() {
     );
     a.set_route_for_test(
         "dev",
-        crate::engine_hop::test_engine::serve(&local_dir, local_app),
+        lucidos_gateway_base::engine_hop::test_engine::serve(&local_dir, local_app),
     );
     a.install_notification_stack_for_test(local_dir.path())
         .await;
@@ -637,7 +646,10 @@ async fn unread_total_for_device_keeps_local_total_when_remote_peer_hangs() {
     let start = tokio::time::Instant::now();
     let push_req = Request::builder()
         .uri("/~/api/v1/control/unread-total?recipient-device-id=device-1")
-        .header(crate::auth::HEADER_LOCAL_TOKEN, a.local_token())
+        .header(
+            lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+            a.local_token(),
+        )
         .body(Body::empty())
         .unwrap();
     let (status, body) = send(&a, push_req).await;

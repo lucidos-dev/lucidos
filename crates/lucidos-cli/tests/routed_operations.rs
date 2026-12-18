@@ -693,3 +693,143 @@ async fn restoring_the_callers_own_workspace_is_refused_before_any_routing() {
     );
     assert!(seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ladder_edit_with_a_workspace_travels_as_one_act_and_never_edits_the_callers_ladder() {
+    let (port, seen) = source().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cases: Vec<(Vec<&str>, Value)> = vec![
+        (
+            vec!["set-default", "--surface", "pi", "gpt=medium"],
+            json!({"kind":"set-default","model":"gpt","effort":"medium"}),
+        ),
+        (
+            vec!["set-rungs", "--surface", "pi", "a=low", "b=high"],
+            json!({"kind":"set-rungs","rungs":[
+                {"model":"a","effort":"low"},{"model":"b","effort":"high"}]}),
+        ),
+        (
+            vec!["remove-model", "--surface", "codex", "m"],
+            json!({"kind":"remove-model","model":"m"}),
+        ),
+        (vec!["sort", "--surface", "chat"], json!({"kind":"sort"})),
+    ];
+    for (args, edit) in cases {
+        let output = cli(port, dir.path())
+            .arg("intelligence-ladder")
+            .args(&args)
+            .args(["--reason", "why", "--to", "desk"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (_, body) = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(body["to"], "desk", "{args:?}");
+        assert_eq!(body["via"], Value::Null, "{args:?}");
+        assert_eq!(body["operation"]["kind"], "act", "{args:?}");
+        let request = &body["operation"]["request"];
+        assert_eq!(request["action"], "intelligence-ladder-edit", "{args:?}");
+        assert_eq!(request["surface"], args[2], "{args:?}");
+        assert_eq!(request["reason"], "why", "{args:?}");
+        assert_eq!(request["edit"], edit, "{args:?}");
+    }
+}
+
+/// Run a routed `sort` against a source engine that answers `reply`.
+async fn routed_ladder_sort(
+    status: axum::http::StatusCode,
+    reply: &'static str,
+    marked: bool,
+) -> std::process::Output {
+    let app = axum::Router::new().route(
+        "/api/v1/workspace-operations",
+        axum::routing::post(move || async move {
+            use axum::response::IntoResponse;
+            let mut response = (status, reply).into_response();
+            if marked {
+                response
+                    .headers_mut()
+                    .insert(PROTOCOL_HEADER, PROTOCOL_VERSION.parse().unwrap());
+            }
+            response
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let output = cli(port, dir.path())
+        .args([
+            "intelligence-ladder",
+            "sort",
+            "--surface",
+            "pi",
+            "--to",
+            "desk",
+        ])
+        .output()
+        .unwrap();
+    server.abort();
+    output
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routed_ladder_edit_without_a_grant_prints_the_request_id() {
+    let output = routed_ladder_sort(
+        axum::http::StatusCode::FORBIDDEN,
+        r#"{"error":"Ask first.","reason":"permission_required","request_id":"permission-request:abc"}"#,
+        true,
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("`permission-request:abc`"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routed_ladder_edit_succeeds_only_on_a_typed_reply() {
+    let ok = axum::http::StatusCode::OK;
+    for (reply, marked) in [("<html>hello</html>", true), (r#"{"rungs":[]}"#, false)] {
+        let output = routed_ladder_sort(ok, reply, marked).await;
+        assert!(!output.status.success(), "{reply}");
+        assert!(output.stdout.is_empty(), "{reply}");
+    }
+    let output = routed_ladder_sort(ok, r#"{"rungs":[]}"#, true).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ladder_edit_through_another_gateway_fails_before_any_request() {
+    let (port, seen) = source().await;
+    let dir = tempfile::tempdir().unwrap();
+    for route in [
+        vec!["--to", "desk@cloud"],
+        vec!["--via", "routing-gateway", "--to", "desk"],
+        vec!["--via", "routing-gateway"],
+    ] {
+        let output = cli(port, dir.path())
+            .args(["intelligence-ladder", "sort", "--surface", "pi"])
+            .args(&route)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{route:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("An act reaches only"),
+            "{route:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}

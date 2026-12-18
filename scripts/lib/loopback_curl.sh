@@ -9,9 +9,9 @@
 # A directly launched engine serves plain http and stays outside this file.
 #
 # crates/lucidos-local-token pins the file name and the origin below.
-
-# shellcheck source=scripts/lib/storage_root.sh
-source "$(dirname "${BASH_SOURCE[0]}")/storage_root.sh"
+#
+# Definition-only, because install.sh inlines it: a caller sources
+# storage_root.sh first, for lucidos_home_dir.
 
 LUCIDOS_LOOPBACK_CA_FILE="loopback-ca.pem"
 

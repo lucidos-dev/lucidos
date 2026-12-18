@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import {
   ALLOWED_IMAGE_MIMES,
+  AVIF_BRANDS,
   HEIC_BRANDS,
   UNSUPPORTED_IMAGE_FORMATS,
   describeUnsupportedImage,
@@ -18,42 +19,42 @@ const STORE_BLOBS_RS = 'crates/lucidos-store/src/core/blobs.rs';
 
 const storeSource: string = readFileSync(resolve(REPO_ROOT, STORE_BLOBS_RS), 'utf8');
 
-function pairTable(name: string, file: string, src: string): [string, string][] {
-  const decl = src.indexOf(`const ${name}: &[(&str, &str)] = &[`);
-  expect(decl, `${name} not found in ${file}`).toBeGreaterThan(-1);
-  const end = src.indexOf('];', decl);
-  const body = src.slice(decl, end);
-  return [...body.matchAll(/\("([^"]+)",\s*"([^"]+)"\)/g)].map((m) => [m[1], m[2]]);
+function arrayBody(name: string): string {
+  const decl = storeSource.indexOf(`const ${name}:`);
+  expect(decl, `${name} not found in ${STORE_BLOBS_RS}`).toBeGreaterThan(-1);
+  const start = storeSource.indexOf('=', decl);
+  const end = storeSource.indexOf(';', start);
+  return storeSource.slice(start, end);
 }
 
-function heicBrands(): string[] {
-  const fn = storeSource.indexOf('pub fn sniff_image_mime');
-  expect(fn, `sniff_image_mime not found in ${STORE_BLOBS_RS}`).toBeGreaterThan(-1);
-  const macro = storeSource.indexOf('matches!(', fn);
-  const end = storeSource.indexOf(') {', macro);
-  const body = storeSource.slice(macro, end);
-  return [...body.matchAll(/b"([a-z0-9]{4})"/g)].map((m) => m[1]);
+function pairTable(name: string): [string, string][] {
+  return [...arrayBody(name).matchAll(/\("([^"]+)",\s*"([^"]+)"\)/g)].map((m) => [m[1], m[2]]);
+}
+
+function isoBrands(name: string): string[] {
+  return [...arrayBody(name).matchAll(/b"([a-z0-9]{4})"/g)].map((m) => m[1]);
 }
 
 describe('the client accepts exactly what the engine stores', () => {
   it('mirrors ALLOWED_IMAGE_MIME_EXT', () => {
-    const rust = pairTable('ALLOWED_IMAGE_MIME_EXT', STORE_BLOBS_RS, storeSource).map(
-      ([mime]) => mime,
-    );
+    const rust = pairTable('ALLOWED_IMAGE_MIME_EXT').map(([mime]) => mime);
     expect(rust.length).toBeGreaterThan(0);
     expect([...rust].sort()).toEqual([...ALLOWED_IMAGE_MIMES].sort());
   });
 
-  it('mirrors the HEIC brand list', () => {
-    const rust = heicBrands();
+  it.each([
+    ['HEIC_BRANDS', HEIC_BRANDS],
+    ['AVIF_BRANDS', AVIF_BRANDS],
+  ] as const)('mirrors %s', (name, brands) => {
+    const rust = isoBrands(name);
     expect(rust.length).toBeGreaterThan(0);
-    expect([...rust].sort()).toEqual([...HEIC_BRANDS].sort());
+    expect(rust.sort()).toEqual([...brands].sort());
   });
 });
 
 describe('both gates name a refused format the same way', () => {
   it('mirrors UNSUPPORTED_IMAGE_FORMATS, id and label', () => {
-    const rust = pairTable('UNSUPPORTED_IMAGE_FORMATS', STORE_BLOBS_RS, storeSource);
+    const rust = pairTable('UNSUPPORTED_IMAGE_FORMATS');
     const ours = UNSUPPORTED_IMAGE_FORMATS.map((f) => [f.id, f.label]);
     expect([...rust].sort()).toEqual([...ours].sort());
   });

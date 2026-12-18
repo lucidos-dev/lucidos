@@ -1,5 +1,5 @@
 use crate::support::{
-    base_url, db_url, http_client, poll_thread_summary_by_marker, unique_marker, user_client,
+    b64, base_url, db_url, http_client, poll_thread_summary_by_marker, unique_marker, user_client,
 };
 use uuid::Uuid;
 
@@ -435,12 +435,21 @@ async fn chat_stream_accepts_large_image_payload() {
     let client = user_client().await;
     let url = format!("{}/api/v1/chat/stream", base_url());
 
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    png.resize(4 * 1024 * 1024, 0);
-    let large_base64 = {
-        use base64::Engine as _;
-        base64::engine::general_purpose::STANDARD.encode(&png)
-    };
+    let mut state = 0x9e37_79b9_u32;
+    let noise = image::RgbImage::from_fn(1100, 1100, |_, _| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let [r, g, b, _] = state.to_le_bytes();
+        image::Rgb([r, g, b])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    noise
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("encode noise png");
+    let png = png.into_inner();
+    assert!(png.len() > 2 * 1024 * 1024, "fixture must exceed 2 MiB");
+    let large_base64 = b64(&png);
     let body = serde_json::json!({
         "message": "ignore — body limit regression test",
         "mode": "human",

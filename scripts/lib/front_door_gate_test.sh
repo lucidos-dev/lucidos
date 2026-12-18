@@ -27,7 +27,7 @@
 #      900 s gateway poll;
 #   4. every parse in the preflight fails CLOSED, and the URL it probes is the
 #      one install.sh will really fetch (cross-checked against the tree's own
-#      install_common.sh + headless_tarball.sh);
+#      install.sh, which inlines the libs that build it);
 #   5. a download failure AFTER a green preflight is reported as a download
 #      failure, from inside the health poll, not as a health timeout;
 #   6. the budgets fit inside timeout-minutes, so no run is killed with no
@@ -63,7 +63,7 @@
 #      fetches. The contrast reads like an oversight and invites a "fix", so
 #      both halves are asserted: nonce present up there, absent down here.
 #
-# Hermetic and offline: it reads one tracked file and two tracked libs, makes no
+# Hermetic and offline: it reads two tracked files, the workflow and install.sh, makes no
 # network call, and runs no part of the workflow. Comment lines are stripped
 # before every assertion, so a job's own prose about a rule (the macOS job
 # documents the ABSENCE of a `kill -0` fast-fail in words) can neither satisfy
@@ -252,7 +252,7 @@ for job in "${JOBS[@]}"; do
   closed_ok=1
   for frag in \
     'FD_SERVED_VERSION is empty' \
-    'left no served install_common.sh' \
+    'left no served install.sh' \
     "is not the expected 'https://...%s' shape" \
     "not the 'lucidos-%s-%s' this preflight constructs"
   do
@@ -373,7 +373,7 @@ for job in "${JOBS[@]}"; do
   # So a single fetch is a SAMPLE, not a verdict, and what is pinned here is that
   # the mismatch case re-reads, that the re-read can see past the edge cache, and
   # that no OTHER verdict in the step learned to retry along with it.
-  sniff="$(step_code "$job" "Every helper lib the installer needs resolves to shell")"
+  sniff="$(step_code "$job" "Both front doors resolve to self-contained shell")"
   rc_loop_needle='while [ "$served_version" != "$rc_version" ]'
   rc_loop_line="$(printf '%s\n' "$sniff" | line_with "$rc_loop_needle")"
   rc_deadline_line="$(printf '%s\n' "$sniff" | line_with 'rc_deadline=$(( rc_started + FD_RC_VERSION_WAIT_SECS ))')"
@@ -609,13 +609,13 @@ else
 fi
 
 # ── the preflight's URL construction still matches the tree ───────────────────
-# The origin serves a copy of these libs, published from this tree at release
-# time, so tree-side drift is the likeliest way the preflight starts probing a
-# URL no installer would request. The preflight derives the base URL and pins
-# the stem; both assumptions are re-checked here against the real libs.
+# The origin serves this tree's install.sh, with its libs inlined, so tree-side
+# drift is the likeliest way the preflight starts probing a URL no installer
+# would request. The preflight derives the base URL and pins the stem out of
+# the served install.sh; both are re-checked here against the real one.
 echo
-echo "URL fidelity against the tree's own libs"
-base_fmt="$(sed -n '/^install_default_base_url()/,/^}/p' "$PROJECT_DIR/scripts/lib/install_common.sh" \
+echo "URL fidelity against the tree's own install.sh"
+base_fmt="$(sed -n '/^install_default_base_url()/,/^}/p' "$PROJECT_DIR/install.sh" \
             | sed -n "s/.*printf '\([^']*\)'.*/\1/p" | head -n 1)"
 case "$base_fmt" in
   https://*%s)
@@ -630,7 +630,7 @@ case "$base_fmt" in
     ;;
 esac
 
-stem_fmt="$(sed -n '/^headless_tarball_stem()/,/^}/p' "$PROJECT_DIR/scripts/lib/headless_tarball.sh" \
+stem_fmt="$(sed -n '/^headless_tarball_stem()/,/^}/p' "$PROJECT_DIR/install.sh" \
             | sed -n "s/.*printf '\([^']*\)'.*/\1/p" | head -n 1)"
 if [ "$stem_fmt" = 'lucidos-%s-%s' ]; then
   pass "headless_tarball_stem still builds 'lucidos-%s-%s', which is what the preflight constructs"

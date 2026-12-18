@@ -18,7 +18,7 @@ use crate::core::store::thread_audience::Audience;
 use crate::core::trigger_folder_grant::TriggerFolderGrant;
 use crate::engine::event_bus::{BusEvent, EmittedEvent, EventBus, SystemEvent};
 use crate::engine::thread_events::permission::request::RequestOption;
-use crate::engine::thread_events::permission::Action;
+use crate::engine::thread_events::permission::{Action, JudgeFailureInfo};
 use crate::engine::thread_events::queue::ThreadQueueRequest;
 use crate::engine::thread_events::{
     emit_response_canceled, AnswerKind, CancelCause, EventChannel, EventMeta, MessageOrigin,
@@ -139,6 +139,8 @@ pub async fn in_trigger_run<F: std::future::Future>(
 /// Failure of an unattended command, with an optional owner-grantable scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerCommandBlocked {
+    pub judge_failure: Option<JudgeFailureInfo>,
+    pub saved_deny_reason: Option<String>,
     pub reason: String,
     pub pattern: Option<String>,
     pub folder: Option<TriggerFolderGrant>,
@@ -999,6 +1001,12 @@ pub trait SchedulerService: Send + Sync {
     ) -> Result<(), String>;
 
     async fn notify_trigger_grants_cleared(&self, config: &TriggerConfig);
+
+    async fn notify_resumed_trigger_failure(
+        &self,
+        config: &TriggerConfig,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
+    );
 
     #[allow(clippy::too_many_arguments)]
     async fn run_backup(

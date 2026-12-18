@@ -106,35 +106,179 @@ class SizeTests(Fixture):
         self.write(f"{path}/support/nested.rs", "\n" * 50_000)
         self.git("add", "crates")
         self.git("commit", "-qm", "baseline")
-        self.run_check("size", failure="test (test): 50003 lines exceeds 50000")
+        # Between soft target (50k) and hard ceiling (55k) passes with a soft notice.
+        out = self.run_check("size")
+        self.assertIn("1 over soft target: lucidos-example 50003/50000", out)
+        # Crossing the 55k hard ceiling fails.
+        self.write(f"{path}/support/nested.rs", "\n" * 55_000)
+        self.run_check("size", failure="test (test): 55003 lines exceeds 55000")
 
     def test_targets_and_ratchet(self):
         self.package("lucidos-example", kinds=("lib", "bin"))
         path = "crates/lucidos-example/src"
         ceiling = "crates/crate-size-ceilings.tsv"
-        self.write(ceiling, "lucidos-example\t52000\n")
-        self.write(f"{path}/lib.rs", "\n" * 51_000)
+        self.write(ceiling, "lucidos-example\t62000\n")
+        self.write(f"{path}/lib.rs", "\n" * 61_000)
         binary = self.write(f"{path}/bin/example.rs", "\n" * 50_000)
         self.git("add", "crates")
         self.git("commit", "-qm", "baseline")
         self.run_check("size")
         self.run_check("size", "--reset", "lucidos-example")
-        self.assertIn("lucidos-example\t56100", (self.repo / ceiling).read_text())
+        self.assertIn("lucidos-example\t67100", (self.repo / ceiling).read_text())
         self.run_check("size")
-        self.write(ceiling, "lucidos-example\t56101\n")
-        self.run_check("size", failure="ceiling rose from 52000 to 56101, past 56100")
-        self.write(ceiling, "lucidos-example\t52000\n")
-        binary.write_text("\n" * 52_001)
-        self.run_check("size", failure="bin (bin): 52001 lines exceeds 52000")
+        self.write(ceiling, "lucidos-example\t67101\n")
+        self.run_check("size", failure="ceiling rose from 62000 to 67101, past 67100")
+        self.write(ceiling, "lucidos-example\t62000\n")
+        binary.write_text("\n" * 62_001)
+        self.run_check("size", failure="bin (bin): 62001 lines exceeds 62000")
         self.run_check("size", "--reset", "lucidos-example")
-        self.assertIn("lucidos-example\t57202", (self.repo / ceiling).read_text())
+        self.assertIn("lucidos-example\t68202", (self.repo / ceiling).read_text())
         self.run_check("size")
+        # Once below the 55k hard cap, --reset drops the legacy ceiling row.
         binary.write_text("\n" * 50_000)
-        self.write(f"{path}/lib.rs", "\n" * 49_999 + "last line")
+        self.write(f"{path}/lib.rs", "\n" * 54_999 + "last line")
         self.run_check("size", "--reset", "lucidos-example")
+        self.assertNotIn("lucidos-example", (self.repo / ceiling).read_text())
         self.run_check("size")
-        self.write(f"{path}/lib.rs", "\n" * 50_000 + "last line")
-        self.run_check("size", failure="lib (lib): 50001 lines exceeds 50000")
+        self.write(f"{path}/lib.rs", "\n" * 55_000 + "last line")
+        self.run_check("size", failure="lib (lib): 55001 lines exceeds 55000")
+
+    def test_kernel_budget_row_keeps_soft_target_and_burst_headroom(self):
+        self.package("lucidos-engine", kinds=("lib",))
+        path = "crates/lucidos-engine/src/lib.rs"
+        ceiling = "crates/crate-size-ceilings.tsv"
+        self.write(ceiling, "lucidos-engine\t120000\n")
+        self.write(path, "\n" * 40_000)
+        self.git("add", "crates")
+        self.git("commit", "-qm", "baseline")
+
+        # --reset keeps the kernel soft target row under 50k at size + 1%.
+        self.run_check("size", "--reset", "lucidos-engine")
+        self.assertIn("lucidos-engine\t40400", (self.repo / ceiling).read_text())
+        self.run_check("size")
+
+        # Even before landing on main (where main still holds 120000), --reset
+        # refuses to raise a kernel budget already lowered in the working tree.
+        self.write(path, "\n" * 40_500)
+        self.run_check("size", "--reset", "lucidos-engine",
+                       failure="reset would raise kernel budget from 40400 to 40905")
+        self.write(path, "\n" * 40_000)
+        self.git("add", "crates")
+        self.git("commit", "-qm", "post-diet budget")
+
+        # Small overrun above soft target (within +5% burst = 42,420) passes with notice.
+        self.write(path, "\n" * 40_500)
+        out = self.run_check("size")
+        self.assertIn("1 over soft target: lucidos-engine 40500/40400", out)
+        # --reset and raising the kernel row still fail.
+        self.run_check("size", "--reset", "lucidos-engine",
+                       failure="reset would raise kernel budget from 40400 to 40905")
+        self.write(ceiling, "lucidos-engine\t40905\n")
+        self.run_check("size", failure="kernel budget rose from 40400 to 40905")
+
+        # Regrowth past the +5% burst hard ceiling (42,420) fails the size check.
+        self.write(ceiling, "lucidos-engine\t40400\n")
+        self.write(path, "\n" * 42_421)
+        self.run_check("size", failure="lib (lib): 42421 lines exceeds 42420")
+
+        # Deleting the kernel budget row is rejected.
+        self.write(ceiling, "")
+        self.run_check("size", failure="lucidos-engine: missing kernel budget row")
+
+        # Shrinking further lets --reset ratchet the soft target down.
+        self.write(ceiling, "lucidos-engine\t40400\n")
+        self.write(path, "\n" * 38_000)
+        self.run_check("size", "--reset", "lucidos-engine")
+        self.assertIn("lucidos-engine\t38380", (self.repo / ceiling).read_text())
+        self.run_check("size")
+
+    def test_diff_aware_gate_allows_unrelated_branch_when_main_is_over_hard_cap(self):
+        self.package("lucidos-big", kinds=("lib",))
+        self.package("lucidos-other", kinds=("lib",))
+        self.write("crates/crate-size-ceilings.tsv", "")
+        self.write("crates/lucidos-big/src/lib.rs", "\n" * 56_000)
+        self.write("crates/lucidos-other/src/lib.rs", "\n" * 100)
+        self.git("add", "crates")
+        self.git("commit", "-qm", "main already over hard cap")
+
+        # An unrelated edit on a branch does not fail for main's pre-existing overrun.
+        self.git("checkout", "-qb", "feature")
+        self.write("crates/lucidos-other/src/lib.rs", "\n" * 120)
+        out = self.run_check("size")
+        self.assertIn("1 over soft target: lucidos-big 56000/50000", out)
+
+        # Adding even one line to the already-over-ceiling target fails.
+        self.write("crates/lucidos-big/src/lib.rs", "\n" * 56_001)
+        self.run_check(
+            "size",
+            failure="lucidos-big lib (lib): 56001 lines exceeds 55000 (grew from 56000 on main)",
+        )
+
+    def test_diff_aware_baseline_counts_cross_crate_includes_and_rejects_repointed_targets(self):
+        self.package("lucidos-shared", kinds=("lib",))
+        self.package("lucidos-bin", kinds=("bin", "test"))
+        self.write("crates/crate-size-ceilings.tsv", "")
+        self.write("crates/lucidos-shared/Cargo.toml", "[package]\nname = \"lucidos-shared\"\n")
+        self.write("crates/lucidos-shared/src/lib.rs", "\n" * 10)
+        self.write("crates/lucidos-shared/tests/shared_cases.rs", "\n" * 1_000)
+        self.write("crates/lucidos-bin/Cargo.toml",
+                   "[package]\nname = \"lucidos-bin\"\n"
+                   "[[bin]]\nname = \"bin\"\npath = \"src/bin/example.rs\"\n")
+        self.write("crates/lucidos-bin/src/bin/example.rs", "\n" * 100)
+        self.write("crates/lucidos-bin/src/huge.rs", "\n" * 56_000)
+        self.write(
+            "crates/lucidos-bin/tests/feature.rs",
+            '#[path = "../../lucidos-shared/tests/shared_cases.rs"]\nmod shared;\n' + "\n" * 54_500,
+        )
+        self.git("add", "crates")
+        self.git("commit", "-qm", "main with cross-crate include over hard cap")
+
+        # Unrelated edit on a branch passes because main's baseline includes the sibling file.
+        self.git("checkout", "-qb", "feature")
+        self.write("crates/lucidos-shared/src/lib.rs", "\n" * 20)
+        self.run_check("size")
+
+        # Repointing a small binary to an existing >55k file on main must still fail.
+        self.write("crates/lucidos-bin/Cargo.toml",
+                   "[package]\nname = \"lucidos-bin\"\n"
+                   "[[bin]]\nname = \"bin\"\npath = \"src/huge.rs\"\n")
+        self.packages[1]["targets"][0]["src_path"] = str(self.repo / "crates/lucidos-bin/src/huge.rs")
+        self.run_check("size", failure="lucidos-bin bin (bin): 56000 lines exceeds 55000")
+
+    def test_size_json_reports_soft_and_hard_status(self):
+        self.package("lucidos-engine", kinds=("lib",))
+        self.package("lucidos-store", kinds=("lib",))
+        self.package("lucidos-gateway", kinds=("bin",))
+        self.write("crates/crate-size-ceilings.tsv",
+                   "lucidos-engine\t44000\nlucidos-gateway\t95000\n")
+        self.write("crates/lucidos-engine/src/lib.rs", "\n" * 44_500)
+        self.write("crates/lucidos-store/src/lib.rs", "\n" * 56_000)
+        self.write("crates/lucidos-gateway/src/bin/example.rs", "\n" * 90_000)
+        self.git("add", "crates")
+        self.git("commit", "-qm", "baseline")
+
+        # --json exits 0 even when a crate is over hard ceiling.
+        report = json.loads(self.run_check("size", "--json"))
+        self.assertEqual(report["soft_cap"], 50_000)
+        self.assertEqual(report["hard_cap"], 55_000)
+        self.assertEqual(report["kernel_burst_percent"], 5)
+        self.assertEqual(report["over_soft_count"], 3)
+        self.assertEqual(report["over_hard_count"], 1)
+        by_name = {c["name"]: c for c in report["crates"]}
+        self.assertEqual(by_name["lucidos-engine"]["soft_target"], 44_000)
+        self.assertEqual(by_name["lucidos-engine"]["hard_ceiling"], 46_200)
+        self.assertTrue(by_name["lucidos-engine"]["over_soft"])
+        self.assertFalse(by_name["lucidos-engine"]["over_hard"])
+        self.assertTrue(by_name["lucidos-engine"]["is_kernel"])
+        self.assertEqual(by_name["lucidos-store"]["over_soft_by"], 6_000)
+        self.assertTrue(by_name["lucidos-store"]["over_hard"])
+        self.assertEqual(by_name["lucidos-gateway"]["soft_target"], 50_000)
+        self.assertEqual(by_name["lucidos-gateway"]["hard_ceiling"], 95_000)
+        self.assertTrue(by_name["lucidos-gateway"]["over_soft"])
+        self.assertFalse(by_name["lucidos-gateway"]["over_hard"])
+        # Sorted by over_soft_by descending.
+        self.assertEqual([c["name"] for c in report["crates"]],
+                         ["lucidos-gateway", "lucidos-store", "lucidos-engine"])
 
 
 class GraphTests(Fixture):

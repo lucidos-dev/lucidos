@@ -17,7 +17,7 @@ import {
 import { _resetComposeDraftsForTesting, setDraft, type ComposeDraft } from './composeDrafts';
 import { _resetComposeSelectionsForTesting } from './composeSelections';
 import type { ThreadState } from './thread-events';
-import { CALL_REFUSED, NO_VOICE_MODEL } from '../voice/refusals';
+import { CALL_REFUSED, NO_VOICE_MODEL, VOICE_PROVIDER_UNCONFIGURED } from '../voice/refusals';
 import type { AudioDevice, CallPorts, CallSocket, SocketHandlers } from '../voice/ports';
 
 const THREAD = 'thread-1';
@@ -41,7 +41,13 @@ function device(): AudioDevice {
   };
 }
 
-function fixture(opts: { resolveThread?: () => string; awaitThread?: () => Promise<void> } = {}) {
+function fixture(
+  opts: {
+    resolveThread?: () => string;
+    awaitThread?: () => Promise<void>;
+    onProblem?: (message: string) => void;
+  } = {},
+) {
   const focused = signal<string | null>(THREAD);
   const reachable = signal(true);
   const problems: string[] = [];
@@ -79,7 +85,10 @@ function fixture(opts: { resolveThread?: () => string; awaitThread?: () => Promi
     focused,
     resolveThread: opts.resolveThread ?? (() => focused.value ?? 'fresh-draft'),
     awaitThread: opts.awaitThread ?? (() => Promise.resolve()),
-    onProblem: (message) => problems.push(message),
+    onProblem: (message) => {
+      problems.push(message);
+      opts.onProblem?.(message);
+    },
     microphone: () => null,
     reachable,
   });
@@ -88,10 +97,14 @@ function fixture(opts: { resolveThread?: () => string; awaitThread?: () => Promi
     for (let i = 0; i < 6; i++) await Promise.resolve();
   }
 
-  async function goLive(): Promise<void> {
+  async function dial(): Promise<void> {
     store.press();
     await settle();
     handlers?.onOpen();
+  }
+
+  async function goLive(): Promise<void> {
+    await dial();
     handlers?.onText(
       JSON.stringify({
         type: 'session_started',
@@ -108,6 +121,7 @@ function fixture(opts: { resolveThread?: () => string; awaitThread?: () => Promi
     dialled,
     sent,
     settle,
+    dial,
     goLive,
     primes: () => primes,
     releases: () => releases,
@@ -305,6 +319,13 @@ describe('the way out of a call that could not run', () => {
     expect(activeMenuItem.value).toBe('settings');
   });
 
+  it('opens Providers when voice provider setup fails', () => {
+    toasts.value = [];
+    reportCallProblem(VOICE_PROVIDER_UNCONFIGURED);
+    toasts.value[0].action?.onClick();
+    expect(settingsSubview.value).toBe('providers');
+  });
+
   it('offers no button for a reason no setting fixes', () => {
     toasts.value = [];
     reportCallProblem(CALL_REFUSED);
@@ -313,13 +334,64 @@ describe('the way out of a call that could not run', () => {
 });
 
 describe('why a call ended', () => {
-  it('is reported once the call is already down', async () => {
-    const f = fixture();
-    await f.goLive();
-    f.say({ type: 'error', message: 'No voice model is configured. Set one in Settings.' });
+  const WATCHDOG = 'The voice is not answering. Your question went to Lucidos anyway.';
+
+  it('reports a setup refusal once the call is down, with the settings that fix it', async () => {
+    toasts.value = [];
+    const f = fixture({ onProblem: reportCallProblem });
+    await f.dial();
+    f.say({ type: 'error', message: NO_VOICE_MODEL });
     expect(f.problems).toEqual([]);
     f.close();
-    expect(f.problems).toEqual(['No voice model is configured. Set one in Settings.']);
+    expect(f.problems).toEqual([NO_VOICE_MODEL]);
+    expect(toasts.value).toHaveLength(1);
+    expect(toasts.value[0].action?.label).toBe('Open settings');
+    f.store.dispose();
+  });
+
+  it('reports a provider failure once, when it happens', async () => {
+    const f = fixture();
+    await f.goLive();
+    f.say({ type: 'error', message: 'The voice provider stopped responding.' });
+    expect(f.problems).toEqual(['The voice provider stopped responding.']);
+    f.close();
+    expect(f.problems).toEqual(['The voice provider stopped responding.']);
+    f.store.dispose();
+  });
+
+  it('reports each problem raised while the call is ending', async () => {
+    const f = fixture();
+    await f.goLive();
+    f.store.press();
+    f.say({ type: 'error', message: 'The voice provider stopped responding.' });
+    f.say({ type: 'error', message: 'The call transcript could not be saved.' });
+    f.close();
+    expect(f.problems).toEqual([
+      'The voice provider stopped responding.',
+      'The call transcript could not be saved.',
+    ]);
+    f.store.dispose();
+  });
+
+  it('does not repeat a not-answering notice at the hangup', async () => {
+    const f = fixture();
+    await f.goLive();
+    f.say({ type: 'error', message: WATCHDOG });
+    f.store.press();
+    f.close();
+    expect(f.problems).toEqual([WATCHDOG]);
+    f.store.dispose();
+  });
+
+  it('reports a repeated problem each time, and the toast counts the repeats', async () => {
+    toasts.value = [];
+    const f = fixture({ onProblem: reportCallProblem });
+    await f.goLive();
+    f.say({ type: 'error', message: WATCHDOG });
+    f.say({ type: 'error', message: WATCHDOG });
+    expect(f.problems).toEqual([WATCHDOG, WATCHDOG]);
+    expect(toasts.value).toHaveLength(1);
+    expect(toasts.value[0].count).toBe(2);
     f.store.dispose();
   });
 

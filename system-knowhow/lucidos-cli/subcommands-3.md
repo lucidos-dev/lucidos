@@ -192,8 +192,8 @@ $ lucidos threads create-draft --text "Here is the weekly summary." --image arti
 
 - **The answer is the draft** as `threads drafts --thread` reads it, plus `created` and `retry_key`. Its `snapshot` carries the revision and epoch. Link the owner to it with `[title](link)`.
 - **A retry never clobbers an edit.** The same `--retry-key` from the same thread names the same draft, and returns it as it now stands with `"created":false`. Omit the key and each call makes a new draft. A key whose draft was sent or discarded is refused.
-- **Images** are paths under `data/` (`artifacts/...`), in order, up to 32. Each must be an image the composer takes.
+- **Images** are paths under `data/` (`artifacts/...`), in order, up to 32. Each must be a raster image the engine accepts (such as PNG, JPEG, GIF or WebP), not a browser-only format like SVG.
 - **`--mode claude-code`** makes a coding-agent draft. `--repo` takes a registered external repository's id and `--app` an app id; omit both for the Lucidos source. `--coding-agent` defaults to the owner's default backend.
 - **`--model`, `--effort` and `--provider`** must be picks the send accepts. A chat draft takes `--provider`; a coding-agent draft does not.
-- **Refusals write nothing**: a bad path, a non-image, an unknown model, or an empty draft is a 400 naming the reason. A caller outside a Lucidos thread is a 403.
+- **Refusals write nothing**: a bad path, an unknown model, or an empty draft returns 400. Unsupported or unreadable image bytes return 415, and no attachment in the batch is stored. A caller outside a Lucidos thread gets 403.
 

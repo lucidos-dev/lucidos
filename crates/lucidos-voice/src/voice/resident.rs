@@ -70,11 +70,13 @@ pub async fn build_block(engine: &LucidosEngine, thread_id: uuid::Uuid) -> Strin
         match (section.build)(engine, thread_id).await {
             Ok(body) if body.trim().is_empty() => {}
             Ok(body) => built.push((section.title, body)),
-            Err(e) => log_legacy!(
-                "[Voice] Section '{}' failed: {}. Skipping it",
-                section.id,
-                e
-            ),
+            Err(e) => {
+                log_legacy!("[Voice] Section '{}' failed: {}", section.id, e);
+                built.push((
+                    section.title,
+                    "This information could not be read. Say you do not know if asked.".into(),
+                ));
+            }
         }
     }
     assemble_block(&built)

@@ -6,7 +6,7 @@ vi.mock('../../api/client/control', () => ({ getGatewayStatus: mocks.getGatewayS
 
 const { relayedUpdate } = await import('../store');
 const { resumeRelayedUpdate, watchRelayedUpdate } = await import('./update-relay');
-const { loadRelayedUpdate, saveRelayedUpdate, RELAY_GIVE_UP_MS } = await import('../updateRelay');
+const { loadRelayedUpdate, saveRelayedUpdate, RELAY_GIVE_UP_MS, RELAY_MISSING_GRACE_MS } = await import('../updateRelay');
 
 const MARKER = { id: 'r-1', version: '1.3.0', fromVersion: '1.2.0', since: Date.now() };
 
@@ -44,7 +44,8 @@ describe('watching a relayed update', () => {
     const frame = { version: '1.3.0', phase: 'downloading' as const, downloaded: 1, total: 2 };
     mocks.getGatewayStatus
       .mockResolvedValueOnce(status('1.2.0', { id: 'r-1', version: '1.3.0', state: 'running', progress: frame }))
-      .mockRejectedValueOnce(new Error('the service is restarting'))
+      .mockRejectedValueOnce(new DOMException('status body timed out', 'TimeoutError'))
+      .mockResolvedValueOnce(status('1.2.0', null))
       .mockResolvedValueOnce(status('1.3.0', null));
     const news = vi.fn();
     watchRelayedUpdate(MARKER, news);
@@ -55,12 +56,15 @@ describe('watching a relayed update', () => {
     await vi.advanceTimersByTimeAsync(2_000);
     expect(news).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(2_000);
+    expect(loadRelayedUpdate()?.missingSince).toBe(Date.now());
+    expect(news).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(news).toHaveBeenLastCalledWith({ kind: 'succeeded', version: '1.3.0' });
 
     expect(relayedUpdate.value).toBeNull();
     expect(loadRelayedUpdate()).toBeNull();
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(mocks.getGatewayStatus).toHaveBeenCalledTimes(3);
+    expect(mocks.getGatewayStatus).toHaveBeenCalledTimes(4);
   });
 
   it('reports did-not-run once a gateway outage outlasts the give-up window', async () => {
@@ -73,12 +77,15 @@ describe('watching a relayed update', () => {
     expect(relayedUpdate.value).toBeNull();
   });
 
-  it('picks a request back up after a reload, and looks at once', async () => {
-    saveRelayedUpdate(MARKER);
+  it('keeps the grace already spent before a reload', async () => {
+    saveRelayedUpdate({ ...MARKER, missingSince: Date.now() - RELAY_MISSING_GRACE_MS + 2_000 });
     mocks.getGatewayStatus.mockResolvedValue(status('1.2.0', null));
     const news = vi.fn();
     resumeRelayedUpdate(news);
     await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.getGatewayStatus).toHaveBeenCalledOnce();
+    expect(news).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(news).toHaveBeenCalledWith({ kind: 'did-not-run' });
     expect(loadRelayedUpdate()).toBeNull();
   });

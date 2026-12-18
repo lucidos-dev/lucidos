@@ -33,6 +33,12 @@ not restore the payload.
 
 ## Live transaction mutations
 
+A device can pick an ordinary question option that carries a domain event.
+EventBus writes the answer and every selected option's event in one transaction.
+The events use the domain aggregate and carry the same device actor as the answer.
+The answer service takes the payload from the stored card.
+EventBus rejects picks on overtaken cards.
+
 Thread plan lifecycle commands use `EventBus::emit_with_mutation` to commit
 marker changes with validated event appends. A rejected event cannot write a
 marker; a failed marker mutation rolls back its event.
@@ -54,6 +60,7 @@ event history until the background fill commits its completion marker.
 
 - **Sandbox mode belongs to the session event.** `SessionStarted.sandbox` records the resolved spawn choice without adding a system event or changing permission projections.
   See `system-knowhow/thread-events.md` for the generated wire values; legacy events omit the field.
+- **`ReviewVerdictRecorded`** stores one validated verdict per review turn. The `review` aggregate is keyed by the parent thread ID. `payload.data` carries both thread IDs, reviewer family and model, the frozen commit range, cycle label and round. `verdict.findings` includes category and severity. The event commits before the review response can wake its parent. Invalid or unavailable verdicts do not emit it.
 - **Billing observations are passive thread metadata.** `CodingAgentBillingObserved` records runtime evidence without changing status, recency or section.
   Usage stays on `ContextCaptured`; an observation must never create another metered call.
 - **Direct-port device sessions keep the existing event contract.** Each mint records `PermissionSpent` for an Allow once on its exact workspace, device and lifetime. A valid session supplies the device actor for ordinary input; registration alone supplies no attestation. Targeted widget fit reports require that same device, resolve an in-memory answer, and emit no system event.
@@ -65,6 +72,8 @@ event history until the background fill commits its completion marker.
 - **No card for MCP calls in a non-interactive trigger thread**, or when the server's `auto_approve` flag is set.
 - **Message events exist on chat and coding-agent threads.** `MessageReceived` is the user typing, whichever agent answers. To filter chat threads only, join `thread_summaries` on `source = 'chat' AND is_coding_agent = false`. Use `source IN ('chat','trigger')` to include triggers.
 - **A thread holds one open card** (ADR 0755). Under the append lock, Validate records a `UserQuestionAsked` on a thread with an open card as `UserQuestionQueued`. It refuses an agent permission prompt there with the typed `CardSlotTaken`, and the prompt's site waits and emits again. `engine/card_queue.rs` posts the oldest queued card once the slot frees.
+- **Preparing a question does not open a card** ([ADR 0902](adr/0902-prepared-question-cards.md)). `QuestionCardPrepared` is a thread event with no status change. The native ask resolves it on the same thread after the restore boundary. Admission checks the claim under the append lock and carries `prepared_card` from queue to post.
+- **Open cards live on `thread_summaries.open_cards`.** EventBus maintains the JSONB array in the event append transaction, and replay applies the same projection. Hot open-card checks read that row by primary key.
 - **Prompts and watchdog continuations retire unanswered agent questions in one transaction.** Run-loop follow-ups and both watchdogs call `EventBus::emit_retiring_agent_questions` under the append lock. It prepends `UserQuestionAnswered` (`Superseded` for `CodingAgentPromptSent`, `Canceled` for watchdog `ContinuationRequested`), queued before posted, while leaving engine-raised cards open. Waiters are notified only after commit. Plain `EventBus::emit` retires nothing.
 - **A seeded `ThreadStarted` lands once.** A start carrying `recovered_compose` or `agent_draft` creates its thread under the append lock. When the thread already exists, the append drops the start, so a retry writes no event. A start carrying both seeds is refused.
 - **Sub-thread card openings use the `sub_thread_card` aggregate** (ADR 0817).
@@ -197,6 +206,7 @@ admitted work through the agent host.
 ## Triggers, plugins and dashboards
 
 - **Trigger CRUD events carry `actor`.** That covers `TriggerCreated`, `TriggerUpdated`, `TriggerDeleted`, `TriggerEnabled` and `TriggerDisabled`, aggregate `trigger`. `SystemEvent::to_payload` merges it through `merge_actor`, the contract `TriggerGroup*` shares. The handlers resolve it through `require_user_actor`.
+- Choosing *Always allow for this trigger* on a coding-agent start card commits `TriggerUpdated` with `coding_agent_grant: true`, the trigger projection, and the device's `UserQuestionAnswered` in one transaction. A thread-only choice commits `PermissionGranted` with the answer and leaves the trigger config untouched.
 - **`TriggerExecuted` carries no `actor`.** Its payload is `trigger_id`, `last_run` and `status` (`ok` or `failed`). `replay.rs` rebuilds `TriggerConfig.last_run_status` from it. A legacy event without `status` reads as `None`. Boot stamps an interrupted fire's failed `last_run` with its start time, not recovery time. This marks the cut cron slot as run while leaving later missed slots eligible for catch-up.
 - **`TriggerSlotsSkipped` reports cron slots that passed with no run.** Its payload is `trigger_id`, `trigger_name`, `first_slot`, `last_slot` and `count`, aggregate `trigger`, no `actor`. `scheduler/skipped_slots.rs` emits one per trigger per gap, then a `NotificationCreated` whose tap opens the trigger. It is persisted, so a trigger can fire on it. Its `last_slot` bounds the next report, so a gap is never reported twice.
 - **`plugin_id` on `TriggerCreated` and `TriggerUpdated` marks a plugin-managed trigger** (ADR 0019). Absent means user-created. Install emits them through `resync_plugin_triggers`, and uninstall emits a `TriggerDeleted` per trigger carrying the id (`delete_plugin_triggers`).
@@ -211,7 +221,8 @@ admitted work through the agent host.
 - **`PluginLocalChangesMerged` follows `PluginInstalled`** when the install met a locally edited file. It is persisted because nothing on disk records which files merged. Paths in `conflicted`, `replaced` and `removed` have a copy in `saved_paths`, under `data/artifacts/plugin-local-changes/` with a `.patch` sibling. Paths in `restored` do not, since a deletion has no content.
 - **Marketplace events use aggregate `plugin_marketplace`**, `aggregate_id` the `marketplace_id`. `PluginMarketplaceRegistered` is an upsert: the id hashes the canonical source, so a re-registration rewrites `name` and `source`. It fires on every registration call, as `McpServerRegistered` does. Only `engine::tools::plugins::marketplaces` emits it, as the single write path of `data/config/plugin-marketplaces.json`.
 - **`PluginCatalogScanStarted` and `PluginCatalogScanned` are transient.** They bookend the scan in `scheduler::plugin_updates` and move the Plugins panel's scanning state. A scan runs at startup, every five minutes, on registration and on a stale page open. Persisting them would add a heartbeat row.
-- **Event hook arming (ADR 0746).** `EventHookArmed`, `EventHookDisarmed` and `EventHookRemoved` are persisted, aggregate `event_hook`, `aggregate_id` the hook's slug, and carry `actor`. No table holds the arming: the latest of the three per slug is it (`core::event_hooks::armed_hooks`). `EventHookArmed` names the `content_hash` it binds, so an edited hook reads as changed, not armed. The `/api/v1/hooks` routes emit them with `bus.emit`, because the event is the act, and an agent's act spends the owner's once permission first. No hook may name one of the three.
+- **Event hook arming (ADR 0746).** `EventHookArmed`, `EventHookDisarmed` and `EventHookRemoved` are persisted, aggregate `event_hook`, `aggregate_id` the hook's slug, and carry `actor`. No table holds the arming: `core::event_hooks::armed_hooks` reads the latest of those three event types per slug (`ARMING_EVENT_TYPES`). `EventHookArmed` names the `content_hash` it binds and its `mode` (`enforcing` or `observing`, defaulting to `enforcing`), so an edited hook reads as changed, not armed. The `/api/v1/hooks` routes emit them with `bus.emit`, because the event is the act, and an agent's act spends the owner's once permission first. No hook may name one of the three.
+- **`EventHookObserved` records every non-skipped observing run (ADR 0746).** It is persisted, aggregate `event_hook`, `aggregate_id` the hook's slug. `armed_hooks` and `HookGate` cache invalidation ignore it by filtering to `ARMING_EVENT_TYPES`. Its payload is `slug`, `content_hash`, `event_type`, `thread_id?`, `duration_ms`, `returned_event_count`, `outcome` (`allowed`, `refused`, `needs-input`, `timed-out`, `crashed`, `invalid-answer`, `changed`, `unavailable`), `argument?`, and a bounded secret-masked `reason?`. Condition-mismatched skips emit nothing, and no hook may name or be asked about it.
 - **`EventHookRefused` records every stop (ADR 0746).** It is persisted, aggregate `event_hook_refusal` (`REFUSAL_AGGREGATE`), `aggregate_id` the hook's slug. It is apart from `event_hook`, whose latest row per slug `armed_hooks` reads as the arming. It is not aggregate `thread` either, because many last-word queries read every thread row. Its payload is `slug`, `event_type`, `thread_id?`, `cause`, `reason`, `detail?` and `actor?`, the actor who caused the stopped event. No hook may name it, and no hook is asked about it.
 
   A first message or trigger fire that needs input waits on `UserQuestionAsked` (ADR 0838). The same append records `HookStartParked` for the transcript. Canceling commits `EventHookRefused` with the failed start. For a change hook, needing input is itself a refusal. A child whose first message is refused reports failure to its parent.
@@ -252,7 +263,7 @@ Persisted, and carrying `actor` unless noted. The payload shapes are defined by 
 - **`McpServerStopped` removes the id from every `thread_summaries.enabled_mcp_servers`**, as `McpServerRemoved` does (ADR 0430). Engine shutdown emits none, so threads keep their enabled servers across a restart.
 - **`McpLaunchApproved` fires once per new *launch approval***, from `McpServerStore::approve_launch`. Re-approving a pair it already holds is silent. The payload names the server and the actor, never the fingerprint or the line, since the real line holds sealed env values. The frontend bumps `mcpServersVersion` on it.
 - **`McpServerDisabledToolsChanged` and `PermissionGrantsChanged` carry the resulting set in full**, never a delta, so a reader needs no folding. Settings emits only when the set changes. `McpServerStore::set_tools`, a cache refresh, emits nothing.
-- **Config events carry what Undo needs** (ADR 0623, `engine/config_change.rs`). `McpServerDisabledToolsChanged` adds `previous`, `McpServerRegistered` adds `created`, `RepositoryRemoved` adds `name`, `root_path` and `description` (none on an identity collapse), and `CredentialDeleted` adds `metadata`, never the value. `TriggerUpdated` and `TriggerDeleted` payloads carry `previous`, the config before, as a created payload. A trigger's own actor field rides as `actor_field`.
+- **Config events carry what Undo needs** (ADR 0623, `crates/lucidos-engine-boot/src/engine/config_change.rs`). `McpServerDisabledToolsChanged` adds `previous`, `McpServerRegistered` adds `created`, `RepositoryRemoved` adds `name`, `root_path` and `description` (none on an identity collapse), and `CredentialDeleted` adds `metadata`, never the value. `TriggerUpdated` and `TriggerDeleted` payloads carry `previous`, the config before, as a created payload. A trigger's own actor field rides as `actor_field`.
 - **Standing tool grant changes emit `PermissionGrantsChanged`** (ADR 0677). Settings edits, remembered card picks and revocations use `tool_grants::change_standing`. `grant_file` is a typed `core::GrantFile` whose wire value is its file name. `source` says which path changed it, and `granted_in_thread_id` names the thread a card click came from.
 - **Legacy grant files** are imported at boot and removed after commit. A unique index stamps the import per lane, even for an absent file. After that, the engine removes any leftover files without changing grants.
 - **`ModelCreated`, `ModelUpdated` and `ModelDeleted`** make `spawn_models_registry_subscriber` reload the in-memory `ModelRegistry`, so `RoutingProvider` picks up a re-routed model without a restart.
@@ -273,6 +284,7 @@ Persisted, and carrying `actor` unless noted. The payload shapes are defined by 
 ## Batches and standing applies
 
 - **Apply All.** `ApplyAllBatchStarted` and `ApplyAllBatchCompleted` use aggregate `apply_all_batch`, `aggregate_id` the `batch_id`. The HTTP handler emits `Started`. The driver (`start_apply_all_driver`) advances the batch as `ChangeApplied` and `ChangeApplyFailed` arrive, and emits `Completed` once every member resolves. Without the pair the batch is abandoned at the first conflict.
+- **Tracked single Apply.** `ChangeApplyRequested` records `attempt` (`0` for pre-tracking events, `1` for a fresh Apply, `2` for a boot-recovered retry), `commit_sha`, optional `snapshot_sha`, optional `files`, and optional `batch_id`. `apply_change` and Apply Now emit correlated `ChangeApplyAnswered { change_id, status, request_sequence }` on every return after a persisted request. On startup, `recover_interrupted_applies` inspects open tracked requests and either resumes once with `attempt: 2` or emits `ChangeApplyFailed`.
 - **Standing apply.** Aggregate `standing_apply`, `aggregate_id` the `thread_id`. The sweep that armed it is a field, since cancelling a sweep drops many arms, each reporting on its own thread. Only `engine::standing_apply` emits. Every end of an arm emits exactly one of `Fired` or `Dropped`, because clients clear the armed face only on those.
 
 ## Landing lane and main check
@@ -283,29 +295,48 @@ Persisted, and carrying `actor` unless noted. The payload shapes are defined by 
 - **`LaneBatchFailed`** carries `actor` only for a Cancel (`POST /api/v1/changes/lane/cancel`). Local members get `ChangeUnqueued { reason: batch_failed }`. The source of each remote member reads its result ref and records `ChangeUnqueued`.
 - **`LaneBatchFailureRequested`** stores a remote batch's failure intent before publishing result refs. Recovery retries publication until it can close the batch.
 - **`HardenCertificateCarried`** records the previous and new heads when a disjoint catch-up inherits a full certificate. The event and marker update commit together.
-- **`RemoteChangesLanded`** reports the previous and new main heads for an origin landing that includes a remote member. The main check reads it as a landing.
+- **`RemoteChangesLanded`** reports the previous and new main heads for an origin landing that includes a remote member. Software Factory reads it as a landing.
 - **`LaneArrivalsHeld`** opens the *arrival hold* (ADR 0694). The batch's catch-up changed its hardened head, so it hardens again. Until it ends, the lane queues each clean arrival without a pass, so `main` holds still. Recovery reads every `ChangeQueued` inside an open hold as a held arrival.
 - **`LaneArrivalsReleased`** ends it, with `cause` (`batch_landed`, `batch_failed` or `cap_reached`) and the held `arrivals` in arrival order. The cap is `ARRIVAL_HOLD_CAP`, 15 minutes from the `LaneArrivalsHeld`, restart included. A batch end with no release written also closes the hold on recovery.
 - **Origin-first landing (ADR 0589).** While the gateway holds a pairing, a landing pushes before `main` moves and before `ChangeApplied`. An unreachable `origin` emits nothing: the members stay queued, and the lane snapshot's `waiting_for_origin` says why. Unpaired, the lane lands locally and pushes after.
 - **`MainPushFailed`** (aggregate `main_push`, `aggregate_id` the repository root) reports a failed push after an Apply outside the lane, or after a local-first lane landing. `main` stays moved locally, and the client raises an error toast.
 - **`MainFollowRefused`** (aggregate `main_follow`, `aggregate_id` the repository root) reports that local `main` could not fast-forward to a newer `origin/main`: the two diverged, or an uncommitted edit stood in the way. `main` stays where it was. The follow task sends it once per distinct reason, and the client raises an error toast.
-- **`MainFollowed`** (aggregate `main_follow`, `aggregate_id` the repository root) records that local `main` fast-forwarded from `from_sha` to a newer `origin/main` at `to_sha`, because another gateway landed. The main check reads it as a landing, live and after a restart (ADR 0694).
-- **`MainCheckSuperseded`** (aggregate `main_check`, `aggregate_id` the check id) records that a newer `main` at `to_sha` cancelled the running main check before its first test job started. It is no verdict: the next check starts on the newer `main` at once, from the same base. A check whose tests started always runs to its verdict (ADR 0694).
-- **Main check (ADR 0464).** Aggregate `main_check`, `aggregate_id` the `check_id`. Only `engine::main_check` emits `MainCheckStarted`, `RunLinked`, `Passed`, `Failed`, `Abandoned`, `RedClosed` and `RepairStarted`. It keeps no table. Recovery folds them with every `ChangeApplied` that carries a `landing_merge_sha`.
-During the Software Factory shadow, `FactoryMainCheckObserved` records the
-source commit range, GitHub run, parsed verdict and findings, and whether
-they match the engine. When artifacts are unavailable, `matches` is null.
-The optional `source` field names the fire that wrote the receipt,
-`schedule` or `webhook`. The dedicated signed GitHub webhook emits
-`FactoryMainCheckWorkflowCompleted` with the delivery body under `payload`.
-These domain events grant no coverage and start no repair.
+- **`MainFollowed`** (aggregate `main_follow`, `aggregate_id` the repository root) records that local `main` fast-forwarded from `from_sha` to a newer `origin/main` at `to_sha`, because another gateway landed. Software Factory reads it as a landing, including on scheduled catch-up (ADR 0694).
 
-- **`MainCheckStarted`** runs `scripts/main-check.sh <to_sha>`. `from_sha` is `main` as the last check with a verdict saw it.
-- **`MainCheckRunLinked`** records the workflow run. Engine shutdown then detaches, and the next start reattaches with `main-check.sh <to_sha> --attach <run_url> <branch>`.
-- **`MainCheckPassed` records flaky tests** that failed once and passed a retry, and the repair owner its findings attach to. Nothing records that thread's close. Recovery derives it from a landing by that thread, or from its archive or delete.
-- **`MainCheckFailed` schedules or updates one repair.** Checks continue while red. `MainCheckRedClosed.reason` is `fix_landed`, `closed`, or `passed_on_newer_main`.
-- **`fix_thread_id` on `MainCheckFailed`, `MainCheckPassed` and `MainCheckRedClosed`** names the repair each one reports to. A working repair arms one event wait on all three, filtered on `fix_thread_id`. Each later finding and the close then reach it while it works (ADR 0694). Rows written before the field have none.
-- **`MainCheckAbandoned` is no verdict.** It covers GitHub down, a refused push, or a restart before the run was linked. It starts nothing by itself.
+### Software Factory main check (ADR 0464)
+
+The owner-authorized Factory trigger writes `FactoryMainCheck*` domain facts
+and owns dispatch, settlement, and repairs. It reads landings and check facts
+through `GET /api/v1/events/query?after_restore=true`, which returns
+`{events, restore_boundary_sequence}`. The default query still returns just
+an array. The scoped read fails if the restore boundary cannot be read.
+
+- The signed GitHub webhook emits `FactoryMainCheckWorkflowCompleted` with
+  the delivery body under `payload`. It wakes the trigger but is not a verdict.
+- `FactoryMainCheckFailed`, `FactoryMainCheckPassed` and
+  `FactoryMainCheckRedClosed` each match the corresponding legacy subscription.
+  Deliveries report the actual event name and keep the original conditions,
+  including filters on `fix_thread_id`.
+- `FactoryMainCheckPassed`, `FactoryMainCheckFailed` and
+  `FactoryMainCheckAbandoned` carry the checked `from_sha` and `to_sha`
+  commit range.
+- Historical `FactoryMainCheckObserved` receipts compared the parsed verdict
+  and findings with the built-in engine during shadow operation. `matches`
+  could be null when artifacts were unavailable.
+
+### Historical typed main-check events
+
+The retired producer used aggregate `main_check`, keyed by `check_id`. Its
+`MainCheckStarted` and `MainCheckRunLinked` rows identify the range and GitHub
+run. Factory can pick up an unsettled linked run without a custody seal.
+`MainCheckSuperseded` recorded a canceled pre-test run; `factory_handoff: true`
+recorded a legacy handoff instead. Neither is a verdict.
+
+`MainCheckPassed`, `MainCheckFailed` and `MainCheckRedClosed` retain their
+historical payloads, including `closed` as a historical close reason.
+`MainCheckAbandoned` is no verdict. Boot settlement still writes it for a
+legacy run restored from before the boundary, without dispatching or
+reattaching it.
 
 ## Build and version facts
 
@@ -354,14 +385,18 @@ Unless noted, these are dev-only by construction (`refresh_served_frontend_after
 
 ### Main repair admission (ADR 0682)
 
-`MainCheckRepairStarted` is a persisted `main_check` event keyed by `check_id`.
-It carries `fix_thread_id`, `started_by` (`auto` or `fix-now`), and the owner's actor for Fix now.
-It has no thread projection effect. A successful emit authorizes the first repair prompt.
+`FactoryMainCheckRepairStarted` records the repair owner before its first
+prompt. Durable start provenance controls the repair's build slot class on
+resume, successor, and child spawn.
 
-Checks continue while red. Continued failures keep their repair owner.
-A later pass closes red with `passed_on_newer_main`; failed verdicts remain failed.
-`MainCheckFailed.superseded_by_fix` optionally records a fix that landed during an older check.
-Such a failure cannot reopen red. Old payloads still require `fix_thread_id`.
+Checks continue while red. Continued failures keep their repair owner. A
+landed repair or a newer pass closes red. A failed verdict remains failed;
+`superseded_by_fix` records a fix that landed during an older check, so that
+failure cannot reopen red.
+
+Historical `MainCheckRepairStarted` rows are keyed by `check_id` and retain
+`fix_thread_id`, `started_by` (`auto` or `fix-now`), and the owner actor for
+manual starts. They still determine build class for carried repairs.
 
 
 ### Memory extraction failures

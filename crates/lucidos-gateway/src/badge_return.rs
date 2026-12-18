@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use crate::error::ApiError;
 use crate::gateway_protocol::{AuthenticatedGateway, GATEWAY_API_PREFIX};
 use crate::server::GatewayState;
+use lucidos_gateway_base::error::ApiError;
 
 pub(crate) const REGISTER_PATH: &str = "/badge-return-route";
 pub(crate) const LOOKUP_PATH: &str = "/badge-unread-total";

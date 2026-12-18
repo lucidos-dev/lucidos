@@ -5,7 +5,8 @@ import {
   MOBILE_VIEWS, PANE_INDEX, PANE_COUNT, type MobileView,
   focusedPane, type FocusedPane,
   activeMenuItem, panelOverlay, settingsSubview,
-  drawerGrouping, setDrawerGrouping, showToast, dismissToast,
+  drawerGrouping, setDrawerGrouping,
+  showToast, dismissToast,
 } from '../store';
 import { setDashboardRailShown } from '../dashboardRail';
 import { contentViewKey } from '../../components/layout/contentViewKey';
@@ -28,7 +29,7 @@ import { markNavigationStart } from '../../utils/navigationMarks';
 import { threadFilterPanelOpen, openThreadFilterPanel, toggleThreadFilterPanel } from '../threadFilterPanel';
 import { openThreadSearch, closeThreadSearch, focusThreadSearchInput } from '../threadSearch';
 
-function focusPaneAndControl(pane: FocusedPane): void {
+export function focusPaneAndControl(pane: FocusedPane): void {
   focusedPane.value = pane;
   focusPaneMainControl(pane);
 }

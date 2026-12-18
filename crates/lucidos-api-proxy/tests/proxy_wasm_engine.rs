@@ -1,5 +1,5 @@
+use lucidos_api_proxy::__wasm_test_internals::*;
 use lucidos_api_proxy::api::wasm_test_internals::*;
-use lucidos_engine::__wasm_test_internals::*;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -418,14 +418,17 @@ struct FreezeMeter {
 
 impl FreezeMeter {
     fn start() -> Self {
+        let started = Instant::now();
         let log = Arc::new(Mutex::new(FreezeLog {
             freezes: Vec::new(),
-            seen_until: Instant::now(),
+            seen_until: started,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (meter_log, meter_stop) = (log.clone(), stop.clone());
+        // INVARIANT: the thread measures from `started`, not from its own first run.
+        // A late-scheduled meter thread is itself a freeze and must be counted.
         std::thread::spawn(move || {
-            let mut last = Instant::now();
+            let mut last = started;
             while !meter_stop.load(Ordering::Relaxed) {
                 std::thread::sleep(METER_TICK);
                 let now = Instant::now();

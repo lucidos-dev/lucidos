@@ -193,6 +193,8 @@ describe('sitePick', () => {
 
   it('gives no other site a default, the read decision included', () => {
     expect(sitePick('read-decision', NO_PREFS, ['openai', 'openrouter'])).toBeNull();
+    expect(sitePick('prose-handoff', NO_PREFS, ['openai', 'openrouter'])).toBeNull();
+    expect(sitePick('voice-answer-check', NO_PREFS, ['openai', 'openrouter'])).toBeNull();
     expect(sitePick('command-guard', NO_PREFS, ['openai', 'openrouter'])).toBeNull();
     expect(sitePick('query-classification', NO_PREFS, ['openai', 'openrouter'])).toBeNull();
   });
@@ -219,6 +221,16 @@ describe('systemOneConsumers', () => {
     const prefs = loaded({ judgment_read_decision: 'openai' });
     expect(systemOneConsumers('openai', prefs, true, null)).toEqual(['Read decision']);
     expect(systemOneConsumers('typesafe', prefs, false, null)).toEqual([]);
+  });
+
+  it('names prose handoff on the provider the user picked', () => {
+    const prefs = loaded({ [JUDGMENT_PREFERENCE_KEY['prose-handoff']]: 'openai' });
+    expect(systemOneConsumers('openai', prefs, true, null)).toEqual(['Prose handoff']);
+  });
+
+  it('names the voice answer check on the provider the user picked', () => {
+    const prefs = loaded({ [JUDGMENT_PREFERENCE_KEY['voice-answer-check']]: 'openai' });
+    expect(systemOneConsumers('openai', prefs, true, null)).toEqual(['Voice answer check']);
   });
 
   it('names each site picked on that provider, and only those', () => {

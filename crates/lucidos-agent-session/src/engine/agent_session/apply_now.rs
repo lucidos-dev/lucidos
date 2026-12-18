@@ -1,15 +1,16 @@
-use super::lifecycle::foreign_worktree_reason;
+use super::lifecycle::{foreign_worktree_reason, watchdog_limits_for_session};
 use crate::engine::change_ops::{
-    apply_must_harden, branch_is_hardened, now_epoch_millis, MergeOwnership, PlanFloor,
-    ProposalHold, ProposeOutcome, MERGE_OWNED_BY_RESOLVER_MESSAGE,
+    apply_must_harden, now_epoch_millis, MergeOwnership, PlanFloor, ProposalHold, ProposeOutcome,
+    MERGE_OWNED_BY_RESOLVER_MESSAGE,
 };
 use crate::engine::coding_turn_end::send_awaited_prompt;
 use crate::engine::git_ops::{
-    auto_commit_preserving_marker, auto_commit_safe_files_if_dirty, branch_changed_files,
-    branch_head_sha, catchup_and_ff_to_main, commit_worktree_or_err, commits_in_range,
-    default_local_branch, describe_branch_changes, files_have_client_update, files_require_restart,
-    git_answer, git_answer_when_ok, git_cmd, git_ran_ok, has_branch_commits, lands_plan_files_only,
-    push_main_in_background, resolution_merged_main, worktree_current_branch,
+    auto_commit_preserving_marker, auto_commit_safe_files_if_dirty, branch_changed_files_checked,
+    branch_head_sha, catchup_and_ff_to_main, catchup_and_ff_to_main_pinned, commit_worktree_or_err,
+    commits_in_range, default_local_branch, describe_branch_changes, files_have_client_update,
+    files_require_restart, git_answer, git_answer_when_ok, git_cmd, git_ran_ok, has_branch_commits,
+    lands_plan_files_only, push_main_in_background, resolution_merged_main,
+    worktree_current_branch, HardenCertificate, HardenTier,
 };
 use crate::engine::in_place_merge::emit_apply_now_ended;
 use crate::engine::in_place_merge::{decide_in_place_merge_claim, InPlaceMergeClaim};
@@ -20,6 +21,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+const APPLY_INACTIVITY_LIMIT_MS: i64 = 600_000;
+
+pub(crate) fn apply_inactivity_limit_ms(is_persistent: bool) -> i64 {
+    watchdog_limits_for_session(
+        APPLY_INACTIVITY_LIMIT_MS,
+        APPLY_INACTIVITY_LIMIT_MS,
+        is_persistent,
+    )
+    .0
+}
 
 pub(crate) fn apply_inactivity_timeout_minutes(
     now_ms: i64,
@@ -136,6 +148,29 @@ pub(crate) impl LucidosEngine {
 
                     let pending = self.changes().pending_for_thread(thread_id).await?;
                     if !pending.is_empty() {
+                        if let Some(kind) = pending
+                            .iter()
+                            .find_map(|change| self.apply_claims().held_kind(change.id))
+                        {
+                            use crate::engine::change_ops::apply_claim::ApplyClaimKind;
+                            let message = match kind {
+                                ApplyClaimKind::Apply => {
+                                    crate::engine::session_claim_refusal::APPLY_IN_PROGRESS_MESSAGE
+                                }
+                                ApplyClaimKind::Discard => {
+                                    crate::engine::session_claim_refusal::DISCARD_IN_PROGRESS_MESSAGE
+                                }
+                                ApplyClaimKind::SetAside => {
+                                    "This change is being set aside. Try again once it has finished"
+                                }
+                            };
+                            log_legacy!(
+                                "[ApplyNow] Refused for thread {}: pending change claim held ({:?})",
+                                thread_id,
+                                kind
+                            );
+                            return Err(message.into());
+                        }
                         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
                         let engine = self.clone_arc();
                         let actor = actor.clone();
@@ -211,8 +246,13 @@ pub(crate) impl LucidosEngine {
                 release_change_claim(&mut *engine.agent_sessions.lock().await, thread_id, &msg_tx);
                 return;
             }
+            let tracked_request = std::sync::Arc::new(std::sync::Mutex::new(None::<(Uuid, i64)>));
+            let tracked_for_inner = tracked_request.clone();
+            let tracked_claim = std::sync::Arc::new(tokio::sync::Mutex::new(
+                None::<crate::engine::change_ops::apply_claim::ApplyClaim>,
+            ));
+            let claim_for_inner = tracked_claim.clone();
             let panic_result = std::panic::AssertUnwindSafe(async {
-                let inactivity_limit_ms: i64 = 600_000;
                 let apply_started_ms = now_epoch_millis();
                 let inner_fut = engine.apply_now_inner(
                     thread_id,
@@ -221,6 +261,8 @@ pub(crate) impl LucidosEngine {
                     &repo_root,
                     &msg_tx,
                     actor.clone(),
+                    &tracked_for_inner,
+                    &claim_for_inner,
                 );
                 tokio::pin!(inner_fut);
 
@@ -228,6 +270,15 @@ pub(crate) impl LucidosEngine {
                     match tokio::time::timeout(Duration::from_secs(30), &mut inner_fut).await {
                         Ok(result) => break result,
                         Err(_) => {
+                            let is_persistent = engine
+                                .agent_sessions
+                                .lock()
+                                .await
+                                .get(&thread_id)
+                                .is_some_and(
+                                    crate::engine::types::AgentSession::is_persistent_reasoning,
+                                );
+                            let inactivity_limit_ms = apply_inactivity_limit_ms(is_persistent);
                             let last_ms = last_event_at.load(std::sync::atomic::Ordering::Relaxed);
                             if let Some(minutes) = apply_inactivity_timeout_minutes(
                                 now_epoch_millis(),
@@ -246,16 +297,42 @@ pub(crate) impl LucidosEngine {
                 }
             });
 
-            let result: Result<(), Box<dyn std::error::Error + Send + Sync>> =
-                match futures::FutureExt::catch_unwind(panic_result).await {
-                    Ok(inner) => inner,
-                    Err(_) => Err("apply_now_inner panicked".into()),
+            let result: Result<
+                Option<crate::engine::thread_events::ApplyAnswerStatus>,
+                Box<dyn std::error::Error + Send + Sync>,
+            > = match futures::FutureExt::catch_unwind(panic_result).await {
+                Ok(inner) => inner,
+                Err(_) => Err("apply_now_inner panicked".into()),
+            };
+
+            // INVARIANT: Hold the per-change claim across ChangeApplyAnswered
+            // and any wrapper ChangeApplyFailed. A timeout or panic must not
+            // drop the claim and let a late failure close a newer Apply.
+            let mut held_claim = tracked_claim.lock().await;
+            let answered = tracked_request
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some((change_id, req_seq)) = answered {
+                let status = match &result {
+                    Ok(Some(status)) => *status,
+                    Ok(None) | Err(_) => crate::engine::thread_events::ApplyAnswerStatus::Error,
                 };
-
-            release_change_claim(&mut *engine.agent_sessions.lock().await, thread_id, &msg_tx);
-
+                crate::engine::thread_events::emit_change_apply_answered(
+                    &engine.event_bus,
+                    thread_id,
+                    change_id,
+                    status,
+                    Some(req_seq),
+                )
+                .await;
+            }
             if let Err(e) = result {
                 log_legacy!("[ApplyNow] Failed for thread {}: {}", thread_id, e);
+                let failed_change_id = held_claim
+                    .as_ref()
+                    .map(|c| c.change_id().to_string())
+                    .unwrap_or_default();
                 engine
                     .event_bus
                     .emit_or_log(
@@ -265,7 +342,7 @@ pub(crate) impl LucidosEngine {
                                 pre_merge_sha: None,
                                 post_merge_sha: None,
                                 landing_merge_sha: None,
-                                change_id: String::new(),
+                                change_id: failed_change_id,
                                 error: format!("Apply failed: {}", e),
                                 actor: actor.clone(),
                             },
@@ -275,6 +352,9 @@ pub(crate) impl LucidosEngine {
                     )
                     .await;
             }
+            held_claim.take();
+            drop(held_claim);
+            release_change_claim(&mut *engine.agent_sessions.lock().await, thread_id, &msg_tx);
             engine
                 .emit_apply_now_ended(thread_id, ApplyNowOutcome::Finished)
                 .await;
@@ -302,8 +382,18 @@ pub(crate) impl LucidosEngine {
                 change.id,
                 thread_id
             );
-            if let Err(e) = self.apply_change(change.id, actor.clone()).await {
-                log_legacy!("[ApplyNow] apply_change for {} failed: {}", change.id, e);
+            match self.apply_change(change.id, actor.clone()).await {
+                Ok(result) if result.status == crate::engine::ApplyStatus::Conflict => {
+                    log_legacy!(
+                        "[ApplyNow] apply_change for {} returned Conflict: {}",
+                        change.id,
+                        result.message
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log_legacy!("[ApplyNow] apply_change for {} failed: {}", change.id, e);
+                }
             }
         }
     }
@@ -337,6 +427,114 @@ pub(crate) impl LucidosEngine {
         commit_after_prompt_turn(answered, worktree_path, context).await
     }
 
+    async fn ensure_repo_root_clean_for_apply_now(
+        &self,
+        thread_id: Uuid,
+        change_id: Uuid,
+        repo_root: &Path,
+        actor: &Option<MessageOrigin>,
+    ) -> bool {
+        self.commit_dirty_logged("Coding agent changes", "apply_now auto-commit")
+            .await;
+        let dirty = {
+            let _main = crate::engine::git_ops::MAIN_LOCKS.lock_main().await;
+            auto_commit_safe_files_if_dirty(repo_root).await
+        };
+        if dirty {
+            let msg = "Cannot merge: the repository has uncommitted changes. Commit or stash them first, then try again.";
+            self.emit_apply_failed(thread_id, change_id, msg, actor.clone(), None)
+                .await;
+            return false;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_resolved_apply_hooks(
+        &self,
+        thread_id: Uuid,
+        change_id: Uuid,
+        repo_root: &Path,
+        worktree_path: &Path,
+        change_branch_name: &str,
+        resolved_branch_name: &str,
+        actor: Option<MessageOrigin>,
+    ) -> Result<Option<(String, i64)>, Box<dyn std::error::Error + Send + Sync>> {
+        if !self
+            .event_bus
+            .hooks_armed_on("ChangeApplyRequested")
+            .await?
+        {
+            return Ok(None);
+        }
+        if !matches!(
+            crate::engine::git_ops::worktree_dirtiness(worktree_path).await,
+            crate::engine::git_ops::GitAnswer::No
+        ) {
+            return Err(
+                "Could not verify a clean worktree for the resolved merge snapshot.".into(),
+            );
+        }
+        if crate::engine::git_ops::worktree_current_branch(worktree_path)
+            .await
+            .as_deref()
+            != Some(resolved_branch_name)
+        {
+            return Err("Branch moved away from the resolved merge worktree.".into());
+        }
+        let resolved_sha = branch_head_sha(worktree_path, "HEAD")
+            .await
+            .ok_or("Could not read the resolved merge snapshot.")?;
+        if branch_head_sha(repo_root, resolved_branch_name)
+            .await
+            .as_deref()
+            != Some(resolved_sha.as_str())
+        {
+            return Err("Branch moved away from the resolved merge worktree.".into());
+        }
+        let batch_id_raw: Option<String> = sqlx::query_scalar(
+            "SELECT NULLIF(payload->>'batch_id', '') \
+             FROM events \
+             WHERE aggregate = 'thread' \
+               AND thread_id = $1 \
+               AND event_type = 'ChangeApplyRequested' \
+               AND payload->>'change_id' = $2 \
+             ORDER BY sequence DESC \
+             LIMIT 1",
+        )
+        .bind(thread_id)
+        .bind(change_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        let batch_id = match batch_id_raw {
+            Some(raw) => Some(Uuid::parse_str(&raw)?),
+            None => None,
+        };
+        let files = branch_changed_files_checked(repo_root, &resolved_sha).await?;
+        let event = crate::engine::thread_events::ThreadEvent::ChangeApplyRequested {
+            change_id: change_id.to_string(),
+            branch_name: change_branch_name.to_owned(),
+            repo_root: repo_root.to_string_lossy().into_owned(),
+            attempt: 1,
+            commit_sha: Some(resolved_sha.clone()),
+            snapshot_sha: Some(resolved_sha.clone()),
+            files: Some(files),
+            batch_id,
+        };
+        let seq = crate::engine::thread_events::emit_apply_request_with_built_in_refused(
+            &self.event_bus,
+            thread_id,
+            event,
+            actor,
+            Some(false),
+        )
+        .await
+        .map_err(|refusal| refusal.to_string())?;
+        Ok(Some((resolved_sha, seq)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn apply_now_inner(
         self: &Arc<Self>,
         thread_id: Uuid,
@@ -345,9 +543,16 @@ pub(crate) impl LucidosEngine {
         repo_root: &Path,
         msg_tx: &tokio::sync::mpsc::UnboundedSender<AgentUserInput>,
         actor: Option<MessageOrigin>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        tracked_request: &std::sync::Mutex<Option<(Uuid, i64)>>,
+        tracked_claim: &tokio::sync::Mutex<
+            Option<crate::engine::change_ops::apply_claim::ApplyClaim>,
+        >,
+    ) -> Result<
+        Option<crate::engine::thread_events::ApplyAnswerStatus>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         use crate::engine::event_bus::BusEvent;
-        use crate::engine::thread_events::{EventMeta, ThreadEvent};
+        use crate::engine::thread_events::{ApplyAnswerStatus, EventMeta, ThreadEvent};
 
         let pending = match self.changes().get_pending_by_branch(branch_name).await {
             Ok(row) => row.is_some(),
@@ -360,7 +565,7 @@ pub(crate) impl LucidosEngine {
             let error = self.nothing_proposed_refusal(thread_id).await;
             self.refuse_apply_now(thread_id, worktree_path, error, actor)
                 .await;
-            return Ok(());
+            return Ok(None);
         }
 
         if crate::engine::handoff_state::handed_off(&self.pool, thread_id).await {
@@ -371,7 +576,7 @@ pub(crate) impl LucidosEngine {
                 actor,
             )
             .await;
-            return Ok(());
+            return Ok(None);
         }
 
         auto_commit_preserving_marker(
@@ -385,20 +590,33 @@ pub(crate) impl LucidosEngine {
 
         let kind_ctx =
             crate::engine::change_ops::load_apply_kind_context(&self.pool, Some(thread_id)).await;
-        let landing = self.landing_files(repo_root, branch_name).await;
+        let in_lane =
+            crate::engine::landing_lane::takes_landing_lane(&kind_ctx, repo_root, self.repo_root());
+        let mut snapshot_sha = branch_head_sha(worktree_path, "HEAD")
+            .await
+            .ok_or("Could not read the branch head for Apply Now")?;
+        let mut changed_files = branch_changed_files_checked(repo_root, &snapshot_sha).await?;
         let (floor, marker) = self.plan_floor(&kind_ctx, repo_root, branch_name).await;
-        let floor = floor.with_landing(landing.as_deref().unwrap_or_default());
+        let floor = floor.with_landing(&changed_files);
         if !matches!(floor, PlanFloor::Clear(kind) if kind.is_file_bounded()) {
             self.observe_apply_plan(
                 thread_id,
                 kind_ctx.kind,
                 &marker,
-                landing.as_deref(),
+                Some(&changed_files),
                 matches!(floor, PlanFloor::Held(_)),
             )
             .await;
         }
         if let PlanFloor::Held(hold) = floor {
+            self.observe_held_apply_now(
+                thread_id,
+                branch_name,
+                repo_root,
+                &snapshot_sha,
+                &changed_files,
+            )
+            .await;
             self.refuse_apply_now_for_hold(
                 thread_id,
                 worktree_path,
@@ -406,9 +624,9 @@ pub(crate) impl LucidosEngine {
                 actor,
             )
             .await;
-            return Ok(());
+            return Ok(None);
         }
-        if !lands_plan_files_only(landing.as_deref().unwrap_or_default())
+        if !lands_plan_files_only(&changed_files)
             && crate::engine::integrated::thread_is_integrated(&self.pool, thread_id).await
         {
             self.refuse_apply_now_for_hold(
@@ -418,17 +636,45 @@ pub(crate) impl LucidosEngine {
                 actor,
             )
             .await;
-            return Ok(());
+            return Ok(None);
         }
 
-        let mut hardened = !kind_ctx.is_app()
-            && branch_is_hardened(&self.pool, self.changes(), repo_root, branch_name).await;
-        if apply_must_harden(&kind_ctx, hardened, landing.as_deref()) {
+        let hardened = !kind_ctx.is_app()
+            && HardenCertificate::load(&self.pool, repo_root, branch_name)
+                .await
+                .is_some_and(|c| c.covers(&snapshot_sha, HardenTier::Full));
+        if apply_must_harden(&kind_ctx, hardened, Some(&changed_files)) {
+            let unhardened_sha = snapshot_sha.clone();
+            self.observe_held_apply_now(
+                thread_id,
+                branch_name,
+                repo_root,
+                &unhardened_sha,
+                &changed_files,
+            )
+            .await;
             let answered = self.request_hardening_in_session(thread_id, msg_tx).await?;
             self.wait_and_commit(answered, worktree_path, "waiting for hardening")
                 .await?;
 
-            if !branch_is_hardened(&self.pool, self.changes(), repo_root, branch_name).await {
+            snapshot_sha = branch_head_sha(worktree_path, "HEAD")
+                .await
+                .ok_or("Could not read the branch head after hardening")?;
+            changed_files = branch_changed_files_checked(repo_root, &snapshot_sha).await?;
+            let hardened = HardenCertificate::load(&self.pool, repo_root, branch_name)
+                .await
+                .is_some_and(|c| c.covers(&snapshot_sha, HardenTier::Full));
+            if apply_must_harden(&kind_ctx, hardened, Some(&changed_files)) {
+                if snapshot_sha != unhardened_sha {
+                    self.observe_held_apply_now(
+                        thread_id,
+                        branch_name,
+                        repo_root,
+                        &snapshot_sha,
+                        &changed_files,
+                    )
+                    .await;
+                }
                 log_legacy!(
                     "[ApplyNow] Hardening session ended without writing marker for branch {} — aborting apply",
                     branch_name
@@ -438,12 +684,12 @@ pub(crate) impl LucidosEngine {
                     "",
                     actor.clone(),
                     "[ApplyNow] ChangeApplyFailed (incomplete hardening)",
+                    None,
                 )
                 .await;
                 self.mark_session_idle(thread_id, worktree_path).await;
-                return Ok(());
+                return Ok(None);
             }
-            hardened = true;
         }
 
         let still_dirty = git_answer_when_ok(
@@ -479,7 +725,7 @@ pub(crate) impl LucidosEngine {
                 )
                 .await;
             self.mark_session_idle(thread_id, worktree_path).await;
-            return Ok(());
+            return Ok(None);
         }
 
         let has_commits = has_branch_commits(repo_root, branch_name).await;
@@ -498,34 +744,88 @@ pub(crate) impl LucidosEngine {
                     Vec::new()
                 })
                 .into_iter()
-                .next();
+                .find(|change| change.branch_name == branch_name);
             let pending_change = match pending_change {
                 Some(change) => match self.claim_pending_change(change.id).await? {
-                    Some(claim) => Some((change, claim)),
+                    Some(claim) => {
+                        *tracked_claim.lock().await = Some(claim);
+                        Some(change)
+                    }
                     None => {
                         log_legacy!(
                             "[ApplyNow] Change {} is being applied elsewhere or was resolved; leaving it to that path",
                             change.id
                         );
-                        return Ok(());
+                        return Ok(None);
                     }
                 },
                 None => None,
             };
-            if let Some((change, claim)) = pending_change {
-                if let Err(refusal) = crate::engine::thread_events::emit_change_apply_requested(
+            let mut tracked_change_id = None;
+            if let Some(change) = pending_change {
+                let queued = if in_lane {
+                    crate::engine::landing_lane::queued_snapshot(self.pool(), thread_id, change.id)
+                        .await?
+                } else {
+                    None
+                };
+                let queued_files = if let Some(sha) = &queued {
+                    Some(branch_changed_files_checked(repo_root, sha).await?)
+                } else {
+                    None
+                };
+                match crate::engine::thread_events::emit_change_apply_requested_at(
                     &self.event_bus,
                     thread_id,
                     change.id,
                     &change.branch_name,
                     &change.repo_root,
+                    queued.as_deref().unwrap_or(&snapshot_sha),
+                    queued_files.as_deref().unwrap_or(&changed_files),
                     actor.clone(),
+                    Some(false),
                 )
                 .await
                 {
-                    self.emit_apply_failed(thread_id, change.id, &refusal.to_string(), actor)
+                    Ok(seq) => {
+                        *tracked_request.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((change.id, seq));
+                        tracked_change_id = Some(change.id);
+                    }
+                    Err(refusal) => {
+                        self.emit_apply_failed(
+                            thread_id,
+                            change.id,
+                            &refusal.to_string(),
+                            actor,
+                            None,
+                        )
                         .await;
-                    return Ok(());
+                        return Ok(None);
+                    }
+                }
+                if let Some(queued_sha) = queued {
+                    if !self
+                        .ensure_repo_root_clean_for_apply_now(
+                            thread_id, change.id, repo_root, &actor,
+                        )
+                        .await
+                    {
+                        return Ok(Some(ApplyAnswerStatus::Error));
+                    }
+                    return Ok(Some(
+                        self.apply_now_through_lane(
+                            thread_id,
+                            change.id,
+                            tracked_claim,
+                            worktree_path,
+                            branch_name,
+                            actor,
+                            queued_sha,
+                            true,
+                        )
+                        .await,
+                    ));
                 }
                 let already_on_main = change.files.is_empty()
                     || crate::engine::git_ops::main_history_touches_files(repo_root, &change.files)
@@ -536,9 +836,11 @@ pub(crate) impl LucidosEngine {
                         branch_name,
                         change.id
                     );
-                    if let Err(error) = self
-                        .emit_change_applied(
-                            &claim,
+                    let applied_result = {
+                        let claim_guard = tracked_claim.lock().await;
+                        let claim = claim_guard.as_ref().expect("apply claim held");
+                        self.emit_change_applied(
+                            claim,
                             thread_id,
                             false,
                             false,
@@ -548,15 +850,16 @@ pub(crate) impl LucidosEngine {
                             None,
                         )
                         .await
-                    {
+                    };
+                    if let Err(error) = applied_result {
                         log_legacy!("[ApplyNow] Could not record merged change: {}", error);
-                        return Ok(());
+                        return Ok(Some(ApplyAnswerStatus::Error));
                     }
                     self.reset_worktree_and_idle(thread_id, worktree_path, branch_name)
                         .await;
                     push_main_in_background(repo_root, &self.event_bus);
                     self.broadcast_changes_updated().await;
-                    return Ok(());
+                    return Ok(Some(ApplyAnswerStatus::Noop));
                 }
             }
 
@@ -572,7 +875,9 @@ pub(crate) impl LucidosEngine {
                             pre_merge_sha: None,
                             post_merge_sha: None,
                             landing_merge_sha: None,
-                            change_id: String::new(),
+                            change_id: tracked_change_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_else(String::new),
                             error: "No changes to apply — branch is already merged".to_string(),
                             actor: actor.clone(),
                         },
@@ -583,14 +888,13 @@ pub(crate) impl LucidosEngine {
                 .await;
             self.reset_worktree_and_idle(thread_id, worktree_path, branch_name)
                 .await;
-            return Ok(());
+            return Ok(tracked_change_id.map(|_| ApplyAnswerStatus::Error));
         }
 
         // INVARIANT: Recovery tests use this boundary: // Step 4: Propose change
-        let changed_files = branch_changed_files(repo_root, branch_name).await;
         let requires_restart = files_require_restart(&changed_files);
         let base = default_local_branch(repo_root).await;
-        let log_range = format!("{}..{}", base, branch_name);
+        let log_range = format!("{}..{}", base, snapshot_sha);
         let description =
             describe_branch_changes(repo_root, &log_range, "Applied changes", None).await;
 
@@ -605,18 +909,28 @@ pub(crate) impl LucidosEngine {
                     files: &changed_files,
                     requires_restart,
                     channel: EventChannel::CODING_AGENT,
-                    hardened,
+                    head_sha: Some(&snapshot_sha),
                     origin: None,
                 },
                 crate::engine::change_ops::HoldReentry::default(),
             )
             .await?;
-        let change_id = match outcome {
-            ProposeOutcome::Proposed(id) => id,
+        let (change_id, queued_retry) = match outcome {
+            ProposeOutcome::Proposed(id) => (id, false),
             ProposeOutcome::Held(hold) => {
+                if matches!(hold, ProposalHold::Plan(_) | ProposalHold::HardeningMissing) {
+                    self.observe_held_apply_now(
+                        thread_id,
+                        branch_name,
+                        repo_root,
+                        &snapshot_sha,
+                        &changed_files,
+                    )
+                    .await;
+                }
                 self.refuse_apply_now_for_hold(thread_id, worktree_path, hold, actor)
                     .await;
-                return Ok(());
+                return Ok(None);
             }
             ProposeOutcome::Unfinished => {
                 return Err("propose_change never withholds a finished turn".into());
@@ -624,86 +938,122 @@ pub(crate) impl LucidosEngine {
             ProposeOutcome::Refused(refusal) => {
                 self.refuse_apply_now(thread_id, worktree_path, &refusal.to_string(), actor)
                     .await;
-                return Ok(());
+                return Ok(None);
             }
-            ProposeOutcome::AwaitingLanding(id) => id,
+            ProposeOutcome::AwaitingLanding(id) => {
+                snapshot_sha =
+                    crate::engine::landing_lane::queued_snapshot(self.pool(), thread_id, id)
+                        .await?
+                        .ok_or("The queued change was settled. Try Apply again.")?;
+                changed_files = branch_changed_files_checked(repo_root, &snapshot_sha).await?;
+                (id, true)
+            }
         };
         let Some(claim) = self.claim_pending_change(change_id).await? else {
             log_legacy!(
                 "[ApplyNow] Change {} is being applied elsewhere or was resolved; leaving it to that path",
                 change_id
             );
-            return Ok(());
+            return Ok(None);
         };
-        if let Err(refusal) = crate::engine::thread_events::emit_change_apply_requested(
+        *tracked_claim.lock().await = Some(claim);
+        let marker = self.plan_marker_snapshot(repo_root, branch_name).await;
+        let bound_check = if queued_retry {
+            None
+        } else if let crate::engine::git_ops::PlanMarkerState::Present(kind) = marker.state {
+            if kind.is_file_bounded() {
+                let dirty = crate::engine::git_ops::worktree_dirty_files(worktree_path).await;
+                Some(
+                    self.bounded_plan_candidate(
+                        repo_root,
+                        if in_lane { &snapshot_sha } else { branch_name },
+                        marker.file_bound.as_deref(),
+                        dirty,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let built_in_refused = bound_check
+            .as_ref()
+            .is_some_and(|(_, refusal)| refusal.is_some());
+        match crate::engine::thread_events::emit_change_apply_requested_at(
             &self.event_bus,
             thread_id,
             change_id,
             branch_name,
             &repo_root_str,
+            &snapshot_sha,
+            &changed_files,
             actor.clone(),
+            Some(built_in_refused),
         )
         .await
         {
-            self.emit_apply_failed(thread_id, change_id, &refusal.to_string(), actor)
-                .await;
-            return Ok(());
-        }
-
-        self.commit_dirty_logged("Coding agent changes", "apply_now auto-commit")
-            .await;
-        let dirty = {
-            let _main = crate::engine::git_ops::MAIN_LOCKS.lock_main().await;
-            auto_commit_safe_files_if_dirty(repo_root).await
-        };
-        if dirty {
-            let msg = "Cannot merge: the repository has uncommitted changes. Commit or stash them first, then try again.";
-            self.emit_apply_failed(thread_id, change_id, msg, actor.clone())
-                .await;
-            return Ok(());
-        }
-
-        let marker = self.plan_marker_snapshot(repo_root, branch_name).await;
-        if let crate::engine::git_ops::PlanMarkerState::Present(kind) = marker.state {
-            if kind.is_file_bounded() {
-                let dirty = crate::engine::git_ops::worktree_dirty_files(worktree_path).await;
-                let (landing, refusal) = self
-                    .bounded_plan_candidate(
-                        repo_root,
-                        branch_name,
-                        marker.file_bound.as_deref(),
-                        dirty,
-                    )
+            Ok(seq) => {
+                *tracked_request.lock().unwrap_or_else(|e| e.into_inner()) = Some((change_id, seq));
+            }
+            Err(refusal) => {
+                self.emit_apply_failed(thread_id, change_id, &refusal.to_string(), actor, None)
                     .await;
-                if kind_ctx.is_lucidos_source() {
-                    self.observe_apply_plan(
-                        thread_id,
-                        kind_ctx.kind,
-                        &marker,
-                        landing.as_deref(),
-                        refusal.is_some(),
-                    )
-                    .await;
-                }
-                if let Some(msg) = refusal {
-                    log_legacy!(
-                        "[ApplyNow] Apply blocked: bounded security fix left its bound on branch {}",
-                        branch_name
-                    );
-                    self.emit_apply_failed(thread_id, change_id, &msg, actor.clone())
-                        .await;
-                    return Ok(());
-                }
+                return Ok(None);
             }
         }
 
-        if crate::engine::landing_lane::takes_landing_lane(&kind_ctx, repo_root, self.repo_root()) {
-            self.apply_now_through_lane(thread_id, claim, worktree_path, branch_name, actor)
+        if let Some((landing, refusal)) = bound_check {
+            if kind_ctx.is_lucidos_source() {
+                self.observe_apply_plan(
+                    thread_id,
+                    kind_ctx.kind,
+                    &marker,
+                    landing.as_deref(),
+                    refusal.is_some(),
+                )
                 .await;
-            return Ok(());
+            }
+            if let Some(msg) = refusal {
+                log_legacy!(
+                    "[ApplyNow] Apply blocked: bounded security fix left its bound on branch {}",
+                    branch_name
+                );
+                self.emit_apply_failed(thread_id, change_id, &msg, actor.clone(), None)
+                    .await;
+                return Ok(Some(ApplyAnswerStatus::Error));
+            }
         }
 
-        match self
+        if !self
+            .ensure_repo_root_clean_for_apply_now(thread_id, change_id, repo_root, &actor)
+            .await
+        {
+            return Ok(Some(ApplyAnswerStatus::Error));
+        }
+
+        if in_lane {
+            let status = self
+                .apply_now_through_lane(
+                    thread_id,
+                    change_id,
+                    tracked_claim,
+                    worktree_path,
+                    branch_name,
+                    actor,
+                    snapshot_sha,
+                    queued_retry,
+                )
+                .await;
+            return Ok(Some(status));
+        }
+
+        let enforcing = self
+            .event_bus
+            .hooks_armed_on("ChangeApplyRequested")
+            .await?;
+        let merge = self
             .merge_via_cc_session(
                 thread_id,
                 change_id,
@@ -711,14 +1061,18 @@ pub(crate) impl LucidosEngine {
                 branch_name,
                 repo_root,
                 msg_tx,
+                enforcing.then_some(snapshot_sha.as_str()),
+                &actor,
             )
-            .await
-        {
-            Ok((pre_sha, post_sha)) => {
+            .await;
+        match merge {
+            Ok((pre_sha, post_sha, resolved_seq)) => {
                 let client_update = files_have_client_update(&changed_files);
-                if let Err(error) = self
-                    .apply_now_success(
-                        &claim,
+                let recorded = {
+                    let claim_guard = tracked_claim.lock().await;
+                    let claim = claim_guard.as_ref().expect("apply claim held");
+                    self.apply_now_success(
+                        claim,
                         thread_id,
                         requires_restart,
                         client_update,
@@ -730,55 +1084,87 @@ pub(crate) impl LucidosEngine {
                         actor.clone(),
                     )
                     .await
-                {
-                    log_legacy!("[ApplyNow] Could not record merged change: {}", error);
-                    return Ok(());
+                };
+                if let Some(seq) = resolved_seq {
+                    let status = if recorded.is_ok() {
+                        ApplyAnswerStatus::Applied
+                    } else {
+                        ApplyAnswerStatus::Error
+                    };
+                    crate::engine::thread_events::emit_change_apply_answered(
+                        &self.event_bus,
+                        thread_id,
+                        change_id,
+                        status,
+                        Some(seq),
+                    )
+                    .await;
                 }
+                if let Err(error) = recorded {
+                    log_legacy!("[ApplyNow] Could not record merged change: {}", error);
+                    return Ok(Some(ApplyAnswerStatus::Error));
+                }
+                Ok(Some(ApplyAnswerStatus::Applied))
             }
             Err(e) => {
-                self.emit_apply_failed(thread_id, change_id, &e.to_string(), actor.clone())
+                self.emit_apply_failed(thread_id, change_id, &e.to_string(), actor.clone(), None)
                     .await;
+                Ok(Some(ApplyAnswerStatus::Error))
             }
         }
-
-        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_now_through_lane(
         self: &Arc<Self>,
         thread_id: Uuid,
-        claim: crate::engine::change_ops::apply_claim::ApplyClaim,
+        change_id: Uuid,
+        tracked_claim: &tokio::sync::Mutex<
+            Option<crate::engine::change_ops::apply_claim::ApplyClaim>,
+        >,
         worktree_path: &Path,
         branch_name: &str,
         actor: Option<MessageOrigin>,
-    ) {
-        let change_id = claim.change_id();
+        snapshot_sha: String,
+        queued_retry: bool,
+    ) -> crate::engine::thread_events::ApplyAnswerStatus {
+        use crate::engine::thread_events::ApplyAnswerStatus;
+
         let change = match self.changes().get_by_id(change_id).await {
             Ok(Some(change)) => change,
             Ok(None) => {
                 log_legacy!("[ApplyNow] change {} vanished before queueing", change_id);
                 self.mark_session_idle(thread_id, worktree_path).await;
-                return;
+                return ApplyAnswerStatus::Error;
             }
             Err(e) => {
                 let msg = format!("Could not read the change to queue it: {e}");
-                self.emit_apply_failed(thread_id, change_id, &msg, actor)
+                self.emit_apply_failed(thread_id, change_id, &msg, actor, None)
                     .await;
                 self.mark_session_idle(thread_id, worktree_path).await;
-                return;
+                return ApplyAnswerStatus::Error;
             }
         };
         let repo_root = std::path::PathBuf::from(&change.repo_root);
-        let landed = match self.queue_in_landing_lane(change, claim, actor).await {
-            Ok(result) => matches!(
-                result.status,
-                crate::engine::ApplyStatus::Applied | crate::engine::ApplyStatus::Noop
-            ),
+        let claim = tracked_claim
+            .lock()
+            .await
+            .take()
+            .expect("apply claim held before lane handoff");
+        let status = match if queued_retry {
+            self.retry_queued_in_landing_lane(change, claim, actor, snapshot_sha)
+                .await
+        } else {
+            self.queue_in_landing_lane(change, claim, actor, snapshot_sha)
+                .await
+        } {
+            Ok(result) => apply_now_answer_status(result.status),
             Err(e) => {
                 log_legacy!("[ApplyNow] landing lane refused {}: {}", change_id, e);
-                false
+                ApplyAnswerStatus::Error
             }
         };
+        let landed = matches!(status, ApplyAnswerStatus::Applied | ApplyAnswerStatus::Noop);
         let all_on_main = landed
             && git_answer(
                 &["merge-base", "--is-ancestor", branch_name, "main"],
@@ -792,8 +1178,10 @@ pub(crate) impl LucidosEngine {
         } else {
             self.mark_session_idle(thread_id, worktree_path).await;
         }
+        status
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn merge_via_cc_session(
         &self,
         thread_id: Uuid,
@@ -802,10 +1190,31 @@ pub(crate) impl LucidosEngine {
         branch_name: &str,
         repo_root: &Path,
         msg_tx: &tokio::sync::mpsc::UnboundedSender<AgentUserInput>,
-    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
-        if let Ok(shas) = catchup_and_ff_to_main(repo_root, worktree_path, branch_name).await {
-            log_legacy!("[MergeViaCC] Fast path succeeded for {}", branch_name);
-            return Ok(shas);
+        pinned_snapshot: Option<&str>,
+        actor: &Option<MessageOrigin>,
+    ) -> Result<(String, String, Option<i64>), Box<dyn std::error::Error + Send + Sync>> {
+        match catchup_and_ff_to_main_pinned(repo_root, worktree_path, branch_name, pinned_snapshot)
+            .await
+        {
+            Ok((pre_sha, post_sha)) => {
+                log_legacy!("[MergeViaCC] Fast path succeeded for {}", branch_name);
+                return Ok((pre_sha, post_sha, None));
+            }
+            Err(err) => {
+                if !crate::engine::git_ops::is_concurrent_main_conflict(&err.to_string()) {
+                    return Err(err);
+                }
+                if let Some(expected) = pinned_snapshot {
+                    if branch_head_sha(repo_root, branch_name).await.as_deref() != Some(expected)
+                        || crate::engine::git_ops::worktree_current_branch(worktree_path)
+                            .await
+                            .as_deref()
+                            != Some(branch_name)
+                    {
+                        return Err(err);
+                    }
+                }
+            }
         }
 
         self.cc_assisted_merge_then_ff(
@@ -815,10 +1224,13 @@ pub(crate) impl LucidosEngine {
             branch_name,
             repo_root,
             msg_tx,
+            actor.clone(),
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn cc_assisted_merge_then_ff(
         &self,
         thread_id: Uuid,
@@ -827,7 +1239,9 @@ pub(crate) impl LucidosEngine {
         branch_name: &str,
         repo_root: &Path,
         msg_tx: &tokio::sync::mpsc::UnboundedSender<AgentUserInput>,
-    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+        actor: Option<MessageOrigin>,
+        batch_id: Option<Uuid>,
+    ) -> Result<(String, String, Option<i64>), Box<dyn std::error::Error + Send + Sync>> {
         let conflict_files = probe_merge_conflicts(worktree_path).await;
         log_legacy!(
             "[MergeViaCC] Fast path failed — delegating merge to CC for {} ({} conflicting file(s))",
@@ -838,7 +1252,15 @@ pub(crate) impl LucidosEngine {
             .await;
         let main_at_start = branch_head_sha(repo_root, "main").await;
         let prompt = self
-            .start_merge_and_get_prompt(thread_id, change_id, conflict_files, "main", None, None)
+            .start_merge_and_get_prompt(
+                thread_id,
+                change_id,
+                conflict_files,
+                "main",
+                None,
+                None,
+                batch_id,
+            )
             .await;
 
         let answered = send_awaited_prompt(msg_tx, prompt)
@@ -881,9 +1303,47 @@ pub(crate) impl LucidosEngine {
             return Err(refusal.into());
         }
 
-        catchup_and_ff_to_main(repo_root, worktree_path, branch_name)
-            .await
-            .map_err(|e| format!("ff-merge to main failed after CC merge: {}", e).into())
+        let resolved_hook = self
+            .ask_resolved_apply_hooks(
+                thread_id,
+                change_id,
+                repo_root,
+                worktree_path,
+                branch_name,
+                branch_name,
+                actor,
+            )
+            .await?;
+
+        let resolved_seq = resolved_hook.as_ref().map(|(_, seq)| *seq);
+        let result = match resolved_hook.as_ref() {
+            Some((resolved_sha, _)) => {
+                catchup_and_ff_to_main_pinned(
+                    repo_root,
+                    worktree_path,
+                    branch_name,
+                    Some(resolved_sha),
+                )
+                .await
+            }
+            None => catchup_and_ff_to_main(repo_root, worktree_path, branch_name).await,
+        };
+        match result {
+            Ok((pre_sha, post_sha)) => Ok((pre_sha, post_sha, resolved_seq)),
+            Err(e) => {
+                if let Some(seq) = resolved_seq {
+                    crate::engine::thread_events::emit_change_apply_answered(
+                        &self.event_bus,
+                        thread_id,
+                        change_id,
+                        crate::engine::thread_events::ApplyAnswerStatus::Error,
+                        Some(seq),
+                    )
+                    .await;
+                }
+                Err(format!("ff-merge to main failed after CC merge: {}", e).into())
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -909,7 +1369,6 @@ pub(crate) impl LucidosEngine {
             } = session;
 
             let panic_result = std::panic::AssertUnwindSafe(async {
-                let inactivity_limit_ms: i64 = 600_000;
                 let recovery_started_ms = now_epoch_millis();
                 let inner_fut = engine.cc_assisted_merge_then_ff(
                     thread_id,
@@ -918,12 +1377,23 @@ pub(crate) impl LucidosEngine {
                     &branch_name,
                     &repo_root,
                     &msg_tx,
+                    actor.clone(),
+                    claim.apply_all_batch_id(),
                 );
                 tokio::pin!(inner_fut);
                 loop {
                     match tokio::time::timeout(Duration::from_secs(30), &mut inner_fut).await {
                         Ok(result) => break result,
                         Err(_) => {
+                            let is_persistent = engine
+                                .agent_sessions
+                                .lock()
+                                .await
+                                .get(&thread_id)
+                                .is_some_and(
+                                    crate::engine::types::AgentSession::is_persistent_reasoning,
+                                );
+                            let inactivity_limit_ms = apply_inactivity_limit_ms(is_persistent);
                             let last_ms = last_event_at.load(Ordering::Relaxed);
                             if let Some(minutes) = apply_inactivity_timeout_minutes(
                                 now_epoch_millis(),
@@ -942,17 +1412,19 @@ pub(crate) impl LucidosEngine {
                 }
             });
 
-            let result: Result<(String, String), Box<dyn std::error::Error + Send + Sync>> =
-                match futures::FutureExt::catch_unwind(panic_result).await {
-                    Ok(inner) => inner,
-                    Err(_) => Err("cc_assisted_merge_then_ff panicked".into()),
-                };
+            let result: Result<
+                (String, String, Option<i64>),
+                Box<dyn std::error::Error + Send + Sync>,
+            > = match futures::FutureExt::catch_unwind(panic_result).await {
+                Ok(inner) => inner,
+                Err(_) => Err("cc_assisted_merge_then_ff panicked".into()),
+            };
 
             release_change_claim(&mut *engine.agent_sessions.lock().await, thread_id, &msg_tx);
 
             match result {
-                Ok((pre_sha, post_sha)) => {
-                    if let Err(error) = engine
+                Ok((pre_sha, post_sha, resolved_seq)) => {
+                    let recorded = engine
                         .apply_now_success(
                             &claim,
                             thread_id,
@@ -965,8 +1437,23 @@ pub(crate) impl LucidosEngine {
                             &branch_name,
                             actor,
                         )
-                        .await
-                    {
+                        .await;
+                    if let Some(seq) = resolved_seq {
+                        let status = if recorded.is_ok() {
+                            crate::engine::thread_events::ApplyAnswerStatus::Applied
+                        } else {
+                            crate::engine::thread_events::ApplyAnswerStatus::Error
+                        };
+                        crate::engine::thread_events::emit_change_apply_answered(
+                            &engine.event_bus,
+                            thread_id,
+                            change_id,
+                            status,
+                            Some(seq),
+                        )
+                        .await;
+                    }
+                    if let Err(error) = recorded {
                         log_legacy!(
                             "[Changes] Could not record merged change {}: {}",
                             change_id,
@@ -981,7 +1468,13 @@ pub(crate) impl LucidosEngine {
                         e
                     );
                     engine
-                        .emit_apply_failed(thread_id, change_id, &e.to_string(), actor)
+                        .emit_apply_failed(
+                            thread_id,
+                            change_id,
+                            &e.to_string(),
+                            actor,
+                            claim.apply_all_batch_id(),
+                        )
                         .await;
                 }
             }
@@ -1072,6 +1565,42 @@ pub(crate) impl LucidosEngine {
         self.broadcast_changes_updated().await;
 
         Ok((commits, build_request))
+    }
+
+    async fn observe_held_apply_now(
+        &self,
+        thread_id: Uuid,
+        branch_name: &str,
+        repo_root: &Path,
+        snapshot_sha: &str,
+        files: &[String],
+    ) {
+        if !self
+            .event_bus
+            .observing_hooks_armed_on("ChangeApplyRequested")
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let event = crate::engine::thread_events::ThreadEvent::ChangeApplyRequested {
+            change_id: String::new(),
+            branch_name: branch_name.to_owned(),
+            repo_root: repo_root.to_string_lossy().into_owned(),
+            attempt: 1,
+            commit_sha: Some(snapshot_sha.to_owned()),
+            snapshot_sha: Some(snapshot_sha.to_owned()),
+            files: Some(files.to_vec()),
+            batch_id: None,
+        };
+        let pending = crate::core::event_hooks::PendingEvent::of_thread(
+            thread_id,
+            &event,
+            &crate::engine::thread_events::EventMeta::NONE,
+        );
+        self.event_bus
+            .observe_change_hooks(&pending, thread_id, true)
+            .await;
     }
 
     async fn refuse_apply_now_for_hold(
@@ -1211,6 +1740,19 @@ pub(crate) async fn probe_merge_conflicts(worktree_path: &Path) -> Vec<String> {
     crate::engine::git_ops::probe_merge(worktree_path, "HEAD", "main")
         .await
         .into_conflicts()
+}
+
+fn apply_now_answer_status(
+    status: crate::engine::ApplyStatus,
+) -> crate::engine::thread_events::ApplyAnswerStatus {
+    use crate::engine::thread_events::ApplyAnswerStatus;
+    match status {
+        crate::engine::ApplyStatus::Applied => ApplyAnswerStatus::Applied,
+        crate::engine::ApplyStatus::Noop => ApplyAnswerStatus::Noop,
+        crate::engine::ApplyStatus::Queued => ApplyAnswerStatus::Queued,
+        crate::engine::ApplyStatus::Hardening => ApplyAnswerStatus::Hardening,
+        crate::engine::ApplyStatus::Conflict => ApplyAnswerStatus::Conflict,
+    }
 }
 
 #[cfg(test)]
@@ -1681,9 +2223,10 @@ mod tests {
             "async fn apply_now_through_lane(",
         );
         let after_wait = &body[position(body, "\"waiting for hardening\"")..];
-        let refusal = &after_wait[..position(after_wait, "hardened = true;")];
+        let refusal = &after_wait[..position(after_wait, "let still_dirty")];
         assert!(
-            refusal.contains("if !branch_is_hardened("),
+            refusal.contains("c.covers(&snapshot_sha, HardenTier::Full)")
+                && refusal.contains("if apply_must_harden("),
             "the marker, not the wait, decides whether hardening happened"
         );
         assert!(refusal.contains("self.mark_session_idle("));
@@ -1718,15 +2261,32 @@ mod tests {
 
     #[test]
     fn the_main_dirty_check_runs_under_both_main_locks() {
+        let helper = source_between(
+            "async fn ensure_repo_root_clean_for_apply_now(",
+            "async fn ask_resolved_apply_hooks(",
+        );
+        let lock = position(
+            helper,
+            "let _main = crate::engine::git_ops::MAIN_LOCKS.lock_main().await;",
+        );
+        assert!(lock < position(helper, "auto_commit_safe_files_if_dirty(repo_root)"));
+
         let body = source_between(
             "async fn apply_now_inner(",
             "async fn apply_now_through_lane(",
         );
-        let lock = position(
-            body,
-            "let _main = crate::engine::git_ops::MAIN_LOCKS.lock_main().await;",
-        );
-        assert!(lock < position(body, "auto_commit_safe_files_if_dirty(repo_root)"));
+        let mut cursor = 0;
+        let mut lane_calls = 0;
+        while let Some(offset) = body[cursor..].find(".apply_now_through_lane(") {
+            let at = cursor + offset;
+            assert!(
+                body[cursor..at].contains("ensure_repo_root_clean_for_apply_now("),
+                "every apply_now_through_lane path must check repo-root dirtiness first"
+            );
+            cursor = at + 1;
+            lane_calls += 1;
+        }
+        assert_eq!(lane_calls, 2);
     }
 
     #[test]
@@ -1737,7 +2297,7 @@ mod tests {
         );
         let marker = position(body, "self.plan_marker_snapshot(repo_root, branch_name)");
         let check = position(body, ".bounded_plan_candidate(");
-        let lane = position(body, "takes_landing_lane(");
+        let lane = check + position(&body[check..], ".apply_now_through_lane(");
         let merge = position(body, "merge_via_cc_session(");
         assert!(marker < check && check < lane && lane < merge);
         let refusal = &body[check..lane];
@@ -1754,8 +2314,7 @@ mod tests {
             "async fn apply_now_inner(",
             "async fn apply_now_through_lane(",
         );
-        let ask =
-            "if let Err(refusal) = crate::engine::thread_events::emit_change_apply_requested(";
+        let ask = "match crate::engine::thread_events::emit_change_apply_requested_at(";
         let no_commits = position(body, ask);
         assert!(no_commits < position(body, ".emit_change_applied("));
         let proposed = position(
@@ -1765,8 +2324,8 @@ mod tests {
         let after_claim = &body[proposed..];
         let asked = position(after_claim, ask);
         for mover in [
-            "commit_dirty_logged(",
-            "takes_landing_lane(",
+            "ensure_repo_root_clean_for_apply_now(",
+            ".apply_now_through_lane(",
             "merge_via_cc_session(",
         ] {
             assert!(
@@ -1775,7 +2334,7 @@ mod tests {
             );
         }
         for at in [&body[no_commits..], &after_claim[asked..]] {
-            let refusal = &at[..position(at, "return Ok(());")];
+            let refusal = &at[..position(at, "return Ok(None);")];
             assert!(refusal.contains("self.emit_apply_failed("), "{refusal}");
             assert!(!refusal.contains("return Err"), "{refusal}");
         }
@@ -2008,6 +2567,33 @@ mod tests {
     }
 
     #[test]
+    fn persistent_reasoning_extends_apply_inactivity_limit_by_24h() {
+        assert_eq!(apply_inactivity_limit_ms(false), TEN_MIN_MS);
+        let extended = apply_inactivity_limit_ms(true);
+        assert_eq!(
+            extended,
+            TEN_MIN_MS + super::super::lifecycle::WATCHDOG_PERSISTENT_BUDGET_MS
+        );
+
+        let apply_started = 100 * 60_000;
+        let last_event = apply_started + 60_000;
+        let two_hours_later = last_event + 2 * 60 * 60_000;
+        assert_eq!(
+            apply_inactivity_timeout_minutes(two_hours_later, last_event, apply_started, extended),
+            None
+        );
+
+        let past_extended = last_event + extended + 60_000;
+        assert!(apply_inactivity_timeout_minutes(
+            past_extended,
+            last_event,
+            apply_started,
+            extended
+        )
+        .is_some());
+    }
+
+    #[test]
     fn inactivity_timeout_respects_recent_cc_event() {
         let apply_started = 100 * 60_000;
         let now = apply_started + 60 * 60_000;
@@ -2083,6 +2669,269 @@ mod tests {
             "Should time out when no events are arriving"
         );
         assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn apply_now_refuses_without_starting_when_pending_change_is_already_claimed() {
+        use crate::engine::event_bus::BusEvent;
+        use crate::engine::thread_events::{EventMeta, ThreadEvent};
+
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let thread_id = crate::test_support::seed_coding_thread(&engine.event_bus, None).await;
+        let change_id = Uuid::new_v4();
+
+        let proposed: ThreadEvent = serde_json::from_value(serde_json::json!({
+            "type": "ChangeProposed",
+            "change_id": change_id.to_string(),
+            "files": ["docs/plans/example.md"],
+            "branch_name": "work",
+            "repo_root": workspace.path().to_string_lossy(),
+        }))
+        .unwrap();
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: proposed,
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        let apply_claim = engine
+            .apply_claims()
+            .try_claim(change_id)
+            .expect("claim pending change for apply");
+
+        let err = engine
+            .apply_now(thread_id, None)
+            .await
+            .expect_err("apply_now must refuse when a pending change is already claimed");
+        assert_eq!(
+            err.to_string(),
+            crate::engine::session_claim_refusal::APPLY_IN_PROGRESS_MESSAGE
+        );
+        drop(apply_claim);
+
+        let discard_claim = engine
+            .apply_claims()
+            .try_claim_as(
+                change_id,
+                crate::engine::change_ops::apply_claim::ApplyClaimKind::Discard,
+            )
+            .expect("claim pending change for discard");
+        let err = engine
+            .apply_now(thread_id, None)
+            .await
+            .expect_err("apply_now must refuse with discard message when discard holds claim");
+        assert_eq!(
+            err.to_string(),
+            crate::engine::session_claim_refusal::DISCARD_IN_PROGRESS_MESSAGE
+        );
+        drop(discard_claim);
+
+        let set_aside_claim = engine
+            .apply_claims()
+            .try_claim_as(
+                change_id,
+                crate::engine::change_ops::apply_claim::ApplyClaimKind::SetAside,
+            )
+            .expect("claim pending change for set aside");
+        let err = engine
+            .apply_now(thread_id, None)
+            .await
+            .expect_err("apply_now must refuse when set aside holds claim");
+        assert_ne!(
+            err.to_string(),
+            crate::engine::session_claim_refusal::APPLY_IN_PROGRESS_MESSAGE
+        );
+        drop(set_aside_claim);
+
+        let lifecycle_events: Vec<String> = sqlx::query_scalar(
+            "SELECT event_type FROM events \
+             WHERE thread_id = $1 AND event_type IN ('ApplyNowStarted', 'ApplyNowEnded')",
+        )
+        .bind(thread_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            lifecycle_events.is_empty(),
+            "refused apply_now must not emit ApplyNowStarted/ApplyNowEnded, got {:?}",
+            lifecycle_events
+        );
+
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn apply_now_answer_status_maps_every_apply_status() {
+        use crate::engine::thread_events::ApplyAnswerStatus;
+        use crate::engine::ApplyStatus;
+        assert_eq!(
+            apply_now_answer_status(ApplyStatus::Applied),
+            ApplyAnswerStatus::Applied
+        );
+        assert_eq!(
+            apply_now_answer_status(ApplyStatus::Noop),
+            ApplyAnswerStatus::Noop
+        );
+        assert_eq!(
+            apply_now_answer_status(ApplyStatus::Queued),
+            ApplyAnswerStatus::Queued
+        );
+        assert_eq!(
+            apply_now_answer_status(ApplyStatus::Hardening),
+            ApplyAnswerStatus::Hardening
+        );
+        assert_eq!(
+            apply_now_answer_status(ApplyStatus::Conflict),
+            ApplyAnswerStatus::Conflict
+        );
+    }
+
+    #[tokio::test]
+    async fn tracked_claim_survives_inner_future_timeout_drop() {
+        let claims =
+            std::sync::Arc::new(crate::engine::change_ops::apply_claim::ApplyClaims::default());
+        let change_id = Uuid::new_v4();
+        let tracked_claim = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let for_inner = tracked_claim.clone();
+
+        {
+            let inner = async {
+                let claim = claims.try_claim(change_id).expect("initial claim");
+                *for_inner.lock().await = Some(claim);
+                let _guard = for_inner.lock().await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(10), inner).await;
+        }
+
+        // Inner future dropped on timeout, but wrapper still holds the claim.
+        assert!(claims.try_claim(change_id).is_none());
+        let mut held = tracked_claim.lock().await;
+        assert_eq!(held.as_ref().map(|c| c.change_id()), Some(change_id));
+        held.take();
+        drop(held);
+        assert!(claims.try_claim(change_id).is_some());
+    }
+
+    #[tokio::test]
+    async fn ask_resolved_apply_hooks_preserves_batch_id_and_rejects_wrong_branch() {
+        use crate::core::event_hooks::HookVerdict;
+        use crate::engine::event_bus::BusEvent;
+        use crate::engine::thread_events::{EventMeta, ThreadEvent};
+        use crate::test_support::{arm_hook, boot_mock_engine, setup_test_db, FakeHookAsker};
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _ws) = boot_mock_engine(&db).await;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&["init", "-b", "main"], &repo).await.unwrap();
+        git_cmd(&["config", "user.email", "t@example.com"], &repo)
+            .await
+            .unwrap();
+        git_cmd(&["config", "user.name", "T"], &repo).await.unwrap();
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_cmd(&["add", "."], &repo).await.unwrap();
+        git_cmd(&["commit", "-m", "init"], &repo).await.unwrap();
+
+        let wt = tmp.path().join("wt");
+        git_cmd(
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/batch",
+                wt.to_str().unwrap(),
+                "main",
+            ],
+            &repo,
+        )
+        .await
+        .unwrap();
+        std::fs::write(wt.join("a.txt"), "work\n").unwrap();
+        git_cmd(&["add", "."], &wt).await.unwrap();
+        git_cmd(&["commit", "-m", "work"], &wt).await.unwrap();
+        let head = branch_head_sha(&wt, "HEAD").await.unwrap();
+
+        let thread_id = Uuid::new_v4();
+        let change_id = Uuid::new_v4();
+        let batch_id = Uuid::new_v4();
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::ChangeApplyRequested {
+                    change_id: change_id.to_string(),
+                    branch_name: "feat/batch".into(),
+                    repo_root: repo.to_string_lossy().into_owned(),
+                    attempt: 1,
+                    commit_sha: Some(head.clone()),
+                    snapshot_sha: Some(head.clone()),
+                    files: Some(vec!["a.txt".into()]),
+                    batch_id: Some(batch_id),
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        let asker = FakeHookAsker::new(HookVerdict::allowed(vec![]));
+        engine
+            .event_bus
+            .install_event_hook_asker(asker.clone())
+            .await
+            .unwrap();
+        arm_hook(
+            &engine.event_bus,
+            "enforce-resolved",
+            "ChangeApplyRequested",
+        )
+        .await;
+
+        let (resolved_sha, _seq) = engine
+            .ask_resolved_apply_hooks(
+                thread_id,
+                change_id,
+                &repo,
+                &wt,
+                "feat/batch",
+                "feat/batch",
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("enforcing hook returns resolved sha and seq");
+        assert_eq!(resolved_sha, head);
+        let asked = asker.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].payload["batch_id"], batch_id.to_string());
+
+        // Switching the worktree to a temporary branch at the same SHA must be rejected.
+        git_cmd(&["checkout", "-b", "tmp/same-sha"], &wt)
+            .await
+            .unwrap();
+        let err = engine
+            .ask_resolved_apply_hooks(
+                thread_id,
+                change_id,
+                &repo,
+                &wt,
+                "feat/batch",
+                "feat/batch",
+                None,
+            )
+            .await
+            .expect_err("wrong branch at matching SHA must be rejected");
+        assert!(err.to_string().contains("Branch moved away"));
+
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
     }
 
     mod guard_tests {

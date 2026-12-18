@@ -5,7 +5,9 @@ use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::path::Path;
 
-use crate::{auth, proxy, server::GatewayState};
+use crate::{proxy, server::GatewayState};
+
+use lucidos_gateway_base::auth;
 
 pub(crate) fn route(path: &str) -> Option<(&str, &str)> {
     let (key, rest) = path.strip_prefix("/~preview/")?.split_once('/')?;
@@ -81,7 +83,9 @@ pub(crate) async fn serve(
             return (StatusCode::NOT_FOUND, "No frontend preview is running.").into_response();
         }
         Err(error) => {
-            crate::log_legacy!("[FrontendPreview] socket connection failed: {error}");
+            lucidos_gateway_base::log_legacy!(
+                "[FrontendPreview] socket connection failed: {error}"
+            );
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };
@@ -97,7 +101,7 @@ pub(crate) async fn serve(
     };
     tokio::spawn(async move {
         if let Err(error) = connection.with_upgrades().await {
-            crate::log_legacy!("[FrontendPreview] socket transport failed: {error}");
+            lucidos_gateway_base::log_legacy!("[FrontendPreview] socket transport failed: {error}");
         }
     });
     let Ok(response) = sender.send_request(upstream).await else {
@@ -184,7 +188,7 @@ mod tests {
     #[tokio::test]
     async fn hmr_upgrade_crosses_socket_and_strips_credentials() {
         let state = GatewayState::for_tests();
-        let dir = crate::engine_hop::test_engine::scratch();
+        let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
         let socket = dir.path().join("vite.sock");
         let upstream = tokio::net::UnixListener::bind(&socket).unwrap();
         let recorded = tokio::spawn(async move {
@@ -303,11 +307,14 @@ mod tests {
     async fn paired_requests_reach_a_real_socket_without_credentials() {
         use tower::ServiceExt as _;
         let state = GatewayState::for_tests();
-        let dir = crate::engine_hop::test_engine::scratch();
+        let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
         let socket = dir.path().join(".lucidos/frontend-preview/vite.sock");
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        let mut workspace =
-            crate::registry::Workspace::gateway_provisioned("demo".into(), "Demo".into(), 5173);
+        let mut workspace = lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "demo".into(),
+            "Demo".into(),
+            5173,
+        );
         workspace.dir = dir.path().to_str().unwrap().into();
         state.register_for_test(workspace);
         state

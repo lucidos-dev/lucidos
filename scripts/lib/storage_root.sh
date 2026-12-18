@@ -5,8 +5,8 @@
 # A storage root is a directory Lucidos stores data in, kept at mode 0700 so
 # another local user cannot traverse into it (docs/glossary.md § Storage root).
 #
-# crates/lucidos-home pins the names below and the body of ensure_storage_root,
-# here and in install.sh's copy.
+# crates/lucidos-home pins the names below and the body of ensure_storage_root.
+# install.sh inlines this file (scripts/sync-installer-libs.sh).
 
 LUCIDOS_HOME_DIR_NAME=".lucidos"
 LUCIDOS_PRIVATE_DIR_NAME="private"
@@ -30,8 +30,6 @@ lucidos_private_dir() {
 # <name> lives, the twin of lucidos_home::private::entry_in. A home an older
 # release used keeps its entries in place, so an older binary and this one
 # meet one copy (docs/temporary-measures.md). Reads the disk, writes nothing.
-# scripts/lib/service.sh carries a byte-identical copy, pinned by
-# crates/lucidos-home.
 lucidos_private_entry_in() {
     local home="$1" name="$2" legacy
     local names="network.toml network.toml.lock paired-devices.json webhook-token run secret-keys snapshots gateway local-token hook-socket-token pg-shared-password .local-token.lock .hook-socket-token.lock .pg-shared-password.lock"

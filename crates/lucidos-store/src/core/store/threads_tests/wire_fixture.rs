@@ -44,6 +44,7 @@ fn fixture_row() -> ThreadRow {
         coding_agent_change_state: "proposed".into(),
         coding_agent_unproposed_reason: None,
         coding_agent_requires_restart: true,
+        proposal_hook_refusal: None,
         coding_agent_is_external_repo: false,
         coding_agent_integrated: true,
         last_revived_at: Some(at("2026-01-02T03:04:09Z")),
@@ -108,6 +109,10 @@ fn full_thread_summary_fixture(
         root_thread_id: "00000000-0000-0000-0000-000000000001".into(),
         placed_at: at("2026-01-02T05:00:00Z"),
         placed_by: None,
+    });
+    summary.proposal_hook_refusal = Some(crate::core::event_hooks::ProposalHookRefusal {
+        reason: "Approve an implementation plan before proposing.".into(),
+        action: None,
     });
     summary
 }
@@ -393,6 +398,7 @@ mod guard_tests {
             status => "liveness.status",
             summary_version => "Projection revision",
             coding_agent_change_state => "Change artifact",
+            proposal_hook_refusal => "Action and explanation for a withheld proposal",
             coding_agent_is_external_repo => "Repository configuration",
             coding_agent_integrated => "Integrated sub-thread handoff",
             last_revived_at => "Turn start history",

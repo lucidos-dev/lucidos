@@ -261,11 +261,11 @@ export function WhatsNewPage() {
     };
   }
 
-  function routeButton(rowRoute: UpdateRoute): VNode {
+  function routeButton(rowRoute: UpdateRoute, version: string): VNode {
     return (
       <button
         class="action-btn whats-new-release-action"
-        onClick={() => { void followUpdateRoute(rowRoute); }}
+        onClick={() => { void followUpdateRoute(rowRoute, version); }}
         disabled={checking}
       >
         {updateControlLabel(rowRoute, checking)}
@@ -283,7 +283,7 @@ export function WhatsNewPage() {
         key={r.version}
         release={r}
         mark={markKind ? markFor(markKind, r.version) : undefined}
-        action={rowRoute ? routeButton(rowRoute) : null}
+        action={rowRoute ? routeButton(rowRoute, r.version) : null}
         open={open}
         onToggle={() => setToggled({ ...toggled, [r.version]: !open })}
       />

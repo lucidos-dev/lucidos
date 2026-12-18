@@ -10,4 +10,5 @@ export const CALL_IDLE: CallState = {
   hearing: null,
   said: '',
   replyCount: 0,
+  replyEventId: null,
 };

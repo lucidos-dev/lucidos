@@ -33,12 +33,14 @@
 # proves, in all three directions.
 #
 # Sourced by build-dmg.sh and build-headless.sh only. Deliberately NOT by
-# stage_runtime.sh: install.sh fetches that lib over the network when piped, so a
-# new transitive dependency would have to be published beside it.
+# stage_runtime.sh: install.sh inlines that lib, and an inlined lib may not
+# source another file (scripts/sync-installer-libs.sh).
 
 # service_runtime_env_pairs lives here, and is the headless launcher half of the
 # check. Guarded so a caller that already sourced it does not pay for it twice.
 if ! declare -f service_runtime_env_pairs >/dev/null 2>&1; then
+    # shellcheck source=scripts/lib/storage_root.sh
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/storage_root.sh"
     # shellcheck source=scripts/lib/service.sh
     source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/service.sh"
 fi

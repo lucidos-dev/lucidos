@@ -38,6 +38,7 @@ const READ_EXEMPT: Record<string, Exemption> = {
   'store/actions/cross-workspace.ts': { tag: 'returns-value', why: 'resolves a peer workspace URL for its caller' },
   'store/actions/event-navigation.ts': { tag: 'returns-value', why: 'looks up the thread owning an event for a jump' },
   'store/actions/form-requests.ts': { tag: 'best-effort', why: 'offers an open form request on each stream open' },
+  'store/actions/notify-when-needed-offer.ts': { tag: 'best-effort', why: 'checks workspace decline preference before showing the optional Notify When Needed offer' },
   'store/actions/push.ts': { tag: 'returns-value', why: "reads the gateway's HTTPS origin for the enable-push failure toast" },
   'store/actions/repoSelectionRestore.ts': { tag: 'returns-value', why: 'hands the selected change to repository context, which holds the Loadable; restore failures toast' },
   'store/actions/slowness.ts': { tag: 'best-effort', why: 'a slowness banner that is simply absent when unmeasurable' },

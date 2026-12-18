@@ -26,14 +26,7 @@ export function exitCauseText(cause: TerminalExitCause, status: number | null): 
   return EXIT_CAUSE_TEXT[cause];
 }
 
-function devices(count: number): string {
-  return count === 1 ? '1 device' : `${count} devices`;
-}
-
-export function terminalStatusText(
-  phase: TerminalPhase,
-  context: { where: string; attachments: number; mobile: boolean },
-): string {
+export function terminalStatusText(phase: TerminalPhase): string {
   switch (phase.kind) {
     case 'checking': return '';
     case 'off': return 'Terminal is off.';
@@ -42,14 +35,9 @@ export function terminalStatusText(
     case 'relay-blocked': return relayBlockedText(phase.gateway);
     case 'live':
       switch (phase.state.kind) {
-        case 'connecting': return '';
+        case 'connecting':
+        case 'attached': return '';
         case 'reconnecting': return 'Reconnecting…';
-        case 'attached': {
-          const count = devices(context.attachments);
-          return context.mobile
-            ? `${context.where} · ${count}`
-            : `Running in ${context.where.toLowerCase()} · ${count} attached`;
-        }
         case 'ended':
         case 'gone': return 'Shell ended.';
         case 'disabled': return 'Terminal is off.';

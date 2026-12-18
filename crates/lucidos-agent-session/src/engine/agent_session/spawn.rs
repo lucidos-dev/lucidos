@@ -296,6 +296,7 @@ mod tests {
             agent_run,
             sandbox,
             read_only_review: false,
+            approved_billing_provider: None,
         }
     }
 

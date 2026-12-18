@@ -447,9 +447,7 @@ async fn an_echoed_secret_is_masked() {
     let url = "postgres://agent:pw-0123456789abcdef@localhost:5432/db";
     let definition = hooks.hook(
         "check.sh",
-        &format!(
-            "printf '{{\"answer\": \"refuse\", \"reason\": \"%s\"}}' \"${LUCIDOS_DATABASE_URL}\"\n"
-        ),
+        r#"printf '{"answer":"refuse","reason":"%s","reenter_prompt":"%s","action":{"label":"%s","prompt":"%s"}}' "${LUCIDOS_DATABASE_URL}" "${LUCIDOS_DATABASE_URL}" "${LUCIDOS_DATABASE_URL}" "${LUCIDOS_DATABASE_URL}""#,
         None,
     );
     let env = [(LUCIDOS_DATABASE_URL.to_string(), url.to_string())];
@@ -457,11 +455,15 @@ async fn an_echoed_secret_is_masked() {
         .run_with(&definition, &input(), &Sandbox::unsandboxed(), &env)
         .await;
     let refusal = refusal(answer, RefusalCause::Refused);
-    assert!(
-        !refusal.reason.contains("pw-0123456789abcdef"),
-        "{}",
-        refusal.reason
-    );
+    let action = refusal.action.unwrap();
+    for text in [
+        refusal.reason,
+        refusal.reenter_prompt.unwrap(),
+        action.label,
+        action.prompt,
+    ] {
+        assert!(!text.contains("pw-0123456789abcdef"), "{text}");
+    }
 }
 
 #[tokio::test]

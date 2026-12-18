@@ -196,6 +196,15 @@ pub enum AgentEvent {
         /// Backend-reported context window limit; `None` falls back to catalog.
         context_window: Option<usize>,
     },
+    /// A completed model call whose provider did not report usage.
+    UsageUnknown {
+        model: String,
+        api_call_id: String,
+        duration_ms: u64,
+        reasoning_effort: Option<String>,
+        /// Backend-reported context window limit; `None` falls back to catalog.
+        context_window: Option<usize>,
+    },
     /// The backend compacted the session's context.
     /// `trigger` is the backend's word, `auto` or `manual`.
     Compacted {

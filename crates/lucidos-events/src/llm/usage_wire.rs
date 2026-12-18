@@ -3,14 +3,14 @@ use serde_json::Value;
 use crate::llm::api_usage::ApiUsage;
 use crate::llm::cache_lifetime::CacheLifetime;
 
+pub use super::usage_reader::{CallUsage, UsageRead, UsageReader};
+
 pub fn from_json(body: &Value) -> Option<ApiUsage> {
     from_frame(body).filter(|u| u.input_tokens > 0)
 }
 
-/// Extract usage from one decoded SSE JSON frame across all supported wire
-/// families: top-level (`usageMetadata` / `usage`), Anthropic `message_start`
-/// (`message.usage`), and OpenAI Responses `response.completed` (`response.usage`).
-pub fn from_sse_frame(frame: &Value) -> Option<ApiUsage> {
+/// Extract top-level usage or usage nested in an Anthropic message or OpenAI response.
+pub(super) fn from_envelope(frame: &Value) -> Option<ApiUsage> {
     [
         from_frame(frame),
         frame.get("message").and_then(from_frame),
@@ -144,30 +144,6 @@ fn detail(details: Option<&Value>, field: &str) -> u64 {
     details.and_then(|d| count(d, field)).unwrap_or(0)
 }
 
-pub fn from_chunks(chunks: &[Value]) -> Option<ApiUsage> {
-    fold(chunks.iter().filter_map(from_frame))
-}
-
-pub fn from_event_stream(body: &str) -> Option<ApiUsage> {
-    let frames = body
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
-        .flat_map(|frame| {
-            [
-                from_frame(&frame),
-                frame.get("message").and_then(from_frame),
-                frame.get("response").and_then(from_frame),
-            ]
-        })
-        .flatten();
-    fold(frames)
-}
-
-fn fold(frames: impl Iterator<Item = ApiUsage>) -> Option<ApiUsage> {
-    frames.reduce(merge).filter(|u| u.input_tokens > 0)
-}
-
 pub fn merge(a: ApiUsage, b: ApiUsage) -> ApiUsage {
     let part = |a: Option<u32>, b: Option<u32>| a.max(b);
     ApiUsage {
@@ -176,6 +152,9 @@ pub fn merge(a: ApiUsage, b: ApiUsage) -> ApiUsage {
         cache_read_tokens: a.cache_read_tokens.max(b.cache_read_tokens),
         cache_creation_tokens: a.cache_creation_tokens.max(b.cache_creation_tokens),
         modality: b.modality.or(a.modality),
+        voice_session_id: b.voice_session_id.or(a.voice_session_id),
+        voice_ms: b.voice_ms.or(a.voice_ms),
+        voice_incomplete: b.voice_incomplete.or(a.voice_incomplete),
         service_tier: b.service_tier.or(a.service_tier),
         cache_creation_1h_tokens: part(a.cache_creation_1h_tokens, b.cache_creation_1h_tokens),
         cache_creation_30m_tokens: part(a.cache_creation_30m_tokens, b.cache_creation_30m_tokens),
@@ -209,6 +188,12 @@ fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> ApiUsage
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn from_event_stream(body: &str) -> Option<ApiUsage> {
+        let mut reader = UsageReader::default();
+        reader.read(body.as_bytes());
+        reader.finish().usage.api_usage()
+    }
 
     fn counts(u: ApiUsage) -> (u32, u32, u32, u32) {
         (

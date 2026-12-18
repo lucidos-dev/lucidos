@@ -1,10 +1,8 @@
-use super::super::change_ops::{
-    branch_is_hardened, emit_change_withdrawn, emit_proposal_withheld, read_proposal_hold,
-};
+use super::super::change_ops::{emit_change_withdrawn, emit_proposal_withheld};
 use super::super::event_bus::EventBus;
 use super::super::git_ops::{
-    default_local_branch, describe_branch_changes, files_require_restart, main_worktree,
-    proposal_files_for_branch, worktrees_dir,
+    branch_head_sha, default_local_branch, describe_branch_changes, files_require_restart,
+    main_worktree, proposal_files_for_branch, worktrees_dir,
 };
 use super::super::thread_events::{
     EngineReason, EventChannel, EventMeta, MessageOrigin, ThreadEvent, UnproposedReason,
@@ -477,20 +475,28 @@ async fn propose_one_held_back_change(
     {
         return Ok(false);
     }
-    type EligibilityRow = (String, Option<String>, bool, bool, Option<String>);
+    type EligibilityRow = (
+        String,
+        Option<String>,
+        bool,
+        bool,
+        Option<String>,
+        Option<sqlx::types::Json<crate::core::event_hooks::ProposalHookRefusal>>,
+    );
     let row: Option<EligibilityRow> = sqlx::query_as(
         "SELECT coding_agent_change_state, coding_agent_unproposed_reason, \
                 coding_agent_is_external_repo, live_event_wait_count > 0, \
-                coding_agent_kind \
+                coding_agent_kind, proposal_hook_refusal \
          FROM thread_summaries WHERE thread_id = $1",
     )
     .bind(thread_id)
     .fetch_optional(pool)
     .await?;
-    let (change_state, projected_reason, is_external, holds_live_wait, kind) = match row {
-        Some(r) => r,
-        None => return Ok(false),
-    };
+    let (change_state, projected_reason, is_external, holds_live_wait, kind, projected_refusal) =
+        match row {
+            Some(r) => r,
+            None => return Ok(false),
+        };
     if ChangeStateKind::parse(&change_state) != Some(ChangeStateKind::Unproposed) || is_external {
         return Ok(false);
     }
@@ -535,59 +541,114 @@ async fn propose_one_held_back_change(
         return Ok(false);
     }
 
-    let changed_files = match proposal_files_for_branch(repo_root, &branch_name).await {
+    let Some(head) = branch_head_sha(repo_root, &branch_name).await else {
+        return Ok(false);
+    };
+    let changed_files = match proposal_files_for_branch(repo_root, &head).await {
         Some(f) if !f.is_empty() => f,
         _ => return Ok(false),
     };
 
-    let withheld = match turn_end {
-        TurnEnd::Unfinished => Some(UnproposedReason::TurnIncomplete),
-        TurnEnd::Finished => read_proposal_hold(
+    let readiness = match turn_end {
+        TurnEnd::Unfinished => Err((UnproposedReason::TurnIncomplete, None)),
+        TurnEnd::Finished => crate::engine::ports::landing::read_proposal_readiness(
             pool,
             event_bus,
             thread_id,
             repo_root,
             &branch_name,
             &changed_files,
+            Some(&head),
         )
         .await
-        .map(UnproposedReason::from),
+        .map_err(|hold| (UnproposedReason::from(hold), Some(hold))),
     };
-    if let Some(reason) = withheld {
-        if projected_reason.as_deref() == Some(reason.as_str()) {
+    let hardened = match readiness {
+        Ok(hardened) => hardened,
+        Err((reason, hold)) => {
+            if projected_reason.as_deref() == Some(reason.as_str()) {
+                return Ok(false);
+            }
+            if let Some(hold) = hold.filter(|hold| {
+                matches!(
+                    hold,
+                    crate::engine::ports::landing::ProposalHold::Plan(_)
+                        | crate::engine::ports::landing::ProposalHold::HardeningMissing
+                )
+            }) {
+                if event_bus
+                    .observing_hooks_armed_on("ChangeProposed")
+                    .await
+                    .unwrap_or(false)
+                {
+                    let hardened = match hold {
+                        crate::engine::ports::landing::ProposalHold::Plan(_) => {
+                            crate::engine::git_ops::HardenCertificate::load(
+                                pool,
+                                repo_root,
+                                &branch_name,
+                            )
+                            .await
+                            .is_some_and(|c| {
+                                c.covers(&head, crate::engine::git_ops::HardenTier::Full)
+                            })
+                        }
+                        _ => false,
+                    };
+                    let event = ThreadEvent::ChangeProposed {
+                        content: crate::engine::thread_events::ChangeContent::from_files(
+                            &changed_files,
+                        ),
+                        change_id: String::new(),
+                        description: None,
+                        files: changed_files.clone(),
+                        requires_restart: files_require_restart(&changed_files),
+                        origin: Some(MessageOrigin::engine(EngineReason::StaleSession)),
+                        commit_sha: Some(head.clone()),
+                        branch_name: branch_name.clone(),
+                        repo_root: repo_root.to_string_lossy().to_string(),
+                        hardened,
+                        incomplete: false,
+                        set_aside: false,
+                        path: String::new(),
+                        diff: String::new(),
+                    };
+                    let meta = EventMeta {
+                        channel: Some(EventChannel::CODING_AGENT),
+                        ..EventMeta::NONE
+                    };
+                    let pending =
+                        crate::core::event_hooks::PendingEvent::of_thread(thread_id, &event, &meta);
+                    event_bus
+                        .observe_change_hooks(&pending, thread_id, true)
+                        .await;
+                }
+            }
+            log_legacy!(
+                "[Recovery] Withholding held-back branch {} for thread {}: {}",
+                branch_name,
+                thread_id,
+                reason.as_str()
+            );
+            emit_proposal_withheld(
+                event_bus,
+                thread_id,
+                &branch_name,
+                &changed_files,
+                reason,
+                false,
+            )
+            .await;
             return Ok(false);
         }
-        log_legacy!(
-            "[Recovery] Withholding held-back branch {} for thread {}: {}",
-            branch_name,
-            thread_id,
-            reason.as_str()
-        );
-        emit_proposal_withheld(
-            event_bus,
-            thread_id,
-            &branch_name,
-            &changed_files,
-            reason,
-            false,
-        )
-        .await;
-        return Ok(false);
-    }
+    };
 
     let change_id = Uuid::new_v4();
     let requires_restart = files_require_restart(&changed_files);
     let fallback = change_description_fallback(pool, thread_id, &branch_name).await;
     let base = default_local_branch(repo_root).await;
-    let log_range = format!("{}..{}", base, &branch_name);
+    let log_range = format!("{}..{}", base, head);
     let description = describe_branch_changes(repo_root, &log_range, &fallback, None).await;
-    let hardened = branch_is_hardened(
-        pool,
-        event_bus.changes_projection(),
-        repo_root,
-        &branch_name,
-    )
-    .await;
     let event = ThreadEvent::ChangeProposed {
         content: crate::engine::thread_events::ChangeContent::from_files(&changed_files),
         change_id: change_id.to_string(),
@@ -595,7 +656,7 @@ async fn propose_one_held_back_change(
         files: changed_files.clone(),
         requires_restart,
         origin: Some(MessageOrigin::engine(EngineReason::StaleSession)),
-        commit_sha: None,
+        commit_sha: Some(head),
         branch_name: branch_name.clone(),
         repo_root: repo_root.to_string_lossy().to_string(),
         hardened,
@@ -608,7 +669,10 @@ async fn propose_one_held_back_change(
         channel: Some(EventChannel::CODING_AGENT),
         ..EventMeta::NONE
     };
-    let asked = match event_bus.ask_hooks(thread_id, &event, &meta).await {
+    let asked = match event_bus
+        .ask_hooks_with_built_in_refused(thread_id, &event, &meta, false)
+        .await
+    {
         Ok(asked) => asked,
         Err(refusal) => {
             log_legacy!(
@@ -617,15 +681,15 @@ async fn propose_one_held_back_change(
                 thread_id,
                 refusal
             );
-            let reason = UnproposedReason::HookRefused;
-            if projected_reason.as_deref() != Some(reason.as_str()) {
-                emit_proposal_withheld(
+            if projected_reason.as_deref() != Some(UnproposedReason::HookRefused.as_str())
+                || projected_refusal.map(|refusal| refusal.0) != Some(refusal.proposal_refusal())
+            {
+                crate::engine::ports::landing::emit_refused_proposal(
                     event_bus,
                     thread_id,
                     &branch_name,
                     &changed_files,
-                    reason,
-                    false,
+                    &refusal,
                 )
                 .await;
             }

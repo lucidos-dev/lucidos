@@ -5,6 +5,7 @@ extern crate lucidos_engine;
 
 pub use lucidos_engine::*;
 pub mod api;
+pub mod engine;
 
 pub use api::chat::process_orphan_chain;
 pub use api::{

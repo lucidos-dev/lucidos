@@ -69,9 +69,10 @@ pub use {async_compression, tokio_util};
 pub mod mcp {
     pub use lucidos_core::ports::guard::{
         describe_dropped_mcp_tools, dropped_notice, mcp_tool_char_ceiling,
-        mcp_tool_char_ceiling_for, parse_mcp_tool_name, McpBudget, McpCostTotals, McpDroppedTools,
-        McpManagerHandle, McpServerStatus, McpStartFailure, McpStartOutcome, McpStopOutcome,
-        McpToolSurface, McpToolsSource, NoopMcpManager, CALLABLE_NOW,
+        mcp_tool_char_ceiling_for, parse_mcp_tool_name, McpBudget, McpContentPart, McpCostTotals,
+        McpDroppedTools, McpManagerHandle, McpServerStatus, McpStartFailure, McpStartOutcome,
+        McpStopOutcome, McpToolOutput, McpToolSurface, McpToolsSource, NoopMcpManager,
+        CALLABLE_NOW,
     };
 }
 pub mod memory {
@@ -87,13 +88,13 @@ pub mod memory {
 }
 pub use lucidos_core::net_config;
 pub use lucidos_core::paths;
-#[cfg(test)]
-mod rung_vocabulary_tests;
 pub mod runtime;
 pub mod scheduler;
+
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support {
+    pub mod context_ceiling_fixture;
     pub use crate::engine_test_support::{
         boot_mock_engine, boot_mock_engine_with_host, spawn_self_signed_ok_upstream,
         test_coding_agent_registry,
@@ -111,57 +112,6 @@ pub mod test_support {
 pub mod triggers;
 
 pub use engine::LucidosEngine;
-
-pub use engine::proxy_wasm_signer::jit_selftest;
-
-/// INVARIANT: Hidden re-exports of crate-internal items exercised by the wasmtime
-/// integration tests in `tests/proxy_wasm_engine.rs`.
-///
-/// **Why this exists.** Those tests originally lived in `#[cfg(test)]`
-/// `mod tests` blocks inside `engine/proxy_wasm_*.rs` and friends. Each
-/// test created a `wasmtime::Engine` (and a `Module`/`Store`), all of
-/// which `MAP_JIT`-`mmap` JIT memory and exchange Mach messages with
-/// the kernel under macOS. The parallel `cargo test -p lucidos-engine
-/// --lib` schedule allocated those concurrently across many
-/// `#[tokio::test]` runtimes, crossing a per-process Mach IPC threshold
-/// and crashing libdispatch with `mach_msg failed with 268451845`
-/// (`MACH_RCV_INTERRUPTED`, SIGABRT). Moving the tests to a separate
-/// `[[test]]` binary gives them their own process — own per-process
-/// budget — and the abort goes away. The bisection details live atop
-/// `engine::change_ops::tests`.
-///
-/// `#[doc(hidden)]` keeps these out of public API docs. They're
-/// re-exported individually (not as whole modules) because `pub use`
-/// of a `pub(crate)` module is rejected (E0365).
-#[doc(hidden)]
-pub mod __wasm_test_internals {
-    pub use crate::engine::proxy_auth_layer::{AuthLayer, AuthMutation, BodyView, LayerInput};
-    pub use crate::engine::proxy_token_cache::ProxyTokenCache;
-    pub use crate::engine::proxy_wasm_host::{
-        register_host_imports, HostState, LogBudget, LOG_BYTES_PER_INVOCATION,
-        LOG_LINES_PER_INVOCATION,
-    };
-    pub use crate::engine::proxy_wasm_signer::{
-        build_wasmtime_engine, load_wasm_modules, BodyMode, CompiledModule, CredentialHandle,
-        SecretResolver, SignInput, SignInputBody, SignOutput, SignerLimits, WasmManifest,
-        WasmSignerLayer, CAP_READ_PRIOR_HEADERS, CAP_REPLACE_BODY, WITHHELD_HEADER_VALUE,
-    };
-    pub use wasmtime::Engine;
-
-    use std::collections::HashMap;
-
-    pub struct MapResolver(pub HashMap<String, Vec<u8>>);
-
-    #[async_trait::async_trait]
-    impl SecretResolver for MapResolver {
-        async fn resolve(&self, credential_id: &str) -> Result<Vec<u8>, String> {
-            self.0
-                .get(credential_id)
-                .cloned()
-                .ok_or_else(|| format!("test resolver: no credential `{credential_id}`"))
-        }
-    }
-}
 
 pub struct BuildIdentity {
     pub id: &'static str,
@@ -204,102 +154,4 @@ pub fn build_identity() -> &'static BuildIdentity {
     }
     #[cfg(not(test))]
     &UNSTAMPED_BUILD
-}
-
-#[cfg(test)]
-pub(crate) mod test_util {
-    use crate::memory::EmbeddingProvider;
-    use async_trait::async_trait;
-
-    pub struct KeywordEmbedder {
-        keywords: Vec<String>,
-    }
-
-    impl KeywordEmbedder {
-        pub fn new(keywords: &[&str]) -> Self {
-            assert!(
-                keywords.iter().all(|k| !k.is_empty()),
-                "KeywordEmbedder keywords must be non-empty"
-            );
-            Self {
-                keywords: keywords.iter().map(|k| k.to_lowercase()).collect(),
-            }
-        }
-
-        fn encode(&self, text: &str) -> Vec<f32> {
-            let lower = text.to_lowercase();
-            let mut v: Vec<f32> = self
-                .keywords
-                .iter()
-                .map(|kw| if lower.contains(kw) { 1.0 } else { 0.0 })
-                .collect();
-            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 0.0 {
-                for x in &mut v {
-                    *x /= norm;
-                }
-            }
-            v
-        }
-    }
-
-    #[async_trait]
-    impl EmbeddingProvider for KeywordEmbedder {
-        async fn embed(
-            &self,
-            text: &str,
-        ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(self.encode(text))
-        }
-
-        async fn embed_batch(
-            &self,
-            texts: &[&str],
-        ) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(texts.iter().map(|t| self.encode(t)).collect())
-        }
-
-        fn dimensions(&self) -> usize {
-            self.keywords.len()
-        }
-
-        fn model_id(&self) -> &str {
-            "test-keyword-embedder"
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::memory::cosine_similarity;
-
-        #[tokio::test]
-        async fn keyword_embedder_identical_keywords_have_cosine_one() {
-            let e = KeywordEmbedder::new(&["heatpump"]);
-            let a = e.embed("Heatpump dashboard").await.unwrap();
-            let b = e.embed("Controls heatpumps via API").await.unwrap();
-            assert!((cosine_similarity(&a, &b) - 1.0).abs() < 1e-6);
-        }
-
-        #[tokio::test]
-        async fn keyword_embedder_disjoint_keywords_have_zero_similarity() {
-            let e = KeywordEmbedder::new(&["heatpump", "oura"]);
-            let a = e.embed("Heatpump dashboard").await.unwrap();
-            let b = e.embed("Oura ring sleep").await.unwrap();
-            assert_eq!(cosine_similarity(&a, &b), 0.0);
-        }
-
-        #[tokio::test]
-        async fn keyword_embedder_no_match_returns_zero_vector() {
-            let e = KeywordEmbedder::new(&["heatpump"]);
-            let v = e.embed("totally unrelated text").await.unwrap();
-            assert_eq!(v, vec![0.0]);
-        }
-
-        #[test]
-        #[should_panic(expected = "non-empty")]
-        fn keyword_embedder_rejects_empty_keyword() {
-            KeywordEmbedder::new(&["heatpump", ""]);
-        }
-    }
 }

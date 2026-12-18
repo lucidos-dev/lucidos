@@ -250,6 +250,7 @@ mod tests {
             agent_run: AgentRun::unrecorded(),
             sandbox: Sandbox::unsandboxed(),
             read_only_review: false,
+            approved_billing_provider: None,
         };
 
         let (cmd, secrets) = build_spawn_command(
@@ -366,6 +367,7 @@ mod tests {
             agent_run: AgentRun::unrecorded(),
             sandbox: Sandbox::unsandboxed(),
             read_only_review: true,
+            approved_billing_provider: None,
         };
 
         let (cmd, _) = build_spawn_command(

@@ -27,12 +27,12 @@ use crate::api::actor::user_actor;
 use crate::api::thread_reach::refuse_without_authority;
 use crate::api::{ApiError, AppState};
 use crate::core::blobs::{
-    get_or_create_preview, resolve_blob, write_blob, BlobError, ResolvedBlob, PREVIEW_MAX_EDGE,
+    get_or_create_preview, resolve_blob, validate_upload_bytes, write_blob, PREVIEW_MAX_EDGE,
 };
 use crate::engine::event_bus::BusEvent;
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 use crate::engine::thread_state::ThreadState;
-use lucidos_engine::api_shared::COMPOSE_VERB;
+use lucidos_engine::api_shared::{blob_refusal, COMPOSE_VERB};
 
 #[derive(Debug, Serialize)]
 pub(super) struct BlobUploadResponse {
@@ -83,7 +83,13 @@ pub(super) async fn post_blob(
         .map_err(|e| ApiError::bad_request(format!("read body: {e}")))?;
 
     let workspace = state.workspace_path.clone();
-    let resolved = store_off_runtime(move || write_blob(&workspace, &bytes)).await?;
+    let resolved = tokio::task::spawn_blocking(move || {
+        validate_upload_bytes(&bytes)?;
+        write_blob(&workspace, &bytes)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(blob_refusal)?;
 
     let actor = user_actor(&headers, None);
     let event = BusEvent::Thread {
@@ -127,25 +133,6 @@ pub(super) async fn post_blob(
             byte_size: resolved.byte_size,
         }),
     ))
-}
-
-fn refusal(e: BlobError) -> ApiError {
-    match e {
-        BlobError::UnsupportedMime(_) => {
-            ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, e.to_string())
-        }
-        BlobError::BadEncoding(_) => ApiError::bad_request(e.to_string()),
-        BlobError::Io(e) => ApiError::internal(e.to_string()),
-    }
-}
-
-async fn store_off_runtime(
-    write: impl FnOnce() -> Result<ResolvedBlob, BlobError> + Send + 'static,
-) -> Result<ResolvedBlob, ApiError> {
-    tokio::task::spawn_blocking(write)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(refusal)
 }
 
 async fn stream_immutable(path: std::path::PathBuf, mime: String) -> Result<Response, ApiError> {
@@ -216,11 +203,11 @@ mod tests {
     }
 
     fn png() -> Vec<u8> {
-        vec![
-            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
-            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            0x00,
-        ]
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
     }
 
     #[tokio::test]
@@ -236,20 +223,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_inline_tiff_is_refused_as_the_upload_route_refuses_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tiff = vec![0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00];
-        tiff.resize(64, 0);
-        let err = store_inline_images(dir.path(), vec![inline(&png(), ""), inline(&tiff, "")])
-            .await
-            .expect_err("a TIFF is outside the allowlist");
+    async fn inline_upload_preflights_every_image_before_writing() {
+        for (refused, detail) in [
+            (&b"%PDF-1.7"[..], "PDF"),
+            (&b"<svg/>"[..], "SVG"),
+            (&b"BM"[..], "image/bmp"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let err =
+                store_inline_images(dir.path(), vec![inline(&png(), ""), inline(refused, "")])
+                    .await
+                    .expect_err("undecodable images are refused");
 
-        assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert!(
-            err.message.contains("TIFF"),
-            "names the format: {}",
-            err.message
-        );
+            assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            assert!(
+                err.message.contains(detail),
+                "names the format: {}",
+                err.message
+            );
+            assert!(!dir.path().join("data/blobs").exists());
+        }
     }
 
     #[tokio::test]

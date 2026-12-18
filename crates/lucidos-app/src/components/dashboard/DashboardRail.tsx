@@ -2,6 +2,7 @@ import { effect } from '@preact/signals';
 import { useCallback, useLayoutEffect, useRef } from 'preact/hooks';
 import { useWindowDragRegion } from '../../hooks/useWindowDragRegion';
 import { homeThreadId } from '../../store/actions/homeThread';
+import { tooltipWithShortcut } from '../../store/actions/keybindings';
 import { dashboardRailWidth, persistDashboardRailWidth } from '../../store/dashboardRail';
 import { DASHBOARD_TOO_NARROW, toggleDashboardRail } from '../../store/actions/pane';
 import { minDashboardRailPx, splitBounds } from '../../store/paneMinimums';
@@ -84,7 +85,7 @@ export function DashboardRailToggle() {
         pressed={shown}
         tone="quiet"
         aria-disabled={blocked || undefined}
-        data-tooltip={blocked ? DASHBOARD_TOO_NARROW : label}
+        data-tooltip={blocked ? DASHBOARD_TOO_NARROW : tooltipWithShortcut(label, 'toggleDashboardRail')}
       >
         <DashboardIcon />
       </ToggleIconButton>

@@ -8,9 +8,9 @@
 //! INVARIANT: nothing here starts a stopped workspace. A switch goes through
 //! [`GatewayState::restart_running`], which skips a workspace with no stack.
 
-use crate::engine_hop::{self, Credential, EngineAddress};
 use crate::server::GatewayState;
 use axum::body::Body;
+use lucidos_gateway_base::engine_hop::{self, Credential, EngineAddress};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -136,10 +136,10 @@ pub(crate) async fn assemble(
 async fn is_behind(engine_bin: &Path, newest: &str, build: &RunningBuild) -> bool {
     match build {
         RunningBuild::Reported(id) => {
-            crate::build_id::disk_id_is_upgrade(engine_bin, newest, id).await
+            lucidos_gateway_base::build_id::disk_id_is_upgrade(engine_bin, newest, id).await
         }
         RunningBuild::Unreported => {
-            crate::build_id::disk_id_is_upgrade(engine_bin, newest, "").await
+            lucidos_gateway_base::build_id::disk_id_is_upgrade(engine_bin, newest, "").await
         }
         RunningBuild::Unanswered => false,
     }
@@ -174,14 +174,18 @@ pub async fn switch_all_running(state: &GatewayState, requested_by: Option<&str>
     )
 }
 
-pub(crate) fn tally(outcomes: Vec<(String, Result<bool, crate::BoxError>)>) -> SwitchOutcome {
+pub(crate) fn tally(
+    outcomes: Vec<(String, Result<bool, lucidos_gateway_base::BoxError>)>,
+) -> SwitchOutcome {
     let mut outcome = SwitchOutcome::default();
     for (id, result) in outcomes {
         match result {
             Ok(true) => outcome.switched.push(id),
             Ok(false) => outcome.skipped.push(id),
             Err(e) => {
-                crate::log_legacy!("[Gateway] switching '{id}' to the newest build failed: {e}");
+                lucidos_gateway_base::log_legacy!(
+                    "[Gateway] switching '{id}' to the newest build failed: {e}"
+                );
                 outcome.failed.push(SwitchFailure {
                     id,
                     error: e.to_string(),
@@ -189,7 +193,7 @@ pub(crate) fn tally(outcomes: Vec<(String, Result<bool, crate::BoxError>)>) -> S
             }
         }
     }
-    crate::log_legacy!(
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] switch all running: {} switched, {} skipped, {} failed",
         outcome.switched.len(),
         outcome.skipped.len(),

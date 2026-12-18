@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const showToast = vi.hoisted(() => vi.fn());
 vi.mock('../store/store', () => ({ showToast }));
 
-const { copyImageToClipboard, fetchImageAsPng } = await import('./clipboard');
+const { copyImageToClipboard, copyToClipboard, fetchImageAsPng } = await import('./clipboard');
 const { clipboardAbilitiesOf } = await import('./platform');
 
 class FakeClipboardItem {
@@ -28,6 +28,35 @@ beforeEach(() => showToast.mockReset());
 afterEach(() => {
   vi.unstubAllGlobals();
   Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+});
+
+describe('copyToClipboard without the secure clipboard API', () => {
+  it('copies the exact text with the browser command and removes the temporary field', () => {
+    const execCommand = vi.fn(() => {
+      const field = document.activeElement as HTMLTextAreaElement;
+      expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe('1234-5678');
+      return true;
+    });
+    Object.defineProperty(document, 'execCommand', { value: execCommand, configurable: true });
+    const button = document.createElement('button');
+    document.body.append(button);
+    button.focus();
+    try {
+      copyToClipboard('1234-5678');
+      expect(execCommand).toHaveBeenCalledWith('copy');
+      expect(showToast).toHaveBeenCalledWith('Copied to clipboard', 'success');
+      expect(document.querySelector('textarea')).toBeNull();
+      expect(document.activeElement).toBe(button);
+    } finally {
+      Reflect.deleteProperty(document, 'execCommand');
+      button.remove();
+    }
+  });
+
+  it('tells the user to select the text when the browser cannot copy', () => {
+    copyToClipboard('1234-5678');
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('Select the text'), 'error');
+  });
 });
 
 describe('the image clipboard ability', () => {

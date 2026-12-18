@@ -24,7 +24,13 @@ pub(crate) impl LucidosEngine {
                     );
                     let actor = engine.pending_apply_actors.take(change_id);
                     engine
-                        .emit_apply_failed(thread_id, change_id, &e.to_string(), actor)
+                        .emit_apply_failed(
+                            thread_id,
+                            change_id,
+                            &e.to_string(),
+                            actor,
+                            apply_claim.apply_all_batch_id(),
+                        )
                         .await;
                     return;
                 }
@@ -62,6 +68,7 @@ pub(crate) impl LucidosEngine {
                     &change.branch_name,
                     Some("You are running in a temporary merge worktree."),
                     Some(&description),
+                    apply_claim.apply_all_batch_id(),
                 )
                 .await;
 
@@ -177,6 +184,7 @@ pub(crate) impl LucidosEngine {
                 "main",
                 None,
                 Some(description),
+                apply_claim.apply_all_batch_id(),
             )
             .await;
         let origin_id = self

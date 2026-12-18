@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::engine::agent_session::external_edits;
 use crate::engine::agent_session::lifecycle::idle_change_flags;
 use crate::engine::agent_session::resume::lookup_prior_change_flags;
-use crate::engine::git_ops::branch_changed_files_checked;
+use crate::engine::git_ops::{branch_changed_files_checked, branch_head_sha};
 
 pub(super) struct IdleChangeStateInput<'a> {
     pub(super) pool: &'a sqlx::PgPool,
@@ -20,6 +20,7 @@ pub(super) struct IdleChangeStateInput<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct IdleChangeState {
     pub(super) branch_name: String,
+    pub(super) head_sha: Option<String>,
     pub(super) has_changes: bool,
     pub(super) requires_restart: bool,
     pub(super) changed_files: Option<Vec<String>>,
@@ -28,7 +29,12 @@ pub(super) struct IdleChangeState {
 pub(super) async fn resolve_idle_change_state(input: IdleChangeStateInput<'_>) -> IdleChangeState {
     let branch_name = resolve_idle_branch(&input).await;
 
-    let changed_files = match branch_changed_files_checked(input.repo_root, &branch_name).await {
+    let head_sha = branch_head_sha(input.repo_root, &branch_name).await;
+    let diff = match &head_sha {
+        Some(sha) => branch_changed_files_checked(input.repo_root, sha).await,
+        None => Err("could not resolve the branch head".to_string()),
+    };
+    let changed_files = match diff {
         Ok(files) => Some(files),
         Err(e) => {
             log_legacy!(
@@ -48,6 +54,7 @@ pub(super) async fn resolve_idle_change_state(input: IdleChangeStateInput<'_>) -
 
     IdleChangeState {
         branch_name,
+        head_sha,
         has_changes,
         requires_restart,
         changed_files,

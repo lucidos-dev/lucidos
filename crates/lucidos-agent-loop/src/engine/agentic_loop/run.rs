@@ -263,12 +263,13 @@ pub(crate) impl LucidosEngine {
         loop {
             rounds += 1;
             if cancel_token.is_cancelled() {
+                let partial = prose_nudge_draft.take().unwrap_or_default();
                 crate::engine::thread_events::emit_response_canceled(
                     &self.event_bus,
                     &self.pool,
                     thread_id,
                     cancel_cause_for_turn(self, thread_id),
-                    String::new(),
+                    partial.clone(),
                     images.clone(),
                     effective_model.clone(),
                     effective_effort.clone(),
@@ -278,7 +279,7 @@ pub(crate) impl LucidosEngine {
                 .await;
                 *terminator_settled = true;
                 return Ok(terminal_result(
-                    String::new(),
+                    partial,
                     images,
                     request_id,
                     thread_id,
@@ -885,6 +886,7 @@ pub(crate) impl LucidosEngine {
                         sections: iter_sections,
                         tools: tools.names().to_vec(),
                         estimated_total_tokens,
+                        cost_unknown: report.usage.is_none(),
                         usage: report.usage,
                         trimmed,
                         trim_passes: trim_passes.clone(),
@@ -1132,18 +1134,34 @@ pub(crate) impl LucidosEngine {
                     .as_deref()
                     .map(|c| self.clean_response(c))
                     .filter(|c| !c.is_empty());
-                let reask = answer.and_then(|answer| {
-                    question_reask_cause(QuestionReaskInputs {
-                        ask_failed_last_iter: question_ask_failed_last_iter,
-                        leaked_as_text: question_leaked_as_text,
-                        ends_in_a_question: reply_ends_in_a_question(&answer),
-                        human_can_answer,
-                        reask_forced: question_reask_forced,
-                        prose_nudges_forced: question_prose_nudges_forced,
-                    })
-                    .map(|cause| (cause, answer))
-                });
-                if let Some((cause, answer)) = reask {
+                let reask = if can_run_another_round(rounds, tool_calls_made, max_tool_calls) {
+                    if let Some(answer) = &answer {
+                        self.check_turn_end_question(
+                            thread_id,
+                            answer,
+                            QuestionReaskInputs {
+                                ask_failed_last_iter: question_ask_failed_last_iter,
+                                leaked_as_text: question_leaked_as_text,
+                                ends_in_a_question: false,
+                                human_can_answer,
+                                reask_forced: question_reask_forced,
+                                prose_nudges_forced: question_prose_nudges_forced,
+                            },
+                            cancel_token,
+                            injection_rx,
+                        )
+                        .await
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if cancel_token.is_cancelled() {
+                    prose_nudge_draft = answer;
+                    continue;
+                }
+                if let (Some(cause), Some(answer)) = (reask, answer.as_ref()) {
                     match cause {
                         QuestionReaskCause::AskedInProse => {
                             question_prose_nudges_forced += 1;
@@ -1155,25 +1173,13 @@ pub(crate) impl LucidosEngine {
                     }
                     messages.push(Message {
                         role: "assistant".to_string(),
-                        content: MessageContent::Text(answer),
+                        content: MessageContent::Text(answer.clone()),
                     });
                     messages.push(Message {
                         role: "user".to_string(),
                         content: MessageContent::Text(cause.instruction().to_string()),
                     });
-                    let reason = cause.retry_reason();
-                    self.event_bus
-                        .emit_or_log(
-                            crate::engine::event_bus::BusEvent::Thread {
-                                thread_id,
-                                event: crate::engine::thread_events::ThreadEvent::LlmCallRetried {
-                                    reason: reason.to_string(),
-                                },
-                                meta: crate::engine::thread_events::EventMeta::NONE,
-                            },
-                            "[AgenticLoop] LlmCallRetried (force question re-ask)",
-                        )
-                        .await;
+                    self.record_question_reask(thread_id, cause).await;
                     continue;
                 }
 
@@ -1204,15 +1210,10 @@ pub(crate) impl LucidosEngine {
                 let injected_prompts =
                     filter_removed_queued_prompts(&self.pool, thread_id, injected_prompts).await;
                 if injections_reopen_a_finished_answer(&injected_prompts) {
-                    if let Some(answer) = response
-                        .content
-                        .as_deref()
-                        .map(|c| self.clean_response(c))
-                        .filter(|c| !c.is_empty())
-                    {
+                    if let Some(answer) = &answer {
                         messages.push(Message {
                             role: "assistant".to_string(),
-                            content: MessageContent::Text(answer),
+                            content: MessageContent::Text(answer.clone()),
                         });
                         draft_in_history = true;
                     }
@@ -1223,6 +1224,7 @@ pub(crate) impl LucidosEngine {
                         &meta,
                         messages,
                         injected_prompts,
+                        cancel_token,
                     )
                     .await;
                     user_image_idxs.extend(appended.image_message_idxs);
@@ -1271,27 +1273,25 @@ pub(crate) impl LucidosEngine {
                     continue;
                 }
 
-                let wake_nudge = if cancel_token.is_cancelled() {
-                    None
-                } else {
-                    let (open, covered) = self.wake_check_facts(thread_id).await;
-                    should_nudge_unwatched_turn(open, covered, todo_wake_nudges_forced)
-                        .then(|| open.unwrap_or(0))
-                        .and_then(|open| {
-                            response
-                                .content
-                                .as_deref()
-                                .map(|c| self.clean_response(c))
-                                .filter(|c| !c.is_empty())
-                                .map(|draft| (open, draft))
-                        })
-                };
+                let wake_nudge = until_canceled(cancel_token, self.wake_check_facts(thread_id))
+                    .await
+                    .and_then(|(open, covered)| {
+                        if should_nudge_unwatched_turn(open, covered, todo_wake_nudges_forced) {
+                            open.zip(answer.as_ref())
+                        } else {
+                            None
+                        }
+                    });
+                if cancel_token.is_cancelled() {
+                    prose_nudge_draft = answer;
+                    continue;
+                }
                 if let Some((open, draft)) = wake_nudge {
                     todo_wake_nudges_forced += 1;
                     if !draft_in_history {
                         messages.push(Message {
                             role: "assistant".to_string(),
-                            content: MessageContent::Text(draft),
+                            content: MessageContent::Text(draft.clone()),
                         });
                     }
                     messages.push(Message {
@@ -1318,13 +1318,7 @@ pub(crate) impl LucidosEngine {
 
                 self.refresh_apps_modified_this_turn(thread_id, &modified_app_uis)
                     .await;
-                let cleaned = response
-                    .content
-                    .as_deref()
-                    .map(|c| self.clean_response(c))
-                    .filter(|c| !c.is_empty());
-
-                if let Some(clean_response) = cleaned {
+                if let Some(clean_response) = answer {
                     self.gate_chat_turn_end(
                         thread_id,
                         origin_id,
@@ -1758,25 +1752,35 @@ pub(crate) impl LucidosEngine {
                     .emit_tool_called(thread_id, &meta, tool_call, tool_calls_made, max_tool_calls)
                     .await;
 
-                let card_refusal = if tool_call.name == tn::ASK_USER_QUESTION && human_can_answer {
-                    crate::engine::question_card_gate::refuse_card(
-                        self,
-                        &self.pool,
-                        thread_id,
-                        &tool_call.id,
-                        tool_call
-                            .arguments
-                            .get("questions")
-                            .unwrap_or(&serde_json::Value::Null),
-                        crate::engine::agent_question::card_message(&tool_call.arguments),
-                        Some(crate::engine::question_card_gate::ChatRound {
-                            text: &round_text,
-                            progress_notes: &response.progress_notes,
-                        }),
-                    )
-                    .await
+                use crate::engine::permission::prepare::{prepared_ask, PreparedAsk};
+                let original_questions = tool_call
+                    .arguments
+                    .get("questions")
+                    .unwrap_or(&serde_json::Value::Null);
+                let prepared = if tool_call.name == tn::ASK_USER_QUESTION {
+                    prepared_ask(&self.pool, thread_id, original_questions).await
                 } else {
-                    None
+                    Ok(PreparedAsk::Ordinary)
+                };
+                let card_refusal = match &prepared {
+                    Ok(ask) if tool_call.name == tn::ASK_USER_QUESTION && human_can_answer => {
+                        crate::engine::question_card_gate::refuse_card(
+                            self,
+                            &self.pool,
+                            thread_id,
+                            &tool_call.id,
+                            ask.resolved(original_questions),
+                            crate::engine::agent_question::card_message(&tool_call.arguments),
+                            Some(crate::engine::question_card_gate::ChatRound {
+                                text: &round_text,
+                                progress_notes: &response.progress_notes,
+                            }),
+                        )
+                        .await
+                        .map(|refusal| refusal.text())
+                    }
+                    Err(refusal) => Some(refusal.clone()),
+                    _ => None,
                 };
                 if let Some(refusal) = card_refusal {
                     // INVARIANT: A refused card is a failed tool call, but must not trigger
@@ -1784,10 +1788,8 @@ pub(crate) impl LucidosEngine {
                     if response.tool_calls.len() == 1 {
                         last_call_was_error = false;
                     }
-                    let outcome = ToolExecutionOutcome::error_with_summary(
-                        refusal.text(),
-                        "Question card refused",
-                    );
+                    let outcome =
+                        ToolExecutionOutcome::error_with_summary(refusal, "Question card refused");
                     tool_outputs.push(
                         self.emit_text_tool_result(
                             thread_id,
@@ -2004,6 +2006,7 @@ pub(crate) impl LucidosEngine {
                                     &tool_call.id,
                                     &tool_call.arguments,
                                     &meta,
+                                    prepared.expect("resolution refusals return before dispatch"),
                                 )
                                 .await;
                             quiet_answer |= asked.quiet;
@@ -2112,6 +2115,8 @@ pub(crate) impl LucidosEngine {
                     let result = format!("{diagnostic}\n\n{reason}");
                     trigger_fail_reason =
                         Some(crate::engine::command_guard::TriggerCommandBlocked {
+                            judge_failure: None,
+                            saved_deny_reason: None,
                             reason,
                             pattern: None,
                             folder: Some(folder),
@@ -2122,6 +2127,16 @@ pub(crate) impl LucidosEngine {
                     outcome
                 };
                 let failure_kind = outcome.failure_kind();
+                let (outcome, external) = match outcome.split_external() {
+                    Ok(mut content) => {
+                        cap_external_images(&mut content, &tool_outputs);
+                        (
+                            ToolExecutionOutcome::success_data(content.text()),
+                            Some(content),
+                        )
+                    }
+                    Err(outcome) => (outcome, None),
+                };
                 let (outcome, mut result, summary) = outcome.into_parts();
                 let is_error = !outcome.is_success();
 
@@ -2192,7 +2207,15 @@ pub(crate) impl LucidosEngine {
                 }
 
                 let (result, answer_blobs) = take_answer_images(&tool_call.name, result);
-                let mut split = split_tool_result(&result);
+                let (mut split, source) = match external {
+                    Some(content) => (
+                        ToolResultSplit::literal(result.clone(), content.event_text()),
+                        ToolResultSource::External {
+                            images: content.into_images(),
+                        },
+                    ),
+                    None => (split_tool_result(&result), ToolResultSource::Internal),
+                };
 
                 let sentinel_event = if outcome == ToolResultOutcome::Success {
                     match_sentinel(&tool_call.name, &tool_call.arguments, split.event_text()).map(
@@ -2280,9 +2303,28 @@ pub(crate) impl LucidosEngine {
                     note_failure(&mut failed, tool_called_event_id, curated.mode);
                 }
 
+                let mut answer_images = if answer_blobs.is_empty() {
+                    Vec::new()
+                } else {
+                    let workspace = self.workspace_path().to_path_buf();
+                    let expected = answer_blobs.len();
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        load_attached_images(&workspace, &answer_blobs)
+                    })
+                    .await?;
+                    if loaded.len() < expected {
+                        split.llm_text.push_str(&format!(
+                            "\n\n[{} answer attachments could not be included.]",
+                            expected - loaded.len()
+                        ));
+                    }
+                    loaded
+                };
+                cap_answer_images(&mut answer_images, &mut split.llm_text, &tool_outputs);
                 tool_outputs.push(ToolOutput {
                     tool_use_id: tool_call.id.clone(),
-                    images: load_attached_images(self.workspace_path(), &answer_blobs),
+                    answer_images,
+                    source,
                     text: split.llm_text,
                     event_id: tool_called_event_id,
                     outcome,
@@ -2382,13 +2424,14 @@ pub(crate) impl LucidosEngine {
                 ));
             }
 
-            if let Some(answer) = self
+            let beside_decision = self
                 .final_answer_beside_decision(FinalAnswerBesideDecision {
                     response: &response,
                     had_errors,
                     thread_id,
-                    injections_pending: !injection_rx.is_empty(),
-                    cancelled: cancel_token.is_cancelled(),
+                    cancel_token,
+                    injections: injection_rx,
+                    can_retry_round: can_run_another_round(rounds, tool_calls_made, max_tool_calls),
                     question: QuestionReaskInputs {
                         ask_failed_last_iter: question_ask_failed_last_iter,
                         leaked_as_text: question_leaked_as_text,
@@ -2399,8 +2442,12 @@ pub(crate) impl LucidosEngine {
                     },
                     wake_nudges_forced: todo_wake_nudges_forced,
                 })
-                .await
-            {
+                .await;
+            if cancel_token.is_cancelled() {
+                prose_nudge_draft = response.content.as_deref().map(|c| self.clean_response(c));
+                continue;
+            }
+            if let Some(BesideDecision::Finish(answer)) = beside_decision {
                 self.gate_chat_turn_end(
                     thread_id,
                     origin_id,
@@ -2478,6 +2525,13 @@ pub(crate) impl LucidosEngine {
                     )
                     .await;
                 "Review the failed calls. Fix what you can before retrying, or proceed with the evidence you have."
+            } else if let Some(BesideDecision::Nudge(draft)) = beside_decision {
+                // INVARIANT: The nudge travels beside the real tool results, not in place of them.
+                question_prose_nudges_forced += 1;
+                prose_nudge_draft = Some(draft);
+                let cause = QuestionReaskCause::AskedInProse;
+                self.record_question_reask(thread_id, cause).await;
+                cause.instruction()
             } else {
                 TOOL_RESULTS_INSTRUCTION
             };
@@ -2493,19 +2547,22 @@ pub(crate) impl LucidosEngine {
                     .iter()
                     .any(|output| output.outcome != ToolResultOutcome::Success),
             );
-            let result_blocks = build_tool_result_blocks(&tool_outputs, &instruction);
-
             // INVARIANT: Pin before the move. An image the model explicitly asked to see
             // must stay in vision for the rest of the turn, not just until its
             // next tool call. So must one the user attached to an answer.
-            let pin_images = holds_explicitly_requested_image(&result_blocks);
             let pin_answer_images = holds_answer_images(&tool_outputs);
+            let pin_external_images = holds_external_images(&tool_outputs);
+            let result_blocks = tokio::task::spawn_blocking(move || {
+                build_tool_result_blocks(&tool_outputs, &instruction)
+            })
+            .await?;
+            let pin_images = holds_explicitly_requested_image(&result_blocks);
             messages.push(Message {
                 role: "user".to_string(),
                 content: MessageContent::Blocks(result_blocks),
             });
-            if pin_images {
-                push_explicit_image_pin(&mut explicit_image_idxs, messages.len() - 1);
+            if pin_images || pin_external_images {
+                push_explicit_image_pin(&mut explicit_image_idxs, messages.len() - 1, messages);
             }
             if pin_answer_images {
                 user_image_idxs.push(messages.len() - 1);
@@ -2530,11 +2587,13 @@ pub(crate) impl LucidosEngine {
                     &meta,
                     messages,
                     injected_prompts,
+                    cancel_token,
                 )
                 .await;
                 user_image_idxs.extend(appended.image_message_idxs);
                 if appended.appended {
                     failed_lookup = None;
+                    prose_nudge_draft = None;
                     user_message_idx = messages.len().saturating_sub(1);
                 }
             }

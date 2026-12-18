@@ -2,10 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn png_bytes() -> Vec<u8> {
-    vec![
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00,
-    ]
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
 }
 
 pub fn encoded_jpeg(width: u32, height: u32) -> Vec<u8> {
@@ -574,6 +575,24 @@ pub async fn seed_chat_thread_summary(pool: &sqlx::PgPool, thread_id: uuid::Uuid
     .execute(pool)
     .await
     .expect("failed to seed chat thread_summaries");
+}
+
+pub async fn seed_open_card(
+    pool: &sqlx::PgPool,
+    thread_id: uuid::Uuid,
+    event_type: &str,
+    payload: serde_json::Value,
+) {
+    let result = sqlx::query(include_str!(
+        "../../../lucidos-store/tests/fixtures/seed_open_card.sql"
+    ))
+    .bind(thread_id)
+    .bind(event_type)
+    .bind(payload)
+    .execute(pool)
+    .await
+    .expect("seed an open card");
+    assert_eq!(result.rows_affected(), 1, "missing summary for {thread_id}");
 }
 
 pub async fn poll_threads_until_archive(

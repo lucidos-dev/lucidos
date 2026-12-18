@@ -231,6 +231,23 @@ fn turn_start_params_scope_max_effort_to_gpt_5_6() {
 }
 
 #[test]
+fn turn_start_forwards_persistent_only_for_gpt_6_3_astra() {
+    for (model, expected) in [
+        (Some("gpt-6.3-astra"), Some("persistent")),
+        (Some("gpt-6.2-sol"), None),
+        (Some("default"), None),
+        (None, None),
+    ] {
+        let params = build_turn_start_params("t-1", "go", &[], model, Some("persistent"));
+        assert_eq!(
+            params.get("effort").and_then(|v| v.as_str()),
+            expected,
+            "{model:?}"
+        );
+    }
+}
+
+#[test]
 fn frame_serializers_produce_newline_terminated_jsonrpc() {
     let req = request_line(7, "turn/start", serde_json::json!({"threadId": "t"}));
     assert!(req.ends_with('\n'), "line-delimited framing");

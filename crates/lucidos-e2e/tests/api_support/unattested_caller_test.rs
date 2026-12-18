@@ -1,6 +1,6 @@
 use crate::support::{
     as_stamped_device, base_url, db_url, http_client, register_device, seed_chat_thread_summary,
-    unattested_user_client, unique_marker, user_client, E2E_DEVICE_ID,
+    seed_open_card, unattested_user_client, unique_marker, user_client, E2E_DEVICE_ID,
 };
 use lucidos_engine::api_shared::actor::NOT_ATTESTED_AS_OWNER;
 use lucidos_engine::core::prefs;
@@ -292,18 +292,6 @@ async fn every_owner_only_door_refuses_an_unattested_caller() {
             &marker(),
         )
         .body(json!({ "thread_ids": [doomed] })),
-        Door::new(
-            "starting the main repair",
-            Method::POST,
-            "/main-check/fix-now",
-            &marker(),
-        ),
-        Door::new(
-            "closing the main check",
-            Method::POST,
-            "/main-check/close",
-            &marker(),
-        ),
     ];
 
     for door in &doors {
@@ -408,22 +396,19 @@ async fn an_unattested_caller_cannot_answer_a_card() {
     let thread_id = Uuid::new_v4();
     let tool_use_id = format!("toolu_e2e_{}", Uuid::new_v4().simple());
     seed_chat_thread_summary(&pool, thread_id, "waiting_for_user_answer").await;
-    sqlx::query(
-        "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created, thread_id) \
-         VALUES ($1, 'thread', $2::text, 'UserQuestionAsked', $3, NOW(), $2)",
+    seed_open_card(
+        &pool,
+        thread_id,
+        "UserQuestionAsked",
+        json!({
+            "tool_use_id": tool_use_id,
+            "cc_session_id": "",
+            "question": "Pick one:",
+            "options": [{ "id": "opt-0", "label": "Yes" }, { "id": "opt-1", "label": "No" }],
+            "channel": "chat",
+        }),
     )
-    .bind(Uuid::new_v4())
-    .bind(thread_id)
-    .bind(json!({
-        "tool_use_id": tool_use_id,
-        "cc_session_id": "",
-        "question": "Pick one:",
-        "options": [{ "id": "opt-0", "label": "Yes" }, { "id": "opt-1", "label": "No" }],
-        "channel": "chat",
-    }))
-    .execute(&pool)
-    .await
-    .expect("failed to insert UserQuestionAsked");
+    .await;
 
     let url = format!("{}/api/v1/threads/{thread_id}/answer-question", base_url());
     let answer = json!({ "tool_use_id": tool_use_id, "answer": { "kind": "Canceled" } });

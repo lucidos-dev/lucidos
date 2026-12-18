@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 const platform = vi.hoisted(() => ({ isTauri: false, isIOSPwa: false }));
-vi.mock('../../../utils/platform', () => ({
+vi.mock('../../../utils/platform', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../utils/platform')>()),
   isTauri: () => platform.isTauri,
   isIOS: () => false,
   isIOSPwa: () => platform.isIOSPwa,

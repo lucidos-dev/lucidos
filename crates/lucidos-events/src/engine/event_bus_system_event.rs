@@ -245,8 +245,6 @@ pub enum SystemEvent {
         apply_estimates: crate::engine::thread_events::apply::ApplyEstimates,
         #[serde(default)]
         landing_lane: crate::engine::thread_events::landing_lane::LaneSnapshot,
-        #[serde(default)]
-        main_check: crate::engine::thread_events::main_check::MainCheckSnapshot,
     },
     SnapshotProgress {
         workspace_id: String,
@@ -478,6 +476,8 @@ pub enum SystemEvent {
         /// INVARIANT: The hooked event's wire name, as the armed definition names it.
         event_type: String,
         content_hash: String,
+        #[serde(default)]
+        mode: crate::core::event_hooks::HookArmMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<MessageOrigin>,
     },
@@ -502,6 +502,20 @@ pub enum SystemEvent {
         detail: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<MessageOrigin>,
+    },
+    EventHookObserved {
+        slug: String,
+        content_hash: String,
+        event_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<uuid::Uuid>,
+        duration_ms: u64,
+        returned_event_count: u32,
+        outcome: crate::core::event_hooks::ObservationOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argument: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// INVARIANT: Domain event emitted via emit_event (e.g. SlideTextEdited, SleepImported).
     /// Persisted through EventBus with the inner `event_type` as the stored event type.
@@ -761,7 +775,7 @@ pub enum SystemEvent {
         result_summary: String,
     },
     /// INVARIANT: Cron slots of one trigger passed with no run, past the catch-up grace.
-    /// One per trigger per gap, with a matching inbox notice. PERSISTED, so a
+    /// One per trigger per gap, with a matching notification. PERSISTED, so a
     /// trigger can react to it, and its `last_slot` keeps the next boot from
     /// reporting the same gap. Engine-driven, so it carries no actor.
     TriggerSlotsSkipped {
@@ -1508,6 +1522,15 @@ pub enum SystemEvent {
         pre_sha: String,
         post_sha: String,
     },
+    ReviewVerdictRecorded {
+        parent_thread_id: Uuid,
+        review_thread_id: Uuid,
+        family: crate::engine::thread_events::CodingAgent,
+        model: Option<String>,
+        #[serde(flatten)]
+        range: crate::engine::thread_events::ReviewRange,
+        verdict: crate::engine::review_verdict::ReviewVerdict,
+    },
     HardenCertificateCarried {
         batch_id: Uuid,
         from_sha: String,
@@ -1604,6 +1627,8 @@ pub enum SystemEvent {
     MainCheckSuperseded {
         check_id: Uuid,
         to_sha: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        factory_handoff: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_url: Option<String>,
     },
@@ -1806,6 +1831,7 @@ impl SystemEvent {
     }
 
     pub const PERSISTED_TYPE_NAMES: &'static [&'static str] = &[
+        "ReviewVerdictRecorded",
         "DiagnosticBundleDeleted",
         "CodingAgentInstallStarted",
         "CodingAgentInstalled",
@@ -1851,6 +1877,7 @@ impl SystemEvent {
         "EventHookDisarmed",
         "EventHookRemoved",
         "EventHookRefused",
+        "EventHookObserved",
         "TriggerCompleted",
         "TriggerSlotsSkipped",
         "LanguageSet",
@@ -2081,6 +2108,7 @@ impl SystemEvent {
             Self::EventHookDisarmed { .. } => "EventHookDisarmed",
             Self::EventHookRemoved { .. } => "EventHookRemoved",
             Self::EventHookRefused { .. } => "EventHookRefused",
+            Self::EventHookObserved { .. } => "EventHookObserved",
             Self::TriggerGroupReordered { .. } => "TriggerGroupReordered",
             Self::TriggerGroupDeleted { .. } => "TriggerGroupDeleted",
             Self::AppCreated { .. } => "AppCreated",
@@ -2202,6 +2230,7 @@ impl SystemEvent {
             Self::StandingApplyDropped { .. } => "StandingApplyDropped",
             Self::LaneBatchStarted { .. } => "LaneBatchStarted",
             Self::LaneBatchLanded { .. } => "LaneBatchLanded",
+            Self::ReviewVerdictRecorded { .. } => "ReviewVerdictRecorded",
             Self::HardenCertificateCarried { .. } => "HardenCertificateCarried",
             Self::LaneBatchFailed { .. } => "LaneBatchFailed",
             Self::LaneBatchFailureRequested { .. } => "LaneBatchFailureRequested",
@@ -2270,6 +2299,7 @@ impl SystemEvent {
     /// `SystemEvent` enum — the `reserved_type_names_match_event_type`
     /// test catches drift.
     pub const RESERVED_TYPE_NAMES: &'static [&'static str] = &[
+        "ReviewVerdictRecorded",
         "DiagnosticBundleDeleted",
         "NotificationCreated",
         "NotificationRead",
@@ -2339,6 +2369,7 @@ impl SystemEvent {
         "EventHookDisarmed",
         "EventHookRemoved",
         "EventHookRefused",
+        "EventHookObserved",
         "AppCreated",
         "AppUpdated",
         "AppDeleted",
@@ -2583,7 +2614,8 @@ impl SystemEvent {
             | Self::TriggerGroupDeleted { .. } => "trigger_group",
             Self::EventHookArmed { .. }
             | Self::EventHookDisarmed { .. }
-            | Self::EventHookRemoved { .. } => crate::core::event_hooks::HOOK_AGGREGATE,
+            | Self::EventHookRemoved { .. }
+            | Self::EventHookObserved { .. } => crate::core::event_hooks::HOOK_AGGREGATE,
             Self::EventHookRefused { .. } => crate::core::event_hooks::REFUSAL_AGGREGATE,
             Self::AppCreated { .. }
             | Self::AppUpdated { .. }
@@ -2693,6 +2725,7 @@ impl SystemEvent {
             | Self::LaneArrivalsHeld { .. }
             | Self::LaneArrivalsReleased { .. }
             | Self::RemoteChangesLanded { .. } => "landing_lane",
+            Self::ReviewVerdictRecorded { .. } => "review",
             Self::MainPushFailed { .. } => "main_push",
             Self::MainFollowRefused { .. } | Self::MainFollowed { .. } => "main_follow",
             Self::MainCheckStarted { .. }
@@ -2768,7 +2801,8 @@ impl SystemEvent {
             Self::EventHookArmed { slug, .. }
             | Self::EventHookDisarmed { slug, .. }
             | Self::EventHookRemoved { slug, .. }
-            | Self::EventHookRefused { slug, .. } => slug.clone(),
+            | Self::EventHookRefused { slug, .. }
+            | Self::EventHookObserved { slug, .. } => slug.clone(),
             Self::AppCreated { app_id, .. }
             | Self::AppUpdated { app_id, .. }
             | Self::AppDeleted { app_id, .. }
@@ -2887,6 +2921,9 @@ impl SystemEvent {
             | Self::LaneBatchFailed { batch_id, .. }
             | Self::LaneArrivalsHeld { batch_id }
             | Self::LaneArrivalsReleased { batch_id, .. } => batch_id.to_string(),
+            Self::ReviewVerdictRecorded {
+                parent_thread_id, ..
+            } => parent_thread_id.to_string(),
             Self::MainPushFailed { repo, .. }
             | Self::MainFollowRefused { repo, .. }
             | Self::MainFollowed { repo, .. }

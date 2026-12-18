@@ -113,13 +113,20 @@ async function restorePass(now: number): Promise<RestoreOutcome> {
 
   const alreadyOwned = new Set(ownedPendingUploadRecords().map((r) => r.localId));
   const restoredIds = new Set<string>();
+  const readyToResume: PendingUploadRecord[] = [];
   const unresolvedThreads = new Set<string>();
   const verdicts = new Map<string, Promise<DraftVerdict>>();
 
   for (const record of uploads) {
     if (isHistoricalRestoreSource(record)) continue;
     if (record.ownerId === pageOwnerId || ownedElsewhere(record.ownerId) || alreadyOwned.has(record.localId)) continue;
-    if (record.landedHash !== undefined && sends.some((send) => send.body.image_hashes?.includes(record.landedHash!))) continue;
+    const landedHash = record.landedHash ?? record.transcodedLandedHash;
+    if (landedHash !== undefined && sends.some((send) =>
+      send.threadId === record.threadId && send.body.image_hashes?.includes(landedHash)
+    )) {
+      if (record.transcodedLandedHash !== undefined) forgetPendingUploadRecord(record.localId);
+      continue;
+    }
     let verdict: DraftVerdict;
     try {
       if (!verdicts.has(record.threadId)) verdicts.set(record.threadId, draftVerdict(record.threadId));
@@ -137,14 +144,25 @@ async function restorePass(now: number): Promise<RestoreOutcome> {
       outcome.gone += 1;
       continue;
     }
-    if (record.landedHash !== undefined && getDraft(record.threadId).image_hashes.includes(record.landedHash)) {
-      adoptPendingUploadRecord(record, true);
+    if (landedHash !== undefined && getDraft(record.threadId).image_hashes.includes(landedHash)) {
+      if (record.landedHash !== undefined) adoptPendingUploadRecord(record, true);
+      else forgetPendingUploadRecord(record.localId);
       restoredIds.add(record.localId);
       continue;
     }
     if (now - record.createdAt > PENDING_UPLOAD_MAX_AGE_MS) {
       forgetPendingUploadRecord(record.localId);
       outcome.expired += 1;
+      continue;
+    }
+    readyToResume.push(record);
+  }
+
+  for (const record of readyToResume) {
+    if (isHistoricalRestoreSource(record)) continue;
+    if (!draftIsLive(record.threadId)) {
+      forgetPendingUploadRecord(record.localId);
+      outcome.gone += 1;
       continue;
     }
     resume(record);

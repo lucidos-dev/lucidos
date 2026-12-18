@@ -12,10 +12,11 @@ import { useLoadableFetch } from '../../hooks/useLoadableFetch';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { loadTriggers, navigateToTrigger } from '../../store/actions/triggers';
 import { CHAT_LADDER_PREF, LADDER_PREFS, LONG_PROMPT_SHARE_PREF } from '../../store/intelligenceLadderPrefs';
-import { displayAgentEffort } from '../../store/copilotFusion';
 import { intelligenceLadderVersion, showConfirm, showToast, triggers } from '../../store/store';
 import { errorDetail } from '../../utils/errorDetail';
 import { Disclosure } from '../shared/Disclosure';
+import { Dropdown } from '../shared/Dropdown';
+import { SearchField } from '../shared/SearchField';
 import { Explainer } from '../shared/Explainer';
 import { SettingsPageLinkRow } from './SettingsPageLinkRow';
 import { ChevronDownIcon, ChevronUpIcon, GripIcon, StarIcon } from '../shared/icons';
@@ -24,8 +25,9 @@ import { LoadingFade } from '../shared/LoadingFade';
 import { ListSkeletonOf, SkBlock, SkText, useSkeleton } from '../shared/Skeleton';
 import { ToggleIconButton } from '../shared/ToggleIconButton';
 import {
-  draggedRung, keepPricesCurrentTrigger, KEEP_PRICES_CURRENT_SLUG, LADDER_SURFACES, ladderAnchor, ladderOverride,
-  movedRung, percent, starredLadder, toggledRung, type DisplayedLadderSurface, type PriceCheckCadence,
+  draggedRung, groupLadderRows, keepPricesCurrentTrigger, KEEP_PRICES_CURRENT_SLUG, LADDER_STATUSES, LADDER_SURFACES,
+  ladderAnchor, ladderEffort, ladderEffortFilterOptions, ladderOverride, matchLadderRows, movedRung, percent, starredLadder,
+  toggledRung, type DisplayedLadderSurface, type IndexedLadderRow, type LadderStatus, type PriceCheckCadence,
 } from './intelligenceLadder';
 import { useRowDrag } from '../../hooks/useRowDrag';
 
@@ -308,7 +310,7 @@ function ladderPurpose(surface: LadderSurface, name: string): string {
       + 'picker lists every model with a rung that is on. An agent that starts a thread or sets '
       + "a trigger's model can only pick a rung that is on."
     : `The models and efforts an agent may pick when it starts a ${name} thread, least to most `
-      + 'intelligent. Agents can only pick rungs that are on. Your own picker still offers everything.';
+      + 'intelligent. Turn on a rung to offer it to agents and in the prompt bar.';
 }
 
 function LadderSection({
@@ -319,6 +321,7 @@ function LadderSection({
   header,
   footer,
   children,
+  showColumns = true,
 }: {
   surface: DisplayedLadderSurface;
   name: string;
@@ -327,6 +330,7 @@ function LadderSection({
   header?: ComponentChildren;
   footer?: ComponentChildren;
   children: ComponentChildren;
+  showColumns?: boolean;
 }) {
   return (
     <div class="settings-section ladder-section">
@@ -338,8 +342,8 @@ function LadderSection({
             <p>{ladderPurpose(surface, name)}</p>
             <p>
               The star marks the default: what a thread runs on when nobody picked. Reset
-              returns the order and the switches to the shipped ladder. Drag a rung by its grip
-              to reorder it. On a phone, press and hold a rung, then drag it.
+              returns the order and the switches to the shipped ladder. Clear the filters and
+              choose On to reorder. Drag a rung by its grip. On a phone, press and hold it first.
             </p>
             <p>
               Intelligence, cost and time are per task, as a multiple of the default. They are
@@ -350,15 +354,17 @@ function LadderSection({
         {controls}
       </div>
       {header}
-      <div class="ladder-grid ladder-head">
-        <span />
-        <span>Rung, least to most intelligent</span>
-        <span>Intelligence</span>
-        <span>Cost</span>
-        <span>Time</span>
-        <span class="ladder-control-head">Default</span>
-        <span class="ladder-control-head">On</span>
-      </div>
+      {showColumns && (
+        <div class="ladder-grid ladder-head">
+          <span />
+          <span>Rung, least to most intelligent</span>
+          <span>Intelligence</span>
+          <span>Cost</span>
+          <span>Time</span>
+          <span class="ladder-control-head">Default</span>
+          <span class="ladder-control-head">On</span>
+        </div>
+      )}
       {children}
       {footer}
     </div>
@@ -369,7 +375,7 @@ export function offLadderDefault(ladder: IntelligenceLadder): string | null {
   const pair = ladder.default_rung;
   if (!pair || ladder.rungs.some((r) => r.on && r.is_default)) return null;
   const label = ladder.rungs.find((r) => r.model === pair.model)?.label ?? pair.model;
-  const effort = displayAgentEffort(ladder.surface === 'copilot' ? 'copilot' : null, pair.model, pair.effort);
+  const effort = ladderEffort(ladder.surface, pair.model, pair.effort);
   return `Default: ${label} · ${effort}, not on the ladder.`;
 }
 
@@ -392,39 +398,48 @@ function LadderBlock({
   setLadder: (next: IntelligenceLadder) => void;
   header: ComponentChildren;
 }) {
-  const [showOff, setShowOff] = useState(false);
-  const offCount = ladder.rungs.filter((r) => !r.on).length;
+  const [status, setStatus] = useState<LadderStatus>('On');
+  const [query, setQuery] = useState('');
+  const [effort, setEffort] = useState('');
+  const [saving, setSaving] = useState(false);
+  const writeInFlight = useRef(false);
+  const editing = starring || saving;
+  const matches = matchLadderRows(ladder, query, effort);
+  const visible = matches[status];
+  const showGroups = status !== 'On';
+  const canReorder = !showGroups && !query.trim() && !effort && !editing;
+  const effortOptions = ladderEffortFilterOptions(ladder.rungs);
+  if (effort && !effortOptions.some(option => option.value === effort)) {
+    effortOptions.push({ value: effort, label: `Effort: ${effort}` });
+  }
   const ladderWhat = `the ${name} intelligence ladder`;
   const offDefault = offLadderDefault(ladder);
 
   const saveRungs = async (rungs: ServedIntelligenceRung[]) => {
-    setLadder({ ...ladder, rungs });
-    const value = ladderOverride(rungs, ladder.shipped_rungs);
-    const request = value === null
-      ? deletePreference(ladderPref(surface))
-      : setPreference(ladderPref(surface), value);
-    const saved = await write(ladderWhat, request);
-    if (!saved) setLadder(ladder);
+    if (writeInFlight.current) return;
+    writeInFlight.current = true;
+    setSaving(true);
+    try {
+      setLadder({ ...ladder, rungs });
+      const value = ladderOverride(rungs, ladder.shipped_rungs);
+      const request = value === null
+        ? deletePreference(ladderPref(surface))
+        : setPreference(ladderPref(surface), value);
+      if (!await write(ladderWhat, request)) setLadder(ladder);
+    } finally {
+      writeInFlight.current = false;
+      setSaving(false);
+    }
   };
 
   const { listRef, drag, rowProps, gripProps } = useRowDrag((from, to) => {
-    if (starring) return;
+    if (!canReorder) return;
     const next = draggedRung(ladder.rungs, from, to);
     if (next) void saveRungs(next);
   }, isCompact);
 
   const controls = (
-    <span class="ladder-title-controls" inert={starring}>
-      {offCount > 0 && (
-        <label class="ladder-show-off">
-          <input
-            type="checkbox"
-            checked={showOff}
-            onChange={(e) => setShowOff((e.currentTarget as HTMLInputElement).checked)}
-          />
-          Show rungs not on the ladder ({offCount})
-        </label>
-      )}
+    <span class="ladder-title-controls" inert={editing}>
       {surface !== 'chat' && <CopyFromChatButton agent={surface} name={name} />}
       <button
         type="button"
@@ -437,6 +452,29 @@ function LadderBlock({
     </span>
   );
 
+  function row({ rung, index }: IndexedLadderRow, group?: LadderRowGroup) {
+    const reorderable = rung.on && canReorder;
+    return (
+      <LadderRow
+        key={`${rung.model}=${rung.effort}`}
+        surface={surface}
+        rung={rung}
+        index={index}
+        group={group}
+        dragProps={reorderable ? rowProps : undefined}
+        gripProps={reorderable ? gripProps : undefined}
+        lift={reorderable && drag?.from === index ? drag.dy : undefined}
+        dropAt={reorderable && drag && drag.to === index && drag.to !== drag.from ? (drag.to > drag.from ? 'after' : 'before') : undefined}
+        onStar={editing ? undefined : () => onStar(rung)}
+        onMove={reorderable ? (step) => {
+          const next = movedRung(ladder.rungs, index, step);
+          return next && (() => void saveRungs(next));
+        } : undefined}
+        onToggle={editing || rung.is_default ? undefined : () => void saveRungs(toggledRung(ladder.rungs, index))}
+      />
+    );
+  }
+
   return (
     <LadderSection
       surface={surface}
@@ -446,34 +484,57 @@ function LadderBlock({
       header={(
         <>
           {header}
-          <Disclosure open={!ladder.climbs && !pending}>
+          <Disclosure open={canReorder && !ladder.climbs && !pending}>
             <SortNotice surface={surface} name={name} />
           </Disclosure>
+          <div class="ladder-filters">
+            <SearchField placeholder="Find a model or effort" value={query} onInput={e => setQuery(e.currentTarget.value)} />
+            <div class="ladder-facets">
+              <div class="segmented-control" role="group" aria-label="Rungs to show">
+                {LADDER_STATUSES.map(value => (
+                  <button
+                    key={value}
+                    type="button"
+                    class={`segmented-btn${status === value ? ' active' : ''}`}
+                    aria-pressed={status === value}
+                    onClick={() => setStatus(value)}
+                  >
+                    {value} ({matches[value].length})
+                  </button>
+                ))}
+              </div>
+              <Dropdown options={effortOptions} value={effort} onChange={setEffort} ariaLabel="Filter by effort" />
+            </div>
+          </div>
         </>
       )}
+      showColumns={!showGroups && visible.length > 0}
       footer={offDefault && <div class="ladder-note">{offDefault}</div>}
     >
-      <div class="list-rows" ref={listRef}>
-        {ladder.rungs.map((rung, i) => (rung.on || showOff) && (
-          <LadderRow
-            key={`${rung.model}=${rung.effort}`}
-            surface={surface}
-            rung={rung}
-            index={i}
-            dragProps={rung.on && !starring ? rowProps : undefined}
-            gripProps={rung.on && !starring ? gripProps : undefined}
-            lift={drag?.from === i ? drag.dy : undefined}
-            dropAt={drag && drag.to === i && drag.to !== drag.from ? (drag.to > drag.from ? 'after' : 'before') : undefined}
-            onStar={starring ? undefined : () => onStar(rung)}
-            onMove={(step) => {
-              if (starring) return null;
-              const next = movedRung(ladder.rungs, i, step);
-              return next && (() => void saveRungs(next));
-            }}
-            onToggle={starring || rung.is_default ? undefined : () => void saveRungs(toggledRung(ladder.rungs, i))}
-          />
-        ))}
-      </div>
+      {visible.length === 0 ? (
+        <div class="ladder-note" role="status">No matching rungs</div>
+      ) : showGroups ? (
+        <div class="ladder-groups">
+          {groupLadderRows(visible).map(group => {
+            const unestimated = group.rows.every(({ rung }) => !rung.estimated);
+            return (
+              <div key={group.model} class="ladder-model" role="group" aria-label={group.label}>
+                <div class="ladder-model-head">
+                  <span class="title">{group.label}</span>
+                  {unestimated && <span class="ladder-band">Not estimated</span>}
+                </div>
+                <div class="list-rows">
+                  {group.rows.map(entry => row(entry, { label: group.label, unestimated }))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div class="list-rows" ref={listRef}>
+          {visible.map(entry => row(entry))}
+        </div>
+      )}
     </LadderSection>
   );
 }
@@ -537,10 +598,16 @@ function CopyFromChatButton({ agent, name }: { agent: CodingAgentLadderSurface; 
   );
 }
 
+interface LadderRowGroup {
+  label: string;
+  unestimated: boolean;
+}
+
 function LadderRow({
-  surface,
+  surface = 'chat',
   rung,
   index,
+  group,
   dragProps,
   gripProps,
   lift,
@@ -552,6 +619,7 @@ function LadderRow({
   surface?: DisplayedLadderSurface;
   rung?: ServedIntelligenceRung;
   index?: number;
+  group?: LadderRowGroup;
   dragProps?: ReturnType<typeof useRowDrag>['rowProps'];
   gripProps?: ReturnType<typeof useRowDrag>['gripProps'];
   lift?: number;
@@ -561,25 +629,37 @@ function LadderRow({
   onToggle?: () => void;
 }) {
   const sk = useSkeleton();
-  const effort = rung ? displayAgentEffort(surface === 'copilot' ? 'copilot' : null, rung.model, rung.effort) : '';
+  const effort = rung ? ladderEffort(surface, rung.model, rung.effort) : '';
+  const compact = group !== undefined && rung !== undefined && !rung.estimated;
+  const title = rung && (rung.label === group?.label ? effort : `${rung.label} · ${effort}`);
   const name = rung ? `${rung.label} at ${effort}` : '';
   const up = onMove?.(-1) ?? null;
   const down = onMove?.(1) ?? null;
   return (
     <div
-      class={`list-row ladder-row${rung && !rung.on ? ' ladder-row-off' : ''}${lift !== undefined ? ' ladder-row-lifted' : ''}${dropAt ? ` ladder-row-drop-${dropAt}` : ''}`}
+      class={`list-row ladder-row${rung && !rung.on ? ' ladder-row-off' : ''}${compact ? ' ladder-row-compact' : ''}${lift !== undefined ? ' ladder-row-lifted' : ''}${dropAt ? ` ladder-row-drop-${dropAt}` : ''}`}
       data-row-index={index}
       style={lift !== undefined ? { '--ladder-drag-dy': `${lift}px` } : undefined}
       {...dragProps}
     >
       <div class="ladder-grid">
-        <span class={`ladder-grip${gripProps ? ' ladder-grip-live' : ''}`} {...gripProps}>
-          {(sk || gripProps) && <SkBlock w="0.75rem" h="1rem"><GripIcon /></SkBlock>}
-        </span>
-        <SkText class="title" w="9rem">{rung && `${rung.label} · ${effort}`}</SkText>
-        <BandCell label="Intelligence" band={rung?.intelligence} loaded={!!rung} />
-        <BandCell label="Cost" band={rung?.cost} loaded={!!rung} />
-        <BandCell label="Time" band={rung?.time} loaded={!!rung} />
+        {compact ? (
+          <span class="ladder-compact-effort">
+            {title}
+            {!group?.unestimated && <span class="ladder-band">Not estimated</span>}
+            {rung.cost && <span class="ladder-band">{rung.cost.label}</span>}
+          </span>
+        ) : (
+          <>
+            <span class={`ladder-grip${gripProps ? ' ladder-grip-live' : ''}`} {...gripProps}>
+              {(sk || gripProps) && <SkBlock w="0.75rem" h="1rem"><GripIcon /></SkBlock>}
+            </span>
+            <SkText class="title" w="9rem">{title}</SkText>
+            <BandCell label="Intelligence" band={rung?.intelligence} loaded={!!rung} />
+            <BandCell label="Cost" band={rung?.cost} loaded={!!rung} />
+            <BandCell label="Time" band={rung?.time} loaded={!!rung} />
+          </>
+        )}
         <span class="ladder-actions">
           <SkBlock w="1.5rem" h="1.5rem" round>
             <ToggleIconButton
@@ -593,7 +673,7 @@ function LadderRow({
             </ToggleIconButton>
           </SkBlock>
           <span class="ladder-order">
-            {!sk && (
+            {!sk && !group && (
               <>
                 <button type="button" class="icon-btn ladder-move" aria-label={`Move ${name} toward less intelligent`} disabled={!up} onClick={() => up?.()}>
                   <ChevronUpIcon size="1rem" />

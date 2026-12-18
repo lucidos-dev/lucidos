@@ -45,10 +45,7 @@ fn gateway_only_router() -> RoutingProvider {
                 RouteEntry::new(ProviderKind::Anthropic, "claude-opus-5-5"),
                 RouteEntry::new(ProviderKind::ClaudeGateway, "claude-opus-5-5"),
             ],
-            preferred: None,
-            vision: false,
-            default_effort: None,
-            successor: None,
+            ..ModelRouting::default()
         },
     )])));
     let gateway = AnthropicProvider::claude_gateway(
@@ -93,10 +90,7 @@ fn a_pinned_provider_is_honoured_or_refused_but_never_substituted() {
                 RouteEntry::new(ProviderKind::Vertex, "claude-opus-5"),
                 RouteEntry::new(ProviderKind::Anthropic, "claude-opus-5"),
             ],
-            preferred: None,
-            vision: false,
-            default_effort: None,
-            successor: None,
+            ..ModelRouting::default()
         },
     )])));
     let router = RoutingProvider::new(
@@ -569,10 +563,7 @@ async fn a_not_served_model_never_moves_to_the_next_route() {
                 RouteEntry::new(ProviderKind::OpenRouter, "vendor/some-chat"),
                 RouteEntry::new(ProviderKind::Local, "some-model"),
             ],
-            preferred: None,
-            vision: false,
-            default_effort: None,
-            successor: None,
+            ..ModelRouting::default()
         },
     )])));
     let router = RoutingProvider::new(
@@ -726,10 +717,7 @@ fn the_route_decides_the_id_on_the_wire() {
                 ProviderKind::OpenRouter,
                 "anthropic/claude-opus-5-5",
             )],
-            preferred: None,
-            vision: false,
-            default_effort: None,
-            successor: None,
+            ..ModelRouting::default()
         },
     )])));
     let router = RoutingProvider::new(

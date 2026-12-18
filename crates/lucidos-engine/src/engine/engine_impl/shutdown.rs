@@ -1,6 +1,129 @@
 use super::super::*;
 
+/// INVARIANT: First writer wins, and `None` is never stored.
+///
+/// `/api/v1/restart` and `/api/v1/internal/restart-intent` race on one restart.
+/// Keeping the first actor preserves the click's HTTP context, and `None` never
+/// erases a stashed actor.
+#[doc(hidden)]
+pub fn stash_first_restart_actor(
+    slot: &mut Option<crate::engine::thread_events::MessageOrigin>,
+    actor: Option<crate::engine::thread_events::MessageOrigin>,
+) -> bool {
+    match (slot.is_some(), actor) {
+        (false, Some(actor)) => {
+            *slot = Some(actor);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// INVARIANT: Spend the restart stash once, and keep a copy in `teardown_slot`.
+///
+/// Spending prevents a later unrequested stop from inheriting a stale actor.
+/// Keeping a copy ensures every later `EngineShutdown` abort sees the same
+/// actor. When teardown promises auto-resume, also set `handover` (ADR 0478).
+#[doc(hidden)]
+pub fn open_teardown(
+    restart_slot: &mut Option<crate::engine::thread_events::MessageOrigin>,
+    teardown_slot: &mut Option<crate::engine::thread_events::MessageOrigin>,
+    handover: &crate::runtime::agent_run_marker::TeardownHandover,
+) -> Option<crate::engine::thread_events::MessageOrigin> {
+    let actor = restart_slot.take();
+    *teardown_slot = actor.clone();
+    if crate::engine::thread_events::AbortCause::EngineShutdown.promises_auto_resume(actor.as_ref())
+    {
+        handover.hand_over();
+    }
+    actor
+}
+
 impl LucidosEngine {
+    /// Stash the device actor at restart-request time.
+    pub fn stash_restart_actor(
+        &self,
+        actor: Option<crate::engine::thread_events::MessageOrigin>,
+    ) -> bool {
+        stash_first_restart_actor(&mut self.restart_actor.lock().unwrap(), actor)
+    }
+
+    /// Take (and clear) the stashed restart actor.
+    pub fn take_restart_actor(&self) -> Option<crate::engine::thread_events::MessageOrigin> {
+        self.restart_actor.lock().unwrap().take()
+    }
+
+    /// Open the teardown: mark the engine shutting down, decide the teardown's
+    /// actor ONCE, and return it for the boundary pre-emit.
+    pub fn begin_teardown(&self) -> Option<crate::engine::thread_events::MessageOrigin> {
+        self.mark_shutting_down();
+        // A teardown abort can complete a child. Its parent's turn would open on
+        // an engine that is leaving, so the wake waits for the next boot's refire.
+        self.event_bus.hold_parent_wakes();
+        open_teardown(
+            &mut self.restart_actor.lock().unwrap(),
+            &mut self.teardown_actor.lock().unwrap(),
+            &self.teardown_handover,
+        )
+    }
+
+    /// The actor of the teardown under way, for an `EngineShutdown` abort that
+    /// runs after the boundary pre-emit.
+    pub fn teardown_actor(&self) -> Option<crate::engine::thread_events::MessageOrigin> {
+        self.teardown_actor.lock().unwrap().clone()
+    }
+
+    /// Enqueue a thread for auto-resume after a user-initiated switch (recovery).
+    pub fn enqueue_switch_resume(&self, thread_id: uuid::Uuid) {
+        let mut queue = self.pending_switch_resumes.lock().unwrap();
+        if !queue.contains(&thread_id) {
+            queue.push(thread_id);
+        }
+    }
+
+    /// Whether recovery queued this thread for auto-resume.
+    pub fn switch_resume_queued(&self, thread_id: uuid::Uuid) -> bool {
+        self.pending_switch_resumes
+            .lock()
+            .unwrap()
+            .contains(&thread_id)
+    }
+
+    /// Emit `ContinuationRequested` for every thread recovery queued for
+    /// auto-resume after a user-initiated switch.
+    pub async fn resume_pending_switches(&self) -> Vec<uuid::Uuid> {
+        let ids = std::mem::take(&mut *self.pending_switch_resumes.lock().unwrap());
+        let mut actuated = Vec::with_capacity(ids.len());
+        for thread_id in ids {
+            if crate::engine::continuation_queries::thread_has_unactuated_continuation(
+                self.pool(),
+                thread_id,
+            )
+            .await
+            {
+                log_legacy!(
+                    "[Recovery] thread {} already has an unactuated ContinuationRequested: \
+                     the dispatcher's startup orphan re-dispatch owns the resume; skipping duplicate emit",
+                    thread_id
+                );
+                actuated.push(thread_id);
+                continue;
+            }
+            let requested = crate::engine::thread_events::emit_continuation_requested_or_log(
+                &self.event_bus,
+                thread_id,
+                crate::engine::continuation_reason::AUTO_RESUME_AFTER_SWITCH_REASON,
+                None,
+                "[Recovery] ContinuationRequested (auto-resume after switch)",
+            )
+            .await;
+            if requested {
+                actuated.push(thread_id);
+            }
+        }
+        actuated
+    }
+
     pub fn mark_shutting_down(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -448,6 +571,11 @@ pub async fn emit_teardown_abort_unless_question_parked(
             "[Restart] Preserving thread {} — parked on an unanswered question, no boundary abort",
             thread_id
         );
+        return TeardownBoundary::Preserved;
+    }
+    if crate::engine::continuation_queries::thread_has_unactuated_start_approval(pool, thread_id)
+        .await
+    {
         return TeardownBoundary::Preserved;
     }
     let mut attempt = 1;

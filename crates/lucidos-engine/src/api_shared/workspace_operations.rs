@@ -8,6 +8,8 @@ use super::error::ApiError;
 
 pub const ACK_REMOTE_START: &str = "remote_start";
 pub const REMOTE_START_STARTED: &str = "Started.";
+/// The `reason` of an operation that failed before anything was sent.
+pub const OPERATION_NOT_SENT: &str = "operation_not_sent";
 
 pub struct OutboundOperationReply {
     pub status: StatusCode,
@@ -29,28 +31,31 @@ pub async fn send_outbound_operation(
                 StatusCode::CONFLICT,
                 "This engine has no gateway signing key, or the operation is invalid.",
             )
+            .with_reason(OPERATION_NOT_SENT)
         })?;
     let port = crate::core::base_path::gateway_port().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
             "This workspace has no registered gateway.",
         )
+        .with_reason(OPERATION_NOT_SENT)
     })?;
     let client = crate::gateway_auth::client_builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(|e| ApiError::internal(e.to_string()).with_reason(OPERATION_NOT_SENT))?;
     let url = format!(
         "{}/~/api/v1/workspace-operations",
         lucidos_local_token::client::origin(&port)
     );
     let mut response = match client.post(&url).json(&signed).send().await {
         Ok(response) => response,
-        Err(error) if error.is_connect() => {
+        Err(error) if error.is_connect() || error.is_builder() => {
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "This workspace's gateway could not be reached.",
-            ))
+            )
+            .with_reason(OPERATION_NOT_SENT))
         }
         Err(_) => {
             return Err(ApiError::new(

@@ -46,7 +46,7 @@ export function CacheKeepAliveSection() {
           <div class="list-row-info">
             <div class="title">Claude Code and the Lucidos Agent</div>
             <div class="list-row-details list-row-details-prose">
-              Codex threads, and models whose cache a ping cannot keep warm, are unaffected.
+              Codex, Pi, and Copilot threads are unaffected. So are models whose cache a ping cannot keep warm.
             </div>
           </div>
           <div class="list-row-actions">

@@ -912,19 +912,13 @@ mod tests {
             IMPLEMENTER_CHOICE,
             card_shape(reading(Some(true), Some(ladder(Some(1)))), FLAGS)
         );
-        for menu in [
-            crate::spawn_thread::CC_MENU,
-            crate::spawn_thread::CODEX_MENU,
-        ] {
-            let menu: serde_json::Value = serde_json::from_str(menu).unwrap();
-            for row in menu["models"].as_array().unwrap() {
-                if row["value"] == "default" {
-                    continue;
-                }
-                for key in ["value", "label"] {
-                    assert!(!text.contains(row[key].as_str().unwrap()));
-                }
-            }
+        let estimates: serde_json::Value = serde_json::from_str(include_str!(
+            "../../lucidos-events/src/llm/rung_estimates.json"
+        ))
+        .unwrap();
+        for pair in estimates["pairs"].as_array().unwrap() {
+            let model = pair["model"].as_str().unwrap();
+            assert!(!text.contains(model), "hardcoded model {model}");
         }
         for guidance in [
             IMPLEMENTER_CHOICE,

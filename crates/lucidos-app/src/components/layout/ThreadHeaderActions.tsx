@@ -52,6 +52,7 @@ export function threadHeaderHomeAction(): HeaderActionSpec | null {
   return {
     key: 'home',
     label: 'Home',
+    tooltip: tooltipWithShortcut('Home', 'openHomeThread'),
     icon: () => <HomeIcon />,
     onClick: openHomeThread,
     extraClass: 'home-thread-btn',

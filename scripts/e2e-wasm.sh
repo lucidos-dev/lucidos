@@ -7,7 +7,7 @@
 #
 # Builds every signer in `signers/` to `wasm32-unknown-unknown` release mode
 # (via `./signers/build-all.sh`) so the tests in
-# `crates/lucidos-e2e/tests/wasm_signers.rs` can find the resulting `.wasm`
+# `crates/lucidos-api-proxy/tests/wasm_signers.rs` can find the resulting `.wasm`
 # artifacts. Skipping the build means the test panics with a clear
 # "did you run `./signers/build-all.sh`?" message.
 #
@@ -36,6 +36,6 @@ echo "Building signer WASM artifacts..."
 ./signers/build-all.sh
 
 echo "Running wasm signer e2e tests..."
-CMD=(cargo test --locked -p lucidos-e2e --test wasm_signers)
+CMD=(cargo test --locked -p lucidos-api-proxy --features wasm-signers-e2e --test wasm_signers)
 [ ${#CARGO_ARGS[@]} -gt 0 ] && CMD+=("--" "${CARGO_ARGS[@]}")
 "${CMD[@]}"

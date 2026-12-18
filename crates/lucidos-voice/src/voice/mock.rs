@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use super::provider::{SessionOpening, VoiceEvent, VoiceProvider, VoiceSession};
+use super::provider::{HeardThrough, SessionOpening, VoiceEvent, VoiceProvider, VoiceSession};
 use crate::engine::thread_events::billing_provider::BillingProvider;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -17,6 +17,9 @@ pub struct MockLog {
     pub resolved_tool_calls: Vec<(String, String)>,
     pub cancels: usize,
     pub closed: bool,
+    pub reply_in_flight: bool,
+    pub caller_replies: Vec<bool>,
+    pub takes: Vec<HeardThrough>,
 }
 
 pub struct MockVoiceProvider {
@@ -27,6 +30,7 @@ pub struct MockVoiceProvider {
     open_error: Option<String>,
     ends_after_script: bool,
     holds_the_answer_tool: bool,
+    inferred_turn_idle_ms: Option<u64>,
     billing_provider: Option<BillingProvider>,
 }
 
@@ -46,6 +50,7 @@ impl MockVoiceProvider {
             open_error: None,
             ends_after_script: false,
             holds_the_answer_tool: true,
+            inferred_turn_idle_ms: None,
             billing_provider: None,
         }
     }
@@ -57,6 +62,11 @@ impl MockVoiceProvider {
 
     pub fn holding_no_answer_tool(mut self) -> Self {
         self.holds_the_answer_tool = false;
+        self
+    }
+
+    pub fn inferring_turn_ends_after(mut self, ms: u64) -> Self {
+        self.inferred_turn_idle_ms = Some(ms);
         self
     }
 
@@ -107,6 +117,10 @@ impl VoiceProvider for MockVoiceProvider {
 
     fn holds_the_answer_tool(&self) -> bool {
         self.holds_the_answer_tool
+    }
+
+    fn inferred_turn_idle_ms(&self) -> Option<u64> {
+        self.inferred_turn_idle_ms
     }
 
     async fn open(&self, opening: SessionOpening) -> Result<Box<dyn VoiceSession>, BoxError> {
@@ -186,12 +200,26 @@ impl VoiceSession for MockVoiceSession {
         }
     }
 
-    async fn cancel(&mut self) -> Result<(), BoxError> {
+    fn finish_caller_reply(&mut self, accepted: bool) -> Result<(), BoxError> {
+        self.log
+            .lock()
+            .expect("mock log lock")
+            .caller_replies
+            .push(accepted);
+        Ok(())
+    }
+
+    async fn cancel(&mut self, _reply: u64) -> Result<(), BoxError> {
         self.log.lock().expect("mock log lock").cancels += 1;
         Ok(())
     }
 
-    async fn caller_words_were_taken(&mut self) {
+    fn reply_in_flight(&self) -> bool {
+        self.log.lock().expect("mock log lock").reply_in_flight
+    }
+
+    async fn caller_words_were_taken(&mut self, heard: HeardThrough) {
+        self.log.lock().expect("mock log lock").takes.push(heard);
         self.holding.retain(|event| {
             !matches!(
                 event,

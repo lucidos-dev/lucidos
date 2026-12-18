@@ -137,6 +137,7 @@ mod tests {
                 &mut crate::parse::CcStreamState::default(),
                 &mut Default::default(),
                 &mut crate::notes::NotesReminderDue::default(),
+                &mut crate::claude_code::CcTurnTracker::default(),
                 &raw,
             );
             assert!(events.iter().any(|event| matches!(

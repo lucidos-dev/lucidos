@@ -2,7 +2,7 @@ import { changeWork, EVENT_CLASSIFICATION, LAST_ACTIVITY_EVENTS } from '../../ge
 import type { ChangeWork, EventChannel, ThreadStatus } from '../../generated/thread-lifecycle';
 import type { EventWaitSummary, StoredEvent, ThreadInitiator, ThreadSection, TodoItem } from './thread-event-types';
 import type { CardSize, CodingAgentChangeState, PairStamp, SuccessorLink, ThreadHoldSummary } from '../../api/threads';
-import type { CacheKeepAliveStatus, CodingAgent } from '../../generated/thread-event-wire';
+import type { CacheKeepAliveStatus, CodingAgent, ProposalHookRefusal } from '../../generated/thread-event-wire';
 
 export type ThreadAggregate = {
   threadId: string;
@@ -33,6 +33,7 @@ export type ThreadAggregate = {
   liveEventWaits?: EventWaitSummary[];
   cacheKeepAliveStatus?: CacheKeepAliveStatus | null;
   codingAgentChangeState: CodingAgentChangeState;
+  proposalHookRefusal?: ProposalHookRefusal;
   codingAgentIsExternalRepo: boolean;
   codingAgentIntegrated?: boolean;
   isSaved: boolean;
@@ -128,6 +129,12 @@ export function applyAggregateToMeta(meta: ThreadMeta, agg: ThreadAggregate): bo
   if (agg.liveEventWaits !== undefined && !sameWaits(meta.liveEventWaits, agg.liveEventWaits)) { meta.liveEventWaits = agg.liveEventWaits; changed = true; }
   if (agg.cacheKeepAliveStatus !== undefined && !sameKeepAliveStatus(meta.cacheKeepAliveStatus, agg.cacheKeepAliveStatus)) { meta.cacheKeepAliveStatus = agg.cacheKeepAliveStatus; changed = true; }
   if (!sameChangeState(meta.codingAgentChangeState, agg.codingAgentChangeState)) { meta.codingAgentChangeState = agg.codingAgentChangeState; changed = true; }
+  const oldRefusal = meta.proposalHookRefusal;
+  const newRefusal = agg.proposalHookRefusal;
+  if (oldRefusal?.reason !== newRefusal?.reason || oldRefusal?.action?.label !== newRefusal?.action?.label || oldRefusal?.action?.prompt !== newRefusal?.action?.prompt) {
+    meta.proposalHookRefusal = newRefusal;
+    changed = true;
+  }
   if (agg.codingAgentIntegrated && !meta.codingAgentIntegrated) { meta.codingAgentIntegrated = true; changed = true; }
   if (meta.codingAgentIsExternalRepo !== agg.codingAgentIsExternalRepo) { meta.codingAgentIsExternalRepo = agg.codingAgentIsExternalRepo; changed = true; }
   if (meta.saved !== agg.isSaved) { meta.saved = agg.isSaved; changed = true; }
@@ -214,6 +221,7 @@ export type ThreadMeta = {
   applyInFlight?: boolean;
   liveEventWaitCount: number;
   codingAgentChangeState: CodingAgentChangeState;
+  proposalHookRefusal?: ProposalHookRefusal;
   codingAgentIsExternalRepo: boolean;
   codingAgentIntegrated?: boolean;
   lastRevivedAt: string;
@@ -279,6 +287,7 @@ export type ThreadState = {
   lastDbSeq: number;
   historyFloor?: { created: string; sequence: number } | null;
   hasOlderEvents?: boolean;
+  priorCodingAgent?: CodingAgent;
   pairStamps?: PairStamp[];
   cardSizes?: CardSize[];
   pendingUserMessages: PendingUserMessage[];

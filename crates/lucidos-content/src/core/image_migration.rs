@@ -56,9 +56,8 @@ pub fn migrate_image_payload(
             Ok(blob) => result.hashes.push(blob.hash),
             Err(BlobError::UnsupportedMime(_)) => result.failed_decode += 1,
             Err(e @ BlobError::Io(_)) => return Err(e),
-            // INVARIANT: write_blob never returns BadEncoding — that variant fires
-            // only through write_blob_from_base64. We've already decoded.
-            Err(BlobError::BadEncoding(_)) => unreachable!(),
+            // The byte-preserving write does not decode base64 or pixels.
+            Err(BlobError::BadEncoding(_) | BlobError::UndecodableImage(_)) => unreachable!(),
         }
     }
 

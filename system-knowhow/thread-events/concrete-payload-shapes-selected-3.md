@@ -88,7 +88,7 @@ projections must keep the approval and landing associated with the same plan.
 }
 ```
 
-Except for `change_id` and `content`, fields are omitted at their zero value: `false`, `null`, an empty string or an empty list. So `requires_restart`, `hardened`, `incomplete`, `set_aside` and `origin` appear only when set. Read them defensively, as `payload.incomplete ?? false`. A live emit has no `commit_sha` key: the engine always sets it to `None`. Only legacy per-commit rows carry one.
+Except for `change_id` and `content`, fields are omitted at their zero value: `false`, `null`, an empty string or an empty list. So `requires_restart`, `hardened`, `incomplete`, `set_aside`, `origin` and `commit_sha` appear only when set. Read them defensively, as `payload.incomplete ?? false`. Live aggregate proposals carry `commit_sha` for the proposed commit, while older aggregate rows omit it. Distinguish legacy per-commit rows by an empty `change_id`, never by the presence of `commit_sha`.
 
 Several events with the same `change_id` can arrive for a branch, one per proposing turn. The projection in `core::changes_projection` folds them into a single `changes` row.
 

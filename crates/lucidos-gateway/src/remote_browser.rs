@@ -102,10 +102,10 @@ impl MismatchAudience {
     pub fn for_request(req: &Request, navigation: bool) -> Self {
         let extensions = req.extensions();
         if extensions
-            .get::<crate::auth::AuthenticatedDevice>()
+            .get::<lucidos_gateway_base::auth::AuthenticatedDevice>()
             .is_none()
             && extensions
-                .get::<crate::auth::AuthenticatedLocalProcess>()
+                .get::<lucidos_gateway_base::auth::AuthenticatedLocalProcess>()
                 .is_none()
         {
             return Self::Public;
@@ -166,7 +166,7 @@ impl ContractMismatch<'_> {
                 .append_pair("behind", behind)
                 .append_pair("ours", &VERSION.to_string())
                 .append_pair("theirs", theirs.as_deref().unwrap_or(""))
-                .append_pair("release", crate::LUCIDOS_RELEASE);
+                .append_pair("release", lucidos_gateway_base::LUCIDOS_RELEASE);
             if binding_changed {
                 target.query_pairs_mut().append_pair("binding-changed", "1");
             }
@@ -189,7 +189,7 @@ impl ContractMismatch<'_> {
                 "behind": behind,
                 "ours": VERSION,
                 "theirs": theirs,
-                "release": crate::LUCIDOS_RELEASE,
+                "release": lucidos_gateway_base::LUCIDOS_RELEASE,
                 "binding_changed": binding_changed,
             })),
         )
@@ -260,7 +260,7 @@ pub fn foreign_private_request(req: &Request) -> bool {
             .is_some_and(|value| value == "document")
         && shell_path.is_some_and(|(workspace, rest)| {
             (rest.is_empty() || rest == "index.html" || is_standalone_app_entry_path(rest))
-                && (crate::registry::is_valid_id(workspace)
+                && (lucidos_gateway_base::registry::is_valid_id(workspace)
                     || crate::relay::remote_route(workspace).is_some())
         })
     {
@@ -522,7 +522,7 @@ mod tests {
             assert_eq!(body["incompatible"], "dev@cloud");
             assert_eq!(body["behind"], behind);
             assert_eq!(body["ours"], VERSION);
-            assert_eq!(body["release"], crate::LUCIDOS_RELEASE);
+            assert_eq!(body["release"], lucidos_gateway_base::LUCIDOS_RELEASE);
             let theirs = gateway.as_ref().map(|c| format!("{}-{}", c.min, c.max));
             assert_eq!(body["theirs"], serde_json::json!(theirs));
 
@@ -544,19 +544,17 @@ mod tests {
 
     #[tokio::test]
     async fn disjoint_peer_contracts_identify_the_older_peer_gateway() {
+        use lucidos_gateway_stamp::workspace_client::MIN_SUPPORTED_VERSION;
+        let previous = MIN_SUPPORTED_VERSION - 1;
         let mismatch = ContractMismatch {
             slug: "dev",
             remote: "cloud",
             gateway: Some(ClientContract {
-                min: 3,
-                max: 3,
+                min: previous,
+                max: previous,
                 ..contract()
             }),
-            engine: Some(ClientContract {
-                min: 4,
-                max: 4,
-                ..ClientContract::engine()
-            }),
+            engine: Some(ClientContract::engine()),
             binding_changed: false,
         };
         let response = mismatch.response(MismatchAudience::Data);
@@ -565,7 +563,7 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["behind"], "remote-gateway");
-        assert_eq!(body["theirs"], "3-3");
+        assert_eq!(body["theirs"], format!("{previous}-{previous}"));
 
         let mut older_gateway = contract();
         older_gateway

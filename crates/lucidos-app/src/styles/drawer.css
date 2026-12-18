@@ -393,24 +393,15 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
 
 .thread-row-agents {
     display: inline-flex;
-    flex-direction: column;
+    flex-direction: row;
+    align-items: center;
     gap: 0.375rem;
-    align-self: flex-end;
+    align-self: center;
+    padding-right: calc((var(--thread-row-action-width) - var(--icon-size-sm)) / 2);
 }
 
-.thread-row-meta[data-agent-lift] {
-    position: relative;
-}
-
-.thread-row-meta[data-agent-lift] .thread-row-agents {
-    display: contents;
-}
-
-.thread-row-meta[data-agent-lift] .thread-row-agents > .thread-row-agent:first-child {
-    position: absolute;
-    right: 0;
-    top: calc(var(--thread-row-agent-lift) * -1);
-    transform: translateY(-50%);
+.thread-row-agents > .thread-row-agent {
+    width: var(--icon-size-sm);
 }
 
 .thread-row-agent svg {

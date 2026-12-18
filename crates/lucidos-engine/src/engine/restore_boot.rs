@@ -18,14 +18,14 @@ pub async fn settle_restored_authority(bus: &EventBus) -> Result<(), BoxError> {
     super::restore_boot_settlement::settle_restored_batches(pool, bus).await?;
     super::restore_boot_settlement::settle_restored_standing_applies(pool, bus).await?;
     super::restore_boot_settlement::settle_restored_lane(pool, bus).await?;
+    super::restore_boot_settlement::settle_restored_applies(pool, bus).await?;
     super::restore_boot_settlement::settle_restored_checks(pool, bus).await?;
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) struct NormalRestoreSettlement;
+#[doc(hidden)]
+pub struct NormalRestoreSettlement;
 
-#[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl RestoreSettlement for NormalRestoreSettlement {
     async fn settle(

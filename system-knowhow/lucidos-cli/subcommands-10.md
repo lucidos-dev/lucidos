@@ -22,7 +22,7 @@ The result also reports `version_build`: `started` (started or joined), `deferre
 
 > **Both refusals below reach the LLM tool too.** `changes(action="apply")` asks the same gate this CLI's route asks (ADR 0233). A thread that has not settled, or a change with no files left, is refused there as well. The tool error names the way forward. It offers `changes(action="apply_when_settled")` for a *settling thread* or one parked on a question.
 
-> **Applying work that has not finished:** `changes(action="apply_when_settled")` arms one eligible thread, even a coding-agent thread with no proposal yet. `changes(action="apply_as_they_settle")` applies ready changes and newly arms only *settling threads*. Unlike the single action, the sweep does not newly arm unrelated idle, failed, or question-parked threads. Both use the same *standing apply* as the UI and have no CLI form.
+> **Applying work that has not finished:** `changes(action="apply_when_settled")` arms one eligible thread, even a coding-agent thread with no proposal yet. `changes(action="apply_as_they_settle")` applies ready changes and newly arms only *settling threads*. The sweep has no CLI form. Both use the same *standing apply* as the UI.
 
 > **Only a proposal lands.** Once armed, it waits through a question, an event wait, a failed or cut-off turn, and a recoverable `ProposalWithheld`, such as missing hardening. It fires only when the thread settles with a ready change. An arm bound to a terminal change ends instead of moving to a later change. Do not re-arm a thread just to apply work that already landed.
 
@@ -121,6 +121,11 @@ If you need the underlying URL for an operation the CLI covers, use
 § "Workspace resolution" for why. See `docs/apply-change-api.md` for the apply
 response shape and the full workflow.
 
+### `lucidos changes arm-standing-apply <thread-id>`
+
+Arm *standing apply* for one eligible thread in the current workspace.
+The command uses the same Apply authority gate as the UI.
+
 ### `lucidos changes discard | set-aside | bring-back | revert <change-id>`
 
 Act on one change, as its buttons do. `discard` throws the pending work away.
@@ -153,39 +158,21 @@ queued Lucidos-source changes to the lander through `origin`. A machine-made
 workspace prints `another-host` whatever it stores. To change the setting,
 use **Settings → Coding Agents**.
 
-### `lucidos main-check status [--json]`
+### Reading the Software Factory main check
 
-Where the *main check* stands: the GitHub run on a stripped copy of `main` after changes landed. Wraps `GET /api/v1/main-check`. One fact per line:
+From the source checkout, run `python3 scripts/main-check-factory/status.py --json`
+against the workspace running the Factory trigger. From a host shell, set
+`LUCIDOS_WORKSPACE` to that workspace. It reads the live range, findings, and
+repair owner. If the Factory reports the same failure on `main`, its fix
+thread owns it. Continue the repair from that thread. A landed repair or a
+newer pass closes red.
 
-```bash
-$ lucidos main-check status
-Main is red: Failed: engine, browser chromium.
-Range: 4f1c2a9e0b7d..9b1a77c3e210
-Run: https://github.com/lucidos-dev/lucidos/actions/runs/12345
-Fix thread: [Fix main](thread:myws/6fa459ea-ee8a-3ca4-894e-db77e160355e)
-```
+`/harden` uses the [Factory coverage probe](../../scripts/main-check-factory/README.md).
+Local coverage requires a matching, scheduled, unpaused, owner-authorized
+trigger and successful preflight. Without it, the landing setting can
+specify `another-host`; otherwise `/harden` runs the full round.
 
-The state is one of:
-
-| State | Meaning |
-|---|---|
-| `running` | A check runs now. The line names the sha it tests and the range it covers, then its run. |
-| `passed` | The last check passed, and nothing landed since. |
-| `red` | A failed check remains open. Newer checks continue; one main repair owns the findings. |
-| `idle` | No check runs and main is not red. The next landing starts one. |
-| `unavailable` | No check starts here: no release library, no `lucidos` remote, or a *main-check setting* other than `here`. |
-
-The status also prints the *main-check setting*, the main repair state, what it waits on, and current failed and flaky tests. Under `here` a repair starts as soon as main turns red. A repair waits only under another setting, while workspace state cannot be read, or after its thread's latest turn failed. Fix now in the Lucidos menu starts a waiting one; there is no agent CLI form.
-
-`--json` prints the whole snapshot, including `repair`, `failures` and `flaky`. Exit non-zero on a transport or HTTP error.
-
-**Read it before fixing a failure that also fails on `main`.** When main is red with the same failure, the fix thread owns it. Do not fix it on your branch: say so, and carry on with your own change. There is no CLI form for closing a red. Only the maintainer closes one, from the Lucidos menu.
-
-### `lucidos main-check setting`
-
-Prints the *main-check setting*, one word: `here`, `another-host` or `off`. Unset, the engine prints its default for this checkout. It prints nothing before the engine restored the check. `/harden` reads it to choose the round: under `here` and `another-host` it leaves the slow suites to the main check. Only the user changes it, in Settings → Coding Agents.
-
-### `lucidos hardened mark [--tier fast|full]` / `query` / `sha` / `tier` / `expected-tier` / `reviewed-heads`
+### `lucidos hardened mark [--tier fast|full]` / `query` / `sha` / `tier` / `expected-tier` / `base` / `reviewed-heads`
 
 Record or read the hardening marker (see *Hardening* in the glossary): the HEAD SHA the last `/harden` run covered on a *Lucidos-source* coding-agent branch, and the tier it ran. Every subcommand resolves repo_root and branch from `$PWD`'s git worktree. They wrap `POST /api/v1/internal/mark-hardened`, `GET /api/v1/internal/hardened-state` and `GET /api/v1/internal/reviewed-heads`. `mark` must run from a Lucidos-spawned process (a coding-agent session or an engine-spawned script) or from a shell on the machine holding the machine-local token. The engine refuses anyone else with 403, including a request that came through the gateway.
 
@@ -196,7 +183,8 @@ lucidos hardened query             # FRESH (HEAD matches), STALE (commits since)
 lucidos hardened sha               # the recorded SHA, fresh or stale; exit 1 with no marker
 lucidos hardened tier              # the recorded tier, fast or full; exit 1 with no marker
 lucidos hardened expected-tier     # the tier /harden runs here: fast or full
-lucidos hardened reviewed-heads    # heads other runs certified: integrated children's, lane members', one per line
+lucidos hardened base              # diff base ref: fork_sha when branched from a parent branch, else main
+lucidos hardened reviewed-heads    # certified child ranges (<fork_sha>..<head_sha>) and bare heads, one per line
 ```
 
 **A fast marker counts only for an integrated sub-thread.** The engine refuses `--tier fast` on any other branch with a 409, since it would not count there. A full marker counts everywhere. `query` answers for the tier the branch needs, so a fast marker on a branch that needs the full run reads `MISSING`. A branch that lands implementation plans only reads `NOT_NEEDED` in place of `STALE` or `MISSING`: Apply never hardens it, so `/harden` stops there.

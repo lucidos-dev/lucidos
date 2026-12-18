@@ -11,10 +11,149 @@ fn make_chat_img(data: &str, mime: &str) -> crate::engine::types::ChatImage {
 }
 
 fn png_with_marker(marker: u8) -> Vec<u8> {
-    vec![
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, marker,
-    ]
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([marker, 12, 34, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
+}
+
+#[tokio::test]
+async fn corrupt_heic_history_does_not_hide_a_valid_current_png() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let corrupt = write_blob(tmp.path(), b"\0\0\0\x10ftypheic\0\0\0\0").unwrap();
+    assert_eq!(corrupt.mime, "image/heic");
+    let current = [png_chat_img(9), make_chat_img("AAAA", "image/png")];
+    let result = prepare_user_content_with_images(
+        "what is this?".into(),
+        tmp.path(),
+        vec![vec![corrupt.hash]],
+        Some(&current),
+    )
+    .await
+    .unwrap();
+    let MessageContent::Blocks(blocks) = result else {
+        panic!("expected current image")
+    };
+    assert_eq!(blocks.len(), 2);
+    assert!(
+        matches!(&blocks[0], ContentBlock::Text { text } if text.contains("1 attached image could not be included"))
+    );
+    assert!(
+        matches!(&blocks[1], ContentBlock::Image { media_type, data, .. } if media_type == "image/png" && data == &current[0].base64)
+    );
+}
+
+#[test]
+fn corrupt_image_only_message_has_an_omission_note() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let current = [make_chat_img("AAAA", "image/png")];
+    let result =
+        build_user_content_with_images(String::new(), tmp.path(), &[], Some(&current), &[]);
+    assert!(
+        matches!(result, MessageContent::Text(text) if text.contains("1 attached image could not be included"))
+    );
+}
+
+#[test]
+fn current_image_over_total_budget_gets_size_limit_note() {
+    use base64::Engine as _;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let img_buf: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+        image::ImageBuffer::from_fn(900, 900, |x, y| {
+            let mut h = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(2_246_822_519);
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x85EB_CA6B);
+            h ^= h >> 13;
+            let b = h.to_le_bytes();
+            image::Rgba([b[0], b[1], b[2], 255])
+        });
+    let mut png = std::io::Cursor::new(Vec::new());
+    img_buf.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let base64 = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    assert!(
+        base64.len() <= crate::engine::types::MAX_IMAGE_BASE64_BYTES,
+        "fixture must fit the per-image limit, got {} bytes",
+        base64.len()
+    );
+    assert!(
+        base64.len() * 3 > MAX_TOTAL_IMAGE_BASE64,
+        "three copies must exceed the total image budget, got {} bytes each",
+        base64.len()
+    );
+    let img = make_chat_img(&base64, "image/png");
+    let current = vec![img.clone(), img.clone(), img];
+    let result =
+        build_user_content_with_images("photos".into(), tmp.path(), &[], Some(&current), &[]);
+    let MessageContent::Blocks(blocks) = result else {
+        panic!("expected Blocks");
+    };
+    let ContentBlock::Text { text } = &blocks[0] else {
+        panic!("expected leading text block");
+    };
+    assert!(
+        text.contains("total image size limit was exceeded"),
+        "expected size-limit note, got: {text}"
+    );
+    assert!(
+        !text.contains("attach them again"),
+        "budget overflow must not ask the user to attach again, got: {text}"
+    );
+}
+
+#[test]
+fn omitted_history_image_labels_surviving_and_missing_handles() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let corrupt = write_blob(tmp.path(), b"\0\0\0\x10ftypheic\0\0\0\0").unwrap();
+    let valid = write_blob(tmp.path(), &png_with_marker(42)).unwrap();
+    let corrupt_handle =
+        crate::core::events::image_handle(crate::core::events::ImageRef::BlobHash(&corrupt.hash));
+    let valid_handle =
+        crate::core::events::image_handle(crate::core::events::ImageRef::BlobHash(&valid.hash));
+    let history = vec![vec![corrupt.hash], vec![valid.hash]];
+    let result = build_user_content_with_images(
+        "which one is this?".into(),
+        tmp.path(),
+        &history,
+        None,
+        &[],
+    );
+    let MessageContent::Blocks(blocks) = result else {
+        panic!("expected Blocks");
+    };
+    let ContentBlock::Text { text } = &blocks[0] else {
+        panic!("expected leading text block");
+    };
+    assert!(
+        text.contains(&format!(
+            "Earlier image {corrupt_handle} could not be included"
+        )),
+        "expected omitted history handle note, got: {text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "1 image from earlier in the conversation ({valid_handle})"
+        )),
+        "expected surviving history handle in hint, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn prepare_user_content_with_images_cancellable_stops_when_cancelled() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let token = crate::tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let current = [png_chat_img(9)];
+    let result = prepare_user_content_with_images_cancellable(
+        "cancelled".into(),
+        tmp.path(),
+        vec![],
+        Some(&current),
+        token,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, MessageContent::Text(text) if text == "cancelled"));
 }
 
 fn write_blobs(workspace: &Path, n: u8) -> Vec<String> {
@@ -36,7 +175,7 @@ fn no_images_returns_text_only() {
 #[test]
 fn current_image_only() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let imgs = vec![make_chat_img("AAAA", "image/jpeg")];
+    let imgs = vec![png_chat_img(7)];
     let result =
         build_user_content_with_images("check this".into(), tmp.path(), &[], Some(&imgs), &[]);
     match result {
@@ -48,7 +187,9 @@ fn current_image_only() {
             assert!(
                 matches!(&blocks[0], ContentBlock::Text { text } if text.contains("attached to this message"))
             );
-            assert!(matches!(&blocks[1], ContentBlock::Image { data, .. } if data == "AAAA"));
+            assert!(
+                matches!(&blocks[1], ContentBlock::Image { data, .. } if data == &imgs[0].base64)
+            );
         }
         _ => panic!("expected Blocks"),
     }
@@ -87,7 +228,7 @@ fn mixed_history_and_current_images_separated() {
         vec![hashes[0].clone()],
         vec![hashes[1].clone(), hashes[2].clone()],
     ];
-    let current = vec![make_chat_img("IMG4", "image/png")];
+    let current = vec![png_chat_img(4)];
     let result = build_user_content_with_images(
         "summarize all".into(),
         tmp.path(),
@@ -112,7 +253,9 @@ fn mixed_history_and_current_images_separated() {
                 .filter(|b| matches!(b, ContentBlock::Text { .. }))
                 .count();
             assert_eq!(text_count, 2);
-            assert!(matches!(&blocks[5], ContentBlock::Image { data, .. } if data == "IMG4"));
+            assert!(
+                matches!(&blocks[5], ContentBlock::Image { data, .. } if data == &current[0].base64)
+            );
             assert!(
                 matches!(&blocks[4], ContentBlock::Text { text } if text.contains("current message"))
             );
@@ -126,7 +269,7 @@ fn current_vs_history_images_distinguished() {
     let tmp = tempfile::TempDir::new().unwrap();
     let hashes = write_blobs(tmp.path(), 2);
     let history = vec![vec![hashes[0].clone()], vec![hashes[1].clone()]];
-    let current = vec![make_chat_img("NEW1", "image/png")];
+    let current = vec![png_chat_img(5)];
     let result = build_user_content_with_images(
         "here is a photo".into(),
         tmp.path(),
@@ -256,16 +399,12 @@ fn oversized_history_image_is_fitted_to_target() {
 }
 
 #[test]
-fn oversized_history_images_skipped() {
+fn corrupt_png_history_is_skipped_without_losing_other_history() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let big_bytes = {
-        let mut buf = png_with_marker(1);
-        buf.extend(std::iter::repeat_n(0u8, MAX_TOTAL_IMAGE_BASE64 + 1));
-        buf
-    };
-    let big_hash = write_blob(tmp.path(), &big_bytes).unwrap().hash;
+    let png = png_with_marker(1);
+    let corrupt_hash = write_blob(tmp.path(), &png[..24]).unwrap().hash;
     let small_hash = write_blob(tmp.path(), &png_with_marker(2)).unwrap().hash;
-    let history = vec![vec![big_hash], vec![small_hash]];
+    let history = vec![vec![corrupt_hash], vec![small_hash]];
     let result = build_user_content_with_images("test".into(), tmp.path(), &history, None, &[]);
     match result {
         MessageContent::Blocks(blocks) => {
@@ -273,7 +412,7 @@ fn oversized_history_images_skipped() {
                 .iter()
                 .filter(|b| matches!(b, ContentBlock::Image { .. }))
                 .count();
-            assert_eq!(img_count, 1, "only the small image fits in the budget");
+            assert_eq!(img_count, 1, "only the valid image is included");
         }
         _ => panic!("expected Blocks with only small image"),
     }
@@ -305,7 +444,7 @@ fn history_images_include_staleness_warning() {
 #[test]
 fn current_images_no_staleness_warning() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let imgs = vec![make_chat_img("NEW", "image/jpeg")];
+    let imgs = vec![png_chat_img(6)];
     let result =
         build_user_content_with_images("check this".into(), tmp.path(), &[], Some(&imgs), &[]);
     match result {
@@ -329,7 +468,7 @@ fn mixed_images_include_staleness_warning() {
     let tmp = tempfile::TempDir::new().unwrap();
     let hashes = write_blobs(tmp.path(), 1);
     let history = vec![hashes];
-    let current = vec![make_chat_img("NEW", "image/png")];
+    let current = vec![png_chat_img(6)];
     let result =
         build_user_content_with_images("compare".into(), tmp.path(), &history, Some(&current), &[]);
     match result {
@@ -417,15 +556,13 @@ fn the_current_message_separator_names_the_handles_too() {
 }
 
 #[test]
-fn an_image_the_budget_skips_is_not_named() {
-    use base64::Engine as _;
+fn an_image_that_cannot_be_decoded_is_not_named() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let mut big = png_with_marker(20);
-    big.extend(std::iter::repeat_n(0u8, MAX_TOTAL_IMAGE_BASE64));
+    let corrupt = png_with_marker(20);
     let imgs = vec![
         png_chat_img(21),
         make_chat_img(
-            &base64::engine::general_purpose::STANDARD.encode(&big),
+            &base64::engine::general_purpose::STANDARD.encode(&corrupt[..24]),
             "image/png",
         ),
     ];

@@ -5,8 +5,8 @@ use axum::http::HeaderMap;
 use tower::ServiceExt as _;
 
 use super::*;
-use crate::engine_hop::test_engine;
-use crate::registry::Workspace;
+use lucidos_gateway_base::engine_hop::test_engine;
+use lucidos_gateway_base::registry::Workspace;
 
 const CALLER: &str = "dev";
 const TARGET: &str = "work2";
@@ -140,7 +140,7 @@ async fn call(
     mut headers: HeaderMap,
 ) -> axum::response::Response {
     headers.insert(
-        crate::auth::HEADER_LOCAL_TOKEN,
+        lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
         state.local_token().parse().unwrap(),
     );
     let mut req = Request::post(format!("/~/api/v1/workspace-calls/{name}/chat/stream"))

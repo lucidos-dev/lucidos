@@ -1,5 +1,5 @@
-version 4
-minimum 3
+version 5
+minimum 5
 nest /api/v1
 route /:app_id/ get
 route /:app_id/*path get
@@ -110,6 +110,7 @@ route /events/:event_id/tool-args get
 route /events/:event_id/tool-result get
 route /events/count get
 route /events/emit post
+route /events/projection-checkpoint post
 route /events/query get
 route /events/types get
 route /follow-main/nudge post
@@ -154,9 +155,6 @@ route /internal/seed-change-for-test post
 route /internal/start-plan post
 route /knowhow get
 route /knowhow/read get
-route /main-check get
-route /main-check/close post
-route /main-check/fix-now post
 route /mcp-allowed-tools get,put
 route /mcp-permission/consent post
 route /mcp/auto-approve put
@@ -244,6 +242,7 @@ route /proxy/:name/*path any
 route /push/subscribe post
 route /push/unsubscribe post
 route /push/vapid-key get
+route /question-cards post
 route /raw-credential-grants delete,get
 route /raw-credential-uses get
 route /recall/date get
@@ -259,6 +258,7 @@ route /repositories/:id/file get
 route /repositories/:id/files get
 route /response-styles get
 route /restart post
+route /review/capabilities get
 route /review/spawn post
 route /sdk-iframe-audio.js get
 route /sdk-iframe.css get
@@ -489,6 +489,7 @@ event system EnvironmentVariableDeleted
 event system EnvironmentVariableSet
 event system EventHookArmed
 event system EventHookDisarmed
+event system EventHookObserved
 event system EventHookRefused
 event system EventHookRemoved
 event system FrontendBuildWatchStateChanged
@@ -585,6 +586,7 @@ event system RemoteChangesLanded
 event system RepositoryAdded
 event system RepositoryImported
 event system RepositoryRemoved
+event system ReviewVerdictRecorded
 event system ServedFrontendAdvanced
 event system ServedFrontendCommitChanged
 event system SnapshotCaptureFailed
@@ -656,6 +658,7 @@ event thread CacheKeepAliveStatusChanged
 event thread CacheKeepAliveTurnedOff
 event thread CacheKeepAliveTurnedOn
 event thread ChangeApplied
+event thread ChangeApplyAnswered
 event thread ChangeApplyFailed
 event thread ChangeApplyRequested
 event thread ChangeBroughtBack
@@ -761,6 +764,7 @@ event thread PreambleCompleted
 event thread PromptInjected
 event thread ProposalWithheld
 event thread PushNotificationRequested
+event thread QuestionCardPrepared
 event thread QueuedMessageRemoved
 event thread ResponseAborted
 event thread ResponseCanceled
@@ -771,6 +775,7 @@ event thread RootThreadDriverTaken
 event thread RootThreadGateEscalated
 event thread RootThreadUnwatched
 event thread RootThreadWatched
+event thread ScriptTriggerRetryFinished
 event thread SessionEnded
 event thread SessionHandedOff
 event thread SessionHandoffWithdrawn
@@ -827,5 +832,5 @@ event thread WidgetUnpinned
 event thread WorkDelegated
 event thread WorkingUnderstandingWritten
 event thread WorktreeCleaned
-wire crates/lucidos-app/src/generated/thread-event-wire.ts 696ffdc37c049fe8cbd408814893827558efc91fbdd8a45e775d659ac81d47ae
-wire crates/lucidos-app/src/generated/thread-lifecycle.ts 916566717fbffa040af216dca8a8e173ec77f412cc17417cb1635d09370772ae
+wire crates/lucidos-app/src/generated/thread-event-wire.ts 3fd5e955ca7f41ee17dcf9f11771ea1b3b8622e90be39590e056b8bce9e331eb
+wire crates/lucidos-app/src/generated/thread-lifecycle.ts 06501275ce103371d385a7ae624836dfb59b765d4a05ea4d1c197b30f2482d22

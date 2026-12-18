@@ -1,4 +1,6 @@
-use crate::support::{base_url, count_events_of_type, db_url, seed_cc_thread_summary, user_client};
+use crate::support::{
+    base_url, count_events_of_type, db_url, seed_cc_thread_summary, seed_open_card, user_client,
+};
 use serde_json::json;
 use sqlx::PgPool;
 use std::time::Duration;
@@ -442,23 +444,19 @@ async fn answer_question_refuses_a_client_supplied_superseded() {
     let q0_id = format!("toolu_client_superseded_{}#q0", thread_id.simple());
 
     seed_cc_thread_summary(&pool, thread_id, "waiting_for_user_answer").await;
-    sqlx::query(
-        "INSERT INTO events (id, thread_id, event_type, payload, created, aggregate, aggregate_id)
-         VALUES ($1, $2, 'UserQuestionAsked', $3, NOW(), 'thread', $4)",
+    seed_open_card(
+        &pool,
+        thread_id,
+        "UserQuestionAsked",
+        json!({
+            "tool_use_id": q0_id,
+            "cc_session_id": "sid-client-superseded",
+            "question": "Pick one",
+            "options": [{"id": "opt-0", "label": "Red"}],
+            "channel": "claude_code",
+        }),
     )
-    .bind(Uuid::new_v4())
-    .bind(thread_id)
-    .bind(json!({
-        "tool_use_id": q0_id,
-        "cc_session_id": "sid-client-superseded",
-        "question": "Pick one",
-        "options": [{"id": "opt-0", "label": "Red"}],
-        "channel": "claude_code",
-    }))
-    .bind(thread_id.to_string())
-    .execute(&pool)
-    .await
-    .expect("insert UserQuestionAsked");
+    .await;
 
     let resp = client
         .post(format!(
@@ -600,26 +598,22 @@ async fn multi_select_empty_answer_is_rejected() {
 
     seed_cc_thread_summary(&pool, thread_id, "running").await;
 
-    sqlx::query(
-        "INSERT INTO events (id, thread_id, event_type, payload, created, aggregate, aggregate_id)
-         VALUES ($1, $2, 'UserQuestionAsked', $3, NOW(), 'thread', $4)",
+    seed_open_card(
+        &pool,
+        thread_id,
+        "UserQuestionAsked",
+        json!({
+            "tool_use_id": q0_id,
+            "cc_session_id": "sid-multi-empty",
+            "question": "Pick all that apply",
+            "options": [
+                {"id": "opt-0", "label": "Red"},
+                {"id": "opt-1", "label": "Blue"}
+            ],
+            "multi_select": true
+        }),
     )
-    .bind(Uuid::new_v4())
-    .bind(thread_id)
-    .bind(json!({
-        "tool_use_id": q0_id,
-        "cc_session_id": "sid-multi-empty",
-        "question": "Pick all that apply",
-        "options": [
-            {"id": "opt-0", "label": "Red"},
-            {"id": "opt-1", "label": "Blue"}
-        ],
-        "multi_select": true
-    }))
-    .bind(thread_id.to_string())
-    .execute(&pool)
-    .await
-    .expect("insert UserQuestionAsked");
+    .await;
 
     let resp = client
         .post(format!(

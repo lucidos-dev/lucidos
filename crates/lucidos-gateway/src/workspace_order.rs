@@ -1,4 +1,4 @@
-use crate::BoxError;
+use lucidos_gateway_base::BoxError;
 use lucidos_gateway_constants::REMOTE_ROUTE_SEPARATOR;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -48,15 +48,18 @@ impl WorkspaceOrder {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), BoxError> {
-        crate::atomic_file::write(path, serde_json::to_string_pretty(self)?.as_bytes())
+        lucidos_gateway_base::atomic_file::write(
+            path,
+            serde_json::to_string_pretty(self)?.as_bytes(),
+        )
     }
 }
 
 fn is_valid_key(key: &str) -> bool {
     match key.split_once(REMOTE_ROUTE_SEPARATOR) {
-        None => crate::registry::is_valid_id(key),
+        None => lucidos_gateway_base::registry::is_valid_id(key),
         Some((slug, gateway)) => {
-            crate::registry::is_valid_id(slug)
+            lucidos_gateway_base::registry::is_valid_id(slug)
                 && crate::remote_gateways::valid_name(gateway).is_ok_and(|name| name == gateway)
         }
     }
@@ -70,7 +73,9 @@ pub struct WorkspaceOrderStore {
 impl WorkspaceOrderStore {
     pub fn load(path: PathBuf) -> Self {
         let order = WorkspaceOrder::load(&path).unwrap_or_else(|e| {
-            crate::log_legacy!("[Gateway] workspace order unreadable, starting empty: {e}");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] workspace order unreadable, starting empty: {e}"
+            );
             WorkspaceOrder::default()
         });
         Self {

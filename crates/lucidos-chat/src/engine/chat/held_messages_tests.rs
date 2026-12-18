@@ -666,6 +666,7 @@ async fn a_queued_card_keeps_held_messages_blocked_until_answered() {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                prepared_card: None,
                 hook_input: None,
             },
             meta: cc_meta(),
@@ -723,6 +724,7 @@ async fn a_queued_engine_card_does_not_block_held_messages() {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                prepared_card: None,
                 hook_input: Some(Box::new(crate::core::event_hooks::HookInputCard {
                     starter_id: None,
                     hook: "test-hook".into(),

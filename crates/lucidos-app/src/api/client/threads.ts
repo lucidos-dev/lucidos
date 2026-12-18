@@ -1,4 +1,6 @@
 import { sha256Hex } from '../../utils/sha256Hex';
+import { sniffImageBytes } from '../../utils/imageBytes';
+import { isSvgUpload, prepareImageForUpload, SVG_MIME } from '../../utils/imageTranscode';
 import { API, json, mutatingFetch, mutatingFetchIdempotent, throwIfNotOk } from './_core';
 import { postWithUploadProgress, type UploadObserver } from './uploadProgress';
 import type { PreservedComposeIntent } from '../../store/restoreGenerationRecords';
@@ -32,12 +34,21 @@ export async function createRecoveredDraft(
     images.set(hash, { hash, base64 });
   };
   for (const upload of source.uploads ?? []) {
-    const bytes = new Uint8Array(upload.bytes);
+    let raw = upload.bytes;
+    if (!upload.landedHash) {
+      const verdict = sniffImageBytes(new Uint8Array(raw));
+      if (isSvgUpload(verdict, upload.name, upload.mime)) {
+        const source = new File([raw], upload.name, { type: SVG_MIME });
+        const prepared = await prepareImageForUpload(source);
+        raw = await prepared.file.arrayBuffer();
+      }
+    }
+    const bytes = new Uint8Array(raw);
     let binary = '';
     for (let offset = 0; offset < bytes.length; offset += 8192) {
       binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
     }
-    await addImage(upload.bytes, btoa(binary), upload.landedHash);
+    await addImage(raw, btoa(binary), upload.landedHash);
   }
   for (const image of source.unsentMessage?.body.images ?? []) {
     const bytes = Uint8Array.from(atob(image.base64), (c) => c.charCodeAt(0));

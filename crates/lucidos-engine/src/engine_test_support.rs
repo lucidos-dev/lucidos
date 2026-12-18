@@ -1,232 +1,165 @@
+use crate::llm::model_registry_db::migrated_test_registry;
+use crate::llm::ModelRegistry;
+use crate::runtime::CodingAgentDriver;
 use crate::test_support::test_db_url;
+use std::sync::Arc;
 
-pub async fn boot_mock_engine(
-    db: &str,
-) -> (
-    std::sync::Arc<crate::engine::LucidosEngine>,
-    tempfile::TempDir,
-) {
+pub async fn boot_mock_engine(db: &str) -> (Arc<crate::engine::LucidosEngine>, tempfile::TempDir) {
     boot_mock_engine_with_host(
         db,
-        std::sync::Arc::new(crate::engine::agent_host::NoAgentHost::default()),
+        Arc::new(crate::engine::agent_host::NoAgentHost::default()),
     )
     .await
 }
 
-pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::CodingAgentDriver>> {
+pub type TestModelSource = Arc<dyn Fn() -> ModelRegistry + Send + Sync>;
+
+pub fn test_coding_agent_drivers(models: TestModelSource) -> Vec<Arc<dyn CodingAgentDriver>> {
     use crate::core::preference_catalog::{
         PrefAccess, PrefDefault, PrefScope, PrefSideEffect, PrefSpec, PrefValue,
         CODING_AGENT_EFFORTS,
     };
     use crate::engine::thread_events::auto_compact::TRIAL_MODES;
     use crate::llm::coding_agent_models::{
-        context_window_from_options, validate_effort_against, validate_model_against,
-        validate_model_id_against, CcMenuOption, MenuOptionsFile,
+        default_model_option, CcMenuOption, ContextWindowSource, CuratedMenuPolicy,
+        CODEX_ADDITIONAL_MODEL_EFFORTS, CODEX_EFFORTS, CODEX_RESTRICTED_EFFORTS,
     };
     use crate::llm::intelligence_rungs::{LadderSurface, SurfacePair};
-    use crate::runtime::agent_commands::{
-        model_and_effort_commands, scan_repo_commands, scan_repo_commands_and_skills,
-    };
-    use crate::runtime::agent_driver::CodingAgentDriver;
+    use crate::llm::model_registry::{ModelRouting, ProviderKind};
+    use crate::runtime::agent_commands::{scan_repo_commands, scan_repo_commands_and_skills};
     use crate::runtime::agent_sign_in::{mcp_login_suggestion, SignInReason, SignInSuggestion};
     use crate::runtime::binary_probe::detect_cli_binary;
     use crate::runtime::{AgentId, CodingAgent};
     use async_trait::async_trait;
-    use std::sync::{Arc, OnceLock};
     use tokio_util::sync::CancellationToken;
 
-    fn cc_menu() -> &'static MenuOptionsFile {
-        static FILE: OnceLock<MenuOptionsFile> = OnceLock::new();
-        FILE.get_or_init(|| {
-            serde_json::from_str(include_str!(
-                "../../lucidos-agent-claude-code/src/cc_menu_options.json"
-            ))
-            .expect("cc_menu_options.json")
-        })
+    const PI_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+    const CC_ALIASES: &[(&str, &str)] = &[
+        ("opus", "Opus (latest)"),
+        ("opus[1m]", "Opus (latest, 1M)"),
+        ("sonnet", "Sonnet (latest)"),
+        ("haiku", "Haiku (latest)"),
+    ];
+
+    fn cc_dated_base(id: &str) -> &str {
+        let base = id.split(['[', '@']).next().unwrap_or(id);
+        base.rsplit_once('-')
+            .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(base, |(base, _)| base)
     }
-    fn cc_offered_models() -> &'static [CcMenuOption] {
-        static OFFERED: OnceLock<Vec<CcMenuOption>> = OnceLock::new();
-        OFFERED.get_or_init(|| {
-            cc_menu()
-                .models
-                .iter()
-                .filter(|m| m.offered)
-                .cloned()
-                .collect()
-        })
+    fn cc_default() -> CcMenuOption {
+        default_model_option("Use the default model for your plan")
     }
-    fn codex_menu() -> &'static MenuOptionsFile {
-        static FILE: OnceLock<MenuOptionsFile> = OnceLock::new();
-        FILE.get_or_init(|| {
-            serde_json::from_str(include_str!(
-                "../../lucidos-agent-codex/src/codex_menu_options.json"
-            ))
-            .expect("codex_menu_options.json")
-        })
+    fn codex_default() -> CcMenuOption {
+        default_model_option("Use your Codex config's default model")
     }
-    fn pi_menu() -> &'static MenuOptionsFile {
-        static FILE: OnceLock<MenuOptionsFile> = OnceLock::new();
-        FILE.get_or_init(|| {
-            const PI_ACCEPTED_EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
-            let rows: Vec<CcMenuOption> = serde_json::from_str(include_str!(
-                "../../lucidos-agent-pi/src/pi_menu_options.json"
-            ))
-            .expect("pi_menu_options.json");
-            let models: Vec<CcMenuOption> = rows
-                .into_iter()
-                .map(|mut row| {
-                    let provider = if row.value.starts_with("claude-") {
-                        crate::llm::ProviderKind::Anthropic
-                    } else if row.value.starts_with("gpt-") {
-                        crate::llm::ProviderKind::OpenAi
-                    } else if row.value.starts_with("grok-") {
-                        crate::llm::ProviderKind::XAi
-                    } else if row.value.starts_with("gemini-") {
-                        crate::llm::ProviderKind::Vertex
-                    } else if row.value.ends_with("-free") {
-                        crate::llm::ProviderKind::OpenCodeFree
-                    } else {
-                        crate::llm::ProviderKind::OpenRouter
-                    };
-                    row.reasoning_efforts = Some(
-                        crate::llm::supported_efforts(provider, &row.value)
-                            .iter()
-                            .filter(|tier| PI_ACCEPTED_EFFORTS.contains(tier))
-                            .map(|tier| tier.to_string())
-                            .collect(),
-                    );
-                    row
-                })
-                .collect();
-            let reasoning_efforts = crate::llm::EFFORT_LADDER
-                .iter()
-                .copied()
-                .filter(|tier| PI_ACCEPTED_EFFORTS.contains(tier))
-                .filter(|tier| {
-                    models.iter().any(|row| {
-                        row.reasoning_efforts
-                            .as_deref()
-                            .is_some_and(|efforts| efforts.iter().any(|e| e == tier))
-                    })
-                })
-                .map(|tier| {
-                    let supported_models: Vec<String> = models
+    fn copilot_fusion() -> CcMenuOption {
+        let mut row = CcMenuOption::named("fusion", "Copilot Fusion")
+            .with_efforts(&["medium", "high", "max"]);
+        row.default_effort = Some("medium".into());
+        row
+    }
+    fn cc_companion(id: &str, option: &CcMenuOption) -> Option<CcMenuOption> {
+        if option.context_window.is_some_and(|w| w >= 1_000_000)
+            && (id.starts_with("claude-opus-") || id.starts_with("claude-sonnet-"))
+            && !id.contains("[1m]")
+        {
+            let mut companion = option.clone();
+            companion.value = format!("{}[1m]", cc_dated_base(id));
+            companion.label = format!("{} (1M)", option.label);
+            Some(companion)
+        } else {
+            None
+        }
+    }
+    fn pi_provider(id: &str, row: &ModelRouting) -> Option<ProviderKind> {
+        let native = if id.starts_with("claude-") {
+            ProviderKind::Anthropic
+        } else if id.starts_with("gpt-") {
+            ProviderKind::OpenAi
+        } else if id.starts_with("grok-") {
+            ProviderKind::XAi
+        } else if id.starts_with("gemini-") {
+            ProviderKind::Vertex
+        } else if id.ends_with("-free") {
+            ProviderKind::OpenCodeFree
+        } else {
+            ProviderKind::OpenRouter
+        };
+        row.routes
+            .iter()
+            .min_by_key(|r| r.provider != native)
+            .map(|r| r.provider)
+    }
+    fn stub_policy(agent: CodingAgent) -> CuratedMenuPolicy {
+        match agent {
+            CodingAgent::ClaudeCode => CuratedMenuPolicy {
+                leading_option: Some(cc_default),
+                route_provider: |id, _| {
+                    id.starts_with("claude-").then_some(ProviderKind::Anthropic)
+                },
+                effort_vocabulary: CODING_AGENT_EFFORTS,
+                context_window: ContextWindowSource::ProviderOrFirstRoute,
+                companion_row: Some(cc_companion),
+                trailing_aliases: CC_ALIASES,
+                restricted_effort_tiers: &[],
+                additional_model_efforts: &[],
+            },
+            CodingAgent::Codex => CuratedMenuPolicy {
+                leading_option: Some(codex_default),
+                route_provider: |id, row| {
+                    (id.starts_with("gpt-")
+                        && row.routes.iter().any(|r| {
+                            matches!(r.provider, ProviderKind::ChatGptPlan | ProviderKind::OpenAi)
+                        }))
+                    .then_some(ProviderKind::ChatGptPlan)
+                },
+                effort_vocabulary: CODEX_EFFORTS,
+                context_window: ContextWindowSource::None,
+                companion_row: None,
+                trailing_aliases: &[],
+                restricted_effort_tiers: CODEX_RESTRICTED_EFFORTS,
+                additional_model_efforts: CODEX_ADDITIONAL_MODEL_EFFORTS,
+            },
+            CodingAgent::Copilot => CuratedMenuPolicy {
+                leading_option: Some(copilot_fusion),
+                route_provider: |_, row| {
+                    row.routes
                         .iter()
-                        .filter(|row| {
-                            row.reasoning_efforts
-                                .as_deref()
-                                .is_some_and(|efforts| efforts.iter().any(|e| e == tier))
-                        })
-                        .map(|row| row.value.clone())
-                        .collect();
-                    CcMenuOption {
-                        value: tier.to_string(),
-                        label: tier.to_string(),
-                        description: String::new(),
-                        supported_models: Some(supported_models),
-                        resolved_model: None,
-                        context_window: None,
-                        reasoning_efforts: None,
-                        default_effort: None,
-                        offered: true,
-                    }
-                })
-                .collect();
-            MenuOptionsFile {
-                models,
-                reasoning_efforts,
-            }
-        })
+                        .any(|r| r.provider == ProviderKind::GitHubCopilot)
+                        .then_some(ProviderKind::GitHubCopilot)
+                },
+                effort_vocabulary: CODING_AGENT_EFFORTS,
+                context_window: ContextWindowSource::Provider,
+                companion_row: None,
+                trailing_aliases: &[],
+                restricted_effort_tiers: &[],
+                additional_model_efforts: &[],
+            },
+            CodingAgent::Pi => CuratedMenuPolicy {
+                leading_option: None,
+                route_provider: pi_provider,
+                effort_vocabulary: PI_EFFORTS,
+                context_window: ContextWindowSource::None,
+                companion_row: None,
+                trailing_aliases: &[],
+                restricted_effort_tiers: &[],
+                additional_model_efforts: &[],
+            },
+        }
     }
+
     fn cc_efforts() -> &'static [&'static str] {
         CODING_AGENT_EFFORTS
     }
     fn codex_efforts() -> &'static [&'static str] {
-        CODING_AGENT_EFFORTS
+        CODEX_EFFORTS
     }
     fn pi_efforts() -> &'static [&'static str] {
-        &["low", "medium", "high", "xhigh"]
-    }
-    fn copilot_menu() -> &'static MenuOptionsFile {
-        static FILE: OnceLock<MenuOptionsFile> = OnceLock::new();
-        FILE.get_or_init(|| {
-            let rows: Vec<CcMenuOption> = serde_json::from_str(include_str!(
-                "../../lucidos-agent-copilot/src/copilot_menu_options.json"
-            ))
-            .expect("copilot_menu_options.json");
-            let models: Vec<CcMenuOption> = rows
-                .into_iter()
-                .map(|mut row| {
-                    if row.reasoning_efforts.is_none() {
-                        row.reasoning_efforts = Some(
-                            crate::llm::supported_efforts(
-                                crate::llm::ProviderKind::GitHubCopilot,
-                                &row.value,
-                            )
-                            .iter()
-                            .filter(|tier| CODING_AGENT_EFFORTS.contains(tier))
-                            .map(|tier| tier.to_string())
-                            .collect(),
-                        );
-                    }
-                    row
-                })
-                .collect();
-            let reasoning_efforts = crate::llm::EFFORT_LADDER
-                .iter()
-                .copied()
-                .filter(|tier| CODING_AGENT_EFFORTS.contains(tier))
-                .filter(|tier| {
-                    models.iter().any(|row| {
-                        row.reasoning_efforts
-                            .as_deref()
-                            .is_some_and(|efforts| efforts.iter().any(|e| e == tier))
-                    })
-                })
-                .map(|tier| {
-                    let supported_models: Vec<String> = models
-                        .iter()
-                        .filter(|row| {
-                            row.reasoning_efforts
-                                .as_deref()
-                                .is_some_and(|efforts| efforts.iter().any(|e| e == tier))
-                        })
-                        .map(|row| row.value.clone())
-                        .collect();
-                    CcMenuOption {
-                        value: tier.to_string(),
-                        label: tier.to_string(),
-                        description: String::new(),
-                        supported_models: Some(supported_models),
-                        resolved_model: None,
-                        context_window: None,
-                        reasoning_efforts: None,
-                        default_effort: None,
-                        offered: true,
-                    }
-                })
-                .collect();
-            MenuOptionsFile {
-                models,
-                reasoning_efforts,
-            }
-        })
+        PI_EFFORTS
     }
     fn copilot_efforts() -> &'static [&'static str] {
         CODING_AGENT_EFFORTS
-    }
-
-    fn validate_cc_model(value: &str) -> Result<(), String> {
-        validate_model_id_against("claude-code", value, cc_offered_models())
-    }
-    fn validate_codex_model(value: &str) -> Result<(), String> {
-        validate_model_id_against("codex", value, codex_menu().models.as_slice())
-    }
-    fn validate_pi_model(value: &str) -> Result<(), String> {
-        validate_model_id_against("pi", value, pi_menu().models.as_slice())
-    }
-    fn validate_copilot_model(value: &str) -> Result<(), String> {
-        validate_model_id_against("copilot", value, copilot_menu().models.as_slice())
     }
 
     static CC_PATH: PrefSpec = PrefSpec {
@@ -265,7 +198,6 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
         access: PrefAccess::Human { hint: "test" },
         scope: PrefScope::Global,
         value: PrefValue::AgentModel {
-            validate: validate_cc_model,
             allowed_hint: "a model id Claude Code offers",
         },
         default: PrefDefault::Value("claude-opus-5-5"),
@@ -308,7 +240,6 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
         access: PrefAccess::Human { hint: "test" },
         scope: PrefScope::Global,
         value: PrefValue::AgentModel {
-            validate: validate_codex_model,
             allowed_hint: "a model id Codex offers",
         },
         default: PrefDefault::Value("gpt-6.2-sol"),
@@ -320,7 +251,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
         label: "Codex default effort",
         access: PrefAccess::Human { hint: "test" },
         scope: PrefScope::Global,
-        value: PrefValue::Enum(CODING_AGENT_EFFORTS),
+        value: PrefValue::Enum(CODEX_EFFORTS),
         default: PrefDefault::Value("medium"),
         description: "test",
         side_effect: PrefSideEffect::None,
@@ -351,7 +282,6 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
         access: PrefAccess::Human { hint: "test" },
         scope: PrefScope::Global,
         value: PrefValue::AgentModel {
-            validate: validate_pi_model,
             allowed_hint: "a model id Pi offers",
         },
         default: PrefDefault::Value("gemini-4-neon"),
@@ -394,7 +324,6 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
         access: PrefAccess::Human { hint: "test" },
         scope: PrefScope::Global,
         value: PrefValue::AgentModel {
-            validate: validate_copilot_model,
             allowed_hint: "a model id Copilot offers",
         },
         default: PrefDefault::Value("fusion"),
@@ -431,17 +360,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
         model_key: &'static str,
         effort_key: &'static str,
         ladder_key: &'static str,
-    }
-
-    impl TestDriver {
-        fn menu(&self) -> &'static MenuOptionsFile {
-            match self.agent {
-                CodingAgent::ClaudeCode => cc_menu(),
-                CodingAgent::Codex => codex_menu(),
-                CodingAgent::Pi => pi_menu(),
-                CodingAgent::Copilot => copilot_menu(),
-            }
-        }
+        models: TestModelSource,
     }
 
     #[async_trait]
@@ -547,91 +466,33 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
             }
         }
         fn model_options(&self) -> Arc<[CcMenuOption]> {
-            match self.agent {
-                CodingAgent::ClaudeCode => Arc::from(cc_offered_models()),
-                _ => Arc::from(self.menu().models.as_slice()),
-            }
+            stub_policy(self.agent)
+                .curated_options(&(self.models)())
+                .into()
         }
-        fn effort_options(&self) -> &'static [CcMenuOption] {
-            self.menu().reasoning_efforts.as_slice()
-        }
-        fn command_definitions(&self) -> serde_json::Value {
-            model_and_effort_commands(
-                &self.model_options(),
-                self.menu().reasoning_efforts.as_slice(),
-            )
-        }
-        fn validate_model_id(&self, value: &str) -> Result<(), String> {
-            validate_model_id_against(self.id.as_str(), value, &self.model_options())
-        }
-        fn validate_model(&self, model: Option<&str>) -> Result<Option<String>, String> {
-            validate_model_against(self.id.as_str(), model, &self.model_options())
-        }
-        fn validate_effort(
-            &self,
-            model: Option<&str>,
-            effort: Option<&str>,
-        ) -> Result<Option<String>, String> {
-            if self.agent == CodingAgent::Pi {
-                let Some(effort) = effort.map(str::trim).filter(|e| !e.is_empty()) else {
-                    return Ok(None);
-                };
-                let model = model.map(str::trim).unwrap_or("");
-                if model.is_empty() && pi_efforts().contains(&effort) {
-                    return Ok(Some(effort.to_string()));
-                }
-                if !model.is_empty()
-                    && crate::llm::coding_agent_models::offered_row(
-                        self.menu().models.as_slice(),
-                        model,
-                    )
-                    .is_none()
-                {
-                    return Err(format!("Pi does not offer model '{model}'"));
-                }
-            }
-            if self.agent == CodingAgent::Copilot {
-                let Some(raw) = effort.map(str::trim).filter(|e| !e.is_empty()) else {
-                    return Ok(None);
-                };
-                let model_trimmed = model.map(str::trim).unwrap_or("");
-                let normalized = if raw.eq_ignore_ascii_case("standard")
-                    && (model_trimmed.is_empty() || model_trimmed == "fusion")
-                {
-                    "medium"
-                } else {
-                    raw
-                };
-                if model_trimmed.is_empty() && copilot_efforts().contains(&normalized) {
-                    return Ok(Some(normalized.to_string()));
-                }
-                if !model_trimmed.is_empty()
-                    && crate::llm::coding_agent_models::offered_row(
-                        self.menu().models.as_slice(),
-                        model_trimmed,
-                    )
-                    .is_none()
-                {
-                    return Err(format!("Copilot does not offer model '{model_trimmed}'"));
-                }
-                return validate_effort_against(
-                    self.id.as_str(),
-                    Some(model_trimmed),
-                    Some(normalized),
-                    &self.model_options(),
-                    self.menu().reasoning_efforts.as_slice(),
-                );
-            }
-            validate_effort_against(
-                self.id.as_str(),
-                model,
-                effort,
-                &self.model_options(),
-                self.menu().reasoning_efforts.as_slice(),
-            )
+        fn effort_options(&self) -> Vec<CcMenuOption> {
+            stub_policy(self.agent).effort_options(&self.model_options())
         }
         fn context_window(&self, model: &str) -> Option<usize> {
-            context_window_from_options(self.menu().models.as_slice(), model)
+            if self.agent == CodingAgent::ClaudeCode && model.contains("[1m]") {
+                return None;
+            }
+            let id = if self.agent == CodingAgent::ClaudeCode {
+                cc_dated_base(model)
+            } else {
+                model
+            };
+            stub_policy(self.agent)
+                .pinned_option(&(self.models)(), id)
+                .and_then(|row| row.context_window)
+                .or_else(|| {
+                    (self.agent == CodingAgent::ClaudeCode
+                        && matches!(
+                            id,
+                            "claude-opus-4-8" | "claude-opus-4-7" | "claude-sonnet-5"
+                        ))
+                    .then_some(1_000_000)
+                })
         }
         fn reconcile_model_id(&self, requested: Option<&str>, reported: &str) -> String {
             if !matches!(self.agent, CodingAgent::ClaudeCode) {
@@ -693,6 +554,32 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
         }
         fn uses_workspace_provider_routes(&self) -> bool {
             self.agent == CodingAgent::Pi
+        }
+        async fn billing_attribution(
+            &self,
+            _pool: &sqlx::PgPool,
+            routes: &crate::runtime::intelligence_ladder::ModelRoutes,
+            model: Option<&str>,
+        ) -> crate::engine::thread_events::billing_provider::BillingAttribution {
+            use crate::engine::thread_events::billing_provider::{
+                BillingAttribution, BillingEvidenceSource, UnresolvedBillingReason,
+            };
+            if self.agent != CodingAgent::Pi {
+                return BillingAttribution::default();
+            }
+            let Some(route) = model.and_then(|model| {
+                let routing = crate::llm::model_registry::routing_for(&routes.registry, model)?;
+                crate::llm::model_registry::resolve_registered_route(&routing, None, |provider| {
+                    routes.configured.contains(&provider)
+                })
+                .ok()
+            }) else {
+                return BillingAttribution::unresolved(
+                    UnresolvedBillingReason::MissingEvidence,
+                    BillingEvidenceSource::PiModelRoute,
+                );
+            };
+            BillingAttribution::known(route.provider.into(), BillingEvidenceSource::PiModelRoute)
         }
         fn effort_in_force(
             &self,
@@ -777,6 +664,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
             model_key: "model_claude_code",
             effort_key: "reasoning_claude_code",
             ladder_key: "intelligence_ladder_claude_code",
+            models: models.clone(),
         }),
         Arc::new(TestDriver {
             agent: CodingAgent::Codex,
@@ -787,6 +675,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
             model_key: "model_codex",
             effort_key: "reasoning_codex",
             ladder_key: "intelligence_ladder_codex",
+            models: models.clone(),
         }),
         Arc::new(TestDriver {
             agent: CodingAgent::Pi,
@@ -797,6 +686,7 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
             model_key: "model_pi",
             effort_key: "reasoning_pi",
             ladder_key: "intelligence_ladder_pi",
+            models: models.clone(),
         }),
         Arc::new(TestDriver {
             agent: CodingAgent::Copilot,
@@ -812,12 +702,13 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
             model_key: "model_copilot",
             effort_key: "reasoning_copilot",
             ladder_key: "intelligence_ladder_copilot",
+            models,
         }),
     ]
 }
 
 pub fn test_coding_agent_registry() -> crate::runtime::AgentRegistry {
-    let drivers = test_coding_agent_drivers();
+    let drivers = test_coding_agent_drivers(Arc::new(migrated_test_registry));
     let default_id = drivers[0].id().clone();
     crate::runtime::AgentRegistry::new(drivers, default_id)
         .expect("test coding-agent registry is valid")
@@ -825,14 +716,13 @@ pub fn test_coding_agent_registry() -> crate::runtime::AgentRegistry {
 
 pub async fn boot_mock_engine_with_host(
     db: &str,
-    agent_host: std::sync::Arc<dyn crate::engine::agent_host::AgentHost>,
-) -> (
-    std::sync::Arc<crate::engine::LucidosEngine>,
-    tempfile::TempDir,
-) {
+    agent_host: Arc<dyn crate::engine::agent_host::AgentHost>,
+) -> (Arc<crate::engine::LucidosEngine>, tempfile::TempDir) {
     crate::core::secret_store::key_store::install_test_key_store();
-    let workspace = tempfile::tempdir().unwrap();
-    let engine = std::sync::Arc::new(
+    let workspace =
+        tempfile::tempdir_in(tempfile::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let registry = ModelRegistry::default();
+    let engine = Arc::new(
         crate::engine::LucidosEngine::new_with_settlement(
             workspace.path().to_path_buf(),
             &test_db_url(db),
@@ -842,7 +732,7 @@ pub async fn boot_mock_engine_with_host(
                 vertex_project_id: String::new(),
                 vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
                 vertex_token_cache: None,
-                model_registry: Default::default(),
+                model_registry: registry.clone(),
                 not_served: Default::default(),
                 claude_gateway_access: None,
                 chatgpt_plan_access: None,
@@ -850,8 +740,8 @@ pub async fn boot_mock_engine_with_host(
             },
             agent_host,
             Box::new(crate::engine::provider_test_support::TestProviders::default()),
-            std::sync::Arc::new(crate::runtime::StubAgentBackend),
-            test_coding_agent_drivers(),
+            Arc::new(crate::runtime::StubAgentBackend),
+            test_coding_agent_drivers(Arc::new(move || registry.clone())),
             None,
             &crate::engine::restore_boot::NormalRestoreSettlement,
         )

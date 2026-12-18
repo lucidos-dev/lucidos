@@ -129,7 +129,8 @@ entry's removal condition should name them).
 - **Added:** 2026-11-26
 - **Lives in:** `scripts/main-check-shadow/` and its hardening gate.
 - **Impermanent because:** The reader compares the engine and hosted
-  verdicts while the engine owns dispatch and repair.
+  verdicts while the engine owns dispatch and repair. The observation week
+  passed. The Factory controller uses the shared workflow reader.
 - **Removal / resolution condition:** The Factory owns dispatch and repair.
   Verify that neither delivery path uses the shadow reader, then remove it
   and its gate. Keep the historical event declaration queryable.
@@ -524,7 +525,7 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
 
 - **Added:** 2026-11-19
 - **Lives in:** `cut_devices_once` in
-  `crates/lucidos-gateway/src/gateway_event_log.rs`, called at boot in
+  `crates/lucidos-gateway-base/src/gateway_event_log.rs`, called at boot in
   `server.rs`, and its tests in `gateway_event_log_tests.rs`.
 - **Impermanent because:** loopback moved to https with a hardened device
   cookie (ADR 0745). Every device paired before that holds a credential the
@@ -1990,7 +1991,7 @@ outside the retired probe.
   `<!`. Then drop the annotation from `uninstall.sh` and give the README paragraph
   the front-door one-liner instead of the repository link. The shebang sniffs added alongside it
   in `install.sh` (`dispatch_uninstall`, the re-exec guard) and `uninstall.sh` are
-  **permanent** defence in depth, exactly like `_source_libs`, and do NOT come out
+  **permanent** defence in depth, and do NOT come out
   with this row.
 - **Status:** `removed` 2026-09-27. The front door serves `uninstall.sh`, byte
   for byte, so the annotation is gone and the README gives the one-liner.
@@ -2830,7 +2831,7 @@ outside the retired probe.
 - **Removal / resolution condition:** Both halves hold:
   - The packaged macOS webview stops scrolling a `clip` box. Playwright cannot
     drive that webview (ADR 0016), so check by hand. Open the packaged app at
-    a narrow window, open Settings > Appearance, and run the spec's
+    a narrow window, open Settings → Appearance & Behavior, and run the spec's
     `scrollIntoView` snippet in Web Inspector. The strip's `scrollLeft` must
     read 0.
   - Every supported WebKit has `clip` (Safari 16). The tree declares a macOS
@@ -2904,10 +2905,20 @@ outside the retired probe.
   plus the older names, from `lucidos_home::private`.
 - **Investigation:** n/a (see ADR 0516)
 
+### Voice reply diagnostics
+
+- **Added:** 2026-12-12
+- **Lives in:** `crates/lucidos-voice/src/voice/{call,provider,live,realtime}.rs` and `crates/lucidos-app/src/voice/ports.ts`.
+- **Impermanent because:** we need to distinguish overlapping replies, deliberate cuts, transport loss and queued playback across both adapters and paired gateways.
+- **Removal / resolution condition:** record matched direct and paired call timings for both transports in the voice plan.
+  Reproduce each observed failure class in synthetic replay tests, then remove the trace calls and code formatter.
+- **Status:** active
+- **Investigation:** none.
+
 ### Live output timing log
 
 - **Added:** 2026-11-11
-- **Lives in:** `crates/lucidos-engine/src/voice/live_timing_log.rs`, and its
+- **Lives in:** `crates/lucidos-voice/src/voice/live_timing_log.rs`, and its
   `timing` field and two call sites in `voice/live.rs` (`TurnState`,
   `map_event`).
 - **Impermanent because:** it answers one question for the live voice call
@@ -2918,7 +2929,7 @@ outside the retired probe.
   has its `[Voice] Timing:` lines read and recorded in the plan's F3 section.
   Then F3 is built or dropped on that evidence, and the module, field and call
   sites go.
-- **Status:** active
+- **Status:** removed 2026-12-12. W2-F3 in `docs/plans/2026-11-14-voice-conversation-regressions.md` records the clock fields. Live now uses them to group replies.
 - **Investigation:** none.
 
 ### A sandboxed agent cannot list this machine's workspaces
@@ -2980,6 +2991,34 @@ outside the retired probe.
   leaves the reader on the same line.
 - **Investigation:** n/a (see the plan)
 
+### Compactor seeds for gpt-6.2-sol carried over from gpt-6.1-sol
+
+- **Added:** 2026-12-14
+- **Lives in:** the `gpt-6.2-sol` entry of `COMPACTOR_MODELS` in
+  `crates/lucidos-memory/src/engine/summary_tree/compactor_models.rs`.
+- **Impermanent because:** the tree estimate needs a seed per priced model.
+  Migration 20261212221050 retired `gpt-6.1-sol`, and nobody has measured
+  token use and latency on its successor. The seed is the 6.1 measurement.
+- **Removal / resolution condition:** a summary-tree backfill on `gpt-6.2-sol`
+  records compaction captures. Replace the seed with their averages. Check with
+  the `INVARIANT:` comment on the entry: it must be gone.
+- **Status:** `active`
+- **Investigation:** n/a
+
+### Compactor seeds for gemini-4-hydrogen carried over from gemini-3.8-flash
+
+- **Added:** 2026-12-17
+- **Lives in:** the `gemini-4-hydrogen` entry of `COMPACTOR_MODELS` in
+  `crates/lucidos-memory/src/engine/summary_tree/compactor_models.rs`.
+- **Impermanent because:** a tree estimate needs seeds before the first
+  Hydrogen backfill. Until then it uses Flash's token and timing measurements
+  but applies Hydrogen's own prices.
+- **Removal / resolution condition:** replace the low and medium seeds with
+  averages from Hydrogen compaction captures at those efforts, and remove the
+  `INVARIANT:` comment.
+- **Status:** `active`
+- **Investigation:** [ADR 0903](adr/0903-promote-gemini-4-hydrogen.md)
+
 ## 2. Model-tolerance measures
 
 A **model-tolerance measure** is a crutch added *only* to compensate for current
@@ -3020,6 +3059,14 @@ denominator — occurrences where the model *made* the decision — not the raw 
 or turn count, and say what the denominator was. A removal condition that can be
 satisfied by a population that never made the choice is a badly-written
 condition; fix the condition rather than acting on it.
+
+### One question-card nudge for a prose handoff
+
+- **Added:** 2026-12-12
+- **Lives in:** `question_reask_at_turn_end` in `crates/lucidos-agent-loop/src/engine/agentic_loop/helpers.rs` and `crates/lucidos-chat/src/engine/turn_end/prose_handoff.rs`.
+- **Impermanent because (tolerates):** A chat model can ask for an answer or a step to report back without calling `ask_user_question`. Prompt guidance alone has not stopped this. The engine gives the model one more chance to raise a card.
+- **Removal / resolution condition:** With the nudge off, replay synthetic choices, confirmations and staged-command walkthroughs ten times per scenario and routed chat model. Include turns that write a reply beside `request_read` and standalone answers that need no card. Remove the nudge and its judgment site only if every trial raises a card exactly when the scenario requires a reply.
+- **Status:** active
 
 ### CC `is_error: true` + `subtype: "success"` contradiction (no fabricated failure)
 
@@ -3391,7 +3438,7 @@ condition; fix the condition rather than acting on it.
 ### Inline tool-call XML repair (`<invoke name="...">` as text)
 
 - **Added:** 2026-06-30
-- **Lives in:** `crates/lucidos-engine/src/engine/inline_tool_call_repair.rs` +
+- **Lives in:** `crates/lucidos-llm/src/engine/inline_tool_call_repair.rs` +
   its wiring in `crates/lucidos-agent-loop/src/engine/agentic_loop/run.rs`
   (mid-stream suppression in the token callback + the post-response
   `tool_call_repair` block).
@@ -3426,7 +3473,7 @@ condition; fix the condition rather than acting on it.
   2026-06-30 — it predates this rule and was never logged).
 - **Widened:** 2026-08-15, after two fresh leaks got through. See
   `docs/plans/2026-08-15-inline-question-leak-object-body-and-degenerate-tag.md`.
-- **Lives in:** `crates/lucidos-engine/src/engine/inline_question_repair.rs`,
+- **Lives in:** `crates/lucidos-llm/src/engine/inline_question_repair.rs`,
   with its tests in the sibling `inline_question_repair_tests.rs`. Wired in
   `crates/lucidos-agent-loop/src/engine/agentic_loop/run.rs`: mid-stream
   suppression, the post-response `inline_repair` block, and the
@@ -3600,7 +3647,7 @@ condition; fix the condition rather than acting on it.
 ### HTML entities in tool-argument text (`Machine &amp; Tooling Health`)
 
 - **Added:** 2026-08-09
-- **Lives in:** `crates/lucidos-engine/src/engine/tool_arg_entity_repair.rs`
+- **Lives in:** `crates/lucidos-llm/src/engine/tool_arg_entity_repair.rs`
   (+ its tests in the sibling `tool_arg_entity_repair_tests.rs`) and its wiring
   in `crates/lucidos-agent-loop/src/engine/agentic_loop/run.rs`, the third
   post-response repair block. The two guards that pin the bisection are
@@ -4422,7 +4469,7 @@ event that retires it.
 
 - **Added:** 2026-11-10
 - **Lives in:** `SuperuserAuth::PeerForAdoptedEngines` and `pg_ident_conf` /
-  `os_user_name` in `crates/lucidos-gateway/src/postgres.rs`, chosen by
+  `os_user_name` in `crates/lucidos-gateway-storage/src/postgres.rs`, chosen by
   `GatewayState::superuser_auth` in `server.rs`.
 - **What it is:** the bundled cluster's superuser signs in by password
   (ADR 0645). While another workspace runs an engine the gateway adopted, the
@@ -4533,6 +4580,23 @@ event that retires it.
 - **Removal condition:** the first release after the one that shipped Hold.
   Then a grep for the two retired names over `crates` and `system-knowhow`
   should return only these alias sites. Delete them and flip this row.
+- **Status:** active.
+
+### The retired `lucidos ask-user-question` command
+
+- **Added:** 2026-12-15
+- **Lives in:** `Command::RetiredAskUserQuestion` and its test in
+  `crates/lucidos-cli/src/main.rs`, with the CLI surface generated by codegen.
+- **What it is:** A hidden command that refuses with the new usage. It refuses
+  `--help` too, so an older producer's capability probe fails before it
+  records a proposal it cannot ask about.
+- **Impermanent because:** Scripts and agent sessions written before
+  [ADR 0902](adr/0902-prepared-question-cards.md) may still name it. New
+  instructions teach only `lucidos prepare-question` and the native tool.
+- **Removal condition:** The next tagged release after the one that ships
+  ADR 0902. Delete the command, its test and its retired-term exceptions,
+  then run `./scripts/codegen.sh` and `./scripts/check-retired-terms.sh`.
+  The native hook and HTTP route keep their names.
 - **Status:** active.
 
 ## 4. Open investigations (parents)

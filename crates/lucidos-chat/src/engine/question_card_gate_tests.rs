@@ -3,6 +3,28 @@ use crate::engine::question_flushes::{CardAsk, QuestionFlushes, MCP_ASK_ID_PREFI
 use crate::test_support::{setup_test_db, teardown_test_db};
 use serde_json::json;
 
+async fn refuse_card(
+    pool: &PgPool,
+    thread_id: Uuid,
+    id: &str,
+    questions: &serde_json::Value,
+    message: Option<&str>,
+    round: Option<ChatRound<'_>>,
+) -> Option<Refusal> {
+    super::refuse_card(
+        pool,
+        thread_id,
+        id,
+        ResolvedCard {
+            questions,
+            kind: QuestionCardKind::Ordinary,
+        },
+        message,
+        round,
+    )
+    .await
+}
+
 fn since(last_input: LastInput) -> SinceLastInput {
     SinceLastInput {
         last_input,
@@ -862,18 +884,62 @@ fn a_reporting_card_still_needs_the_picture() {
     );
 }
 
-async fn insert(pool: &PgPool, thread_id: Uuid, event_type: &str, payload: serde_json::Value) {
+async fn insert(
+    pool: &PgPool,
+    thread_id: Uuid,
+    event_type: &str,
+    payload: serde_json::Value,
+) -> Uuid {
+    let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO events (id, event_type, payload, thread_id, aggregate, aggregate_id) \
          VALUES ($1, $2, $3, $4, 'thread', $4::text)",
     )
-    .bind(Uuid::new_v4())
+    .bind(id)
     .bind(event_type)
     .bind(payload)
     .bind(thread_id)
     .execute(pool)
     .await
     .expect("insert event");
+    id
+}
+
+#[tokio::test]
+async fn only_successful_chat_turn_end_decisions_are_exempt_from_reporting() {
+    let (pool, db) = setup_test_db().await;
+    let question = json!([{ "question": "Ready for the next step?" }]);
+    for (called, result, success, owes_words) in [
+        ("ToolCalled", "ToolResult", true, false),
+        ("ToolCalled", "ToolResult", false, true),
+        ("CodingAgentToolCalled", "CodingAgentToolResult", true, true),
+    ] {
+        let t = Uuid::new_v4();
+        let call = insert(
+            &pool,
+            t,
+            called,
+            json!({ "name": crate::llm::tool_names::REQUEST_READ }),
+        )
+        .await;
+        insert(
+            &pool,
+            t,
+            result,
+            json!({ "tool_called_event_id": call, "success": success }),
+        )
+        .await;
+        let refusal = refuse_card(&pool, t, "question", &question, None, None).await;
+        if owes_words {
+            assert!(
+                matches!(refusal, Some(Refusal::OwesWords { .. })),
+                "{called}: {refusal:?}"
+            );
+        } else {
+            assert_eq!(refusal, None);
+        }
+    }
+    teardown_test_db(&db).await;
 }
 
 async fn cc_text(pool: &PgPool, thread_id: Uuid, text: &str) {
@@ -907,6 +973,70 @@ async fn answered(pool: &PgPool, thread_id: Uuid, answer: serde_json::Value) {
 }
 
 #[tokio::test]
+async fn a_prepared_question_exempts_only_its_exact_result() {
+    let (pool, db) = setup_test_db().await;
+    let id = "qcard-test";
+    let questions = json!([{ "question": "Apply the plan?" }]);
+    for coding in [false, true] {
+        for (output, allowed) in [(format!(" {id}\n"), true), (format!("Done\n{id}"), false)] {
+            let t = Uuid::new_v4();
+            if coding {
+                insert(
+                    &pool,
+                    t,
+                    "CodingAgentToolCalled",
+                    json!({"name":"Bash", "tool_use_id":"prepare"}),
+                )
+                .await;
+                insert(
+                    &pool,
+                    t,
+                    "CodingAgentToolResult",
+                    json!({"tool_use_id":"prepare", "result":output, "success":true}),
+                )
+                .await;
+            } else {
+                let call = insert(
+                    &pool,
+                    t,
+                    "ToolCalled",
+                    json!({"name":crate::llm::tool_names::RUN_BASH}),
+                )
+                .await;
+                insert(
+                    &pool,
+                    t,
+                    "ToolResult",
+                    json!({"tool_called_event_id":call, "result":output, "success":true}),
+                )
+                .await;
+            }
+            let result = super::refuse_card(
+                &pool,
+                t,
+                "ask",
+                ResolvedCard {
+                    questions: &questions,
+                    kind: QuestionCardKind::Prepared(id),
+                },
+                None,
+                None,
+            )
+            .await;
+            if allowed {
+                assert_eq!(result, None);
+            } else {
+                assert!(
+                    matches!(result, Some(Refusal::OwesWords { .. })),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn a_permission_request_card_passes_right_after_its_ask() {
     let (pool, db) = setup_test_db().await;
     let t = Uuid::new_v4();
@@ -931,8 +1061,22 @@ async fn a_permission_request_card_passes_right_after_its_ask() {
         "an ordinary card still owes the tool work"
     );
     let request = json!([{ "question": "permission-request:abc", "options": [] }]);
+    assert!(refuse_card(&pool, t, "toolu_plain", &request, None, None)
+        .await
+        .is_some());
     assert_eq!(
-        refuse_card(&pool, t, "toolu_request", &request, None, None).await,
+        super::refuse_card(
+            &pool,
+            t,
+            "toolu_request",
+            ResolvedCard {
+                questions: &request,
+                kind: QuestionCardKind::PermissionRequest,
+            },
+            None,
+            None
+        )
+        .await,
         None,
         "the engine's own card reports the request"
     );

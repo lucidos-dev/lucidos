@@ -73,6 +73,7 @@ async fn boot_event_wait_engine(
     let (engine, workspace) =
         boot_mock_engine_with_host(db, Arc::new(agent_host_wiring::EngineAgentHost)).await;
     let _event_wait = EventWaitServiceImpl::register(&engine).await;
+    lucidos_engine_boot::register(&engine);
     tools_wiring::register(&engine);
     chat_wiring::register(&engine);
     agent_session_wiring::register(&engine);
@@ -343,11 +344,13 @@ async fn a_persisted_read_marks_the_result_read() {
 }
 
 #[tokio::test]
-async fn a_catastrophic_or_secret_reading_command_is_refused_before_it_starts() {
+async fn background_task_guard_refuses_before_spawning() {
+    use lucidos_engine::engine::permission::{standing_deny, tool_grants::AnsweredBy};
+
     let (pool, db) = setup_test_db().await;
     let (engine, workspace) = boot_event_wait_engine(&db).await;
     guard_wiring::register(&engine);
-    let thread_id = Uuid::new_v4();
+    let thread_id = seed_coding_thread(&engine.event_bus, None).await;
     let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut session = lucidos_engine::engine::AgentSession::for_test_with_sender(msg_tx);
     session.worktree_path = Some(workspace.path().to_path_buf());
@@ -357,8 +360,13 @@ async fn a_catastrophic_or_secret_reading_command_is_refused_before_it_starts() 
         .await
         .insert(thread_id, session);
 
+    let nested = format!("{}:{}", "$(".repeat(32), ")".repeat(32));
     for (command, refusal) in [
         ("dropdb lucidos_example", "Refused: the command is"),
+        (
+            nested.as_str(),
+            "Refused: the command guard cannot rule out",
+        ),
         (
             "cat ~/.lucidos/local-token",
             "Refused: background tasks cannot read Lucidos secrets.",
@@ -377,6 +385,145 @@ async fn a_catastrophic_or_secret_reading_command_is_refused_before_it_starts() 
         assert!(err.starts_with(refusal), "{command}: {err}");
     }
 
+    let rule = "Bash(printf:*)";
+    standing_deny::record(&engine, thread_id, rule.to_string(), AnsweredBy::tap(None))
+        .await
+        .expect("record the standing deny");
+    for delivery in [CompletionDelivery::Poll, CompletionDelivery::EventWait] {
+        let err = start_background_task_for_agent_for_test(
+            &engine,
+            thread_id,
+            "printf '%s' 'standing deny fixture'",
+            None,
+            None,
+            delivery,
+        )
+        .await
+        .expect_err("a standing deny must prevent spawn");
+        assert!(err.starts_with("Refused by a standing deny:"), "{err}");
+        assert!(err.contains(rule), "{err}");
+    }
+    assert_eq!(
+        count_thread_events(&engine, thread_id, "BackgroundBashStarted", None).await,
+        0
+    );
+
+    engine.pool().close().await;
+    let err = start_background_task_for_agent_for_test(
+        &engine,
+        thread_id,
+        "true",
+        None,
+        None,
+        CompletionDelivery::Poll,
+    )
+    .await
+    .expect_err("an unavailable standing deny lookup must prevent spawn");
+    assert!(
+        err.contains("the standing denies could not be read"),
+        "{err}"
+    );
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn batched_background_task_waits_in_one_turn_skip_blocking() {
+    use lucidos_engine::engine::ports::agent_session::BackgroundTaskStart;
+    use std::time::{Duration, Instant};
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_event_wait_engine(&db).await;
+    guard_wiring::register(&engine);
+    let thread_id = seed_coding_thread(&engine.event_bus, None).await;
+    let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut session = lucidos_engine::engine::AgentSession::for_test_with_sender(msg_tx);
+    session.worktree_path = Some(workspace.path().to_path_buf());
+    let wait_gate = session.background_wait_gate.clone();
+    engine
+        .agent_sessions
+        .lock()
+        .await
+        .insert(thread_id, session);
+
+    let agent_port = engine
+        .agent_session_port()
+        .expect("agent session port registered");
+    let started = agent_port
+        .start_background_task_for_agent(
+            &engine,
+            thread_id,
+            "sleep 30",
+            Some("sleep fixture"),
+            Some(60),
+            CompletionDelivery::Poll,
+        )
+        .await
+        .expect("start polled task");
+    let task_id = match started {
+        BackgroundTaskStart::Polled { task_id, .. } => task_id,
+        other => panic!("expected Polled start, got {other:?}"),
+    };
+
+    // Assistant turn 1: a zero-second poll leaves the blocking slot free.
+    // The first blocking wait runs for 1 s; a second skips blocking instead of
+    // waiting 30 s.
+    wait_gate.observe_tool_use("t1", None, Some("msg_1"));
+    let zero_poll = agent_port
+        .background_task_wait_for_agent(&engine, thread_id, &task_id, Some(0), None)
+        .await
+        .expect("zero-second poll");
+    assert!(!zero_poll.duplicate_in_turn);
+
+    let first = agent_port
+        .background_task_wait_for_agent(&engine, thread_id, &task_id, Some(1), None)
+        .await
+        .expect("first wait");
+    assert!(!first.duplicate_in_turn);
+    let first_json: serde_json::Value = serde_json::from_str(&first.output).expect("json");
+    assert_eq!(first_json["finished"], false);
+
+    let dup_started = Instant::now();
+    let second = agent_port
+        .background_task_wait_for_agent(&engine, thread_id, &task_id, Some(30), None)
+        .await
+        .expect("duplicate wait returns without blocking for 30 s");
+    assert!(
+        dup_started.elapsed() < Duration::from_secs(5),
+        "duplicate wait must not block, took {:?}",
+        dup_started.elapsed()
+    );
+    assert!(second.duplicate_in_turn);
+    let second_json: serde_json::Value = serde_json::from_str(&second.output).expect("json");
+    assert_eq!(second_json["finished"], false);
+
+    // Assistant turn 2: if the HTTP wait precedes msg_2 by 300 ms, the grace
+    // window catches the new step. That wait comes out of the 1-second budget.
+    let gate_bg = wait_gate.clone();
+    let advance = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        gate_bg.observe_tool_use("t2", None, Some("msg_2"));
+    });
+    let third_started = Instant::now();
+    let third = agent_port
+        .background_task_wait_for_agent(&engine, thread_id, &task_id, Some(1), None)
+        .await
+        .expect("next turn wait");
+    let third_elapsed = third_started.elapsed();
+    advance.await.expect("advance");
+    assert!(!third.duplicate_in_turn);
+    assert!(
+        third_elapsed < Duration::from_millis(1250),
+        "grace wait must come out of the 1 s budget, took {:?}",
+        third_elapsed
+    );
+    let third_json: serde_json::Value = serde_json::from_str(&third.output).expect("json");
+    assert_eq!(third_json["waited_secs"], 1);
+
+    let _ = agent_port
+        .stop_background_task_for_agent(&engine, thread_id, &task_id)
+        .await;
     engine.pool().close().await;
     pool.close().await;
     teardown_test_db(&db).await;
@@ -425,6 +572,7 @@ async fn permission_held_case() {
                 command: "pwd".into(),
                 summary: "Read the working directory".into(),
                 decision_trace: None,
+                judge_failure: None,
                 grant_head: None,
                 grant_offer: None,
             },
@@ -1034,6 +1182,7 @@ async fn waking_engine_permission(fail_wake: bool) {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: Some(request),
+                prepared_card: None,
                 hook_input: None,
                 batch: None,
             },
@@ -1169,6 +1318,239 @@ fn an_allowed_coding_agent_start_resumes_the_coding_agent_not_a_chat_turn() {
     );
 }
 
+#[test]
+fn spawn_gate_chat_tool_waits_for_trigger_permission_before_submitting() {
+    run_on_engine_runtime(
+        "spawn_gate_chat_tool_waits_for_trigger_permission_before_submitting",
+        chat_tool_trigger_permission_case,
+    );
+}
+
+async fn chat_tool_trigger_permission_case() {
+    use lucidos_agent_loop::engine::agentic_loop::run_coding_agent_for_test;
+    use lucidos_api::api::gateway_stamp::test_support::insert_owner_approval_stamp;
+    use lucidos_api::test_support::lucidos_gateway_stamp::owner_approval::{
+        OwnerApprovalBinding, OwnerApprovalCardKind,
+    };
+    use lucidos_engine::core::PreferenceStore;
+    use lucidos_engine::engine::permission::menu::{ALLOW_FOR_THIS_THREAD_LABEL, DONT_ALLOW_LABEL};
+    use lucidos_engine::engine::ports::agent_session::ALWAYS_ALLOW_TRIGGER_START_LABEL;
+    use lucidos_engine::engine::ports::tools::ToolExecutionOutcome;
+    use lucidos_engine::engine::thread_events::{AnswerKind, EngineReason};
+    use lucidos_engine::engine::trigger_writes::TriggerWrite;
+    use lucidos_engine::runtime::CodingAgent;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_event_wait_engine(&db).await;
+    let app = router_for(&engine, &pool).await;
+    let agent = workspace.path().join("claude");
+    std::fs::write(&agent, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let key = engine
+        .agent_registry()
+        .binary_path_pref_key(&CodingAgent::ClaudeCode.agent_id())
+        .unwrap();
+    PreferenceStore::set(&pool, &engine.event_bus, key, agent.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let folder = workspace.path().join("data/apps/sample");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let submissions = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE event_type = 'ThreadQueued'",
+        )
+        .fetch_one(&pool)
+    };
+    let owner = Some(MessageOrigin::Device {
+        device_id: "test-device".into(),
+    });
+    for (trigger_id, label, allow, standing) in [
+        ("trig-denied", DONT_ALLOW_LABEL, false, false),
+        ("trig-scoped", ALLOW_FOR_THIS_THREAD_LABEL, true, false),
+        (
+            "trig-standing",
+            ALWAYS_ALLOW_TRIGGER_START_LABEL,
+            true,
+            true,
+        ),
+    ] {
+        let before = submissions().await.unwrap();
+        engine
+            .emit_trigger_write(
+                TriggerWrite::Created,
+                trigger_id,
+                json!({
+                    "trigger_id": trigger_id,
+                    "name": "Nightly review",
+                    "schedule": ["0 0 3 * * *"],
+                    "run": { "type": "intent", "intent": "Run a coding agent" },
+                }),
+                owner.clone(),
+            )
+            .await
+            .unwrap();
+        let thread_id = Uuid::new_v4();
+        let mut input = lucidos_engine::test_support::message_received("Run a coding agent");
+        if let ThreadEvent::MessageReceived { origin, mode, .. } = &mut input {
+            let scheduler = MessageOrigin::engine(EngineReason::Scheduler {
+                trigger_id: trigger_id.into(),
+                trigger_name: None,
+                actor_email: None,
+            });
+            *mode = scheduler.mode();
+            *origin = Some(scheduler);
+        }
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: input,
+                meta: EventMeta {
+                    channel: Some(EventChannel::Chat),
+                    ..EventMeta::NONE
+                },
+            })
+            .await
+            .unwrap();
+
+        let args = json!({"prompt": "Review the changes", "folder": folder, "coding_agent": "claude-code"});
+        let mut tool = std::pin::pin!(run_coding_agent_for_test(&engine, thread_id, args));
+        let (card, option_id): (String, String) = tokio::select! {
+            outcome = &mut tool => panic!("the tool returned before asking: {outcome:?}"),
+            card = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let card = sqlx::query_as::<_, (String, String)>(
+                        "SELECT payload->>'tool_use_id', opt->>'id' FROM events,
+                         jsonb_array_elements(payload->'options') opt
+                         WHERE thread_id = $1 AND event_type = 'UserQuestionAsked'
+                           AND payload #>> '{permission_request,action}' = 'start-trigger-coding-agent'
+                           AND opt->>'label' = $2",
+                    )
+                    .bind(thread_id)
+                    .bind(label)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap();
+                    if let Some(card) = card {
+                        break card;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }) => card.expect("the calling chat should open its permission card"),
+        };
+        assert_eq!(submissions().await.unwrap(), before);
+        let answer = AnswerKind::Selected { option_id };
+        let path = format!("/threads/{thread_id}/answer-question");
+        let body = json!({"tool_use_id": card, "answer": answer});
+        let (status, response) = send(&app, "POST", &path, body.clone()).await;
+        assert_eq!(status, 403, "{response}");
+        assert_eq!(submissions().await.unwrap(), before);
+
+        let mut headers = axum::http::HeaderMap::new();
+        insert_owner_approval_stamp(
+            &mut headers,
+            "device-abc",
+            "ak_trigger_start_test",
+            &OwnerApprovalBinding {
+                card_kind: OwnerApprovalCardKind::AnswerQuestion,
+                thread_id: &thread_id.to_string(),
+                card_or_request_id: &card,
+                decision: &answer.canonical_approval_decision(),
+                persist_scope: "",
+                always_deny: false,
+            },
+        );
+        let (status, response) = send_with_headers(&app, "POST", &path, body, headers).await;
+        assert_eq!(status, 200, "{response}");
+        let outcome = tokio::time::timeout(Duration::from_secs(10), tool)
+            .await
+            .expect("the tool should complete after the owner's answer");
+        if allow {
+            assert!(
+                matches!(outcome, ToolExecutionOutcome::Success(_)),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, ToolExecutionOutcome::Error { text, .. } if text.contains("declined"))
+            );
+        }
+        assert_eq!(submissions().await.unwrap(), before + i64::from(allow));
+        assert_eq!(
+            engine.trigger_configs.read().unwrap()[trigger_id].coding_agent_grant,
+            standing
+        );
+    }
+
+    engine.pool().close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn spawn_gate_trigger_cards_check_every_trigger() {
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_event_wait_engine(&db).await;
+    spawn_gate_remote_start_cases::run_trigger_start_cards_check_every_trigger(engine.clone())
+        .await;
+    engine.pool().close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn spawn_gate_overtaken_trigger_start_releases_the_card_slot() {
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_event_wait_engine(&db).await;
+    spawn_gate_remote_start_cases::run_overtaken_trigger_start_releases_the_card_slot(
+        engine.clone(),
+    )
+    .await;
+    engine.pool().close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn spawn_gate_trigger_answers_recover_for_the_parked_attempt() {
+    use lucidos_engine::engine::event_bus::{EventBus, SpawnRequest};
+    use lucidos_engine::engine::ports::agent_session::SpawnDispatcher;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_event_wait_engine(&db).await;
+    let (thread_id, continuation) =
+        spawn_gate_remote_start_cases::run_trigger_start_answers_recover_for_the_parked_attempt(
+            engine.clone(),
+        )
+        .await;
+
+    let (restarted_bus, _rx) = EventBus::new(pool.clone());
+    let restarted_bus = Arc::new(restarted_bus);
+    lucidos_agent_loop::engine::agent_recovery::settle_orphaned_live_threads(
+        &pool,
+        &restarted_bus,
+        &Default::default(),
+    )
+    .await;
+    let (dispatcher, mut requests) = SpawnDispatcher::spawn(pool.clone(), restarted_bus);
+    let Some(SpawnRequest::Continue {
+        thread_id: resumed_thread,
+        event_id,
+    }) = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+    else {
+        panic!("the parked start must be redispatched after boot");
+    };
+    assert_eq!((resumed_thread, event_id), (thread_id, continuation));
+    dispatcher.abort();
+    engine.pool().close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
 #[tokio::test]
 async fn accepted_saved_chat_executes_with_original_identity_and_saved_provenance() {
     if !in_engine_child("accepted_saved_chat_executes_with_original_identity_and_saved_provenance")
@@ -1230,7 +1612,10 @@ async fn follow_up_retires_the_question_that_raced_message_routing() {
         .expect("user message persisted")
         .event_id;
     let tool_use_id = "raced-question";
-    let mut waiter = engine.question_wait_registry.register(tool_use_id).await;
+    let mut waiter = engine
+        .question_wait_registry
+        .register(thread_id, tool_use_id)
+        .await;
     engine
         .event_bus
         .emit(BusEvent::Thread {
@@ -1241,6 +1626,7 @@ async fn follow_up_retires_the_question_that_raced_message_routing() {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                prepared_card: None,
                 hook_input: None,
                 tool_use_id: tool_use_id.into(),
                 batch: None,
@@ -1269,7 +1655,12 @@ async fn follow_up_retires_the_question_that_raced_message_routing() {
     )
     .await
     .is_none());
-    assert!(engine.question_wait_registry.has_waiter(tool_use_id).await);
+    assert!(
+        engine
+            .question_wait_registry
+            .has_waiter(thread_id, tool_use_id)
+            .await
+    );
     follow_up.kind = AgentInputKind::User;
     let prompt_id = emit_follow_up_prompt_for_test(
         &engine,
@@ -1301,7 +1692,12 @@ async fn follow_up_retires_the_question_that_raced_message_routing() {
         answer.answers,
         serde_json::to_value(AnswerKind::Superseded).unwrap()
     );
-    assert!(!engine.question_wait_registry.has_waiter(tool_use_id).await);
+    assert!(
+        !engine
+            .question_wait_registry
+            .has_waiter(thread_id, tool_use_id)
+            .await
+    );
     drop(engine);
     pool.close().await;
     teardown_test_db(&db).await;
@@ -1327,6 +1723,7 @@ async fn recover_stuck_retires_agent_cards_before_continuing() {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input,
         tool_use_id: id.into(),
         batch: None,
@@ -1365,13 +1762,21 @@ async fn recover_stuck_retires_agent_cards_before_continuing() {
             .expect("fixture event persisted");
     }
     let (session, _msg_rx) = AgentSession::for_test();
-    let mut waiter = engine.question_wait_registry.register("posted").await;
+    let mut waiter = engine
+        .question_wait_registry
+        .register(thread_id, "posted")
+        .await;
     recover_stuck_for_test(&engine, thread_id, session).await;
     assert_eq!(
         waiter.try_recv().expect("dead hook released").answers["kind"],
         "Canceled"
     );
-    assert!(!engine.question_wait_registry.has_waiter("posted").await);
+    assert!(
+        !engine
+            .question_wait_registry
+            .has_waiter(thread_id, "posted")
+            .await
+    );
 
     let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT event_type, payload->>'tool_use_id', payload->'answer'->>'kind' \
@@ -1398,15 +1803,13 @@ async fn recover_stuck_retires_agent_cards_before_continuing() {
             ("ContinuationRequested".into(), None, None),
         ]
     );
-    let mut conn = pool.acquire().await.unwrap();
-    let cards = lucidos_engine::engine::question_park_sql::open_cards(&mut conn, thread_id)
+    let cards = lucidos_engine::engine::question_park_sql::open_cards(&pool, thread_id)
         .await
         .unwrap();
     assert_eq!(
         cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
         vec!["engine"]
     );
-    drop(conn);
     drop(engine);
     pool.close().await;
     teardown_test_db(&db).await;

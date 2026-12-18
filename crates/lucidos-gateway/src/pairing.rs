@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 
-use crate::auth::ct_eq;
+use lucidos_gateway_base::auth::ct_eq;
 use lucidos_gateway_constants::{
     DEVICE_PAIRING_SECRET_PREFIX, GATEWAY_PAIRING_SECRET_PREFIX, PAIRING_CODE_DIGITS,
     PAIRING_SECRET_CHARS,

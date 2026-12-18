@@ -2,8 +2,8 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
-use crate::auth;
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth;
 
 const LOCAL_TOKEN: &str = "test-local-token";
 const DEVICE_CREDENTIAL: &str = "cred-abc";
@@ -248,7 +248,10 @@ async fn the_engines_hear_a_started_wait_and_its_answer() {
             }
         }),
     );
-    state.set_route_for_test("dev", crate::engine_hop::test_engine::serve(&dir, app));
+    state.set_route_for_test(
+        "dev",
+        lucidos_gateway_base::engine_hop::test_engine::serve(&dir, app),
+    );
     async fn next(received: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Value {
         tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
             .await

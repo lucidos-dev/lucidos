@@ -1,10 +1,11 @@
 import { useSignal, useSignalEffect, untracked } from '@preact/signals';
 import { useEffect, useRef } from 'preact/hooks';
 import {
-  showToast, removeToast, codingAgentSessionVersion, connectionStatus, engineRestarting, threadMap,
-  effectiveThreadStatus, successorCardThreadId, successorCardPick,
+  showToast, removeToast, codingAgentSessionVersion, configuredProviders, connectionStatus, engineRestarting, threadMap,
+  effectiveThreadStatus, intelligenceLadderVersion, successorCardThreadId, successorCardPick,
 } from '../../store/store';
 import { getComposeSelectionOverride } from '../../store/composeSelections';
+import { LADDER_PREFS } from '../../store/intelligenceLadderPrefs';
 import { isActiveTurnStatus } from '../../store/threadModelSelections';
 import { updateComposeSelection } from '../../store/actions/compose';
 import { sendCodingAgentControl } from '../../store/actions/chat-claude-code';
@@ -21,10 +22,10 @@ import { copilotTierLabel, displayAgentEffort } from '../../store/copilotFusion'
 import { decodePair, type ModelChoice, type TierChoice } from '../../store/modelSelection';
 import { openIntelligenceLadder } from '../../store/actions/menu';
 import { displayModelName } from '../../store/thread-events/exchange';
-import { LADDER_LINK_VALUE, rungListRows } from './rungRows';
+import { LADDER_LINK_ROW, LADDER_LINK_VALUE, rungListRows } from './rungRows';
 import { rungSizerNames, shownRung, stepTargets, type ShownRung } from './rungControlParts';
 import { CODING_AGENT_NAME } from './agentExitCopy';
-import { askRungSwitch, registerSendGate } from './rungSwitch';
+import { askRungSwitch, checkHeldRung, checkRungVersion, expireUnloadedHeldRung, registerSendGate } from './rungSwitch';
 import { continueInSuccessor } from '../../store/actions/successor';
 import {
   CODING_AGENT_MODEL_LIST_TOAST_KEY, isOfflineStatus, reportCommandsLoadFailure, shouldDeferCommandsLoad,
@@ -39,6 +40,8 @@ export function pickerRowValue(options: readonly CodingAgentCommandOption[], mod
 }
 
 interface RungData {
+  ladderVersion: number | null;
+  providersVersion: string | null;
   commands: CodingAgentCommandDef[];
   currentModel: CodingAgentModelValue | null;
   currentEffort: CodingAgentReasoningEffort | null;
@@ -48,16 +51,45 @@ interface RungData {
   ladderRungs: CodingAgentLadderRung[];
 }
 
+interface CommandVersions {
+  ladder: number;
+  metadata: number;
+  providers: string;
+}
+
+function providersVersionKey(providers: readonly string[] | null): string {
+  return providers === null ? '__unloaded__' : [...providers].sort().join(',');
+}
+
+function commandVersions(agent: CodingAgent): CommandVersions {
+  return {
+    ladder: LADDER_PREFS[agent].version.peek(),
+    metadata: intelligenceLadderVersion.peek(),
+    providers: providersVersionKey(configuredProviders.peek()),
+  };
+}
+
+function sameVersions(a: CommandVersions, b: CommandVersions): boolean {
+  return a.ladder === b.ladder && a.metadata === b.metadata && a.providers === b.providers;
+}
+
 const lastRead = new Map<string, RungData>();
-const inFlightPrefetch = new Map<string, Promise<CodingAgentCommandsResponse>>();
+const inFlightPrefetch = new Map<string, { versions: CommandVersions; request: Promise<CodingAgentCommandsResponse> }>();
+
+function currentPrefetch(key: string, versions: CommandVersions) {
+  const entry = inFlightPrefetch.get(key);
+  return entry && sameVersions(entry.versions, versions) ? entry.request : undefined;
+}
 
 export function _resetRungCacheForTesting(): void {
   lastRead.clear();
   inFlightPrefetch.clear();
 }
 
-function toRungData(res: CodingAgentCommandsResponse): RungData {
+function toRungData(res: CodingAgentCommandsResponse, versions: CommandVersions): RungData {
   return {
+    ladderVersion: versions.ladder,
+    providersVersion: versions.providers,
     commands: res.control_commands,
     currentModel: (res.current_model as CodingAgentModelValue) ?? null,
     currentEffort: (res.current_reasoning_effort as CodingAgentReasoningEffort) ?? null,
@@ -73,13 +105,16 @@ function warmComposeAgents(activeAgent: CodingAgent): void {
   for (const candidate of Object.keys(CODING_AGENT_NAME) as CodingAgent[]) {
     if (candidate === activeAgent) continue;
     const key = `compose:${candidate}`;
-    if (lastRead.has(key) || inFlightPrefetch.has(key)) continue;
-    const req = fetchCodingAgentCommands(undefined, '', candidate);
-    inFlightPrefetch.set(key, req);
-    req
+    const versions = commandVersions(candidate);
+    const cached = lastRead.get(key);
+    if ((cached && cached.providersVersion === versions.providers) || currentPrefetch(key, versions)) continue;
+    const request = fetchCodingAgentCommands(undefined, '', candidate);
+    const entry = { versions, request };
+    inFlightPrefetch.set(key, entry);
+    request
       .then((res) => {
-        if (res && Array.isArray(res.control_commands)) {
-          lastRead.set(key, toRungData(res));
+        if (sameVersions(versions, commandVersions(candidate)) && res && Array.isArray(res.control_commands)) {
+          lastRead.set(key, toRungData(res, versions));
         }
       })
       .catch((err: unknown) => {
@@ -87,17 +122,25 @@ function warmComposeAgents(activeAgent: CodingAgent): void {
         console.warn(`[rung] prefetch for ${candidate} failed:`, err);
       })
       .finally(() => {
-        if (inFlightPrefetch.get(key) === req) inFlightPrefetch.delete(key);
+        if (inFlightPrefetch.get(key) === entry) inFlightPrefetch.delete(key);
       });
   }
 }
 
+function forProviders(loadable: Loadable<RungData>, providers: string): Loadable<RungData> {
+  return loadable.status === 'loaded' && loadable.data.providersVersion !== providers
+    ? { status: 'not-loaded' }
+    : loadable;
+}
+
 function cachedRead(requestKey: string): Loadable<RungData> {
   const data = lastRead.get(requestKey);
-  return data ? { status: 'loaded', data } : { status: 'not-loaded' };
+  return forProviders(data ? { status: 'loaded', data } : { status: 'not-loaded' }, providersVersionKey(configuredProviders.peek()));
 }
 
 const NO_DATA: RungData = {
+  ladderVersion: null,
+  providersVersion: null,
   commands: [],
   currentModel: null,
   currentEffort: null,
@@ -117,6 +160,10 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
   const loadSeqRef = useRef(0);
   const retryTimerRef = useRef<number | null>(null);
   const retryCountRef = useRef(0);
+  const revision = LADDER_PREFS[agent].version;
+  const requestVersion = revision.value;
+  const metadataVersion = intelligenceLadderVersion.value;
+  const providersVersion = providersVersionKey(configuredProviders.value);
   const inCompose = !threadId;
   const requestKey = threadId ?? `compose:${agent}`;
   const read = useSignal<{ key: string; loadable: Loadable<RungData>; fresh: boolean }>({
@@ -125,10 +172,15 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     fresh: false,
   });
   const sending = useSignal(false);
-  const currentRead = read.value.key === requestKey ? read.value.loadable : cachedRead(requestKey);
-  const freshForKey = read.value.key === requestKey && read.value.fresh && currentRead.status === 'loaded';
-  const { commands, currentModel, currentEffort, pendingModel, pendingEffort, defaultImplementer, ladderRungs } =
+  const heldRead = () => forProviders(
+    read.value.key === requestKey ? read.value.loadable : cachedRead(requestKey),
+    providersVersionKey(configuredProviders.peek()),
+  );
+  const currentRead = heldRead();
+  const { ladderVersion, commands, currentModel, currentEffort, pendingModel, pendingEffort, defaultImplementer, ladderRungs } =
     loadedOr(currentRead, NO_DATA);
+  const ladderIsCurrent = ladderVersion === requestVersion;
+  const freshForKey = read.value.key === requestKey && read.value.fresh && ladderIsCurrent;
 
   const optionsOf = (subtype: string) =>
     commands.find(c => c.subtype === subtype)?.params[0]?.options ?? [];
@@ -161,7 +213,8 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
   );
   const heldCardPick = () => threadId && successorCardThreadId.value === threadId
     && successorCardPick.value?.threadId === threadId ? successorCardPick.value : null;
-  const cardPick = heldCardPick();
+  const held = heldCardPick();
+  const cardPick = held?.agent === agent && held.ladderVersion === requestVersion ? held : null;
   const effectiveModel = ((draftModelMatchesAgent ? rawDraftModel : null) ?? cardPick?.model ?? currentModel) as CodingAgentModelValue | null;
   const effectiveEffort = ((draftEffortMatchesAgent ? rawDraftEffort : null) ?? (cardPick ? cardPick.effort : currentEffort)) as CodingAgentReasoningEffort | null;
   const thread = threadId ? threadMap.value.get(threadId) : undefined;
@@ -227,30 +280,28 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     if (shouldDeferCommandsLoad()) return;
     const repoId = threadId ? undefined : '';
     const requestAgent = threadId ? undefined : agent;
-    const current = read.value.key === requestKey ? read.value.loadable : cachedRead(requestKey);
+    const current = heldRead();
     if (current.status === 'not-loaded') {
       read.value = { key: requestKey, loadable: { status: 'loading' }, fresh: false };
     }
-    let req = !threadId ? inFlightPrefetch.get(requestKey) : undefined;
-    if (!req) {
-      req = fetchCodingAgentCommands(threadId, repoId, requestAgent);
-    }
+    const versions = commandVersions(agent);
+    const req = (!threadId ? currentPrefetch(requestKey, versions) : undefined)
+      ?? fetchCodingAgentCommands(threadId, repoId, requestAgent);
+    const superseded = () => seq !== loadSeqRef.current || !sameVersions(versions, commandVersions(agent));
     req
       .then((res) => {
-        if (seq !== loadSeqRef.current) return;
-        setLoaded(requestKey, toRungData(res));
+        if (superseded()) return;
+        setLoaded(requestKey, toRungData(res, versions));
         removeToast(CODING_AGENT_MODEL_LIST_TOAST_KEY);
         retryCountRef.current = 0;
       })
       .catch((err: unknown) => {
-        if (seq !== loadSeqRef.current) return;
-        if (shouldDeferCommandsLoad()) return;
+        if (superseded() || shouldDeferCommandsLoad()) return;
         if (retryCountRef.current < MAX_RETRIES) {
           retryCountRef.current++;
           retryTimerRef.current = window.setTimeout(load, RETRY_DELAY_MS);
         } else {
-          const prev = read.value.key === requestKey ? read.value.loadable : cachedRead(requestKey);
-          read.value = { key: requestKey, loadable: failedIfFresh(prev, err), fresh: false };
+          read.value = { key: requestKey, loadable: failedIfFresh(heldRead(), err), fresh: false };
           reportCommandsLoadFailure(
             CODING_AGENT_MODEL_LIST_TOAST_KEY,
             'Failed to load the model list',
@@ -263,11 +314,13 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
 
   useEffect(() => {
     retryCountRef.current = 0;
-    read.value = { key: requestKey, loadable: cachedRead(requestKey), fresh: false };
+    if (read.peek().key !== requestKey) {
+      read.value = { key: requestKey, loadable: cachedRead(requestKey), fresh: false };
+    }
     load();
     if (inCompose) untracked(() => warmComposeAgents(agent));
     return clearRetryTimer;
-  }, [requestKey]);
+  }, [requestKey, agent, requestVersion, metadataVersion, providersVersion]);
 
   useEffect(() => () => {
     loadSeqRef.current++;
@@ -312,15 +365,17 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
 
   const effortLabel = (model: string, effort: string) => displayAgentEffort(agent, model, effort);
 
-  const rungList = rungListRows({
-    rungs: ladderRungs,
-    options: modelOptions,
-    model: hasPending ? (pendingModel ?? effectiveModel) : effectiveModel,
-    effort: hasPending ? pendingEffort : selection.effort,
-    modelLabel: displayModelName,
-    effortLabel,
-    defaultPair,
-  });
+  const rungList = ladderIsCurrent
+    ? rungListRows({
+      rungs: ladderRungs,
+      options: modelOptions,
+      model: hasPending ? (pendingModel ?? effectiveModel) : effectiveModel,
+      effort: hasPending ? pendingEffort : selection.effort,
+      modelLabel: displayModelName,
+      effortLabel,
+      defaultPair,
+    })
+    : { rows: [LADDER_LINK_ROW], current: '' };
 
   const shown: ShownRung | null = shownRung({
     loaded: loadedForKey,
@@ -352,10 +407,13 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     return modelOptions.find(o => o.value === model)?.resolved_model ?? model;
   }
 
+  const directPickIsCurrent = () => checkRungVersion(agent, ladderVersion);
+
   async function switchProceeds(
     startedThreadId: string,
     pair: { model: string; effort: string | null },
     label: string,
+    checkPick = directPickIsCurrent,
     alwaysAsk = false,
   ): Promise<boolean> {
     let estimate;
@@ -365,6 +423,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
       showToast(`Could not check what switching to ${label} costs: ${errorDetail(err)}`, 'error');
       return false;
     }
+    if (!checkPick()) return false;
     if (estimate.rebuilds_cache === 'no' && !alwaysAsk) return true;
     const implementer: SuccessorImplementer = { coding_agent_model: pair.model, reasoning_effort: pair.effort };
     const startedThread = threadMap.value.get(startedThreadId);
@@ -376,6 +435,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
       canHandOff: startedThread !== undefined && effectiveThreadStatus(startedThread) === 'idle',
     });
     if (choice === 'handoff') {
+      if (!checkPick()) return false;
       try {
         await continueInSuccessor(startedThreadId, implementer);
       } catch (err) {
@@ -385,7 +445,12 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     return choice === 'switch';
   }
 
-  async function recordPick(startedThreadId: string, pair: { model: string; effort: string | null }): Promise<boolean> {
+  async function recordPick(
+    startedThreadId: string,
+    pair: { model: string; effort: string | null },
+    checkPick = directPickIsCurrent,
+  ): Promise<boolean> {
+    if (!checkPick()) return false;
     const cmd = commands.find(c => c.subtype === 'set_model');
     if (!cmd) return false;
     const effort = pair.effort as CodingAgentReasoningEffort | null;
@@ -419,14 +484,17 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
   async function cardPickSendProceeds(sendThreadId: string): Promise<boolean> {
     const held = heldCardPick();
     if (!held) return true;
+    const checkPick = () => checkHeldRung(held);
+    if (!checkPick()) return false;
+    if (!commands.some(c => c.subtype === 'set_model')) return expireUnloadedHeldRung(held);
     const pair = { model: held.model, effort: held.effort };
     const label = [
       displayModelName(pair.model),
       pair.effort ? effortLabel(pair.model, pair.effort) : null,
     ].filter(Boolean).join(' · ');
-    if (!await switchProceeds(sendThreadId, pair, label, true)) return false;
-    if (!await recordPick(sendThreadId, pair)) return false;
-    successorCardPick.value = null;
+    if (!await switchProceeds(sendThreadId, pair, label, checkPick, true)) return false;
+    if (!await recordPick(sendThreadId, pair, checkPick)) return false;
+    if (successorCardPick.peek() === held) successorCardPick.value = null;
     return true;
   }
   const sendGateRef = useRef({ asks: cardPickRidesSend, proceeds: cardPickSendProceeds });
@@ -437,6 +505,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
   }), []);
 
   async function pickModelSelection(encoded: string, label: string, quiet = false) {
+    if (ladderVersion !== revision.peek()) return;
     const cmd = commands.find(c => c.subtype === 'set_model');
     if (!cmd) return;
     const pair = decodePair(encoded);
@@ -446,7 +515,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
       return;
     }
     if (successorCardThreadId.value === threadId) {
-      successorCardPick.value = { threadId, model: pair.model, effort: pair.effort };
+      successorCardPick.value = { threadId, agent, model: pair.model, effort: pair.effort, ladderVersion };
       return;
     }
     sending.value = true;

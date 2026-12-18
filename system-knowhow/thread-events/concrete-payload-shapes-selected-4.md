@@ -46,7 +46,7 @@ Reads still accept the legacy `task_id` / `task_name` aliases; new emissions use
 ### `TriggerRunInterrupted`
 
 Boot writes this event on a trigger root after an engine restart cut its turn.
-It restores the inbox without changing the abort's failed status, the thread's recency, or its pin.
+It makes the thread unarchived without changing its failed status, recency, or pin.
 Human follow-ups, parked questions, sub-threads, and turns that auto-resumed are excluded.
 
 `trigger_id` and `trigger_name` identify the trigger.
@@ -79,6 +79,16 @@ A detected sandbox write refusal can carry a `trigger_folder_grant` item.
 In place of `pattern`, its `grant` names the folder and its filesystem identity.
 The engine rechecks the folder and the definition digest after the owner answers the permission request.
 The answer settles the original thread as failed.
+
+### `ScriptTriggerRetryFinished`
+
+A script retry records this event in `retry_of.thread_id`, the original refusal thread.
+`trigger_id` identifies the trigger and `queue_entry_id` identifies the retry, not the refused fire.
+`outcome` is either `{ kind: "success", summary }` for exit 0 or `{ kind: "failure", reason }`.
+
+The refusal stays in history. This result is not a message, a turn completion, or proof that a foreground follow-up ran.
+It does not change thread status or answer an open card.
+Triggers and event waits cannot subscribe to it; the normal scheduler outcome events are unchanged.
 
 ### `WorktreeCleaned`
 
@@ -176,7 +186,7 @@ its boundary and its Continue button. See `coding-agent-events.md`
 
 ## How a workspace would actually trigger on these
 
-Any persisted `ThreadEvent` outside the blocklist (the four per-token streaming variants and the four side-question events) takes an `on` subscription directly:
+A persisted `ThreadEvent` outside the [trigger blocklist](one-table-two-enums.md#today-the-scheduler-uses-a-blocklist) takes an `on` subscription directly:
 
 ```yaml
 on:

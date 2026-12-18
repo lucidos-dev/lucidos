@@ -58,6 +58,32 @@ async fn a_spawn_that_has_not_started_yet_refuses_a_second_spawn() {
 }
 
 #[tokio::test]
+async fn a_parked_start_approval_waits_for_the_starting_claim() {
+    let mut sessions = HashMap::new();
+    let thread = Uuid::new_v4();
+    let entry = claim_thread_for(&mut sessions, thread, CodingAgent::Codex, ClaimFor::Run).unwrap();
+    let waiting = claim_thread_for(
+        &mut sessions,
+        thread,
+        CodingAgent::Codex,
+        ClaimFor::ParkedStart,
+    );
+    let Err(ClaimRefused::Held { holder, .. }) = waiting else {
+        panic!("the approval must wait until the parked attempt releases its claim");
+    };
+    assert!(holder.same_channel(&entry.msg_tx));
+    drop(entry);
+    holder.closed().await;
+    assert!(claim_thread_for(
+        &mut sessions,
+        thread,
+        CodingAgent::Codex,
+        ClaimFor::ParkedStart
+    )
+    .is_ok());
+}
+
+#[tokio::test]
 async fn a_claimed_entry_is_starting_and_owns_the_channel() {
     let mut sessions = HashMap::new();
     let thread = Uuid::new_v4();

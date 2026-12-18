@@ -5,7 +5,7 @@ import { submitInteractiveRequest } from '../interactiveDeliveryService';
 
 import { flushUndeliveredComposeDrafts } from './compose';
 import { isChosenByPreference } from '../windowPeers';
-import type { ApplyEstimates, Change, LandingLane, MainCheck } from '../../api/client';
+import type { ApplyEstimates, Change, LandingLane } from '../../api/client';
 
 import { threadMap, focusedThreadId, changes, appliedChanges, setAsideChanges, applyingChangeIds, landingLane, applyAllInProgress, applyAllBatch, applyAllCanceling, APPLY_ALL_SUMMARY_TOAST_KEY, applyEstimates, applyPhases, standingApplyThreadIds, generatedTitleIds, codingAgentSessionVersion, setFocusedThread, removingQueuedMessageIds, queuedMessageRemovalKey, UNREAD_HOLD_EVENT_TYPES } from '../store';
 import { snapshotsVersion, backgroundModelsVersion, chatModels, findChangeById, memoryRebuildProgress, summaryTreesVersion, backupProgress, backupStatusVersion, backupPreferencesVersion, backupRecipientVersion, intelligenceLadderVersion, recommendedCleanupProgress, diskUsageVersion, promptFootprintVersion, responseStylesVersion, recoveryProgress, showToast, dismissToast, repoSource, TOAST_AUTO_DISMISS_MS } from '../store';
@@ -49,7 +49,6 @@ import { changeToastMessage } from './changeToast';
 import { changeHeadline, changeNamingFromEvents } from '../changeHeadline';
 import { batchSummary, clearApplyPhase, isBatchMember, openApplyPhase, setApplyPhase } from './applyProgress';
 import { handleLaneFrame, laneWithChangeQueued, laneWithoutWaiting, setLandingLaneFromServer } from './landingLane';
-import { handleMainCheckFrame, setMainCheckFromServer } from './mainCheck';
 import { repairGapState } from '../eventGap';
 import { syncClientUpdateFromBuild } from './client-update';
 import { loadPreferences, refreshActiveTheme } from './preferences';
@@ -107,7 +106,6 @@ const BACKUP_PREFERENCE_KEYS = new Set([
 ]);
 
 const INTELLIGENCE_LADDER_PREFERENCE_KEYS = new Set<string>([
-  ...Object.values(LADDER_PREFS).flatMap((p) => [p.ladder, p.model, p.effort]),
   CHAT_LADDER_PREF,
   ...CHAT_DEFAULT_PREFS,
   LONG_PROMPT_SHARE_PREF,
@@ -293,6 +291,9 @@ export function handleThreadEvent(data: Record<string, unknown>, envelopeId?: st
   if (handled.retiredUnsentEventId) settleDeliveredUnsentMessage(handled.retiredUnsentEventId);
   if (event.type === 'ImageUploaded') noteImageLanded(threadId, event.hash);
   if (event.type === 'QueuedMessageRemoved') {
+    if (event.compose) {
+      acceptComposeReport(threadId, parseComposeReport(event.compose as ComposeReportWire));
+    }
     const key = queuedMessageRemovalKey(threadId, event.removed_message_id);
     if (removingQueuedMessageIds.value.has(key)) {
       const next = new Set(removingQueuedMessageIds.value);
@@ -510,7 +511,11 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       if (BACKUP_PREFERENCE_KEYS.has(String(data.key ?? ''))) {
         backupPreferencesVersion.value++;
       }
-      if (INTELLIGENCE_LADDER_PREFERENCE_KEYS.has(String(data.key ?? ''))) {
+      const codingLadder = Object.values(LADDER_PREFS).find(
+        p => data.key === p.ladder || data.key === p.model || data.key === p.effort,
+      );
+      if (codingLadder) codingLadder.version.value++;
+      if (codingLadder || INTELLIGENCE_LADDER_PREFERENCE_KEYS.has(String(data.key ?? ''))) {
         intelligenceLadderVersion.value++;
       }
       if (data.key === CHAT_LADDER_PREF && chatModels.value.status === 'loaded') {
@@ -664,17 +669,6 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       break;
     }
 
-    case 'MainCheckStarted':
-    case 'MainCheckRunLinked':
-    case 'MainCheckPassed':
-    case 'MainCheckFailed':
-    case 'MainCheckAbandoned':
-    case 'MainCheckSuperseded':
-    case 'MainCheckRepairStarted':
-    case 'MainCheckRedClosed':
-      handleMainCheckFrame(type, data);
-      break;
-
     case 'StandingApplyArmed': {
       const threadId = data.thread_id as string | undefined;
       if (threadId) {
@@ -709,7 +703,6 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       setAsideChanges.value = { status: 'loaded', data: (data.set_aside ?? []) as Change[] };
       if (data.apply_estimates) applyEstimates.value = data.apply_estimates as ApplyEstimates;
       setLandingLaneFromServer(data.landing_lane as LandingLane | undefined);
-      setMainCheckFromServer(data.main_check as MainCheck | undefined);
       if (repoChangesDebounce) clearTimeout(repoChangesDebounce);
       repoChangesDebounce = setTimeout(() => {
         const currentRepo = repoSource.value;

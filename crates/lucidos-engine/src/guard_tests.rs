@@ -338,4 +338,127 @@ mod tests {
             "production code reading the tree is not a test"
         );
     }
+
+    fn production_source(source: &str) -> String {
+        let mut production = String::new();
+        let mut rest = source;
+        while let Some(at) = rest.find("\n#[cfg(test)]\n") {
+            let (before, from) = rest.split_at(at);
+            let item = from
+                .lines()
+                .skip(2)
+                .find(|line| !line.starts_with("#["))
+                .unwrap_or("");
+            let names_a_module = item.starts_with("mod ") || item.starts_with("pub mod ");
+            let body_end = from.find("\n}\n").map(|end| end + "\n}\n".len());
+            match body_end {
+                Some(end) if names_a_module && item.trim_end().ends_with('{') => {
+                    production.push_str(before);
+                    rest = from.split_at(end).1;
+                }
+                _ => {
+                    let (kept, after) = from.split_at("\n#[cfg(test)]\n".len());
+                    production.push_str(before);
+                    production.push_str(kept);
+                    rest = after;
+                }
+            }
+        }
+        production.push_str(rest);
+        production
+    }
+
+    #[test]
+    fn a_file_a_binary_embeds_requires_a_restart() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        const NOT_IN_A_RESTARTED_BINARY: &[&str] = &["lucidos-app", "lucidos-e2e"];
+        let include = regex::Regex::new(r#"include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)"#).unwrap();
+        let mut embedded = Vec::new();
+        for crate_dir in std::fs::read_dir(root.join("crates")).unwrap() {
+            let crate_dir = crate_dir.unwrap().path();
+            let name = crate_dir.file_name().unwrap().to_string_lossy().to_string();
+            if NOT_IN_A_RESTARTED_BINARY.contains(&name.as_str()) {
+                continue;
+            }
+            let mut dirs = vec![crate_dir.join("src")];
+            while let Some(dir) = dirs.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries {
+                    let path = entry.unwrap().path();
+                    let file_name = path.file_name().unwrap().to_string_lossy().to_string();
+                    if file_name.ends_with("tests") || file_name.ends_with("tests.rs") {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        dirs.push(path);
+                        continue;
+                    }
+                    if !file_name.ends_with(".rs") {
+                        continue;
+                    }
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    if source.contains("#![cfg(test)]")
+                        || source.contains(r#"#![cfg(any(test, feature = "test-support"))]"#)
+                    {
+                        continue;
+                    }
+                    for literal in include.captures_iter(&production_source(&source)) {
+                        let raw = path.parent().unwrap().join(&literal[1]);
+                        let mut lexical = std::path::PathBuf::new();
+                        for comp in raw.components() {
+                            match comp {
+                                std::path::Component::CurDir => {}
+                                std::path::Component::ParentDir => {
+                                    lexical.pop();
+                                }
+                                other => lexical.push(other),
+                            }
+                        }
+                        let target = raw
+                            .canonicalize()
+                            .unwrap_or_else(|e| panic!("{} embeds {raw:?}: {e}", path.display()));
+                        assert_eq!(
+                            lexical,
+                            target,
+                            "{} embeds {} via a symlink; point at the canonical path instead",
+                            path.display(),
+                            &literal[1]
+                        );
+                        let relative = target.strip_prefix(&root).unwrap();
+                        embedded.push(relative.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        assert!(
+            embedded.len() > 20,
+            "the scan found only {embedded:?}, so it no longer reads the sources"
+        );
+        let missed: Vec<&String> = embedded
+            .iter()
+            .filter(|f| !crate::engine::git_ops::files_require_restart(&[f.to_string()]))
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "a binary embeds these, but an Apply that edits one offers no restart: {missed:?}. \
+             Add each to EMBEDDED_FILES in restart_detection.rs."
+        );
+        let generated: Vec<&String> = embedded
+            .iter()
+            .filter(|f| {
+                crate::codegen_inputs::GENERATED_DIRS
+                    .iter()
+                    .any(|dir| f.starts_with(&format!("{dir}/")))
+            })
+            .collect();
+        assert!(
+            generated.is_empty(),
+            "a binary embeds these generated files: {generated:?}"
+        );
+    }
 }

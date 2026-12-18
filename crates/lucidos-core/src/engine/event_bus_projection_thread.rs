@@ -194,6 +194,91 @@ static STATUS_AFTER_PROPOSAL_SQL: std::sync::LazyLock<String> = std::sync::LazyL
     ))
 });
 
+const AGENT_CARD_KINDS: &[&str] = &["agent_question", "prepared_request"];
+const QUESTION_CARD_KINDS: &[&str] = &[
+    "agent_question",
+    "prepared_request",
+    "hook_input",
+    "engine_request",
+];
+
+#[doc(hidden)]
+pub async fn project_open_cards(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    thread_id: Uuid,
+    event_id: Uuid,
+    sequence: i64,
+    event: &ThreadEvent,
+    resolved_in_batch: &[String],
+) -> Result<(), sqlx::Error> {
+    use crate::engine::event_bus::card_slot::{prompt_request_id, prompt_resolution_id};
+    use crate::engine::question_park_sql::{
+        ends_question_park, unresolved_permission_prompt_sql, PERMISSION_PROMPT_EVENT_TYPES,
+    };
+
+    if let Some(predicate) = match event {
+        ThreadEvent::UserQuestionAsked { .. } => Some("TRUE".to_string()),
+        _ => prompt_request_id(event)
+            .filter(|id| !resolved_in_batch.iter().any(|r| r == *id))
+            .map(|_| unresolved_permission_prompt_sql("e")),
+    } {
+        sqlx::query(&format!(
+            "UPDATE thread_summaries s SET open_cards = (
+                SELECT jsonb_agg(card ORDER BY (card->>'sequence')::bigint)
+                FROM (SELECT jsonb_array_elements(s.open_cards) AS card
+                      UNION ALL SELECT open_card_summary(e.event_type, e.sequence, e.payload)) cards
+             ) FROM events e WHERE s.thread_id = $1 AND e.id = $2 AND {predicate}
+                AND NOT s.open_cards @> jsonb_build_array(jsonb_build_object('sequence', e.sequence))"
+        ))
+        .bind(thread_id)
+        .bind(event_id)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(());
+    }
+
+    let (kinds, id, prompt_type) = match event {
+        ThreadEvent::UserQuestionAnswered { tool_use_id, .. } => {
+            (QUESTION_CARD_KINDS, Some(tool_use_id.as_str()), None)
+        }
+        ThreadEvent::CodingAgentToolResult { tool_use_id, .. } if !tool_use_id.is_empty() => {
+            (AGENT_CARD_KINDS, Some(tool_use_id.as_str()), None)
+        }
+        _ if ends_question_park(event.event_type()) => (AGENT_CARD_KINDS, None, None),
+        _ => {
+            let Some(id) = prompt_resolution_id(event) else {
+                return Ok(());
+            };
+            let prompt_type = PERMISSION_PROMPT_EVENT_TYPES
+                .iter()
+                .find(|(_, resolved)| *resolved == event.event_type())
+                .map(|(requested, _)| *requested);
+            (&["permission_prompt"][..], Some(id), prompt_type)
+        }
+    };
+    static CLOSE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let closes = "card->>'kind' = ANY($2) AND ($3::text IS NULL OR card->>'id' = $3)
+                      AND ($4::text IS NULL OR card->>'prompt_type' = $4)
+                      AND (card->>'sequence')::bigint < $5";
+        format!(
+            "UPDATE thread_summaries SET open_cards = COALESCE((
+                SELECT jsonb_agg(card ORDER BY (card->>'sequence')::bigint)
+                FROM jsonb_array_elements(open_cards) AS card WHERE ({closes}) IS NOT TRUE
+             ), '[]'::jsonb) WHERE thread_id = $1 AND open_cards <> '[]'::jsonb
+               AND EXISTS (SELECT 1 FROM jsonb_array_elements(open_cards) AS card WHERE {closes})"
+        )
+    });
+    sqlx::query(CLOSE_SQL.as_str())
+        .bind(thread_id)
+        .bind(kinds)
+        .bind(id)
+        .bind(prompt_type)
+        .bind(sequence)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 impl EventBus {
     pub async fn update_thread_projection(
         &self,
@@ -290,10 +375,10 @@ impl EventBus {
                 let review_head_sha = review_spawn.as_ref().map(|r| r.head_sha.as_str());
                 let backend = meta.initial_coding_agent.map(|agent| agent.as_str());
                 sqlx::query(&format!(
-                    r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, message_count, parent_thread_id, spawning_event_id, depth, status, last_revived_at, state, parent_callback_pending, wake_mode, coding_agent_integrated, coding_agent_review, review_base_sha, review_head_sha, successor_of, coding_agent, coding_agents)
+                    r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, message_count, parent_thread_id, spawning_event_id, depth, status, last_revived_at, state, parent_callback_pending, wake_mode, coding_agent_integrated, coding_agent_review, review_base_sha, review_head_sha, successor_of, coding_agent, coding_agents, review_cycle, review_round)
                        VALUES ($1, $2, $3, $6, NOW(), NOW(), 1, $4, $7, $5, {RUNNING}, NOW(), 'active', $4 IS NOT NULL, $9, $10, $13, $14, $15,
                                (SELECT s.thread_id FROM thread_summaries s WHERE s.successor_thread_id = $1 LIMIT 1),
-                               $12::text, CASE WHEN $12::text IS NULL THEN ARRAY[]::text[] ELSE ARRAY[$12::text] END)
+                               $12::text, CASE WHEN $12::text IS NULL THEN ARRAY[]::text[] ELSE ARRAY[$12::text] END, $16, $17)
                        ON CONFLICT (thread_id) DO UPDATE
                        SET last_activity = NOW(),
                            coding_agent = COALESCE($12, thread_summaries.coding_agent),
@@ -308,6 +393,8 @@ impl EventBus {
                            coding_agent_review = thread_summaries.coding_agent_review OR $13,
                            review_base_sha = COALESCE(thread_summaries.review_base_sha, $14),
                            review_head_sha = COALESCE(thread_summaries.review_head_sha, $15),
+                           review_cycle = COALESCE(thread_summaries.review_cycle, $16),
+                           review_round = COALESCE(thread_summaries.review_round, $17),
                            -- Attributed recency: a human follow-up bumps
                            -- last_user_action (the drawer sort key); an
                            -- agent/engine follow-up bumps last_agent_action.
@@ -357,6 +444,8 @@ impl EventBus {
                 .bind(review_is_set)
                 .bind(review_base_sha)
                 .bind(review_head_sha)
+                .bind(review_spawn.as_ref().and_then(|r| r.cycle.as_deref()))
+                .bind(review_spawn.as_ref().and_then(|r| r.round).map(i64::from))
                 .execute(&mut **tx)
                 .await?;
 
@@ -428,6 +517,7 @@ impl EventBus {
                     session_folder,
                     session_agent,
                     session_integrated,
+                    session_fork_sha,
                     session_review,
                 ) = match &event {
                     ThreadEvent::SessionStarted {
@@ -436,6 +526,7 @@ impl EventBus {
                         coding_agent_folder,
                         coding_agent,
                         integrated,
+                        fork_sha,
                         review,
                         ..
                     } => (
@@ -448,17 +539,18 @@ impl EventBus {
                         },
                         Some(coding_agent.as_str()),
                         *integrated,
+                        fork_sha.as_deref().filter(|s| !s.is_empty()),
                         review.as_ref(),
                     ),
-                    _ => (None, None, None, None, false, None),
+                    _ => (None, None, None, None, false, None, None),
                 };
                 let session_review_is_set = session_review.is_some();
                 let session_review_base = session_review.map(|r| r.base_sha.as_str());
                 let session_review_head = session_review.map(|r| r.head_sha.as_str());
                 sqlx::query(&format!(
-                    r#"INSERT INTO thread_summaries (thread_id, source, is_coding_agent, created_at, last_activity, message_count, status, last_revived_at, cc_repo_id, coding_agent_kind, coding_agent_folder, coding_agent, coding_agents, coding_agent_integrated, coding_agent_review, review_base_sha, review_head_sha, state)
+                    r#"INSERT INTO thread_summaries (thread_id, source, is_coding_agent, created_at, last_activity, message_count, status, last_revived_at, cc_repo_id, coding_agent_kind, coding_agent_folder, coding_agent, coding_agents, coding_agent_integrated, coding_agent_review, review_base_sha, review_head_sha, state, review_cycle, review_round, coding_agent_fork_sha)
                        VALUES ($1, $2, $7, NOW(), NOW(), 0, {RUNNING}, NOW(), $3, $4, $5, $6,
-                               CASE WHEN $6::text IS NULL THEN '{{}}'::text[] ELSE ARRAY[$6::text] END, $8, $9, $10, $11, 'active')
+                               CASE WHEN $6::text IS NULL THEN '{{}}'::text[] ELSE ARRAY[$6::text] END, $8, $9, $10, $11, 'active', $12, $13, $14)
                        ON CONFLICT (thread_id) DO UPDATE
                        -- Monotone: a coding-agent event sets the flag and
                        -- nothing here clears it, so no ordering of events can
@@ -492,9 +584,12 @@ impl EventBus {
                            -- Monotone like `is_coding_agent`: an integrated
                            -- thread stays integrated for its whole life.
                            coding_agent_integrated = thread_summaries.coding_agent_integrated OR $8,
+                           coding_agent_fork_sha = COALESCE(thread_summaries.coding_agent_fork_sha, $14),
                            coding_agent_review = thread_summaries.coding_agent_review OR $9,
                            review_base_sha = COALESCE(thread_summaries.review_base_sha, $10),
                            review_head_sha = COALESCE(thread_summaries.review_head_sha, $11),
+                           review_cycle = COALESCE(thread_summaries.review_cycle, $12),
+                           review_round = COALESCE(thread_summaries.review_round, $13),
                            -- The compose fields are not touched: the send that
                            -- started this session consumed the compose slot
                            -- when the engine accepted it (ADR 0450).
@@ -513,6 +608,9 @@ impl EventBus {
                 .bind(session_review_is_set)
                 .bind(session_review_base)
                 .bind(session_review_head)
+                .bind(session_review.and_then(|r| r.cycle.as_deref()))
+                .bind(session_review.and_then(|r| r.round).map(i64::from))
+                .bind(session_fork_sha)
                 .execute(&mut **tx)
                 .await?;
                 Vec::new()
@@ -1651,9 +1749,10 @@ impl EventBus {
                     format!(
                         "CASE WHEN EXISTS (SELECT 1 FROM events WHERE thread_id = $1 \
                          AND event_type = 'UserQuestionAsked' AND payload->>'tool_use_id' = $3 \
-                         AND (payload #> '{{permission_request,batch,items}}' \
-                              @> '[{{\"kind\":\"trigger_program_grant\"}}]'::jsonb \
-                         OR payload #> '{{permission_request,batch,items}}' @> '[{{\"kind\":\"trigger_folder_grant\"}}]'::jsonb)) \
+                         AND jsonb_typeof(payload #> '{{permission_request,batch,items}}') = 'array' \
+                         AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload #> '{{permission_request,batch,items}}') AS item \
+                           WHERE item->>'kind' IN ('trigger_program_grant', 'trigger_folder_grant') \
+                             AND NULLIF(item->>'queue_entry_id', '') IS NOT NULL)) \
                          THEN CASE WHEN status = {WAITING_FOR_USER_ANSWER} THEN {} ELSE status END \
                          WHEN EXISTS (SELECT 1 FROM events q WHERE q.thread_id = $1 \
                            AND q.event_type = 'UserQuestionAsked' \
@@ -1774,12 +1873,17 @@ impl EventBus {
                 }
                 Vec::new()
             }
-            ThreadEvent::ProposalWithheld { reason, agent_returns, .. } => {
+            ThreadEvent::ProposalWithheld { reason, agent_returns, hook_refusal, .. } => {
                 let proposed = ChangeStateKind::Proposed.as_str();
+                let refusal = hook_refusal.as_ref().filter(|_| {
+                    !agent_returns && *reason == crate::engine::thread_events::UnproposedReason::HookRefused
+                });
                 sqlx::query(&format!(
                     "UPDATE thread_summaries SET \
                      coding_agent_unproposed_reason = CASE \
                         WHEN coding_agent_change_state = '{proposed}' THEN NULL ELSE $2 END, \
+                     proposal_hook_refusal = CASE \
+                        WHEN coding_agent_change_state = '{proposed}' THEN NULL ELSE $3 END, \
                      coding_agent_change_state = CASE \
                         WHEN coding_agent_change_state = '{proposed}' THEN '{proposed}' \
                         ELSE '{unproposed}' END \
@@ -1788,6 +1892,7 @@ impl EventBus {
                 ))
                 .bind(thread_id)
                 .bind((!agent_returns).then_some(reason.as_str()))
+                .bind(refusal.map(sqlx::types::Json))
                 .execute(&mut **tx)
                 .await?;
                 Vec::new()
@@ -2010,6 +2115,7 @@ impl EventBus {
             ThreadEvent::CredentialRequested { .. }
             | ThreadEvent::BatchItemRan { .. }
             | ThreadEvent::PermissionRequestPrepared { .. }
+            | ThreadEvent::QuestionCardPrepared { .. }
             | ThreadEvent::PluginInstallRequested { .. }
             | ThreadEvent::PluginUninstallRequested { .. }
             | ThreadEvent::EmailConfirmRequested { .. }
@@ -2054,6 +2160,7 @@ impl EventBus {
             | ThreadEvent::PlanProposed { .. }
             | ThreadEvent::PlanApproved { .. }
             | ThreadEvent::ChangeApplyRequested { .. }
+            | ThreadEvent::ChangeApplyAnswered { .. }
             | ThreadEvent::PlanStarted { .. }
             | ThreadEvent::HandoffCheckpointReached { .. }
             | ThreadEvent::SuccessorOfferDeclined { .. }
@@ -2104,6 +2211,7 @@ impl EventBus {
             | ThreadEvent::MergeConflictDetected { .. }
             | ThreadEvent::ChangeApplyFailed { .. }
             | ThreadEvent::TriggerRunInterrupted { .. }
+            | ThreadEvent::ScriptTriggerRetryFinished { .. }
             | ThreadEvent::HookStartParked { .. }
             | ThreadEvent::CodingAgentBillingObserved { .. } => Vec::new(),
         };

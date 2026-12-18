@@ -28,14 +28,38 @@ rendered options they approve. It never starts with an edit.
   which way to fix a UI problem is already a visual choice. Text-only options
   there make the user ask for pictures. That happened when a held-row fix
   first offered three directions in words alone.
-- **Options stay inside the design system.** Build each variant from the
-  component that already draws the nearest neighbour, and vary its wording,
-  facts or fold. Never offer a bespoke divider, band or chip. A first round of
-  three hand-made dividers for the successor session was rejected for exactly
-  that (`.claude/rules/frontend-css.md` § One concept, one component).
+- **Options stay inside the design system.** Build every variant from standard
+  design-system components (`.segmented-control`, `<Dropdown>` /
+  `.dropdown-trigger`, `.list-row*`, `.icon-btn`, `.action-btn`,
+  `.toggle-switch`, `.pill-bar`, `<Disclosure>`, `<Explainer>`). Vary wording,
+  facts, layout or fold. Never invent bespoke CSS classes such as custom pills,
+  status dots, custom trigger buttons, dividers, bands or chips. A first round
+  of three hand-made dividers for the successor session was rejected for that
+  reason (`.agents/rules/frontend-css.md` § One concept, one component).
 - **Every expand and collapse animates**, through `<Disclosure>`: options may
-  differ in how it looks, never in whether it moves (`.claude/rules/frontend.md`
+  differ in how it looks, never in whether it moves (`.agents/rules/frontend.md`
   § Every Expand and Collapse Rolls).
+
+## Standard component catalog
+
+Path-scoped CSS rules load only after a `.css` or `.tsx` read. Check this table
+before drafting variants, and read `.agents/rules/frontend-css.md` plus
+`crates/lucidos-app/src/styles/global/shared-components.css` for exact markup.
+
+| Need | Standard component or class | Avoid |
+|---|---|---|
+| 2–3 state mode or view switch | `.segmented-control` (`.segmented-btn`) or `<Dropdown>` (`.dropdown-trigger`) | Custom pill buttons or hand-rolled status dots |
+| 4+ choices or picker | `<Dropdown>` (`.dropdown-trigger`) | `<select>` or bespoke trigger buttons |
+| Binary on/off setting | `.toggle-switch` (`<LoadableToggle>` when async) | Custom checkbox pills or text toggles |
+| Icon toggle (pin, mute, filter) | `<ToggleIconButton>` (`aria-pressed`, `data-tone`) | Local active-state rules on `.icon-btn` |
+| Row of data and actions | `.list-row`, `.list-row-info`, `.list-row-details` (`.list-row-details-prose` for sentences), `.list-row-actions` | Custom flex cards or one-off row classes |
+| Destructive or quiet row action | `.icon-btn.row-icon` (`.trash-icon` for delete) or `<OverflowMenu>` | Stacking solid rainbow `.action-btn` buttons |
+| Primary, confirm or danger CTA | `.action-btn` plus `-confirm`, `-danger` or `-secondary`, right-packed | Hand-rolled coloured pills or multi-colour rows |
+| Filter chips or horizontal tabs | `.pill-bar` (`.pill-bar-btn`) | Bespoke pill strips |
+| Search or filter input | `<SearchField>` | Restyled bare `<input>` |
+| Expand or collapse | `<Disclosure>` | Instant show/hide or custom accordions |
+| Control explanation | `<Explainer>` ⓘ | Hint lines under controls |
+| Popover, menu, dialog or toast | `.surface` with `SurfaceHead`, or `.surface-box` | Floating overlay `div`s with custom backgrounds |
 
 ## Pick the mode
 
@@ -48,25 +72,34 @@ rendered options they approve. It never starts with an edit.
 
 ## Render in context, with the real CSS
 
-A mockup on a blank page hides the background, the neighbours and the edges it
-has to line up with. Render inside the running app, in the workspace's theme.
+A blank page or floating overlay hides the background, neighbours and edges a
+control must share. Render inside the real target view of the running app, in
+the workspace's theme.
 
 1. Read the dev workspace's URL from `<workspace>/.lucidos/ports`.
-2. Pick a thread with content: `psql "$LUCIDOS_DATABASE_URL" -Atc "select thread_id from thread_summaries where has_response order by last_activity desc limit 5"`.
-3. Write each variant as a CSS file plus an HTML fragment. Use the component's
-   real class names and the theme tokens, never hardcoded colours.
+2. Target the real view, never an unrelated page. For a thread change, pick a
+   thread with content:
+   `psql "$LUCIDOS_DATABASE_URL" -Atc "select thread_id from thread_summaries where has_response order by last_activity desc limit 5"`.
+   For Settings, a panel, a list view or the header, pass that view's `--hash`,
+   `--into` and `--capture` selectors.
+3. Write each variant as an HTML fragment plus minimal CSS. Use the standard
+   design-system classes already loaded by the app and theme tokens, never
+   hardcoded colours. Never wrap a preview in a floating `position: fixed`
+   overlay container or re-implement `.segmented-control`, `.dropdown-trigger`,
+   `.list-row*`, `.icon-btn`, `.action-btn` or `.toggle-switch` with bespoke
+   classes.
 4. Render it with the helper beside this file. It is read-only: it injects the
-   fragment into the page and saves nothing to the workspace.
+   fragment into the real target view and saves nothing to the workspace.
 
    ```sh
-   node .claude/skills/visual-options/render-in-app.cjs \
+   node .agents/skills/visual-options/render-in-app.cjs \
      --url http://localhost:<port> --hash thread=<uuid> \
      --css variant-a.css --html variant-a.html --out /tmp/<slug>/a.png
    ```
 
-   `--into` and `--capture` take selectors for a surface outside the thread
-   feed. `--hover` shows a hover state. `--ui-scale 125` renders at the
-   user's UI scale.
+   Pass `--into` and `--capture` for any surface outside the thread feed (such
+   as a Settings section or panel list). `--hover` shows a hover state.
+   `--ui-scale 125` renders at the user's UI scale.
 5. **A desktop header change also renders the packaged macOS app.** Its
    traffic lights take room at the header's leading end, so a row that fits on
    the web can collide there. Pass `--packaged mac --capture viewport`. It

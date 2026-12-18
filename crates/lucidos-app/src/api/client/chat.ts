@@ -257,7 +257,13 @@ export interface CodingAgentModelsProvenance {
 
 export type CodingAgentModelValue = string;
 
-export type CodingAgentReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type CodingAgentReasoningEffort =
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'persistent';
 
 export async function fetchCodingAgentCommands(
   threadId?: string,

@@ -109,6 +109,12 @@ pub(crate) enum ApplyAllDriveMsg {
     Laned(Uuid),
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ApplyAllDriveDelivery {
+    batch_id: Option<Uuid>,
+    msg: ApplyAllDriveMsg,
+}
+
 impl ApplyAllDriveMsg {
     fn change_id(&self) -> Uuid {
         match self {
@@ -124,7 +130,17 @@ impl LandingServiceImpl {
     /// `ApplyAllBatchStarted` event still lets recovery resume on restart.
     /// Non-blocking; never holds the registry lock.
     pub(crate) fn notify_apply_all(&self, msg: ApplyAllDriveMsg) {
-        if let Err(e) = self.state.apply_all_drive_tx.send(msg) {
+        self.notify_apply_all_outcome(None, msg);
+    }
+
+    fn notify_apply_all_for_batch(&self, batch_id: Uuid, msg: ApplyAllDriveMsg) {
+        self.notify_apply_all_outcome(Some(batch_id), msg);
+    }
+
+    /// INVARIANT: The caller passes the batch that owned the Apply when it began.
+    pub(crate) fn notify_apply_all_outcome(&self, batch_id: Option<Uuid>, msg: ApplyAllDriveMsg) {
+        let delivery = ApplyAllDriveDelivery { batch_id, msg };
+        if let Err(e) = self.state.apply_all_drive_tx.send(delivery) {
             log_legacy!(
                 "[ApplyAll] notify channel closed — dropping {:?}; recovery on \
                  restart will resume from the persisted ApplyAllBatchStarted",
@@ -181,26 +197,53 @@ impl LandingServiceImpl {
             0
         };
 
-        let started = self.start_apply_all_batch(change_ids, actor.clone()).await;
-        let Some((batch_id, members)) = started else {
-            return Ok(ApplyAllOutcome::NothingToApply {
-                total_pending,
-                not_ready,
-                already_applying,
-                armed,
-            });
+        // INVARIANT: Run admission and the first member on one detached task.
+        // Dropping the HTTP caller must not orphan an announced batch or cancel
+        // `apply_batch_member` before it notifies the driver.
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let service = self.clone();
+        let trigger_id = lucidos_core::engine::trigger_context::current_trigger_id();
+        let trigger_depth = lucidos_core::engine::trigger_context::current_event_trigger_depth();
+        let origin_thread = lucidos_core::engine::trigger_context::ORIGIN_THREAD_ID
+            .try_with(|id| *id)
+            .ok();
+        let work = async move {
+            let outcome = match service
+                .start_apply_all_batch(change_ids, actor.clone())
+                .await
+            {
+                None => ApplyAllOutcome::NothingToApply {
+                    total_pending,
+                    not_ready,
+                    already_applying,
+                    armed,
+                },
+                Some((batch_id, members)) => {
+                    let first = pending
+                        .iter()
+                        .find(|c| c.id == members[0])
+                        .expect("a batch member is one of the pending changes");
+                    let first_result = service.apply_batch_member(batch_id, first.id, actor).await;
+                    ApplyAllOutcome::Started {
+                        batch_id,
+                        batch_size: members.len(),
+                        armed,
+                        first_branch: first.branch_name.clone(),
+                        first_result,
+                    }
+                }
+            };
+            // INVARIANT: A caller that stopped waiting still gets its batch driven.
+            let _ = reply_tx.send(outcome);
         };
-        let first = pending
-            .iter()
-            .find(|c| c.id == members[0])
-            .expect("a batch member is one of the pending changes");
-        let first_result = self.apply_batch_member(first.id, actor).await;
-        Ok(ApplyAllOutcome::Started {
-            batch_id,
-            batch_size: members.len(),
-            armed,
-            first_branch: first.branch_name.clone(),
-            first_result,
+        tokio::spawn(scope_trigger_context(
+            trigger_id,
+            trigger_depth,
+            origin_thread,
+            work,
+        ));
+        reply_rx.await.map_err(|_| {
+            sqlx::Error::Protocol("Apply All batch task ended before reporting an outcome.".into())
         })
     }
 
@@ -225,24 +268,28 @@ impl LandingServiceImpl {
     /// that was already running, and early `Err` paths (change not found,
     /// status mismatch). A report the apply also made is harmless: terminal
     /// status is first-write-wins, and a second park changes nothing.
-    async fn apply_batch_member(
+    pub(crate) async fn apply_batch_member(
         self: &std::sync::Arc<Self>,
+        batch_id: Uuid,
         change_id: Uuid,
         actor: Option<MessageOrigin>,
     ) -> Result<crate::engine::ApplyResult, String> {
         let result = self
-            .apply_change(change_id, actor)
+            .apply_change_for_batch(batch_id, change_id, actor)
             .await
             .map_err(|e| e.to_string());
         match &result {
             Ok(r) if matches!(r.status, crate::engine::ApplyStatus::Noop) => {
-                self.notify_apply_all(ApplyAllDriveMsg::Applied(change_id));
+                self.notify_apply_all_for_batch(batch_id, ApplyAllDriveMsg::Applied(change_id));
             }
             Ok(r) if matches!(r.status, crate::engine::ApplyStatus::Conflict) => {
-                self.notify_apply_all(ApplyAllDriveMsg::Parked(change_id));
+                self.notify_apply_all_for_batch(batch_id, ApplyAllDriveMsg::Parked(change_id));
             }
             Err(e) => {
-                self.notify_apply_all(ApplyAllDriveMsg::Failed(change_id, e.clone()));
+                self.notify_apply_all_for_batch(
+                    batch_id,
+                    ApplyAllDriveMsg::Failed(change_id, e.clone()),
+                );
             }
             Ok(_) => {}
         }
@@ -251,6 +298,7 @@ impl LandingServiceImpl {
 
     fn spawn_batch_member(
         self: &std::sync::Arc<Self>,
+        batch_id: Uuid,
         change_id: Uuid,
         actor: Option<MessageOrigin>,
     ) {
@@ -258,10 +306,13 @@ impl LandingServiceImpl {
         tokio::spawn(async move {
             if let Some(reason) = engine.batch_member_refusal(change_id).await {
                 log_legacy!("[ApplyAll] not applying batch member {change_id}: {reason}");
-                engine.notify_apply_all(ApplyAllDriveMsg::Failed(change_id, reason.to_string()));
+                engine.notify_apply_all_for_batch(
+                    batch_id,
+                    ApplyAllDriveMsg::Failed(change_id, reason.to_string()),
+                );
                 return;
             }
-            if let Err(e) = engine.apply_batch_member(change_id, actor).await {
+            if let Err(e) = engine.apply_batch_member(batch_id, change_id, actor).await {
                 log_legacy!("[ApplyAll] apply_change({change_id}) returned Err: {e}");
             }
         });
@@ -294,9 +345,10 @@ impl LandingServiceImpl {
     /// to the in-memory registry. Returns the batch id and its members, or
     /// `None` when every change already belongs to a running batch.
     ///
-    /// The first member is marked applying here, and the caller applies it
-    /// synchronously, so it gets a useful response. Subsequent applies flow
-    /// through the driver task via `notify_apply_all`.
+    /// The first member is marked applying here. `run_apply_all` runs admission
+    /// and the first member on one detached task, independent of the HTTP
+    /// request. Subsequent applies flow through the driver task via
+    /// `notify_apply_all`.
     ///
     /// Everything runs under the registry lock, so two presses never share a
     /// change. Its reports would reach only one of them, and the other's press
@@ -379,7 +431,7 @@ impl LandingServiceImpl {
         // INVARIANT: Snapshot pending members and remove the batches under ONE lock so the
         // driver can't spawn a new member's apply between the snapshot and the
         // removal. `get_by_id` / `interrupt_agent` run after the lock is dropped.
-        let (pending_by_batch, finals): (Vec<Vec<Uuid>>, Vec<BatchProgress>) = {
+        let (pending_by_batch, finals) = {
             let mut reg = self.state.apply_all_batches.lock().await;
             let mut pendings = Vec::new();
             let mut finals = Vec::new();
@@ -389,7 +441,7 @@ impl LandingServiceImpl {
                     for change_id in &pending {
                         batch.record_failed(*change_id, "Apply All canceled".into());
                     }
-                    pendings.push(pending);
+                    pendings.push((batch_id, pending));
                 }
                 if let Some(final_state) = reg.remove(batch_id) {
                     finals.push(final_state);
@@ -400,15 +452,19 @@ impl LandingServiceImpl {
         if finals.is_empty() {
             return 0;
         }
+        let canceled_members = pending_by_batch
+            .iter()
+            .flat_map(|(batch_id, members)| members.iter().map(move |id| (*id, *batch_id)))
+            .collect();
         let in_lane: std::collections::HashSet<Uuid> = self
-            .cancel_lane_members(pending_by_batch.concat(), actor.clone())
+            .cancel_lane_members(canceled_members, actor.clone())
             .await
             .into_iter()
             .collect();
         for final_state in &finals {
             self.submit_lane_press(final_state.batch_id());
         }
-        for pending in &pending_by_batch {
+        for (_, pending) in &pending_by_batch {
             for &change_id in pending.iter().filter(|id| !in_lane.contains(id)) {
                 let thread_id = match self.changes().get_by_id(change_id).await {
                     Ok(Some(c)) => c.thread_id,
@@ -581,7 +637,7 @@ impl LandingServiceImpl {
                     change_id,
                     batch_id
                 );
-                self.spawn_batch_member(change_id, actor);
+                self.spawn_batch_member(batch_id, change_id, actor);
             }
         }
     }
@@ -613,13 +669,29 @@ impl LandingServiceImpl {
         Some(resolving)
     }
 
-    async fn advance_apply_all_batch(self: &std::sync::Arc<Self>, msg: ApplyAllDriveMsg) {
+    pub(crate) async fn advance_apply_all_batch(
+        self: &std::sync::Arc<Self>,
+        delivery: ApplyAllDriveDelivery,
+    ) {
+        let msg = delivery.msg;
         let change_id = msg.change_id();
         let (batch_id, submitted, next_step) = {
             let mut reg = self.state.apply_all_batches.lock().await;
             let Some(batch_id) = reg.batch_for_change(change_id) else {
                 return;
             };
+            if delivery
+                .batch_id
+                .is_some_and(|expected| expected != batch_id)
+            {
+                log_legacy!(
+                    "[ApplyAll] ignoring stale batch {:?} notification for {} owned by {}",
+                    delivery.batch_id,
+                    change_id,
+                    batch_id,
+                );
+                return;
+            }
             let batch = reg
                 .get_mut(batch_id)
                 .expect("batch_for_change just found it");
@@ -688,7 +760,7 @@ impl LandingServiceImpl {
                     next_change,
                     change_id
                 );
-                self.spawn_batch_member(next_change, actor);
+                self.spawn_batch_member(batch_id, next_change, actor);
             }
             NextStep::Wait => {}
         }
@@ -707,6 +779,36 @@ enum NextStep {
         actor: Option<MessageOrigin>,
     },
     Wait,
+}
+
+/// INVARIANT: Carry the calling trigger's task-locals across `tokio::spawn` so
+/// detached emits keep their trigger identity, chain depth, and origin thread.
+async fn scope_trigger_context<F: std::future::Future<Output = ()>>(
+    trigger_id: Option<String>,
+    trigger_depth: u32,
+    origin_thread: Option<Uuid>,
+    work: F,
+) {
+    use lucidos_core::engine::trigger_context::{
+        ACTIVE_TRIGGER_ID, EVENT_TRIGGER_DEPTH, ORIGIN_THREAD_ID,
+    };
+    let work = EVENT_TRIGGER_DEPTH.scope(trigger_depth, work);
+    match (trigger_id, origin_thread) {
+        (Some(tid), Some(origin)) => {
+            ACTIVE_TRIGGER_ID
+                .scope(tid, ORIGIN_THREAD_ID.scope(origin, work))
+                .await;
+        }
+        (Some(tid), None) => {
+            ACTIVE_TRIGGER_ID.scope(tid, work).await;
+        }
+        (None, Some(origin)) => {
+            ORIGIN_THREAD_ID.scope(origin, work).await;
+        }
+        (None, None) => {
+            work.await;
+        }
+    }
 }
 
 #[cfg(test)]

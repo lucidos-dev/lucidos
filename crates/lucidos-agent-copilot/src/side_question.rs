@@ -12,8 +12,7 @@ use copilot_sdk::session_events::{
 };
 use copilot_sdk::subscription::RecvErrorKind;
 use copilot_sdk::{
-    CapiSessionOptions, Client, ClientMode, MessageOptions, ResumeSessionOptions, SessionId,
-    SystemMessageConfig,
+    CapiSessionOptions, Client, ClientMode, ResumeSessionOptions, SessionId, SystemMessageConfig,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -27,6 +26,7 @@ use crate::engine::thread_events::billing_provider::{
 };
 use crate::engine::types::ChatImage;
 use crate::engine::ApiUsage;
+use crate::llm::model_registry::ModelRegistry;
 use crate::managed;
 use crate::models::{self, FUSION_MODEL_ID};
 use crate::profile::{build_spawn_command, disabled_copilot_sandbox, CopilotProfile};
@@ -34,7 +34,7 @@ use crate::runtime::agent_runtime::{SessionCopyCost, SessionCopyReply, SpawnArgs
 use crate::runtime::spawn_env::{
     graceful_kill_child_process_group, spawn_below_engine, StderrTail, GROUP_TEARDOWN_GRACE,
 };
-use crate::runtime_driver::{chat_images_to_attachments, fusion_tier_for_effort};
+use crate::runtime_driver::{fusion_tier_for_effort, prepare_message};
 use crate::usage;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -50,16 +50,18 @@ impl Drop for CopyProfileGuard {
 /// Fork the thread's Copilot session and ask `question` with every tool off.
 pub async fn ask_side_question(
     pool: &PgPool,
+    registry: &ModelRegistry,
     args: SpawnArgs<'_>,
     question: &str,
     images: &[ChatImage],
     deadline: tokio::time::Instant,
 ) -> Result<SessionCopyReply, Error> {
-    ask_side_question_in_root(pool, args, question, images, deadline, None).await
+    ask_side_question_in_root(pool, registry, args, question, images, deadline, None).await
 }
 
 pub(crate) async fn ask_side_question_in_root(
     pool: &PgPool,
+    registry: &ModelRegistry,
     args: SpawnArgs<'_>,
     question: &str,
     images: &[ChatImage],
@@ -76,19 +78,8 @@ pub(crate) async fn ask_side_question_in_root(
     let binary = managed::resolve_for_turn(&root, args.binary_override)
         .map_err(|error| error.describe("Copilot"))?;
     let auth = load_copilot_auth(pool).await?;
-    let model = args
-        .model
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or(FUSION_MODEL_ID)
-        .to_string();
-    models::validate_copilot_model_id(&model)?;
-    let effort = models::validate_copilot_effort(Some(&model), args.reasoning_effort)?;
+    let (model, effort) = models::session_model(registry, args.model, args.reasoning_effort, true)?;
     let fusion_tier = if model == FUSION_MODEL_ID {
-        let effective = effort.as_deref().unwrap_or("medium");
-        if let Some(reason) = crate::model_discovery::fusion_tier_entitlement_error(effective) {
-            return Err(reason.into());
-        }
         Some(fusion_tier_for_effort(effort.as_deref())?)
     } else {
         None
@@ -207,8 +198,12 @@ pub(crate) async fn ask_side_question_in_root(
             .map_err(|e| format!("Copilot failed to resume forked session: {e}"))?;
 
         let mut sub = session.subscribe();
-        let mut msg = MessageOptions::new(question);
-        msg.attachments = chat_images_to_attachments(images);
+        let msg = tokio::time::timeout_at(
+            deadline,
+            prepare_message(question.to_owned(), images.to_vec()),
+        )
+        .await
+        .map_err(|_| side_question_timeout_message("Copilot"))?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         tokio::time::timeout(remaining, session.send(msg))
             .await

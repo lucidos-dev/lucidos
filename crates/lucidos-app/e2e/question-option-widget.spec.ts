@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import { navigateToApp, assertHealthy, openThreadDrawer, ensureOnThreadPane, apiRequest } from './helpers';
-import { psql } from './db-helpers';
+import { projectOpenCard, psql } from './db-helpers';
 import { randomUUID } from 'crypto';
 
 function silentWav(): Buffer {
@@ -55,7 +55,7 @@ test.describe('a question option with a widget', () => {
         `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, is_coding_agent, active_children_count) VALUES ('${threadId}', 'Option Widget E2E ${suffix}', 'claude_code', '${now}', 1, false, false, 'waiting_for_user_answer', 'inbox', true, 0)`,
         insert('MessageReceived', '{"text":"start","channel":"claude_code"}'),
         insert('SessionStarted', '{"session_id":"sess-e2e"}'),
-        insert('UserQuestionAsked', payload),
+        projectOpenCard(insert('UserQuestionAsked', payload)),
       ].join(';\n'));
 
       await navigateToApp(page);

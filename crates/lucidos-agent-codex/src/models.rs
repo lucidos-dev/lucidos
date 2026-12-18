@@ -1,72 +1,66 @@
-//! Codex model catalog, reasoning efforts, command menu, binary resolution, and
-//! sign-in suggestions.
+//! Codex binary resolution and sign-in suggestions.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use lucidos_core::engine::thread_events::AgentSignInTarget;
+pub(crate) use lucidos_engine::llm::coding_agent_models::CODEX_EFFORTS;
 use lucidos_engine::llm::coding_agent_models::{
-    context_window_from_options, validate_effort_against, validate_model_against,
-    validate_model_id_against, CcMenuOption, MenuOptionsFile,
+    default_model_option, CcMenuOption, ContextWindowSource, CuratedMenuPolicy,
+    CODEX_ADDITIONAL_MODEL_EFFORTS, CODEX_PERSISTENT, CODEX_RESTRICTED_EFFORTS,
 };
-use lucidos_engine::runtime::agent_commands::model_and_effort_commands;
+use lucidos_engine::llm::model_registry::{ModelRegistry, ModelRouting, ProviderKind};
+use lucidos_engine::llm::reasoning::supported_efforts;
 use lucidos_engine::runtime::agent_sign_in::{
     mcp_login_suggestion, SignInReason, SignInSuggestion,
 };
 use lucidos_engine::runtime::{detect_cli_binary, AgentBinaryStatus};
 
-const CODEX_MENU_OPTIONS_JSON: &str = include_str!("codex_menu_options.json");
+fn codex_default_option() -> CcMenuOption {
+    default_model_option("Use your Codex config's default model")
+}
 
-static CODEX_MENU_OPTIONS: LazyLock<MenuOptionsFile> = LazyLock::new(|| {
-    serde_json::from_str(CODEX_MENU_OPTIONS_JSON).expect(
-        "codex_menu_options.json is malformed: see lucidos-agent-codex/src/codex_menu_options.json",
-    )
-});
+fn codex_route_provider(id: &str, row: &ModelRouting) -> Option<ProviderKind> {
+    (id.starts_with("gpt-")
+        && row
+            .routes
+            .iter()
+            .any(|r| matches!(r.provider, ProviderKind::ChatGptPlan | ProviderKind::OpenAi)))
+    .then_some(ProviderKind::ChatGptPlan)
+}
 
-/// Efforts accepted on the Codex intelligence ladder.
-pub const CODEX_EFFORTS: &[&str] = lucidos_core::core::preference_catalog::CODING_AGENT_EFFORTS;
+const CODEX_MENU_POLICY: CuratedMenuPolicy = CuratedMenuPolicy {
+    leading_option: Some(codex_default_option),
+    route_provider: codex_route_provider,
+    effort_vocabulary: CODEX_EFFORTS,
+    context_window: ContextWindowSource::None,
+    companion_row: None,
+    trailing_aliases: &[],
+    restricted_effort_tiers: CODEX_RESTRICTED_EFFORTS,
+    additional_model_efforts: CODEX_ADDITIONAL_MODEL_EFFORTS,
+};
 
-pub fn codex_efforts() -> &'static [&'static str] {
+pub fn codex_model_options(registry: &ModelRegistry) -> Vec<CcMenuOption> {
+    CODEX_MENU_POLICY.curated_options(registry)
+}
+
+pub fn codex_effort_options(models: &[CcMenuOption]) -> Vec<CcMenuOption> {
+    CODEX_MENU_POLICY.effort_options(models)
+}
+
+pub fn codex_effort_vocabulary() -> &'static [&'static str] {
     CODEX_EFFORTS
 }
 
-pub fn codex_model_options() -> &'static [CcMenuOption] {
-    &CODEX_MENU_OPTIONS.models
-}
-
-pub fn codex_reasoning_effort_options() -> &'static [CcMenuOption] {
-    &CODEX_MENU_OPTIONS.reasoning_efforts
-}
-
-pub fn validate_codex_model_id(value: &str) -> Result<(), String> {
-    validate_model_id_against("codex", value, codex_model_options())
-}
-
-pub fn validate_codex_model(model: Option<&str>) -> Result<Option<String>, String> {
-    validate_model_against("codex", model, codex_model_options())
-}
-
-pub fn validate_codex_effort(
-    model: Option<&str>,
-    effort: Option<&str>,
-) -> Result<Option<String>, String> {
-    validate_effort_against(
-        "codex",
-        model,
-        effort,
-        codex_model_options(),
-        codex_reasoning_effort_options(),
-    )
-}
-
-pub fn context_window_for_codex_model(model: &str) -> Option<usize> {
-    context_window_from_options(codex_model_options(), model)
-}
-
-/// The Codex picker's control commands.
-pub fn codex_command_definitions() -> serde_json::Value {
-    model_and_effort_commands(codex_model_options(), codex_reasoning_effort_options())
+pub fn codex_accepts_effort(model: Option<&str>, effort: &str) -> bool {
+    if effort == CODEX_PERSISTENT {
+        return model.is_some_and(|id| CODEX_ADDITIONAL_MODEL_EFFORTS.contains(&(id, effort)));
+    }
+    CODEX_EFFORTS.contains(&effort)
+        && match model.filter(|m| m.starts_with("gpt-")) {
+            Some(model) => supported_efforts(ProviderKind::ChatGptPlan, model).contains(&effort),
+            None => effort != "max",
+        }
 }
 
 pub fn resolve_codex_binary(
@@ -131,50 +125,6 @@ pub fn codex_sign_in_suggestion(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lucidos_engine::llm::intelligence_rungs::strip_version_pin;
-
-    #[test]
-    fn codex_model_and_effort_validation_enforces_menu_and_restricted_tiers() {
-        assert_eq!(
-            validate_codex_model(Some("gpt-5.6-luna")),
-            Ok(Some("gpt-5.6-luna".to_string()))
-        );
-        assert!(validate_codex_model(Some("claude-sonnet-5")).is_err());
-        assert_eq!(validate_codex_effort(None, None), Ok(None));
-        assert!(validate_codex_effort(None, Some("none")).is_err());
-        assert_eq!(
-            validate_codex_effort(None, Some("xhigh")),
-            Ok(Some("xhigh".to_string()))
-        );
-        let err = validate_codex_effort(Some("gpt-5.5"), Some("max"))
-            .expect_err("gpt-5.5 does not offer max");
-        assert!(err.contains("gpt-5.6-sol"), "{err}");
-        assert_eq!(
-            validate_codex_effort(Some("gpt-5.6-sol"), Some("max")),
-            Ok(Some("max".to_string()))
-        );
-        for model in [None, Some(""), Some("default")] {
-            let err = validate_codex_effort(model, Some("max"))
-                .expect_err("codex max always drops without a named model");
-            assert!(err.contains("model"), "{model:?}: {err}");
-        }
-        assert!(CODEX_EFFORTS.contains(&"max"));
-    }
-
-    #[test]
-    fn curated_codex_rows_have_unique_keys_no_resolved_model_and_plausible_windows() {
-        let mut seen = std::collections::HashSet::new();
-        for option in codex_model_options() {
-            assert_eq!(option.resolved_model, None, "{}", option.value);
-            let key = strip_version_pin(&option.value);
-            assert!(seen.insert(key.clone()), "duplicate key {key}");
-            if let Some(window) = option.context_window {
-                assert!(window >= 200_000, "{} window {window}", option.value);
-            }
-        }
-        assert_eq!(context_window_for_codex_model("gpt-5.6-sol"), None);
-    }
-
     #[test]
     fn codex_sign_in_suggestion_supports_mcp_and_omits_model_login() {
         assert!(codex_sign_in_suggestion(

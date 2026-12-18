@@ -470,6 +470,18 @@ $(release_mirror_ls_remote "$repo" "$E2E_GITHUB_REMOTE" "refs/heads/$E2E_GITHUB_
 EOF
 }
 
+# An empty commit finds the workflow for a reserved run branch after restart.
+e2e_github_lookup_run() {
+    local branch="$1" commit="${2:-}" filter='.[0].databaseId // empty'
+    e2e_github_is_run_branch "$branch" || return 1
+    if [ -n "$commit" ]; then
+        [[ "$commit" =~ ^[0-9a-f]+$ ]] || return 1
+        filter="[.[] | select(.headSha == \"$commit\")] | $filter"
+    fi
+    e2e_github_gh run list --repo "$E2E_GITHUB_REPO" --workflow "$E2E_GITHUB_WORKFLOW" \
+        --event push --branch "$branch" --limit 5 --json databaseId,headSha --jq "$filter"
+}
+
 # e2e_github_find_run <branch> <commit>: print the workflow run the push
 # started. Waits up to E2E_GITHUB_START_WAIT_SECS (default 180). A refused
 # lookup is not a run that never started, so the refusal names gh's last error.
@@ -477,9 +489,7 @@ e2e_github_find_run() {
     local branch="$1" commit="$2" waited=0 limit="${E2E_GITHUB_START_WAIT_SECS:-180}" id err="" errf
     errf="$(mktemp)" || return 1
     while [ "$waited" -lt "$limit" ]; do
-        if id="$(e2e_github_gh run list --repo "$E2E_GITHUB_REPO" --workflow "$E2E_GITHUB_WORKFLOW" \
-            --branch "$branch" --limit 5 --json databaseId,headSha \
-            --jq ".[] | select(.headSha == \"$commit\") | .databaseId" 2>"$errf")"; then
+        if id="$(e2e_github_lookup_run "$branch" "$commit" 2>"$errf")"; then
             err=""
             id="$(printf '%s\n' "$id" | head -1)"
             if [ -n "$id" ]; then
@@ -500,6 +510,14 @@ e2e_github_find_run() {
         echo "ERROR: no $E2E_GITHUB_WORKFLOW run started for $branch within ${limit}s" >&2
     fi
     return 1
+}
+
+e2e_github_record_settlement() {
+    local root="$1" dir="$2" run_id="$3" suite="$4" commit="$5" pushed_at="$6" rc="$7" state="$8" downloaded="$9"
+    if [ -n "$downloaded" ] && [ "$suite" = main-check ]; then
+        e2e_github_record_coverage_map "$root" "$dir" "$commit" "$(e2e_github_run_url "$run_id")"
+    fi
+    e2e_github_record_timings "$dir" "$run_id" "$suite" "$pushed_at" "$rc" "$state"
 }
 
 # e2e_github_run_progress <run-json>: one line naming where the jobs stand.
@@ -734,7 +752,7 @@ e2e_github_record_timings() {
     mkdir -p "$(dirname "$log")" 2>/dev/null
     python3 -I - "$dir" "$run_db_id" "$suite" "$pushed_at" "$(e2e_github_now)" "$rc" "$state" \
         "$(e2e_github_run_url "$run_db_id")" "$log" <<'PY' || echo "[e2e-github] timings not recorded" >&2
-import json, os, statistics, sys
+import fcntl, json, os, statistics, sys
 from datetime import datetime, timezone
 
 dir, run_db_id, suite, pushed_at, now, rc, state, url, log = sys.argv[1:10]
@@ -804,8 +822,18 @@ record = {
 }
 with open(os.path.join(dir, "timings.json"), "w") as f:
     json.dump(record, f, indent=2)
-history = build_history(log)
-with open(log, "a") as f:
+with open(log, "a+") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    if os.environ.get("LUCIDOS_E2E_TIMINGS_ONCE") == "1":
+        f.seek(0)
+        for line in f:
+            try:
+                prior = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(prior, dict) and prior.get("run_id") == record["run_id"]:
+                sys.exit(0)
+    history = build_history(log)
     f.write(json.dumps(record) + "\n")
 for job in jobs:
     past = history.get(job["name"], [])[-BUILD_HISTORY:]

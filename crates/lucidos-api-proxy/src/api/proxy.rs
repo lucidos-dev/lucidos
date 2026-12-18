@@ -981,16 +981,21 @@ pub async fn forward_request(
         builder = builder.body(body);
     }
 
+    use crate::engine::http_model_usage::RequestEvidence;
     let (client, request) = builder.build_split();
-    let (result, auth) = match request {
+    let result = match request {
         Ok(request) => {
-            let auth = super::proxy_cost::ForwardedAnthropicAuth::from_headers(request.headers());
-            (client.execute(request).await, auth)
+            let method = request.method().clone();
+            let evidence = RequestEvidence::on_wire(&request);
+            client.execute(request).await.map(|reply| {
+                let evidence = evidence.after_response(&method, reply.url());
+                (reply, evidence)
+            })
         }
-        Err(error) => (Err(error), None),
+        Err(error) => Err(error),
     };
     match result {
-        Ok(resp) => {
+        Ok((resp, evidence)) => {
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let resp_headers = resp.headers().clone();
@@ -1023,9 +1028,7 @@ pub async fn forward_request(
                 }
             }
             confine_proxied_response(response.headers_mut());
-            if let Some(auth) = auth {
-                response.extensions_mut().insert(auth);
-            }
+            response.extensions_mut().insert(evidence);
             super::internal_faults::external(response)
         }
         Err(e) => {
@@ -1070,11 +1073,11 @@ pub(crate) async fn reload_proxy_modules_into(
     workspace_path: &FsPath,
 ) -> Result<Vec<String>, String> {
     let dir = workspace_path.join("data/auth-modules");
-    let new_modules =
-        crate::engine::proxy_wasm_signer::load_wasm_modules(&dir, engine.wasm_engine())?;
+    let wasm = crate::engine::wasm_state(engine)?;
+    let new_modules = crate::engine::proxy_wasm_signer::load_wasm_modules(&dir, &wasm.wasm_engine)?;
     let mut names: Vec<String> = new_modules.keys().cloned().collect();
     names.sort();
-    *engine.proxy_modules().write().await = new_modules;
+    *wasm.proxy_modules.write().await = new_modules;
     log_legacy!(
         "[Proxy] reloaded WASM auth modules ({}): {:?}",
         names.len(),
@@ -1194,40 +1197,48 @@ pub(crate) async fn dispatch_resolved(
     body: Bytes,
     owner: crate::api::proxy_cost::CostOwner,
 ) -> Result<Response, (StatusCode, String)> {
-    use crate::api::proxy_cost::{prepare_request, record_model_call, Upstream};
+    use crate::api::proxy_cost::{prepare_request, record_model_call};
     use crate::api::proxy_speech::{ask_for_usage, finish};
-    let base_url = match &resolved {
-        ResolvedProxy::Config(config) => config.base_url.as_str(),
-        ResolvedProxy::Builtin(builtin) => builtin.base_url.as_str(),
-    };
-    let (body, speech) = ask_for_usage(base_url, &path, body)?;
-    let response = match resolved {
+    use crate::engine::http_model_usage::Upstream;
+    let (base_url, upstream) = match &resolved {
         ResolvedProxy::Config(config) => {
-            let upstream = Upstream::Configured {
-                base_url: &config.base_url,
-            };
-            prepare_request(&upstream, &mut headers);
-            let response = dispatch_proxy_request(
+            (config.base_url.as_str(), Upstream::direct(&config.base_url))
+        }
+        ResolvedProxy::Builtin(builtin) => (
+            builtin.base_url.as_str(),
+            Some(Upstream::Builtin(builtin.provider)),
+        ),
+    };
+    let target = reqwest::Url::parse(&build_target_url(base_url, &path, None)).ok();
+    let model_path = target.as_ref().map_or(path.as_str(), reqwest::Url::path);
+    let (body, speech) = ask_for_usage(base_url, model_path, body)?;
+    prepare_request(upstream, &mut headers);
+    let response = match &resolved {
+        ResolvedProxy::Config(config) => {
+            dispatch_proxy_request(
                 engine,
                 name,
-                &config,
+                config,
                 method,
                 path.clone(),
                 query,
                 headers,
                 body.clone(),
             )
-            .await?;
-            record_model_call(engine, owner.clone(), upstream, &path, &body, response).await
+            .await?
         }
         ResolvedProxy::Builtin(builtin) => {
             let ctx = ScopeContext::from_engine(engine);
-            let scoped =
-                ScopedPipeline::bind(&ctx, name, builtin.base_url, builtin.layers, false).await?;
+            let scoped = ScopedPipeline::bind(
+                &ctx,
+                name,
+                builtin.base_url.clone(),
+                builtin.layers.clone(),
+                false,
+            )
+            .await?;
             let timeout = crate::api::proxy_timeout::resolve(ctx.pool, None).await?;
-            let upstream = Upstream::Builtin(builtin.provider);
-            prepare_request(&upstream, &mut headers);
-            let response = dispatch_scoped(
+            dispatch_scoped(
                 name,
                 &scoped,
                 timeout,
@@ -1237,11 +1248,19 @@ pub(crate) async fn dispatch_resolved(
                 headers,
                 body.clone(),
             )
-            .await?;
-            record_model_call(engine, owner.clone(), upstream, &path, &body, response).await
+            .await?
         }
     };
-    Ok(finish(engine, owner, speech, &body, response).await)
+    let response = record_model_call(
+        &engine.event_bus,
+        owner,
+        upstream,
+        model_path,
+        &body,
+        response,
+    )
+    .await;
+    Ok(finish(speech, response).await)
 }
 
 async fn proxy_handle_inner(
@@ -1377,7 +1396,9 @@ async fn build_pipeline_layers(
     // would let a slow lookup block the `proxy_modules_reload` writer.
     // Tokio's RwLock is write-preferring, so a queued writer also parks new
     // readers. Values are `Arc<CompiledModule>`, so cloning is N Arc bumps.
-    let modules_snapshot = engine.proxy_modules().read().await.clone();
+    let wasm =
+        crate::engine::wasm_state(engine).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let modules_snapshot = wasm.proxy_modules.read().await.clone();
     let ctx = crate::api::proxy_pipeline_builder::PipelineBuildContext {
         pool: engine.pool().clone(),
         workspace_path: Arc::new(engine.workspace_path().to_path_buf()),
@@ -1385,7 +1406,7 @@ async fn build_pipeline_layers(
         proxy_name: name,
         base_url: &config.base_url,
         proxy_modules: &modules_snapshot,
-        wasm_engine: engine.wasm_engine().clone(),
+        wasm_engine: wasm.wasm_engine.clone(),
     };
     crate::api::proxy_pipeline_builder::build_pipeline(pipeline_cfg, &ctx).await
 }

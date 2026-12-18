@@ -35,7 +35,7 @@ async fn pick(bus: &EventBus, gate: &TurnStartGate, thread_id: Uuid) -> ChatSett
         bus,
         gate,
         thread_id,
-        std::future::ready(pair("model-b", "high")),
+        std::future::ready(Ok(pair("model-b", "high"))),
         "model-b".to_string(),
         None,
     )
@@ -60,6 +60,70 @@ async fn an_idle_thread_records_the_resolved_pick() {
     assert_eq!(picks[0]["reasoning_effort"], "high");
     pool.close().await;
     teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_refused_resolved_pick_records_nothing() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let gate = TurnStartGate::default();
+    let thread = seed_chat_thread(&bus, "hello").await;
+    let refusal = "The thread's provider does not take this effort.".to_string();
+    let outcome = record_pick(
+        &bus,
+        &gate,
+        thread,
+        std::future::ready(Err(refusal.clone())),
+        "model-b".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, ChatSettingsOutcome::OffLadder(refusal));
+    assert!(picks_on(&pool, thread).await.is_empty());
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[test]
+fn a_resolved_effort_needs_a_configured_provider_that_takes_it() {
+    use crate::llm::model_registry::{self, ModelRouting, ProviderKind, RouteEntry};
+    use crate::runtime::intelligence_ladder::{ChatOffer, ModelRoutes};
+    let model = "gpt-6.2-sol";
+    let registry = model_registry::empty();
+    registry.write().unwrap().insert(
+        model.into(),
+        ModelRouting {
+            routes: vec![
+                RouteEntry::new(ProviderKind::OpenAi, model),
+                RouteEntry::new(ProviderKind::OpenRouter, "openai/gpt-6.2-sol"),
+            ],
+            ..ModelRouting::single(ProviderKind::OpenAi, model)
+        },
+    );
+    let mut offer = ChatOffer {
+        routes: ModelRoutes {
+            registry,
+            configured: vec![ProviderKind::OpenAi],
+            provider: None,
+        },
+        labels: Default::default(),
+        unavailable_routes: Default::default(),
+    };
+    assert!(check_resolved_provider(&offer, model, "xhigh", Some("openrouter")).is_err());
+    assert!(check_resolved_provider(&offer, model, "xhigh", Some("openai")).is_ok());
+    offer.routes.configured.push(ProviderKind::OpenRouter);
+    assert!(check_resolved_provider(&offer, model, "xhigh", Some("openrouter")).is_err());
+    assert!(check_resolved_provider(&offer, model, "high", Some("openrouter")).is_ok());
+    offer
+        .unavailable_routes
+        .insert((ProviderKind::OpenRouter, model.into()));
+    assert!(
+        check_resolved_provider(&offer, model, "high", Some("openrouter"))
+            .unwrap_err()
+            .contains("does not serve")
+    );
+    assert!(check_resolved_provider(&offer, model, "high", Some("openai")).is_ok());
 }
 
 #[tokio::test]
@@ -129,7 +193,7 @@ async fn a_turn_waiting_on_the_gate_starts_after_the_pick() {
     let resolve = async move {
         resolving_tx.send(()).unwrap();
         release_rx.await.unwrap();
-        pair("model-b", "high")
+        Ok(pair("model-b", "high"))
     };
     let picking = {
         let (bus, gate) = (bus.clone(), gate.clone());

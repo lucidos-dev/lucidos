@@ -15,6 +15,7 @@ pub use lucidos_engine::engine::sse_connections;
 pub(crate) mod changes;
 pub mod chat;
 pub(crate) mod history;
+mod history_checkpoint;
 pub(crate) mod thread_queue;
 pub(crate) mod threads;
 pub(crate) mod threads_compose;
@@ -166,6 +167,7 @@ pub struct EmitEventRequest {
 
 pub fn thread_routes() -> Router<AppState> {
     Router::new()
+        .merge(history_checkpoint::router())
         .merge(history::router())
         .merge(chat::router())
         .merge(threads::router())

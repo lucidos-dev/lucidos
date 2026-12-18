@@ -6,9 +6,27 @@ describe('reading a text frame', () => {
     expect(parseServerFrame('{"type":"talker_turn_ended"}')).toEqual({
       type: 'talker_turn_ended',
     });
+    expect(parseServerFrame('{"type":"talker_turn_ended","split_after_ms":700}')).toEqual({
+      type: 'talker_turn_ended',
+      split_after_ms: 700,
+    });
+    expect(parseServerFrame('{"type":"talker_turn_ended","split_after_ms":-1}')).toEqual({
+      type: 'talker_turn_ended',
+    });
     expect(parseServerFrame('{"type":"user_turn_ended","transcript":"hello"}')).toEqual({
       type: 'user_turn_ended',
       transcript: 'hello',
+    });
+  });
+
+  it.each([0, 125])('reads a caption at %d ms', at_ms => {
+    const frame = { type: 'talker_transcript', text: 'hello', at_ms };
+    expect(parseServerFrame(JSON.stringify(frame))).toEqual(frame);
+  });
+
+  it.each(['', ',"at_ms":null', ',"at_ms":-1', ',"at_ms":0.5', ',"at_ms":"1"', ',"at_ms":1e999'])('keeps captions without usable timing (%s)', timing => {
+    expect(parseServerFrame(`{"type":"talker_transcript","text":"hello"${timing}}`)).toEqual({
+      type: 'talker_transcript', text: 'hello',
     });
   });
 

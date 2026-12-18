@@ -94,6 +94,7 @@ sha2 = { version = "0.10", optional = true }
 toml = { version = "0.8", optional = true }
 
 [dev-dependencies]
+base64 = "0.22"
 hmac = "0.12"
 image = "0.25"
 lucidos-agent-claude-code = { path = "../lucidos-agent-claude-code", features = ["test-support"] }
@@ -105,6 +106,7 @@ lucidos-api-proxy = { path = "../lucidos-api-proxy", features = ["test-support"]
 lucidos-api-threads = { path = "../lucidos-api-threads", features = ["test-support"] }
 lucidos-chat = { path = "../lucidos-chat", features = ["test-support"] }
 lucidos-engine = { path = "../lucidos-engine", features = ["test-support"] }
+lucidos-engine-boot = { path = "../lucidos-engine-boot", features = ["test-support"] }
 lucidos-runtime = { path = "../lucidos-runtime", features = ["test-support"] }
 lucidos-tools = { path = "../lucidos-tools", features = ["test-support"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

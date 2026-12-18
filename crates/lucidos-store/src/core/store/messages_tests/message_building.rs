@@ -555,7 +555,8 @@ fn a_delegation_mid_sentence_leaves_one_message() {
         msgs
     );
     assert!(
-        msgs.iter().any(|m| m.content.contains("[Asked for you]")),
+        msgs.iter().any(|m| m.content.contains("[Asked for you]")
+            && m.content.contains("ask for clarification")),
         "the ask went missing: {:?}",
         msgs
     );
@@ -594,7 +595,7 @@ fn a_delegation_between_two_replies_still_cuts_them() {
     let msgs = build_session_messages(&events);
     let spoken: Vec<_> = msgs
         .iter()
-        .filter(|m| m.content != "[Asked for you] they want the release checked")
+        .filter(|m| !m.content.starts_with("[Asked for you]"))
         .map(|m| m.content.as_str())
         .collect();
     assert_eq!(spoken, vec!["One moment.", "Still on it."], "{:?}", msgs);

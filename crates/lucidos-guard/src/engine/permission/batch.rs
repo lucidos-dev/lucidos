@@ -443,6 +443,7 @@ async fn answer_question_card(
         option_id: picked.id.clone(),
         option_label: picked.label.clone(),
         card_digest: card.digest,
+        option_digest: picked.emits.as_ref().and_then(|event| event.digest.clone()),
         plan,
     })
 }
@@ -806,14 +807,24 @@ async fn item_drift_inner(
     host: Option<&dyn GuardHost>,
     item: &BatchItem,
 ) -> Result<Option<String>, String> {
-    let (thread_id, tool_use_id, card_digest, plan) = match item {
+    let card = match item {
         BatchItem::CardAnswer {
             thread_id,
             tool_use_id,
+            option_id,
+            option_label,
             card_digest,
+            option_digest,
             plan,
-            ..
-        } => (*thread_id, tool_use_id, card_digest, plan),
+        } => (
+            thread_id,
+            tool_use_id,
+            option_id,
+            option_label,
+            card_digest,
+            option_digest,
+            plan,
+        ),
         BatchItem::PermissionCardAnswer {
             thread_id,
             lane,
@@ -871,12 +882,28 @@ async fn item_drift_inner(
         }
         BatchItem::WorkspaceDeletion { .. } => return Ok(None),
     };
+    let (&thread_id, tool_use_id, option_id, option_label, card_digest, option_digest, plan) = card;
+
     let cards = open_cards(pool, thread_id)
         .await
         .map_err(|e| format!("the card could not be read ({e})"))?;
     let Some(card) = cards.into_iter().find(|c| &c.tool_use_id == tool_use_id) else {
         return Ok(Some("the card is no longer open".into()));
     };
+    let Some(picked) = card
+        .options
+        .iter()
+        .find(|option| &option.id == option_id && &option.label == option_label)
+    else {
+        return Ok(Some("the card's question or options changed".into()));
+    };
+    let current_digest = picked
+        .emits
+        .as_ref()
+        .and_then(|event| event.digest.as_ref());
+    if current_digest != option_digest.as_ref() {
+        return Ok(Some("the picked option's digest has changed".into()));
+    }
     if &card.digest != card_digest {
         return Ok(Some("the card's question or options changed".into()));
     }

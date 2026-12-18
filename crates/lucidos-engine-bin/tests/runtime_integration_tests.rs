@@ -1,6 +1,8 @@
 //! Cross-crate integration tests exercising `lucidos-runtime` drivers against
 //! `lucidos-api` and `lucidos-engine`.
 
+#[path = "../src/wiring/agent_drivers.rs"]
+mod agent_drivers;
 #[allow(dead_code)]
 #[path = "../src/wiring/agent_host.rs"]
 mod agent_host_wiring;
@@ -27,6 +29,82 @@ use lucidos_runtime::LocalAgentBackend;
 use lucidos_tools::test_support::{
     build_python_background_command, execute_staged_and_clean_up_on_failure,
 };
+
+#[tokio::test]
+async fn new_thread_model_selection_follows_database_reload() {
+    use lucidos_engine::llm::model_registry;
+
+    let (pool, db) = setup_test_db().await;
+    let registry = model_registry::empty();
+    let drivers = agent_drivers::builtin_drivers(&registry);
+    model_registry::reload(&registry, &pool).await;
+    for driver in &drivers {
+        let cc = driver.id() == &CodingAgent::ClaudeCode.agent_id();
+        let live = if cc {
+            "claude-opus-5-5"
+        } else {
+            "gpt-6.3-astra"
+        };
+        let retired = if cc { "claude-opus-4-1" } else { "gpt-6.1-sol" };
+        let options = driver.model_options();
+        assert!(
+            options.iter().any(|r| r.value == live),
+            "{}: {live}",
+            driver.id()
+        );
+        assert!(!options.iter().any(|r| r.value == retired));
+        assert_eq!(driver.validate_model(Some(live)), Ok(Some(live.into())));
+        assert!(driver.validate_model_id(live).is_ok());
+        assert!(driver.validate_model(Some(retired)).is_err());
+        if cc {
+            assert!(driver.validate_model_id("claude-opus-5-5[1m]").is_ok());
+            assert_eq!(
+                driver.context_window("claude-opus-4-8@default"),
+                Some(1_000_000)
+            );
+        }
+    }
+    {
+        let mut guard = registry.write().unwrap();
+        for id in ["claude-opus-5-5", "gpt-6.3-astra"] {
+            guard.get_mut(id).expect("builtin row").enabled = false;
+        }
+    }
+    for driver in &drivers {
+        let live = if driver.id() == &CodingAgent::ClaudeCode.agent_id() {
+            "claude-opus-5-5"
+        } else {
+            "gpt-6.3-astra"
+        };
+        assert!(
+            driver.model_options().iter().any(|r| r.value == live),
+            "{}: legacy enabled = false must not hide current builtin {live}",
+            driver.id()
+        );
+    }
+    sqlx::query(
+        "UPDATE models SET successor = CASE id \
+           WHEN 'claude-opus-5-5' THEN 'claude-sonnet-5-5' \
+           WHEN 'gpt-6.3-astra' THEN 'gpt-6.2-sol' \
+         END WHERE id IN ('claude-opus-5-5', 'gpt-6.3-astra')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    model_registry::reload(&registry, &pool).await;
+    for driver in drivers {
+        for id in ["claude-opus-5-5", "claude-opus-5-5[1m]", "gpt-6.3-astra"] {
+            assert!(!driver.model_options().iter().any(|r| r.value == id));
+            assert!(
+                driver.validate_model_id(id).is_err(),
+                "{}: {id}",
+                driver.id()
+            );
+        }
+    }
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
 
 #[test]
 fn build_command_raises_cc_byte_idle_deadline_past_the_engine_watchdog() {
@@ -345,6 +423,8 @@ done
             .await
             .unwrap();
     }
+    let model_registry = lucidos_engine::llm::model_registry::empty();
+    let drivers = agent_drivers::builtin_drivers(&model_registry);
     let engine = lucidos_engine_boot::construction::construct_engine(
         workspace.path().to_path_buf(),
         &test_db_url(&db),
@@ -354,7 +434,7 @@ done
             vertex_project_id: String::new(),
             vertex_location: lucidos_engine::llm::vertex_defaults::location_handle(String::new()),
             vertex_token_cache: None,
-            model_registry: Default::default(),
+            model_registry,
             not_served: Default::default(),
             claude_gateway_access: None,
             chatgpt_plan_access: None,
@@ -363,12 +443,7 @@ done
         std::sync::Arc::new(agent_host_wiring::EngineAgentHost),
         Box::new(lucidos_engine::engine::provider_test_support::TestProviders::default()),
         std::sync::Arc::new(LocalAgentBackend),
-        vec![
-            std::sync::Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
-            std::sync::Arc::new(lucidos_agent_codex::CodexDriver::new()),
-            std::sync::Arc::new(lucidos_agent_pi::PiDriver::new()),
-            std::sync::Arc::new(lucidos_agent_copilot::CopilotDriver::new()),
-        ],
+        drivers,
         None,
         None,
     )
@@ -428,4 +503,107 @@ done
     drop(engine);
     pool.close().await;
     teardown_test_db(&db).await;
+}
+
+fn rung_catalog(
+    registry: &lucidos_engine::llm::ModelRegistry,
+) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
+    use lucidos_engine::llm::coding_agent_models::current_builtin;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let chat = {
+        let rows = registry.read().unwrap();
+        let mut pairs = BTreeSet::new();
+        for (id, model) in rows.iter().filter(|(_, row)| current_builtin(row)) {
+            for route in &model.routes {
+                for &effort in
+                    lucidos_engine::llm::supported_efforts(route.provider, &route.wire_id)
+                {
+                    pairs.insert((id.clone(), effort.to_string()));
+                }
+            }
+        }
+        pairs.into_iter().collect()
+    };
+    let mut catalog = BTreeMap::from([("chat".to_string(), chat)]);
+    for driver in agent_drivers::builtin_drivers(registry) {
+        let options = driver.model_options();
+        let rows = registry.read().unwrap();
+        let pairs = options
+            .iter()
+            .filter(|row| rows.get(&row.value).is_some_and(current_builtin))
+            .flat_map(|row| {
+                row.reasoning_efforts
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|effort| (row.value.clone(), effort))
+            })
+            .collect();
+        catalog.insert(driver.id().as_str().replace('-', "_"), pairs);
+    }
+    catalog
+}
+
+#[test]
+#[ignore = "writes the migrated catalogue for the offline rung estimator"]
+fn export_rung_catalog() {
+    let path = std::env::var_os("LUCIDOS_RUNG_CATALOG").expect("set the catalogue output path");
+    let registry = lucidos_engine::llm::model_registry_db::migrated_test_registry();
+    let catalog = serde_json::to_vec(&rung_catalog(&registry)).unwrap();
+    std::fs::write(path, catalog).expect("write the migrated catalogue");
+}
+
+#[test]
+fn all_shipped_surfaces_match_the_migrated_catalog_for_estimated_pairs() {
+    use lucidos_engine::llm::intelligence_rungs::{rung_estimates, LadderSurface};
+    use std::collections::BTreeSet;
+
+    let registry = lucidos_engine::llm::model_registry_db::migrated_test_registry();
+    let catalog = rung_catalog(&registry);
+    let estimates = rung_estimates();
+    let estimated: BTreeSet<_> = estimates
+        .pairs
+        .iter()
+        .map(|p| (p.model.as_str(), p.effort.as_str()))
+        .collect();
+    let surfaces = [
+        LadderSurface::Chat,
+        LadderSurface::from(CodingAgent::ClaudeCode.agent_id()),
+        LadderSurface::from(CodingAgent::Codex.agent_id()),
+        LadderSurface::from(CodingAgent::Pi.agent_id()),
+        LadderSurface::from(CodingAgent::Copilot.agent_id()),
+    ];
+    for surface in surfaces {
+        let name = surface.as_wire();
+        let pairs = surface.shipped_pairs();
+        let expected: BTreeSet<_> = catalog[&name.replace('-', "_")]
+            .iter()
+            .map(|(model, effort)| (model.as_str(), effort.as_str()))
+            .filter(|pair| estimated.contains(pair))
+            .collect();
+        let shipped: BTreeSet<_> = pairs
+            .iter()
+            .map(|p| (p.model.as_str(), p.effort.as_str()))
+            .collect();
+        let extra: Vec<_> = shipped.difference(&expected).collect();
+        let missing: Vec<_> = expected.difference(&shipped).collect();
+        assert!(
+            !expected.is_empty() && missing.is_empty() && extra.is_empty(),
+            "{name}: missing {missing:?}, extra {extra:?}; regenerate rung_estimates.json"
+        );
+        assert_eq!(pairs.len(), shipped.len(), "{name}: duplicate pair");
+        for p in pairs {
+            for d in &p.dominators {
+                assert!(
+                    shipped.contains(&(d.model.as_str(), d.effort.as_str())),
+                    "{name}: {}={} cites missing dominator {}={}",
+                    p.model,
+                    p.effort,
+                    d.model,
+                    d.effort
+                );
+            }
+        }
+    }
 }

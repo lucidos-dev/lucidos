@@ -219,6 +219,17 @@ describe('a running turn with a side question', () => {
     expect(host.querySelector('[data-role="side-questions"]')).not.toBeNull();
   });
 
+  it('still shows the card owned by a hidden keep-alive row', () => {
+    const keepAlive: Exchange = {
+      userEvent: at(6, { type: 'CacheKeepAliveStatusChanged', status: null }).event,
+      userSeq: 6,
+      steps: [],
+    };
+    show(keepAlive, [card('q', 7)]);
+    expect(host.querySelector('.chat-exchange')).toBeNull();
+    expect(host.querySelector('[data-side-question-id="q"]')).not.toBeNull();
+  });
+
   it('still shows the card on a folded turn', () => {
     collapsedExchanges.value = new Set(['t1:1']);
     try {

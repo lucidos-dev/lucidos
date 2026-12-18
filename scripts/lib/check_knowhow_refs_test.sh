@@ -216,8 +216,131 @@ class References(unittest.TestCase):
         self.check('Open **Settings → Missing**.', 1)
         self.check('Settings →\nModels shows the registry.', 0)
         self.check('System Settings → Notifications.', 0)
-        self.check('Open Settings > Models.', 0)
-        self.check('Open Settings > Missing.', 1)
+        self.check('System Settings > Notifications.', 0)
+        for separator in ('>', '->', '›'):
+            self.assertIn('use Settings →', self.check(f'Open Settings {separator} Models.', 1))
+            self.assertIn('use Settings →', self.check(f'Open Settings → Models {separator} Missing.', 1))
+        self.assertIn('use Settings →', self.check('Open Settings > **Models**.', 1))
+        self.assertIn('use Settings →', self.check('Open Settings >\nModels.', 1))
+        self.assertIn('use Settings →', self.check('Open Settings> Models.', 1))
+        self.assertIn('use Settings →', self.check('Open Settings>Models.', 1))
+        self.assertIn('use Settings →', self.check('Open Settings → Models\n> Missing.', 1))
+        self.assertIn('use Settings →', self.check('Open Settings → Providers → OpenAI (direct) > API key.', 1))
+        self.check('Open Settings → Models\n\n> Quote.', 0)
+
+    def test_provider_breadcrumb_resolves_imported_path(self):
+        self.put(self.settings, "import { PROVIDERS_SETTINGS_PATH } from '../../store/modelProviders';\n"
+                 "import { SYSTEM_ONE_PROVIDERS } from '../settings/judgmentBackend';\n"
+                 "const INDEX = [{ label: 'GitHub Copilot', path: PROVIDERS_SETTINGS_PATH }, "
+                 "{ label: 'OpenAI (direct)', path: PROVIDERS_SETTINGS_PATH }, "
+                 "{ label: 'Region', path: `${PROVIDERS_SETTINGS_PATH} → Vertex AI` }, "
+                 "...Object.values(SYSTEM_ONE_PROVIDERS).map((p) => ({ label: p.label, path: PROVIDERS_SETTINGS_PATH }))];")
+        self.put('crates/lucidos-app/src/store/modelProviders.ts',
+                 "export const PROVIDERS_SETTINGS_PATH = 'Settings → Providers';\n")
+        self.put('crates/lucidos-app/src/components/settings/judgmentBackend.ts',
+                 "export const SYSTEM_ONE_PROVIDERS = {\n"
+                 "  typesafe: { id: 'typesafe', label: 'TypeSafe (Jev)' },\n"
+                 "};\n")
+        self.check('Open **Settings → Providers → GitHub Copilot**.', 0)
+        self.check('Open **Settings → Providers → OpenAI (direct)** (Settings → Providers → OpenAI (direct)).', 0)
+        self.check('Open **Settings → Providers → Vertex AI → Region**.', 0)
+        self.check('Open **Settings → Providers → TypeSafe (Jev)**.', 0)
+        self.check('Open **Settings → Providers → Github Copilot**.', 1)
+        self.check('Open **Settings → Providers → OpenAI (wrong)**.', 1)
+        self.check('Open **Settings → Providers → Vertex AI → Wrong**.', 1)
+
+    def test_static_source_settings_paths(self):
+        self.put(self.settings, "const INDEX = [{ label: 'Models', path: 'Settings' }, "
+                 "{ label: 'Appearance & Behavior', path: 'Settings' }, "
+                 "{ label: \"What's New\", path: 'Settings → System' }];")
+        self.put('crates/demo/src/lib.rs',
+                 'fn esc(s: &str) -> String { s.replace(\'"\', "&quot;") }\n'
+                 'const HINT: &str = "Open Settings → ' + '\\' + '\n'
+                 '    Models and pick a row (or open Settings → System → What\'s New).";\n'
+                 'const RAW: &str = r#"[Settings → Models](settings:models)"#;\n'
+                 'fn hint(page: &str) -> String { format!("Settings → {page}") }\n'
+                 'const MAC: &str = "Open System Settings → Notifications.";\n'
+                 '// "Settings → Missing"\n'
+                 '/* "Settings → Missing" */\n')
+        self.put('crates/demo/src/help.tsx',
+                 "const style = 'Open Settings → Models'; // 'Settings → Missing'\n"
+                 'const link = <p>Settings → Appearance &amp; Behavior</p>;\n'
+                 'const styled = <p>Open Settings → <strong class="label">Models</strong>.</p>;\n'
+                 'const nested = <p>Open Settings → <strong title={format({ labels: { name } })}>Models</strong>.</p>;\n'
+                 'const btn = <p>Open Settings → <button>Models</button>.</p>;\n'
+                 'const adjacent = <div><p>Settings → Models</p>\n<p>Choose a model.</p></div>;\n'
+                 "const prose = <p>It's in Settings → System → What's New.</p>;\n"
+                 "const later = <p>Open Settings → System → What's New; it's updated.</p>;\n"
+                 'const dynamic = <p>Open Settings → {page}</p>;\n')
+        self.put('crates/demo/src/escaped.ts', r"const hint = 'Open Settings → System → What\'s New';")
+        self.put('crates/demo/src/help.test.ts', 'const fixture = "Settings → Not a real page";')
+        self.check('# Reference', 0)
+        self.put('crates/demo/src/typo.rs',
+                 'fn esc(s: &str) -> String { s.replace(\'"\', "&quot;") }\n'
+                 'const HINT: &str = "Settings → ' + '\\' + '\n    models";')
+        self.put('crates/demo/src/typo.ts', 'const hint = `Settings → Models → Missing`;')
+        self.put('crates/demo/src/typo.tsx',
+                 'const bad = <p>Open Settings → <strong class="label">Missing</strong>.</p>;\n'
+                 'const mid = <p>Settings → <strong>System</strong> → Backups</p>;\n')
+        output = self.check('# Reference', 1)
+        self.assertIn('crates/demo/src/typo.rs:2: Settings chain does not resolve: Settings → models', output)
+        self.assertIn('crates/demo/src/typo.ts:1: Settings chain does not resolve: Settings → Models → Missing', output)
+        self.assertIn('crates/demo/src/typo.tsx:1: Settings chain does not resolve: Settings → Missing', output)
+        self.assertIn('crates/demo/src/typo.tsx:2: Settings chain does not resolve: Settings → System → Backups', output)
+
+    def git(self, *args):
+        subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                        *args], cwd=self.root, check=True)
+
+    def test_new_source_separator_without_head(self):
+        self.put('crates/demo/src/help.ts', "const hint = 'Settings > Models';\n")
+        self.assertIn('crates/demo/src/help.ts:1: use Settings →', self.check('# Reference', 1))
+
+    def test_new_source_separator_ignores_code_and_third_party_settings(self):
+        self.put('crates/demo/src/lib.rs', 'fn q(s: &str) -> String { s.replace(\'"\', "&quot;") }\n'
+                 'let settings: Option<Settings> = None;\n'
+                 'impl From<&Settings> for Config {}\n'
+                 'const HINT: &str = "See ChatGPT Settings > Usage.";\n')
+        self.put('crates/demo/src/types.ts', 'type Mapping = Map<string, Settings> & Record<string, unknown>;\n')
+        self.put('crates/demo/src/help.tsx',
+                 'type HasSettings<T> = Map<string, Settings> extends T ? true : false;\n'
+                 'const page = <Settings> Choose a row </Settings>;\n')
+        self.check('# Reference', 0)
+        self.put('crates/demo/src/help.ts',
+                 "const hint = 'Open System Settings > Notifications or Settings → Models > Missing.';\n")
+        self.assertIn('crates/demo/src/help.ts:1: use Settings →', self.check('# Reference', 1))
+        self.put('crates/demo/src/help.ts', "const hint = 'Open Settings → Models.';\n")
+        self.put('crates/demo/src/help.tsx', 'const page = <p>Open Settings > **Models**.</p>;\n')
+        self.assertIn('crates/demo/src/help.tsx:1: use Settings →', self.check('# Reference', 1))
+        self.put('crates/demo/src/help.tsx', 'const page = <p>Open Settings &gt; System &gt; Memory.</p>;\n')
+        self.assertIn('crates/demo/src/help.tsx:1: use Settings →', self.check('# Reference', 1))
+        self.put('crates/demo/src/help.tsx', 'const page = <p>Open Settings → Models.</p>;\n')
+        self.put('crates/demo/src/lib.rs', 'const HINT: &str = "Open Settings> Models.";\n')
+        self.assertIn('crates/demo/src/lib.rs:1: use Settings →', self.check('# Reference', 1))
+        self.put('crates/demo/src/lib.rs', 'const HINT: &str = "Open Settings ' + '\\' + '\n    > Models.";\n')
+        self.assertIn('crates/demo/src/lib.rs:1: use Settings →', self.check('# Reference', 1))
+
+    def test_new_source_separator_without_main(self):
+        self.git('branch', '-m', 'feature')
+        self.put('crates/demo/src/help.ts', "const legacy = 'Settings > Models';\n")
+        self.git('commit', '-qm', 'fixture')
+        self.check('# Reference', 0)
+        (self.root / 'crates/demo/src/help.ts').write_text(
+            "const legacy = 'Settings > Models';\nconst added = 'Settings -> Models';\n")
+        self.assertIn('crates/demo/src/help.ts:2: use Settings →', self.check('# Reference', 1))
+
+    def test_new_source_separator_since_merge_base(self):
+        self.put('crates/demo/src/help.ts', "const legacy = 'Settings > Models';\n")
+        self.git('commit', '-qm', 'fixture')
+        self.git('branch', '-M', 'main')
+        self.git('checkout', '-qb', 'feature')
+        self.put('crates/demo/src/help.ts',
+                 "const legacy = 'Settings > Models';\nconst added = 'Settings -> Models';\n")
+        self.git('commit', '-qm', 'new separator')
+        self.git('config', 'diff.mnemonicPrefix', 'true')
+        output = self.check('# Reference', 1)
+        self.assertIn('crates/demo/src/help.ts:2: use Settings →', output)
+        self.assertNotIn('crates/demo/src/help.ts:1:', output)
 
     def test_links(self):
         self.check('[reference](doc-1.md)', 0)

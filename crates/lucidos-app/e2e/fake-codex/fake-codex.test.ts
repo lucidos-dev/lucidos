@@ -91,7 +91,7 @@ test('drift CLI reports success, ignored notices, drift and an unavailable real 
   const real = join(dir, 'codex.mjs');
   const run = () => spawnSync(process.execPath, [checker, '--real', real], {
     encoding: 'utf8',
-    timeout: 5000,
+    timeout: CHECKER_RUN_MS,
   });
   try {
     expect(run()).toMatchObject({ status: 2, stdout: expect.stringMatching(/^UNKNOWN: /) });

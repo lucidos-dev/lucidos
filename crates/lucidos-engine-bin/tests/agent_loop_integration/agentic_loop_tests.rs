@@ -9,6 +9,7 @@ use super::{
 use crate::engine::failure_terminator::ensure_failure_terminator_emitted;
 use crate::llm::{Message, MessageContent};
 use crate::test_support::{message_received, setup_test_db, teardown_test_db};
+use lucidos_engine::tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 async fn anchor_request(
@@ -238,6 +239,7 @@ async fn append_injected_prompts_coalesces_messages_but_emits_each_audit_row() {
         &meta,
         &mut messages,
         prompts,
+        &CancellationToken::new(),
     )
     .await;
     assert!(
@@ -305,6 +307,7 @@ async fn append_injected_prompts_reports_image_bearing_message_for_pinning() {
         &meta,
         &mut messages,
         prompts,
+        &CancellationToken::new(),
     )
     .await;
 
@@ -1140,6 +1143,7 @@ async fn an_empty_image_list_is_neither_image_shaped_nor_pinned() {
         &meta,
         &mut messages,
         prompts,
+        &CancellationToken::new(),
     )
     .await;
 

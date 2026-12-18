@@ -28,17 +28,21 @@ async fn record_pick(
     bus: &EventBus,
     gate: &TurnStartGate,
     thread_id: Uuid,
-    pair: impl std::future::Future<Output = ResolvedModelSelection>,
+    pair: impl std::future::Future<Output = Result<ResolvedModelSelection, String>>,
     picked_model: String,
     actor: Option<MessageOrigin>,
 ) -> Result<ChatSettingsOutcome, Box<dyn std::error::Error + Send + Sync>> {
     let _pick = gate.picks.lock().await;
     let _hold = gate.hold(thread_id).await;
+    let resolved = match pair.await {
+        Ok(resolved) => resolved,
+        Err(reason) => return Ok(ChatSettingsOutcome::OffLadder(reason)),
+    };
     let ResolvedModelSelection {
         model,
         reasoning_effort,
         provider,
-    } = pair.await;
+    } = resolved;
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::ChatSettingsChanged {
@@ -53,6 +57,47 @@ async fn record_pick(
     })
     .await?;
     Ok(ChatSettingsOutcome::Recorded)
+}
+
+fn check_resolved_provider(
+    offer: &crate::runtime::intelligence_ladder::ChatOffer,
+    model: &str,
+    effort: &str,
+    provider: Option<&str>,
+) -> Result<(), String> {
+    use crate::llm::model_registry::{self, ProviderKind, Unconfigured};
+    let chosen = provider
+        .map(|provider| {
+            ProviderKind::from_name(provider)
+                .ok_or_else(|| model_registry::unknown_provider_message(provider))
+        })
+        .transpose()?;
+    let route = model_registry::resolve_route(&offer.routes.registry, model, chosen, |kind| {
+        offer.routes.configured.contains(&kind)
+    })
+    .map_err(|error| match error {
+        Unconfigured::Provider(provider) => format!(
+            "Provider '{}' is not configured for '{model}'.",
+            provider.as_str()
+        ),
+        Unconfigured::NoSupportedRoute => format!("No configured route serves '{model}'."),
+    })?;
+    if offer
+        .unavailable_routes
+        .contains(&(route.provider, model.to_string()))
+    {
+        return Err(format!(
+            "Provider '{}' does not serve '{model}' on this account.",
+            route.provider.as_str()
+        ));
+    }
+    if !crate::llm::reasoning::supported_efforts(route.provider, &route.wire_id).contains(&effort) {
+        return Err(format!(
+            "Provider '{}' does not take {effort} for '{model}'.",
+            route.provider.as_str()
+        ));
+    }
+    Ok(())
 }
 
 async fn live_pair(
@@ -119,13 +164,48 @@ pub(crate) impl crate::engine::LucidosEngine {
         thread_id: Uuid,
         pick: ResolvedModelSelection,
         actor: Option<MessageOrigin>,
+        require_ladder_pick: bool,
     ) -> Result<ChatSettingsOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        use crate::runtime::intelligence_ladder::{self, ChatOffer, IntelligenceRung};
         let picked_model = pick.model.clone().unwrap_or_default();
+        let requested_effort = pick.reasoning_effort.clone();
+        let requested_provider = pick.provider.clone();
+        let resolve = async {
+            let resolved = self.resolve_chat_pair(thread_id, pick).await;
+            if require_ladder_pick {
+                let (Some(model), Some(effort)) = (
+                    resolved.model.as_deref(),
+                    resolved.reasoning_effort.as_deref(),
+                ) else {
+                    return Err("The resolved pick needs both a model and an effort on the Lucidos Agent's ladder.".to_string());
+                };
+                if let Some(requested) = requested_effort
+                    .as_deref()
+                    .filter(|requested| *requested != effort)
+                {
+                    return Err(format!(
+                        "The thread's route for '{model}' does not take {requested}."
+                    ));
+                }
+                if let Some(requested) = requested_provider
+                    .as_deref()
+                    .filter(|requested| resolved.provider.as_deref() != Some(requested))
+                {
+                    return Err(format!("'{model}' has no route on '{requested}'."));
+                }
+                let offer = ChatOffer::load(self.pool(), self.model_routes()).await;
+                check_resolved_provider(&offer, model, effort, resolved.provider.as_deref())?;
+                intelligence_ladder::load_chat_with_offer(self.pool(), &offer, None)
+                    .await
+                    .check_pick(&IntelligenceRung::new(model, effort))?;
+            }
+            Ok(resolved)
+        };
         record_pick(
             &self.event_bus,
             &self.turn_start_gate,
             thread_id,
-            self.resolve_chat_pair(thread_id, pick),
+            resolve,
             picked_model,
             actor,
         )
@@ -250,7 +330,7 @@ pub async fn queued_turns_read_pending_picks_and_keep_explicit_overrides_case(
         for effort in ["high", "medium"] {
             tokio::time::timeout(
                 Duration::from_secs(2),
-                engine.record_chat_settings(thread, pair("mock", effort), None),
+                engine.record_chat_settings(thread, pair("mock", effort), None, false),
             )
             .await
             .expect("a queued turn must release the start gate")

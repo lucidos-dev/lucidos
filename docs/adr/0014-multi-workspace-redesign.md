@@ -105,7 +105,7 @@ contradicting §10). The corrected model:
   restart must return what it took. It reads `<app-data>/.next-boot.json`, which
   that teardown writes and this boot consumes; "Quit and Stop Background Service"
   declares `{"quit": true}` there before it signals, so the one teardown that
-  means stay down records nothing. See `crates/lucidos-gateway/src/next_boot.rs`
+  means stay down records nothing. See `crates/lucidos-gateway-base/src/next_boot.rs`
   and `docs/plans/2026-08-03-a-restart-brings-the-workspaces-back.md`.)*
   *(Updated 2026-08-11: **restore from backup** was missed by that change and
   kept writing `autostart: false`, so a restored workspace ran nothing at login
@@ -413,7 +413,7 @@ failure, leaving the reason visible only in the picker's `last_error`.
    past a cold Docker Desktop start, which five 5s gaps would not have covered.
 
 5. **A boot failure now carries a disposition**, `Retrying` or `Terminal`
-   (`crates/lucidos-gateway/src/boot_failure.rs`). Only `Terminal` short-circuits
+   (`crates/lucidos-gateway-base/src/boot_failure.rs`). Only `Terminal` short-circuits
    `respawn_decision` and renders the no-refresh failure page. A `Retrying`
    failure is rendered as the label of the ordinary auto-refreshing splash,
    carrying the reason and the attempt count, so the wait reads as bounded

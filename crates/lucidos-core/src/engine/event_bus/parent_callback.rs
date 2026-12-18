@@ -1488,7 +1488,7 @@ impl EventBus {
                )",
         )
         .bind(crate::engine::thread_events::ThreadEvent::PARENT_NOTE_EVENT_TYPES)
-        .bind(crate::engine::thread_events::ThreadEvent::SIDE_QUESTION_EVENT_TYPES)
+        .bind(crate::engine::thread_events::ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES)
         .bind(WakeMode::NoWake.as_str())
         .bind(floor)
         .fetch_all(&self.pool)

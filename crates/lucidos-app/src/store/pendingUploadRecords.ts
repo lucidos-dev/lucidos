@@ -22,6 +22,7 @@ export interface PendingUploadRecord extends RestoreSourceOrigin {
   createdAt: number;
   ownerId: string;
   landedHash?: string;
+  transcodedLandedHash?: string;
 }
 
 export interface QueuedUploadSendRecord extends RestoreSourceOrigin {
@@ -34,10 +35,11 @@ export interface QueuedUploadSendRecord extends RestoreSourceOrigin {
 
 export type QueuedUploadSendSnapshot = Pick<QueuedUploadSendRecord, 'localIds' | 'text'>;
 
-type UploadPatch = Partial<Pick<PendingUploadRecord, 'landedHash' | 'ownerId'>>;
+type UploadPatch = Partial<Pick<PendingUploadRecord, 'landedHash' | 'transcodedLandedHash' | 'ownerId'>>;
 
 export interface PendingUploadBackend {
   putUpload(record: PendingUploadRecord): Promise<void>;
+  replaceUpload(record: PendingUploadRecord): Promise<void>;
   patchUpload(localId: string, patch: UploadPatch): Promise<void>;
   deleteUpload(localId: string): Promise<void>;
   listUploadHistory(): Promise<StoredUploadSource[]>;
@@ -63,7 +65,7 @@ function createUnavailableBackend(): PendingUploadBackend {
     throw new Error('this browser has no IndexedDB');
   };
   return {
-    putUpload: fail, patchUpload: fail, deleteUpload: fail, listUploads: fail, listUploadHistory: fail, readUploadBytes: fail,
+    putUpload: fail, replaceUpload: fail, patchUpload: fail, deleteUpload: fail, listUploads: fail, listUploadHistory: fail, readUploadBytes: fail,
     putQueuedUploadSend: fail, deleteQueuedUploadSend: fail, listQueuedUploadSends: fail, listQueuedUploadHistory: fail,
   };
 }
@@ -80,11 +82,17 @@ export interface OwnedRecord {
   threadId: string;
   size: number;
   landedHash?: string;
+  replacementUnstored?: boolean;
 }
 
-const owned = new Map<string, OwnedRecord>();
+interface OwnedEntry extends OwnedRecord {
+  writeToken?: symbol;
+}
+
+const owned = new Map<string, OwnedEntry>();
 const live = new Map<string, PendingUploadRecord>();
 
+export const pendingUploadStorageVersion = signal(0);
 export const sendingImageHashes = signal<readonly string[]>([]);
 const sending = new Map<symbol, readonly string[]>();
 export function retainSendingImageHashes(hashes: readonly string[] = []): () => void {
@@ -137,6 +145,7 @@ export function persistPendingUpload(args: {
   let count = othersUsage.count;
   let bytes = othersUsage.bytes;
   for (const r of owned.values()) {
+    if (r.localId === args.localId) continue;
     count += 1;
     bytes += r.size;
   }
@@ -149,20 +158,76 @@ export function persistPendingUpload(args: {
   return true;
 }
 
+export function replacePendingUpload(args: {
+  localId: string;
+  threadId: string;
+  name: string;
+  mime: string;
+  bytes: ArrayBuffer;
+}): boolean {
+  const size = args.bytes.byteLength;
+  const record: PendingUploadRecord = { ...args, size, createdAt: Date.now(), ownerId: pageOwnerId, sourceGeneration: sourceGeneration() };
+  live.set(args.localId, record);
+  let count = othersUsage.count;
+  let bytes = othersUsage.bytes;
+  for (const r of owned.values()) {
+    if (r.localId === args.localId) continue;
+    count += 1;
+    bytes += r.size;
+  }
+  const previous = owned.get(args.localId);
+  if (count + 1 > PENDING_UPLOAD_MAX_RECORDS || bytes + size > PENDING_UPLOAD_MAX_BYTES) {
+    if (previous) owned.set(args.localId, { ...previous, replacementUnstored: true });
+    warnOnce(PENDING_UPLOAD_OVER_CAP_MESSAGE);
+    return false;
+  }
+  const writeToken = Symbol();
+  owned.set(args.localId, { localId: args.localId, threadId: args.threadId, size, writeToken });
+  writes = writes
+    .then(() => store().replaceUpload(record))
+    .catch((err) => {
+      const current = owned.get(args.localId);
+      if (current?.writeToken === writeToken) {
+        if (previous) {
+          owned.set(args.localId, { ...previous, landedHash: current.landedHash, replacementUnstored: true, writeToken: undefined });
+          pendingUploadStorageVersion.value = pendingUploadStorageVersion.peek() + 1;
+        } else {
+          owned.delete(args.localId);
+        }
+      }
+      warnOnce(pendingUploadStorageFailureMessage(err));
+    });
+  return true;
+}
+
 export function markPendingUploadLanded(localId: string, hash: string): void {
   const inMemory = live.get(localId);
   if (inMemory) live.set(localId, { ...inMemory, landedHash: hash });
   const record = owned.get(localId);
   if (!record) return;
   owned.set(localId, { ...record, landedHash: hash });
-  enqueue(() => store().patchUpload(localId, { landedHash: hash }));
+  enqueue(async () => {
+    const current = owned.get(localId);
+    if (!current) return;
+    const patch: UploadPatch = current.replacementUnstored
+      ? { transcodedLandedHash: hash }
+      : { landedHash: hash };
+    await store().patchUpload(localId, patch);
+  });
 }
 
 export function adoptPendingUploadRecord(record: PendingUploadRecord, retainLanded = false): void {
   const landedHash = retainLanded ? record.landedHash : undefined;
-  live.set(record.localId, { ...record, ownerId: pageOwnerId, landedHash });
+  const transcodedLandedHash = retainLanded ? record.transcodedLandedHash : undefined;
+  live.set(record.localId, { ...record, ownerId: pageOwnerId, landedHash, transcodedLandedHash });
   owned.set(record.localId, { localId: record.localId, threadId: record.threadId, size: record.size, landedHash });
-  enqueue(() => store().patchUpload(record.localId, { ownerId: pageOwnerId, landedHash }));
+  enqueue(() => store().patchUpload(record.localId, { ownerId: pageOwnerId, landedHash, transcodedLandedHash }));
+}
+
+export function releaseStoredPendingUpload(localId: string): void {
+  if (!owned.has(localId)) return;
+  owned.delete(localId);
+  enqueue(() => store().deleteUpload(localId));
 }
 
 export function forgetPendingUploadRecord(localId: string): void {
@@ -172,7 +237,12 @@ export function forgetPendingUploadRecord(localId: string): void {
 }
 
 export function ownedPendingUploadRecords(): OwnedRecord[] {
-  return [...new Map<string, OwnedRecord>([...owned.entries(), ...live.entries()]).values()];
+  const merged = new Map<string, OwnedRecord>(owned);
+  for (const [id, entry] of live) {
+    const stored = merged.get(id);
+    merged.set(id, stored ? { ...entry, replacementUnstored: stored.replacementUnstored } : entry);
+  }
+  return [...merged.values()];
 }
 
 export function notePendingUploadsOwnedElsewhere(records: readonly PendingUploadRecord[]): void {

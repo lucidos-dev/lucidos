@@ -4,16 +4,45 @@ import { clipboardAbilities } from './platform';
 
 const NO_CLIPBOARD = 'No clipboard access on this address.';
 
+function reportManualCopy(): void {
+  showToast(`${NO_CLIPBOARD} Select the text and copy it by hand.`, 'error');
+}
+
 export function clipboardOrReport(): Clipboard | null {
   const clipboard = navigator.clipboard;
   if (clipboard) return clipboard;
-  showToast(`${NO_CLIPBOARD} Select the text and copy it by hand.`, 'error');
+  reportManualCopy();
   return null;
 }
 
+function copyWithSelection(text: string): boolean {
+  if (typeof document.execCommand !== 'function') return false;
+  const previous = document.activeElement;
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.readOnly = true;
+  field.tabIndex = -1;
+  Object.assign(field.style, { position: 'fixed', inset: '0 auto auto 0', opacity: '0' });
+  document.body.append(field);
+  try {
+    field.focus({ preventScroll: true });
+    field.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+  }
+}
+
 export function copyToClipboard(text: string, copied = 'Copied to clipboard'): void {
-  const clipboard = clipboardOrReport();
-  if (!clipboard) return;
+  const clipboard = navigator.clipboard;
+  if (!clipboard?.writeText) {
+    if (copyWithSelection(text)) showToast(copied, 'success');
+    else reportManualCopy();
+    return;
+  }
   clipboard.writeText(text).then(
     () => showToast(copied, 'success'),
     () => showToast('Failed to copy', 'error'),

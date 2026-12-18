@@ -193,23 +193,150 @@ pub async fn emit_continuation_requested_or_log(
     }
 }
 
+#[derive(Debug)]
+pub enum ApplyRequestError {
+    Refused(crate::engine::event_bus::HookRefusal),
+    Persist(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl std::fmt::Display for ApplyRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(refusal) => write!(f, "{refusal}"),
+            Self::Persist(error) => write!(f, "Could not record Apply request: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ApplyRequestError {}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn emit_change_apply_requested(
     bus: &crate::engine::event_bus::EventBus,
     thread_id: uuid::Uuid,
     change_id: uuid::Uuid,
     branch_name: &str,
     repo_root: &str,
+    attempt: u32,
+    commit_sha: Option<&str>,
     actor: Option<MessageOrigin>,
-) -> Result<(), crate::engine::event_bus::HookRefusal> {
+) -> Result<i64, ApplyRequestError> {
+    emit_change_apply_requested_with_batch(
+        bus,
+        thread_id,
+        change_id,
+        branch_name,
+        repo_root,
+        attempt,
+        commit_sha,
+        None,
+        actor,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn emit_change_apply_requested_with_batch(
+    bus: &crate::engine::event_bus::EventBus,
+    thread_id: uuid::Uuid,
+    change_id: uuid::Uuid,
+    branch_name: &str,
+    repo_root: &str,
+    attempt: u32,
+    commit_sha: Option<&str>,
+    batch_id: Option<uuid::Uuid>,
+    actor: Option<MessageOrigin>,
+) -> Result<i64, ApplyRequestError> {
     let event = ThreadEvent::ChangeApplyRequested {
         change_id: change_id.to_string(),
         branch_name: branch_name.into(),
         repo_root: repo_root.into(),
+        attempt,
+        commit_sha: commit_sha.map(str::to_string),
+        snapshot_sha: None,
+        files: None,
+        batch_id,
     };
+    emit_apply_request(bus, thread_id, event, actor).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn emit_change_apply_requested_at(
+    bus: &crate::engine::event_bus::EventBus,
+    thread_id: uuid::Uuid,
+    change_id: uuid::Uuid,
+    branch_name: &str,
+    repo_root: &str,
+    snapshot_sha: &str,
+    files: &[String],
+    actor: Option<MessageOrigin>,
+    built_in_refused: Option<bool>,
+) -> Result<i64, ApplyRequestError> {
+    let event = ThreadEvent::ChangeApplyRequested {
+        change_id: change_id.to_string(),
+        branch_name: branch_name.into(),
+        repo_root: repo_root.into(),
+        attempt: 1,
+        commit_sha: Some(snapshot_sha.to_owned()),
+        snapshot_sha: Some(snapshot_sha.to_owned()),
+        files: Some(files.to_vec()),
+        batch_id: None,
+    };
+    emit_apply_request_with_built_in_refused(bus, thread_id, event, actor, built_in_refused).await
+}
+
+pub async fn emit_apply_request(
+    bus: &crate::engine::event_bus::EventBus,
+    thread_id: uuid::Uuid,
+    event: ThreadEvent,
+    actor: Option<MessageOrigin>,
+) -> Result<i64, ApplyRequestError> {
+    emit_apply_request_with_built_in_refused(bus, thread_id, event, actor, None).await
+}
+
+pub async fn emit_apply_request_with_built_in_refused(
+    bus: &crate::engine::event_bus::EventBus,
+    thread_id: uuid::Uuid,
+    event: ThreadEvent,
+    actor: Option<MessageOrigin>,
+    built_in_refused: Option<bool>,
+) -> Result<i64, ApplyRequestError> {
     let meta = EventMeta::with_actor(actor);
-    let asked = bus.ask_hooks(thread_id, &event, &meta).await?;
-    if let Err(e) = bus.emit_asked(asked, thread_id, event, meta).await {
-        crate::log_legacy!("[Apply] ChangeApplyRequested emit failed: {}", e);
+    let asked = match built_in_refused {
+        Some(refused) => {
+            bus.ask_hooks_with_built_in_refused(thread_id, &event, &meta, refused)
+                .await
+        }
+        None => bus.ask_hooks(thread_id, &event, &meta).await,
     }
-    Ok(())
+    .map_err(ApplyRequestError::Refused)?;
+    let emitted = bus
+        .emit_asked(asked, thread_id, event, meta)
+        .await
+        .map_err(ApplyRequestError::Persist)?;
+    emitted
+        .map(|r| r.seq)
+        .ok_or_else(|| ApplyRequestError::Persist("ChangeApplyRequested was not persisted".into()))
+}
+
+pub async fn emit_change_apply_answered(
+    bus: &crate::engine::event_bus::EventBus,
+    thread_id: uuid::Uuid,
+    change_id: uuid::Uuid,
+    status: crate::engine::thread_events::ApplyAnswerStatus,
+    request_sequence: Option<i64>,
+) {
+    bus.emit_or_log(
+        crate::engine::event_bus::BusEvent::Thread {
+            thread_id,
+            event: ThreadEvent::ChangeApplyAnswered {
+                change_id: change_id.to_string(),
+                status,
+                request_sequence,
+            },
+            meta: EventMeta::NONE,
+        },
+        "[Apply] ChangeApplyAnswered",
+    )
+    .await;
 }

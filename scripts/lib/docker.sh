@@ -7,7 +7,7 @@
 # or word it differently.
 #
 # ── The probe is the exit status of `docker version`, never an error string ──
-# This mirrors `docker_daemon_state` in crates/lucidos-gateway/src/postgres.rs
+# This mirrors `docker_daemon_state` in crates/lucidos-gateway-storage/src/postgres.rs
 # ON PURPOSE: that classifier is what decides whether a workspace's provisioning
 # failure is retried (transient, the daemon is still starting) or latched
 # (terminal, there is no docker CLI at all), and a shell half that classified

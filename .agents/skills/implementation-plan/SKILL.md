@@ -14,7 +14,7 @@ The output is **always a checked-in plan file** at `docs/plans/YYYY-MM-DD-<slug>
 **Manual checkout:** Write the same plan and get explicit user approval before editing. Skip the Lucidos marker and successor commands when there is no Lucidos thread.
 
 **Enforcement (the Planned marker) + human approval.** Lucidos requires a gate-satisfying *Planned marker* on the branch before any source edit and before Apply. Running this skill records a **proposed** marker for you (after committing the plan file, run `lucidos planned mark --plan docs/plans/YYYY-MM-DD-<slug>.md`). A proposed plan awaits the human's approval before edits.
-If `planned mark` reports that approval carried forward, proceed directly to implementation. For a **proposed** marker, ask for approval and put the plan summary on the card (see "Asking for approval").
+If `planned mark` reports that approval carried forward, proceed directly to implementation. For a **proposed** marker, follow "Review before approval", then put the plan summary on the approval card.
 
 Once the user approves, run `lucidos planned approve` to flip the marker to gate-satisfying; only then are source edits and Apply unblocked. If the user requests changes, revise the plan file and re-commit. Then ask again, with a card naming only what changed (the marker stays proposed until approved). For genuinely local fixes that don't warrant a plan, the agent acknowledges instead with `lucidos planned mark --simple "<one-line reason>"` (no approval needed); that path does not use this skill.
 
@@ -108,10 +108,15 @@ records no approval and grants no source edit permission.
    Every load-bearing invariant needs a verification strategy. If verification is not practical in this session, mark it `manual` and explain why. If a load-bearing invariant is unclear, ask the user before editing.
 
 4. **Plan the phases.**
-   Split work into phases that preserve the invariants as early as possible. Name the files or modules likely to change, but avoid speculative implementation detail. For each phase, list which invariants it touches and what check will cover it.
+   Split work into phases that preserve the invariants as early as possible.
+   Name the files or modules likely to change. For each phase, list its touched
+   invariants and checks. Use the phase execution guidance below to group the
+   phases and choose their rungs.
 
 5. **Carry the plan through implementation.**
-   Before starting each major phase, re-read the invariant checklist. When changing topology, routing, storage, security, migrations, public APIs, or process behavior, explicitly keep the touched invariants in view. If a new invariant emerges, update the plan and mark the revised version before continuing. Ask for approval if the new marker is proposed. After each phase commit that another phase follows, run the phase checkpoint (§ Handoff checkpoints).
+   Before starting each major phase, re-read the invariant checklist. When changing topology, routing, storage, security, migrations, public APIs, or process behavior, explicitly keep the touched invariants in view. If a new invariant emerges, update the plan and mark the revised version before continuing. Ask for approval if the new marker is proposed. Follow the phase checkpoint below at each serial commit or wave integration.
+
+   A change that adds, removes or reorders a user step is a journey change, even in the backend. Update the User Journey and re-mark the plan the same way.
 
 6. **Hand off to verification and hardening.**
    Final verification must map back to the invariants. `/harden` is a backstop that checks the planning rule was followed; it is not where invariants should first appear.
@@ -120,20 +125,21 @@ records no approval and grants no source edit permission.
 
 Write the plan to `docs/plans/YYYY-MM-DD-<slug>.md` using today's date and a short kebab-case slug. Commit it with `docs(plans): <summary>`. In a Lucidos thread, run `lucidos planned mark --plan <path>`.
 If the prose or em-dash gate refuses the mark, fix the reported lines, commit the plan and mark it again before asking for approval.
-When approval carries forward, start implementation. When the marker is proposed, put the plan summary on the approval card and wait for approval.
+When approval carries forward, start implementation. When the marker is proposed, review the candidate first, then ask for approval.
 
 ### Asking for approval
 
 **In Lucidos, ask through the session's question tool, never in prose.** Use `AskUserQuestion` on Claude Code, the Lucidos MCP `ask_user_question` on Codex, or Pi's `ask_user_question` extension tool. The tool parks the thread and renders the options as buttons. For a manual checkout, ask through the host's interactive prompt or in prose if it has no question tool.
 
-Run the plan-approval checkpoint below first. It is Lucidos's copy of the default plan flow (`system-knowhow/coding-agent-flows/implementation-plan`), and `./scripts/check-default-flows.sh` keeps the two identical. Lucidos records an approval with `lucidos planned approve`.
+Follow the review step and then the plan-approval checkpoint below.
+`./scripts/check-default-flows.sh` keeps the default flow and this copy identical.
+Lucidos records an approval with `lucidos planned approve`.
 
-**This repository's plan-approval backend policy:** For straightforward
-implementation with settled decisions, consider Pi with Gemini 4 Neon and Codex,
-regardless of the current backend. Choose sufficient intelligence for the
-remaining work first. Then recommend the backend whose cheapest sufficient rung
-costs least, by the ladder's estimates. Prefer Pi on a tie, or when the two
-ladders' multiples do not compare.
+**This repository's backend policy:** For straightforward implementation with
+settled decisions, consider the live Pi and Codex ladders regardless of the
+current backend. Choose sufficient intelligence for the work first. Then choose
+the cheapest sufficient rung by the ladder estimates. Prefer Pi on a tie, or
+when the two ladders' multiples do not compare.
 
 For work needing more design judgement, keep the current backend unless the user
 requests comparison or another backend. This preference chooses the
@@ -141,7 +147,163 @@ recommendation; every readable backend remains available at plan approval.
 Users configure this policy in these flow instructions, not in a new CLI flag or
 settings layer.
 
+**This repository's plan review policy:** Check for `--cycle` and `--reviewers`
+before computing a budget. If either is missing, name the reason and skip review.
+
+Run `./scripts/review-budget.sh plan "$plan"` for the first candidate and save
+the JSON in the run directory. Use `.panel` for the first panel and one
+reviewer for every delta. Keep `.cap` as `--max-rounds` for every spawn.
+If the budget cannot be read, name the reason and use one reviewer with the
+engine's default cap.
+
+Start `"$run/prompt.md"` from the repository copy of the plan review prompt:
+`system-knowhow/coding-agent-flows/implementation-plan/review-prompt.md`.
+Append the context from the shared step below. Use this block in place of
+its spawn command:
+
+```bash
+(
+  set -e
+  set --
+  if [ -s "$run/first-report.json" ]; then
+    set -- --round-one-report "$run/first-report.json"
+  fi
+  ./scripts/review-roster.sh --cycle plan --scope "$scope" --panel "$panel" "$@" \
+    > "$run/roster.args"
+  set --
+  if [ -n "${cap:-}" ]; then set -- --max-rounds "$cap"; fi
+  while IFS= read -r arg; do set -- "$@" "$arg"; done < "$run/roster.args"
+  lucidos review spawn --base "$base" --head "$head" --scope "$scope" \
+    --cycle plan --prompt-file "$run/prompt.md" "$@" > "$run/spawn.json"
+)
+```
+
+The helper probes `lucidos review capabilities` for model-family slots.
+Only an absent subcommand or HTTP 404/405 selects the legacy `--reviewers`.
+Record any other error as incomplete review on the card. Do not retry it as
+legacy review.
+
+Save the committed plan path, initial base, current head and UTC start time
+under a run directory in `.lucidos/plan-review/`. Save spawn replies unchanged
+as `"$run/spawns/<round>.json"` if they match the cycle and frozen range and
+contain reviewers. Use the returned round number. Keep empty replies and
+refusals outside `spawns/` for the card. On wake, resume the saved run.
+
+Use the saved `.cap` after each completed panel:
+
+```bash
+./scripts/review-rounds.sh decide --spawns "$run/spawns" --cap "$cap" \
+  --since "$(cat "$run/since")" --report "$run/report-$round.json"
+```
+
+Read `unresolved`, `nonblocking`, `downgraded`, `missing` and `verdicts`.
+Copy the first panel's matched report to `"$run/first-report.json"` for delta
+selection. Keep `spawns/resolutions.json` keyed by finding ID. Record `status`
+(`fixed`, `rejected` or `edge`), the evidence `round` and a non-empty `reason`.
+Use `rejected` for false positives and `edge` for real findings below the
+prompt's blocking bar. Include each `downgraded` reason on the approval card.
+
+Rerun `decide` on the unchanged head after rejections or downgrades, even if
+they are the only changes or the initial decision was `escalate`. Follow the
+updated decision. Record `fixed` only after committing the revision. Never
+rerun `decide` on the pre-fix verdict to certify a fix.
+
+- `done`: Continue to approval if the candidate still matches the reviewed head.
+- `continue`: Fix real blockers and review the delta with one reviewer.
+- `rework <region>`: Rewrite the region as a unit and commit it. Use the
+  command below to record the triggering round in `spawns/reworks.json`.
+  Review the delta from the reviewed head to the rewrite with one reviewer.
+  Append the region as prompt context, not a file filter. Do not ask mid-round.
+- `escalate`: Put remaining blockers on the approval card. Do not open a
+  separate escalation card or call the review clean.
+- Decision error or no valid verdict: Proceed to approval and name the gap.
+  Retain findings from earlier rounds and include any unresolved blockers.
+
+```bash
+./scripts/review-rounds.sh record-rework --spawns "$run/spawns" --round "$round"
+```
+
+When a budget is unavailable, validate matching verdicts directly and follow
+the shared stop rule. Keep the existing unattended lane unchanged.
+
 <!-- default-flow: implementation-plan -->
+#### Plan phase execution
+
+Use `### Phases` to group the work into serial steps and parallel waves.
+Name the disjoint files or crates each phase owns in a wave. Wave phases
+must not share changes to `Cargo.toml`, `Cargo.lock`, migrations or generated
+contract files. Keep dependent work and tiny phases serial on the parent.
+
+Give each phase a fit label and a concrete rung (backend, model and effort
+when supported). Use these labels:
+
+- `high-judgement`: Work with difficult trade-offs or a high cost of error.
+- `settled`: Implementation from settled decisions that still needs judgement.
+- `mechanical`: Routine edits or checks with explicit instructions.
+
+Resolve the rungs from the live `lucidos successor offer` ladders under the
+repository's backend policy. Use the plan-approval command below before
+committing the candidate for review. If only one rung is servable, use it for
+every phase. That does not block approval or prevent parallel work.
+
+If no ladder is readable, keep the fit labels and name the gap on the card.
+Plan to run serially without a rung switch rather than guessing a model.
+
+#### Review before approval
+
+Run plan review after committing the candidate and recording it for approval.
+Review the candidate before the first approval card. Do the same for a user
+revision before approval, with fresh review state. Do not review re-plans
+during implementation here. An unattended run keeps its existing no-ask path.
+
+Use this step in a Lucidos repository thread. In an app coding-agent thread or
+manual checkout, skip it and state why. Skip it if the installed CLI lacks
+`--cycle`, or if you cannot load the prompt. Continue to approval in every case.
+
+Freeze `head` at the candidate commit. Pick `base` before the candidate's
+changes, so the range includes the plan. Use `scope=full` initially. Load the
+shared prompt and append the plan path, review scope and phase checks.
+In these commands, `run` is an ignored directory unique to this
+proposal and `plan` is the repository-relative plan path:
+
+```bash
+lucidos knowhow read system-knowhow/coding-agent-flows/implementation-plan/review-prompt \
+  > "$run/prompt.md"
+printf '\nPlan: `%s`. Scope: `%s`.\n' "$plan" "$scope" >> "$run/prompt.md"
+printf '%s\n' \
+  'Check that wave phases have disjoint boundaries and at most three concurrent integrated sub-threads.' \
+  'Check that each phase names a rung suited to its fit, unless no ladder is readable.' >> "$run/prompt.md"
+lucidos review spawn --base "$base" --head "$head" --scope "$scope" \
+  --cycle plan --prompt-file "$run/prompt.md" > "$run/spawn.json"
+```
+
+Proceed past each command only on success. Use the repository's panel and cap
+if it defines them. Otherwise omit `--reviewers` and `--max-rounds`.
+Save the UTC time before the first spawn and each raw response under its round.
+If reviewers spawn, end the turn without opening the approval card or arming
+another wait. The engine wakes the parent once the panel settles.
+
+On wake, read `ReviewVerdictRecorded` events since the saved time. Match parent,
+review thread, cycle, round, family and frozen range to the saved response.
+Do not filter the system event by `--thread-id`. Do not infer a verdict from a
+reviewer's prose or from a completed thread. Keep verdicts and dispositions
+across wakes. Do not use an older verdict to certify a newer candidate.
+
+Validate findings against the repository. Record why each finding was fixed,
+rejected or left open. Fix real blockers without changing a settled user
+choice; put any choice that needs reopening on the card. Commit and record the
+revised candidate for approval again. Review the delta from the last reviewed
+head to the new candidate.
+
+Repeat while findings lead to fixes, without asking between rounds. Follow the
+repository's stop rule if it has one.
+
+A refusal, an empty panel, missing verdicts or a round cap cannot prevent the
+approval card. Name the cause and any open blockers there. Give one line per
+reviewer with the family, outcome and findings with their dispositions. Name
+unavailable families and reasons. Report incomplete review as incomplete,
+never as clean. Continue to the approval checkpoint below.
+
 #### Handoff checkpoints
 
 **Plan approval.** Before you ask for approval, run
@@ -150,7 +312,15 @@ settings layer.
 relevant choices from the shape it prints. Follow-up questions may choose the
 backend and then the rung.
 
+Put a compact execution summary on the card alongside the plan summary and
+user journey. Show the waves, which phases use integrated sub-threads and each
+phase's rung. Implementation approval authorizes these rungs for integrated
+spawns and serial phase handoffs. For an opening serial step, show which rung
+each approval option starts on.
+
 Always include the option to approve here and `Commit plan for later`.
+If the repository supplies an option-bound approval recipe, follow it for
+this card. Keep the same choices and handoff checkpoints.
 
 Read the whole checkpoint output; never cut it with `head` or `tail`.
 With a readable, handoff-capable reading, always offer R, a fresh session.
@@ -176,17 +346,51 @@ quotes the phase checkpoint below.
 **Commit plan for later.** Record plan-only approval as this repository does
 (`lucidos planned approve --plan-only` in Lucidos), commit only the plan, and
 end the turn. Never edit source or begin implementation. A later implementer
-proposes the applied plan and asks for implementation approval anew.
+proposes the applied plan and asks for implementation approval anew. If a rung
+has retired, use the phase's fit label to resolve it from the current ladder.
 
 **Approve here.** It approves building in this session. Record the approval as
-this repository does, then start the first phase in the same turn. An earlier
+this repository does, then start the first step in the same turn. An earlier
 instruction to stop for approval is now met.
 
-**Phase commit.** After you commit a phase that another phase follows, run
-`lucidos successor offer --at phase-commit --progress <done>/<phases>`, where
-`<done>` counts the phases committed. Follow what it prints. Skip it after the
-last phase. Other-backend automatic rungs are taken only when the user, plan
-or approval pick named that backend; otherwise follow the own-backend verdict.
+**Phase commit.** After each serial phase commit, or after integrating a
+wave, run `lucidos successor offer --at phase-commit --progress <done>/<phases>`.
+Count only phases whose commits are on the parent branch. Skip the checkpoint
+after the last phase.
+
+If the next serial phase has a meaningfully different approved rung, hand off
+even with a small context. Use `lucidos successor start` with that rung and the
+checkpoint flags. Skip the switch for a tiny tail phase that is quicker to
+finish here. In other cases, follow the checkpoint verdict. Take an automatic
+other-backend rung only when the user, plan or approval pick named that backend.
+
+#### Run parallel waves
+
+Default to integrated sub-threads for waves with two or more substantial,
+genuinely disjoint phases. Run at most three integrated sub-threads per wave.
+This applies only to Lucidos-source coding-agent threads (ADR 0465).
+External-repo plans stay serial with rung handoffs at `phase-commit`.
+
+Before spawning, commit any prior phase and the approved plan on the parent.
+Keep parent HEAD fixed during fan-out so every sub-thread forks the same base.
+Use this command shape once for each phase, with its approved rung:
+
+```bash
+lucidos spawn-thread --to "$LUCIDOS_WORKSPACE" --message "$phase_prompt" \
+  --relation child --integrated --wake-mode wake-when-all-done \
+  --coding-agent "$backend" --coding-agent-model "$model" --reasoning-effort "$effort"
+```
+
+Omit `--reasoning-effort` when the rung does not support it. Tell each sub-thread
+its scope, checks and where to find the approved plan. Each sub-thread runs
+fast-tier `/harden` over `fork_sha..HEAD` and hands its branch up.
+End the parent turn after spawning the wave.
+
+When the batch settles, merge the hardened branches in phase order. Resolve
+unexpected overlap and run a quick compile or typecheck before the next step.
+A failure can wake the parent before the batch settles. Fix, re-spawn or run
+the failed phase serially. Do not advance until all phases in the wave are
+integrated. The parent still runs its full `/harden` over the combined work.
 <!-- /default-flow: implementation-plan -->
 
 Use normal user questions with at most four options each. Offer relevant
@@ -233,7 +437,57 @@ Otherwise, ask for approval of the revised plan.
 
 **The card carries the plan.** A message that also calls a tool never reaches the user, so the summary goes on the card. Write the card's question as a short markdown summary of the plan: what changes, the phases, the invariants that matter. Put the ask on its last line, such as "Approve the plan?". When the second option is a fork, name that trade-off in a few words.
 
-**A re-ask carries what changed.** The user has already read the plan, so the card says what moved and why, in a sentence or two. The committed file holds the rest.
+#### Option-bound approval in the Lucidos repository
+
+Keep `lucidos planned mark` and `lucidos planned approve` in use. When approval
+carries forward, skip the card and do not emit a new proposal.
+
+1. Build the usual card with the choices from the checkpoint. Add `approval`
+   to each approving option in the input to `factory_evidence.py plan-card`.
+   Use `{"scope":"implement"}` for approval here or any fresh session. Use
+   `{"scope":"plan-only"}` for `Commit plan for later` or design approval.
+2. For a tappable fork, prepare its exact plan text before asking. Commit it at
+   the same path on an auxiliary git commit; do not change the active plan.
+   Set `revision` to that commit's full SHA on the fork's `approval` object.
+   If the option wins, restore those exact bytes into the active plan and
+   commit before `lucidos planned approve`. Do not re-mark a tapped fork.
+3. Prepare the card just before asking. The shell call prints one id and returns.
+
+   ```bash
+   set -o pipefail
+   python3 scripts/lib/factory_evidence.py plan-card docs/plans/example.md <<'JSON' | lucidos prepare-question
+   {"question":"<plan summary and approval question>","options":[
+     {"label":"Approve here","approval":{"scope":"implement"}},
+     {"label":"Commit plan for later","approval":{"scope":"plan-only"}},
+     {"label":"Implement in a fresh session","approval":{"scope":"implement"}}
+   ]}
+   JSON
+   ```
+
+4. Call your native question tool with only the printed `qcard-…` id as the question text.
+   On Claude Code, call `AskUserQuestion` with this shape:
+
+   ```json
+   {"questions":[{"question":"qcard-<printed uuid>","header":"Plan","multiSelect":false,
+     "options":[{"label":"First","description":"Placeholder"},
+                {"label":"Second","description":"Placeholder"}]}]}
+   ```
+
+   On other backends, pass the same text in their question field, with placeholder options if required.
+   Lucidos swaps in the stored card, including its option events. The native tool waits for the pick.
+   Do not attach `emits` to the native call. Use the prepared card once.
+
+If the CLI or option schema is unavailable, use the ordinary question tool
+and legacy marker flow. Check support before preparing the proposal, and
+never ask twice if the first card appeared. A plain typed approval can still
+pass the legacy gate but yields no device evidence. Never emit a replacement
+approval for a typed answer, an inherited marker, or an agent decision.
+
+For a simple change or bounded security fix, mark the legacy lane as usual.
+Phase 5 of `/harden` reports that acknowledgment at the final commit, not at
+the pre-edit commit. The acknowledgment is agent evidence, not user approval.
+
+**A re-ask carries what changed.** The user has already read the plan, so the card says what moved and why, in a sentence or two. The committed file holds the rest. Include the review outcome for the revised candidate.
 
 Fill the Reachable Population section using the [population check](../../rules/build-for-users.md).
 
@@ -260,11 +514,15 @@ Fill the Reachable Population section using the [population check](../../rules/b
 ### Visual Decisions
 <one item per drawn choice with its artifacts/ picture or preview link, or None: <reason>>
 
+### Layer Placement
+<each part named as an engine primitive or a repository flow, with why, or None: <reason>>
+
 ### Implementation Invariants
 <checklist using the invariant/source/verification/failure-signal shape>
 
 ### Phases
-<ordered implementation phases; include touched invariants per phase>
+<ordered serial steps and parallel waves; name disjoint boundaries per wave>
+<per phase: touched invariants, checks, intelligence fit and live rung>
 
 ### Verification
 <tests, smoke checks, inspections, or manual checks mapped to invariants and journey steps>
@@ -286,17 +544,44 @@ plan without both sections.
   Cover desktop and phone when both reach the surface. Read each step as the
   user: a step that makes them hunt, type a command or guess is a design bug.
   Fix it in the plan or ask about it.
+- **Trace every path to done, and join them.** A fallback or second path
+  continues to done, and a step where two paths meet gets its own entry. Each
+  step names what the user just did, what the screen says happened, and what
+  comes next.
+- **A surface with several entries lists each entry's copy.** Copy that
+  continues a success never reuses failure or fallback copy.
 - **Visual Decisions** lists every choice about what is drawn. Each item names
   the picked option and links its picture or live preview under `artifacts/`.
   Get those picks with the [visual-options](../visual-options/SKILL.md) skill
   before you write the plan.
 - **`None: <reason>`** fits either section only when the change draws nothing
   and changes no step the user takes. A wrong `None` is a review finding at
-  `/harden`.
+  `/harden`. Reusing an existing surface is not `None`: name the reused
+  component and the copy each new entry shows.
 - **Verification** names the check for each journey step: a browser e2e step
-  where one is practical, otherwise a screenshot check marked `manual`.
+  where one is practical, otherwise a screenshot check marked `manual`. A
+  harness shortcut that skips a user step verifies nothing about that step.
 - **The approval card shows the journey.** List its steps and embed the picked
   pictures, so the user approves the experience, not only the mechanism.
+
+### Layer Placement
+
+Lucidos owns primitives, and repositories own flows (ADR 0505, ADR 0746).
+Build Lucidos's own process the way another repository's factory would: with
+events and its own scripts. The same plan gate refuses a plan without this
+section.
+
+- **Engine primitive:** a capability or fact every install and repository
+  needs, such as an event, a CLI flag or a generic API field. It names no
+  Lucidos process step.
+- **Repository flow:** how this repository plans, reviews, hardens or
+  releases. Policy, thresholds, stop rules and prompts live in `scripts/`,
+  skills and flow text. Each decision is posted as a domain event with
+  `lucidos events emit`.
+- **The test:** would another repository's flow want this exact behaviour, or
+  only the means to build its own? Only the means belongs in the engine.
+- **`None: <reason>`** fits a plan that changes no engine and no flow, such as
+  a frontend-only fix.
 
 ### Implement in a fresh session
 

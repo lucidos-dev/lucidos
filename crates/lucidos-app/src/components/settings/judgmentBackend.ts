@@ -28,6 +28,12 @@ import {
   PREF_JUDGMENT_COMMAND_GUARD,
   PREF_JUDGMENT_QUERY_CLASSIFICATION,
   PREF_JUDGMENT_READ_DECISION,
+  PREF_JUDGMENT_PROSE_HANDOFF,
+  PREF_MODEL_PROSE_HANDOFF,
+  PREF_REASONING_PROSE_HANDOFF,
+  PREF_JUDGMENT_VOICE_ANSWER_CHECK,
+  PREF_MODEL_VOICE_ANSWER_CHECK,
+  PREF_REASONING_VOICE_ANSWER_CHECK,
   PREF_JUDGMENT_WAKE_DECISION,
   PREF_JUDGMENT_EXPECTED_WAKE_DECISION,
   PREF_MODEL_EXPECTED_WAKE_DECISION,
@@ -150,6 +156,8 @@ export type JudgmentSite =
   | 'command-guard'
   | 'query-classification'
   | 'read-decision'
+  | 'prose-handoff'
+  | 'voice-answer-check'
   | 'wake-decision'
   | 'expected-wake-decision'
   | 'permission-answer';
@@ -158,6 +166,8 @@ export const JUDGMENT_SITES: readonly JudgmentSite[] = [
   'command-guard',
   'query-classification',
   'read-decision',
+  'prose-handoff',
+  'voice-answer-check',
   'wake-decision',
   'expected-wake-decision',
   'permission-answer',
@@ -167,6 +177,8 @@ export const JUDGMENT_PREFERENCE_KEY: Record<JudgmentSite, string> = {
   'command-guard': PREF_JUDGMENT_COMMAND_GUARD.key,
   'query-classification': PREF_JUDGMENT_QUERY_CLASSIFICATION.key,
   'read-decision': PREF_JUDGMENT_READ_DECISION.key,
+  'prose-handoff': PREF_JUDGMENT_PROSE_HANDOFF.key,
+  'voice-answer-check': PREF_JUDGMENT_VOICE_ANSWER_CHECK.key,
   'wake-decision': PREF_JUDGMENT_WAKE_DECISION.key,
   'expected-wake-decision': PREF_JUDGMENT_EXPECTED_WAKE_DECISION.key,
   'permission-answer': PREF_JUDGMENT_PERMISSION_ANSWER.key,
@@ -176,6 +188,8 @@ export const JUDGMENT_MODEL_KEY: Record<JudgmentSite, BackgroundModelKey> = {
   'command-guard': 'model_command_judge',
   'query-classification': 'model_query_classification',
   'read-decision': 'model_read_decision',
+  'prose-handoff': PREF_MODEL_PROSE_HANDOFF.key,
+  'voice-answer-check': PREF_MODEL_VOICE_ANSWER_CHECK.key,
   'wake-decision': PREF_MODEL_WAKE_DECISION.key,
   'expected-wake-decision': PREF_MODEL_EXPECTED_WAKE_DECISION.key,
   'permission-answer': PREF_MODEL_PERMISSION_ANSWER.key,
@@ -185,6 +199,8 @@ export const JUDGMENT_REASONING_KEY: Record<JudgmentSite, BackgroundReasoningKey
   'command-guard': 'reasoning_command_judge',
   'query-classification': 'reasoning_query_classification',
   'read-decision': 'reasoning_read_decision',
+  'prose-handoff': PREF_REASONING_PROSE_HANDOFF.key,
+  'voice-answer-check': PREF_REASONING_VOICE_ANSWER_CHECK.key,
   'wake-decision': PREF_REASONING_WAKE_DECISION.key,
   'expected-wake-decision': PREF_REASONING_EXPECTED_WAKE_DECISION.key,
   'permission-answer': PREF_REASONING_PERMISSION_ANSWER.key,
@@ -194,6 +210,8 @@ export const JUDGMENT_SITE_LABEL: Record<JudgmentSite, string> = {
   'command-guard': 'Command guard',
   'query-classification': 'Query classification',
   'read-decision': 'Read decision',
+  'prose-handoff': 'Prose handoff',
+  'voice-answer-check': 'Voice answer check',
   'wake-decision': 'Wake decision',
   'expected-wake-decision': 'Expected wake',
   'permission-answer': 'Permission answer',
@@ -203,6 +221,8 @@ export const JUDGMENT_SITE_LOCATION: Record<JudgmentSite, string> = {
   'command-guard': 'Permissions → Command safety',
   'query-classification': 'Models → Background tasks',
   'read-decision': 'Models → Background tasks',
+  'prose-handoff': 'Models → Background tasks',
+  'voice-answer-check': 'Models → Background tasks',
   'wake-decision': 'Models → Background tasks',
   'expected-wake-decision': 'Models → Background tasks',
   'permission-answer': 'Models → Background tasks',

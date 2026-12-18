@@ -1,4 +1,6 @@
-use lucidos_engine::engine::{frontend_preview::reap_orphaned_preview, BuildWatchTracker};
+use crate::engine::engine_version::EngineVersionExt;
+use crate::engine::frontend_preview::{reap_orphaned_preview, FrontendPreviewExt};
+use crate::engine::frontend_refresh::{BuildWatchTracker, FrontendRefreshExt};
 use lucidos_engine::{runtime, LucidosEngine};
 use std::sync::Arc;
 use std::time::Duration;

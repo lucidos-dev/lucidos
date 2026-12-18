@@ -50,6 +50,7 @@ fn test_spawn_args_with_event<'a>(
         agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
         read_only_review: false,
+        approved_billing_provider: None,
     }
 }
 
@@ -85,6 +86,7 @@ fn test_spawn_args_with_repo<'a>(
         agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
         read_only_review: false,
+        approved_billing_provider: None,
     }
 }
 
@@ -122,6 +124,7 @@ fn build_command_injects_user_env_vars_and_engine_wins() {
         agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
         read_only_review: false,
+        approved_billing_provider: None,
     };
     let cmd = session_command(&args, None);
     let env = collect_envs(&cmd);
@@ -889,8 +892,8 @@ fn build_command_carries_the_agent_compile_env() {
     }
 }
 
-#[test]
-fn format_user_input_text_only() {
+#[tokio::test]
+async fn format_user_input_text_only() {
     let uuid = uuid::Uuid::new_v4();
     let input = AgentInput {
         defer_on_steer_failure: false,
@@ -898,7 +901,7 @@ fn format_user_input_text_only() {
         images: vec![],
         uuid,
     };
-    let line = format_user_input(&input, Some("sess-1"));
+    let line = format_user_input(&input, Some("sess-1")).await;
     let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(parsed["type"], "user");
     assert_eq!(parsed["message"]["role"], "user");
@@ -907,26 +910,66 @@ fn format_user_input_text_only() {
     assert_eq!(parsed["uuid"], uuid.to_string());
 }
 
-#[test]
-fn format_user_input_with_images_uses_blocks() {
+#[tokio::test]
+async fn format_user_input_with_images_uses_blocks() {
     let input = AgentInput {
         defer_on_steer_failure: false,
         text: "describe".into(),
         images: vec![crate::engine::types::ChatImage {
-            base64: "deadbeef".into(),
-            mime_type: "image/png".into(),
+            base64:
+                "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA/wAAAA=="
+                    .into(),
+            mime_type: "image/bmp".into(),
         }],
         uuid: uuid::Uuid::new_v4(),
     };
-    let line = format_user_input(&input, None);
+    let line = format_user_input(&input, None).await;
     let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
     let content = parsed["message"]["content"].as_array().unwrap();
     assert_eq!(content.len(), 2);
     assert_eq!(content[0]["type"], "text");
     assert_eq!(content[0]["text"], "describe");
     assert_eq!(content[1]["type"], "image");
-    assert_eq!(content[1]["source"]["data"], "deadbeef");
+    assert_eq!(content[1]["source"]["media_type"], "image/jpeg");
     assert_eq!(parsed["session_id"], "default");
+}
+
+#[tokio::test]
+async fn an_image_only_input_with_no_readable_attachments_becomes_text() {
+    let input = AgentInput {
+        defer_on_steer_failure: false,
+        text: String::new(),
+        images: vec![crate::engine::types::ChatImage {
+            base64: "AAAA".into(),
+            mime_type: "image/heic".into(),
+        }],
+        uuid: uuid::Uuid::new_v4(),
+    };
+    let line = format_user_input(&input, None).await;
+    let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert!(parsed["message"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("omitted"));
+}
+
+#[tokio::test]
+async fn verbatim_slash_command_is_not_mutated_by_unreadable_image_omission() {
+    let input = AgentInput {
+        defer_on_steer_failure: false,
+        text: "/compact focus on the migration".into(),
+        images: vec![crate::engine::types::ChatImage {
+            base64: "AAAA".into(),
+            mime_type: "image/heic".into(),
+        }],
+        uuid: uuid::Uuid::new_v4(),
+    };
+    let line = format_user_input(&input, None).await;
+    let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(
+        parsed["message"]["content"],
+        "/compact focus on the migration"
+    );
 }
 
 #[test]

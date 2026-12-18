@@ -752,6 +752,8 @@ struct QueryHardenedResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<&'static str>,
     expected_tier: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fork_sha: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1125,11 +1127,17 @@ pub(super) async fn query_hardened(
         HardenMarker::Recorded { head_sha, .. } => Some(head_sha),
         HardenMarker::Missing => None,
     };
+    let fork_sha = if expected == crate::engine::git_ops::HardenTier::Fast {
+        crate::engine::integrated::branch_fork_sha(state.engine.pool(), &q.branch_name).await
+    } else {
+        None
+    };
     Json(QueryHardenedResponse {
         state: label,
         head_sha,
         tier,
         expected_tier: expected.as_str(),
+        fork_sha,
     })
     .into_response()
 }
@@ -1142,7 +1150,7 @@ pub(super) async fn query_reviewed_heads(
     State(state): State<AppState>,
     Query(q): Query<QueryHardenedQuery>,
 ) -> impl IntoResponse {
-    match crate::engine::reviewed_heads::reviewed_heads(state.engine.pool(), &q.branch_name).await {
+    match state.engine.reviewed_heads(&q.branch_name).await {
         Ok(heads) => Json(ReviewedHeadsResponse { heads }).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1279,6 +1287,64 @@ fn reject_unsafe_relative(path: &str) -> Option<&'static str> {
 }
 
 #[derive(Deserialize)]
+struct PrepareQuestionCard {
+    questions: serde_json::Value,
+}
+
+async fn prepare_question_card(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<PrepareQuestionCard>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::engine::event_bus::validate_question_option_events;
+    use crate::engine::question_parsing::parse_ask_user_question_inputs;
+
+    let caller = super::permission_requests::attested_agent_thread(
+        &headers,
+        "Run `lucidos prepare-question` from inside the agent thread that will ask the question.",
+    )?;
+    let questions = body.questions;
+    let parsed = parse_ask_user_question_inputs(&serde_json::json!({ "questions": questions }))
+        .map_err(ApiError::bad_request)?;
+    let [question] = parsed.as_slice() else {
+        return Err(ApiError::bad_request(
+            "Prepare one question card at a time.",
+        ));
+    };
+    if question.question.is_empty() {
+        return Err(ApiError::bad_request(
+            "Give the prepared card nonblank question text.",
+        ));
+    }
+    if !(2..=4).contains(&question.options.len())
+        || questions[0]["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|o| {
+                o["label"]
+                    .as_str()
+                    .is_none_or(|label| label.trim().is_empty())
+            })
+        || question.options.iter().any(|o| o.label.trim().is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "A prepared card needs two to four nonblank option labels.",
+        ));
+    }
+    validate_question_option_events(&question.options)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let card_id = crate::engine::permission::prepare::prepare_question_card(
+        &state.engine.event_bus,
+        caller,
+        questions,
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("Could not prepare the question card: {e}")))?;
+    Ok(Json(serde_json::json!({ "card_id": card_id })))
+}
+
+#[derive(Deserialize)]
 pub(super) struct AskUserQuestionRequest {
     pub thread_id: String,
     pub tool_use_id: String,
@@ -1294,6 +1360,8 @@ struct AskUserQuestionResponse {
     refusal: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     quiet: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quiet_note: Option<&'static str>,
 }
 
 pub(in crate::api) fn asks_for_another_thread(
@@ -1330,6 +1398,7 @@ pub(super) async fn ask_user_question(
                     .to_string(),
             ),
             quiet: false,
+            quiet_note: None,
         })
         .into_response();
     }
@@ -1338,46 +1407,39 @@ pub(super) async fn ask_user_question(
     let flushes = state.engine.question_flushes(thread_id).await;
     let ask = flushes.as_ref().map(|f| f.ask(&body.tool_use_id));
 
-    let asked = body.questions.clone();
     let refuse = |questions, refusal| {
         Json(AskUserQuestionResponse {
             questions,
             answers: serde_json::Value::Object(serde_json::Map::new()),
             refusal: Some(refusal),
             quiet: false,
+            quiet_note: None,
         })
         .into_response()
     };
-    use crate::engine::permission::prepare::{prepared_ask, PreparedAsk};
-    let (questions, permission_request) = match prepared_ask(
-        &state.pool,
-        thread_id,
-        &body.questions,
-    )
-    .await
-    {
-        Ok(PreparedAsk::Ordinary) => {
-            use crate::engine::integrated::read_thread_is_integrated;
-            let refusal = match read_thread_is_integrated(&state.pool, thread_id).await {
-                    Ok(false) => None,
-                    Ok(true) => Some(
-                        "An integrated sub-thread reports decisions to its parent. Run \
-                         `lucidos wake-parent yes`, then end your turn with the decision and options \
-                         in your report. Your parent can answer by messaging this thread.",
-                    ),
-                    Err(e) => {
-                        crate::log_legacy!("[AskUserQuestion] integration lookup for {thread_id}: {e}");
-                        Some("Could not check whether this thread is integrated. Retry the question tool.")
-                    }
-                };
-            if let Some(reason) = refusal {
-                return refuse(body.questions, reason.to_string());
-            }
-            (body.questions, None)
-        }
-        Ok(PreparedAsk::Request { request, questions }) => (questions, Some(request)),
+    use crate::engine::permission::prepare::{prepared_ask, PreparedAsk, QUIET_ANSWER_NOTE};
+    let prepared = match prepared_ask(&state.pool, thread_id, &body.questions).await {
+        Ok(prepared) => prepared,
         Err(refusal) => return refuse(body.questions, refusal),
     };
+    if !matches!(prepared, PreparedAsk::Request { .. }) {
+        use crate::engine::integrated::read_thread_is_integrated;
+        let refusal = match read_thread_is_integrated(&state.pool, thread_id).await {
+            Ok(false) => None,
+            Ok(true) => Some(
+                "An integrated sub-thread reports decisions to its parent. Run \
+                 `lucidos wake-parent yes`, then end your turn with the decision and options \
+                 in your report. Your parent can answer by messaging this thread.",
+            ),
+            Err(e) => {
+                crate::log_legacy!("[AskUserQuestion] integration lookup for {thread_id}: {e}");
+                Some("Could not check whether this thread is integrated. Retry the question tool.")
+            }
+        };
+        if let Some(reason) = refusal {
+            return refuse(body.questions, reason.to_string());
+        }
+    }
 
     if let (Some(flushes), Some(ask)) = (flushes, ask) {
         flushes.wait_for(ask).await;
@@ -1390,7 +1452,7 @@ pub(super) async fn ask_user_question(
             &state.pool,
             thread_id,
             &body.tool_use_id,
-            &asked,
+            prepared.resolved(&body.questions),
             None,
             None,
         )
@@ -1400,15 +1462,11 @@ pub(super) async fn ask_user_question(
             "[AskUserQuestion] refused {thread_id}/{}: {refusal:?}",
             body.tool_use_id
         );
-        return Json(AskUserQuestionResponse {
-            questions,
-            answers: serde_json::Value::Object(serde_json::Map::new()),
-            refusal: Some(refusal.text()),
-            quiet: false,
-        })
-        .into_response();
+        return refuse(prepared.questions(&body.questions).clone(), refusal.text());
     }
 
+    let questions = prepared.questions(&body.questions).clone();
+    let (permission_request, prepared_card) = prepared.into_binding();
     let outcome = state
         .engine
         .walk_question_batch(
@@ -1420,6 +1478,7 @@ pub(super) async fn ask_user_question(
                 cc_session_id: body.session_id.clone(),
                 channel: EventChannel::CODING_AGENT,
                 permission_request,
+                prepared_card,
             },
         )
         .await;
@@ -1448,6 +1507,7 @@ pub(super) async fn ask_user_question(
             answers: serde_json::Value::Object(serde_json::Map::new()),
             refusal: None,
             quiet: false,
+            quiet_note: None,
         })
         .into_response();
     }
@@ -1462,6 +1522,7 @@ pub(super) async fn ask_user_question(
         answers,
         refusal: None,
         quiet,
+        quiet_note: quiet.then_some(QUIET_ANSWER_NOTE),
     })
     .into_response()
 }
@@ -1516,6 +1577,7 @@ pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/internal/permission-prompt", post(permission_prompt))
         .route("/internal/ask-user-question", post(ask_user_question))
+        .route("/question-cards", post(prepare_question_card))
         .route("/internal/restart-intent", post(restart_intent))
         .route(
             lucidos_gateway_constants::OAUTH_DELIVERY_ROUTE,
@@ -2042,5 +2104,126 @@ mod tests {
             validate_client_entry(&entry("perf", "m", big)),
             Err("data too large")
         );
+    }
+
+    #[tokio::test]
+    async fn hardened_state_returns_fork_sha_only_for_fast_tier_parent_forked_branches() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        if !crate::test_support::in_engine_child(
+            "api::internal::tests::hardened_state_returns_fork_sha_only_for_fast_tier_parent_forked_branches",
+        )
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let state = crate::api::permission_requests::tests::permission_test_state(
+            engine,
+            workspace.path().to_path_buf(),
+        )
+        .await;
+        let (_tmp, repo) = repo_on_main().await;
+        let repo_str = urlencoding::encode(&repo.to_string_lossy()).into_owned();
+
+        let (parent, forked, main_based) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        crate::test_support::start_cc_session(
+            &state.engine.event_bus,
+            parent,
+            "claude-code/api-parent",
+            None,
+        )
+        .await;
+        for (thread_id, branch, fork_sha) in [
+            (forked, "claude-code/api-forked", Some("fork111")),
+            (main_based, "claude-code/api-main-based", None),
+        ] {
+            state
+                .engine
+                .event_bus
+                .emit(crate::engine::event_bus::BusEvent::Thread {
+                    thread_id,
+                    event: crate::engine::thread_events::ThreadEvent::SessionStarted {
+                        sandbox: None,
+                        session_id: String::new(),
+                        branch: branch.to_string(),
+                        repo_id: None,
+                        coding_agent_kind: Default::default(),
+                        coding_agent_folder: String::new(),
+                        app_id: None,
+                        coding_agent: crate::runtime::CodingAgent::ClaudeCode,
+                        integrated: true,
+                        fork_sha: fork_sha.map(str::to_string),
+                        review: None,
+                        auto_compact_window: None,
+                        auto_compact_arm: None,
+                        continuity: None,
+                    },
+                    meta: crate::engine::thread_events::EventMeta {
+                        channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
+                        ..crate::engine::thread_events::EventMeta::NONE
+                    },
+                })
+                .await
+                .expect("seed child session");
+            sqlx::query("UPDATE thread_summaries SET parent_thread_id = $2 WHERE thread_id = $1")
+                .bind(thread_id)
+                .bind(parent)
+                .execute(&state.pool)
+                .await
+                .expect("link child to parent");
+        }
+
+        let get_json = |uri: String| {
+            let state = state.clone();
+            async move {
+                let req = Request::builder()
+                    .method("GET")
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = router().with_state(state).oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        let forked_body = get_json(format!(
+            "/internal/hardened-state?repo_root={repo_str}&branch_name=claude-code/api-forked"
+        ))
+        .await;
+        assert_eq!(forked_body["expected_tier"], "fast");
+        assert_eq!(forked_body["fork_sha"], "fork111");
+
+        let main_based_body = get_json(format!(
+            "/internal/hardened-state?repo_root={repo_str}&branch_name=claude-code/api-main-based"
+        ))
+        .await;
+        assert_eq!(main_based_body["expected_tier"], "fast");
+        assert!(main_based_body.get("fork_sha").is_none());
+
+        // Once promoted to a direct pending change, the branch needs full-tier
+        // hardening against main and must not expose fork_sha.
+        crate::test_support::seed_pending_change(
+            &state.engine.event_bus,
+            forked,
+            "claude-code/api-forked",
+        )
+        .await;
+        let promoted_body = get_json(format!(
+            "/internal/hardened-state?repo_root={repo_str}&branch_name=claude-code/api-forked"
+        ))
+        .await;
+        assert_eq!(promoted_body["expected_tier"], "full");
+        assert!(promoted_body.get("fork_sha").is_none());
+
+        state.pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
     }
 }

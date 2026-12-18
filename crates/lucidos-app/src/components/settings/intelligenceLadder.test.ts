@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { IntelligenceLadder, ServedIntelligenceRung } from '../../api/types';
 import {
-  draggedRung, KEEP_PRICES_CURRENT_CRON, KEEP_PRICES_CURRENT_SLUG, keepPricesCurrentTrigger, ladderOverride, movedRung,
-  percent, starredLadder, toggledRung,
+  draggedRung, KEEP_PRICES_CURRENT_CRON, KEEP_PRICES_CURRENT_SLUG, keepPricesCurrentTrigger,
+  ladderEffortFilterOptions, ladderOverride, movedRung, percent, starredLadder, toggledRung,
 } from './intelligenceLadder';
 
 const rung = (model: string, effort: string, on = true): ServedIntelligenceRung => ({
@@ -22,6 +22,12 @@ const shippedPairs = [
   { model: 'a', effort: 'low' },
   { model: 'c', effort: 'high' },
 ];
+
+it('shows the off Persistent rung in the effort filter after Max', () => {
+  const rungs = [rung('astra', 'persistent', false), rung('astra', 'max'), rung('astra', 'high')];
+  expect(ladderEffortFilterOptions(rungs).map(({ value }) => value))
+    .toEqual(['', 'high', 'max', 'persistent']);
+});
 
 describe('ladderOverride', () => {
   it('stays unset while the rungs that are on match the shipped ladder', () => {

@@ -50,6 +50,7 @@ async fn boot_agent_session_engine(db: &str) -> (Arc<LucidosEngine>, tempfile::T
     let (engine, workspace) =
         boot_mock_engine_with_host(db, Arc::new(agent_host_wiring::EngineAgentHost)).await;
     let _event_wait = EventWaitServiceImpl::register(&engine).await;
+    lucidos_engine_boot::register(&engine);
     guard_wiring::register(&engine);
     tools_wiring::register(&engine);
     chat_wiring::register(&engine);

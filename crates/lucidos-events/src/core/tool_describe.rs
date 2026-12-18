@@ -1003,10 +1003,10 @@ fn strip_diff_path_prefix<'a>(candidate: &'a str, prefix: &str) -> Option<&'a st
 
 fn patch_file_changes(args: &serde_json::Value) -> Vec<(&'static str, &str)> {
     let mut changes = Vec::new();
-    for key in ["patch", "input", "diff", "content"] {
-        let Some(body) = args.get(key).and_then(|v| v.as_str()) else {
-            continue;
-        };
+    let fields = ["patch", "input", "diff", "content"]
+        .into_iter()
+        .filter_map(|key| args.get(key).and_then(serde_json::Value::as_str));
+    for body in args.as_str().into_iter().chain(fields) {
         let mut pending_old: Option<&str> = None;
         for raw_line in body.lines() {
             let line = raw_line.trim_end_matches('\r');

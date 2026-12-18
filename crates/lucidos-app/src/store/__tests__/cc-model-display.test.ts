@@ -359,6 +359,7 @@ describe('displayReasoningEffort', () => {
     expect(displayReasoningEffort('medium')).toBe('Med');
     expect(displayReasoningEffort('high')).toBe('High');
     expect(displayReasoningEffort('max')).toBe('Max');
+    expect(displayReasoningEffort('persistent')).toBe('Persistent');
   });
 
   it('passes through unknown effort values unchanged', () => {

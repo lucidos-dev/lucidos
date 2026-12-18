@@ -47,7 +47,6 @@ mod handshake;
 mod hardened;
 mod http;
 mod knowhow;
-mod main_check;
 mod mcp_permission_server;
 mod merge_driver;
 mod model_prices;
@@ -56,6 +55,7 @@ mod pair;
 mod permission_request;
 mod pi_gate;
 mod planned;
+mod prepare_question;
 mod proxy;
 mod ps;
 mod request_read;
@@ -201,8 +201,9 @@ enum Command {
     /// discard, set-aside, bring-back, revert, control, ask-side-question,
     /// dismiss-side-question, submit-draft. A card never asks to answer
     /// another card.
-    /// edit-intelligence-ladder takes no target: it covers the `lucidos
-    /// intelligence-ladder` edit verbs.
+    /// edit-intelligence-ladder covers the `lucidos intelligence-ladder` edit
+    /// verbs. With no target it pays for this workspace's ladders. With
+    /// --workspace <slug> it pays only for edits routed there with --to.
     /// Creating a top-thread, moving your own child to top level and handing
     /// off need no permission.
     ///
@@ -517,6 +518,16 @@ enum Command {
         #[command(subcommand)]
         action: FrontendPreviewCmd,
     },
+    /// Record a question card from JSON on stdin and print its id. Ask with
+    /// that id in the native question tool; this command does not wait.
+    PrepareQuestion,
+    // INVARIANT: Refuse every use of the retired spelling, even --help.
+    // Remove at the sunset in docs/temporary-measures.md.
+    #[command(name = "ask-user-question", hide = true, disable_help_flag = true)]
+    RetiredAskUserQuestion {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// MCP stdio server invoked by Claude Code as `--permission-prompt-tool`,
     /// and by Codex as its `ask_user_question` provider. Forwards each request
     /// to the parent engine and blocks on the user's decision. Hidden from
@@ -675,10 +686,9 @@ enum Command {
     /// code to enter on GitHub.
     #[command(name = "github-copilot")]
     GitHubCopilot(GitHubCopilotCliArgs),
-    /// Send a push notification via the parent workspace. Persists to the
-    /// inbox AND pushes to subscribed devices, identical to the
-    /// `send_notification` LLM tool. Use from scripts that need to nudge the
-    /// user without going through an LLM thread.
+    /// Send a notification via the parent workspace. It appears in the
+    /// Notifications panel and can push to subscribed devices, just like
+    /// `send_notification`. Use it to notify the user from a script.
     Notify(NotifyArgs),
     /// Query thread summaries on the parent workspace, and message your own
     /// child threads. `list` / `count` return the same shape as
@@ -719,13 +729,6 @@ enum Command {
         #[command(subcommand)]
         action: LandingCmd,
     },
-    /// Where the *main check* stands (ADR 0464): idle, running, passing, red
-    /// or unavailable. For a red one, `status` names what failed, the range
-    /// it covered, the run and the fix thread that owns it.
-    MainCheck {
-        #[command(subcommand)]
-        action: MainCheckCmd,
-    },
     /// Read the engine-shipped system-knowhow corpus (and any user knowhow):
     /// `list` the catalog, `read <id>` one doc's full content. The authoritative
     /// guides for building Lucidos apps (`system-knowhow/building-an-app`,
@@ -737,8 +740,9 @@ enum Command {
         #[command(subcommand)]
         action: KnowhowCmd,
     },
-    /// Read and clear the notification inbox (`list` / `read --id <uuid>` /
-    /// `read-all`). Generated from the capability parity manifest and routed
+    /// List and mark entries in the Notifications panel as read.
+    /// Use `list`, `read --id <uuid>`, or `read-all`.
+    /// Generated from the capability parity manifest and routed
     /// through the gateway-safe HTTP client — use this instead of hand-rolled
     /// `curl` (which has to reverse-engineer the engine port + gateway prefix).
     /// Mirrors the chat agent's grouped `notifications` tool.
@@ -1082,20 +1086,6 @@ enum LandingCmd {
 }
 
 #[derive(Subcommand)]
-enum MainCheckCmd {
-    /// Print the main check's state, one fact per line. Wraps
-    /// `GET /api/v1/main-check`. Exit non-zero on transport / HTTP error.
-    Status {
-        /// Print the engine's snapshot as JSON instead.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print the main-check setting: `here`, `another-host` or `off`.
-    /// Prints nothing before the engine restored the check.
-    Setting,
-}
-
-#[derive(Subcommand)]
 enum ChangesCmd {
     /// List pending + applied changes as JSON (the `GET /api/v1/changes`
     /// payload verbatim: `{ pending, applied, total_pending, … }`). The
@@ -1127,6 +1117,8 @@ enum ChangesCmd {
         /// `changes` table.
         change_id: String,
     },
+    /// Arm Standing Apply for this workspace's thread using normal Apply authority.
+    ArmStandingApply { thread_id: uuid::Uuid },
     /// Discard a pending change: its work is thrown away.
     Discard { change_id: String },
     /// Set a pending change aside, out of the pending list, keeping its work.
@@ -1151,7 +1143,7 @@ impl ChangesCmd {
                 sub_threads_of: None,
                 my_sub_threads: false,
             } => Act::ChangeList,
-            Self::List { .. } => return None,
+            Self::List { .. } | Self::ArmStandingApply { .. } => return None,
             Self::Apply { change_id } => Act::ChangeApply {
                 change_id: change_id.clone(),
             },
@@ -1570,45 +1562,66 @@ enum ConfinementTestsCmd {
     },
 }
 
+#[derive(Args)]
+struct ReviewSpawnArgs {
+    /// Base git ref or commit SHA for the review diff (`<base>...<head>`).
+    #[arg(long)]
+    base: String,
+    /// Head git ref or commit SHA for the review diff (default: `HEAD`).
+    #[arg(long, default_value = "HEAD")]
+    head: String,
+    /// Optional registered repository id or name. Defaults to the parent
+    /// thread's repository.
+    #[arg(long)]
+    repo: Option<String>,
+    /// Custom review prompt text. Conflicts with `--prompt-file`.
+    #[arg(long, conflicts_with = "prompt_file")]
+    prompt: Option<String>,
+    /// Path to a file containing the custom review prompt.
+    #[arg(long = "prompt-file", conflicts_with = "prompt")]
+    prompt_file: Option<std::path::PathBuf>,
+    /// Optional subset of coding-agent families (`claude-code`, `pi`, `copilot`).
+    /// Codex reviews are disabled (ADR 0858); use an OpenAI model with Pi instead.
+    #[arg(long, conflicts_with = "slots")]
+    families: Vec<String>,
+    /// Explicit review slot (`<agent>:<model>:<effort>`), repeatable.
+    /// Conflicts with `--families` and `--reviewers`.
+    #[arg(long = "slot", conflicts_with_all = ["families", "reviewers"])]
+    slots: Vec<String>,
+    /// Review scope: `full` (Round 1 tiered review) or `delta` (Round 2+
+    /// reassessment pass over a fix delta).
+    #[arg(long, default_value = "full")]
+    scope: String,
+    /// Optional upward-only review tier override (`light`, `standard`, `deep`).
+    /// The engine computes a deterministic diff floor and only escalates upward.
+    #[arg(long)]
+    tier: Option<String>,
+    /// Explicit review round ceiling for the cycle (default: 6).
+    #[arg(long)]
+    max_rounds: Option<u32>,
+    /// An independent review cycle label, used for round numbers and titles.
+    #[arg(long)]
+    cycle: Option<String>,
+    /// Exact panel size, up to the number of servable families.
+    #[arg(long, conflicts_with = "slots")]
+    reviewers: Option<std::num::NonZeroUsize>,
+}
+
 #[derive(Subcommand)]
 enum ReviewCmd {
+    /// Print installed review harnesses, runnable models, efforts, provider
+    /// routes, and calling-thread author identity as JSON.
+    Capabilities {
+        /// Optional author thread UUID. Defaults to `$LUCIDOS_THREAD_ID` when
+        /// set.
+        #[arg(long = "thread-id")]
+        thread_id: Option<String>,
+    },
     /// Fan out parallel read-only review sub-threads across installed and
     /// servable coding-agent families (`claude-code`, `pi`, `copilot`) with
     /// `wake-when-all-done`. Codex reviews are disabled (ADR 0858); use an
     /// OpenAI model with Pi instead.
-    Spawn {
-        /// Base git ref or commit SHA for the review diff (`<base>...<head>`).
-        #[arg(long)]
-        base: String,
-        /// Head git ref or commit SHA for the review diff (default: `HEAD`).
-        #[arg(long, default_value = "HEAD")]
-        head: String,
-        /// Optional registered repository id or name. Defaults to the parent
-        /// thread's repository.
-        #[arg(long)]
-        repo: Option<String>,
-        /// Custom review prompt text. Conflicts with `--prompt-file`.
-        #[arg(long, conflicts_with = "prompt_file")]
-        prompt: Option<String>,
-        /// Path to a file containing the custom review prompt.
-        #[arg(long = "prompt-file", conflicts_with = "prompt")]
-        prompt_file: Option<std::path::PathBuf>,
-        /// Optional subset of coding-agent families (`claude-code`, `pi`, `copilot`).
-        /// Codex reviews are disabled (ADR 0858); use an OpenAI model with Pi instead.
-        #[arg(long)]
-        families: Vec<String>,
-        /// Review scope: `full` (Round 1 tiered review) or `delta` (Round 2+
-        /// reassessment pass over a fix delta).
-        #[arg(long, default_value = "full")]
-        scope: String,
-        /// Optional upward-only review tier override (`light`, `standard`, `deep`).
-        /// The engine computes a deterministic diff floor and only escalates upward.
-        #[arg(long)]
-        tier: Option<String>,
-        /// Explicit review round ceiling for this hardening cycle (default: 6).
-        #[arg(long = "max-rounds")]
-        max_rounds: Option<u32>,
-    },
+    Spawn(Box<ReviewSpawnArgs>),
 }
 
 #[derive(Subcommand)]
@@ -1782,19 +1795,15 @@ pub(crate) struct NotifyArgs {
     /// should open that app to act on it — same rule the LLM tool follows.
     #[arg(long = "app-id")]
     pub(crate) app_id: Option<String>,
-    /// Where a tap should land. `modal` (default) opens the inbox detail —
-    /// use it for info-only notifications too, every notification is openable;
-    /// `navigate` deep-links via the same router `navigate_ui` uses — the CLI
-    /// infers the target from the other flags (presence of `--thread-id` →
-    /// navigate-to-thread carrying `--event-id` if set; otherwise presence
-    /// of `--app-id` → navigate-to-app). Scripts needing fuller control over
-    /// the navigate target should POST `/api/v1/notifications` directly with
-    /// a structured `tap` body. (The passive `none` kind was retired.)
+    /// Where a tap lands. `modal` opens the notification detail.
+    /// `navigate` opens `--thread-id` (with `--event-id` if set) or falls back to `--app-id`.
+    /// If omitted, a tap opens the source event when both `--thread-id` and `--event-id` are set.
+    /// Otherwise it opens the notification detail.
+    /// For more control, POST a structured `tap` body to `/api/v1/notifications`.
     #[arg(long, value_enum)]
     pub(crate) tap: Option<notify::CliTap>,
-    /// Thread the notification originated from. With `--tap navigate` and no
-    /// `--app-id`, drives a thread deep-link. Also drives the inbox modal's
-    /// "Open thread" button regardless of tap.
+    /// Source thread for the notification. Also sets the target of "Open thread"
+    /// in the notification detail, regardless of tap.
     #[arg(long = "thread-id")]
     pub(crate) thread_id: Option<String>,
     /// Specific event id inside `--thread-id` to scroll to and briefly pulse
@@ -2167,6 +2176,9 @@ pub(crate) struct SpawnThreadArgs {
     /// `~/workspaces`. An absolute path skips both lookups and pairings.
     #[arg(long)]
     pub(crate) to: String,
+    /// Use a caller-chosen UUID for the new thread.
+    #[arg(long)]
+    pub(crate) thread_id: Option<uuid::Uuid>,
     /// Task prompt for the new thread. Must be self-contained.
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) message: String,
@@ -2292,10 +2304,15 @@ enum HardenedCmd {
     /// integrated sub-thread, `full` for every other branch.
     #[command(name = "expected-tier")]
     ExpectedTier,
+    /// Print the commit ref `/harden` diffs against on the current branch:
+    /// the recorded `fork_sha` when branched from a parent branch, or `main`
+    /// otherwise.
+    Base,
     /// Print the heads other `/harden` runs certified for the current branch,
-    /// one per line: its integrated children's, and on a lane branch each
-    /// member's full marker at the snapshot the lane merged. `/harden` Phase
-    /// 0.4 passes them to `harden-scope.sh` as already reviewed.
+    /// one per line: `<fork_sha>..<head_sha>` for parent-forked integrated
+    /// children, bare `<head_sha>` for `main`-based children and lane members.
+    /// `/harden` Phase 0.4 passes them to `harden-scope.sh` as already
+    /// reviewed.
     #[command(name = "reviewed-heads")]
     ReviewedHeads,
 }
@@ -2553,6 +2570,8 @@ enum DiagnosticLogCmd {
 
 #[derive(Subcommand)]
 enum EventsCmd {
+    /// Seal or open a local trigger's disposable projection. Read JSON from stdin.
+    ProjectionCheckpoint,
     /// POST a domain event to the parent workspace's event store.
     ///
     /// The payload must include a `summary` string field, or `--summary` must
@@ -2590,6 +2609,15 @@ enum EventsCmd {
         /// Mutually exclusive with --before-event-id.
         #[arg(long, value_name = "UUID")]
         after_event_id: Option<String>,
+        /// Return events in ascending sequence order, strictly after this sequence.
+        #[arg(long, requires = "after_restore", conflicts_with_all = ["before_event_id", "after_event_id"])]
+        after_sequence: Option<i64>,
+        /// Reuse the committed upper bound returned by the first sequence page.
+        #[arg(long, requires = "after_sequence")]
+        through_sequence: Option<i64>,
+        /// Restrict the query to a single event ID.
+        #[arg(long)]
+        event_id: Option<String>,
         /// Restrict to one thread. This is how you read a past conversation:
         /// pair it with `--type MessageReceived`, or the query returns that
         /// thread's entire transcript including every streamed token.
@@ -2598,6 +2626,9 @@ enum EventsCmd {
         /// Restrict to up to 100 comma-separated thread UUIDs.
         #[arg(long, conflicts_with = "thread_id")]
         thread_ids: Option<String>,
+        /// Return only post-restore events in an envelope with the restore boundary sequence.
+        #[arg(long)]
+        after_restore: bool,
         /// Max events to return (server clamps to 1..=1000).
         #[arg(long)]
         limit: Option<u32>,
@@ -2750,6 +2781,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                 return Ok(0);
             }
             match action {
+                EventsCmd::ProjectionCheckpoint => events::cmd_projection_checkpoint(&ws)?,
                 EventsCmd::Emit {
                     event_type,
                     payload,
@@ -2763,7 +2795,11 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                     until,
                     before_event_id,
                     after_event_id,
+                    after_sequence,
+                    through_sequence,
+                    event_id,
                     thread_id,
+                    after_restore,
                     limit,
                 } => events::cmd_query(
                     &ws,
@@ -2775,7 +2811,11 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                         until: until.as_deref(),
                         before_event_id: before_event_id.as_deref(),
                         after_event_id: after_event_id.as_deref(),
+                        after_sequence,
+                        through_sequence,
+                        event_id: event_id.as_deref(),
                         thread_id: thread_id.as_deref(),
+                        after_restore,
                         limit,
                     },
                 )?,
@@ -2804,6 +2844,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                 HardenedCmd::Sha => hardened::cmd_sha(&ws)?,
                 HardenedCmd::Tier => hardened::cmd_tier(&ws)?,
                 HardenedCmd::ExpectedTier => hardened::cmd_expected_tier(&ws)?,
+                HardenedCmd::Base => hardened::cmd_base(&ws)?,
                 HardenedCmd::ReviewedHeads => hardened::cmd_reviewed_heads(&ws)?,
             }
             Ok(0)
@@ -2853,7 +2894,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
         } => {
             let ws = resolve_from_env()?;
             if let Some(edit) = edit {
-                return intelligence_ladder::cmd_edit(&ws, &edit);
+                return intelligence_ladder::cmd_edit(&ws, &routing, &edit);
             }
             if routing.active() || thread.is_some() {
                 routing::ladder(&ws, &routing, surface, thread, json)?;
@@ -2902,6 +2943,14 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             }
             Ok(0)
         }
+        Command::PrepareQuestion => {
+            prepare_question::run()?;
+            Ok(0)
+        }
+        Command::RetiredAskUserQuestion { .. } => Err(
+            "Run `lucidos prepare-question` with the card JSON on stdin, then ask with the printed id in your native question tool."
+                .into(),
+        ),
         Command::McpPermissionServer { permission_only } => {
             mcp_permission_server::run(if permission_only {
                 mcp_permission_server::ToolSet::PermissionOnly
@@ -3192,30 +3241,42 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
         Command::Review { action } => {
             let ws = resolve_from_env()?;
             match action {
-                ReviewCmd::Spawn {
-                    base,
-                    head,
-                    repo,
-                    prompt,
-                    prompt_file,
-                    families,
-                    scope,
-                    tier,
-                    max_rounds,
-                } => review::cmd_spawn(
-                    &ws,
-                    review::SpawnOptions {
-                        base: &base,
-                        head: &head,
-                        repo: repo.as_deref(),
-                        prompt: prompt.as_deref(),
-                        prompt_file: prompt_file.as_deref(),
-                        families: &families,
-                        scope: &scope,
-                        tier: tier.as_deref(),
+                ReviewCmd::Capabilities { thread_id } => {
+                    review::cmd_capabilities(&ws, thread_id.as_deref())?;
+                }
+                ReviewCmd::Spawn(args) => {
+                    let ReviewSpawnArgs {
+                        base,
+                        head,
+                        repo,
+                        prompt,
+                        prompt_file,
+                        families,
+                        slots,
+                        scope,
+                        tier,
                         max_rounds,
-                    },
-                )?,
+                        cycle,
+                        reviewers,
+                    } = *args;
+                    review::cmd_spawn(
+                        &ws,
+                        review::SpawnOptions {
+                            base: &base,
+                            head: &head,
+                            repo: repo.as_deref(),
+                            prompt: prompt.as_deref(),
+                            prompt_file: prompt_file.as_deref(),
+                            families: &families,
+                            slots: &slots,
+                            scope: &scope,
+                            tier: tier.as_deref(),
+                            max_rounds,
+                            cycle: cycle.as_deref(),
+                            reviewers,
+                        },
+                    )?
+                }
             }
             Ok(0)
         }
@@ -3455,6 +3516,9 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
         Command::Changes { routing, action } => {
             let ws = resolve_from_env()?;
             if routing.active() {
+                if matches!(action, ChangesCmd::ArmStandingApply { .. }) {
+                    return Err("Arm Standing Apply from the thread's own workspace.".into());
+                }
                 let request = action.act().ok_or(
                     "A routed `changes list` takes no sub-thread filter: it lists every change.",
                 )?;
@@ -3475,6 +3539,9 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                     .as_deref(),
                 )?,
                 ChangesCmd::Apply { change_id } => changes::cmd_apply(&ws, &change_id)?,
+                ChangesCmd::ArmStandingApply { thread_id } => {
+                    changes::cmd_arm_standing_apply(&ws, thread_id)?
+                }
                 action => routing::print_act(
                     &ws,
                     &routing,
@@ -3487,14 +3554,6 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             let ws = resolve_from_env()?;
             match action {
                 LandingCmd::Setting => changes::cmd_landing_setting(&ws)?,
-            }
-            Ok(0)
-        }
-        Command::MainCheck { action } => {
-            let ws = resolve_from_env()?;
-            match action {
-                MainCheckCmd::Status { json } => main_check::cmd_status(&ws, json)?,
-                MainCheckCmd::Setting => main_check::cmd_setting(&ws)?,
             }
             Ok(0)
         }
@@ -3590,32 +3649,47 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             use generated::HooksCmd;
             let ws = resolve_from_env()?;
             let hook = |slug: &str| workspaces::segment(slug);
-            let (method, path, reason) = match action {
-                HooksCmd::Arm { slug, reason } => (
+            let (method, path, reason, observe) = match action {
+                HooksCmd::Arm {
+                    slug,
+                    reason,
+                    observe,
+                } => (
                     reqwest::Method::POST,
                     format!("/hooks/{}/arm", hook(&slug)),
                     reason,
+                    observe,
                 ),
                 HooksCmd::Disarm { slug, reason } => (
                     reqwest::Method::POST,
                     format!("/hooks/{}/disarm", hook(&slug)),
                     reason,
+                    false,
                 ),
                 HooksCmd::Remove { slug, reason } => (
                     reqwest::Method::DELETE,
                     format!("/hooks/{}", hook(&slug)),
                     reason,
+                    false,
                 ),
                 action => {
                     return generated::dispatch_hooks(&ws, action);
                 }
             };
             let url = format!("{}/api/v1{path}", ws.base_url());
-            let body = match reason {
-                Some(reason) => serde_json::json!({ "reason": reason }),
-                None => serde_json::json!({}),
-            };
-            permission_request::send_act(http::client()?, method, &url, &body)
+            let mut body = serde_json::Map::new();
+            if let Some(reason) = reason {
+                body.insert("reason".into(), serde_json::json!(reason));
+            }
+            if observe {
+                body.insert("mode".into(), serde_json::json!("observing"));
+            }
+            permission_request::send_act(
+                http::client()?,
+                method,
+                &url,
+                &serde_json::Value::Object(body),
+            )
         }
         Command::PinnedApps { action } => {
             let ws = resolve_from_env()?;
@@ -3884,6 +3958,7 @@ mod tests {
 
     #[test]
     fn spawn_thread_accepts_pi_with_a_model_and_effort() {
+        let thread_id = uuid::Uuid::new_v4();
         let cli = Cli::try_parse_from([
             "lucidos",
             "spawn-thread",
@@ -3891,6 +3966,8 @@ mod tests {
             "demo",
             "--message",
             "- work",
+            "--thread-id",
+            &thread_id.to_string(),
             "--coding-agent",
             "pi",
             "--coding-agent-model",
@@ -3906,6 +3983,25 @@ mod tests {
         assert_eq!(args.coding_agent_model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(args.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(args.message, "- work");
+        assert_eq!(args.thread_id, Some(thread_id));
+    }
+
+    #[test]
+    fn standing_apply_requires_a_thread_uuid() {
+        let thread_id = uuid::Uuid::new_v4();
+        let cli = Cli::try_parse_from([
+            "lucidos",
+            "changes",
+            "arm-standing-apply",
+            &thread_id.to_string(),
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Changes {
+            action: ChangesCmd::ArmStandingApply { thread_id: id }, ..
+        } if id == thread_id));
+        assert!(
+            Cli::try_parse_from(["lucidos", "changes", "arm-standing-apply", "current",]).is_err()
+        );
     }
 
     #[test]
@@ -4047,6 +4143,21 @@ mod tests {
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("ask-permission"), "{help}");
         assert!(!help.contains(retired), "{help}");
+    }
+
+    #[test]
+    fn the_retired_question_command_always_refuses_with_migration_help() {
+        let command = "ask-user-question";
+        for args in [&[][..], &["--help"], &["-h"], &["--unknown", "value"]] {
+            let cli =
+                Cli::try_parse_from(["lucidos", command].into_iter().chain(args.iter().copied()))
+                    .unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            let error = run(cli).unwrap_err().to_string();
+            assert!(error.contains("lucidos prepare-question"), "{error}");
+        }
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("prepare-question"), "{help}");
+        assert!(!help.contains(command), "{help}");
     }
 
     #[test]

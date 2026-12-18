@@ -39,7 +39,7 @@ export const HELD_MESSAGE_RESUME_NOTE = 'Not delivered yet. The coding agent get
 
 export function statusLabel(
   status: ExchangeStatus,
-  hasSteps: boolean,
+  isWorking: boolean,
 ): { label: string; className: string; tooltip?: string } {
   switch (status) {
     case 'queued':
@@ -48,7 +48,7 @@ export function statusLabel(
       return { label: 'Not read yet', className: 'queued' };
     case 'pending':
     case 'streaming':
-      return hasSteps
+      return isWorking
         ? { label: 'Working', className: 'working' }
         : { label: 'Requesting', className: 'working' };
     case 'coding-agent-working':

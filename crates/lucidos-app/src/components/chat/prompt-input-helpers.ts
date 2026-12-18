@@ -278,7 +278,13 @@ export function recoverableAnswerDraft(args: {
 
 export function findLatestPendingQuestion(
   thread: ThreadState | undefined,
-): { toolUseId: string; multiSelect: boolean; hookInput?: true; batch?: QuestionBatch } | null {
+): {
+  toolUseId: string;
+  multiSelect: boolean;
+  hookInput?: true;
+  batch?: QuestionBatch;
+  permissionAction?: string;
+} | null {
   if (!thread) return null;
   const exchanges = computeExchanges(thread);
   for (let i = exchanges.length - 1; i >= 0; i--) {
@@ -291,9 +297,20 @@ export function findLatestPendingQuestion(
       multiSelect: !!ue.multi_select,
       ...(ue.hook_input ? { hookInput: true } : {}),
       ...(ue.batch ? { batch: ue.batch } : {}),
+      ...(ue.permission_request?.action ? { permissionAction: ue.permission_request.action } : {}),
     };
   }
   return null;
+}
+
+export function rungPickerDisabledReason(
+  answersCard: boolean,
+  promptCodingAgent: string | null | undefined,
+  pendingPermissionAction: string | undefined,
+): string | null {
+  if (!answersCard || !promptCodingAgent) return null;
+  if (pendingPermissionAction === 'continue-on-metered-billing') return null;
+  return 'Answer or cancel the pending question or permission request before changing the model and effort';
 }
 
 export function shouldClearCanceling(

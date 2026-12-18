@@ -228,6 +228,8 @@ On the local network or tailnet, you can also type the eight digits.
 Private path settings are available from the Lucidos shell on a paired device.
 The workspace owner can also manage standing denies in **Settings → Permissions**.
 
+When another device paired to this gateway waits for an approval code, **Confirm another device's approval session** appears above the device list. The section names the waiting device and shows how long its code remains valid. Enter the code shown on that device. The waiting device offers separate **Copy** buttons for the code and the host command.
+
 Access adds a device. **Settings → Devices** lists every device and holds
 **Revoke**. One row per device carries both actions:
 

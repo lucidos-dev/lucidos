@@ -216,7 +216,7 @@ impl LandingServiceImpl {
         // before its thread loses anything.
         let claim = self
             .apply_claims
-            .try_claim(change_id)
+            .try_claim_as(change_id, super::apply_claim::ApplyClaimKind::Discard)
             .ok_or(super::apply_claim::APPLY_IN_PROGRESS_MESSAGE)?;
         if crate::engine::landing_lane::handoff_started(self.pool(), change_id).await? {
             return Err(crate::engine::landing_lane::HELD_BY_LANDER.into());
@@ -264,7 +264,7 @@ impl LandingServiceImpl {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let claim = self
             .apply_claims
-            .try_claim(change_id)
+            .try_claim_as(change_id, super::apply_claim::ApplyClaimKind::Discard)
             .ok_or(super::apply_claim::APPLY_IN_PROGRESS_MESSAGE)?;
         self.discard_claimed(&claim, actor).await
     }
@@ -473,7 +473,7 @@ pub(crate) async fn revert_on_main(
     repo_root: &Path,
     target: RevertTarget<'_>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let _main = locks.lock_main().await;
+    let _main = locks.lock_main_named("discard:revert_on_main").await;
     // Auto-commit safe files (docs) if they're the only dirty files
     if auto_commit_safe_files_if_dirty(repo_root).await {
         return Err(

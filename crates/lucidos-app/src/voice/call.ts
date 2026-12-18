@@ -3,6 +3,7 @@ import {
   SPEECH_GATE_SHUT,
   type SpeechGateSettings,
   type SpeechGateState,
+  echoFilter,
   frameEnergy,
   stepSpeechGate,
 } from './speechGate';
@@ -18,7 +19,8 @@ import {
   isLive,
   stepCall,
 } from './callState';
-import { parseServerFrame } from './frames';
+import { followCaptions } from './captions';
+import { type ClientControl, parseServerFrame } from './frames';
 import { CAPTURE_FRAME_SAMPLES, SAMPLE_RATE_HZ, floatToPcm16 } from './pcm';
 import type { AudioDevice, CallPorts, CallSocket } from './ports';
 import { CALL_REFUSED, CallSetupError, NO_ROUTE_FOR_A_CALL, setupRefusal } from './refusals';
@@ -30,6 +32,16 @@ export const PREROLL_FRAMES_MAX = 200;
 export const ONSET_RUNS_HELD = 3;
 
 export const CAPTURE_FRAME_MS = (CAPTURE_FRAME_SAMPLES / SAMPLE_RATE_HZ) * 1_000;
+
+export const CUT_LOUD_FRAMES = 5;
+
+export const PENDING_CUT_FRAMES_MAX = 12;
+
+interface PendingCut {
+  loud: number;
+  frames: number;
+  held: ArrayBuffer[];
+}
 
 function utteranceBound(at: CallerUtterance): number | null {
   switch (at) {
@@ -62,8 +74,13 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
   let state: CallState = CALL_IDLE;
   let socket: CallSocket | null = null;
   let audio: AudioDevice | null = null;
+  let captions: ReturnType<typeof followCaptions> | undefined;
   let gate: SpeechGateState = SPEECH_GATE_SHUT;
-  let quietFrames = 0;
+  let quietFrames = Infinity;
+  let reply = 1;
+  let cut = false;
+  let awaitingQuiet: number | null = null;
+  let pendingCut: PendingCut | null = null;
   let held: { count: number; at: CallerUtterance } | null = null;
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
   let preroll: ArrayBuffer[] = [];
@@ -72,6 +89,8 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
   const onsetFramesMax = gateSettings.framesToOpen * ONSET_RUNS_HELD;
   let handshook = false;
   let generation = 0;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let setup: AbortController | undefined;
 
   function input(next: CallInput): void {
     const step = stepCall(state, next);
@@ -111,16 +130,36 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
         void open(effect.threadId);
         return;
       case 'send':
-        socket?.sendText(JSON.stringify(effect.control));
+        if (effect.control.type === 'hang_up') {
+          settleTheCut(false);
+          deadline = setTimeout(() => input({ kind: 'socket-closed' }), 5000);
+        }
+        if (effect.control.type === 'barge_in') {
+          cut = true;
+          awaitingQuiet = reply;
+          socket?.sendText(JSON.stringify({ ...effect.control, reply }));
+        } else if (effect.control.type === 'caller_started_speaking') {
+          const overReply = !cut && audio?.isPlaying(reply) === true ? { over_reply: reply } : {};
+          socket?.sendText(JSON.stringify({ ...effect.control, ...overReply }));
+        } else {
+          socket?.sendText(JSON.stringify(effect.control));
+        }
         return;
       case 'stop-playback':
-        audio?.stopPlayback();
+        captions?.cancel();
+        for (const stopped of audio?.stopPlayback() || []) {
+          const control: ClientControl = { type: 'playback_stopped', ...stopped };
+          socket?.sendText(JSON.stringify(control));
+        }
         return;
-      case 'forget-speech':
-        gate = SPEECH_GATE_SHUT;
+      case 'hold-cut':
+        pendingCut = { loud: gateSettings.framesToOpen, frames: gateSettings.framesToOpen, held: [] };
         return;
       case 'flush-audio':
         flushPreroll();
+        return;
+      case 'report':
+        options.onProblem(effect.message);
         return;
       case 'teardown':
         teardown();
@@ -144,6 +183,12 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
 
   async function open(threadId: string): Promise<void> {
     const mine = ++generation;
+    const controller = new AbortController();
+    setup = controller;
+    let stage = 'microphone';
+    deadline = setTimeout(() => {
+      if (mine === generation) input({ kind: 'failed', message: `Timed out waiting for the ${stage}. Try calling again.` });
+    }, 60_000);
     const pressedGeneration = sourceGeneration();
     const checkRestore = () => {
       if (sourceGeneration() !== pressedGeneration) {
@@ -152,7 +197,18 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
     };
     let device: AudioDevice;
     try {
-      device = await options.ports.openAudio(captured, options.microphone?.() ?? null);
+      const clean = echoFilter();
+      device = await options.ports.openAudio(
+        (mic, speaker) => {
+          if (mine === generation) captured(speaker ? clean(mic, speaker) : mic);
+        },
+        options.microphone?.() ?? null,
+        (message) => {
+          if (mine === generation) input({ kind: 'failed', message });
+        },
+        controller.signal,
+        (step) => { stage = step; },
+      );
     } catch (err) {
       if (mine === generation) {
         options.ports.release();
@@ -165,11 +221,19 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
       return;
     }
     audio = device;
+    if (device.captionClock) {
+      captions = followCaptions(
+        device.captionClock,
+        (text, eventId) => input({ kind: 'caption', text, eventId }),
+        () => input({ kind: 'captions-drained' }),
+      );
+    }
     if (device.note) options.onProblem(device.note);
     let ticket: string;
     try {
       checkRestore();
-      ticket = await options.ports.mintSocketTicket(threadId);
+      stage = 'socket ticket';
+      ticket = await options.ports.mintSocketTicket(threadId, controller.signal);
       checkRestore();
     } catch (err) {
       if (mine === generation) input({ kind: 'failed', message: setupRefusal(err) });
@@ -178,21 +242,50 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
     if (mine !== generation) return;
     handshook = false;
     try {
+      stage = 'voice socket';
       socket = options.ports.openSocket(threadId, ticket, {
         onOpen: () => {
-          if (mine === generation) handshook = true;
+          if (mine !== generation) return;
+          handshook = true;
+          stage = 'voice service';
         },
         onText: (text) => {
           if (mine !== generation) return;
           const frame = parseServerFrame(text);
-          if (frame) input({ kind: 'frame', frame });
+          if (!frame) return;
+          if (frame.type === 'session_started' && state.phase === 'connecting') clearTimeout(deadline);
+          if (frame.type === 'talker_turn_ended') {
+            const ended = reply++;
+            cut = false;
+            if (captions) {
+              input({ kind: 'talker-ended' });
+              captions.end(ended, frame.split_after_ms);
+              return;
+            }
+          }
+          if (frame.type === 'interrupted') cut = true;
+          if (frame.type === 'talker_transcript') {
+            if (cut || state.phase === 'ending') return;
+            if (captions) {
+              if (!frame.text) return;
+              input({ kind: 'talker-started' });
+              captions.add(reply, frame);
+              return;
+            }
+          }
+          input({ kind: 'frame', frame });
         },
         onAudio: (pcm) => {
-          if (mine === generation) audio?.play(pcm);
+          if (mine !== generation || cut) return;
+          audio?.play(pcm, reply);
         },
         onClose: () => {
           if (mine !== generation) return;
           if (handshook) {
+            if (state.phase === 'connecting' && !state.note) {
+              input({ kind: 'failed', message: 'The voice service disconnected during setup. Try calling again.' });
+              return;
+            }
             input({ kind: 'socket-closed' });
             return;
           }
@@ -214,22 +307,52 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
   function captured(samples: Float32Array): void {
     if (!hearsTheCaller(state.phase)) return;
     const pcm = floatToPcm16(samples);
+    const rms = frameEnergy(samples);
     const wasOpen = gate.open;
-    gate = stepSpeechGate(gate, frameEnergy(samples), gateSettings);
-    route(pcm);
-    if (gate.open === wasOpen) {
-      if (!gate.open) quietFrames += 1;
-      return;
+    gate = stepSpeechGate(gate, rms, gateSettings);
+    if (pendingCut) {
+      pendingCut.frames++;
+      if (rms >= gateSettings.threshold) pendingCut.loud++;
+      if (pendingCut.loud >= CUT_LOUD_FRAMES) settleTheCut(true);
+      else if (!gate.open || pendingCut.frames >= PENDING_CUT_FRAMES_MAX) settleTheCut(false);
     }
-    const quietMs = quietFrames * CAPTURE_FRAME_MS;
-    quietFrames = 0;
-    input({ kind: 'speech', open: gate.open, quietMs });
+    if (gate.open !== wasOpen) {
+      if (!gate.open && awaitingQuiet !== null) {
+        const control: ClientControl = { type: 'cut_quiet', reply: awaitingQuiet };
+        socket?.sendText(JSON.stringify(control));
+        awaitingQuiet = null;
+      }
+      const quietMs = quietFrames * CAPTURE_FRAME_MS;
+      quietFrames = 0;
+      const playing = audio?.isPlaying() === true;
+      const currentAudio = playing && !cut && audio?.isPlaying(reply) === true;
+      input({ kind: 'speech', open: gate.open, quietMs, playing, currentAudio });
+    } else if (!gate.open) {
+      quietFrames++;
+    }
+    route(pcm);
+  }
+
+  function settleTheCut(sustained: boolean): void {
+    const waiting = pendingCut?.held ?? [];
+    pendingCut = null;
+    if (sustained) {
+      const playing = audio?.isPlaying() === true;
+      const currentAudio = playing && !cut && audio?.isPlaying(reply) === true;
+      input({ kind: 'cut', playing, currentAudio });
+    }
+    for (const pcm of waiting) socket?.sendAudio(pcm);
   }
 
   function route(pcm: ArrayBuffer): void {
     if (!socket || !isLive(state.phase)) {
       if (preroll.length === PREROLL_FRAMES_MAX) preroll.shift();
       preroll.push(pcm);
+      return;
+    }
+    if (pendingCut) {
+      pendingCut.held.push(...onset, pcm);
+      onset = [];
       return;
     }
     const talkerHeard = state.phase === 'speaking' || audio?.isPlaying() === true;
@@ -251,9 +374,18 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
 
   function teardown(): void {
     generation++;
+    clearTimeout(deadline);
+    setup?.abort();
+    setup = undefined;
     dropTheHold();
+    captions?.close();
+    captions = undefined;
     gate = SPEECH_GATE_SHUT;
-    quietFrames = 0;
+    quietFrames = Infinity;
+    cut = false;
+    reply = 1;
+    awaitingQuiet = null;
+    pendingCut = null;
     preroll = [];
     onset = [];
     handshook = false;

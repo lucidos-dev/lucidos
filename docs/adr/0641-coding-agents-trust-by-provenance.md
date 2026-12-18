@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-09
 - **Amended by**: [0647](0647-only-a-signed-claim-proves-the-owner.md): closes the token-less paths
+- **Amended by**: [0895](0895-trigger-coding-agent-start-permission.md), which adds pre-spawn admission and a permission card for trigger-fed starts
 
 ## Context
 

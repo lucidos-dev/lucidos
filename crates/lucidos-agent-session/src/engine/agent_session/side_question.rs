@@ -512,11 +512,18 @@ pub(crate) impl LucidosEngine {
         let sandbox = crate::runtime::agent_sandbox::Sandbox::resolve(pool, self.workspace_path())
             .await
             .map_err(|e| SideQuestionFailure::Failed(e.to_string()))?;
-        let build_slot_class = crate::engine::main_check::repair_build_class(pool, thread_id)
+        let build_slot_class = crate::engine::ports::landing::repair_build_class(pool, thread_id)
             .await
             .map_err(|error| {
                 SideQuestionFailure::Failed(format!("Could not read repair build class: {error}"))
             })?;
+        let approved_billing_provider = super::spawn_gate::metered_billing::check_side_question(
+            self,
+            thread_id,
+            agent_id,
+            model.as_deref(),
+        )
+        .await?;
         Ok(SessionCopy {
             build_slot_class,
             cwd,
@@ -546,6 +553,7 @@ pub(crate) impl LucidosEngine {
                 .await,
             additional_directories,
             sandbox,
+            approved_billing_provider,
         })
     }
 }
@@ -560,18 +568,18 @@ async fn finish_driver_side_question(
 ) -> Result<String, SideQuestionFailure> {
     let capture =
         crate::engine::AuxCapture::new(bus, thread_id, crate::engine::ContextPurpose::SideQuestion);
-    reply
-        .record_cost(
-            &capture,
-            model,
-            question.chars().count(),
-            CallDetail {
-                telemetry_owned_by_cli: *agent_id
-                    == crate::core::coding_agent::CodingAgent::ClaudeCode.agent_id(),
-                ..CallDetail::default()
-            },
-        )
-        .await;
+    crate::engine::session_copy::record_session_copy_cost(
+        &reply,
+        &capture,
+        model,
+        question.chars().count(),
+        CallDetail {
+            telemetry_owned_by_cli: *agent_id
+                == crate::core::coding_agent::CodingAgent::ClaudeCode.agent_id(),
+            ..CallDetail::default()
+        },
+    )
+    .await;
     reply.answer.map_err(SideQuestionFailure::Failed)
 }
 

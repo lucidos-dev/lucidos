@@ -1,10 +1,10 @@
 import type { SavedScroll } from '../savedScroll';
 import type { ThreadStatus } from '../../generated/thread-lifecycle';
-import { UNANCHORABLE_ASYNC_EVENTS, computeExchanges, dividerStillAwaitsUser } from './exchange-grouping';
+import { UNANCHORABLE_ASYNC_EVENTS, computeExchanges, dividerStillAwaitsUser, isUnsentExchange } from './exchange-grouping';
 import { isChangeLifecycleEvent, type Exchange } from './exchange';
 import type { ThreadState } from './thread-meta';
+import { isTurnlessBoundary, type CodingAgentExit, type StoredEvent } from './thread-event-types';
 import type { OngoingGroup } from '../store';
-import type { CodingAgentExit } from './thread-event-types';
 import type { ProviderError } from '../../generated/thread-event-wire';
 
 export interface ExchangeError {
@@ -44,12 +44,119 @@ export type LandingGroup = Extract<OngoingGroup, 'blocked' | 'review'>;
 export type LandingTarget =
   | { kind: 'card'; eventId: string }
   | { kind: 'card-not-loaded'; newestTurnId: string | null }
+  | { kind: 'unread-turn'; eventId: string; lastEventId: string }
   | { kind: 'turn'; eventId: string | null };
 
-export function landingTarget(exchanges: Exchange[], status: ThreadStatus, group: LandingGroup, changeReady = false): LandingTarget {
+export interface UnreadReadRequests {
+  firstTurnId: string | null;
+  lastTurnId: string | null;
+  clearedBeforeFirst: boolean;
+}
+
+export interface UnreadReadRequestOptions {
+  readerDeviceIds?: readonly string[] | null;
+  integrated?: boolean;
+}
+
+function clearsReadRequest(
+  event: StoredEvent,
+  readerDeviceIds?: readonly string[] | null,
+  integrated = false,
+): boolean {
+  switch (event.type) {
+    case 'ThreadReplySeen':
+      if (!event.personal) return true;
+      return event.actor?.kind === 'device'
+        && !!readerDeviceIds?.includes(event.actor.device_id);
+    case 'ThreadReadNotRequested':
+      return event.supersedes_request === true;
+    case 'ThreadArchived':
+      return true;
+    case 'MessageReceived':
+      return event.mode !== 'agent' && event.mode !== 'engine';
+    case 'CodingAgentUserMessageSent':
+      return true;
+    case 'PromptInjected':
+      return event.mode === 'human';
+    case 'UserQuestionAnswered':
+      return event.actor?.kind === 'device'
+        || (event.actor?.kind === 'api' && event.actor.mode === 'human');
+    case 'ChangeProposed':
+      return !!event.change_id && !event.set_aside;
+    case 'ProposalWithheld':
+      return !integrated && !event.agent_returns && event.reason === 'hardening_missing';
+    default:
+      return false;
+  }
+}
+
+function exchangeStarterAtOrBefore(exchanges: readonly Exchange[], seq: number): string | null {
+  for (let i = exchanges.length - 1; i >= 0; i--) {
+    const ex = exchanges[i];
+    if (ex.userSeq > seq) continue;
+    if (isTurnlessBoundary(ex.userEvent) || isUnsentExchange(ex)) continue;
+    const starter = exchangeStarterId(ex);
+    if (starter) return starter;
+  }
+  return null;
+}
+
+export function unreadReadRequestTurns(
+  events: ReadonlyMap<number, StoredEvent>,
+  exchanges: readonly Exchange[],
+  options?: UnreadReadRequestOptions,
+): UnreadReadRequests {
+  const readerDeviceIds = options?.readerDeviceIds;
+  const integrated = options?.integrated ?? false;
+  const ordered = Array.from(events.entries()).sort((a, b) => a[0] - b[0]);
+  let unreadSeqs: number[] = [];
+  let clearedBeforeFirst = false;
+  for (const [seq, event] of ordered) {
+    if (event.type === 'ThreadReadRequested') {
+      if (integrated && event.parent_report) continue;
+      unreadSeqs.push(seq);
+    } else if (clearsReadRequest(event, readerDeviceIds, integrated)) {
+      unreadSeqs = [];
+      clearedBeforeFirst = true;
+    }
+  }
+  if (unreadSeqs.length === 0) return { firstTurnId: null, lastTurnId: null, clearedBeforeFirst };
+  return {
+    firstTurnId: exchangeStarterAtOrBefore(exchanges, unreadSeqs[0]),
+    lastTurnId: exchangeStarterAtOrBefore(exchanges, unreadSeqs[unreadSeqs.length - 1]),
+    clearedBeforeFirst,
+  };
+}
+
+export interface UnreadLandingHint {
+  firstTurnId: string | null;
+  lastTurnId?: string | null;
+  mayBeOlder?: boolean;
+}
+
+export function landingTarget(
+  exchanges: Exchange[],
+  status: ThreadStatus,
+  group: LandingGroup,
+  changeReady = false,
+  unread?: UnreadLandingHint,
+): LandingTarget {
   const newestTurnId = newestStarterId(exchanges);
   if (group === 'review') {
-    return { kind: 'turn', eventId: (changeReady ? newestProposalTurnId(exchanges) : null) ?? newestTurnId };
+    if (changeReady) {
+      return { kind: 'turn', eventId: newestProposalTurnId(exchanges) ?? newestTurnId };
+    }
+    if (unread?.mayBeOlder) {
+      return { kind: 'card-not-loaded', newestTurnId };
+    }
+    if (unread?.firstTurnId) {
+      return {
+        kind: 'unread-turn',
+        eventId: unread.firstTurnId,
+        lastEventId: unread.lastTurnId ?? unread.firstTurnId,
+      };
+    }
+    return { kind: 'turn', eventId: newestTurnId };
   }
   const awaitsUser = status === 'waiting_for_user_answer';
   const failed = status === 'failed';
@@ -65,10 +172,23 @@ export function landingTarget(exchanges: Exchange[], status: ThreadStatus, group
 }
 
 export function readerHasReached(exchanges: Exchange[], target: LandingTarget, saved: SavedScroll | null): boolean {
-  if (saved?.kind === 'live-edge') return true;
   if (!saved || saved.kind === 'offset') return false;
-  if (target.kind === 'card-not-loaded' || !target.eventId) return false;
+  if (target.kind === 'card-not-loaded' || !target.eventId) return saved.kind === 'live-edge';
   const targetIndex = exchangeIndexHoldingEvent(exchanges, target.eventId);
+  if (target.kind === 'unread-turn') {
+    const lastIndex = exchangeIndexHoldingEvent(exchanges, target.lastEventId);
+    if (targetIndex < 0 || lastIndex < 0) return false;
+    if (saved.kind === 'live-edge') {
+      const newestId = newestStarterId(exchanges);
+      const newestIndex = newestId ? exchangeIndexHoldingEvent(exchanges, newestId) : -1;
+      return newestIndex >= 0 && lastIndex === newestIndex;
+    }
+    const savedIndex = saved.kind === 'row'
+      ? exchangeIndexHoldingEvent(exchanges, saved.rowEventId)
+      : exchanges.findIndex(ex => exchangeStarterId(ex) === saved.eventId);
+    return savedIndex >= targetIndex && savedIndex <= lastIndex;
+  }
+  if (saved.kind === 'live-edge') return true;
   const savedIndex = saved.kind === 'row'
     ? exchangeIndexHoldingEvent(exchanges, saved.rowEventId)
     : exchanges.findIndex(ex => exchangeStarterId(ex) === saved.eventId);

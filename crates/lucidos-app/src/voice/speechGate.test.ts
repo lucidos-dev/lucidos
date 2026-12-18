@@ -1,8 +1,10 @@
+import { CAPTURE_FRAME_SAMPLES } from './pcm';
 import { describe, it, expect } from 'vitest';
 import {
   SPEECH_GATE_DEFAULTS,
   SPEECH_GATE_SHUT,
   type SpeechGateState,
+  echoFilter,
   frameEnergy,
   stepSpeechGate,
 } from './speechGate';
@@ -104,4 +106,18 @@ describe('tuning', () => {
     expect(stepSpeechGate(SPEECH_GATE_SHUT, LOUD, settings).open).toBe(false);
     expect(stepSpeechGate(SPEECH_GATE_SHUT, 0.6, settings).open).toBe(true);
   });
+});
+
+it('removes delayed attenuated playback while retaining a quieter independent voice', () => {
+  const clean = echoFilter();
+  const voice = Float32Array.from({ length: CAPTURE_FRAME_SAMPLES }, (_, i) => 0.06 * Math.sin(i * 0.18));
+  let seed = 43;
+  const speaker = voice.map(() => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5));
+  const silence = new Float32Array(voice.length);
+  clean(silence, speaker);
+  for (let i = 0; i < 7; i++) clean(silence, silence);
+  const mixed = voice.map((x, i) => x + (speaker[i + 57] ?? 0) * 0.65);
+  const residual = clean(mixed, silence);
+  expect(frameEnergy(residual.map((x, i) => x - voice[i]))).toBeLessThan(0.01);
+  expect(frameEnergy(residual)).toBeGreaterThan(SPEECH_GATE_DEFAULTS.threshold);
 });

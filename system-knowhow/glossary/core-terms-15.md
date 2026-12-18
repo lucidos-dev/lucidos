@@ -14,7 +14,7 @@ A workspace an agent creates through the *workspace broker* starts with it off. 
 
 ## Advanced (coding agents)
 
-The surface for users running coding-agent workflows: Claude Code, Codex and Pi, the Apply / Discard flow on Lucidos's own repo, the hardening gate, and the external-repo variant for user-added repositories. Most users never meet these.
+Terms for Claude Code, Codex, Pi and Copilot workflows. They cover Apply, Discard and hardening on Lucidos's own repo, as well as work on repositories the user adds.
 
 ### Apply
 The user-clicked action that merges a *coding-agent thread*'s worktree branch into `main`. **Always non-disruptive**: it never restarts the engine on click. The button reads **Apply** for a change that needs no restart. It reads **Apply\*** when the change is engine-affecting, a compact asterisk marker the tooltip explains.
@@ -24,7 +24,7 @@ The user-clicked action that merges a *coding-agent thread*'s worktree branch in
 There is no "Apply & Restart" label: even for an **Apply\***, the restart is the separate *Switch to new version*, never Apply itself. A merged *change* touching engine-affecting source also starts a background engine rebuild (dev only). That surfaces later as *New version available / Switch to new version*. If the session didn't run *hardening* first, Apply runs it synchronously and the user waits. Source: `crates/lucidos-core/src/engine/git_ops/restart_detection.rs` (`files_require_restart`).
 
 ### Start failure
-A *coding-agent thread* whose agent process exited on its own before its session began, usually from an expired login or no network. Lucidos shows a red card headed "Claude Code could not start" ("Codex could not start" or "Pi could not start"). It quotes the CLI's own words and says why Lucidos did not retry.
+A *coding-agent thread* whose agent process exited on its own before its session began, usually from an expired login or no network. The red card names the agent, for example "Copilot could not start". It quotes the CLI's own words and says why Lucidos did not retry.
 
 The card offers **Try again**, which is *Continue* and resends the message the agent never read. Lucidos never retries a start failure by itself, because one repeats until its cause is fixed. An exit after the session began gets the same card, headed "stopped unexpectedly". A hang or a stray signal kill still resumes once by itself.
 
@@ -41,9 +41,9 @@ The engine toast **and its control-panel badge are ONE signal**, keyed on the on
 
 Distinct from the client-bundle **"New version available"** toast with its Refresh action, which reloads the frontend page, not the engine. Its badge and toast are **likewise one signal** that defers on dismiss, and the badge persists while the loaded bundle is stale. In dev the engine serves only a client compatible with itself, a boot-pinned `dist/` snapshot. So a reload never loads a newer client against an older engine. A **frontend-only** *Apply* leaves the binary unchanged, so the engine advances the served client **in-process** and offers Refresh. A **mixed** change advances the client only with the engine, on a switch.
 
-Source: `crates/lucidos-engine/src/engine/engine_version.rs`, `crates/lucidos-engine/src/engine/frontend_snapshot.rs`, `crates/lucidos-engine/src/engine/frontend_refresh.rs`, `crates/lucidos-app/src/store/actions/engine-update.ts`, `client-update.ts`.
+Source: `crates/lucidos-engine-boot/src/engine/engine_version.rs`, `crates/lucidos-engine-boot/src/engine/frontend_snapshot.rs`, `crates/lucidos-engine-boot/src/engine/frontend_refresh.rs`, `crates/lucidos-app/src/store/actions/engine-update.ts`, `client-update.ts`.
 
-**The gateway polls once per machine** (ADR 0108, `crates/lucidos-gateway/src/release_check.rs`), for every install shape, not just the macOS app. The client still installs, so narration, cancelling and failure work as above. A headless install has no client, so it gets the `install.sh` command to re-run. Settings > Updates & Installs carries the off switch, and `PRIVACY.md` says what the poll sends.
+**The gateway polls once per machine** for every install shape (ADR 0108, `crates/lucidos-gateway-releases/src/release_check.rs`). The client still installs the update, so it can show progress, cancellation and failure. A headless install instead gets the `install.sh` command to rerun. **Settings → Updates & Installs** carries the off switch. `PRIVACY.md` says what the poll sends.
 
 **Taking the offer opens a confirm that says what the switch brings**, rather than restarting at once (ADR 0229). It names the version and lists only the commits the switch brings, under *New*, *Fixed* and *Improved*. **Switch** commits; **Later** just closes it and is not a dismissal, so the toast stays. The same confirm opens from Settings → System, and from the Lucidos menu's **Restart** row while it wears the *New version* pill. A packaged build reports no commits, so its confirm lists the applied *changes* the restart activates, grouped by proposing *thread*. A plain restart shows that too, under its shorter question.
 
@@ -104,7 +104,7 @@ One owner-approved copy of the recognized *host log* files to one exact SSH dest
 Each line starts with a full date and UTC offset.
 
 ### Apply-ready
-A pending *change* that *Apply* merges as it stands: its thread has finished, and it needs no *hardening*. It needs none when `/harden` ran on its branch, when it carries only implementation plans, or when it comes from an *app coding-agent thread*. The Changes panel's **Ready** section lists it until it starts landing, and **Apply All** and **Discard All** act on it. The engine decides it and sends it as `apply_ready` on each change, beside `needs_hardening`. A turn end never proposes work that needs hardening. So once its thread rests, only a change from before that rule can be pending and not apply-ready.
+A pending *change* that *Apply* merges as it stands: its thread has finished, and it needs no *hardening*. The current commit needs no further hardening if `/harden` certified it, it lands only implementation plans, or it comes from an *app coding-agent thread*. The Changes panel's **Ready** section lists it until it starts landing, and **Apply All** and **Discard All** act on it. The engine reports `apply_ready` beside `needs_hardening` on each change. New commits can make a pending change need hardening again.
 
 ### Apply All
 The user-clicked action that runs an *Apply* on every pending *change* in one batch. UI label: **Apply All**, beside each row's *Apply* on the changes panel, whose caret holds Hold… and Discard.
@@ -130,14 +130,13 @@ A change that merges cleanly lands at once, as its own merge commit, even while 
 
 While its change waits, a thread proposes nothing new: its later work is withheld as `awaiting_landing`, and proposed once the change lands or its batch fails.
 
-The lane has one line in the Lucidos menu while a batch is open or a change waits. So does a running *main check*, or a red main. With a batch open it reads "Landing 3 changes", with "2 waiting" beside it. Tapping unfolds:
+The lane has one line in the Lucidos menu while a batch is open or a change waits. With a batch open it reads "Landing 3 changes", with "2 waiting" beside it. Tapping unfolds:
 
 - the batch's step on its *lane thread*: "Resolving merge conflicts", or "Landing" for the seconds it takes to move `main`. It links the lane thread.
 - "2 waiting for the next batch", or "Waiting for Apply All to queue the rest" while the lane gathers a press.
 - each member, "Landing in a batch", and each waiting change, "Waiting to land", by thread title. Each links its thread.
 - **Remove** on each waiting change. It leaves the lane, stays pending and *apply-ready*, and Apply queues it again. A member of the open batch has no Remove: it leaves only with its batch.
 - **Cancel**, which fails the open batch whole.
-- the *main check*: passing, running, or red with its *fix thread* and **Close**.
 
 A change's Changes panel row and its thread's prompt row say the same. In the open batch they read "Landing in a batch" and link the lane thread. A waiting change reads "Waiting to land", and its Changes panel row offers **Remove** (`DELETE /api/v1/changes/:id/queue`).
 
@@ -178,7 +177,7 @@ See also: *landing lane*, *follow main*, *gateway pairing*.
 ### Follow main
 How a source checkout with an `origin` remote keeps its `main` current while a *gateway pairing* exists or its *landing setting* is **Another host**. Every `follow_main_interval_minutes` it fetches `origin/main` and fast-forwards local `main` to a newer one. `follow_main_build=auto` builds it in the background; `on-switch` waits for **Build new version** and suppresses automatic repair builds. This preference is workspace-wide.
 
-Local Apply still requests a build. *Build deferral* can hold automatic builds, including Apply, until this workspace’s active coding threads finish. Explicit rebuilds start immediately. **Switch to new version** still waits for a tap. A *landing nudge* makes it check at once.
+Local Apply still requests a build. *Build deferral* can hold automatic builds, including Apply, until this workspace’s active coding threads finish. Explicit rebuilds start immediately. **Switch to new version** still waits for a tap. A *landing nudge* makes it check at once. While a change here waits for another host to land it, it checks every 30 seconds.
 See also: *origin-first landing*, *landing nudge*, *build deferral*.
 
 ### Build deferral

@@ -48,7 +48,7 @@ describe('the update-check button', () => {
   });
 
   it('reports the verdict through the one shared action', () => {
-    expect(page).toContain('followUpdateRoute(pageRoute)');
+    expect(page).toContain('followUpdateRoute(pageRoute, offeredVersion)');
     expect(page).not.toContain('checkForUpdatesNow');
   });
 

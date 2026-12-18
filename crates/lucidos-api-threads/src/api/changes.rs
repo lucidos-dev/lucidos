@@ -91,7 +91,7 @@ pub(super) async fn read_changes(
         proj.restart_groups_since(state.started_at),
         sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM apply_all_batches)")
             .fetch_one(pool),
-        state.engine.apply_estimates.current(pool),
+        state.engine.apply_estimates(),
     );
     let pending = pending_r.map_err(ApiError::db)?;
     let set_aside = set_aside_r.map_err(ApiError::db)?;
@@ -124,7 +124,6 @@ pub(super) async fn read_changes(
         "apply_all_in_progress": apply_all_in_progress,
         "apply_all_batch": state.engine.apply_all_batch_snapshot().await,
         "landing_lane": state.engine.landing_lane_snapshot(),
-        "main_check": state.engine.main_check_snapshot(),
         "standing_apply_thread_ids": state.engine.armed_standing_apply_threads(),
         "apply_estimates": apply_estimates,
     }))
@@ -217,12 +216,18 @@ pub(super) async fn apply_change(
         "This change can't be applied in the thread's current state",
     )
     .await?;
-    match state.engine.apply_change(id, actor).await {
-        Ok(result) => {
-            state.engine.broadcast_changes_updated().await;
-            Ok(Json(result))
+    let engine = state.engine.clone();
+    let task = tokio::spawn(async move {
+        let outcome = engine.apply_change(id, actor).await;
+        if outcome.is_ok() {
+            engine.broadcast_changes_updated().await;
         }
-        Err(e) => Err(ApiError::bad_request(e.to_string())),
+        outcome.map_err(|e| e.to_string())
+    });
+    match task.await {
+        Ok(Ok(result)) => Ok(Json(result)),
+        Ok(Err(message)) => Err(ApiError::bad_request(message)),
+        Err(join_err) => Err(ApiError::internal(format!("Apply task failed: {join_err}"))),
     }
 }
 
@@ -662,6 +667,12 @@ pub(super) async fn get_change(
     )
     .await
     .map_err(ApiError::db)?;
+    crate::core::changes::enrich_pending_state(
+        state.engine.pool(),
+        std::slice::from_mut(&mut change),
+    )
+    .await
+    .map_err(ApiError::db)?;
     Ok(Json(change))
 }
 
@@ -686,7 +697,10 @@ pub(super) async fn list_changes_for_repo(
         .await
         .map_err(to_err)?;
     let (r1, r2) = tokio::join!(
-        crate::core::changes::enrich_thread_titles(&state.pool, &mut pending),
+        async {
+            crate::core::changes::enrich_thread_titles(&state.pool, &mut pending).await?;
+            crate::core::changes::enrich_pending_state(&state.pool, &mut pending).await
+        },
         crate::core::changes::enrich_thread_titles(&state.pool, &mut applied),
     );
     r1.map_err(to_err)?;
@@ -1204,5 +1218,23 @@ mod tests {
         );
 
         teardown_test_db(&db_name).await;
+    }
+
+    mod guard_tests {
+        #[test]
+        fn get_change_and_list_changes_for_repo_enrich_pending_state() {
+            let src = include_str!("changes.rs");
+            let prod = &src[..src.find("\n#[cfg(test)]").unwrap()];
+            for name in ["async fn get_change(", "async fn list_changes_for_repo("] {
+                let start = prod.find(name).unwrap_or_else(|| panic!("missing {name}"));
+                let rest = &prod[start..];
+                let end = rest.find("\npub(super) async fn ").unwrap_or(rest.len());
+                let body = &rest[..end];
+                assert!(
+                    body.contains("enrich_pending_state("),
+                    "{name} must enrich pending state so needs_hardening and apply_ready are accurate"
+                );
+            }
+        }
     }
 }

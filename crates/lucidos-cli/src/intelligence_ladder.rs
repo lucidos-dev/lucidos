@@ -1,5 +1,9 @@
 use crate::http::{client as http_client, ConnectRetry};
+use crate::routing::{self, ActRequest, Selection};
 use crate::workspace::{BoxError, Workspace};
+use lucidos_gateway_stamp::workspace_operation::{
+    ActBody, IntelligenceRungPair, LadderEdit, WorkspaceOperation,
+};
 use serde_json::Value;
 
 pub(crate) const OFF_LADDER_REASON: &str = "off-intelligence-ladder";
@@ -305,36 +309,79 @@ fn parse_intelligence_rung(text: &str) -> Result<(String, String), String> {
     }
 }
 
-fn edit_request(edit: &EditCmd) -> (&'static str, Value) {
-    let intelligence_rung_json = |(model, effort): &(String, String)| serde_json::json!({ "model": model, "effort": effort });
-    let (path, args, mut body) = match edit {
+fn edit_request(edit: &EditCmd) -> ActRequest {
+    let intelligence_rung_of = |(model, effort): &(String, String)| IntelligenceRungPair {
+        model: model.clone(),
+        effort: effort.clone(),
+    };
+    let (args, edit) = match edit {
         EditCmd::SetIntelligenceRungs {
             edit,
             intelligence_rungs,
         } => (
-            "rungs",
             edit,
-            serde_json::json!({
-                "rungs": intelligence_rungs.iter().map(intelligence_rung_json).collect::<Vec<_>>()
-            }),
+            LadderEdit::SetIntelligenceRungs {
+                intelligence_rungs: intelligence_rungs
+                    .iter()
+                    .map(intelligence_rung_of)
+                    .collect(),
+            },
         ),
-        EditCmd::RemoveModel { edit, model } => {
-            ("remove-model", edit, serde_json::json!({ "model": model }))
-        }
-        EditCmd::Sort { edit } => ("sort", edit, serde_json::json!({})),
+        EditCmd::RemoveModel { edit, model } => (
+            edit,
+            LadderEdit::RemoveModel {
+                model: model.clone(),
+            },
+        ),
+        EditCmd::Sort { edit } => (edit, LadderEdit::Sort),
         EditCmd::SetDefault {
             edit,
             intelligence_rung,
-        } => ("default", edit, intelligence_rung_json(intelligence_rung)),
+        } => {
+            let IntelligenceRungPair { model, effort } = intelligence_rung_of(intelligence_rung);
+            (edit, LadderEdit::SetDefault { model, effort })
+        }
     };
-    body["surface"] = args.surface.as_wire().into();
-    body["reason"] = args.reason.clone().into();
-    (path, body)
+    ActRequest::IntelligenceLadderEdit {
+        surface: args.surface.as_wire().to_owned(),
+        reason: args.reason.clone(),
+        edit,
+    }
 }
 
-pub(crate) fn cmd_edit(ws: &Workspace, edit: &EditCmd) -> Result<u8, BoxError> {
-    let (path, body) = edit_request(edit);
-    let url = format!("{}/api/v1/intelligence-ladder/{path}", ws.base_url());
+/// Run one ladder edit. With a selected workspace it travels as a routed
+/// act, which the source engine pays for with a card naming that workspace.
+pub(crate) fn cmd_edit(ws: &Workspace, route: &Selection, edit: &EditCmd) -> Result<u8, BoxError> {
+    let request = edit_request(edit);
+    let resolved = request.resolve()?;
+    if route.active() {
+        let Some(workspace) = route
+            .to
+            .as_deref()
+            .filter(|to| route.via.is_none() && lucidos_gateway_stamp::is_plain_target(to))
+        else {
+            return Err(routing::ACT_TARGET.into());
+        };
+        let route = Selection {
+            via: None,
+            to: Some(workspace.to_owned()),
+        };
+        let (status, text) =
+            routing::send_operation(ws, &route, WorkspaceOperation::Act { request })?;
+        if status.is_success() && serde_json::from_str::<Value>(&text).is_err() {
+            return Err("The selected workspace returned invalid JSON.".into());
+        }
+        return crate::permission_request::report(
+            "POST",
+            "/api/v1/workspace-operations",
+            status.as_u16(),
+            &text,
+        );
+    }
+    let ActBody::Json(body) = resolved.body else {
+        return Err("A ladder edit resolved to a body that is not JSON.".into());
+    };
+    let url = format!("{}{}", ws.base_url(), resolved.path);
     crate::permission_request::send_act(http_client()?, reqwest::Method::POST, &url, &body)
 }
 
@@ -350,7 +397,20 @@ mod tests {
             #[command(subcommand)]
             edit: EditCmd,
         }
-        let parse = |argv: &[&str]| Wrap::try_parse_from(argv).map(|w| edit_request(&w.edit));
+        let parse = |argv: &[&str]| {
+            Wrap::try_parse_from(argv).map(|w| {
+                let route = edit_request(&w.edit).resolve().expect("resolves");
+                let ActBody::Json(body) = route.body else {
+                    panic!("a ladder edit posts JSON");
+                };
+                let verb = route
+                    .path
+                    .strip_prefix("/api/v1/intelligence-ladder/")
+                    .expect("a ladder route")
+                    .to_owned();
+                (verb, body)
+            })
+        };
         let (path, body) = parse(&[
             "x",
             "set-rungs",
@@ -370,11 +430,14 @@ mod tests {
             serde_json::json!({"model": "b", "effort": "high"})
         );
         let (path, body) = parse(&["x", "remove-model", "--surface", "chat", "m"]).unwrap();
-        assert_eq!((path, &body["model"]), ("remove-model", &"m".into()));
+        assert_eq!(
+            (path.as_str(), &body["model"]),
+            ("remove-model", &"m".into())
+        );
         let (path, body) = parse(&["x", "set-default", "--surface", "codex", "m=low"]).unwrap();
-        assert_eq!((path, &body["effort"]), ("default", &"low".into()));
+        assert_eq!((path.as_str(), &body["effort"]), ("default", &"low".into()));
         let (path, body) = parse(&["x", "set-default", "--surface", "pi", "m=low"]).unwrap();
-        assert_eq!((path, &body["surface"]), ("default", &"pi".into()));
+        assert_eq!((path.as_str(), &body["surface"]), ("default", &"pi".into()));
         assert_eq!(
             parse(&["x", "sort", "--surface", "codex"]).unwrap().0,
             "sort"

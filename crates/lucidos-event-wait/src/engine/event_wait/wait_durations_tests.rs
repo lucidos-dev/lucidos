@@ -291,6 +291,7 @@ fn asked(tool_use_id: &str) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     }
 }
@@ -314,6 +315,7 @@ fn request(purpose: ContextPurpose) -> ThreadEvent {
         sections: Vec::new(),
         tools: Vec::new(),
         estimated_total_tokens: 0,
+        cost_unknown: false,
         usage: Some(crate::engine::ApiUsage {
             input_tokens: 1_000,
             ..Default::default()

@@ -90,6 +90,8 @@ pub struct ThreadSummary {
     /// client never applies a summary older than the one it holds.
     pub summary_version: i64,
     pub coding_agent_change_state: CodingAgentChangeState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_hook_refusal: Option<crate::core::event_hooks::ProposalHookRefusal>,
     /// INVARIANT: Whether the coding-agent thread is bound to an external repo. External repos
     /// can't be Applied via the engine merge flow — the WaitingBanner shows
     /// Done/Archive instead, and `archive_thread` marks pending changes as
@@ -273,6 +275,7 @@ struct ThreadRow {
     coding_agent_change_state: String,
     coding_agent_unproposed_reason: Option<String>,
     coding_agent_requires_restart: bool,
+    proposal_hook_refusal: Option<sqlx::types::Json<crate::core::event_hooks::ProposalHookRefusal>>,
     coding_agent_is_external_repo: bool,
     coding_agent_integrated: bool,
     last_revived_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -380,6 +383,7 @@ fn row_to_thread_aggregate(
         last_agent_action: r.last_agent_action,
         message_count: r.message_count,
         section: r.section,
+        proposal_hook_refusal: r.proposal_hook_refusal.map(|refusal| refusal.0),
         status: ThreadStatus::parse(&r.status),
         summary_version: r.summary_version,
         active_children_count: r.active_children_count,
@@ -449,6 +453,8 @@ fn thread_cols(alias: &str) -> String {
         {a}.blocking_descendant_count::bigint, {a}.attention_descendant_count::bigint, {a}.archivable_sub_thread_count::bigint, {a}.is_stopped_child, {a}.hold, {a}.read_requested, {a}.reply_seen_devices, {a}.apply_in_flight, \
         {a}.live_event_wait_count::bigint, {a}.live_event_waits, {a}.cache_keep_alive_status, \
         {a}.status, {a}.summary_version, {a}.coding_agent_change_state, {a}.coding_agent_unproposed_reason, {a}.coding_agent_requires_restart, \
+        CASE WHEN {a}.coding_agent_change_state = 'unproposed' AND {a}.coding_agent_unproposed_reason = 'hook_refused' \
+             THEN {a}.proposal_hook_refusal END AS proposal_hook_refusal, \
         {a}.coding_agent_is_external_repo, {a}.coding_agent_integrated, {a}.last_revived_at, \
         {a}.is_saved, {a}.pin_folder, {a}.is_home, {a}.has_response, \
         {a}.parent_thread_id::text AS parent_thread_id, \
@@ -534,6 +540,7 @@ fn row_to_thread_summary(
         live_event_wait_count: r.live_event_wait_count,
         live_event_waits: r.live_event_waits.0,
         cache_keep_alive_status: r.cache_keep_alive_status.map(|s| s.0),
+        proposal_hook_refusal: r.proposal_hook_refusal.map(|refusal| refusal.0),
         status: ThreadStatus::parse(&r.status),
         summary_version: r.summary_version,
         coding_agent_change_state: CodingAgentChangeState::from_columns(

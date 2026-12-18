@@ -1200,7 +1200,12 @@ fn draft_and_undo_routes_ask_the_gate_before_they_write() {
             "post_blob",
             "refuse_without_authority",
             "COMPOSE_VERB",
-            &["SELECT state", "write_blob(", "ImageUploaded"][..],
+            &[
+                "SELECT state",
+                "validate_upload_bytes(",
+                "write_blob(",
+                "ImageUploaded",
+            ][..],
         ),
         (
             THREADS_COMPOSE_RS,

@@ -116,10 +116,8 @@ hs_needs_codegen() { # <newline-separated suites>
     return 1
 }
 
-# True when the main-check setting the engine names means a main check covers
-# this workspace: `here` or `another-host`. The round then leaves the slow
-# suites to it (ADR 0694). Anything else, an empty answer included, is `off`.
-hs_main_check_covers() { # <setting>
+# A covering main check lets the round leave the slow suites to it (ADR 0694).
+hs_main_check_covers() { # <coverage>
     case "${1:-}" in
         here | another-host) return 0 ;;
     esac
@@ -141,8 +139,8 @@ hs_branch_paths() { # <root> <harden-scope.sh>
             [ "$("$lucidos" hardened tier 2>/dev/null)" = full ] &&
                 paths=$(cd "$root" && "$scope" --lane-suite-paths "$marker")
         else
-            heads=$("$lucidos" hardened reviewed-heads 2>/dev/null) && [ -n "$heads" ] &&
-                paths=$(cd "$root" && HARDEN_REVIEWED_HEADS="$heads" "$scope" --suite-paths main)
+            heads=$(cd "$root" && "${HS_REVIEWED_HEADS_CMD:-$scope}" --reviewed-heads 2>/dev/null) &&
+                [ -n "$heads" ] && paths=$(cd "$root" && HARDEN_REVIEWED_HEADS="$heads" "$scope" --suite-paths main)
         fi
         if [ -n "$paths" ]; then
             printf '%s\n' "$paths"
@@ -246,19 +244,23 @@ crates/lucidos-store/src/core/git/mod.rs 1
 crates/lucidos-agent-session/src/engine/agent_session/lifecycle_tests/propose.rs 1
 crates/lucidos-agent-session/src/engine/agent_session/prompts.rs 6
 crates/lucidos-landing/src/engine/change_ops_emitters.rs 4
-crates/lucidos-landing/src/engine/change_ops_withheld_work_tests.rs 4
-crates/lucidos-engine/src/engine/event_bus_engine_tests/proposed_apply_cycle.rs 1
-crates/lucidos-engine/src/engine/frontend_refresh.rs 1
+crates/lucidos-landing/src/engine/change_ops_withheld_work_tests.rs 15
+crates/lucidos-engine/tests/event_bus_engine_tests/proposed_apply_cycle.rs 1
+crates/lucidos-engine-boot/src/engine/frontend_refresh.rs 1
 crates/lucidos-core/src/engine/git_ops/plan_marker.rs 1
-crates/lucidos-engine/src/engine/git_ops_tests/plan_approval.rs 5
+crates/lucidos-git/tests/git_ops_tests/plan_approval.rs 5
 crates/lucidos-engine/src/engine/handoff_state.rs 1
-crates/lucidos-engine/src/engine/plan_lifecycle.rs 17
+crates/lucidos-engine/tests/kernel_inline/plan_lifecycle_tests.rs 17
 crates/lucidos-chat/src/engine/successor.rs 1
 crates/lucidos-chat/src/engine/successor_tests.rs 7
 crates/lucidos-wire-codegen/src/tests.rs 1
 crates/lucidos-events/src/engine/thread_lifecycle_tests/invariants.rs 1
-crates/lucidos-engine/src/engine/approved_plan_tests.rs 3
-crates/lucidos-agent-claude-code/src/startup_instructions/tests.rs 3'
+crates/lucidos-landing/src/engine/approved_plan_tests.rs 3
+crates/lucidos-agent-claude-code/src/startup_instructions/tests.rs 3
+crates/lucidos-git/tests/git_ops_suite/harden_marker.rs 1
+crates/lucidos-agent-session/src/engine/agent_session/apply_now.rs 1
+crates/lucidos-cli/src/planned.rs 3
+crates/lucidos-api/src/api/mod.rs 3'
 
 # Print "path count" for each source file that may read a safe path and is not
 # in HS_READ_CHECK_KNOWN at that count. Returns 1 when it prints anything, and
@@ -491,6 +493,9 @@ crates/lucidos-core/src crates/lucidos-engine-boot
 crates/lucidos-events/src crates/lucidos-wire-codegen
 crates/lucidos-events/src crates/lucidos-engine-boot
 crates/lucidos-store/src crates/lucidos-engine-boot
+crates/lucidos-agent-runtime/src crates/lucidos-core
+crates/lucidos-agent-runtime/src crates/lucidos-engine
+crates/lucidos-agent-runtime/src crates/lucidos-api
 crates/lucidos-content/src crates/lucidos-core
 crates/lucidos-content/src crates/lucidos-engine
 crates/lucidos-content/src crates/lucidos-api
@@ -975,19 +980,24 @@ hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest
             scripts/codegen.sh | scripts/lib/codegen*.sh | scripts/lib/codegen_blocks.py | crates/lucidos-engine/build.rs | crates/lucidos-store/build.rs) codegen=1 ;;
             install.sh | uninstall.sh | scripts/lib/service.sh | scripts/lib/stage_runtime*.sh | \
                 scripts/lib/stage_runtime*.py | scripts/lib/linux_dev_install_test.py | scripts/build-headless.sh | scripts/lib/install_test.sh | \
-                scripts/lib/headless_tarball.sh | scripts/lib/install_common.sh) install=1 ;;
+                scripts/lib/headless_tarball.sh | scripts/lib/install_common.sh | scripts/lib/storage_root.sh | \
+                scripts/lib/loopback_curl.sh | scripts/sync-installer-libs.sh | scripts/lib/sync_installer_libs_test.sh | \
+                scripts/lib/release_signature*.sh | SECURITY.md) install=1 ;;
             scripts/release.sh | scripts/lib/release_draft.sh | scripts/lib/release_channel* | \
+                scripts/lib/release_sums*.sh | scripts/release-signing-key.sh | scripts/lib/release_signing.sh | \
                 scripts/lib/update_channel_feed* | scripts/lib/local_channel* | scripts/publish-local-channel.sh | \
                 scripts/lib/release_tree.sh | scripts/lib/release_tree_push_test.sh | scripts/lib/release_abandon*.sh | \
                 scripts/lib/release_draft_test.sh | scripts/lib/release_rc_gate_test.sh) release=1 ;;
             scripts/harden-suites.sh | scripts/lib/harden_suites*.sh | scripts/lib/proc_tree.sh | scripts/lib/touched_specs*.sh | \
                 scripts/lib/e2e_projects.sh | scripts/lib/e2e_flaky.sh) self=1 ;;
-            scripts/harden-scope.sh | scripts/lib/harden_scope_test.sh) scope=1 ;;
+            scripts/harden-scope.sh | scripts/lib/harden_scope_test.sh | scripts/lib/factory_evidence*.py | \
+                plugins/software-factory-plan-rule/scripts/plan_rule.py) scope=1 ;;
             # The engine's own sandbox wiring, the confined Claude profile, and
             # the script that runs the tests.
             crates/lucidos-store/src/core/agent_sandbox* | crates/lucidos-store/src/runtime/agent_sandbox* | \
                 crates/lucidos-store/tests/agent_sandbox* | \
-                crates/lucidos-engine/src/runtime/agent_sandbox* | crates/lucidos-runtime/src/runtime/python.rs | \
+                crates/lucidos-engine/tests/kernel_api_runtime/agent_sandbox* | \
+                crates/lucidos-runtime/src/runtime/python.rs | \
                 crates/lucidos-runtime/src/runtime/browser/* | crates/lucidos-cli/src/claude_profile.rs | \
                 scripts/confinement-tests.sh | scripts/lib/confinement_tests_test.sh) confinement=1 ;;
         esac
@@ -1198,16 +1208,29 @@ hs_touched_suite_command() { # <suite> <state>
     fi
 }
 
+hs_agents_command() { # <mode> <state-dir>
+    local extra module has_codex="" cmd="./scripts/test-engine.sh --agents" skips=""
+    for extra in $(hs_extra_engine_libraries "$(hs_state_reach "$2" 2>/dev/null)"); do
+        cmd="$cmd --package $extra"
+        [ "$extra" = lucidos-agent-codex ] && has_codex=1
+    done
+    if [ "$1" = early ] && [ -n "$has_codex" ]; then
+        for module in $HS_DRIVER_MODULES; do skips="$skips --skip $module"; done
+        cmd="$cmd -- --$skips"
+    fi
+    echo "$cmd"
+}
+
 # The engine tests a failed round named, by exact name.
-hs_engine_tests_command() { # <names-file> <suite>
-    local package=""
+hs_engine_tests_command() { # <state-dir> <suite>
+    local cmd="./scripts/test-engine.sh"
     case "$2" in
-        core) package=" --core" ;;
-        engine) package=" --engine" ;;
-        driver) package=" --package lucidos-agent-codex" ;;
-        agents) package=" --agents" ;;
+        core) cmd="$cmd --core" ;;
+        engine) cmd="$cmd --engine" ;;
+        driver) cmd="$cmd --package lucidos-agent-codex" ;;
+        agents) cmd="$(hs_agents_command normal "$1")" ;;
     esac
-    echo "./scripts/test-engine.sh$package -- -- --exact $(tr '\n' ' ' < "$1" | sed 's/ *$//')"
+    echo "$cmd -- -- --exact $(tr '\n' ' ' < "$1/$2.retry" | sed 's/ *$//')"
 }
 
 # The suites whose failed tests hs_failed_tests can name.
@@ -1346,7 +1369,7 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
         return 0
     fi
     if [ -s "$state/$suite.retry" ] && hs_names_engine_tests "$suite"; then
-        hs_engine_tests_command "$state/$suite.retry" "$suite"
+        hs_engine_tests_command "$state" "$suite"
         return 0
     fi
     case "$suite" in
@@ -1369,18 +1392,7 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
             fi
             ;;
         core) echo "./scripts/test-engine.sh --core" ;;
-        agents)
-            local extra has_codex="" cmd="./scripts/test-engine.sh --agents"
-            for extra in $(hs_extra_engine_libraries "$(hs_state_reach "$state" 2>/dev/null)"); do
-                cmd="$cmd --package $extra"
-                [ "$extra" = lucidos-agent-codex ] && has_codex=1
-            done
-            if [ "$mode" = early ] && [ -n "$has_codex" ]; then
-                for m in $HS_DRIVER_MODULES; do skips="$skips --skip $m"; done
-                cmd="$cmd -- --$skips"
-            fi
-            echo "$cmd"
-            ;;
+        agents) hs_agents_command "$mode" "$state" ;;
         codegen-step) echo "./scripts/codegen.sh" ;;
         knowhow-generated) echo "./scripts/check-knowhow-generated.sh --cached-only" ;;
         app-lib) echo "cargo test --locked -p lucidos-app --lib" ;;
@@ -1395,10 +1407,10 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
         vitest) echo "cd crates/lucidos-app && npm test --ignore-scripts" ;;
         first-paint) echo "cd crates/lucidos-app && node first-paint-growth.mjs check" ;;
         e2e-touched | e2e-touched-webkit) hs_touched_suite_command "$suite" "$state" ;;
-        install) echo "bash scripts/lib/install_test.sh" ;;
-        release) hs_fixture_command scripts/lib/release_draft_test.sh scripts/lib/release_rc_gate_test.sh scripts/lib/local_channel_test.sh scripts/lib/release_channel_test.sh scripts/lib/update_channel_feed_test.sh scripts/lib/release_tree_push_test.sh scripts/lib/release_abandon_test.sh scripts/lib/release_prune_test.sh ;;
+        install) echo "./scripts/sync-installer-libs.sh --check && bash scripts/lib/sync_installer_libs_test.sh && bash scripts/lib/release_signature_test.sh && bash scripts/lib/install_test.sh" ;;
+        release) hs_fixture_command scripts/lib/release_draft_test.sh scripts/lib/release_sums_test.sh scripts/lib/release_rc_gate_test.sh scripts/lib/local_channel_test.sh scripts/lib/release_channel_test.sh scripts/lib/update_channel_feed_test.sh scripts/lib/release_tree_push_test.sh scripts/lib/release_abandon_test.sh scripts/lib/release_prune_test.sh ;;
         harden-suites) hs_fixture_command scripts/lib/harden_suites_test.sh scripts/lib/touched_specs_test.sh scripts/lib/harden_suites_commands_test.sh ;;
-        harden-scope) echo "bash scripts/lib/harden_scope_test.sh" ;;
+        harden-scope) echo "bash scripts/lib/harden_scope_test.sh && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/lib -p factory_evidence_test.py" ;;
         # A suite runs while the agent polls, and any later step on the thread
         # overtakes an owner card. So it raises none: with no grant and no
         # passing run at this commit it exits 75, and the agent then runs

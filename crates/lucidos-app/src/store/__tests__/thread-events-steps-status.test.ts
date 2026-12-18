@@ -459,6 +459,65 @@ describe('step outcome when a tool call never returned', () => {
       expect(steps.find(s => s.tool_use_id === 'tu-1')?.outcome).toBe('success');
     }
   });
+
+  it('auto_recovery_after_hang without ResponseAborted: killed tool call reads unfinished, both while resumed turn runs and after idle', () => {
+    const events = new Map<number, ThreadEvent>([
+      [1, { type: 'MessageReceived', text: 'approve and implement', _eventId: 'req-1', created: '2026-12-17T11:36:58Z' } as ThreadEvent],
+      [2, { type: 'SessionStarted', session_id: 's1', created: '2026-12-17T11:36:59Z' } as ThreadEvent],
+      [3, { type: 'CodingAgentToolCalled', name: 'Read', args: { file_path: 'a.rs' }, tool_use_id: 'tu-done', created: '2026-12-17T11:37:00Z' } as ThreadEvent],
+      [4, { type: 'CodingAgentToolResult', name: 'Read', result: 'ok', tool_use_id: 'tu-done', created: '2026-12-17T11:37:01Z' } as ThreadEvent],
+      [5, { type: 'CodingAgentToolCalled', name: 'Bash', args: { command: 'lucidos planned approve' }, tool_use_id: 'tu-killed', created: '2026-12-17T11:38:44Z' } as ThreadEvent],
+      [6, { type: 'ContinuationRequested', reason: 'auto_recovery_after_hang', channel: 'claude_code', created: '2026-12-17T11:38:45.253Z' } as ThreadEvent],
+      [7, { type: 'ContinuationStarted', reason: 'auto_recovery_after_hang', channel: 'claude_code', created: '2026-12-17T11:38:45.629Z' } as ThreadEvent],
+      [8, { type: 'CodingAgentToolCalled', name: 'Bash', args: { command: 'lucidos planned approve' }, tool_use_id: 'tu-resumed', created: '2026-12-17T11:38:57Z' } as ThreadEvent],
+    ]);
+    const exchanges = groupIntoExchanges(events);
+    expect(exchanges).toHaveLength(2);
+
+    for (const threadIdle of [false, true]) {
+      const inline = exchangeResponseEvents(exchanges[0], false, threadIdle)
+        .filter(e => e.type === 'step') as { tool_use_id?: string; outcome: string }[];
+      const list = exchangeSteps(exchanges[0], false, threadIdle) as unknown as { tool_use_id?: string; outcome: string }[];
+      for (const steps of [inline, list]) {
+        expect(steps.find(s => s.tool_use_id === 'tu-killed')?.outcome).toBe('unfinished');
+        expect(steps.find(s => s.tool_use_id === 'tu-done')?.outcome).toBe('success');
+      }
+    }
+  });
+
+  it('auto_recovery_after_hang ContinuationRequested before ContinuationStarted: killed tool call already reads unfinished', () => {
+    const events = new Map<number, ThreadEvent>([
+      [1, { type: 'MessageReceived', text: 'approve', created: '2026-12-17T11:36:58Z' } as ThreadEvent],
+      [2, { type: 'CodingAgentToolCalled', name: 'Bash', args: { command: 'lucidos planned approve' }, tool_use_id: 'tu-killed', created: '2026-12-17T11:38:44Z' } as ThreadEvent],
+      [3, { type: 'ContinuationRequested', reason: 'auto_recovery_after_hang', channel: 'claude_code', created: '2026-12-17T11:38:45Z' } as ThreadEvent],
+    ]);
+    const exchanges = groupIntoExchanges(events);
+    const inline = exchangeResponseEvents(exchanges[0], true, false)
+      .filter(e => e.type === 'step') as { tool_use_id?: string; outcome: string }[];
+    const list = exchangeSteps(exchanges[0], true, false) as unknown as { tool_use_id?: string; outcome: string }[];
+    for (const steps of [inline, list]) {
+      expect(steps.find(s => s.tool_use_id === 'tu-killed')?.outcome).toBe('unfinished');
+    }
+  });
+
+  it('ContinuationStarted superseding an unclosed exchange without ContinuationRequested: pending tool call reads unfinished', () => {
+    const events = new Map<number, ThreadEvent>([
+      [1, { type: 'MessageReceived', text: 'run', created: '2026-12-17T11:36:58Z' } as ThreadEvent],
+      [2, { type: 'CodingAgentToolCalled', name: 'Bash', args: { command: 'cargo test' }, tool_use_id: 'tu-killed', created: '2026-12-17T11:38:44Z' } as ThreadEvent],
+      [3, { type: 'ContinuationStarted', reason: 'user_clicked_continue', channel: 'claude_code', created: '2026-12-17T11:38:45Z' } as ThreadEvent],
+    ]);
+    const exchanges = groupIntoExchanges(events);
+    expect(exchanges).toHaveLength(2);
+
+    for (const threadIdle of [false, true]) {
+      const inline = exchangeResponseEvents(exchanges[0], false, threadIdle)
+        .filter(e => e.type === 'step') as { tool_use_id?: string; outcome: string }[];
+      const list = exchangeSteps(exchanges[0], false, threadIdle) as unknown as { tool_use_id?: string; outcome: string }[];
+      for (const steps of [inline, list]) {
+        expect(steps.find(s => s.tool_use_id === 'tu-killed')?.outcome).toBe('unfinished');
+      }
+    }
+  });
 });
 
 describe('tool description from event', () => {
@@ -650,7 +709,7 @@ describe('tool description from event', () => {
         type: 'ContextCaptured',
         producer: 'auxiliary',
         purpose,
-        model: 'gemini-3.8-flash',
+        model: 'gemini-4-carbon',
         context_window: 0,
         sections: [],
         tools: [],
@@ -1029,6 +1088,13 @@ describe('tool description from event', () => {
     expect(fullCommandForCCTool('update_todo', { items: [{ text: 'First', completed: true }] })).toBe('[x] First');
     expect(fullCommandForCCTool('report_intent', { intent: 'Checking step rendering' })).toBe('Checking step rendering');
     expect(fullCommandForCCTool('sql', { query: 'SELECT * FROM todos' })).toBe('SELECT * FROM todos');
+  });
+
+  it('describes raw Copilot patches in both the step and its detail', () => {
+    const patch = '*** Begin Patch\n*** Update File: src/lib.rs\n@@\n+updated\n*** End Patch';
+    expect(describeCCTool('apply_patch', patch)).toBe('Edit lib.rs');
+    expect(fullCommandForCCTool('apply_patch', patch)).toBe('Edit src/lib.rs');
+    expect(describeCCTool('apply_patch', 'no file headers')).toBe('Apply file changes');
   });
 
   it('describeCCTool labels Copilot tools like Rust does', () => {

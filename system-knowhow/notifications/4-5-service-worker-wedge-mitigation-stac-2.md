@@ -96,7 +96,7 @@ The SW push handler (`sw.js`, `push` event) branches on `data.wake === true`. It
 
 ### Troubleshooting: push tap works on one device but not another (stale cached manifest)
 
-**Symptom.** Tapping an OS push **navigates and marks read on one device** (a freshly installed PWA) but **silently does neither** on another. Both run the **same engine binary and frontend bundle**. The in-app router is fine (an inbox row or an "Open <app>" button works). The failure repeats per device, not at random.
+**Symptom.** Tapping an OS push **navigates and marks read on one device** (a freshly installed PWA) but **silently does neither** on another. Both run the **same engine binary and frontend bundle**. The in-app router is fine (a row in the Notifications panel or an "Open <app>" button works). The failure repeats per device, not at random.
 
 **Root cause.** iOS Safari snapshots `crates/lucidos-app/public/manifest.json` at **"Add to Home Screen" time** and never refreshes it without a reinstall.
 - iOS needs `launch_handler: { client_mode: "navigate-existing" }` to *navigate* a backgrounded PWA window on a push tap, not merely focus it. The field landed **2026-05-22**, with Layer 1.

@@ -120,8 +120,8 @@ export function DebuggingSection() {
             </p>
             <p>Per-device, persisted locally, takes effect immediately.</p>
             <p>
-              While motion is reduced, by Motion in Settings → Appearance or by
-              this device's own setting, animations are off and this has no effect.
+              This has no effect when Motion in Settings → Appearance &amp; Behavior or
+              this device's own setting turns animations off.
             </p>
           </Explainer>
         </span>

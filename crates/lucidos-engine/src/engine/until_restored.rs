@@ -1,6 +1,6 @@
 //! INVARIANT: A driver that recovery restores holds every message until the restore.
-//! The landing lane and the main check both start their driver before their
-//! recovery runs. A message handled first would act on an empty state.
+//! The landing lane starts its driver before recovery runs.
+//! A message handled first would act on an empty state.
 
 #[derive(Debug)]
 pub struct UntilRestored<T> {

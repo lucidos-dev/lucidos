@@ -1,3 +1,9 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use image::{codecs::jpeg::JpegEncoder, DynamicImage};
+use lucidos_events::engine::chat_image::is_llm_supported_image_mime;
+
+use crate::core::blobs::decode_image_with_orientation;
+
 pub use lucidos_events::engine::chat_image::{
     ChatImage, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_DIMENSION,
 };
@@ -5,115 +11,130 @@ pub use lucidos_events::engine::chat_image::{
 const PROVIDER_MAX_IMAGE_SIDE: u32 = 8000;
 
 pub trait ChatImageExt {
-    fn compress(self) -> Self;
-    fn fit_for_llm(self) -> Self;
+    fn try_fit_for_llm(self) -> Result<Self, String>
+    where
+        Self: Sized;
 }
 
 impl ChatImageExt for ChatImage {
-    fn compress(self) -> Self {
-        use base64::Engine as _;
-        use image::GenericImageView;
-
-        let raw = match base64::engine::general_purpose::STANDARD.decode(&self.base64) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                crate::log_legacy!("[Image] base64 decode failed, skipping compression: {}", e);
-                return self;
+    fn try_fit_for_llm(mut self) -> Result<Self, String> {
+        let (mime, image) = decode(&self)?;
+        if is_llm_supported_image_mime(mime)
+            && self.base64.len() <= MAX_IMAGE_BASE64_BYTES
+            && image.width().max(image.height()) <= PROVIDER_MAX_IMAGE_SIDE
+        {
+            if self.mime_type != mime {
+                self.mime_type = mime.to_owned();
             }
-        };
-
-        let img = match image::load_from_memory(&raw) {
-            Ok(img) => img,
-            Err(e) => {
-                crate::log_legacy!("[Image] image decode failed, skipping compression: {}", e);
-                return self;
-            }
-        };
-
-        let img = crate::core::blobs::apply_exif_orientation(&raw, img);
-
-        let (orig_w, orig_h) = img.dimensions();
-        let orig_base64_len = self.base64.len();
-
-        let img = if orig_w > MAX_IMAGE_DIMENSION || orig_h > MAX_IMAGE_DIMENSION {
-            img.resize(
-                MAX_IMAGE_DIMENSION,
-                MAX_IMAGE_DIMENSION,
-                image::imageops::FilterType::Lanczos3,
-            )
-        } else {
-            img
-        };
-
-        let (new_w, new_h) = img.dimensions();
-
-        let mut jpeg_buf = std::io::Cursor::new(Vec::new());
-        if let Err(e) = img.write_to(&mut jpeg_buf, image::ImageFormat::Jpeg) {
-            crate::log_legacy!("[Image] JPEG encoding failed: {}", e);
-            return self;
+            return Ok(self);
         }
-
-        let mut jpeg_bytes = jpeg_buf.into_inner();
-        let mut encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
-
-        let mut scale: f64 = 0.8;
-        while encoded.len() > MAX_IMAGE_BASE64_BYTES && scale > 0.1 {
-            let sw = ((new_w as f64) * scale).max(1.0) as u32;
-            let sh = ((new_h as f64) * scale).max(1.0) as u32;
-            let resized = img.resize(sw, sh, image::imageops::FilterType::Lanczos3);
-            let mut buf = std::io::Cursor::new(Vec::new());
-            if resized.write_to(&mut buf, image::ImageFormat::Jpeg).is_ok() {
-                jpeg_bytes = buf.into_inner();
-                encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
-            }
-            scale *= 0.7;
-        }
-
-        crate::log_legacy!(
-            "[Image] {}x{} ({} KB) → {}x{} ({} KB)",
-            orig_w,
-            orig_h,
-            orig_base64_len / 1024,
-            new_w,
-            new_h,
-            encoded.len() / 1024
-        );
-
-        ChatImage {
-            base64: encoded,
-            mime_type: "image/jpeg".to_string(),
-        }
-    }
-
-    /// INVARIANT: Fit this image to what a model accepts. It runs [`compress`] when the
-    /// base64 payload is over `MAX_IMAGE_BASE64_BYTES` or either side is over
-    /// `PROVIDER_MAX_IMAGE_SIDE`. Otherwise it returns the image untouched, in
-    /// its original format, with no quality loss.
-    ///
-    /// This is the single decision point for "can this image go to a model".
-    /// Every LLM-bound image path routes through it: chat message blocks, the
-    /// image-description pass, `read_file` and `view_image`. A full-page
-    /// screenshot is often under the byte limit but over the side limit.
-    ///
-    /// [`compress`]: ChatImage::compress
-    fn fit_for_llm(self) -> Self {
-        if self.base64.len() > MAX_IMAGE_BASE64_BYTES || exceeds_provider_max_side(&self) {
-            self.compress()
-        } else {
-            self
-        }
+        encode_jpeg_under_limit(&image, MAX_IMAGE_BASE64_BYTES)
     }
 }
 
-fn exceeds_provider_max_side(image: &ChatImage) -> bool {
-    use base64::Engine as _;
+fn decode(image: &ChatImage) -> Result<(&'static str, std::sync::Arc<DynamicImage>), String> {
+    let bytes = STANDARD
+        .decode(&image.base64)
+        .map_err(|_| "Invalid base64 in image".to_string())?;
+    decode_image_with_orientation(&bytes).map_err(|error| error.to_string())
+}
 
-    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&image.base64) else {
-        return false;
+pub fn encode_jpeg_under_limit(
+    image: &DynamicImage,
+    max_base64_bytes: usize,
+) -> Result<ChatImage, String> {
+    let mut rgb = if image.width().max(image.height()) > MAX_IMAGE_DIMENSION {
+        image
+            .thumbnail(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION)
+            .to_rgb8()
+    } else {
+        image.to_rgb8()
     };
-    image::ImageReader::new(std::io::Cursor::new(raw))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
-        .is_some_and(|(w, h)| w.max(h) > PROVIDER_MAX_IMAGE_SIDE)
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        JpegEncoder::new(&mut bytes)
+            .encode_image(&rgb)
+            .map_err(|error| format!("Could not encode image as JPEG: {error}"))?;
+        if bytes.len().div_ceil(3) * 4 <= max_base64_bytes {
+            return Ok(ChatImage {
+                base64: STANDARD.encode(bytes),
+                mime_type: "image/jpeg".into(),
+            });
+        }
+        if rgb.width().max(rgb.height()) <= 1 {
+            return Err("Could not fit image under the provider's byte limit".into());
+        }
+        rgb = image::imageops::thumbnail(
+            &rgb,
+            (rgb.width() * 3 / 4).max(1),
+            (rgb.height() * 3 / 4).max(1),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::ImageFormat;
+    use std::io::Cursor;
+
+    fn encoded_image(format: ImageFormat, width: u32, height: u32) -> ChatImage {
+        let pixels = DynamicImage::new_rgba8(width, height);
+        let mut buffer = Cursor::new(Vec::new());
+        if format == ImageFormat::Jpeg {
+            pixels.to_rgb8().write_to(&mut buffer, format).unwrap();
+        } else {
+            pixels.write_to(&mut buffer, format).unwrap();
+        }
+        ChatImage {
+            base64: STANDARD.encode(buffer.into_inner()),
+            mime_type: format.to_mime_type().into(),
+        }
+    }
+
+    #[test]
+    fn llm_formats_pass_through_byte_identically_and_mislabelling_is_corrected() {
+        for format in [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::Gif,
+            ImageFormat::WebP,
+        ] {
+            let mut image = encoded_image(format, 4, 2);
+            image.mime_type = "unknown".into();
+            let fitted = image.clone().try_fit_for_llm().unwrap();
+            assert_eq!(fitted.mime_type, format.to_mime_type());
+            assert_eq!(fitted.base64, image.base64);
+        }
+    }
+
+    #[test]
+    fn llm_fit_converts_nonportable_rgba_and_oversized_images() {
+        for (format, width) in [
+            (ImageFormat::Tiff, 4),
+            (ImageFormat::Bmp, 4),
+            (ImageFormat::Ico, 4),
+            (ImageFormat::Png, PROVIDER_MAX_IMAGE_SIDE + 1),
+        ] {
+            let fitted = encoded_image(format, width, 2).try_fit_for_llm().unwrap();
+            assert_eq!(fitted.mime_type, "image/jpeg");
+            assert!(fitted.base64.len() <= MAX_IMAGE_BASE64_BYTES);
+            let decoded =
+                image::load_from_memory(&STANDARD.decode(fitted.base64).unwrap()).unwrap();
+            assert!(decoded.width().max(decoded.height()) <= PROVIDER_MAX_IMAGE_SIDE);
+        }
+    }
+
+    #[test]
+    fn llm_fit_never_returns_invalid_or_unsupported_bytes() {
+        for base64 in ["?", "AAAA", "iVBORw0KGgo=", "JVBERi0xLjc="] {
+            assert!(ChatImage {
+                base64: base64.into(),
+                mime_type: "image/png".into()
+            }
+            .try_fit_for_llm()
+            .is_err());
+        }
+    }
 }

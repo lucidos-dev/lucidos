@@ -1,8 +1,9 @@
-use super::super::change_ops::{branch_is_hardened, ProposeOutcome};
+use super::super::change_ops::ProposeOutcome;
 use super::super::git_ops::{
-    add_paths_to_worktree_exclude, commit_worktree_or_err, default_local_branch,
-    describe_branch_changes, files_require_restart, find_worktree_for_branch, git_cmd, git_ran_ok,
-    main_worktree, proposal_files_for_branch, worktrees_dir, WorktreeLookup,
+    add_paths_to_worktree_exclude, branch_changed_files_checked, branch_head_sha,
+    commit_worktree_or_err, default_local_branch, describe_branch_changes, files_require_restart,
+    find_worktree_for_branch, git_cmd, git_ran_ok, main_worktree, proposal_files_for_branch,
+    worktrees_dir, HardenCertificate, HardenTier, WorktreeLookup,
 };
 use super::super::thread_events::{EngineReason, EventChannel, MessageOrigin};
 use super::super::thread_lifecycle::ThreadStatus;
@@ -11,6 +12,7 @@ use super::*;
 use crate::engine::branch_recovery_queries::{
     branch_classification_sql, restored_recovery_branches,
 };
+use crate::engine::continuation_queries::thread_has_unactuated_start_approval;
 use crate::engine::question_park_sql::thread_has_unanswered_question;
 use crate::engine::session_queries::change_description_fallback;
 use crate::engine::switch_recovery_sql::{
@@ -35,26 +37,42 @@ pub struct BranchProposalDetails {
     pub description: String,
     pub hardened: bool,
     pub requires_restart: bool,
+    pub head: Option<String>,
 }
 
 pub async fn branch_proposal_details(
     pool: &sqlx::PgPool,
-    changes: &crate::core::changes_projection::ChangesProjection,
     thread_id: Uuid,
     branch_name: &str,
     repo_root: &Path,
     changed_files: &[String],
 ) -> BranchProposalDetails {
-    let fallback = change_description_fallback(pool, thread_id, branch_name).await;
-    let base = default_local_branch(repo_root).await;
-    let log_range = format!("{}..{}", base, branch_name);
-    let description = describe_branch_changes(repo_root, &log_range, &fallback, None).await;
-    let hardened = branch_is_hardened(pool, changes, repo_root, branch_name).await;
+    let head = branch_head_sha(repo_root, branch_name).await;
+    let description =
+        branch_proposal_description(pool, thread_id, branch_name, repo_root, head.as_deref()).await;
+    let certificate = HardenCertificate::load(pool, repo_root, branch_name).await;
+    let hardened = head
+        .as_ref()
+        .is_some_and(|sha| certificate.is_some_and(|c| c.covers(sha, HardenTier::Full)));
     BranchProposalDetails {
         description,
         hardened,
         requires_restart: files_require_restart(changed_files),
+        head,
     }
+}
+
+async fn branch_proposal_description(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    branch_name: &str,
+    repo_root: &Path,
+    head: Option<&str>,
+) -> String {
+    let fallback = change_description_fallback(pool, thread_id, branch_name).await;
+    let base = default_local_branch(repo_root).await;
+    let log_range = format!("{}..{}", base, head.unwrap_or(branch_name));
+    describe_branch_changes(repo_root, &log_range, &fallback, None).await
 }
 
 fn worktrees_scan_prefix(workspace: &Path) -> String {
@@ -114,13 +132,19 @@ pub(crate) impl LucidosEngine {
             !changed_files.is_empty(),
             "propose_branch_work called with empty file list; caller must filter"
         );
-        let details = branch_proposal_details(
+        let head = branch_head_sha(repo_root, branch_name)
+            .await
+            .ok_or("Could not resolve the branch head for recovery")?;
+        let files = branch_changed_files_checked(repo_root, &head).await?;
+        if files.is_empty() {
+            return Ok(ProposeOutcome::Unfinished);
+        }
+        let description = branch_proposal_description(
             self.pool(),
-            self.changes(),
             thread_id,
             branch_name,
             repo_root,
-            changed_files,
+            Some(&head),
         )
         .await;
         self.propose_turn_work(
@@ -128,11 +152,11 @@ pub(crate) impl LucidosEngine {
                 thread_id,
                 branch_name,
                 repo_root: &repo_root.to_string_lossy(),
-                description: &details.description,
-                files: changed_files,
-                requires_restart: details.requires_restart,
+                description: &description,
+                files: &files,
+                requires_restart: files_require_restart(&files),
                 channel: EventChannel::CODING_AGENT,
-                hardened: details.hardened,
+                head_sha: Some(&head),
                 origin,
             },
             finished,
@@ -710,6 +734,9 @@ pub(crate) impl LucidosEngine {
                     );
                     return;
                 }
+                if thread_has_unactuated_start_approval(engine.pool(), thread_id).await {
+                    return;
+                }
                 let Ok(coding_agent) =
                     engine
                         .thread_coding_agent(thread_id)
@@ -982,6 +1009,9 @@ pub(crate) impl LucidosEngine {
                     thread_id,
                     branch_name
                 );
+                continue;
+            }
+            if thread_has_unactuated_start_approval(self.pool(), thread_id).await {
                 continue;
             }
 
@@ -1439,7 +1469,7 @@ pub async fn settle_orphaned_live_threads(
          OR (ts.status = {waiting} AND NOT {open_card})",
         running = ThreadStatus::Running.sql_literal(),
         waiting = ThreadStatus::WaitingForUserAnswer.sql_literal(),
-        open_card = crate::engine::question_park_sql::open_card_exists_sql("ts.thread_id::text"),
+        open_card = crate::engine::question_park_sql::open_card_exists_sql("ts.thread_id"),
     ))
     .fetch_all(pool)
     .await
@@ -1472,6 +1502,9 @@ async fn settle_one_orphaned_live_thread(
     use crate::engine::ports::chat::{emit_restart_abort, start_channel, RESTART_INTERRUPTED_TEXT};
 
     if super::super::successor::between_successor_sessions(pool, tid).await? {
+        return Ok(());
+    }
+    if thread_has_unactuated_start_approval(pool, tid).await {
         return Ok(());
     }
 

@@ -644,3 +644,69 @@ fn change_apply_failed_accepts_legacy_rows_without_landing_metadata() {
     assert!(wire.get("post_merge_sha").is_none());
     assert!(wire.get("landing_merge_sha").is_none());
 }
+
+#[test]
+fn change_apply_requested_accepts_legacy_rows_without_attempt_or_commit_sha() {
+    let event: ThreadEvent = serde_json::from_value(json!({
+        "type": "ChangeApplyRequested",
+        "change_id": "change-1",
+        "branch_name": "claude-code/test",
+        "repo_root": "/repo",
+    }))
+    .unwrap();
+    match &event {
+        ThreadEvent::ChangeApplyRequested {
+            attempt,
+            commit_sha,
+            snapshot_sha,
+            files,
+            batch_id,
+            ..
+        } => {
+            assert_eq!(*attempt, 0);
+            assert!(commit_sha.is_none());
+            assert!(snapshot_sha.is_none());
+            assert!(files.is_none());
+            assert!(batch_id.is_none());
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+    let wire = serde_json::to_value(event).unwrap();
+    assert_eq!(wire["attempt"], 0);
+    assert!(wire.get("commit_sha").is_none());
+    assert!(wire.get("batch_id").is_none());
+}
+
+#[test]
+fn change_apply_answered_round_trips_and_tolerates_unknown_status() {
+    use crate::engine::thread_events::ApplyAnswerStatus;
+    let event = ThreadEvent::ChangeApplyAnswered {
+        change_id: "change-1".into(),
+        status: ApplyAnswerStatus::Queued,
+        request_sequence: Some(42),
+    };
+    let wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(wire["type"], "ChangeApplyAnswered");
+    assert_eq!(wire["change_id"], "change-1");
+    assert_eq!(wire["status"], "queued");
+    assert_eq!(wire["request_sequence"], 42);
+
+    let future: ThreadEvent = serde_json::from_value(json!({
+        "type": "ChangeApplyAnswered",
+        "change_id": "change-1",
+        "status": "brand_new_status",
+    }))
+    .unwrap();
+    match future {
+        ThreadEvent::ChangeApplyAnswered {
+            change_id,
+            status,
+            request_sequence,
+        } => {
+            assert_eq!(change_id, "change-1");
+            assert_eq!(status, ApplyAnswerStatus::Unknown);
+            assert_eq!(request_sequence, None);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+}

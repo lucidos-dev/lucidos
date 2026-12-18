@@ -45,10 +45,11 @@ function stripDiffPathPrefix(candidate: string, prefix: string): string | undefi
   return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : undefined;
 }
 
-function patchFileChanges(a: Record<string, unknown>): { verb: string; path: string }[] {
+function patchFileChanges(args: unknown): { verb: string; path: string }[] {
+  const fields = args as Record<string, unknown> | null | undefined;
+  const bodies = typeof args === 'string' ? [args] : PATCH_BODY_KEYS.map(key => fields?.[key]);
   const changes: { verb: string; path: string }[] = [];
-  for (const key of PATCH_BODY_KEYS) {
-    const body = a[key];
+  for (const body of bodies) {
     if (typeof body !== 'string') continue;
     let pendingOld: string | undefined;
     for (const rawLine of body.split('\n')) {
@@ -251,7 +252,7 @@ export function fullCommandForCCTool(name: string, args: unknown): string | unde
     case 'str_replace_editor': return filePathArg(a);
     case 'list_dir': return firstNonEmptyString(a, DIR_PATH_KEYS);
     case 'apply_patch': {
-      const changes = patchFileChanges(a);
+      const changes = patchFileChanges(args);
       if (changes.length > 0) return changes.map(c => `${c.verb} ${c.path}`).join('\n');
       return filePathArg(a);
     }
@@ -473,7 +474,7 @@ export function describeCCTool(name: string, args: unknown): string {
       return p ? `Write ${basename(p)}` : 'Write file';
     }
     case 'apply_patch': {
-      const changes = a ? patchFileChanges(a) : [];
+      const changes = patchFileChanges(args);
       if (changes.length > 0) return formatFileChangesLabel(changes, 'Apply file changes');
       const p = a ? filePathArg(a) : undefined;
       return p ? `Edit ${basename(p)}` : 'Apply file changes';

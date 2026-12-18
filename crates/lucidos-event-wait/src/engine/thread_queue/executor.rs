@@ -310,22 +310,27 @@ impl ThreadQueueExecutor for EngineThreadQueueExecutor {
         // inline on whichever task submitted. A trigger fire spawning a
         // sub-thread would otherwise stamp its own marker here, and never wake
         // on the child it asked for. See `EventBus::emit_as_trigger`.
+        let meta = EventMeta {
+            channel: Some(EventChannel::Chat),
+            ..EventMeta::NONE
+        };
+        let observed_event = event.clone();
+        let observed_meta = meta.clone();
         let result = engine
             .event_bus
             .emit_as_trigger(
                 crate::engine::event_bus::BusEvent::Thread {
                     thread_id: child_thread_id,
                     event,
-                    meta: EventMeta {
-                        channel: Some(EventChannel::Chat),
-                        ..EventMeta::NONE
-                    },
+                    meta,
                 },
                 None,
             )
             .await;
         let ThreadQueueRequest::SubThread {
-            pre_emitted_origin, ..
+            pre_emitted_origin,
+            hook_args,
+            ..
         } = request
         else {
             return;
@@ -333,6 +338,16 @@ impl ThreadQueueExecutor for EngineThreadQueueExecutor {
         match result {
             Ok(Some(emit)) => {
                 *pre_emitted_origin = Some(emit.event_id);
+                engine
+                    .event_bus
+                    .observe_first_message(
+                        child_thread_id,
+                        &observed_event,
+                        &observed_meta,
+                        hook_args,
+                        None,
+                    )
+                    .await;
                 if let Some(parent) = parent_thread_id {
                     engine
                         .mcp_manager()
@@ -1625,6 +1640,66 @@ mod tests {
         .unwrap();
         assert_eq!(recorded, 0);
         engine.pool().close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn eager_sub_thread_observation_forwards_supplied_hook_args() {
+        use crate::core::event_hooks::{HookArgs, HookVerdict};
+        use crate::test_support::{
+            arm_observing_hook, setup_test_db, teardown_test_db, FakeHookAsker,
+        };
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = crate::engine_test_support::boot_mock_engine(&db).await;
+        let asker = FakeHookAsker::new(HookVerdict::allowed(Vec::new()));
+        engine
+            .event_bus
+            .install_event_hook_asker(asker.clone())
+            .await
+            .unwrap();
+        arm_observing_hook(&engine.event_bus, "obs-gate", "MessageReceived").await;
+
+        let child = Uuid::new_v4();
+        let mut hook_args = HookArgs::new();
+        hook_args.insert("ticket".into(), "LIN-99".into());
+        let mut request = ThreadQueueRequest::SubThread {
+            hook_args,
+            depth: 0,
+            prompt: "observed work".into(),
+            child_thread_id: child,
+            parent_thread_id: None,
+            spawning_event_id: None,
+            wake_mode: None,
+            title: None,
+            model: None,
+            reasoning_effort: None,
+            provider: None,
+            pre_emitted_origin: None,
+            origin: spawning_thread_link(Uuid::new_v4()),
+        };
+        let service = EventWaitServiceImpl::new(&engine).await;
+        EngineThreadQueueExecutor::new(std::sync::Arc::downgrade(&service))
+            .prepare(&mut request)
+            .await;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while asker.asked_args().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for eager sub-thread observing hook"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let received = asker.asked_args();
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            received[0].get("ticket").map(String::as_str),
+            Some("LIN-99")
+        );
+
+        engine.pool().close().await;
+        pool.close().await;
         teardown_test_db(&db).await;
     }
 }

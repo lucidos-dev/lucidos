@@ -155,6 +155,18 @@ Most of those have a namespace of their own, which is the better way to call
 them. The SDK's copy of the list is generated from `ROUTE_REACH` in
 `crates/lucidos-api/src/api/app_reach.rs`, so it cannot drift.
 
+`/api/v1/events/query?after_restore=true` returns only rows after the last
+snapshot restore boundary. The response has `events` and
+`restore_boundary_sequence` instead of a bare array. The sequence is `null`
+if the workspace has never been restored. An unreadable boundary returns 503.
+
+Raw HTTP clients can add `after_sequence` to read in ascending sequence order.
+The response includes a fixed `through_sequence` to send with subsequent pages.
+Restart the read if `generation`, `restore_id`, or the restore boundary changes.
+
+`GET /api/v1/triggers` includes a read-only `standing_instruction` flag per
+trigger. It reports whether the engine recognizes owner authorization.
+
 Denied, and why:
 
 | Denied | Why |

@@ -98,6 +98,27 @@ describe('change event row', () => {
     expect(text(fold.props.body as ComponentChildren)).toContain('merge conflict in a.ts');
   });
 
+  it.each([
+    'Lucidos restarted before this Apply finished, and the branch has changed since. Review the change, then apply it again.',
+    'Lucidos restarted before this Apply finished, and the thread is working again. Apply it when the thread is done.',
+    'Lucidos restarted twice before this Apply finished. Apply it again.',
+    'This workspace was restored from a snapshot before the Apply finished. Apply it again.',
+  ])('shows interrupted-apply failure copy unfolded: %s', (copy) => {
+    const row = changeEventRowBody({
+      ...base,
+      type: 'ChangeApplyFailed',
+      stateLabel: 'Failed',
+      tone: 'bad',
+      error: copy,
+    });
+    const state = byClass(row, 'event-row-state')!;
+    expect(text(state)).toBe('Failed');
+    expect(state.props['data-tone']).toBe('bad');
+    const fold = byType(row, EventRowFoldView)!;
+    expect(fold.props.open).toBe(true);
+    expect(text(fold.props.body as ComponentChildren)).toBe(copy);
+  });
+
   it('folds a change of several commits into a closed commit list', () => {
     const row = changeEventRowBody({ ...base, commits: ['feat: first', 'fix: second'] });
     const fold = byType(row, EventRowFoldView)!;

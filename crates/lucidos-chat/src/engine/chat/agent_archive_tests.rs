@@ -77,6 +77,7 @@ async fn a_waiting_caller_gets_the_archive_routes_refusal() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta {

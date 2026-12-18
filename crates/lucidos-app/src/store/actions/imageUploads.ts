@@ -8,10 +8,18 @@ import {
   uploadThreadBlob,
 } from '../../api/client';
 import { addAttachedImageHash, rememberSessionBlobUrl } from '../../components/chat/pastedImages';
+import { clearQueuedUploadSend } from '../../components/chat/prompt-input-helpers';
 import { errorDetail } from '../../utils/errorDetail';
+import {
+  needsImageTranscode,
+  prepareImageForUpload,
+  SVG_MIME,
+  type PreparedImage,
+} from '../../utils/imageTranscode';
 import { sha256Hex } from '../../utils/sha256Hex';
 import { generateUuid } from '../../utils/uuid';
 import { composeDrafts } from '../composeDrafts';
+import { serverComposeOf, serverComposeVersion } from '../composeSync';
 import { landedImages } from '../landedImages';
 import {
   addPendingUpload,
@@ -20,6 +28,7 @@ import {
   hasPendingUpload,
   pendingUploads,
   removePendingUpload,
+  replacePendingUploadFile,
   setPendingUploadContentHash,
   setPendingUploadState,
   type PendingUpload,
@@ -29,7 +38,10 @@ import {
   forgetPendingUploadRecord,
   markPendingUploadLanded,
   ownedPendingUploadRecords,
+  pendingUploadStorageVersion,
   persistPendingUpload,
+  releaseStoredPendingUpload,
+  replacePendingUpload,
   sendingImageHashes,
   type OwnedRecord,
 } from '../pendingUploadRecords';
@@ -46,19 +58,86 @@ const UPLOAD_FAILED_TOAST_KEY = 'image-upload-failed';
 
 const runs = new Map<string, AbortController>();
 
-export function attachPendingUpload(args: { threadId: string; file: File; bytes: ArrayBuffer }): Promise<void> {
-  const { threadId, file, bytes } = args;
+export function beginPendingUpload(threadId: string, file: File): string {
   const localId = generateUuid();
-  addPendingUpload(newPendingUpload(threadId, localId, file));
+  addPendingUpload(newPendingUpload(threadId, localId, file, false));
+  return localId;
+}
+
+export function abortPendingUpload(threadId: string, localId: string): boolean {
+  if (!hasPendingUpload(threadId, localId)) return false;
+  batch(() => {
+    clearQueuedUploadSend(threadId);
+    removePendingUpload(threadId, localId);
+  });
+  return true;
+}
+
+export async function attachPendingUpload(args: {
+  threadId: string;
+  localId?: string;
+  file: File;
+  bytes: ArrayBuffer;
+  prepare?: (file: File) => Promise<PreparedImage>;
+}): Promise<void> {
+  const { threadId, prepare } = args;
+  let { file, bytes } = args;
+  const localId = args.localId ?? generateUuid();
+  if (args.localId) {
+    if (!replacePendingUploadFile(threadId, localId, file, file.type !== SVG_MIME)) return;
+  } else {
+    addPendingUpload(newPendingUpload(threadId, localId, file, file.type !== SVG_MIME));
+  }
   persistPendingUpload({ localId, threadId, name: file.name, mime: file.type, bytes });
+  if (prepare) {
+    const ready = await preparePendingUpload(threadId, localId, file, bytes, prepare);
+    if (!ready) return;
+    ({ file, bytes } = ready);
+  }
+  if (!hasPendingUpload(threadId, localId)) return;
   nameByContent(threadId, localId, Promise.resolve(bytes));
   return runPendingUpload(threadId, localId);
 }
 
-export function resumePendingUpload(threadId: string, localId: string, file: File): Promise<void> {
-  addPendingUpload(newPendingUpload(threadId, localId, file));
+export async function resumePendingUpload(threadId: string, localId: string, file: File): Promise<void> {
+  const needsPrepare = needsImageTranscode(file.type);
+  addPendingUpload(newPendingUpload(threadId, localId, file, !needsPrepare));
+  if (needsPrepare) {
+    const ready = await preparePendingUpload(threadId, localId, file, undefined, prepareImageForUpload);
+    if (!ready) return;
+    nameByContent(threadId, localId, Promise.resolve(ready.bytes));
+    return runPendingUpload(threadId, localId);
+  }
   nameByContent(threadId, localId, file.arrayBuffer());
   return runPendingUpload(threadId, localId);
+}
+
+async function preparePendingUpload(
+  threadId: string,
+  localId: string,
+  file: File,
+  bytes: ArrayBuffer | undefined,
+  prepare: (file: File) => Promise<PreparedImage>,
+): Promise<{ file: File; bytes: ArrayBuffer } | null> {
+  try {
+    const prepared = await prepare(file);
+    if (!hasPendingUpload(threadId, localId)) return null;
+    if (prepared.file !== file) {
+      bytes = await prepared.file.arrayBuffer();
+      file = prepared.file;
+      if (!replacePendingUploadFile(threadId, localId, file, prepared.localPreviewUsable)) return null;
+      replacePendingUpload({ localId, threadId, name: file.name, mime: file.type, bytes });
+    } else {
+      bytes ??= await file.arrayBuffer();
+      if (!hasPendingUpload(threadId, localId)) return null;
+      if (!prepared.localPreviewUsable && !replacePendingUploadFile(threadId, localId, file, false)) return null;
+    }
+    return { file, bytes };
+  } catch (err) {
+    if (!abortPendingUpload(threadId, localId)) return null;
+    showToast(`Image upload failed: ${errorDetail(err)}`, 'error', { key: UPLOAD_FAILED_TOAST_KEY });
+    return null;
+  }
 }
 
 function nameByContent(threadId: string, localId: string, bytes: Promise<ArrayBuffer>): void {
@@ -70,13 +149,14 @@ function nameByContent(threadId: string, localId: string, bytes: Promise<ArrayBu
     .catch((err) => console.warn(`[uploads] could not hash a pending image: ${errorDetail(err)}`));
 }
 
-function newPendingUpload(threadId: string, localId: string, file: File): PendingUpload {
+function newPendingUpload(threadId: string, localId: string, file: File, localPreviewUsable: boolean): PendingUpload {
   return {
     localId,
     threadId,
-    previewUrl: URL.createObjectURL(file),
+    previewUrl: localPreviewUsable ? URL.createObjectURL(file) : '',
+    localPreviewUsable,
     mime: file.type,
-    state: { kind: 'uploading', sentBytes: 0, totalBytes: file.size },
+    state: { kind: 'uploading', sentBytes: 0, totalBytes: file.size ?? 0 },
     file,
   };
 }
@@ -158,7 +238,7 @@ function promote(entry: PendingUpload, hash: string): void {
   const { threadId, localId, previewUrl } = entry;
   let attached = true;
   batch(() => {
-    rememberSessionBlobUrl(hash, previewUrl);
+    if (entry.localPreviewUsable !== false && previewUrl) rememberSessionBlobUrl(hash, previewUrl);
     attached = addAttachedImageHash(threadId, hash);
     markPendingUploadLanded(localId, hash);
     detachPendingUpload(threadId, localId);
@@ -236,6 +316,8 @@ effect(() => {
   const attached = [...composeDrafts.value.values()].flatMap((draft) => draft.image_hashes);
   const unresolved = [...unsentMessages.value.values()];
   const sending = sendingImageHashes.value;
+  void serverComposeVersion.value;
+  void pendingUploadStorageVersion.value;
   const pending = new Set<string>();
   for (const list of entries.values()) for (const entry of list) pending.add(entry.localId);
   for (const [localId, controller] of runs) {
@@ -251,7 +333,16 @@ effect(() => {
       attached,
       [...sending, ...unresolved.flatMap((send) => send.body.image_hashes ?? [])],
     );
-    if (!needed) forgetPendingUploadRecord(record.localId);
+    if (!needed) {
+      forgetPendingUploadRecord(record.localId);
+    } else if (
+      record.replacementUnstored &&
+      !pending.has(record.localId) &&
+      record.landedHash !== undefined &&
+      serverComposeOf(record.threadId)?.imageHashes.includes(record.landedHash)
+    ) {
+      releaseStoredPendingUpload(record.localId);
+    }
   }
 });
 

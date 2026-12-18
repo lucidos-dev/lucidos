@@ -87,6 +87,7 @@ impl Thread {
                 coding_agent_folder: String::new(),
                 app_id: None,
                 integrated: false,
+                fork_sha: None,
                 review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,

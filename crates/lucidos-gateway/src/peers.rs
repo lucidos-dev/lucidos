@@ -1,4 +1,4 @@
-use crate::registry::{self, Registry};
+use lucidos_gateway_base::registry::{self, Registry};
 use lucidos_installs::{Install, Inventory};
 use std::path::Path;
 use std::time::Duration;

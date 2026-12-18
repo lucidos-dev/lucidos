@@ -13,6 +13,14 @@ describe('the socket scheme', () => {
 });
 
 describe('the call URL', () => {
+  it('keeps the paired workspace on both the upgrade probe and the ticketed call', () => {
+    const origin = { api: '/dev@cloud/api/v1', protocol: 'https:', host: 'host.example' };
+    const prefix = 'wss://host.example/dev@cloud/api/v1';
+    expect(computeWsEchoUrl(origin)).toBe(`${prefix}/ws-echo`);
+    expect(computeVoiceSocketUrl({ ...origin, threadId: THREAD, ticket: TICKET })).toBe(
+      `${prefix}/voice?thread_id=${THREAD}&${QUERY_SOCKET_TICKET}=${TICKET}`,
+    );
+  });
   it('carries the workspace prefix the gateway routes on', () => {
     const url = computeVoiceSocketUrl({
       api: '/dev/api/v1',

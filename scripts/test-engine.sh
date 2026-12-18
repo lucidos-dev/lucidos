@@ -274,11 +274,15 @@ trap cleanup_test_env EXIT
 
 # Scope LUCIDOS_PRIVATE_DIR to the test process so tests never hit a confined
 # ~/.lucidos/private while the build-slot broker keeps the caller's environment.
-TEST_ENV=()
+# Test threads get the stack the engine's runtime workers get (WORKER_THREAD_STACK_SIZE
+# in crates/lucidos-events/src/engine_runtime.rs, pinned by a test there), not the 2 MiB
+# default. Landing tests drive the same deep futures as production, and a Linux debug
+# build overflowed the default.
+TEST_ENV=(env "RUST_MIN_STACK=${RUST_MIN_STACK:-16777216}")
 if [ -z "${LUCIDOS_PRIVATE_DIR:-}" ]; then
     _test_tmp="${TMPDIR:-/tmp}"
     TEST_PRIVATE_DIR="$(mktemp -d "${_test_tmp%/}/lucidos-test-private.XXXXXX")"
-    TEST_ENV=(env "LUCIDOS_PRIVATE_DIR=$TEST_PRIVATE_DIR")
+    TEST_ENV+=("LUCIDOS_PRIVATE_DIR=$TEST_PRIVATE_DIR")
 fi
 
 cd "$PROJECT_DIR"

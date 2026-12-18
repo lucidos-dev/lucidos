@@ -100,6 +100,8 @@ Both events also fire for `run_python_background`. The `command` then carries th
 
 `producer` is `ContextProducer`, serialized snake_case: `main_llm`, `claude_code`, `codex`, `auxiliary`. Match those exact values in a `condition:` filter; the PascalCase Rust names never match. `usage` is `None` pre-call and on a call whose provider reported no prompt tokens. When present it carries the real provider-reported counts. **`usage.modality` splits the four counts across text, audio and image**; only a realtime voice call reports one. Each part is named after the total it sums into, and a producer that cannot fill every field sends none.
 
+`cost_unknown: true` marks a live capture whose finished model call reported no measured usage. It is omitted when usage is known and on historical captures. The context usage row shows `cost unknown` whenever `cost_unknown` is true or `usage` is absent.
+
 **`usage.service_tier` names the tier that served the call** when it was not the provider's standard one. Today that is only `flex`, OpenAI's Flex processing, which bills every rate at half. Price such a row at its tier's rates.
 
 **`usage.cache_creation_1h_tokens` is the part of `cache_creation_tokens` written to the 1-hour cache.** A 1-hour write bills at 2x base input, a 5-minute one at 1.25x. Claude Code captures carry it when Claude Code split the write by lifetime. Chat calls to Claude on Anthropic or Vertex carry it whenever the reply split the write, where `0` means only 5-minute writes. Absent elsewhere and on older rows.

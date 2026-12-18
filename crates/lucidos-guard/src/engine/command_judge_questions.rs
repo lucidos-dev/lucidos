@@ -231,6 +231,7 @@ pub fn read(answers: &Answers, command: &str) -> JudgeVerdict {
         category,
         summary: summary(lane, category),
         reason: distribution(lane_answer),
+        judge_failure: None,
     }
 }
 

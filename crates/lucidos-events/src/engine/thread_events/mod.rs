@@ -64,13 +64,16 @@ pub use actor::{
     CACHE_KEEP_ALIVE_REASON_KIND, EVENT_WAIT_REASON_KIND,
 };
 pub use agent_exit::{CodingAgentExit, CodingAgentExitStage};
+pub use apply::ApplyAnswerStatus;
 pub use apply_now::ApplyNowOutcome;
 pub use capture::CaptureFormat;
 pub use cause::{
     AbortCause, AgentPauseCause, AutomationUnpauseCause, CancelCause, EventWaitCancelCause,
     HoldLiftCause, UnproposedReason, UnqueueReason,
 };
-pub use channel::{EventChannel, FireRetry, RetryOf, RetrySkipReason, TriggerInvocation};
+pub use channel::{
+    EventChannel, FireRetry, RetryOf, RetrySkipReason, ScriptTriggerRetryOutcome, TriggerInvocation,
+};
 pub use dashboard::{ArrangedTile, Dashboard, LegacyArrangedTile, WidgetParams};
 pub use event::{
     AgentDraft, AgentSignInTarget, BackgroundWaitTiming, CodingAgentCommand,
@@ -96,7 +99,9 @@ pub use plan::{ChangeContent, PlanApprovalKind, PlanKind, PlanScope};
 pub use provider_error::{ProviderError, ProviderErrorCode};
 pub use question::composer_submission;
 pub use question::with_image_note;
-pub use question::{AnswerKind, OwnerApproval, QuestionBatch, QuestionOption, WidgetEmbed};
+pub use question::{
+    AnswerKind, OptionDomainEvent, OwnerApproval, QuestionBatch, QuestionOption, WidgetEmbed,
+};
 pub use session::{
     ChildCompletionStatus, FreshSessionReason, HandoffCause, HandoffConsent, HandoffOpening,
     IntegratedBranch, ReviewRange, SandboxMode, SessionContinuity, SessionEndReason, SessionStart,

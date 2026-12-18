@@ -224,6 +224,7 @@ async fn the_reader_finds_each_open_card_newest_first() {
     .await;
     let command = |request_id: &str| ThreadEvent::CommandPermissionRequested {
         decision_trace: None,
+        judge_failure: None,
         request_id: request_id.into(),
         tool_use_id: format!("toolu-{request_id}"),
         tool_name: "run_bash".into(),

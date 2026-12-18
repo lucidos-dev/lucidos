@@ -7,7 +7,7 @@ One part of `system-knowhow/coding-agent-events`, which lists every part.
 
 ## Triggerability: blocklist semantics
 
-The scheduler forwards persisted ThreadEvents to the trigger matcher, unless they sit on a small **blocklist**. That is `core::event_subscription::is_subscribable`, called at the `BusEvent::Thread` arm of the scheduler subscriber in `crates/lucidos-scheduler/src/scheduler/mod.rs`. It drops the per-token streaming variants (`ThreadEvent::is_per_token_streaming`) and the side-question events (`ThreadEvent::is_side_question_event`). Two coding-agent streaming entries sit on it, `CodingAgentTextStreamed` and `CodingAgentThoughtStreamed`, beside the four side-question events.
+The scheduler forwards persisted ThreadEvents to the trigger matcher unless `core::event_subscription::is_subscribable` blocks them. The [trigger blocklist](../thread-events/one-table-two-enums.md#today-the-scheduler-uses-a-blocklist) covers per-token streaming, engine turn idles, and transcript-only events such as side questions and script retry results.
 
 So, for each entry in a trigger's `on` list (full shape in `system-knowhow/triggers.md`):
 

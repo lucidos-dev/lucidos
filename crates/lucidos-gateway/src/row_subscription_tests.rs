@@ -9,10 +9,10 @@ use lucidos_gateway_stamp::row_stream;
 use serde_json::json;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
-use crate::engine_hop::{test_engine, EngineAddress};
 use crate::notification_count_tests::{listing, seed_device};
 use crate::server::GatewayState;
 use crate::stack::{Health, StackRuntime};
+use lucidos_gateway_base::engine_hop::{test_engine, EngineAddress};
 
 struct Engine {
     address: EngineAddress,
@@ -69,13 +69,14 @@ impl Engine {
                 let (unread, device_unread) = (unread.clone(), device_unread.clone());
                 let (shared_reads, device_reads) = (shared_reads.clone(), device_reads.clone());
                 get(move |headers: HeaderMap| async move {
-                    let count = if headers.contains_key(crate::stack::HEADER_DEVICE_ID) {
-                        device_reads.fetch_add(1, Ordering::SeqCst);
-                        device_unread.load(Ordering::SeqCst)
-                    } else {
-                        shared_reads.fetch_add(1, Ordering::SeqCst);
-                        unread.load(Ordering::SeqCst)
-                    };
+                    let count =
+                        if headers.contains_key(lucidos_gateway_base::auth::HEADER_DEVICE_ID) {
+                            device_reads.fetch_add(1, Ordering::SeqCst);
+                            device_unread.load(Ordering::SeqCst)
+                        } else {
+                            shared_reads.fetch_add(1, Ordering::SeqCst);
+                            unread.load(Ordering::SeqCst)
+                        };
                     Json(json!({"notifications": [], "unread_count": count, "has_more": false}))
                 })
             })

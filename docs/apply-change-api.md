@@ -21,7 +21,10 @@ POST /api/v1/changes/{change_id}/apply
 - No request body.
 - No query parameters.
 
-An Apply attempt on a pending change records `ChangeApplyRequested` on its thread.
+An Apply on a pending change records `ChangeApplyRequested` on its thread.
+The event carries `attempt` (`1` for a tap, `2` for boot recovery), `commit_sha`, `snapshot_sha`, and `files` for the selected snapshot.
+When `apply_change` or Apply Now returns, it records `ChangeApplyAnswered` with the resulting status and `request_sequence`.
+The HTTP route runs Apply in its own task, so a client disconnect does not cancel it.
 Use the response and subsequent change events to determine the outcome.
 
 An armed Apply shadow hook observes the built-in plan check's marker and
@@ -104,23 +107,13 @@ connected clients to re-read the endpoint when the report changes.
 
 `DELETE /api/v1/changes/<id>/queue` takes a change waiting in the landing lane back out. It gets `ChangeUnqueued { reason: removed }`, stays pending and apply-ready, and waits for the next Apply. It answers `{"message": "Removed from the landing lane."}`. A member of the open lane batch answers `409` with `"reason": "in_lane_batch"`: it leaves only with its batch, through the Cancel above. A change that is not waiting answers `409` with `"reason": "not_waiting_to_land"`, and an unknown id `404`.
 
-### The main check
+### Post-landing check status
 
-`GET /api/v1/changes`, every `ChangesUpdated` frame and `GET /api/v1/main-check` carry `main_check`, the *main check* (ADR 0464). A field a state has nothing for is absent:
-
-```json
-{
-  "state": "red",
-  "check_id": "<uuid>",
-  "from_sha": "<sha>",
-  "to_sha": "<sha>",
-  "run_url": "https://github.com/lucidos-dev/lucidos/actions/runs/<id>",
-  "fix_thread_id": "<uuid>",
-  "summary": "Failed: engine."
-}
-```
-
-`state` is `idle`, `running`, `passed`, `red` or `unavailable`. For `unavailable`, `summary` says why this checkout cannot run the check. `POST /api/v1/main-check/close` closes a red check for the maintainer and answers `{"message": "Closed the red main check."}`. It answers `409` with `"reason": "main_check_not_red"` when main is not red, and `403` with `"reason": "maintainer_only"` for any caller but the owner at a registered device: an agent, a script holding the machine-local token, or an app.
+Landing responses and `ChangesUpdated` do not carry post-landing check status.
+[Software Factory](../scripts/main-check-factory/README.md) owns that check
+and its repair lifecycle (ADR 0464). Its status reader uses the generic event
+query after the last restore. A landed repair or newer pass closes a red check;
+there is no manual close or repair-start endpoint.
 
 ### The lane on `GET /api/v1/changes`
 

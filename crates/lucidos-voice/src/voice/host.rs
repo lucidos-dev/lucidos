@@ -5,6 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use super::answer_check::ThreadAnswerCheck;
 use super::build::provider_for;
 use super::call::{opening_for, run_call, CallSubject, CallTransport};
 use super::decision::ThreadDecisions;
@@ -19,6 +20,7 @@ pub struct LiveVoiceCallHost;
 
 struct PreparedLiveCall {
     provider: Arc<dyn VoiceProvider>,
+    language: Option<super::SpokenLanguage>,
 }
 
 #[async_trait]
@@ -26,9 +28,13 @@ impl VoiceCallHost for LiveVoiceCallHost {
     async fn prepare_call(
         &self,
         engine: &Arc<LucidosEngine>,
-    ) -> Result<Box<dyn PreparedVoiceCall>, String> {
+    ) -> Result<Box<dyn PreparedVoiceCall>, crate::engine::ports::voice::VoiceSetupError> {
+        use crate::engine::ports::voice::VoiceSetupError;
         let provider = provider_for(engine).await?;
-        Ok(Box::new(PreparedLiveCall { provider }))
+        let language = super::language::for_workspace(engine.pool())
+            .await
+            .map_err(|_| VoiceSetupError::ReadLanguage)?;
+        Ok(Box::new(PreparedLiveCall { provider, language }))
     }
 }
 
@@ -42,7 +48,15 @@ impl PreparedVoiceCall for PreparedLiveCall {
         session_id: Uuid,
         actor: Option<MessageOrigin>,
     ) {
-        let opening = opening_for(&engine, thread_id).await;
+        let Some(opening) = crate::engine::ports::voice::setup_stage(
+            transport,
+            "conversation context",
+            opening_for(&engine, thread_id, self.language),
+        )
+        .await
+        else {
+            return;
+        };
         let doer = ThreadTurn::new(engine.clone());
         let decisions = ThreadDecisions::new(engine.clone());
         run_call(
@@ -51,6 +65,7 @@ impl PreparedVoiceCall for PreparedLiveCall {
             transport,
             &doer,
             &decisions,
+            Arc::new(ThreadAnswerCheck::new(engine.clone())),
             opening,
             CallSubject {
                 thread_id,

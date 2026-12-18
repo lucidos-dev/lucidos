@@ -39,6 +39,10 @@ const AUDITED: Record<string, { how: string; requires: RegExp | null; fallbackIn
     how: 'a reconciler only: it re-measures a panel whose anchor glided, after the open already measured it',
     requires: null,
   },
+  'terminal/layout.ts': {
+    how: 'skips the pane-animate wait under reduced motion, and a scaled fallback timer settles a stalled transition',
+    requires: /isReducedMotion\(\)[\s\S]*setTimeout\(done, fallbackMs\)/,
+  },
 };
 
 function code(path: string): string {

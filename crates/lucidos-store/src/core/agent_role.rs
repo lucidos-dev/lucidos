@@ -10,6 +10,7 @@ const READ_ONLY_TABLES: &[&str] = &[
     "diagnostic_bundles",
     "diagnostic_drop_cursor",
     "email_accounts",
+    "event_history_generation",
     "raw_credential_grants",
     "snapshot_restore_boundary",
 ];
@@ -19,6 +20,10 @@ fn ident(name: &str) -> Result<String, BoxError> {
         return Err(format!("{name:?} cannot name a database object").into());
     }
     Ok(format!("\"{}\"", name.replace('"', "\"\"")))
+}
+
+fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
 }
 
 pub async fn provision(
@@ -94,7 +99,7 @@ pub async fn provision_with_pref_specs(
         )
         .into());
     }
-    grant_tables(pool, &role_ident, machine_made).await?;
+    grant_tables(pool, &role, machine_made).await?;
     guard_human_only_preferences(pool, &role, extra_pref_specs).await?;
     if !machine_made {
         let held = write_privileges(pool, &role).await?;
@@ -178,6 +183,7 @@ async fn write_privileges(pool: &PgPool, role: &str) -> Result<Vec<String>, sqlx
 /// a machine-made workspace writes, and never a read-only table. Tables holding
 /// hidden columns get only column-level reads.
 async fn grant_tables(pool: &PgPool, role: &str, machine_made: bool) -> Result<(), BoxError> {
+    let role_ident = ident(role)?;
     let tables: Vec<(String, String)> = sqlx::query_as(
         "SELECT table_name::text, table_type::text FROM information_schema.tables \
          WHERE table_schema = 'public'",
@@ -187,7 +193,7 @@ async fn grant_tables(pool: &PgPool, role: &str, machine_made: bool) -> Result<(
     let mut tx = pool.begin().await?;
     for (table, kind) in tables {
         let table_ident = ident(&table)?;
-        sqlx::query(&format!("REVOKE ALL ON {table_ident} FROM {role}"))
+        sqlx::query(&format!("REVOKE ALL ON {table_ident} FROM {role_ident}"))
             .execute(&mut *tx)
             .await?;
         // INVARIANT: A moved column still holds sealed values until the boot step drops
@@ -215,24 +221,36 @@ async fn grant_tables(pool: &PgPool, role: &str, machine_made: bool) -> Result<(
             .partition(|column| secret.contains(&column.as_str()));
         let grant = if !hidden.is_empty() {
             sqlx::query(&format!(
-                "REVOKE ALL ({}) ON {table_ident} FROM {role}",
+                "REVOKE ALL ({}) ON {table_ident} FROM {role_ident}",
                 idents(&hidden)?
             ))
             .execute(&mut *tx)
             .await?;
             format!(
-                "GRANT SELECT ({}) ON {table_ident} TO {role}",
+                "GRANT SELECT ({}) ON {table_ident} TO {role_ident}",
                 idents(&readable)?
             )
         } else if kind != "BASE TABLE"
             || !machine_made
             || READ_ONLY_TABLES.contains(&table.as_str())
         {
-            format!("GRANT SELECT ON {table_ident} TO {role}")
+            format!("GRANT SELECT ON {table_ident} TO {role_ident}")
         } else {
-            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {table_ident} TO {role}")
+            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {table_ident} TO {role_ident}")
         };
         sqlx::query(&grant).execute(&mut *tx).await?;
+    }
+    if machine_made {
+        // Direct inserts lack the EventBus append lock and can backfill a closed prefix.
+        let role = literal(role);
+        sqlx::query(&format!(
+            "CREATE OR REPLACE TRIGGER agent_event_history_generation \
+             AFTER INSERT ON public.events FOR EACH STATEMENT \
+             WHEN (current_user = {role}) \
+             EXECUTE FUNCTION public.advance_event_history_generation()"
+        ))
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(())
@@ -251,7 +269,6 @@ async fn guard_human_only_preferences(
     role: &str,
     extra_pref_specs: &[&'static crate::core::preference_catalog::PrefSpec],
 ) -> Result<(), BoxError> {
-    let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
     let migrated: bool = sqlx::query_scalar("SELECT to_regclass('public.preferences') IS NOT NULL")
         .fetch_one(pool)
         .await?;

@@ -9,9 +9,11 @@ use tokio_util::sync::CancellationToken;
 use crate::core::preference_catalog::PrefSpec;
 use crate::engine::managed_binary::UpstreamSpec;
 use crate::engine::types::{CcCommandsInfo, ChatImage};
+use crate::llm::coding_agent_models::offered_row;
 use crate::llm::coding_agent_models::CcMenuOption;
 use crate::llm::intelligence_rungs::{LadderSurface, SurfacePair};
 use crate::llm::model_registry::ProviderKind;
+use crate::llm::model_registry::{self, ModelRegistry};
 use crate::pi::PiRuntime;
 use crate::pi_session_keys::{self, PiSessionKeys};
 use crate::runtime::agent_driver::{
@@ -30,6 +32,7 @@ pub struct PiDriver {
     id: AgentId,
     keys: PiSessionKeys,
     context: OnceLock<CodingAgentContext>,
+    model_registry: ModelRegistry,
 }
 
 impl Default for PiDriver {
@@ -38,6 +41,7 @@ impl Default for PiDriver {
             id: lucidos_core::runtime::CodingAgent::Pi.agent_id(),
             keys: PiSessionKeys::default(),
             context: OnceLock::new(),
+            model_registry: model_registry::empty(),
         }
     }
 }
@@ -47,10 +51,19 @@ impl PiDriver {
         Self::default()
     }
 
+    pub fn with_model_registry(mut self, registry: ModelRegistry) -> Self {
+        self.model_registry = registry;
+        self
+    }
+
     fn context(&self) -> Result<&CodingAgentContext, &'static str> {
         self.context
             .get()
             .ok_or("Pi driver is not attached to a workspace")
+    }
+
+    fn configured_providers(&self) -> Option<Vec<ProviderKind>> {
+        self.context.get()?.llm.read().ok()?.configured_providers()
     }
 }
 
@@ -160,19 +173,14 @@ impl CodingAgentDriver for PiDriver {
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {
-        Arc::clone(models::pi_model_options())
+        match self.configured_providers() {
+            Some(configured) => models::pi_model_options_for(&self.model_registry, &configured),
+            None => models::pi_model_options(&self.model_registry),
+        }
     }
 
-    fn effort_options(&self) -> &'static [CcMenuOption] {
-        models::pi_reasoning_effort_options()
-    }
-
-    fn command_definitions(&self) -> serde_json::Value {
-        models::pi_command_definitions()
-    }
-
-    fn validate_model_id(&self, value: &str) -> Result<(), String> {
-        models::validate_pi_model_id(value)
+    fn effort_options(&self) -> Vec<CcMenuOption> {
+        models::pi_effort_options()
     }
 
     fn validate_effort(
@@ -180,11 +188,67 @@ impl CodingAgentDriver for PiDriver {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<Option<String>, String> {
-        models::validate_pi_effort(model, effort)
+        let configured = self.configured_providers();
+        let options = match configured.as_deref() {
+            Some(configured) => models::pi_model_options_for(&self.model_registry, configured),
+            None => models::pi_model_options(&self.model_registry),
+        };
+        if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+            if offered_row(&options, model).is_none() {
+                let pinned = match configured.as_deref() {
+                    Some(configured) => {
+                        models::pi_pinned_model_option_for(&self.model_registry, configured, model)
+                    }
+                    None => models::pi_pinned_model_option(&self.model_registry, model),
+                };
+                if let Some(pinned) = pinned {
+                    return crate::llm::coding_agent_models::validate_effort_against(
+                        self.id().as_str(),
+                        Some(model),
+                        effort,
+                        &[pinned],
+                        &self.effort_options(),
+                    );
+                }
+                return Err(format!("Pi does not offer model '{model}'"));
+            }
+        }
+        crate::llm::coding_agent_models::validate_effort_against(
+            self.id().as_str(),
+            model,
+            effort,
+            &options,
+            &self.effort_options(),
+        )
     }
 
-    fn context_window(&self, model: &str) -> Option<usize> {
-        models::context_window_for_pi_model(model)
+    fn clamp_default_effort(&self, model: &str, effort: &str) -> Option<String> {
+        let configured = self.configured_providers();
+        models::clamp_pi_effort(&self.model_registry, configured.as_deref(), model, effort)
+    }
+
+    async fn live_route_fingerprint(
+        &self,
+        pool: &PgPool,
+        routes: &ModelRoutes,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Option<String> {
+        let model = model?;
+        let wire_family = crate::pi_session_keys::resolve_pi_wire_family(
+            &routes.registry,
+            &routes.configured,
+            model,
+        );
+        let clamped_effort = effort.and_then(|e| {
+            models::clamp_pi_effort(&routes.registry, Some(&routes.configured), model, e)
+        });
+        let billing_provider = crate::billing::attribution(pool, routes, Some(model))
+            .await
+            .provider_id();
+        Some(format!(
+            "{wire_family:?}|{clamped_effort:?}|{billing_provider:?}"
+        ))
     }
 
     fn discover_repo_commands(&self, root: &Path) -> Option<CcCommandsInfo> {

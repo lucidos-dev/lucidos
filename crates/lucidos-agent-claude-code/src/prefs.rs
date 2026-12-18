@@ -3,10 +3,6 @@ use lucidos_core::core::preference_catalog::{
     CODING_AGENT_EFFORTS,
 };
 
-fn validate_claude_code_model(value: &str) -> Result<(), String> {
-    crate::models::validate_cc_model_id(value)
-}
-
 pub const CODING_AGENT_CLAUDE_PATH: Pref<Optional> = Pref::optional(PrefSpec {
     key: "coding_agent_claude_path",
     label: "Claude Code binary path",
@@ -46,11 +42,10 @@ pub const MODEL_CLAUDE_CODE: Pref<Text> = Pref::text(PrefSpec {
     key: "model_claude_code",
     label: "Claude Code default model",
     access: PrefAccess::Human {
-        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
+        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::AgentModel {
-        validate: validate_claude_code_model,
         allowed_hint: "a model id Claude Code offers",
     },
     default: PrefDefault::Value("claude-opus-5-5"),
@@ -62,7 +57,7 @@ pub const REASONING_CLAUDE_CODE: Pref<Text> = Pref::text(PrefSpec {
     key: "reasoning_claude_code",
     label: "Claude Code default effort",
     access: PrefAccess::Human {
-        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
+        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::Enum(CODING_AGENT_EFFORTS),
@@ -75,12 +70,12 @@ pub const INTELLIGENCE_LADDER_CLAUDE_CODE: Pref<Optional> = Pref::optional(PrefS
     key: "intelligence_ladder_claude_code",
     label: "Claude Code intelligence ladder",
     access: PrefAccess::Human {
-        hint: "the intelligence ladder binds agents, so only the owner sets it, in Settings → Coding agents",
+        hint: "the intelligence ladder binds agents, so only the owner sets it, in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::IntelligenceLadder(crate::models::cc_efforts),
     default: PrefDefault::Unset("the shipped ladder's rungs that are on"),
-    description: "The rungs an agent may pick for a Claude Code thread, least to most intelligent, as 'model=effort' pairs separated by commas, for example 'claude-sonnet-5-5=high, claude-opus-5-5=medium'. Set means exactly this list, minus pairs Claude Code no longer offers, and a later model never joins it by itself. Settings → Coding agents edits it. A workspace may build it from its own measurements. lucidos intelligence-ladder shows the effective ladder.",
+    description: "The rungs an agent may pick for a Claude Code thread, least to most intelligent, as 'model=effort' pairs separated by commas, for example 'claude-sonnet-5-5=high, claude-opus-5-5=medium'. Set means exactly this list, minus pairs Claude Code no longer offers, and a later model never joins it by itself. Settings → Intelligence edits it. A workspace may build it from its own measurements. lucidos intelligence-ladder shows the effective ladder.",
     side_effect: PrefSideEffect::None,
 });
 

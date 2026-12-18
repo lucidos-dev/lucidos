@@ -182,7 +182,7 @@ fn build_trigger_started_event_records_the_resolved_model_and_effort() {
     let (event, _meta) = started(
         &trigger_context("t-1", "Daily Digest"),
         "Summarize today.",
-        &sel(Some("gemini-3.8-flash"), Some("low"), Some("anthropic")),
+        &sel(Some("gemini-4-hydrogen"), Some("low"), Some("anthropic")),
     );
     let ThreadEvent::TriggerStarted {
         model,
@@ -193,7 +193,7 @@ fn build_trigger_started_event_records_the_resolved_model_and_effort() {
     else {
         panic!("expected TriggerStarted");
     };
-    assert_eq!(model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(model.as_deref(), Some("gemini-4-hydrogen"));
     assert_eq!(reasoning_effort.as_deref(), Some("low"));
     assert_eq!(
         provider.as_deref(),
@@ -1400,10 +1400,10 @@ fn registry_with(id: &str, provider: crate::llm::ProviderKind) -> crate::llm::Mo
 #[tokio::test]
 async fn coding_agent_route_does_not_inherit_chat_model_or_effort_defaults() {
     let (pool, db_name) = setup_test_db().await;
-    crate::test_support::seed_preference(&pool, prefs::CHAT_MODEL.key(), "gemini-3.8-flash")
+    crate::test_support::seed_preference(&pool, prefs::CHAT_MODEL.key(), "gemini-4-hydrogen")
         .await
         .unwrap();
-    seed_chat_effort(&pool, "gemini-3.8-flash", "max").await;
+    seed_chat_effort(&pool, "gemini-4-hydrogen", "max").await;
 
     let resolved = resolve_route_overrides(
         &pool,
@@ -1534,7 +1534,7 @@ async fn follow_up_on_a_trigger_thread_reuses_the_fire_model() {
     .bind(tid.to_string())
     .bind(serde_json::json!({
         "trigger_id": "t-1",
-        "model": "gemini-3.8-flash",
+        "model": "gemini-4-hydrogen",
         "reasoning_effort": "low",
     }))
     .bind(tid)
@@ -1556,7 +1556,7 @@ async fn follow_up_on_a_trigger_thread_reuses_the_fire_model() {
     )
     .await;
 
-    assert_eq!(resolved.model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(resolved.model.as_deref(), Some("gemini-4-hydrogen"));
     assert_eq!(resolved.reasoning_effort.as_deref(), Some("low"));
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -1580,11 +1580,11 @@ async fn trigger_route_prefers_the_triggers_own_model_and_effort() {
         None,
         None,
         None,
-        sel(Some("gemini-3.8-flash"), Some("low"), None),
+        sel(Some("gemini-4-hydrogen"), Some("low"), None),
     )
     .await;
 
-    assert_eq!(resolved.model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(resolved.model.as_deref(), Some("gemini-4-hydrogen"));
     assert_eq!(resolved.reasoning_effort.as_deref(), Some("low"));
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -1608,10 +1608,10 @@ async fn trigger_route_resolves_model_and_effort_independently() {
         None,
         None,
         None,
-        sel(Some("gemini-3.8-flash"), None, None),
+        sel(Some("gemini-4-hydrogen"), None, None),
     )
     .await;
-    assert_eq!(resolved.model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(resolved.model.as_deref(), Some("gemini-4-hydrogen"));
     assert_eq!(
         resolved.reasoning_effort, None,
         "the account's tier belongs to its own model"
@@ -1737,10 +1737,7 @@ async fn a_model_on_two_backends_is_clamped_for_the_backend_the_turn_pinned() {
                 RouteEntry::new(ProviderKind::OpenAi, "gpt-5.2"),
                 RouteEntry::new(ProviderKind::Local, "gpt-5.2"),
             ],
-            preferred: None,
-            vision: false,
-            default_effort: None,
-            successor: None,
+            ..ModelRouting::default()
         },
     );
 
@@ -2603,14 +2600,14 @@ async fn available_defaults_reach_chat_calls_without_changing_pins_or_history() 
         sel(None, None, None),
     )
     .await;
-    assert_eq!(excluded.model.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(excluded.model.as_deref(), Some("gpt-6-luna"));
     assert_eq!(
         load(&pool, &routes, LadderSurface::Chat)
             .await
             .default_intelligence_rung
             .unwrap()
             .model,
-        "gpt-6.1-sol"
+        "gpt-6-luna"
     );
     routes.provider = None;
     let tid = Uuid::new_v4();

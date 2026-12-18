@@ -6,7 +6,7 @@ import {
   shouldReconcilePaneFocus, PANE_FOCUS_REGION,
   isContentPaneIframeFocus, navigationFocusTarget,
   visibleFocusables, focusIntoPane, focusIntoPaneUnlessOverlay, tabTargetWithin,
-  installPaneFocusTracking, handlePaneTab, focusPaneMainControl,
+  installPaneFocusTracking, handlePaneTab, focusPaneMainControl, reconcilePaneFocus,
 } from './paneFocus';
 
 function stubVisible(el: HTMLElement): void {
@@ -476,6 +476,31 @@ describe('focusPaneMainControl', () => {
     for (let i = 0; i < 40; i++) await nextFrame();
     expect(document.activeElement).not.toBe(document.querySelector('[data-role="prompt-input"]'));
   });
+  it('focuses an enabled terminal textarea when focusing the content pane', async () => {
+    document.body.innerHTML = `
+      <div class="pane-content">
+        <div class="content-pane-body" tabindex="0">
+          <div class="terminal-view"><textarea class="xterm-helper-textarea"></textarea></div>
+        </div>
+      </div>`;
+    for (const el of document.querySelectorAll<HTMLElement>('.content-pane-body, textarea')) stubVisible(el);
+    focusPaneMainControl('content');
+    await nextFrame();
+    expect(document.activeElement).toBe(document.querySelector('.xterm-helper-textarea'));
+  });
+
+  it('falls back to content-pane-body when the terminal textarea is disabled', async () => {
+    document.body.innerHTML = `
+      <div class="pane-content">
+        <div class="content-pane-body" tabindex="0">
+          <div class="terminal-view"><textarea class="xterm-helper-textarea" disabled></textarea></div>
+        </div>
+      </div>`;
+    for (const el of document.querySelectorAll<HTMLElement>('.content-pane-body, textarea')) stubVisible(el);
+    focusPaneMainControl('content');
+    await nextFrame();
+    expect(document.activeElement).toBe(document.querySelector('.content-pane-body'));
+  });
 });
 
 describe('handlePaneTab after a pane click', () => {
@@ -493,6 +518,86 @@ describe('handlePaneTab after a pane click', () => {
     focusedPane.value = 'thread';
     expect(handlePaneTab(new KeyboardEvent('keydown', { key: 'Tab' }))).toBe(true);
     expect(document.activeElement).toBe(document.querySelector('[data-id="thread"]'));
+  });
+});
+
+describe('desktop pane header Tab rings', () => {
+  const root = document.documentElement;
+  const control = (id: string) => document.getElementById(id)!;
+  const tab = (shiftKey = false) => handlePaneTab(new KeyboardEvent('keydown', { key: 'Tab', shiftKey }));
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    root.removeAttribute('data-thread-drawer-open');
+    root.removeAttribute('data-content-collapsed');
+    focusedPane.value = 'thread';
+  });
+
+  function shell(): void {
+    document.body.innerHTML = `
+      <header class="app-header">
+        <div class="threads-header">
+          <div inert><input></div><button id="grouping">Grouping</button><button id="search">Search</button>
+        </div>
+        <div class="thread-toggle-slot"><button id="drawer-toggle">Threads</button></div>
+        <div class="pane-header-brand"><button id="home">Home</button></div>
+        <div class="content-header-elements"><button id="content-menu">Content menu</button></div>
+      </header>
+      <div class="dashboard-rail-toggle-slot"><button id="dashboard">Dashboard</button></div>
+      <div class="thread-drawer"><div class="thread-drawer-list">
+        <div class="thread-drawer-tree" tabindex="-1"><button id="threads">Threads</button></div>
+      </div></div>
+      <div class="pane-thread"><button id="thread">Thread</button><span id="tail" tabindex="-1"></span></div>
+      <div class="pane-content"><button id="content">Content</button></div>`;
+    for (const el of document.querySelectorAll<HTMLElement>('button, input, [tabindex]')) stubVisible(el);
+  }
+
+  function step(from: string, to: string, reverse = false): void {
+    control(from).focus();
+    expect(tab(reverse)).toBe(true);
+    expect(document.activeElement).toBe(control(to));
+  }
+
+  it('crosses drawer band seams, wraps to grouping, and leaves local Tab native', () => {
+    shell();
+    root.setAttribute('data-thread-drawer-open', '');
+    focusedPane.value = 'drawer';
+    step('search', 'drawer-toggle');
+    step('drawer-toggle', 'threads');
+    step('threads', 'grouping');
+    step('grouping', 'threads', true);
+    step('threads', 'drawer-toggle', true);
+    control('grouping').focus();
+    expect(tab()).toBe(false);
+  });
+
+  it('assigns shared toggles to the adjacent visible pane', () => {
+    shell();
+    root.setAttribute('data-content-collapsed', '');
+    step('drawer-toggle', 'home');
+    step('home', 'dashboard');
+    step('dashboard', 'thread');
+    step('tail', 'drawer-toggle');
+    root.removeAttribute('data-content-collapsed');
+    focusedPane.value = 'content';
+    step('content-menu', 'dashboard');
+    step('dashboard', 'content');
+    step('content', 'content-menu');
+  });
+
+  it('tracks header focus and does not reconcile it back into the body', async () => {
+    shell();
+    root.setAttribute('data-thread-drawer-open', '');
+    const stop = installPaneFocusTracking();
+    try {
+      control('grouping').focus();
+      expect(focusedPane.value).toBe('drawer');
+      reconcilePaneFocus('drawer');
+      await nextFrame();
+      expect(document.activeElement).toBe(control('grouping'));
+    } finally {
+      stop();
+    }
   });
 });
 

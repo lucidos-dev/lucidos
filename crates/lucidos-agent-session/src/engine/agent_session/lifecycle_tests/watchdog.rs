@@ -258,6 +258,44 @@ fn watchdog_diag_log_threshold_is_half_the_fire_limit() {
     );
 }
 
+#[test]
+fn watchdog_limits_extend_for_persistent_reasoning_sessions() {
+    let (normal_limit, normal_ceiling) = watchdog_limits_for_session(
+        WATCHDOG_INACTIVITY_LIMIT_MS,
+        WATCHDOG_HUNG_TOOL_CEILING_MS,
+        false,
+    );
+    assert_eq!(normal_limit, WATCHDOG_INACTIVITY_LIMIT_MS);
+    assert_eq!(normal_ceiling, WATCHDOG_HUNG_TOOL_CEILING_MS);
+
+    let (persistent_limit, persistent_ceiling) = watchdog_limits_for_session(
+        WATCHDOG_INACTIVITY_LIMIT_MS,
+        WATCHDOG_HUNG_TOOL_CEILING_MS,
+        true,
+    );
+    assert_eq!(
+        persistent_limit,
+        WATCHDOG_INACTIVITY_LIMIT_MS + WATCHDOG_PERSISTENT_BUDGET_MS
+    );
+    assert_eq!(
+        persistent_ceiling,
+        WATCHDOG_HUNG_TOOL_CEILING_MS + WATCHDOG_PERSISTENT_BUDGET_MS
+    );
+    let now = 200_000_000_000;
+    let quiet_one_hour = now - 60 * 60 * 1000;
+    assert_eq!(
+        watchdog_gate(
+            false,
+            quiet_one_hour,
+            now,
+            persistent_limit,
+            persistent_ceiling,
+            0,
+        ),
+        WatchdogGate::NotStale
+    );
+}
+
 const GATEWAY_MESSAGE: &str = "Couldn't load settings from Cloud gateway \
 https://claude-gateway.example.com. Check your network connection, or sign in again with /login.";
 

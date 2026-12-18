@@ -1,6 +1,6 @@
 use super::super::LucidosEngine;
 use crate::core::WriteAnnouncement;
-use crate::engine::types::{ChatImage, ChatImageExt as _};
+use crate::engine::types::ChatImage;
 use crate::llm::ImageSize;
 use base64::Engine as _;
 
@@ -128,10 +128,14 @@ pub(crate) impl LucidosEngine {
 
         let mut input_images: Vec<Vec<u8>> = Vec::new();
         for reference in &input_refs {
-            match self.resolve_image_reference(reference, thread_id).await {
-                Ok(bytes) => input_images.push(bytes),
-                Err(e) => return Err(format!("resolving image '{}': {}", reference, e).into()),
-            }
+            let bytes = self
+                .resolve_image_reference(reference, thread_id)
+                .await
+                .map_err(|error| format!("Could not resolve input image '{reference}': {error}"))?;
+            let fitted = tokio::task::spawn_blocking(move || fit_edit_image(bytes))
+                .await?
+                .map_err(|error| format!("Could not prepare input image '{reference}': {error}"))?;
+            input_images.push(fitted);
         }
 
         crate::log_legacy!(
@@ -150,20 +154,24 @@ pub(crate) impl LucidosEngine {
         .generate(provider.as_ref(), prompt, input_images, size)
         .await?;
 
-        let compressed = ChatImage {
-            base64: base64::engine::general_purpose::STANDARD.encode(&result.bytes),
-            mime_type: result.mime_type,
-        }
-        .compress();
+        // Generated images are stored inline in ToolResult; that wire format is JPEG.
+        let artifact_ext = save_as_artifact
+            .and_then(|path| std::path::Path::new(path).extension())
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        let (artifact_bytes, fitted) = tokio::task::spawn_blocking(move || {
+            prepare_generated_image(result.bytes, artifact_ext.as_deref())
+        })
+        .await?
+        .map_err(|error| format!("The generated image could not be read: {error}"))?;
 
         if let Some(artifact_path) = save_as_artifact {
-            let raw_bytes = base64::engine::general_purpose::STANDARD.decode(&compressed.base64)?;
             self.artifact_manager
                 .write_and_commit(
                     &self.lock_workspace_repo().await,
                     &self.event_bus,
                     artifact_path,
-                    &raw_bytes,
+                    &artifact_bytes,
                     &format!("feat: generated image {}", artifact_path),
                     WriteAnnouncement::Entity {
                         writer: crate::core::artifact_writer::ArtifactWriterOrigin::Thread(
@@ -183,7 +191,7 @@ pub(crate) impl LucidosEngine {
             "Image generated successfully.".to_string()
         };
 
-        Ok(generated_image_result(&compressed.base64, &result_text))
+        Ok(generated_image_result(&fitted.base64, &result_text))
     }
 
     async fn execute_save_thread_image(
@@ -263,13 +271,16 @@ pub(crate) impl LucidosEngine {
         }
 
         let img = self.resolve_thread_image(reference, thread_id).await?;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(&img.base64)?;
-
+        let sentinel = tokio::task::spawn_blocking(move || {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&img.base64)
+                .map_err(|error| format!("Invalid base64 in image: {error}"))?;
+            crate::engine::tools::files::encode_image_for_read(bytes, &img.mime_type)
+        })
+        .await?
+        .map_err(|error| format!("Could not view image '{reference}': {error}"))?;
         crate::log_legacy!("[Image] view_image loaded {} into vision", reference);
-        Ok(crate::engine::tools::files::encode_image_for_read(
-            bytes,
-            &img.mime_type,
-        )?)
+        Ok(sentinel)
     }
 
     async fn resolve_thread_image(
@@ -304,6 +315,162 @@ pub(crate) impl LucidosEngine {
     }
 }
 
+const EDIT_MAX_IMAGE_SIDE: u32 = 8000;
+
+fn fit_edit_image(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    fit_edit_image_to_limit(bytes, crate::engine::types::MAX_IMAGE_BASE64_BYTES)
+}
+
+fn fit_edit_image_to_limit(bytes: Vec<u8>, max_base64_bytes: usize) -> Result<Vec<u8>, String> {
+    let (mime, decoded) = crate::core::blobs::decode_image_with_orientation(&bytes)
+        .map_err(|error| error.to_string())?;
+    let within_limits = bytes.len().div_ceil(3) * 4 <= max_base64_bytes
+        && decoded.width().max(decoded.height()) <= EDIT_MAX_IMAGE_SIDE;
+    // Both image edit providers accept JPEG, PNG, and WebP.
+    if matches!(mime, "image/jpeg" | "image/png" | "image/webp") && within_limits {
+        return Ok(bytes);
+    }
+    if has_transparency(&decoded) {
+        let max_side = crate::engine::types::MAX_IMAGE_DIMENSION;
+        let rgba = if decoded.width().max(decoded.height()) > max_side {
+            let ratio = (max_side as f64 / decoded.width() as f64)
+                .min(max_side as f64 / decoded.height() as f64);
+            let new_w = ((decoded.width() as f64 * ratio).round() as u32).max(1);
+            let new_h = ((decoded.height() as f64 * ratio).round() as u32).max(1);
+            if let Some(src) = decoded.as_rgba8() {
+                resize_rgba_premultiplied(src, new_w, new_h)
+            } else {
+                resize_rgba_premultiplied(decoded.as_ref(), new_w, new_h)
+            }
+        } else {
+            decoded.to_rgba8()
+        };
+        return encode_png_under_limit(rgba, max_base64_bytes);
+    }
+    let fitted = crate::engine::types::encode_jpeg_under_limit(&decoded, max_base64_bytes)?;
+    base64::engine::general_purpose::STANDARD
+        .decode(fitted.base64)
+        .map_err(|error| error.to_string())
+}
+
+fn has_transparency(decoded: &image::DynamicImage) -> bool {
+    use image::GenericImageView as _;
+    if !decoded.color().has_alpha() {
+        return false;
+    }
+    if let Some(rgba) = decoded.as_rgba8() {
+        return rgba.pixels().any(|pixel| pixel[3] < 255);
+    }
+    decoded.pixels().any(|(_, _, pixel)| pixel[3] < 255)
+}
+
+fn resize_rgba_premultiplied<I: image::GenericImageView<Pixel = image::Rgba<u8>>>(
+    src: &I,
+    width: u32,
+    height: u32,
+) -> image::RgbaImage {
+    let (src_w, src_h) = src.dimensions();
+    let dst_w = width.max(1);
+    let dst_h = height.max(1);
+    let mut out = image::RgbaImage::new(dst_w, dst_h);
+    if src_w == 0 || src_h == 0 {
+        return out;
+    }
+    for dy in 0..dst_h {
+        let y0 = (u64::from(dy) * u64::from(src_h) / u64::from(dst_h)) as u32;
+        let y1 = ((u64::from(dy + 1) * u64::from(src_h) / u64::from(dst_h)) as u32)
+            .max(y0 + 1)
+            .min(src_h);
+        for dx in 0..dst_w {
+            let x0 = (u64::from(dx) * u64::from(src_w) / u64::from(dst_w)) as u32;
+            let x1 = ((u64::from(dx + 1) * u64::from(src_w) / u64::from(dst_w)) as u32)
+                .max(x0 + 1)
+                .min(src_w);
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut sum_a = 0u64;
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let px = src.get_pixel(sx, sy);
+                    let a = u64::from(px[3]);
+                    sum_r += u64::from(px[0]) * a;
+                    sum_g += u64::from(px[1]) * a;
+                    sum_b += u64::from(px[2]) * a;
+                    sum_a += a;
+                    count += 1;
+                }
+            }
+            let out_a = ((sum_a + count / 2) / count).min(255) as u8;
+            let out_px = if sum_a == 0 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([
+                    ((sum_r + sum_a / 2) / sum_a).min(255) as u8,
+                    ((sum_g + sum_a / 2) / sum_a).min(255) as u8,
+                    ((sum_b + sum_a / 2) / sum_a).min(255) as u8,
+                    out_a,
+                ])
+            };
+            out.put_pixel(dx, dy, out_px);
+        }
+    }
+    out
+}
+
+fn encode_png_under_limit(
+    mut rgba: image::RgbaImage,
+    max_base64_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        rgba.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .map_err(|error| format!("Could not encode image as PNG: {error}"))?;
+        if bytes.len().div_ceil(3) * 4 <= max_base64_bytes {
+            return Ok(bytes);
+        }
+        if rgba.width().max(rgba.height()) <= 1 {
+            return Err("Could not fit image under the provider's byte limit".into());
+        }
+        rgba = resize_rgba_premultiplied(
+            &rgba,
+            (rgba.width() * 3 / 4).max(1),
+            (rgba.height() * 3 / 4).max(1),
+        );
+    }
+}
+
+fn prepare_generated_image(
+    bytes: Vec<u8>,
+    artifact_ext: Option<&str>,
+) -> Result<(Vec<u8>, ChatImage), String> {
+    let (mime, decoded) = crate::core::blobs::decode_image_with_orientation(&bytes)
+        .map_err(|error| error.to_string())?;
+    let fitted = crate::engine::types::encode_jpeg_under_limit(
+        &decoded,
+        crate::engine::types::MAX_IMAGE_BASE64_BYTES,
+    )?;
+    let wants_jpeg = matches!(artifact_ext, Some("jpg" | "jpeg"));
+    let artifact_bytes = if wants_jpeg && mime != "image/jpeg" {
+        base64::engine::general_purpose::STANDARD
+            .decode(&fitted.base64)
+            .map_err(|error| format!("Could not decode fitted JPEG: {error}"))?
+    } else {
+        bytes
+    };
+    Ok((artifact_bytes, fitted))
+}
+
+#[cfg(test)]
+fn fit_jpeg(bytes: &[u8]) -> Result<ChatImage, String> {
+    prepare_generated_image(bytes.to_vec(), None).map(|(_, fitted)| fitted)
+}
+
 fn generated_image_result(base64: &str, text: &str) -> String {
     format!("[GENERATED_IMAGE:{base64}]\n{text}")
 }
@@ -320,11 +487,78 @@ mod tests {
     use std::path::Path;
 
     fn png_with_marker(marker: u8) -> Vec<u8> {
-        vec![
-            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
-            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            marker,
-        ]
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([marker, 12, 34, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn generated_rgba_png_is_persisted_as_jpeg_and_corrupt_output_is_refused() {
+        let fitted = fit_jpeg(&png_with_marker(8)).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&fitted.base64)
+            .unwrap();
+        assert_eq!(
+            crate::core::blobs::sniff_image_mime(&bytes),
+            Some("image/jpeg")
+        );
+        assert!(image::load_from_memory(&bytes).is_ok());
+        assert!(fit_jpeg(&[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn generated_transparent_png_artifact_keeps_png_and_alpha_while_inline_result_is_jpeg() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 0]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let raw = png.into_inner();
+
+        let (artifact, inline) = prepare_generated_image(raw.clone(), Some("png")).unwrap();
+        assert_eq!(artifact, raw);
+        assert_eq!(
+            crate::core::blobs::sniff_image_mime(&artifact),
+            Some("image/png")
+        );
+        assert_eq!(
+            image::load_from_memory(&artifact)
+                .unwrap()
+                .to_rgba8()
+                .get_pixel(0, 0)[3],
+            0
+        );
+        let inline_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&inline.base64)
+            .unwrap();
+        assert_eq!(
+            crate::core::blobs::sniff_image_mime(&inline_bytes),
+            Some("image/jpeg")
+        );
+
+        let (jpg_artifact, _) = prepare_generated_image(raw, Some("jpg")).unwrap();
+        assert_eq!(
+            crate::core::blobs::sniff_image_mime(&jpg_artifact),
+            Some("image/jpeg")
+        );
+    }
+
+    #[test]
+    fn image_edit_keeps_png_bytes_and_converts_a_real_tiff() {
+        let png = png_with_marker(4);
+        assert_eq!(fit_edit_image(png.clone()).unwrap(), png);
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 1)
+            .write_to(&mut tiff, image::ImageFormat::Tiff)
+            .unwrap();
+        let jpeg = fit_edit_image(tiff.into_inner()).unwrap();
+        assert_eq!(
+            crate::core::blobs::sniff_image_mime(&jpeg),
+            Some("image/jpeg")
+        );
+        assert!(image::load_from_memory(&jpeg).is_ok());
+        assert!(fit_edit_image(b"II*\0".to_vec()).is_err());
     }
 
     fn message_event_with_blobs(workspace: &Path, n: u8) -> (Vec<String>, EventRow) {
@@ -767,6 +1001,81 @@ mod tests {
             "tool description must instruct the model to describe images \
              directly with native vision. Got: {}",
             tool.description
+        );
+    }
+
+    #[test]
+    fn fit_edit_image_preserves_transparent_webp() {
+        let mut webp = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 0]))
+            .write_to(&mut webp, image::ImageFormat::WebP)
+            .unwrap();
+        let raw = webp.into_inner();
+        let fitted = fit_edit_image(raw).expect("transparent WebP should pass through");
+        assert_eq!(
+            crate::core::blobs::sniff_image_mime(&fitted),
+            Some("image/webp")
+        );
+        let decoded = image::load_from_memory(&fitted).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0)[3], 0, "alpha must be preserved");
+    }
+
+    #[test]
+    fn fit_edit_image_preserves_transparency_when_fitting_oversized_webp() {
+        // Build a noisy transparent WebP larger than a tight byte limit so it must be re-encoded.
+        let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+            let alpha = if x < 32 { 0 } else { 255 };
+            image::Rgba([
+                ((x * 37 + y * 17) % 256) as u8,
+                ((x * 13 + y * 53) % 256) as u8,
+                ((x * 29 + y * 7) % 256) as u8,
+                alpha,
+            ])
+        });
+        let mut webp = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
+        let raw = webp.into_inner();
+        let tight_limit = raw.len().div_ceil(3) * 4 - 4;
+        let fitted = fit_edit_image_to_limit(raw, tight_limit)
+            .expect("oversized transparent WebP should fit as PNG");
+        assert_eq!(
+            crate::core::blobs::sniff_image_mime(&fitted),
+            Some("image/png")
+        );
+        assert!(fitted.len().div_ceil(3) * 4 <= tight_limit);
+        let decoded = image::load_from_memory(&fitted).unwrap().to_rgba8();
+        assert!(
+            decoded.pixels().any(|pixel| pixel[3] < 255),
+            "transparency must be preserved after fitting"
+        );
+    }
+
+    #[test]
+    fn resize_rgba_premultiplied_avoids_dark_fringe_on_transparent_black() {
+        let img = image::RgbaImage::from_fn(4, 2, |x, _| {
+            if x < 2 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            }
+        });
+        let resized = resize_rgba_premultiplied(&img, 1, 1);
+        let px = resized.get_pixel(0, 0);
+        assert!(
+            px[3] > 0 && px[3] < 255,
+            "expected partial alpha, got {px:?}"
+        );
+        assert!(
+            px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
+            "edge color must not darken from transparent black pixels, got {px:?}"
+        );
+
+        let translucent = image::RgbaImage::from_pixel(4, 4, image::Rgba([180, 180, 180, 2]));
+        let resized_translucent = resize_rgba_premultiplied(&translucent, 2, 2);
+        assert_eq!(
+            *resized_translucent.get_pixel(0, 0),
+            image::Rgba([180, 180, 180, 2]),
+            "uniformly translucent pixels must keep exact RGB without 8-bit quantization"
         );
     }
 }

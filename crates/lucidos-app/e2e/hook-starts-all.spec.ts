@@ -34,7 +34,7 @@ test('a live hook start keeps its message and shared card through reload and can
     const armed = await api.post(`${path}/arm`, { data: {} });
     expect(armed.ok(), await armed.text()).toBe(true);
 
-    await page.locator('.prompt-input-container input[type="file"][accept="image/*"]').first()
+    await page.locator('.prompt-input-container input[type="file"][accept^="image/*"]').first()
       .setInputFiles({ name: 'evidence.png', mimeType: 'image/png', buffer: PNG });
     await expect(page.locator('.image-preview-item:visible')).toHaveCount(1);
     await sendMessage(page, text);

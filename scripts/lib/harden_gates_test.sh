@@ -98,7 +98,7 @@ grep -q 'cannot discover changed paths' "$TMP/.lucidos/harden-gates/change-disco
 [ "$(cat "$TMP/.lucidos/harden-gates/knowhow-generated-fixtures.exit")" = 0 ]
 echo 'PASS: failed change discovery fails closed and retains other checks'
 
-# Round-budget gate (ADR 0846, ADR 0857).
+# Keep the real scorer for the budget and replace only the Lucidos CLI.
 cat > "$TMP/bin/lucidos" <<'LUCIDOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FIXTURE_ROOT/lucidos.calls"
@@ -109,42 +109,36 @@ printf 'fn main() {}\n' > "$TMP/src/app.rs"
 git -C "$TMP" add src/app.rs
 git -C "$TMP" commit -qm "add app"
 
-# Rounds 1 through 6 succeed under default budget 6 even when every round edits
-# the same non-test file.
-rm -f "$TMP/lucidos.calls"
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 1 full
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 1 ]
+cp "$SCRIPT_DIR/../review-budget.sh" "$TMP/scripts/"
+gate() { LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" "$@"; }
+json_field() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+if gate review-budget > "$TMP/out" 2>&1; then
+    echo 'FAIL: review-budget returned nonexistent state'; exit 1
+fi
+expected="$(cd "$TMP" && ./scripts/review-budget.sh change HEAD~1 HEAD --no-emit)"
+budget="$(gate review-budget HEAD~1 HEAD)"
+cap="$(json_field cap <<< "$expected")"
+[ "$(json_field cap <<< "$budget")" = "$cap" ]
+[ "$(json_field panel <<< "$budget")" = "$(json_field panel <<< "$expected")" ]
+[ "$(grep -c 'events emit ReviewBudgetComputed ' "$TMP/lucidos.calls")" = 1 ]
 
-for iter in 2 3 4 5 6; do
-    printf 'fn main() { let _ = %d; }\n' "$iter" > "$TMP/src/app.rs"
-    git -C "$TMP" commit -am "fix $iter" > /dev/null
-    LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start "$iter" full
-    [ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = "$iter" ]
-done
+# A later head or a resumed run must not change this run's budget.
+printf 'fn main() { let _ = voice(); }\n' > "$TMP/src/app.rs"
+git -C "$TMP" commit -am 'change risk' > /dev/null
+[ "$(gate review-budget)" = "$budget" ]
+[ "$(grep -c 'events emit ReviewBudgetComputed ' "$TMP/lucidos.calls")" = 1 ]
 
-# Idempotent at the same (iteration, HEAD, tier): does not re-emit HardeningStarted.
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 6 full
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 6 ]
-
-# Round 7 exceeds default budget 6: exits 2, prints ESCALATE, emits no event.
-printf 'fn main() { let _ = 7; }\n' > "$TMP/src/app.rs"
-git -C "$TMP" commit -am "fix 7" > /dev/null
-rc=0
-out="$(LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 7 full 2>&1)" || rc=$?
-[ "$rc" = 2 ]
-printf '%s' "$out" | grep -q 'ESCALATE reason=round-budget iteration=7 budget=6'
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 6 ]
-echo 'PASS: round-start enforces default budget 6 without file-churn escalation, stays idempotent, and suppresses HardeningStarted on escalation'
-
-# extend-budget raises the ceiling and unblocks round 7 and round 8.
-PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" extend-budget 8
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 7 full
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 7 ]
-printf 'fn main() { let _ = 8; }\n' > "$TMP/src/app.rs"
-git -C "$TMP" commit -am "fix 8" > /dev/null
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 8 full
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 8 ]
-echo 'PASS: extend-budget unblocks rounds past the default ceiling'
+# Iteration telemetry cannot consume a cap that counts only review panels.
+gate round-start "$((cap + 1))" full
+gate round-start "$((cap + 1))" full
+[ "$(grep -c 'events emit HardeningStarted ' "$TMP/lucidos.calls")" = 1 ]
+if gate extend-budget "$cap" > "$TMP/out" 2>&1; then
+    echo 'FAIL: accepted an extension that did not increase the cap'; exit 1
+fi
+gate extend-budget "$((cap + 2))"
+[ "$(gate review-budget | json_field cap)" = "$((cap + 2))" ]
+[ "$(gate review-budget | json_field panel)" = "$(json_field panel <<< "$expected")" ]
+echo 'PASS: review budget comes from the initial range and survives iterations; extension changes only its cap'
 
 # reset-rounds clears the saved budget and round history.
 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" reset-rounds

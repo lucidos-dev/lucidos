@@ -22,7 +22,18 @@ const DISPATCHER_FILES = DISPATCHERS.map((d) => d.file).join(' or ');
 const HISTORICAL_AGENT_INSTALL_EVENT =
   'Retained for historical events. CodingAgent install events drive Settings for all four agents.';
 
+const HISTORICAL_MAIN_CHECK_EVENT =
+  'Retained for historical queries and restore settlement. The Software Factory owns live check status.';
+
 const NO_UI_STATE: Record<string, string> = {
+  MainCheckStarted: HISTORICAL_MAIN_CHECK_EVENT,
+  MainCheckRunLinked: HISTORICAL_MAIN_CHECK_EVENT,
+  MainCheckPassed: HISTORICAL_MAIN_CHECK_EVENT,
+  MainCheckFailed: HISTORICAL_MAIN_CHECK_EVENT,
+  MainCheckAbandoned: HISTORICAL_MAIN_CHECK_EVENT,
+  MainCheckSuperseded: HISTORICAL_MAIN_CHECK_EVENT,
+  MainCheckRepairStarted: HISTORICAL_MAIN_CHECK_EVENT,
+  MainCheckRedClosed: HISTORICAL_MAIN_CHECK_EVENT,
   PiInstallStarted: HISTORICAL_AGENT_INSTALL_EVENT,
   PiDownloadProgressed: HISTORICAL_AGENT_INSTALL_EVENT,
   PiInstalled: HISTORICAL_AGENT_INSTALL_EVENT,
@@ -33,6 +44,8 @@ const NO_UI_STATE: Record<string, string> = {
   CopilotInstalled: HISTORICAL_AGENT_INSTALL_EVENT,
   CopilotInstallFailed: HISTORICAL_AGENT_INSTALL_EVENT,
   CopilotRemoved: HISTORICAL_AGENT_INSTALL_EVENT,
+  ReviewVerdictRecorded:
+    'A structured checkpoint for repository flows. The review response still drives the transcript.',
   HardenCertificateCarried:
     'The lander updates the lane certificate for a disjoint catch-up. The UI reads the lane snapshot in ChangesUpdated.',
   EngineBuildCompleted:
@@ -50,16 +63,15 @@ const NO_UI_STATE: Record<string, string> = {
   LaneBatchFailureRequested:
     'The lane waits for origin to accept failure results before closing the batch.',
   RemoteChangesLanded:
-    'The lander records the main move for the main check. The lane snapshot arrives in ChangesUpdated.',
+    'The lander records the main move. The lane snapshot arrives in ChangesUpdated.',
   MainFollowed:
-    'the main check reads it as a landing, and its next snapshot rides ChangesUpdated; '
-    + 'the shell holds no follow state',
+    'A durable record consumed by the Software Factory. The shell holds no follow state.',
   MemoryExtractionFailed:
     'an exhausted extraction record for event queries and workspace learning; '
     + 'the shell holds no extraction failure count or status',
   WorkspaceRestored:
     'a restricted-boot audit record emitted before serving SSE; StreamHello owns generation '
-    + 'admission and cache reconstruction, and NotificationCreated populates the inbox',
+    + 'admission and cache reconstruction, and NotificationCreated populates the Notifications panel',
   SnapshotProgress:
     'capture/check jobs are currently exposed through CLI and agent status polling; '
     + 'the shell holds no snapshot progress state',
@@ -91,8 +103,8 @@ const NO_UI_STATE: Record<string, string> = {
     'the narrative summary of a threadless run. The row that shows an outcome '
     + 'moves on `TriggerExecuted`, which carries the ok/failed status',
   TriggerSlotsSkipped:
-    'the dedup record for a skipped-slot report. The user sees the paired '
-    + 'inbox notice, which moves on `NotificationCreated`',
+    'the dedup record for a skipped-slot report. `NotificationCreated` adds the paired '
+    + 'notice to the Notifications panel',
   SubThreadCardOpened:
     'the event-wait dispatcher consumes the addressed relay. The original '
     + 'card event drives the source thread UI.',
@@ -127,9 +139,9 @@ const NO_UI_STATE: Record<string, string> = {
     'an audit record of a stopped event. The person sees the refusal as a toast, the '
     + 'not-ready strip or the scheduler notice; no surface lists refusals yet',
   DiagnosticBundleReceived:
-    'the private diagnostic inbox is queried through the CLI; no client inbox state exists',
+    'the private diagnostic inbox is queried through the CLI; the shell holds no diagnostic bundle list',
   DiagnosticBundleDeleted:
-    'the private diagnostic inbox is queried through the CLI; no client inbox state exists',
+    'the private diagnostic inbox is queried through the CLI; the shell holds no diagnostic bundle list',
   EngineSupervisorRespawned:
     'emitted at boot, for the timeline. Every client reconnecting after that '
     + 'boot re-reads its state anyway',
@@ -237,7 +249,7 @@ describe('every SystemEvent is answered or written down', () => {
       'McpServerRegistered', 'McpServerUpdated', 'McpServerRemoved',
       'McpServerStopped', 'McpServerDisabledToolsChanged', 'McpLaunchApproved',
       'WebhookCreated', 'WebhookUpdated', 'WebhookDeleted',
-      'EventHookArmed', 'EventHookDisarmed', 'EventHookRemoved',
+      'EventHookArmed', 'EventHookDisarmed', 'EventHookRemoved', 'EventHookObserved',
       'PermissionGrantsChanged',
       'PluginInstallCanceled', 'PluginUninstallCanceled',
     ]) {

@@ -176,6 +176,7 @@ impl ThreadEvent {
             Self::PermissionRestored { .. } => "PermissionRestored",
             Self::PermissionRevoked { .. } => "PermissionRevoked",
             Self::PermissionRequestPrepared { .. } => "PermissionRequestPrepared",
+            Self::QuestionCardPrepared { .. } => "QuestionCardPrepared",
             Self::BatchItemRan { .. } => "BatchItemRan",
             Self::ThreadStarted { .. } => "ThreadStarted",
             Self::ThreadDiscarded { .. } => "ThreadDiscarded",
@@ -184,11 +185,13 @@ impl ThreadEvent {
             Self::TriggerStarted { .. } => "TriggerStarted",
             Self::HookStartParked { .. } => "HookStartParked",
             Self::TriggerRunInterrupted { .. } => "TriggerRunInterrupted",
+            Self::ScriptTriggerRetryFinished { .. } => "ScriptTriggerRetryFinished",
             Self::TriggerCompleted { .. } => "TriggerCompleted",
             Self::PlanStarted { .. } => "PlanStarted",
             Self::PlanProposed { .. } => "PlanProposed",
             Self::PlanApproved { .. } => "PlanApproved",
             Self::ChangeApplyRequested { .. } => "ChangeApplyRequested",
+            Self::ChangeApplyAnswered { .. } => "ChangeApplyAnswered",
             Self::ChangeProposed { .. } => "ChangeProposed",
             Self::ChangeApplied { .. } => "ChangeApplied",
             Self::ChangeDiscarded { .. } => "ChangeDiscarded",
@@ -369,6 +372,7 @@ impl ThreadEvent {
         "PermissionRestored",
         "PermissionRevoked",
         "PermissionRequestPrepared",
+        "QuestionCardPrepared",
         "BatchItemRan",
         "ThreadStarted",
         "ThreadDiscarded",
@@ -376,11 +380,13 @@ impl ThreadEvent {
         "ImageUploaded",
         "TriggerStarted",
         "TriggerRunInterrupted",
+        "ScriptTriggerRetryFinished",
         "TriggerCompleted",
         "PlanStarted",
         "PlanProposed",
         "PlanApproved",
         "ChangeApplyRequested",
+        "ChangeApplyAnswered",
         "ChangeProposed",
         "ChangeApplied",
         "ChangeDiscarded",
@@ -550,6 +556,18 @@ impl ThreadEvent {
         "SideQuestionDismissed",
     ];
 
+    /// Persisted for the transcript, but never consumed by an agent turn or event subscription.
+    pub const TRANSCRIPT_ONLY_EVENT_TYPES: &'static [&'static str] = &{
+        let side_questions = Self::SIDE_QUESTION_EVENT_TYPES;
+        let mut events = ["ScriptTriggerRetryFinished"; Self::SIDE_QUESTION_EVENT_TYPES.len() + 1];
+        let mut i = 0;
+        while i < side_questions.len() {
+            events[i] = side_questions[i];
+            i += 1;
+        }
+        events
+    };
+
     pub const PARENT_NOTE_EVENT_TYPES: &'static [&'static str] = &[
         "ChildThreadStopped",
         "ChildThreadDetached",
@@ -561,16 +579,6 @@ impl ThreadEvent {
             self,
             Self::CodingAgentIdled { reason: Some(r), .. }
                 if ENGINE_TURN_IDLE_REASONS.contains(&r.as_str())
-        )
-    }
-
-    pub fn is_side_question_event(&self) -> bool {
-        matches!(
-            self,
-            Self::SideQuestionAsked { .. }
-                | Self::SideQuestionAnswered { .. }
-                | Self::SideQuestionFailed { .. }
-                | Self::SideQuestionDismissed { .. }
         )
     }
 
@@ -686,6 +694,7 @@ impl ThreadEvent {
                 multi_select,
                 owner_approval,
                 permission_request,
+                prepared_card,
                 hook_input,
                 batch,
             } => Self::UserQuestionQueued {
@@ -697,6 +706,7 @@ impl ThreadEvent {
                 multi_select,
                 owner_approval,
                 permission_request,
+                prepared_card,
                 hook_input,
                 batch,
             },
@@ -715,6 +725,7 @@ impl ThreadEvent {
                 multi_select,
                 owner_approval,
                 permission_request,
+                prepared_card,
                 hook_input,
                 batch,
             } => Self::UserQuestionAsked {
@@ -726,6 +737,7 @@ impl ThreadEvent {
                 multi_select,
                 owner_approval,
                 permission_request,
+                prepared_card,
                 hook_input,
                 batch,
             },

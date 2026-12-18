@@ -70,7 +70,8 @@ vi.mock('./menu', () => ({
   openWhatsNew: mocks.openWhatsNew,
   openSettingsSubview: mocks.openSettingsSubview,
 }));
-vi.mock('../../api/client/control', () => ({
+vi.mock('../../api/client/control', async (importOriginal) => ({
+  GatewayError: (await importOriginal<typeof import('../../api/client/control')>()).GatewayError,
   requestUpdateCheck: mocks.requestUpdateCheck,
   getGatewayStatus: mocks.getGatewayStatus,
   requestUpdateRelay: mocks.requestUpdateRelay,
@@ -114,8 +115,11 @@ const {
   updateControlLabel,
   updateRoute,
   relayUpdateToDesktop,
+  resumeUpdateRelay,
 } = await import('./app-update');
+const { loadRelayedUpdate, saveRelayedUpdate } = await import('../updateRelay');
 const { packagedUpdateVersion } = await import('../packagedUpdate');
+const { GatewayError } = await import('../../api/client/control');
 
 let emitProgress: (frame: AppUpdateProgress) => void = () => {
   throw new Error('startAppUpdateProgress() must run before a frame can be emitted');
@@ -1028,9 +1032,18 @@ function attachedClient(version = '1.2.3', blocker: string | null = null): Updat
 
 describe('the relay route (ADR 0338)', () => {
   beforeEach(() => {
+    vi.useFakeTimers();
     mocks.isTauri.mockReturnValue(false);
     storeSignals.releaseCheck.value = releaseCheckOf({ version: '9.50.0', install: 'desktop-app' });
   });
+
+  afterEach(() => vi.useRealTimers());
+
+  async function finishRelay() {
+    mocks.getGatewayStatus.mockResolvedValueOnce({ release_check: releaseCheckOf(null, { current_version: '9.50.0' }) });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(lastToast()).toMatchObject({ message: 'The desktop app is now on Lucidos 9.50.0', type: 'success' });
+  }
 
   it('lets a phone ask the desktop app when one is attached and unblocked', () => {
     mocks.thisDeviceIsMobile.mockReturnValue(true);
@@ -1102,10 +1115,141 @@ describe('the relay route (ADR 0338)', () => {
     expect(mocks.requestUpdateRelay).toHaveBeenCalledTimes(1);
     expect(storeSignals.appUpdateProgress.value).toEqual({ version: '9.50.0', phase: 'checking' });
     expect(storeSignals.relayedUpdate.value).toMatchObject({ id: 'r-1', version: '9.50.0', fromVersion: '1.2.3' });
+    await finishRelay();
   });
 
-  it('says why when the gateway refuses', async () => {
-    mocks.requestUpdateRelay.mockRejectedValue(new Error('the desktop app is not running on this machine'));
+  it('persists the unconfirmed marker before the POST returns so a reload can resume', async () => {
+    let reply!: (ticket: { id: string; version: string }) => void;
+    mocks.requestUpdateRelay.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+    const first = relayUpdateToDesktop();
+    const pending = loadRelayedUpdate();
+    expect(pending).toMatchObject({
+      id: null,
+      version: '9.50.0',
+      fromVersion: '1.2.3',
+      clientRequestId: mocks.requestUpdateRelay.mock.calls[0][0],
+    });
+    resumeUpdateRelay();
+    expect(storeSignals.relayedUpdate.value).toBeNull();
+    reply({ id: 'r-1', version: '9.50.0' });
+    await first;
+    expect(loadRelayedUpdate()).toMatchObject({ id: 'r-1', version: '9.50.0' });
+    await finishRelay();
+    expect(loadRelayedUpdate()).toBeNull();
+  });
+
+  it('clears the persisted marker when the POST returns a definite refusal', async () => {
+    let fail!: (error: unknown) => void;
+    mocks.requestUpdateRelay.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const refused = relayUpdateToDesktop();
+    expect(loadRelayedUpdate()).toMatchObject({ id: null, version: '9.50.0', fromVersion: '1.2.3' });
+    fail(new GatewayError('the desktop app is not running on this machine', 409));
+    await refused;
+    expect(loadRelayedUpdate()).toBeNull();
+  });
+
+  it("preserves another tab's active reload marker when this tab's POST is refused", async () => {
+    const otherTabMarker = {
+      id: 'r-other',
+      version: '9.50.0',
+      fromVersion: '1.2.3',
+      since: Date.now(),
+      clientRequestId: 'req-other',
+    };
+    saveRelayedUpdate(otherTabMarker);
+    let fail!: (error: unknown) => void;
+    mocks.requestUpdateRelay.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const refused = relayUpdateToDesktop();
+    expect(loadRelayedUpdate()).toEqual(otherTabMarker);
+    fail(new GatewayError('an update is already in progress', 409));
+    await refused;
+    expect(loadRelayedUpdate()).toEqual(otherTabMarker);
+  });
+
+  it("preserves a marker saved by another tab while this tab's refused POST was in flight", async () => {
+    let fail!: (error: unknown) => void;
+    mocks.requestUpdateRelay.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const refused = relayUpdateToDesktop();
+    const racingMarker = {
+      id: 'r-winner',
+      version: '9.50.0',
+      fromVersion: '1.2.3',
+      since: Date.now(),
+      clientRequestId: 'req-winner',
+    };
+    saveRelayedUpdate(racingMarker);
+    fail(new GatewayError('an update is already in progress', 409));
+    await refused;
+    expect(loadRelayedUpdate()).toEqual(racingMarker);
+  });
+
+  it('handles duplicate taps while the POST is still unanswered', async () => {
+    let reply!: (ticket: { id: string; version: string }) => void;
+    mocks.requestUpdateRelay.mockImplementation(() => new Promise(resolve => { reply = resolve; }));
+    const first = relayUpdateToDesktop();
+    const second = relayUpdateToDesktop();
+    expect(mocks.requestUpdateRelay).toHaveBeenCalledTimes(1);
+    reply({ id: 'r-1', version: '9.50.0' });
+    await Promise.all([first, second]);
+    await finishRelay();
+  });
+
+  it.each([
+    new TypeError('Failed to fetch'),
+    new DOMException('timed out', 'TimeoutError'),
+    new DOMException('cut off', 'AbortError'),
+    new GatewayError('gateway restarting', 503),
+    new GatewayError('gateway unreachable', 0),
+  ])('watches an ambiguous POST (%s) without an error toast if the new release starts', async (error) => {
+    mocks.requestUpdateRelay.mockRejectedValueOnce(error);
+    storeSignals.updateRelay.value = {
+      client: null, request: { id: 'earlier-ticket', version: '9.49.0', state: 'ended', progress: null },
+    };
+    await relayUpdateToDesktop();
+    expect(storeSignals.relayedUpdate.value).toMatchObject({
+      id: null, version: '9.50.0', clientRequestId: expect.any(String), previousRequestId: 'earlier-ticket',
+    });
+    expect(mocks.requestUpdateRelay).toHaveBeenCalledWith(storeSignals.relayedUpdate.value?.clientRequestId);
+    expect(storeSignals.appUpdateProgress.value?.phase).toBe('checking');
+    expect(mocks.showToast).not.toHaveBeenCalled();
+    await finishRelay();
+  });
+
+  it.each([
+    { phase: 'failed', message: 'download failed', toast: 'Update failed: download failed' },
+    { phase: 'bundle-swap-failed', message: 'reinstall the app', toast: 'reinstall the app' },
+    { phase: 'cancelled', message: undefined, toast: 'Lucidos 9.50.0 available' },
+  ])('settles a fast $phase frame even if the POST was cut off', async ({ phase, message, toast }) => {
+    mocks.requestUpdateRelay.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await relayUpdateToDesktop();
+    mocks.getGatewayStatus.mockResolvedValueOnce({
+      release_check: storeSignals.releaseCheck.value,
+      update_relay: { request: {
+        id: 'r-1', version: '9.50.0', state: 'ended', client_request_id: mocks.requestUpdateRelay.mock.calls[0][0],
+        progress: { version: '9.50.0', phase, message },
+      } },
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(lastToast()).toMatchObject({ message: toast, type: phase === 'cancelled' ? 'info' : 'error' });
+    expect(storeSignals.appUpdateProgress.value).toBeNull();
+    expect(storeSignals.relayedUpdate.value).toBeNull();
+  });
+
+  it('reports the POST error when no ticket can be confirmed', async () => {
+    mocks.requestUpdateRelay.mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'));
+    mocks.getGatewayStatus.mockResolvedValue({ release_check: storeSignals.releaseCheck.value });
+    await relayUpdateToDesktop();
+    await vi.advanceTimersByTimeAsync(92_000);
+    expect(lastToast()).toMatchObject({ message: "Couldn't update the desktop app: request timed out", type: 'error' });
+    expect(storeSignals.appUpdateProgress.value).toBeNull();
+    expect(storeSignals.relayedUpdate.value).toBeNull();
+  });
+
+  it.each([
+    new GatewayError('the desktop app is not running on this machine', 409),
+    new Error('the desktop app is not running on this machine'),
+  ])('says why on a definite refusal (%s)', async (error) => {
+    mocks.requestUpdateRelay.mockRejectedValue(error);
     await relayUpdateToDesktop();
     expect(lastToast()).toMatchObject({
       message: "Couldn't update the desktop app: the desktop app is not running on this machine",

@@ -1,7 +1,9 @@
 use uuid::Uuid;
 
 use super::batch;
-use super::{Action, PermissionChoice, PermissionRequest, PreparedCard, PreparedOption};
+use super::{
+    Action, JudgeFailureInfo, PermissionChoice, PermissionRequest, PreparedCard, PreparedOption,
+};
 use crate::engine::event_bus::{BusEvent, EventBusEmitter};
 use crate::engine::thread_events::{EventChannel, EventMeta, ThreadEvent};
 
@@ -102,6 +104,7 @@ pub fn parsed_options(card: &PreparedCard) -> Vec<crate::engine::thread_events::
     crate::engine::question_parsing::parse_ask_user_question_inputs(
         &serde_json::json!({ "questions": card.questions() }),
     )
+    .expect("prepared options have no event metadata")
     .remove(0)
     .options
 }
@@ -127,6 +130,7 @@ impl RequestCard {
             .collect();
         let request = PermissionRequest {
             action: self.action,
+            judge_failure: None,
             breadth: self.breadth,
             prepared: None,
             choices,
@@ -145,7 +149,7 @@ pub async fn raise_request(
     card: RequestCard,
     channel: EventChannel,
 ) -> Result<String, BoxError> {
-    raise(bus, thread_id, card, channel, false).await
+    raise(bus, thread_id, card, channel, false, None, None).await
 }
 
 pub async fn raise_turn_holding_request(
@@ -154,7 +158,36 @@ pub async fn raise_turn_holding_request(
     card: RequestCard,
     channel: EventChannel,
 ) -> Result<String, BoxError> {
-    raise(bus, thread_id, card, channel, true).await
+    raise_turn_holding_request_with_judge_failure(bus, thread_id, card, channel, None).await
+}
+
+pub async fn raise_turn_holding_request_with_judge_failure(
+    bus: &(impl EventBusEmitter + ?Sized),
+    thread_id: Uuid,
+    card: RequestCard,
+    channel: EventChannel,
+    judge_failure: Option<JudgeFailureInfo>,
+) -> Result<String, BoxError> {
+    raise(bus, thread_id, card, channel, true, None, judge_failure).await
+}
+
+pub async fn raise_request_for_turn(
+    bus: &(impl EventBusEmitter + ?Sized),
+    thread_id: Uuid,
+    card: RequestCard,
+    channel: EventChannel,
+    request_event_id: Uuid,
+) -> Result<String, BoxError> {
+    raise(
+        bus,
+        thread_id,
+        card,
+        channel,
+        true,
+        Some(request_event_id),
+        None,
+    )
+    .await
 }
 
 async fn raise(
@@ -163,10 +196,13 @@ async fn raise(
     card: RequestCard,
     channel: EventChannel,
     holds_a_turn: bool,
+    request_event_id: Option<Uuid>,
+    judge_failure: Option<JudgeFailureInfo>,
 ) -> Result<String, BoxError> {
     let tool_use_id = format!("{CARD_ID_PREFIX}{}", Uuid::new_v4());
     let (words, mut request) = card.into_parts();
     request.holds_a_turn = holds_a_turn;
+    request.judge_failure = judge_failure;
     let options = parsed_options(&words);
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -180,10 +216,12 @@ async fn raise(
             multi_select: false,
             owner_approval: None,
             permission_request: Some(request),
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta {
             channel: Some(channel),
+            request_event_id,
             ..EventMeta::NONE
         },
     })

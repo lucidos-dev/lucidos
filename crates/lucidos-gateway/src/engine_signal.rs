@@ -3,8 +3,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 
-use crate::engine_hop::{self, Credential, EngineAddress};
 use crate::server::GatewayState;
+use lucidos_gateway_base::engine_hop::{self, Credential, EngineAddress};
 
 const ENGINE_SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -50,13 +50,15 @@ async fn signal_engine(
     match tokio::time::timeout(ENGINE_SIGNAL_TIMEOUT, sent).await {
         Ok(Ok(response)) if response.status().is_success() => {}
         Ok(Ok(response)) if response.status() == StatusCode::NOT_FOUND => {}
-        Ok(Ok(response)) => crate::log_legacy!(
+        Ok(Ok(response)) => lucidos_gateway_base::log_legacy!(
             "[Gateway] engine at {engine} refused the {what} signal: HTTP {}",
             response.status().as_u16()
         ),
-        Ok(Err(e)) => crate::log_legacy!("[Gateway] could not signal the engine at {engine}: {e}"),
+        Ok(Err(e)) => lucidos_gateway_base::log_legacy!(
+            "[Gateway] could not signal the engine at {engine}: {e}"
+        ),
         Err(_) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] the engine at {engine} did not take the {what} signal in time"
             )
         }

@@ -1,6 +1,6 @@
 site_name: Lucidos
 site_url: https://docs.lucidos.dev
-site_description: Documentation for Lucidos, which builds and runs the apps and automations you describe. They run with the assistant in one workspace on your own machine.
+site_description: Documentation for Lucidos, an agent on your own machine that manages coding agents and builds and runs apps and automations.
 repo_url: https://github.com/lucidos-dev/lucidos
 repo_name: lucidos-dev/lucidos
 
@@ -47,6 +47,8 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Quickstart: quickstart.md
+  - Run a coding agent: run-a-coding-agent.md
+  - Use Lucidos from your phone: use-it-from-your-phone.md
   - Concepts: concepts.md
   - Architecture: architecture.md
   - Philosophy: philosophy.md

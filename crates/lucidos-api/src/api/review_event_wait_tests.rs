@@ -143,6 +143,23 @@ pub async fn review_spawn_returns_409_at_round_cap_unless_max_rounds_raises_it(
             "parent_thread_id": parent.to_string(),
             "base": base,
             "head": head,
+            "cycle": "anything",
+            "reviewers": 1,
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "named cycle must not inherit the default cap"
+    );
+
+    let status = post_spawn(
+        &app,
+        serde_json::json!({
+            "parent_thread_id": parent.to_string(),
+            "base": base,
+            "head": head,
             "max_rounds": 0,
         }),
     )
@@ -380,6 +397,18 @@ pub async fn review_spawn_enforces_tier_floor_upward_override_and_clean_delta_sk
     }))
     .await;
     assert_eq!(mig_resp.tier, ReviewTier::Deep);
+    let narrow = post(serde_json::json!({
+        "parent_thread_id": p_mig.to_string(),
+        "base": base,
+        "head": head_migration,
+        "cycle": "anything",
+        "reviewers": 1,
+    }))
+    .await;
+    assert!(narrow.spawned.len() <= 1);
+    for reviewer in narrow.spawned {
+        assert!(reviewer.title.starts_with("Anything review #1 "));
+    }
 
     let p_skip = Uuid::new_v4();
     let child_clean = Uuid::new_v4();

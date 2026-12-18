@@ -161,6 +161,13 @@
       {
         "aliases": [],
         "commands": [],
+        "flags": [],
+        "hidden": true,
+        "name": "ask-user-question"
+      },
+      {
+        "aliases": [],
+        "commands": [],
         "flags": [
           "help"
         ],
@@ -423,6 +430,18 @@
               "workspace"
             ],
             "hidden": false,
+            "name": "arm-standing-apply"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
             "name": "bring-back"
           },
           {
@@ -465,6 +484,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "apply-all"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "arm-standing-apply"
               },
               {
                 "aliases": [],
@@ -1615,6 +1641,13 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "projection-checkpoint"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "query"
               }
             ],
@@ -1626,13 +1659,29 @@
             "aliases": [],
             "commands": [],
             "flags": [
+              "help",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "projection-checkpoint"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
               "after-event-id",
+              "after-restore",
+              "after-sequence",
               "before-event-id",
+              "event-id",
               "help",
               "limit",
               "since",
               "thread-id",
               "thread-ids",
+              "through-sequence",
               "to",
               "type",
               "types",
@@ -1956,11 +2005,27 @@
               "help"
             ],
             "hidden": false,
+            "name": "base"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help"
+            ],
+            "hidden": false,
             "name": "expected-tier"
           },
           {
             "aliases": [],
             "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "base"
+              },
               {
                 "aliases": [],
                 "commands": [],
@@ -2134,6 +2199,13 @@
             "commands": [],
             "flags": [],
             "hidden": true,
+            "name": "ask-user-question"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [],
+            "hidden": true,
             "name": "ask-user-question-hook"
           },
           {
@@ -2259,6 +2331,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "apply-all"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "arm-standing-apply"
               },
               {
                 "aliases": [],
@@ -2698,6 +2777,13 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "projection-checkpoint"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "query"
               }
             ],
@@ -2824,6 +2910,13 @@
           {
             "aliases": [],
             "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "base"
+              },
               {
                 "aliases": [],
                 "commands": [],
@@ -3085,28 +3178,6 @@
             "flags": [],
             "hidden": false,
             "name": "mail"
-          },
-          {
-            "aliases": [],
-            "commands": [
-              {
-                "aliases": [],
-                "commands": [],
-                "flags": [],
-                "hidden": false,
-                "name": "setting"
-              },
-              {
-                "aliases": [],
-                "commands": [],
-                "flags": [],
-                "hidden": false,
-                "name": "status"
-              }
-            ],
-            "flags": [],
-            "hidden": false,
-            "name": "main-check"
           },
           {
             "aliases": [],
@@ -3450,6 +3521,13 @@
             "commands": [],
             "flags": [],
             "hidden": false,
+            "name": "prepare-question"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [],
+            "hidden": false,
             "name": "proxy"
           },
           {
@@ -3520,6 +3598,13 @@
           {
             "aliases": [],
             "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "capabilities"
+              },
               {
                 "aliases": [],
                 "commands": [],
@@ -4223,6 +4308,7 @@
             "commands": [],
             "flags": [
               "help",
+              "observe",
               "reason",
               "slug"
             ],
@@ -4805,64 +4891,6 @@
         ],
         "hidden": false,
         "name": "mail"
-      },
-      {
-        "aliases": [],
-        "commands": [
-          {
-            "aliases": [],
-            "commands": [
-              {
-                "aliases": [],
-                "commands": [],
-                "flags": [],
-                "hidden": false,
-                "name": "help"
-              },
-              {
-                "aliases": [],
-                "commands": [],
-                "flags": [],
-                "hidden": false,
-                "name": "setting"
-              },
-              {
-                "aliases": [],
-                "commands": [],
-                "flags": [],
-                "hidden": false,
-                "name": "status"
-              }
-            ],
-            "flags": [],
-            "hidden": false,
-            "name": "help"
-          },
-          {
-            "aliases": [],
-            "commands": [],
-            "flags": [
-              "help"
-            ],
-            "hidden": false,
-            "name": "setting"
-          },
-          {
-            "aliases": [],
-            "commands": [],
-            "flags": [
-              "help",
-              "json"
-            ],
-            "hidden": false,
-            "name": "status"
-          }
-        ],
-        "flags": [
-          "help"
-        ],
-        "hidden": false,
-        "name": "main-check"
       },
       {
         "aliases": [],
@@ -5749,6 +5777,15 @@
         "aliases": [],
         "commands": [],
         "flags": [
+          "help"
+        ],
+        "hidden": false,
+        "name": "prepare-question"
+      },
+      {
+        "aliases": [],
+        "commands": [],
+        "flags": [
           "data",
           "data-stdin",
           "fail",
@@ -5923,7 +5960,24 @@
         "commands": [
           {
             "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "thread-id"
+            ],
+            "hidden": false,
+            "name": "capabilities"
+          },
+          {
+            "aliases": [],
             "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "capabilities"
+              },
               {
                 "aliases": [],
                 "commands": [],
@@ -5948,6 +6002,7 @@
             "commands": [],
             "flags": [
               "base",
+              "cycle",
               "families",
               "head",
               "help",
@@ -5955,7 +6010,9 @@
               "prompt",
               "prompt-file",
               "repo",
+              "reviewers",
               "scope",
+              "slot",
               "tier"
             ],
             "hidden": false,
@@ -6166,6 +6223,7 @@
           "reasoning-effort",
           "relation",
           "repo",
+          "thread-id",
           "title",
           "to",
           "via",
@@ -7933,6 +7991,7 @@
       "WidgetRestored"
     ],
     "system": [
+      "ReviewVerdictRecorded",
       "DiagnosticBundleDeleted",
       "NotificationCreated",
       "NotificationRead",
@@ -8002,6 +8061,7 @@
       "EventHookDisarmed",
       "EventHookRemoved",
       "EventHookRefused",
+      "EventHookObserved",
       "AppCreated",
       "AppUpdated",
       "AppDeleted",
@@ -8232,6 +8292,7 @@
       "PermissionRestored",
       "PermissionRevoked",
       "PermissionRequestPrepared",
+      "QuestionCardPrepared",
       "BatchItemRan",
       "ThreadStarted",
       "ThreadDiscarded",
@@ -8239,11 +8300,13 @@
       "ImageUploaded",
       "TriggerStarted",
       "TriggerRunInterrupted",
+      "ScriptTriggerRetryFinished",
       "TriggerCompleted",
       "PlanStarted",
       "PlanProposed",
       "PlanApproved",
       "ChangeApplyRequested",
+      "ChangeApplyAnswered",
       "ChangeProposed",
       "ChangeApplied",
       "ChangeDiscarded",

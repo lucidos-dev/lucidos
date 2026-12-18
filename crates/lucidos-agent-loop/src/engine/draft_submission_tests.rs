@@ -5,12 +5,16 @@ use crate::engine::thread_events::{agent_thread_actor, EventChannel, EventMeta, 
 use crate::llm::model_registry::{empty, ModelRegistry, ModelRouting};
 use crate::test_support::{setup_test_db, teardown_test_db};
 
+type DefaultTriggerConfigs =
+    std::sync::RwLock<std::collections::HashMap<String, lucidos_engine::triggers::TriggerConfig>>;
+
 struct Bench {
     pool: sqlx::PgPool,
     db: String,
     bus: EventBus,
     workspace: tempfile::TempDir,
     registry: ModelRegistry,
+    trigger_configs: DefaultTriggerConfigs,
 }
 
 impl Bench {
@@ -28,6 +32,7 @@ impl Bench {
             bus,
             workspace: tempfile::tempdir().unwrap(),
             registry,
+            trigger_configs: Default::default(),
         }
     }
 
@@ -35,6 +40,7 @@ impl Bench {
         DraftSubmissionService {
             bus: &self.bus,
             pool: &self.pool,
+            trigger_configs: &self.trigger_configs,
             workspace: self.workspace.path(),
             defaults: ModelDefaults {
                 registry: &self.registry,
@@ -182,6 +188,46 @@ async fn an_owner_opened_turn_submits_and_a_retry_returns_its_receipt() {
     .unwrap();
     assert_eq!(replayed, receipt);
     assert_eq!(bench.counts().await, (1, 1, 1));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn a_saved_coding_draft_checks_provenance_before_accepting() {
+    use crate::engine::thread_events::EngineReason;
+
+    let bench = Bench::new().await;
+    let caller = Uuid::new_v4();
+    bench
+        .open_turn(
+            caller,
+            MessageOrigin::engine(EngineReason::Scheduler {
+                trigger_id: "draft-trigger".into(),
+                trigger_name: None,
+                actor_email: None,
+            }),
+        )
+        .await;
+    bench.open_turn(caller, owner()).await;
+    let mut request = bench.draft(None).await;
+    sqlx::query("UPDATE thread_summaries SET compose_mode = 'claude_code' WHERE thread_id = $1")
+        .bind(request.thread_id)
+        .execute(&bench.pool)
+        .await
+        .unwrap();
+    request.expected_revision = bench.snapshot(request.thread_id).await.draft_revision();
+    let error = bench
+        .service()
+        .submit_as_agent(caller, request.clone())
+        .await
+        .unwrap_err();
+    let report = refusal_report(
+        error.as_ref(),
+        request.thread_id,
+        RefusalAudience::ChatAgent,
+    );
+    assert_eq!(report.status, 403);
+    assert_eq!(report.reason, "draft_coding_spawn_refused");
+    assert_eq!(bench.counts().await, (0, 0, 0));
     bench.close().await;
 }
 

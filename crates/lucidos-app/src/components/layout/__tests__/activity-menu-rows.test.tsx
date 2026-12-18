@@ -4,7 +4,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { activityMenuGroup, ActivityMenuGroup, type ActivityGroupProps } from '../ActivityMenuRows';
 import type { ActivityRow, ApplyThread } from '../../../store/actions/activityRows';
-import { LANE_GATHERING_LABEL, LANE_WAITING_FOR_ORIGIN_LABEL, type LaneView, type MainCheckLine } from '../../../store/actions/landingLaneRow';
+import { LANE_GATHERING_LABEL, LANE_WAITING_FOR_ORIGIN_LABEL, type LaneView } from '../../../store/actions/landingLaneRow';
 import { backgroundActivities } from '../../../store/backgroundActivity';
 import {
   applyAllCanceling,
@@ -12,8 +12,6 @@ import {
   engineBuilding,
   engineBuildDeferred,
   engineVersionPending,
-  IDLE_MAIN_CHECK,
-  mainCheck,
   toasts,
 } from '../../../store/store';
 import { engineBuildLogOpen } from '../../../store/engineBuildLog';
@@ -91,10 +89,9 @@ const LANE: LaneView = {
   waiting: [{ changeId: 'c-3', threadId: 't-3', title: 'Fix the parser' }],
   gathering: false,
   canceling: false,
-  mainCheck: null,
 };
 
-const EMPTY_LANE: LaneView = { batch: null, waiting: [], gathering: false, canceling: false, mainCheck: null };
+const EMPTY_LANE: LaneView = { batch: null, waiting: [], gathering: false, canceling: false };
 
 const noop = () => {};
 
@@ -112,8 +109,7 @@ function props(overrides: Partial<ActivityGroupProps>): ActivityGroupProps {
     onOpenLaneEntry: noop,
     onRemoveFromLane: noop,
     onCancelLaneBatch: noop,
-    onOpenFixThread: noop,
-    onCloseMainCheck: noop,
+    onOpenDeferredThread: noop,
     onOpenPending: noop,
     onShowBuildLog: noop,
     ...overrides,
@@ -136,17 +132,17 @@ describe('activityMenuGroup', () => {
 
   it('names blocking threads and keeps an explicit override beside a ready version', () => {
     const onBuildNow = vi.fn();
-    const onOpenFixThread = vi.fn();
+    const onOpenDeferredThread = vi.fn();
     const el = draw(props({ deferred: { coding_threads: 2, deferred_ms: 840000,
       threads: [{ id: 'blocked-thread', title: 'Fix the guard', state: 'waiting_for_user_answer' }] },
-      versionReady: true, onBuildNow, onOpenFixThread }));
+      versionReady: true, onBuildNow, onOpenDeferredThread }));
     expect(el.textContent).toContain('Newer version waits');
     expect(el.textContent).toContain('2 coding threads active');
     expect(el.textContent).toContain('14');
     expect(el.textContent).toContain('Fix the guard (waits for your answer)');
     expect(el.textContent).toContain('It builds by itself when they finish.');
     el.querySelector<HTMLButtonElement>('[data-role="deferred-thread"]')!.click();
-    expect(onOpenFixThread).toHaveBeenCalledWith('blocked-thread');
+    expect(onOpenDeferredThread).toHaveBeenCalledWith('blocked-thread');
     el.querySelector<HTMLButtonElement>('[data-role="build-now"]')!.click();
     expect(onBuildNow).toHaveBeenCalledOnce();
   });
@@ -343,72 +339,6 @@ describe('activityMenuGroup', () => {
     expect(body?.textContent).toContain('Set one workspace to Here and the others to Another host');
   });
 
-  function drawMainCheck(mainCheck: MainCheckLine, extra: Partial<ActivityGroupProps> = {}): HTMLDivElement {
-    return draw(props({ rows: [laneRow], lane: { ...LANE, mainCheck }, open: new Set(['landing-lane']), ...extra }));
-  }
-
-  it('says the main check passes on its own line', () => {
-    const el = drawMainCheck({ kind: 'passing' });
-    expect(el.querySelector('[data-role="main-check"]')?.textContent).toBe('Main check: passing');
-  });
-
-  it('links a running main check to its run', () => {
-    const el = drawMainCheck({ kind: 'running', runUrl: 'https://example.invalid/runs/1' });
-    const link = el.querySelector<HTMLAnchorElement>('a[data-role="main-check"]')!;
-    expect(link.textContent).toBe('Main check: running');
-    expect(link.getAttribute('href')).toBe('https://example.invalid/runs/1');
-    expect(link.getAttribute('target')).toBe('_blank');
-    const noRun = drawMainCheck({ kind: 'running', runUrl: null });
-    expect(noRun.querySelector('a[data-role="main-check"]')).toBeNull();
-  });
-
-  it('links a red main check to its fix thread, with Close', () => {
-    const onOpenFixThread = vi.fn();
-    const onCloseMainCheck = vi.fn();
-    const red: MainCheckLine = {
-      kind: 'red',
-      checkId: 'k-1',
-      summary: 'Failed: engine.',
-      fixThread: { threadId: 'fix-t', title: 'Fix main: Failed: engine.' },
-      closing: false,
-    };
-    const el = drawMainCheck(red, { onOpenFixThread, onCloseMainCheck });
-    const line = el.querySelector('[data-role="main-check"]')!;
-    const link = line.querySelector<HTMLButtonElement>('[data-role="activity-thread-link"]')!;
-    expect(link.textContent).toBe('Main red: Failed: engine.Fix main: Failed: engine.');
-    link.click();
-    expect(onOpenFixThread).toHaveBeenCalledWith('fix-t');
-    [...line.querySelectorAll('button')].find((b) => b.textContent === 'Close')!.click();
-    expect(onCloseMainCheck).toHaveBeenCalledWith('k-1');
-
-    const closing = drawMainCheck({ ...red, closing: true });
-    expect([...closing.querySelectorAll('[data-role="main-check"] button')].some((b) => b.textContent === 'Close')).toBe(false);
-  });
-
-  it('shows a running repair with no Fix now, and names why a waiting one waits', () => {
-    const red: MainCheckLine = {
-      kind: 'red',
-      checkId: 'k-1',
-      summary: 'Failed: engine.',
-      fixThread: { threadId: 'fix-t', title: 'Fix main: Failed: engine.' },
-      closing: false,
-      repair: { state: 'running', fix_thread_id: 'fix-t', started_by: 'auto', waiting_on: [] },
-    };
-    const buttons = (el: HTMLDivElement) =>
-      [...el.querySelectorAll('[data-role="main-check"] button')].map((b) => b.textContent);
-    const running = drawMainCheck(red);
-    expect(running.querySelector('[data-role="main-check"]')?.textContent).toContain('Repair running');
-    expect(buttons(running)).not.toContain('Fix now');
-
-    const off = drawMainCheck({ ...red, repair: { state: 'waiting', fix_thread_id: 'fix-t', waiting_on: ['the main-check setting is off'] } });
-    expect(off.querySelector('[data-role="main-check"]')?.textContent).toContain('Repair waits for the main-check setting is off');
-    expect(buttons(off)).toContain('Fix now');
-
-    const unnamed = drawMainCheck({ ...red, repair: { state: 'waiting', fix_thread_id: 'fix-t', waiting_on: [] } });
-    expect(unnamed.querySelector('[data-role="main-check"]')?.textContent).toContain('Repair waiting to start');
-    expect(unnamed.textContent).not.toContain('idle capacity');
-  });
-
   it('draws a waiting job still, and a running one spinning', () => {
     const queued: ActivityRow = { ...buildRow, label: 'New version queued', queued: true };
     const running: ActivityRow = { ...buildRow, key: 'frontend-refresh', label: 'Building frontend' };
@@ -452,7 +382,6 @@ describe('ActivityMenuGroup', () => {
     engineBuildDeferred.value = null;
     applyAllInProgress.value = false;
     applyAllCanceling.value = false;
-    mainCheck.value = IDLE_MAIN_CHECK;
     toasts.value = [];
     vi.clearAllMocks();
     vi.useRealTimers();
@@ -526,12 +455,14 @@ describe('ActivityMenuGroup', () => {
     expect(order).toEqual(['focus thread', 'toast']);
   });
 
-  it('opens a fix thread the page never loaded, such as an archived one', async () => {
-    mainCheck.value = { state: 'red', check_id: 'k-1', summary: 'Failed: engine.', fix_thread_id: 'fix-archived' };
+  it('opens a deferred-build blocker the page never loaded', () => {
+    engineBuildDeferred.value = {
+      coding_threads: 1, deferred_ms: 5_000, anchoredAt: Date.now(),
+      threads: [{ id: 'blocked-thread', title: 'Fix the guard', state: 'waiting_for_user_answer' }],
+    };
     const { host: el, onClose } = mount();
-    await act(async () => { el.querySelector<HTMLButtonElement>('.brand-menu-activity-row')!.click(); });
-    el.querySelector<HTMLButtonElement>('[data-role="main-check"] [data-role="activity-thread-link"]')!.click();
+    el.querySelector<HTMLButtonElement>('[data-role="deferred-thread"]')!.click();
     expect(onClose).toHaveBeenCalledOnce();
-    expect(focusThreadOrBootstrap).toHaveBeenCalledWith('fix-archived');
+    expect(focusThreadOrBootstrap).toHaveBeenCalledWith('blocked-thread');
   });
 });

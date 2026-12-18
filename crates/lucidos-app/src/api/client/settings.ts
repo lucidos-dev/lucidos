@@ -370,12 +370,13 @@ export function renameDevice(deviceId: string, name: string | null): Promise<Api
   });
 }
 
-export function setDevicePush(deviceId: string, pushEnabled: boolean): Promise<ApiResult> {
-  return json(`${API}/devices/${deviceId}/push`, {
+export async function setDevicePush(deviceId: string, pushEnabled: boolean): Promise<ApiResult> {
+  const result = await json<ApiResult>(`${API}/devices/${deviceId}/push`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ push_enabled: pushEnabled }),
   });
+  return throwIfRefused(result, 'the engine refused the device push setting');
 }
 
 export function deleteDevice(deviceId: string): Promise<ApiResult> {

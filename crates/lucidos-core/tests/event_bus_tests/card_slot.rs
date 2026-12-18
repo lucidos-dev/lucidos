@@ -12,6 +12,7 @@ fn question(tool_use_id: &str) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     }
 }
@@ -68,6 +69,82 @@ async fn read_status(pool: &PgPool, thread_id: Uuid) -> String {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+async fn projected_cards(pool: &PgPool, thread_id: Uuid) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT card->>'id', card->>'kind' FROM thread_summaries s,
+         jsonb_array_elements(s.open_cards) AS card WHERE s.thread_id = $1",
+    )
+    .bind(thread_id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn open_card_projection_tracks_posts_and_closes_inside_a_batch() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _callback_rx) = EventBus::new(pool.clone());
+    let thread_id = Uuid::new_v4();
+    emit_thread_message(&bus, thread_id, None, "start").await;
+    ask(&bus, thread_id, "first").await;
+    assert_eq!(
+        projected_cards(&pool, thread_id).await,
+        vec![row("first", "agent_question")]
+    );
+
+    bus.emit_atomically(
+        thread_id,
+        vec![
+            (
+                ThreadEvent::TextStreamed {
+                    text: "next step".into(),
+                },
+                EventMeta::NONE,
+            ),
+            (question("second"), EventMeta::NONE),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        projected_cards(&pool, thread_id).await,
+        vec![row("second", "agent_question")]
+    );
+    answer(&bus, thread_id, "second", AnswerKind::Canceled)
+        .await
+        .unwrap();
+    assert!(projected_cards(&pool, thread_id).await.is_empty());
+
+    for event in [
+        mcp_resolution("settled"),
+        mcp_prompt("settled"),
+        mcp_prompt("live"),
+    ] {
+        bus.emit(BusEvent::Thread {
+            thread_id,
+            event,
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        projected_cards(&pool, thread_id).await,
+        vec![row("live", "permission_prompt")]
+    );
+    bus.emit(BusEvent::Thread {
+        thread_id,
+        event: mcp_resolution("live"),
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    assert!(projected_cards(&pool, thread_id).await.is_empty());
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
 }
 
 #[tokio::test]

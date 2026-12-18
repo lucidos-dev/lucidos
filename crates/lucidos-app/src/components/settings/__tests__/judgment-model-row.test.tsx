@@ -34,7 +34,7 @@ function registryRow(id: string, label: string, efforts: string[]): ModelInfo {
 
 const REGISTRY: ModelInfo[] = [
   registryRow('claude-haiku-4-5-20251001', 'Haiku 4.5', ['none', 'low']),
-  registryRow('gemini-3.8-flash', 'Gemini 3.8 Flash', ['low', 'medium', 'high']),
+  registryRow('gemini-4-carbon', 'Gemini 4 Carbon', ['low', 'medium', 'high']),
 ];
 
 const UNRESOLVED: BackgroundRows = { row: () => null, error: null, refresh: async () => {} };
@@ -42,7 +42,7 @@ const UNRESOLVED: BackgroundRows = { row: () => null, error: null, refresh: asyn
 function resolvedTo(row: Partial<BackgroundModel>): BackgroundRows {
   return {
     row: () => ({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-carbon',
       effort: null,
       source: 'default',
       reachable: true,
@@ -127,7 +127,7 @@ describe('JudgmentModelRow', () => {
   it('offers only the chat models with no TypeSafe key', () => {
     mount();
     open();
-    expect(optionValues()).toEqual(['claude-haiku-4-5-20251001', 'gemini-3.8-flash']);
+    expect(optionValues()).toEqual(['claude-haiku-4-5-20251001', 'gemini-4-carbon']);
   });
 
   it('offers no Jev row while the credentials are still loading', () => {
@@ -141,7 +141,7 @@ describe('JudgmentModelRow', () => {
     credentials.value = { status: 'loaded', data: [typeSafeCred()] };
     mount();
     open();
-    expect(optionValues()).toEqual(['claude-haiku-4-5-20251001', 'gemini-3.8-flash', 'typesafe-jev']);
+    expect(optionValues()).toEqual(['claude-haiku-4-5-20251001', 'gemini-4-carbon', 'typesafe-jev']);
   });
 
   it('reads the backend in force on the trigger', () => {
@@ -188,14 +188,14 @@ describe('JudgmentModelRow', () => {
   it('commits a chat model with the tier picked for it', async () => {
     mount();
     open();
-    pick('gemini-3.8-flash');
-    pick('gemini-3.8-flash|low');
+    pick('gemini-4-carbon');
+    pick('gemini-4-carbon|low');
     expect(savePreference).toHaveBeenCalledWith('judgment_command_guard', 'chat');
     await Promise.resolve();
     expect(saveModelSelection).toHaveBeenCalledWith(
       'model_command_judge',
       'reasoning_command_judge',
-      { model: 'gemini-3.8-flash', reasoningEffort: 'low', provider: null },
+      { model: 'gemini-4-carbon', reasoningEffort: 'low', provider: null },
     );
   });
 
@@ -234,7 +234,7 @@ describe('JudgmentModelRow', () => {
     open();
     expect(optionValues()).toEqual([
       'claude-haiku-4-5-20251001',
-      'gemini-3.8-flash',
+      'gemini-4-carbon',
       'cloudflare-clef',
       'cloudflare-clef-flash',
     ]);
@@ -256,15 +256,15 @@ describe('JudgmentModelRow', () => {
 
   it('lists the recommended models first, each section under a heading', () => {
     credentials.value = { status: 'loaded', data: [typeSafeCred()] };
-    mount(resolvedTo({ recommended: [{ model: 'gemini-3.8-flash', effort: null }] }));
+    mount(resolvedTo({ recommended: [{ model: 'gemini-4-carbon', effort: null }] }));
     open();
-    expect(optionValues()).toEqual(['gemini-3.8-flash', 'claude-haiku-4-5-20251001', 'typesafe-jev']);
+    expect(optionValues()).toEqual(['gemini-4-carbon', 'claude-haiku-4-5-20251001', 'typesafe-jev']);
     const headings = [...document.body.querySelectorAll('.control-section-label')].map((h) => h.textContent);
     expect(headings).toEqual(['Recommended', 'Other models', 'System One']);
   });
 
   it('says when no configured provider serves the stored pick', () => {
-    preferences.value = { status: 'loaded', data: { model_command_judge: 'gemini-3.8-flash' } };
+    preferences.value = { status: 'loaded', data: { model_command_judge: 'gemini-4-carbon' } };
     mount(resolvedTo({ source: 'preference', reachable: false }));
     expect(detail()).toBe('No configured provider serves this model');
   });

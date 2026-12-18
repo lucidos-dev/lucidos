@@ -4,6 +4,7 @@
 - **Date**: 2026-10-11
 - **Amends**: [0417](0417-turn-end-gate-enforces-valid-states.md)
 - **Amended by**: [0472](0472-trigger-runs-decide-their-read.md), which retunes the question for trigger runs and pushes
+- **Amended by**: [0903](0903-promote-gemini-4-hydrogen.md), which promotes Gemini 4 Hydrogen at low and widens the short-call budget
 
 ## Context
 

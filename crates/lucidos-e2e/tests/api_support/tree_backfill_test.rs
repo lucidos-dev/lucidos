@@ -59,11 +59,11 @@ async fn the_estimate_prices_a_backfill_before_anything_is_spent() {
         assert!(low <= high, "{field}: {low} > {high}");
     }
     let costs = body["costs"].as_array().expect("costs");
-    let flash = costs
+    let hydrogen = costs
         .iter()
-        .find(|c| c["model"] == "gemini-3.8-flash")
+        .find(|c| c["model"] == "gemini-4-hydrogen")
         .expect("a compactor model is priced");
-    let by_effort = flash["by_effort"].as_array().expect("by_effort");
+    let by_effort = hydrogen["by_effort"].as_array().expect("by_effort");
     let low_row = by_effort
         .iter()
         .find(|e| e["effort"] == "low")

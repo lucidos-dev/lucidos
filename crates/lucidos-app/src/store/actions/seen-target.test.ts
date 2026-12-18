@@ -6,7 +6,7 @@ import type { Notification } from '../types';
 const { isPageActive, isInViewport, isReplyEndInViewport, markReadOptimistic, markReplySeen } = vi.hoisted(() => ({
   isPageActive: vi.fn(() => true),
   isInViewport: vi.fn((_id: string) => false),
-  isReplyEndInViewport: vi.fn((_threadId: string) => false),
+  isReplyEndInViewport: vi.fn((_threadId: string, _eventId?: string) => false),
   markReadOptimistic: vi.fn((_id: string) => {}),
   markReplySeen: vi.fn(async (_threadId: string) => {}),
 }));
@@ -36,6 +36,7 @@ import {
   focusedThreadId,
   mobileView,
   panelOverlay,
+  readerDevices,
   settingsSubview,
   splitRatio,
   threadMap,
@@ -50,6 +51,7 @@ import {
   _resetSeenTargetWatchForTesting,
   contentPaneOnScreen,
   emptySeenWaits,
+  holdReadSeenWhileLanding,
   installSeenTargetWatch,
   nextDwellDueIn,
   noteArrivalWhileAway,
@@ -258,12 +260,14 @@ describe('the watch', () => {
     splitRatio.value = 0.4;
     mobileView.value = 'thread';
     servedUnreadNotifications.value = { status: 'not-loaded' };
+    readerDevices.value = { status: 'not-loaded' };
     _resetSeenTargetWatchForTesting();
     installSeenTargetWatch();
   });
 
   afterEach(() => {
     servedUnreadNotifications.value = { status: 'not-loaded' };
+    readerDevices.value = { status: 'not-loaded' };
     _resetSeenTargetWatchForTesting();
     removeObserverFakes();
     vi.useRealTimers();
@@ -556,6 +560,191 @@ describe('the watch', () => {
       asked();
       dwell();
       expect(markReplySeen).not.toHaveBeenCalled();
+    });
+
+    it('watches the unread ThreadReadRequested exchange rather than a trailing No-read-needed turn', () => {
+      focusedThreadId.value = 't-1';
+      const events = new Map<number, unknown>([
+        [1, { type: 'MessageReceived', text: 'q', mode: 'human', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' }],
+        [2, { type: 'ThreadReadRequested', _eventId: 'asked-1', created: '2026-08-06T10:00:01Z' }],
+        [3, { type: 'ResponseGenerated', text: 'answer', _eventId: 'reply-1', created: '2026-08-06T10:00:02Z' }],
+        [4, { type: 'ChildThreadCompleted', child_thread_id: 'c-1', child_thread_title: 'Fix', status: 'success', summary: 'x', _eventId: 'start-2', created: '2026-08-06T12:00:00Z' }],
+        [5, { type: 'ThreadReadNotRequested', _eventId: 'no-read-2', created: '2026-08-06T12:00:01Z' }],
+        [6, { type: 'ResponseGenerated', text: 'routine', _eventId: 'reply-2', created: '2026-08-06T12:00:02Z' }],
+      ]);
+      threadMap.value = new Map([
+        ['t-1', makeThreadState('t-1', {
+          meta: { section: 'inbox', status: 'idle', readRequested: true },
+          events: events as never,
+          eventsLoaded: true,
+        })],
+      ]);
+      isReplyEndInViewport.mockImplementation((_tid, eventId) => eventId !== 'start-1');
+      dwell();
+      expect(markReplySeen).not.toHaveBeenCalled();
+
+      isReplyEndInViewport.mockImplementation((_tid, eventId) => eventId === 'start-1');
+      vi.setSystemTime(SEEN_DWELL_MS * 2);
+      resampleSeenTargets();
+      vi.setSystemTime(SEEN_DWELL_MS * 3);
+      resampleSeenTargets();
+      expect(markReplySeen).toHaveBeenCalledTimes(1);
+    });
+
+    it('watches the last unread ThreadReadRequested exchange when multiple unread turns precede a trailing update', () => {
+      focusedThreadId.value = 't-1';
+      const events = new Map<number, unknown>([
+        [1, { type: 'ChildThreadCompleted', child_thread_id: 'c-1', child_thread_title: 'A', status: 'success', summary: 'a', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' }],
+        [2, { type: 'ThreadReadRequested', _eventId: 'asked-1', created: '2026-08-06T10:00:01Z' }],
+        [3, { type: 'ResponseGenerated', text: 'first', _eventId: 'reply-1', created: '2026-08-06T10:00:02Z' }],
+        [4, { type: 'ChildThreadCompleted', child_thread_id: 'c-2', child_thread_title: 'B', status: 'success', summary: 'b', _eventId: 'start-2', created: '2026-08-06T11:00:00Z' }],
+        [5, { type: 'ThreadReadRequested', _eventId: 'asked-2', created: '2026-08-06T11:00:01Z' }],
+        [6, { type: 'ResponseGenerated', text: 'second', _eventId: 'reply-2', created: '2026-08-06T11:00:02Z' }],
+        [7, { type: 'ChildThreadCompleted', child_thread_id: 'c-3', child_thread_title: 'C', status: 'success', summary: 'c', _eventId: 'start-3', created: '2026-08-06T12:00:00Z' }],
+        [8, { type: 'ThreadReadNotRequested', _eventId: 'no-read-3', created: '2026-08-06T12:00:01Z' }],
+        [9, { type: 'ResponseGenerated', text: 'routine', _eventId: 'reply-3', created: '2026-08-06T12:00:02Z' }],
+      ]);
+      threadMap.value = new Map([
+        ['t-1', makeThreadState('t-1', {
+          meta: { section: 'inbox', status: 'idle', readRequested: true },
+          events: events as never,
+          eventsLoaded: true,
+        })],
+      ]);
+      isReplyEndInViewport.mockImplementation((_tid, eventId) => eventId === 'start-2');
+      dwell();
+      expect(markReplySeen).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not mark seen while the unread ThreadReadRequested is still on an unloaded older page', () => {
+      focusedThreadId.value = 't-1';
+      const events = new Map<number, unknown>([
+        [10, { type: 'ChildThreadCompleted', child_thread_id: 'c-2', child_thread_title: 'Fix', status: 'success', summary: 'x', _eventId: 'start-2', created: '2026-08-06T12:00:00Z' }],
+        [11, { type: 'ThreadReadNotRequested', _eventId: 'no-read-2', created: '2026-08-06T12:00:01Z' }],
+        [12, { type: 'ResponseGenerated', text: 'routine', _eventId: 'reply-2', created: '2026-08-06T12:00:02Z' }],
+      ]);
+      threadMap.value = new Map([
+        ['t-1', makeThreadState('t-1', {
+          meta: { section: 'inbox', status: 'idle', readRequested: true },
+          events: events as never,
+          eventsLoaded: true,
+          hasOlderEvents: true,
+        })],
+      ]);
+      isReplyEndInViewport.mockReturnValue(true);
+      dwell();
+      expect(markReplySeen).not.toHaveBeenCalled();
+    });
+
+    it('resets dwell when a newer unread ThreadReadRequested turn replaces the watched anchor', () => {
+      focusedThreadId.value = 't-1';
+      const events = new Map<number, unknown>([
+        [1, { type: 'ChildThreadCompleted', child_thread_id: 'c-1', child_thread_title: 'A', status: 'success', summary: 'a', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' }],
+        [2, { type: 'ThreadReadRequested', _eventId: 'asked-1', created: '2026-08-06T10:00:01Z' }],
+        [3, { type: 'ResponseGenerated', text: 'first', _eventId: 'reply-1', created: '2026-08-06T10:00:02Z' }],
+      ]);
+      threadMap.value = new Map([
+        ['t-1', makeThreadState('t-1', {
+          meta: { section: 'inbox', status: 'idle', readRequested: true, summaryVersion: 1 },
+          events: events as never,
+          eventsLoaded: true,
+        })],
+      ]);
+      isReplyEndInViewport.mockReturnValue(true);
+      vi.setSystemTime(0);
+      resampleSeenTargets();
+      vi.setSystemTime(SEEN_DWELL_MS - 100);
+      resampleSeenTargets();
+      expect(markReplySeen).not.toHaveBeenCalled();
+
+      const updatedEvents = new Map(events);
+      updatedEvents.set(4, { type: 'ChildThreadCompleted', child_thread_id: 'c-2', child_thread_title: 'B', status: 'success', summary: 'b', _eventId: 'start-2', created: '2026-08-06T11:00:00Z' });
+      updatedEvents.set(5, { type: 'ThreadReadRequested', _eventId: 'asked-2', created: '2026-08-06T11:00:01Z' });
+      updatedEvents.set(6, { type: 'ResponseGenerated', text: 'second', _eventId: 'reply-2', created: '2026-08-06T11:00:02Z' });
+      threadMap.value = new Map([
+        ['t-1', makeThreadState('t-1', {
+          meta: { section: 'inbox', status: 'idle', readRequested: true, summaryVersion: 2 },
+          events: updatedEvents as never,
+          eventsLoaded: true,
+        })],
+      ]);
+      vi.setSystemTime(SEEN_DWELL_MS);
+      resampleSeenTargets();
+      expect(markReplySeen).not.toHaveBeenCalled();
+
+      vi.setSystemTime(SEEN_DWELL_MS + SEEN_DWELL_MS);
+      resampleSeenTargets();
+      expect(markReplySeen).toHaveBeenCalledTimes(1);
+    });
+
+    it('rearms watched targets when readerDevices finishes loading', () => {
+      focusedThreadId.value = 't-1';
+      readerDevices.value = { status: 'loading' };
+      const events = new Map<number, unknown>([
+        [1, { type: 'MessageReceived', text: 'q', mode: 'human', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' }],
+        [2, { type: 'ThreadReadRequested', _eventId: 'asked-1', created: '2026-08-06T10:00:01Z' }],
+        [3, { type: 'ResponseGenerated', text: 'first', _eventId: 'reply-1', created: '2026-08-06T10:00:02Z' }],
+        [4, { type: 'ThreadReplySeen', personal: true, actor: { kind: 'device', device_id: 'dev-a' }, _eventId: 'seen-1', created: '2026-08-06T10:05:00Z' }],
+        [5, { type: 'ChildThreadCompleted', child_thread_id: 'c-2', child_thread_title: 'B', status: 'success', summary: 'b', _eventId: 'start-2', created: '2026-08-06T11:00:00Z' }],
+        [6, { type: 'ThreadReadRequested', _eventId: 'asked-2', created: '2026-08-06T11:00:01Z' }],
+      ]);
+      threadMap.value = new Map([
+        ['t-1', makeThreadState('t-1', {
+          meta: { section: 'inbox', status: 'idle', readRequested: true, replySeenDevices: ['dev-a'] },
+          events: events as never,
+          eventsLoaded: true,
+        })],
+      ]);
+      isReplyEndInViewport.mockReturnValue(true);
+      vi.setSystemTime(0);
+      resampleSeenTargets();
+
+      readerDevices.value = { status: 'loaded', data: { devices: ['dev-a'] } };
+      vi.setSystemTime(SEEN_DWELL_MS);
+      resampleSeenTargets();
+      expect(markReplySeen).not.toHaveBeenCalled();
+    });
+
+    it('holds off marking a reply seen while a landing navigation is loading history', () => {
+      focusedThreadId.value = 't-1';
+      isReplyEndInViewport.mockReturnValue(true);
+      asked();
+
+      const release = holdReadSeenWhileLanding('t-1');
+      vi.setSystemTime(0);
+      resampleSeenTargets();
+      vi.setSystemTime(SEEN_DWELL_MS * 2);
+      resampleSeenTargets();
+      expect(markReplySeen).not.toHaveBeenCalled();
+
+      release();
+      resampleSeenTargets();
+      vi.setSystemTime(SEEN_DWELL_MS * 3);
+      resampleSeenTargets();
+      expect(markReplySeen).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops an in-flight reply dwell on hold even when notifications have not loaded and no other targets are watched', () => {
+      servedUnreadNotifications.value = { status: 'not-loaded' };
+      focusedThreadId.value = 't-1';
+      isReplyEndInViewport.mockReturnValue(true);
+      asked();
+
+      vi.setSystemTime(0);
+      resampleSeenTargets();
+
+      const release = holdReadSeenWhileLanding('t-1');
+      vi.setSystemTime(SEEN_DWELL_MS * 2);
+      resampleSeenTargets();
+      expect(markReplySeen).not.toHaveBeenCalled();
+
+      release();
+      resampleSeenTargets();
+      expect(markReplySeen).not.toHaveBeenCalled();
+
+      vi.setSystemTime(SEEN_DWELL_MS * 3);
+      resampleSeenTargets();
+      expect(markReplySeen).toHaveBeenCalledTimes(1);
     });
   });
 

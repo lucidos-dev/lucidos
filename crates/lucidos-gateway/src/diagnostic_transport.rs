@@ -1,5 +1,4 @@
 use crate::{
-    error::ApiError,
     gateway_protocol::{AuthenticatedGateway, HEADER_GATEWAY_CREDENTIAL},
     server::GatewayState,
 };
@@ -9,6 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension,
 };
+use lucidos_gateway_base::error::ApiError;
 use lucidos_gateway_stamp::{
     DiagnosticDelivery, StampKey, HEADER_DIAGNOSTIC_DELIVERY, HEADER_DIAGNOSTIC_DIGEST,
     HEADER_DIAGNOSTIC_ORIGIN, HEADER_GATEWAY_STAMP,
@@ -83,7 +83,7 @@ fn verified_relay(
     if now.abs_diff(issued) > crate::relay::CLAIM_MAX_SKEW_SECS {
         return None;
     }
-    if !crate::auth::ct_eq(
+    if !lucidos_gateway_base::auth::ct_eq(
         mac,
         &crate::relay::sign(credential, &relayed_text(&delivery, target, issued)),
     ) {
@@ -112,8 +112,8 @@ pub(crate) async fn send_local(
     claim: DiagnosticDelivery,
     bytes: Vec<u8>,
 ) -> Result<(), ApiError> {
-    use crate::engine_hop::{self, Credential};
     use axum::body::Body;
+    use lucidos_gateway_base::engine_hop::{self, Credential};
     let address = state
         .engine_address(target)
         .ok_or_else(|| unavailable("The receiving workspace is not running").unchanged())?;
@@ -249,7 +249,7 @@ pub(crate) async fn receive(
     };
     *req.uri_mut() = uri;
     req.extensions_mut()
-        .remove::<crate::auth::AuthenticatedDevice>();
+        .remove::<lucidos_gateway_base::auth::AuthenticatedDevice>();
     req.extensions_mut().insert(delivery);
     crate::server::serve_workspace(&state, &target, &format!("/{target}/"), req).await
 }

@@ -2,6 +2,7 @@ import { test, expect } from './fixtures';
 import { apiRequest, gotoWithRetry, hideDashboardRail, newThread, setVoiceEnabled, waitForVisibleInput } from './helpers';
 import { ensureHomeThread } from './db-helpers';
 import { stampPageWebSockets } from './harnessStamp';
+import { VOICE_PROVIDER_UNCONFIGURED } from '../src/voice/refusals';
 
 test.use({
   launchOptions: {
@@ -59,7 +60,7 @@ test.describe('a call the engine cannot take', () => {
 
     const toast = page.locator('.toast-error:visible').first();
     await expect(toast).toBeVisible({ timeout: 30_000 });
-    await expect(toast).toContainText('voice model');
+    await expect(toast).toContainText(VOICE_PROVIDER_UNCONFIGURED);
 
     const said = (await toast.textContent()) ?? '';
     expect(said).not.toMatch(/openai|gpt-|realtime|\b[45]\d\d\b/i);

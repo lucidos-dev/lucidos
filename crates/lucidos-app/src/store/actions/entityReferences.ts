@@ -5,7 +5,7 @@ import { onDashboardEvent, refreshDashboardsNaming } from './dashboards';
 import type { Dashboard } from '../../generated/thread-event-wire';
 import { forgetAppById } from './appsById';
 import { reloadFilterFacetsIfLoaded } from './thread-loading';
-import { panelOverlay, appsList, installedPlugins, marketplaceCatalog, marketplaceScanning, triggers, credentials, rawCredentialGrantsVersion, environmentVariables, chatModels, oauthAccounts, repositories, llmConfigured, configuredProviders, mcpServersVersion, webhooksVersion, eventHooksVersion, permissionGrantsVersion, handshakeScriptsVersion, memoryEntriesVersion, promptFootprintVersion } from '../store';
+import { panelOverlay, appsList, installedPlugins, marketplaceCatalog, marketplaceScanning, triggers, credentials, rawCredentialGrantsVersion, environmentVariables, chatModels, codingAgentSessionVersion, intelligenceLadderVersion, oauthAccounts, repositories, llmConfigured, configuredProviders, mcpServersVersion, webhooksVersion, eventHooksVersion, permissionGrantsVersion, handshakeScriptsVersion, memoryEntriesVersion, promptFootprintVersion } from '../store';
 import { checkHealth } from '../../api/client';
 import { loadApps } from './apps';
 import { loadInstalledPlugins } from './plugins';
@@ -300,6 +300,8 @@ export function processSSEForReferences(type: string, data: Record<string, unkno
     case 'ModelUpdated':
     case 'ModelDeleted':
       if (chatModels.value.status === 'loaded') void loadChatModels();
+      codingAgentSessionVersion.value++;
+      intelligenceLadderVersion.value++;
       break;
     case 'McpServerRegistered':
     case 'McpServerUpdated':
@@ -322,6 +324,7 @@ export function processSSEForReferences(type: string, data: Record<string, unkno
     case 'EventHookArmed':
     case 'EventHookDisarmed':
     case 'EventHookRemoved':
+    case 'EventHookObserved':
       eventHooksVersion.value++;
       break;
     case 'WebhookIngressDegraded':

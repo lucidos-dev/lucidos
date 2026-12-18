@@ -207,26 +207,64 @@ impl CopilotToolGate {
                 if self.read_only_review {
                     return deny("Review sub-threads are read-only and cannot modify files.");
                 }
-                let raw_path = extract_file_path(&input.tool_args);
-                let resolved_path = raw_path
-                    .as_deref()
-                    .map(|p| resolve_against_worktree(p, &self.worktree));
-                if let Some(reason) = self
-                    .enforce_plan_gate_for_write(
-                        tool_name,
+                let (normalized, targets, fingerprint) = if tool_name == "apply_patch" {
+                    // The hook reports where the tool actually runs. A relative
+                    // working directory cannot establish an absolute target.
+                    let body = patch_body(&input.tool_args);
+                    let targets: Vec<_> = body
+                        .and_then(extract_patch_paths)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|path| resolve_against_worktree(path, &input.working_directory))
+                        .collect();
+                    // Build this from scratch. Neither `changes` nor a fallback
+                    // single-file path in the original args is guard evidence.
+                    // Include a one-way digest so distinct patches never share a
+                    // guard dedup key without persisting raw patch text or secrets.
+                    let mut normalized = json!({
+                        "patch_digest": patch_request_digest(
+                            &input.working_directory,
+                            &input.tool_args,
+                        ),
+                    });
+                    // The generic worktree shortcut checks containment, not Copilot's
+                    // protected directories. Keep those patches on explicit approval,
+                    // while surfacing parsed targets in `reason` for the card.
+                    if !targets.is_empty() {
+                        if targets
+                            .iter()
+                            .all(|path| path.is_absolute() && !path_is_protected_marker(path))
+                        {
+                            normalized["changes"] = json!(targets
+                                .iter()
+                                .map(|path| json!({ "path": path }))
+                                .collect::<Vec<_>>());
+                        } else {
+                            let summary = targets
+                                .iter()
+                                .map(|path| path.to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            normalized["reason"] = json!(summary);
+                        }
+                    }
+                    (normalized, targets, None)
+                } else {
+                    let raw_path = extract_file_path(&input.tool_args);
+                    let resolved_path = raw_path
+                        .as_deref()
+                        .map(|p| resolve_against_worktree(p, &self.worktree));
+                    let normalized = normalize_file_args(
                         &input.tool_args,
                         resolved_path.as_deref(),
-                    )
-                    .await
-                {
+                        raw_path.as_deref(),
+                    );
+                    let fingerprint = resolved_path.as_deref().map(canonical_fingerprint);
+                    (normalized, resolved_path.into_iter().collect(), fingerprint)
+                };
+                if let Some(reason) = self.enforce_plan_gate_for_write(tool_name, &targets).await {
                     return deny(reason);
                 }
-                let fingerprint = resolved_path.as_deref().map(canonical_fingerprint);
-                let normalized = normalize_file_args(
-                    &input.tool_args,
-                    resolved_path.as_deref(),
-                    raw_path.as_deref(),
-                );
                 match self
                     .ask_engine_permission(call_id, tool_name.to_string(), normalized)
                     .await
@@ -291,8 +329,7 @@ impl CopilotToolGate {
     async fn enforce_plan_gate_for_write(
         &self,
         tool_name: &str,
-        args: &Value,
-        resolved_path: Option<&Path>,
+        targets: &[PathBuf],
     ) -> Option<String> {
         if !self
             .worktree
@@ -301,28 +338,14 @@ impl CopilotToolGate {
         {
             return None;
         }
-        let gated_target = if let Some(file_path) = resolved_path {
-            let display = file_path.to_string_lossy().into_owned();
-            if !plan_gate_applies(&display, &self.worktree) {
-                return None;
-            }
-            display
+        let gated_target = if targets.is_empty() || targets.iter().any(|path| !path.is_absolute()) {
+            // Pathless writes fail closed against the implementation-plan gate.
+            tool_name.to_string().into()
         } else {
-            let patch_paths = extract_patch_paths(args);
-            if !patch_paths.is_empty() {
-                let first_gated = patch_paths.iter().find_map(|raw| {
-                    let resolved = resolve_against_worktree(raw, &self.worktree);
-                    let display = resolved.to_string_lossy().into_owned();
-                    plan_gate_applies(&display, &self.worktree).then_some(display)
-                });
-                match first_gated {
-                    Some(path) => path,
-                    None => return None,
-                }
-            } else {
-                // Pathless writes fail closed against the implementation-plan gate.
-                tool_name.to_string()
-            }
+            targets
+                .iter()
+                .map(|path| path.to_string_lossy())
+                .find(|display| plan_gate_applies(display, &self.worktree))?
         };
         check_plan_gate(&self.pool, &self.worktree, &gated_target).await
     }
@@ -399,12 +422,11 @@ impl PermissionHandler for CopilotToolGate {
         }
 
         if matches!(data.kind, Some(PermissionRequestKind::Write)) {
-            let resolved =
-                extract_file_path(&input).map(|p| resolve_against_worktree(&p, &self.worktree));
-            if let Some(reason) = self
-                .enforce_plan_gate_for_write(&tool_name, &input, resolved.as_deref())
-                .await
-            {
+            let targets: Vec<_> = extract_file_path(&input)
+                .map(|path| resolve_against_worktree(&path, &self.worktree))
+                .into_iter()
+                .collect();
+            if let Some(reason) = self.enforce_plan_gate_for_write(&tool_name, &targets).await {
                 return PermissionResult::reject(Some(reason));
             }
         }
@@ -685,31 +707,111 @@ fn permission_request_fingerprint(
     }
 }
 
-fn extract_patch_paths(args: &Value) -> Vec<String> {
+fn patch_request_digest(working_directory: &Path, tool_args: &Value) -> String {
+    let cwd_bytes = working_directory.as_os_str().as_encoded_bytes();
+    let args_bytes = serde_json::to_vec(tool_args).expect("Value serializes to JSON");
+    let mut payload = Vec::with_capacity(8 + cwd_bytes.len() + args_bytes.len());
+    payload.extend_from_slice(&(cwd_bytes.len() as u64).to_le_bytes());
+    payload.extend_from_slice(cwd_bytes);
+    payload.extend_from_slice(&args_bytes);
+    let digest =
+        lucidos_core::engine::proxy_auth_layer::body_hash(&axum::body::Bytes::from(payload));
+    crate::core::hex::hex_lower(&digest)
+}
+
+fn patch_body(args: &Value) -> Option<&str> {
+    if let Some(body) = args.as_str() {
+        return Some(body);
+    }
+    let mut fields = ["patch", "input", "diff", "content"]
+        .into_iter()
+        .filter_map(|key| args.get(key));
+    let body = fields.next()?.as_str()?;
+    fields.next().is_none().then_some(body)
+}
+
+fn valid_patch_path(path: &str) -> Option<&str> {
+    (!path.is_empty() && path == path.trim() && !path.chars().any(char::is_control)).then_some(path)
+}
+
+fn is_patch_header_line(trimmed: &str) -> bool {
+    [
+        "*** Begin Patch",
+        "*** End Patch",
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+// Extract a complete target set, not a best-effort list of recognized headers.
+// Unsupported or ambiguous syntax must still go through explicit approval.
+fn extract_patch_paths(body: &str) -> Option<Vec<&str>> {
+    let mut lines = body.trim_matches(['\n', '\r']).lines();
+    let first = lines.next()?;
     let mut paths = Vec::new();
-    for key in ["patch", "input", "diff", "content"] {
-        let Some(body) = args.get(key).and_then(Value::as_str) else {
-            continue;
-        };
-        for line in body.lines() {
-            let trimmed = line.trim();
-            for prefix in [
-                "*** Update File: ",
-                "*** Add File: ",
-                "*** Delete File: ",
-                "*** Move to: ",
-                "+++ b/",
-            ] {
-                if let Some(rest) = trimmed.strip_prefix(prefix) {
-                    let p = rest.trim();
-                    if !p.is_empty() && p != "/dev/null" {
-                        paths.push(p.to_string());
-                    }
-                }
+    if first == "*** Begin Patch" {
+        if lines.next_back()? != "*** End Patch" {
+            return None;
+        }
+        let mut may_move = false;
+        for line in lines {
+            if let Some(path) = line.strip_prefix("*** Update File: ") {
+                paths.push(valid_patch_path(path)?);
+                may_move = true;
+                continue;
+            }
+            let path = line
+                .strip_prefix("*** Add File: ")
+                .or_else(|| line.strip_prefix("*** Delete File: "))
+                .or_else(|| {
+                    may_move
+                        .then(|| line.strip_prefix("*** Move to: "))
+                        .flatten()
+                });
+            if let Some(path) = path {
+                paths.push(valid_patch_path(path)?);
+            } else if paths.is_empty()
+                || !(line.is_empty()
+                    || line == "*** End of File"
+                    || line == "@@"
+                    || line.starts_with("@@ ")
+                    || (line.starts_with([' ', '+', '-'])
+                        && !is_patch_header_line(line.trim_start())))
+            {
+                return None;
+            }
+            may_move = false;
+        }
+    } else {
+        // Plain unified diffs can name both a source and a destination. Do not
+        // infer targets from quoted filenames, git metadata, or extra sections.
+        for (header, prefix, null) in [
+            (first, "--- a/", "--- /dev/null"),
+            (lines.next()?, "+++ b/", "+++ /dev/null"),
+        ] {
+            if header != null {
+                paths.push(valid_patch_path(header.strip_prefix(prefix)?)?);
             }
         }
+        let hunk = lines.next()?;
+        if !hunk.starts_with("@@ ")
+            || !lines.all(|line| {
+                !line.starts_with("--- ")
+                    && !line.starts_with("+++ ")
+                    && (line.is_empty()
+                        || line.starts_with([' ', '+', '-'])
+                        || line.starts_with("@@ ")
+                        || line == "\\ No newline at end of file")
+            })
+        {
+            return None;
+        }
     }
-    paths
+    (!paths.is_empty()).then_some(paths)
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
@@ -882,7 +984,7 @@ pub(crate) fn plan_gate_applies(file_path: &str, worktree: &Path) -> bool {
     if file_path.is_empty() {
         return false;
     }
-    if file_path.contains("docs/plans/") {
+    if is_plan_artifact(file_path, worktree) {
         return false;
     }
     if is_handoff_narrative(file_path, worktree) {
@@ -891,6 +993,37 @@ pub(crate) fn plan_gate_applies(file_path: &str, worktree: &Path) -> bool {
     worktree
         .join(".claude/skills/implementation-plan/SKILL.md")
         .is_file()
+}
+
+fn is_plan_artifact(file_path: &str, worktree: &Path) -> bool {
+    let raw = Path::new(file_path);
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let abs = resolve_against_worktree(file_path, worktree);
+    let canon_wt = canonicalize_best_effort(worktree);
+    let Ok(rel) = abs
+        .strip_prefix(worktree)
+        .or_else(|_| abs.strip_prefix(&canon_wt))
+    else {
+        return false;
+    };
+    let mut check = worktree.to_path_buf();
+    for comp in rel.components() {
+        check.push(comp);
+        if std::fs::symlink_metadata(&check)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+    }
+    let canon_target = canonicalize_best_effort(&abs);
+    let canon_plans = canon_wt.join("docs/plans");
+    canon_target.starts_with(&canon_plans) && canon_target != canon_plans
 }
 
 fn is_handoff_narrative(file_path: &str, cwd: &Path) -> bool {
@@ -1023,6 +1156,22 @@ mod tests {
 
         assert!(plan_gate_applies("src/lib.rs", wt));
         assert!(!plan_gate_applies("docs/plans/2026-12-09-foo.md", wt));
+        assert!(!plan_gate_applies(
+            &wt.join("docs/plans/2026-12-09-foo.md").to_string_lossy(),
+            wt
+        ));
+        assert!(plan_gate_applies("docs/plans/../../src/lib.rs", wt));
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(wt.join("docs/plans")).unwrap();
+            std::fs::create_dir_all(wt.join("src")).unwrap();
+            std::os::unix::fs::symlink(wt.join("src"), wt.join("docs/plans/link")).unwrap();
+            assert!(plan_gate_applies("docs/plans/link/lib.rs", wt));
+            assert!(plan_gate_applies(
+                &wt.join("docs/plans/link/lib.rs").to_string_lossy(),
+                wt
+            ));
+        }
         assert!(!plan_gate_applies(".lucidos/handoff.md", wt));
         assert!(!plan_gate_applies(
             &wt.join(".lucidos/handoff.md").to_string_lossy(),
@@ -1306,6 +1455,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_patch_sends_all_resolved_targets_to_the_guard() {
+        let (pool, db) = setup_test_db().await;
+        let worktree = tempfile::tempdir().unwrap();
+        let root = worktree.path();
+        let (perm_tx, mut perm_rx) = mpsc::unbounded_channel();
+        let gate = CopilotToolGate::new(
+            pool.clone(),
+            Uuid::new_v4(),
+            root.to_path_buf(),
+            false,
+            perm_tx,
+            CancellationToken::new(),
+        );
+        let text = "*** Begin Patch\n*** Update File: first.txt\n*** Move to: second.txt\n@@\n+line\n*** End Patch";
+        let blank_and_hr =
+            "*** Begin Patch\n*** Update File: docs/readme.md\n@@\n ***\n\n+updated\n*** End Patch";
+        let protected =
+            "*** Begin Patch\n*** Add File: first.txt\n+line\n*** Delete File: .copilot/config.json\n*** End Patch";
+        for (args, expected, expected_reason) in [
+            (json!(text), vec!["first.txt", "second.txt"], None),
+            (json!({"patch": text}), vec!["first.txt", "second.txt"], None),
+            (json!(blank_and_hr), vec!["docs/readme.md"], None),
+            (
+                json!({"diff": "--- a/old.txt\n+++ b/new.txt\n@@ -1,2 +1,2 @@\n\n-old\n+new"}),
+                vec!["old.txt", "new.txt"],
+                None,
+            ),
+            (
+                json!("*** Begin Patch\n*** Add File: first.txt\n+line\n*** Delete File: ../outside.txt\n*** End Patch"),
+                vec!["first.txt", "../outside.txt"],
+                None,
+            ),
+            (
+                json!(protected),
+                vec![],
+                Some(format!(
+                    "{}, {}",
+                    root.join("first.txt").display(),
+                    root.join(".copilot/config.json").display()
+                )),
+            ),
+            (
+                json!("*** Begin Patch\n*** Update File: first.txt\n@@\n *** Update File: ../outside.txt\n+line\n*** End Patch"),
+                vec![],
+                None,
+            ),
+            (
+                json!({"file_path": "first.txt", "changes": [{"path": root.join("first.txt") }]}),
+                vec![],
+                None,
+            ),
+            (
+                json!("*** Begin Patch\n*** Add File: first.txt\n+line\n*** Delete File:\n*** End Patch"),
+                vec![],
+                None,
+            ),
+        ] {
+            let actor = HookActor::default();
+            let hook = gate.handle_pre_tool_use(
+                PreToolUseInput {
+                    session_id: "s1".into(),
+                    timestamp: 0.0,
+                    working_directory: root.to_path_buf(),
+                    tool_name: "apply_patch".into(),
+                    tool_args: args,
+                },
+                &actor,
+            );
+            let guard = async {
+                let request = perm_rx.recv().await.unwrap();
+                assert_eq!(request.tool_name, "apply_patch");
+                if expected.is_empty() {
+                    assert!(request.input.get("changes").is_none());
+                    assert!(extract_file_path(&request.input).is_none());
+                    assert_eq!(
+                        request.input.get("reason").and_then(Value::as_str),
+                        expected_reason.as_deref()
+                    );
+                } else {
+                    let changes: Vec<_> = expected
+                        .iter()
+                        .map(|path| json!({"path": root.join(path)}))
+                        .collect();
+                    assert_eq!(request.input["changes"], json!(changes));
+                }
+                request.respond.send(false).unwrap();
+            };
+            let (out, ()) = tokio::join!(hook, guard);
+            assert_eq!(out.permission_decision.as_deref(), Some("deny"));
+        }
+
+        // Distinct patches to the same target must produce distinct normalized inputs
+        // without leaking raw patch contents or secrets into the permission event.
+        let mut seen = Vec::new();
+        for patch in [
+            "*** Begin Patch\n*** Update File: ../outside.txt\n@@\n+workspace-secret-alpha\n*** End Patch",
+            "*** Begin Patch\n*** Update File: ../outside.txt\n@@\n+workspace-secret-beta\n*** End Patch",
+        ] {
+            let actor = HookActor::default();
+            let hook = gate.handle_pre_tool_use(
+                PreToolUseInput {
+                    session_id: "s1".into(),
+                    timestamp: 0.0,
+                    working_directory: root.to_path_buf(),
+                    tool_name: "apply_patch".into(),
+                    tool_args: json!(patch),
+                },
+                &actor,
+            );
+            let guard = async {
+                let request = perm_rx.recv().await.unwrap();
+                let payload = request.input.clone();
+                request.respond.send(false).unwrap();
+                payload
+            };
+            let (_out, payload) = tokio::join!(hook, guard);
+            let serialized = payload.to_string();
+            assert!(!serialized.contains("workspace-secret-alpha"));
+            assert!(!serialized.contains("workspace-secret-beta"));
+            assert_eq!(
+                payload
+                    .get("patch_digest")
+                    .and_then(Value::as_str)
+                    .map(str::len),
+                Some(64)
+            );
+            seen.push(payload);
+        }
+        assert_ne!(seen[0], seen[1]);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn plan_gate_blocks_apply_patch_and_standalone_write_permission_requests() {
         let (pool, db) = setup_test_db().await;
         let tmp = tempfile::tempdir().unwrap();
@@ -1343,9 +1626,9 @@ mod tests {
                         timestamp: 0.0,
                         working_directory: wt.clone(),
                         tool_name: "apply_patch".into(),
-                        tool_args: json!({
-                            "patch": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n+fn x() {}\n*** End Patch"
-                        }),
+                        tool_args: json!(
+                            "*** Begin Patch\n*** Add File: docs/plans/2026-12-09-foo.md\n+# Plan\n*** Update File: src/lib.rs\n@@\n+fn x() {}\n*** End Patch"
+                        ),
                     },
                     ctx: HookContext {
                         session_id: SessionId::new("s1"),

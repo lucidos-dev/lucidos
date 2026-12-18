@@ -8,7 +8,7 @@
 
 Before a legacy workspace moves, the gateway proves no native Claude Code
 session still writes the transcript it copies. On Linux it walks `/proc`
-(`require_processes_idle_in` in `crates/lucidos-gateway/src/workspace_native_resume.rs`).
+(`require_processes_idle_in` in `crates/lucidos-gateway-storage/src/workspace_native_resume.rs`).
 
 The kernel hides `cwd` and `fd` of a live same-uid process that has another
 gid or is non-dumpable. Commit 7fc8a68ac3 made every such process block, on

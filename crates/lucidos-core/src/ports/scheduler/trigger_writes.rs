@@ -506,6 +506,37 @@ impl TriggerRegistryWriter<'_> {
             .map(|source| EventChannel::from_thread_source(&source).unwrap_or(EventChannel::Chat)))
     }
 
+    pub async fn record_coding_agent_grant_answer(
+        &self,
+        trigger_id: String,
+        definition_digest: String,
+        thread_id: Uuid,
+        answer: (ThreadEvent, EventMeta),
+        placement: Option<(Option<InputPosition>, Option<i64>)>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        if !matches!(answer.1.actor, Some(MessageOrigin::Device { .. })) {
+            return Ok(false);
+        }
+        let _guard = self.write_lock.lock().await;
+        let config = self
+            .trigger_configs
+            .read()
+            .unwrap()
+            .get(&trigger_id)
+            .cloned();
+        let Some(config) = config.filter(|config| config.definition_digest() == definition_digest)
+        else {
+            return Ok(false);
+        };
+        let payload = serde_json::json!({
+            "trigger_id": config.id,
+            "coding_agent_grant": true,
+            PREVIOUS_KEY: config.to_created_payload(),
+        });
+        self.record_grant_update(&config.id, thread_id, answer, placement, payload)
+            .await
+    }
+
     pub async fn record_grant_answer(
         &self,
         proposal: TriggerGrantProposal,
@@ -590,8 +621,21 @@ impl TriggerRegistryWriter<'_> {
                 })
             }
         };
+        self.record_grant_update(&config.id, thread_id, (answer, meta), placement, payload)
+            .await
+    }
+
+    async fn record_grant_update(
+        &self,
+        trigger_id: &str,
+        thread_id: Uuid,
+        answer: (ThreadEvent, EventMeta),
+        placement: Option<(Option<InputPosition>, Option<i64>)>,
+        payload: Value,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let (answer, meta) = answer;
         let write = TriggerWrite::Updated;
-        let update = write.into_event(config.id.clone(), payload.clone(), meta.actor.clone());
+        let update = write.into_event(trigger_id.to_owned(), payload.clone(), meta.actor.clone());
         if !self
             .event_bus
             .emit_question_with_trigger_write(thread_id, answer, meta, placement, update)
@@ -599,7 +643,7 @@ impl TriggerRegistryWriter<'_> {
         {
             return Ok(false);
         }
-        self.apply(write, &config.id, &payload);
+        self.apply(write, trigger_id, &payload);
         Ok(true)
     }
 
@@ -870,6 +914,7 @@ impl TriggerRegistryWriter<'_> {
                     multi_select: false,
                     owner_approval: None,
                     permission_request: Some(request),
+                    prepared_card: None,
                     hook_input: None,
                 };
                 let meta = EventMeta {

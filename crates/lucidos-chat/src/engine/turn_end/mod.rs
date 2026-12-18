@@ -1,4 +1,5 @@
 pub(crate) mod expected_wake_decision;
+pub(crate) mod prose_handoff;
 pub(crate) mod read_decision;
 pub(crate) mod wake_decision;
 

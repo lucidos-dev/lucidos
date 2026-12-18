@@ -133,7 +133,21 @@ async fn seeded_model_routes_declare_their_supported_reasoning_tiers() {
             &["none", "low", "medium", "high", "max"],
         ),
         ("gemini-3-flash-preview", "vertex", none_to_high),
-        ("gemini-3.8-flash", "vertex", &["low", "medium", "high"]),
+        (
+            "gemini-4-hydrogen",
+            "vertex",
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "gemini-4-hydrogen",
+            "github-copilot",
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "gemini-4-hydrogen",
+            "openrouter",
+            &["low", "medium", "high"],
+        ),
         ("gpt-5.6-sol", "chatgpt-plan", all_tiers),
         ("gpt-6-astra", "chatgpt-plan", all_tiers),
         (
@@ -143,7 +157,6 @@ async fn seeded_model_routes_declare_their_supported_reasoning_tiers() {
         ),
         ("z-ai/glm-5.2", "openrouter", none_to_high),
         ("grok-4.6", "xai", none_to_high),
-        ("grok-4.6", "github-copilot", none_to_high),
         ("x-preview-f-free", "opencode-free", &["low", "high", "max"]),
         ("laguna-s-2.1-free", "opencode-free", none_to_high),
     ];
@@ -163,15 +176,29 @@ async fn seeded_model_routes_declare_their_supported_reasoning_tiers() {
 async fn a_retired_builtin_is_off_the_chat_ladder_and_names_its_successor() {
     let client = user_client().await;
     let api = base_url();
-    let retired = find_model(&client, &api, "gemini-3.5-flash")
-        .await
-        .expect("the retired row stays in the registry");
-    assert_eq!(retired["on_chat_ladder"], false);
-    assert_eq!(retired["successor"], "gemini-3.8-flash");
-    let current = find_model(&client, &api, "gemini-3.8-flash")
-        .await
-        .expect("the successor is seeded");
-    assert!(current["successor"].is_null());
+    for (id, successor) in [
+        ("gemini-3.5-flash", "gemini-4-hydrogen"),
+        ("gemini-3.8-flash", "gemini-4-hydrogen"),
+        ("gemini-4-argon", "gemini-4-carbon"),
+    ] {
+        let retired = find_model(&client, &api, id)
+            .await
+            .expect("the retired row stays in the registry");
+        assert_eq!(retired["on_chat_ladder"], false, "{id}");
+        assert_eq!(retired["successor"], successor, "{id}");
+        assert!(
+            retired["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["provider"] != "github-copilot"),
+            "{id}"
+        );
+        let current = find_model(&client, &api, successor)
+            .await
+            .expect("the successor is seeded");
+        assert!(current["successor"].is_null(), "{successor}");
+    }
 }
 
 #[tokio::test]
@@ -203,7 +230,7 @@ async fn seeded_grok_models_report_xai_and_their_declared_windows() {
     let api = base_url();
 
     for (id, window, primary) in [
-        ("grok-4.6", 500_000, "github-copilot"),
+        ("grok-4.6", 500_000, "xai"),
         ("grok-4.5", 500_000, "github-copilot"),
         ("grok-4.20", 2_000_000, "xai"),
         ("grok-4.3", 1_000_000, "xai"),

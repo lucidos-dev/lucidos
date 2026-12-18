@@ -28,6 +28,7 @@ import {
 } from '../store';
 import type { ThreadState } from '../thread-events';
 import { dashboardRailShown, dashboardRailWidth } from '../dashboardRail';
+import { dispatchForwardedChord } from '../../hooks/useKeyboardShortcuts';
 import { dashboardPanelOpen } from '../dashboards';
 import { dividerBandPx, paneFloors } from '../paneMinimums';
 import { DEFAULT_SPLIT_RATIO } from '../../components/layout/splitHelpers';
@@ -165,10 +166,21 @@ describe('the View menu items', () => {
   });
 
   describe('accelerators', () => {
-    it('carries each pane binding in menu syntax, and none for the dashboard', () => {
+    it('carries each pane binding in menu syntax', () => {
       expect(viewMenuItems().map((i) => i.accelerator)).toEqual([
-        'Ctrl+Shift+1', 'Ctrl+Shift+2', 'Ctrl+Shift+3', null,
+        'Ctrl+Shift+1', 'Ctrl+Shift+2', 'Ctrl+Shift+3', 'Ctrl+Shift+4',
       ]);
+    });
+
+    it('toggles the dashboard from a shifted digit only when Home exists', () => {
+      const chord = { ctrlKey: true, metaKey: false, shiftKey: true, altKey: false, key: '$', code: 'Digit4' };
+      dispatchForwardedChord(chord);
+      expect(dashboardRailShown.value).toBe(true);
+      dispatchForwardedChord(chord);
+      expect(dashboardRailShown.value).toBe(false);
+      threadMap.value = new Map();
+      dispatchForwardedChord(chord);
+      expect(dashboardRailShown.value).toBe(false);
     });
 
     it('follows a rebind', () => {

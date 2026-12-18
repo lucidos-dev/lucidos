@@ -17,8 +17,11 @@ use lucidos_core::runtime::{
     SkillInvocation,
 };
 use lucidos_engine::engine::types::ChatImage;
-use lucidos_engine::llm::coding_agent_models::CcMenuOption;
+use lucidos_engine::llm::coding_agent_models::{
+    validate_model_against, validate_model_id_against, CcMenuOption,
+};
 use lucidos_engine::llm::intelligence_rungs::{LadderSurface, SurfacePair};
+use lucidos_engine::llm::model_registry::{self, ModelRegistry};
 use lucidos_engine::runtime::agent_driver::{
     canonicalize_standard_file_tool, CanonicalTool, CodingAgentDriver, FILE_TOOL_NO_BROAD,
 };
@@ -41,6 +44,7 @@ pub const PROTOCOL_REVISION: u32 = 1;
 pub struct ClaudeCodeDriver {
     id: AgentId,
     runtime: crate::claude_code::ClaudeCodeRuntime,
+    model_registry: ModelRegistry,
 }
 
 impl Default for ClaudeCodeDriver {
@@ -54,7 +58,13 @@ impl ClaudeCodeDriver {
         Self {
             id: lucidos_core::runtime::CodingAgent::ClaudeCode.agent_id(),
             runtime: crate::claude_code::ClaudeCodeRuntime,
+            model_registry: model_registry::empty(),
         }
+    }
+
+    pub fn with_model_registry(mut self, registry: ModelRegistry) -> Self {
+        self.model_registry = registry;
+        self
     }
 }
 
@@ -187,31 +197,35 @@ impl CodingAgentDriver for ClaudeCodeDriver {
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {
-        models::cc_model_options()
+        models::cc_model_options(&self.model_registry)
     }
 
-    fn effort_options(&self) -> &'static [CcMenuOption] {
+    fn effort_options(&self) -> Vec<CcMenuOption> {
         models::cc_reasoning_effort_options()
     }
 
     fn command_definitions(&self) -> serde_json::Value {
-        models::cc_command_definitions()
+        models::cc_command_definitions(&self.model_registry)
     }
 
     fn validate_model_id(&self, value: &str) -> Result<(), String> {
-        models::validate_cc_model_id(value)
+        validate_model_id_against(
+            self.id.as_str(),
+            value,
+            &models::cc_validation_options(&self.model_registry),
+        )
     }
 
-    fn validate_effort(
-        &self,
-        model: Option<&str>,
-        effort: Option<&str>,
-    ) -> Result<Option<String>, String> {
-        models::validate_cc_effort(model, effort)
+    fn validate_model(&self, model: Option<&str>) -> Result<Option<String>, String> {
+        validate_model_against(
+            self.id.as_str(),
+            model,
+            &models::cc_validation_options(&self.model_registry),
+        )
     }
 
     fn context_window(&self, model: &str) -> Option<usize> {
-        models::context_window_for_cc_model(model)
+        models::context_window_for_cc_model(&self.model_registry, model)
     }
 
     fn resolve_session_defaults(
@@ -389,6 +403,7 @@ impl CodingAgentDriver for ClaudeCodeDriver {
                 agent_run: lucidos_engine::runtime::agent_run_marker::AgentRun::unrecorded(),
                 sandbox,
                 read_only_review: false,
+                approved_billing_provider: None,
             };
             match crate::claude_code::probe_cc_models(args).await {
                 Ok(found) => {

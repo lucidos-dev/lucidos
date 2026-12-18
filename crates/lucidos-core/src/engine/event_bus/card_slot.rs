@@ -58,7 +58,10 @@ pub(super) async fn admit_question(
     thread_id: Uuid,
     tool_use_id: &str,
     waits_for_turn_end: bool,
-) -> Result<CardAdmission, sqlx::Error> {
+    emits: bool,
+    prepared_card: Option<&str>,
+) -> Result<CardAdmission, Box<dyn std::error::Error + Send + Sync>> {
+    check_prepared_claim(tx, thread_id, tool_use_id, prepared_card).await?;
     if card_event_exists(tx, thread_id, "UserQuestionQueued", tool_use_id).await? {
         let settled = card_event_exists(tx, thread_id, "UserQuestionAsked", tool_use_id).await?
             || card_event_exists(tx, thread_id, "UserQuestionAnswered", tool_use_id).await?;
@@ -71,7 +74,24 @@ pub(super) async fn admit_question(
         return Ok(CardAdmission::Post);
     }
     if card_event_exists(tx, thread_id, "UserQuestionAsked", tool_use_id).await? {
-        return Ok(CardAdmission::Post);
+        // A stale device pick carries only the option id. Never let that id acquire
+        // different event metadata after the question was shown.
+        let previously_emitted_options: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS(SELECT 1 FROM events WHERE thread_id = $1
+             AND event_type = 'UserQuestionAsked' AND payload->>'tool_use_id' = $2
+             AND payload->'options' @> '[{"emits":{}}]')"#,
+        )
+        .bind(thread_id)
+        .bind(tool_use_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        return Ok(
+            if prepared_card.is_some() || emits || previously_emitted_options {
+                CardAdmission::Drop
+            } else {
+                CardAdmission::Post
+            },
+        );
     }
     if open_card_exists(tx, thread_id).await? {
         return Ok(CardAdmission::Queue(QueueReason::CardOpen));
@@ -80,6 +100,35 @@ pub(super) async fn admit_question(
         return Ok(CardAdmission::Queue(QueueReason::TurnRunning));
     }
     Ok(CardAdmission::Post)
+}
+
+async fn check_prepared_claim(
+    tx: &mut PgConnection,
+    thread_id: Uuid,
+    tool_use_id: &str,
+    prepared_card: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (mismatch, used): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE thread_id = $1
+             AND event_type IN ('UserQuestionAsked', 'UserQuestionQueued')
+             AND payload->>'tool_use_id' = $2
+             AND payload->>'prepared_card' IS DISTINCT FROM $3),
+           EXISTS(SELECT 1 FROM events WHERE thread_id = $1
+             AND event_type IN ('UserQuestionAsked', 'UserQuestionQueued')
+             AND payload->>'prepared_card' = $3 AND payload->>'tool_use_id' <> $2)",
+    )
+    .bind(thread_id)
+    .bind(tool_use_id)
+    .bind(prepared_card)
+    .fetch_one(&mut *tx)
+    .await?;
+    if mismatch {
+        return Err(super::super::permission::prepare::QUESTION_REPLAY_MISMATCH.into());
+    }
+    if used {
+        return Err("That prepared question card was already asked. Run `lucidos prepare-question` for a new card.".into());
+    }
+    Ok(())
 }
 
 async fn turn_runs(tx: &mut PgConnection, thread_id: Uuid) -> Result<bool, sqlx::Error> {
@@ -102,6 +151,23 @@ pub(crate) async fn is_queued_unposted(
         card_event_exists(tx, thread_id, "UserQuestionQueued", tool_use_id).await?
             && !card_event_exists(tx, thread_id, "UserQuestionAsked", tool_use_id).await?,
     )
+}
+
+pub(super) async fn is_open_question(
+    tx: &mut PgConnection,
+    thread_id: Uuid,
+    tool_use_id: &str,
+) -> Result<bool, sqlx::Error> {
+    use crate::engine::question_park_sql::open_posted_card_sql;
+
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM events q WHERE q.payload->>'tool_use_id' = $2 AND {})",
+        open_posted_card_sql("q", "$1"),
+    ))
+    .bind(thread_id.to_string())
+    .bind(tool_use_id)
+    .fetch_one(tx)
+    .await
 }
 
 async fn card_event_exists(

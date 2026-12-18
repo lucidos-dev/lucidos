@@ -52,7 +52,7 @@ export function CodingAgentContextCeilingSection() {
           <div class="list-row-info">
             <div class="title">Hand off past</div>
             <div class="list-row-details list-row-details-prose">
-              Claude Code and Codex threads that set no ceiling of their own.
+              Applies to all coding-agent threads that set no ceiling of their own.
             </div>
           </div>
           <div class="list-row-actions">

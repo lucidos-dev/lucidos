@@ -115,6 +115,28 @@ describe('Apply Now: Scenario A1 — hardening not done', () => {
     expect(failedExchange.userEvent.type).toBe('ChangeApplyFailed');
     expect((failedExchange.userEvent as { error?: string }).error).toBe('uncommitted changes');
   });
+
+  it('interrupted Apply fails on recovery → ChangeApplyFailed shows copy and change stays applicable', () => {
+    const thread = makeThread({ eventsLoaded: true, meta: { ...makeThread().meta, channel: 'claude_code' } });
+    const map = new Map([['t1', thread]]);
+    const copy = 'Lucidos restarted twice before this Apply finished. Apply it again.';
+
+    handleEventWithAgg(map, 't1', 1, { type: 'MessageReceived', text: 'fix it' }, '2026-01-01T00:00:00Z');
+    handleEventWithAgg(map, 't1', 2, { type: 'SessionStarted', session_id: 's1' }, '2026-01-01T00:00:01Z');
+    handleEventWithAgg(map, 't1', 3, { type: 'ChangeProposed', change_id: 'c-1', description: 'Fix', files: ['a.rs'] } as any, '2026-01-01T00:00:02Z');
+    handleEventWithAgg(map, 't1', 4, { type: 'CodingAgentIdled', has_changes: true } as any, '2026-01-01T00:00:03Z');
+    handleEventWithAgg(map, 't1', 5, { type: 'SessionEnded' }, '2026-01-01T00:00:04Z');
+    handleEventWithAgg(map, 't1', 6, { type: 'ChangeApplyRequested', change_id: 'c-1', branch_name: 'b', repo_root: '/r', attempt: 2, commit_sha: 'abc' } as any, '2026-01-01T00:00:05Z');
+    handleEventWithAgg(map, 't1', 7, { type: 'ChangeApplyFailed', change_id: 'c-1', error: copy } as any, '2026-01-01T00:00:06Z');
+
+    expect(thread.meta.status).toBe('idle');
+    expect(thread.meta.codingAgentChangeState).toEqual({ kind: 'proposed', requires_restart: false });
+
+    const exchanges = groupIntoExchanges(thread.events);
+    expect(exchanges).toHaveLength(2);
+    expect(exchanges[1].userEvent.type).toBe('ChangeApplyFailed');
+    expect((exchanges[1].userEvent as { error?: string }).error).toBe(copy);
+  });
 });
 
 describe('Apply Now: Scenario A4 — no commits to apply (branch already merged)', () => {

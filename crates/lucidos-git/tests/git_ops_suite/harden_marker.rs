@@ -66,7 +66,10 @@ async fn the_marker_stores_its_tier() {
     let marker = harden_marker(&pool, &repo_path, "child").await;
     assert_eq!(marker.tier(), Some(HardenTier::Fast));
     assert_eq!(marker.state_for(HardenTier::Fast), HardenMarkerState::Fresh);
-    assert!(!has_full_harden_marker(&pool, &repo_path, "child").await);
+    assert!(!HardenCertificate::load(&pool, &repo_path, "child")
+        .await
+        .unwrap()
+        .covers(&head_sha, HardenTier::Full));
 
     record_hardened(&pool, &repo_path, "child", &head_sha, HardenTier::Full)
         .await
@@ -75,7 +78,10 @@ async fn the_marker_stores_its_tier() {
         harden_marker(&pool, &repo_path, "child").await.tier(),
         Some(HardenTier::Full)
     );
-    assert!(has_full_harden_marker(&pool, &repo_path, "child").await);
+    assert!(HardenCertificate::load(&pool, &repo_path, "child")
+        .await
+        .unwrap()
+        .covers(&head_sha, HardenTier::Full));
     pool.close().await;
     teardown_test_db(&db_name).await;
 }
@@ -401,4 +407,80 @@ fn floor_char_boundary_truncation_handles_multibyte() {
     let safe_end = short.floor_char_boundary(200.min(short.len()));
     let truncated = &short[..safe_end];
     assert_eq!(truncated, short);
+}
+
+#[tokio::test]
+async fn auto_commit_preserving_marker_does_not_certify_dirty_source_edits() {
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    let (pool, db_name) = setup_test_db().await;
+    let (_tmp, repo_path) = make_test_repo().await;
+    let branch = "feat-dirty-source";
+    let _ = git_cmd(&["checkout", "-b", branch], &repo_path).await;
+    tokio::fs::write(repo_path.join("lib.rs"), "pub fn v1() {}\n")
+        .await
+        .unwrap();
+    let _ = git_cmd(&["add", "."], &repo_path).await;
+    let _ = git_cmd(&["commit", "-m", "v1"], &repo_path).await;
+
+    let certified = current_head_sha(&repo_path).await.unwrap();
+    record_hardened(&pool, &repo_path, branch, &certified, HardenTier::Full)
+        .await
+        .unwrap();
+
+    tokio::fs::write(repo_path.join("lib.rs"), "pub fn unreviewed() {}\n")
+        .await
+        .unwrap();
+    auto_commit_preserving_marker(&pool, &repo_path, &repo_path, branch, "auto-commit").await;
+
+    let after = current_head_sha(&repo_path).await.unwrap();
+    assert_ne!(after, certified, "dirty edit should be committed");
+    let cert = HardenCertificate::load(&pool, &repo_path, branch)
+        .await
+        .expect("old certificate remains recorded");
+    assert!(cert.covers(&certified, HardenTier::Full));
+    assert!(
+        !cert.covers(&after, HardenTier::Full),
+        "unreviewed source edit must not inherit the harden certificate"
+    );
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn auto_commit_preserving_marker_restamps_plan_only_edits() {
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    let (pool, db_name) = setup_test_db().await;
+    let (_tmp, repo_path) = make_test_repo().await;
+    let branch = "feat-dirty-plan";
+    let _ = git_cmd(&["checkout", "-b", branch], &repo_path).await;
+    tokio::fs::write(repo_path.join("lib.rs"), "pub fn v1() {}\n")
+        .await
+        .unwrap();
+    let _ = git_cmd(&["add", "."], &repo_path).await;
+    let _ = git_cmd(&["commit", "-m", "v1"], &repo_path).await;
+
+    let certified = current_head_sha(&repo_path).await.unwrap();
+    record_hardened(&pool, &repo_path, branch, &certified, HardenTier::Full)
+        .await
+        .unwrap();
+
+    tokio::fs::create_dir_all(repo_path.join("docs/plans"))
+        .await
+        .unwrap();
+    tokio::fs::write(repo_path.join("docs/plans/note.md"), "# Plan note\n")
+        .await
+        .unwrap();
+    auto_commit_preserving_marker(&pool, &repo_path, &repo_path, branch, "auto-commit").await;
+
+    let after = current_head_sha(&repo_path).await.unwrap();
+    assert_ne!(after, certified);
+    let cert = HardenCertificate::load(&pool, &repo_path, branch)
+        .await
+        .expect("certificate should be re-stamped");
+    assert!(
+        cert.covers(&after, HardenTier::Full),
+        "plan-only auto-commit preserves the fresh certificate"
+    );
+    pool.close().await;
+    teardown_test_db(&db_name).await;
 }

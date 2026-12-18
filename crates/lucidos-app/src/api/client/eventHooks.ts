@@ -9,21 +9,38 @@ export interface EventHookDefinition {
   arguments?: Record<string, { label: string; choices_script?: string }>;
 }
 
-export type EventHookArmState = 'disarmed' | 'armed' | 'changed';
+export type EventHookArmMode = 'enforcing' | 'observing';
+
+export type EventHookArmState = 'disarmed' | 'observing' | 'armed' | 'changed';
 
 export interface EventHookArming {
   slug: string;
   event_type: string;
   content_hash: string;
+  mode?: EventHookArmMode;
   armed_at: string;
+}
+
+export interface EventHookObservations7d {
+  total: number;
+  allowed: number;
+  refused: number;
+  needs_input: number;
+  timed_out: number;
+  crashed: number;
+  invalid_answer: number;
+  changed: number;
+  unavailable: number;
 }
 
 export type EventHook = {
   arm_state: EventHookArmState;
   armed: EventHookArming | null;
   arm_refusal: string | null;
+  observe_refusal?: string | null;
   remove_refusal: string | null;
   plugin_id?: string;
+  observations_7d?: EventHookObservations7d;
 } & (
   | {
       status: 'valid';
@@ -51,9 +68,10 @@ async function actOnHook(method: 'POST' | 'DELETE', path: string, body: object =
   await throwIfNotOk(resp);
 }
 
-export function armEventHook(hook: EventHook): Promise<void> {
+export function armEventHook(hook: EventHook, mode?: EventHookArmMode): Promise<void> {
   const content_hash = hook.status === 'valid' ? hook.content_hash : null;
-  return actOnHook('POST', `${encodeURIComponent(hook.slug)}/arm`, { content_hash });
+  const body = mode ? { content_hash, mode } : { content_hash };
+  return actOnHook('POST', `${encodeURIComponent(hook.slug)}/arm`, body);
 }
 
 export function disarmEventHook(hook: EventHook): Promise<void> {

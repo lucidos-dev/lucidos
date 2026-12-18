@@ -34,14 +34,10 @@ describe('Settings → Permissions: the Command safety explainer', () => {
     expect(body).toMatch(/side-effect grant it declared/);
   });
 
-  it('says the guard answers no coding-agent card, and which switch does', () => {
-    expect(body).toMatch(/The guard does not answer a coding agent's cards/);
-    expect(body).toMatch(/Claude Code asks through its own permissions list below/);
-    expect(body).toMatch(/Auto-answer coding-agent cards, under Coding agent permissions, hands those to Lucidos/);
-  });
-
-  it('separates the always-on static answer from the toggled judge', () => {
-    expect(body).toMatch(/Lucidos answers the plain reads for you, whatever these toggles say/);
+  it('directs all four coding agents to the separate auto-answer switch', () => {
+    expect(body).toContain('The Command guard switch applies only to the Lucidos Agent');
+    expect(body).toContain('command cards from Claude Code, Codex, Pi, and Copilot');
+    expect(body).toContain('Auto-answer coding-agent cards under Coding agent permissions');
   });
 
   it('says the judge answers a coding agent only under auto-answer', () => {
@@ -61,26 +57,33 @@ describe('Settings → Permissions: the Auto-answer coding-agent cards explainer
 
   it('sits in the Coding agent permissions section', () => {
     expect(settingsView).toMatch(/lead=\{\(\s*<>\s*\{codingAgentAutoAnswerRow\(\)\}/);
-    expect(body).toMatch(/The command guard switch does not change this/);
+    expect(body).toContain('The Command guard switch does not change this');
   });
 
   it('says what the switch widens, and what it costs', () => {
-    expect(body).toMatch(/Lucidos can answer for you/);
-    expect(body).toMatch(/so a wrong reversible call has no undo/);
-    expect(body).toMatch(/An irreversible or catastrophic one never runs unasked/);
+    expect(body).toContain('When Claude Code, Codex, Pi, or Copilot sends a command permission request');
+    expect(body).toContain('static checks and the LLM judge to approve safe or reversible commands');
+    expect(body).toContain('It does not create an undo checkpoint first');
+    expect(body).toContain('Lucidos asks before allowing an irreversible request it has not already cleared');
   });
 
-  it('says auto-answer only sees what would otherwise ask', () => {
-    expect(body).toMatch(/It sees only what would otherwise ask you/);
-    expect(body).toMatch(/Off, Lucidos runs no Claude Code command for you/);
+  it('distinguishes the allowlist and safe-request exceptions from auto-answer', () => {
+    expect(body).toContain('With auto-answer off, Lucidos still honors the allowlist below');
+    expect(body).toContain('approve requests from Codex, Pi, and Copilot that its static checks deem safe');
+    expect(body).toContain('Other requests that need your decision reach you as cards');
   });
 
   it('says the catastrophic floor holds whatever the switches say', () => {
-    expect(body).toMatch(/Lucidos refuses a catastrophic command it recognises/);
+    expect(body).toMatch(/refuses recognized catastrophic requests, .+ regardless of these switches/);
   });
+});
 
-  it('says a safe Codex sandbox escape runs regardless of the switches', () => {
-    expect(body).toMatch(/Codex is different/);
-    expect(body).toMatch(/Lucidos lets a safe one run whatever these switches say/);
+describe('Settings → Permissions: the Coding agent permissions allowlist description', () => {
+  const editor = settingsView.indexOf('anchor="permissions:coding-agent"');
+  const body = settingsView.slice(editor, editor + 1200).replace(/\s+/g, ' ');
+
+  it('states live per-request checking and the Claude Code launch-time removal caveat', () => {
+    expect(body).toContain('Lucidos checks this allowlist on each permission request from Claude Code, Codex, Pi, and Copilot');
+    expect(body).toContain('Removing a non-command entry takes effect only in new Claude Code sessions, since running ones keep the entries loaded at launch');
   });
 });

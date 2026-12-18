@@ -1,8 +1,10 @@
 import { openAppSearch } from '../store/actions/apps';
 import { useEffect } from 'preact/hooks';
 import { unfocusThread } from '../store/actions/threads';
+import { homeThreadId, openHomeThread } from '../store/actions/homeThread';
+import { openBrandMenu } from '../components/layout/HeaderMark';
 import { focusPromptNow, openAgentMenu } from '../components/chat/promptFocus';
-import { activeMenuItem, panelOverlay, searchEverywhereOpen, searchEverywhereAnchor, focusedPane, focusedThreadId, toggleExchangeCollapsed, toggleInitiatorCollapsed } from '../store/store';
+import { activeMenuItem, panelOverlay, searchEverywhereOpen, searchEverywhereAnchor, focusedPane, focusedThreadId, toggleExchangeCollapsed, toggleInitiatorCollapsed, type FocusedPane } from '../store/store';
 import { isInteractiveTarget, isTextInput, isThreadTranscript } from '../utils/dom';
 import { dismissTopOverlay, overlayStack, topPanelOverlay } from '../store/overlayStack';
 import { nativeFullscreenElement } from '../store/appFullscreenHost';
@@ -12,7 +14,10 @@ import { shortcutDef, type ChordEvent, type ShortcutId } from '../utils/shortcut
 import { pressCallToggleIfShown } from '../components/chat/PromptRowControls';
 import { toggleFollowLiveEdge } from '../components/chat/FollowToggle';
 import { showFocusedThreadDiff, applyFocusedThreadChange } from '../components/chat/WaitingBanner';
-import { toggleAppFullscreenIfShown, toggleSourceView, toggleLineWrap } from '../components/layout/ContentHeaderActions';
+import {
+  contentShortcutAvailable, runContentShortcut, toggleAppFullscreenIfShown,
+  toggleSourceView, toggleLineWrap, type ContentShortcutId,
+} from '../components/layout/ContentHeaderActions';
 import { appFrameFor, isCanvasAppFrame } from '../utils/appFrame';
 import { findAvailable, findSurface, focusedFindSurface, toggleFocusedFind } from '../store/actions/find-bar';
 import { adjustUiScale, resetUiScale, scaleModalOpen, dismissScaleModal } from '../components/shared/scaleModalState';
@@ -23,8 +28,9 @@ import {
   toggleThreadPane, toggleContentPane,
   focusOrToggleThreadDrawer, toggleMaximizeFocusedPaneGroup,
   stepThreadPaneWidth, stepThreadDrawerWidth, resetPaneLayout, revealThreadPane,
-  toggleThreadFilter, startThreadSearch,
+  toggleThreadFilter, startThreadSearch, toggleDashboardRail,
 } from '../store/actions/pane';
+import { toggleDrawerGrouping } from '../components/layout/ThreadsHeaderControls';
 import { toggleMenuDrawer } from '../components/layout/ContentNav';
 import { refreshPanelIfLive } from '../components/layout/RefreshIndicator';
 import { switchMenuItem, openSettingsSubview } from '../store/actions/menu';
@@ -36,7 +42,7 @@ import { copyLastResponse } from '../components/chat/copyLastResponse';
 import { promptStopRequested, promptSideQuestionRequested } from '../components/chat/prompt-input-helpers';
 import { openHighlightedThreadActions, toggleFocusedThreadFamily, stepFocusedThreadInList } from '../components/drawer/ThreadDrawer';
 import { openThreadTitleMenu } from '../components/chat/ThreadTitle';
-import { focusIntoPane, handlePaneTab, reconcilePaneFocus } from '../components/layout/paneFocus';
+import { focusIntoPane, handlePaneTab, paneHolding, reconcilePaneFocus } from '../components/layout/paneFocus';
 import { historyBack, historyForward } from '../store/actions/focused-pane-history';
 import { stepThreadTurn, parseNavigatedTurn } from '../components/chat/scrollState';
 import { stepViewedNotification } from '../store/actions/notifications';
@@ -108,6 +114,9 @@ const SHORTCUT_ACTIONS: Record<ShortcutId, () => void> = {
   },
   toggleSubthreads: toggleFocusedThreadFamily,
   toggleThreadFilter,
+  toggleDrawerGrouping,
+  openHomeThread,
+  openBrandMenu,
   searchThreads: startThreadSearch,
   toggleMenuDrawer,
   historyBack: () => historyBack(),
@@ -119,6 +128,7 @@ const SHORTCUT_ACTIONS: Record<ShortcutId, () => void> = {
   toggleThreadDrawer: () => { focusOrToggleThreadDrawer(); },
   toggleThreadPane,
   toggleContentPane,
+  toggleDashboardRail,
   maximizePaneGroup: toggleMaximizeFocusedPaneGroup,
   narrowThreadPane: () => stepThreadPaneWidth(-1),
   widenThreadPane: () => stepThreadPaneWidth(1),
@@ -130,6 +140,11 @@ const SHORTCUT_ACTIONS: Record<ShortcutId, () => void> = {
   findInView: toggleFocusedFind,
   toggleSourceView,
   toggleLineWrap,
+  popOutContent: () => runContentShortcut('popOutContent'),
+  copyFilePath: () => runContentShortcut('copyFilePath'),
+  toggleDiffSideBySide: () => runContentShortcut('toggleDiffSideBySide'),
+  toggleDiffWholeFile: () => runContentShortcut('toggleDiffWholeFile'),
+  editFilePreview: () => runContentShortcut('editFilePreview'),
   zoomIn: () => adjustUiScale(UI_SCALE_STEP),
   zoomOut: () => adjustUiScale(-UI_SCALE_STEP),
   zoomReset: () => resetUiScale(),
@@ -153,8 +168,13 @@ const FORWARDED_KEYDOWN_TYPE = 'lucidos:keydown';
 
 export function shouldTypeToFocusPrompt(
   e: Pick<KeyboardEvent, 'isComposing' | 'metaKey' | 'ctrlKey' | 'altKey' | 'key' | 'target'>,
-  opts: { mobile: boolean; overlayOpen: boolean },
+  opts: { mobile: boolean; overlayOpen: boolean; focusedPane?: FocusedPane },
 ): boolean {
+  if (opts.focusedPane && opts.focusedPane !== 'thread') return false;
+  const targetPane = e.target && typeof (e.target as Element).closest === 'function'
+    ? paneHolding(e.target as Element)
+    : null;
+  if (targetPane !== null && targetPane !== 'thread') return false;
   return !opts.mobile
     && !opts.overlayOpen
     && !e.isComposing
@@ -180,7 +200,18 @@ function escapePolicyHasWork(): boolean {
   return active?.hasAttribute?.('data-escape-self') === true;
 }
 
+const offersContentShortcut = (id: ContentShortcutId) => () =>
+  topPanelOverlay() === null && contentShortcutAvailable(id);
+
 const CLAIMS_ONLY_WHEN: Partial<Record<ShortcutId, (inContent: boolean) => boolean>> = {
+  popOutContent: offersContentShortcut('popOutContent'),
+  copyFilePath: offersContentShortcut('copyFilePath'),
+  toggleDiffSideBySide: offersContentShortcut('toggleDiffSideBySide'),
+  toggleDiffWholeFile: offersContentShortcut('toggleDiffWholeFile'),
+  editFilePreview: offersContentShortcut('editFilePreview'),
+  toggleDashboardRail: () => !isMobile() && homeThreadId.value !== null,
+  openHomeThread: () => homeThreadId.value !== null,
+  openBrandMenu: () => !isMobile(),
   searchApps: () => topPanelOverlay() === null && panelOverlay.value === null
     && (activeMenuItem.value === 'apps' || activeMenuItem.value === 'plugins'),
   findInView: (inContent) => topPanelOverlay() === null
@@ -254,7 +285,11 @@ export function useKeyboardShortcuts(): void {
         return;
       }
 
-      if (shouldTypeToFocusPrompt(e, { mobile: isMobile(), overlayOpen: overlayStack.value.length > 0 })) {
+      if (shouldTypeToFocusPrompt(e, {
+        mobile: isMobile(),
+        overlayOpen: overlayStack.value.length > 0,
+        focusedPane: focusedPane.value,
+      })) {
         focusPromptNow();
         e.preventDefault();
         document.execCommand('insertText', false, e.key);

@@ -39,7 +39,8 @@ Each `--duration-*` token is its 1x literal times `var(--duration-scale)`. That 
 
 ### Component rules
 
-- **One concept, one component, one wording.** Reuse what draws the nearest neighbour, never a one-off look. A transcript marker is an event card (`eventRowBody`), and every session start says "New session". A new look changes the shared component.
+- **One concept, one component, one wording.** Reuse what draws the nearest neighbour, never a one-off look. A transcript marker is an event card (`eventRowBody`), and every session start says "New session". A new look changes the shared component. Reuse its look, not its copy: each entry into it says what just happened.
+- **Always use standard design-system components in UI edits and `visual-options` mockups.** Pick `.segmented-control`, `<Dropdown>` (`.dropdown-trigger`), `.list-row*`, `.icon-btn`, `.action-btn`, `.toggle-switch` or `.pill-bar` from `shared-components.css`. Never hand-roll bespoke classes (custom pills, status dots, trigger buttons) or render previews in floating overlays instead of the real view. Use `.segmented-control` or `<Dropdown>` for a 2–3 state mode. Use `.icon-btn.row-icon` (with `.trash-icon`) for destructive row actions instead of stacking solid rainbow `.action-btn` buttons.
 - **Every icon-only button needs an `aria-label`.**
 - **Explain a control with `<Explainer>` ⓘ, not a hint line.**
 - **An icon that belongs to a label never wraps away from it.** Put the icon in a plain `display: inline` wrapper whose `::before` is `content: '\2060'` (U+2060 WORD JOINER). Generated content, never a text node. `.explainer-slot` is the example.
@@ -51,7 +52,7 @@ Each `--duration-*` token is its 1x literal times `var(--duration-scale)`. That 
 - **A tap paints no background, and hover-hidden controls stay reachable on touch.** Gate `:hover` and hover-revealed `opacity: 0` / `visibility: hidden` in `@media (hover: hover)` or `body:not(.is-touch)` (or add a touch override). No `:active` fill (a scale is fine). Never restate the tap-highlight reset in `base.css`. A cursor class set on `mouseenter` takes the same gate. Pinned by `touch-paints-no-press.test.ts`.
 - **No left-accent stripe on a card, callout, banner or notice, strictly forbidden.** That covers a coloured `border-left`, and a faux bar via `::before` or an inset `box-shadow`. Use bold text, a raised `--bg-tertiary` surface, spacing or an inline icon.
 - **Component CSS is split three ways by audience:**
-  - **Reusable (host + apps)** goes in `styles/global/shared-components.css`: the `.action-btn` family, `.icon-btn`, `.label`, `.title`, `.list-row*`, `.segmented-control`, `.pill-bar`, `.toggle-switch`, `.mini-spinner`, `.markdown-content`, `.progress-bar`, `.empty-state`, `.accent-link`, `h1`–`h6`, the dropdown classes. The engine `include_str!`s this file into `/api/v1/sdk-iframe.css` (`sdk.rs`), so a change ships to host and apps at once. **Never copy these rules into `sdk_iframe.css`.** A component apps also need moves here, never an app-only copy (`exported-components-single-source.test.ts`). `surface.css` and `text-input.css` are served the same way. `iframe-css-no-shared-component-restyle.test.ts` bans a colour, background, border, radius, padding, font-size or box-shadow on their classes in `sdk_iframe.css`.
+  - **Reusable (host + apps)** goes in `styles/global/shared-components.css`: the `.action-btn` family, `.icon-btn`, `.label`, `.title`, `.list-row*`, `.segmented-control`, `.pill-bar`, `.toggle-switch`, `.mini-spinner`, `.markdown-content`, `.progress-bar`, `.empty-state`, `.accent-link`, `h1`–`h6`, the dropdown classes. `sdk.rs` also serves it to apps in `/api/v1/sdk-iframe.css`. **Never copy these rules into `sdk_iframe.css`.** A component apps also need moves here, never an app-only copy (`exported-components-single-source.test.ts`). `surface.css` and `text-input.css` are served the same way. `iframe-css-no-shared-component-restyle.test.ts` bans a colour, background, border, radius, padding, font-size or box-shadow on their classes in `sdk_iframe.css`.
   - **Host chrome only (never served to apps)** goes in `styles/global/host-components.css`: the custom `<Dropdown>` positioning, `.nav-history-*`, `.send-cancel-*`, `.icon-btn` header variants. `global.css` imports it after `shared-components.css`.
   - **Iframe only** goes in `sdk_iframe.css`, or `sdk_iframe_shapes.css` for widget shapes.
   - **Structural host chrome** (`#app`, `body`, the `:root` token blocks) stays in `base.css`. The `#tooltip` rules live in `shared-components.css` (`tooltip-single-source.test.ts`).
@@ -65,26 +66,22 @@ Each `--duration-*` token is its 1x literal times `var(--duration-scale)`. That 
   - A toast never draws a lone neutral action as a button: the whole card is the tap (`docs/glossary.md` § Toast tap).
 - **A row of action buttons packs right, primary last.** Use `justify-content: flex-end`. `button-rows-pack-right.test.ts` fails on a left-packed row.
 - **Auto-expanding textareas**: `AutoTextarea` (`components/shared/AutoTextarea.tsx`).
-- **A prose field spreads `{...PROSE_TEXT_ATTRS}`.** `installNoAutofill` (`utils/noAutofill.ts`) stamps `autocomplete`/`autocorrect`/`autocapitalize` = `off` on every input. A prose field is one the user writes sentences in, such as the chat prompt or a thread title. The marker (`data-prose`) leaves `autocapitalize` at the browser default and lets `autocorrect` follow the device's switch (ADR 0262).
-  - `AutoTextarea` is a prose field already. Use a bare `<textarea>` for a code or config editor. Add a new prose field to `PROSE_FIELDS` in `utils/noAutofill.test.ts`.
-  - **Never write `autocorrect="off"` in JSX.** Preact turns it into a boolean `true`. A source-scan in `noAutofill.test.ts` enforces this.
-  - **Verify `autocapitalize` on a real iOS device.** Never clear a focused field with `el.value = ''`, and never blur and refocus.
-- **All sizes `rem`**: px / 16. Exempt: border widths (any width), `0px`, `env()`, `@media`, `box-shadow`. A border above `1px` keeps a px literal and a comment saying what depends on it not rounding (`--prompt-box-border-width` in `base.css`).
-- **`1rem` IS A HEADING in this app.** `--font-size-xl` is `1rem` ("section headings"). Body text is `--font-size-md` at `0.8125rem`. An app or HTML artifact body is `--font-size-sm` (ADR 0319). When text reads too big, look for a MISSING declaration first. The root font-size is `var(--user-ui-scale)`, never a scale step.
-- **A surface that names no `font-size` gets the body step from `base.css`. Do not remove its two defaults:** `body { font-size: var(--font-size-md) }` and `input, textarea, select, button { font-family: inherit; font-size: inherit }`.
-  - **Never use the `font` shorthand** to give a control its font, and **never add `html` to the control rule.**
-
-  Pinned by `text-defaults-guard.test.ts` and `e2e/type-scale-all.spec.ts`.
-- **`font-size` takes a `--font-size-*` token, never a raw `rem`.** A new size gets a token in *both* `:root` sources (`base.css` and `api/sdk_iframe.css`).
-- **A general-purpose design skill does not override this scale.** Take the type scale from `base.css`.
-- **Content-pane structural padding uses a `--space-*` token and one 1rem gutter.**
-  - **The scale** is `--space-{xs,sm,md,lg,xl}`, in `base.css` and mirrored in `api/sdk_iframe.css`. Keep the two blocks identical. Never redefine a step.
-  - **Every content-pane view shares the `--space-lg` horizontal gutter** on its structural padding: the toolbar, list rows, empty states and headers. `/harden` flags a raw `padding: N rem` gutter.
-  - **Carve-outs need an `INVARIANT:` comment at each site:** full-bleed views (app-ui iframe, previews, diffs), the Files tree (`.file-item`), card-like elements (boxes, pills, chips, badges), inline controls, computed-px values, `1px` borders, `0` and `env()`.
-- **The content pane places every view; no view places itself.** Default-deny rules on `.content-pane-body` children, overlays included, give the *content column*, scroll gutter and *end space* (`docs/glossary.md`). Opt out only with `content-view-full-bleed`.
-  - **Column** (`panels/content.css`): cap, centre, top padding. A view root sets only `padding-inline: var(--space-lg)`. Pinned by `content-pane-one-column.test.ts` and e2e.
-  - **Scroll gutter** (`panels/shell.css`), kept while the view fits. Pinned by `content-pane-scroll-gutter.test.ts` and e2e.
-  - **End space**: never pin a column view to the pane height or style a view root's `::after`. Pinned by `content-pane-end-space.test.ts`.
+- **A prose field spreads `{...PROSE_TEXT_ATTRS}`.** `installNoAutofill` (`utils/noAutofill.ts`) stamps `autocomplete`/`autocorrect`/`autocapitalize` = `off` on every input. The `data-prose` marker preserves `autocapitalize` and follows the device Autocorrect switch (ADR 0262).
+  - `AutoTextarea` is already prose; use bare `<textarea>` for code/config. Register new prose fields in `PROSE_FIELDS` (`utils/noAutofill.test.ts`).
+  - **Never write `autocorrect="off"` in JSX** (Preact coerces it to `true`; enforced by `noAutofill.test.ts`).
+  - **Verify `autocapitalize` on real iOS.** Never clear a focused field with `el.value = ''`, and never blur and refocus.
+- **All sizes `rem`**: px / 16. Exempt: border widths, `0px`, `env()`, `@media`, `box-shadow`. Borders above `1px` keep a px literal and an explanatory comment (`--prompt-box-border-width` in `base.css`).
+- **`1rem` IS A HEADING in this app.** `--font-size-xl` is `1rem` ("section headings"). Body text is `--font-size-md` (`0.8125rem`); app/HTML artifact body is `--font-size-sm` (ADR 0319). Root `font-size` is `var(--user-ui-scale)`, never a scale step.
+- **Keep the two `base.css` text defaults:** `body { font-size: var(--font-size-md) }` and `input, textarea, select, button { font-family: inherit; font-size: inherit }`. Never use the `font` shorthand on controls or add `html` to that rule (`text-defaults-guard.test.ts`, `e2e/type-scale-all.spec.ts`).
+- **`font-size` takes a `--font-size-*` token, never a raw `rem`.** Add any new step to both `:root` sources (`base.css` and `api/sdk_iframe.css`). No general-purpose design skill overrides this scale.
+- **Content-pane padding uses `--space-*` tokens and a 1rem gutter.**
+  - Mirror `--space-{xs,sm,md,lg,xl}` identically between `base.css` and `api/sdk_iframe.css`; never redefine a step.
+  - Every content-pane view shares the `--space-lg` horizontal gutter on toolbars, list rows, empty states and headers (`/harden` flags raw `padding: N rem`).
+  - Carve-outs need an `INVARIANT:` comment: full-bleed views, `.file-item`, card-like elements (boxes, pills, chips, badges), inline controls, computed-px values, `1px` borders, `0` and `env()`.
+- **The content pane places every view; no view places itself.** Default-deny rules on `.content-pane-body` children (overlays included) set the *content column*, scroll gutter and *end space* (`docs/glossary.md`). Opt out only with `content-view-full-bleed`.
+  - **Column** (`panels/content.css`): view roots set only `padding-inline: var(--space-lg)` (`content-pane-one-column.test.ts`).
+  - **Scroll gutter** (`panels/shell.css`): kept while the view fits (`content-pane-scroll-gutter.test.ts`).
+  - **End space**: never pin a column view to pane height or style its `::after` (`content-pane-end-space.test.ts`).
 - **Thread-pane surfaces share ONE content edge, scroll gutter included.** The transcript (`.thread-content`) and the composer (`.prompt-area` → `.prompt-input-container`) resolve to the same left and right insets. Four parts:
   1. **The shared `--thread-pane-gutter`** on both sides of both surfaces.
   2. **A `--turn-body-inset` padding** on the composer column and on the compose-empty `.welcome-hero`.

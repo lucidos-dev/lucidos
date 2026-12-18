@@ -119,7 +119,7 @@ The menu row says "guide", since "interview" reads as an interrogation to a newc
 
 `system-knowhow/setup-interview` drives it. That file owns the areas to ask about, the question ladder, which cards take several answers, and the answers-to-kit mapping. It also owns the confirm-before-building rule and what gets persisted. The record lives at `artifacts/setup-interview.md`, appended per run and never overwritten, plus a `SetupInterviewCompleted` *domain event*. Only facts the user stated reach memory or `user_profile.md`; the agent's conclusions stay in the artifact.
 
-It is a sibling to the two other workspace-wide recipes:
+Three pieces of workspace-wide *knowhow* serve different purposes:
 
 - *workspace audit* asks whether the workspace matches current conventions;
 - *workspace learning* asks whether the conventions match this user;
@@ -146,9 +146,11 @@ A positive integer, `setup_revision` in the *plugin manifest*. The author raises
 An update re-runs setup only when the staged revision is **greater** than the installed one. A missing field counts as 0. A lowered or removed one never re-runs setup, and a fresh install ignores it. An optional `setup_reason` says why, in one line of at most 200 characters. It shows in the confirmation panel and the thread's first message. Rules and the authoring step: `system-knowhow/plugins/shipping-widgets.md` § "A release can ask for setup to run again".
 
 ### Coding-agent grant
-Whether a *trigger*'s runs may start a *coding-agent thread*, set per trigger under "Allow coding agents". The default is off: such a spawn is refused, and the run fails with a notification naming the trigger and the missing grant. It covers intent and script triggers alike.
+Standing permission for a *trigger*'s runs to start a *coding-agent thread*. Set per trigger under "Allow coding agents", off by default. A *Coding agent permission* card can enable it or authorize just the trigger's work from the current thread. HTTP and CLI calls without authorization are refused before creating a thread.
 
-Only the user grants it, on the trigger or by confirming a *batch*. An agent, an app frame or a plugin's `trigger.toml` cannot, though anyone may revoke it. An agent's edit to the trigger's work clears it. A granted trigger's coding agents hold every grant the user gave coding agents. So grant it only to a trigger whose input you trust. See `system-knowhow/triggers/grouping-triggers.md` § "Coding-agent grant".
+Only the user grants it, in the trigger settings, on its permission card, or by confirming a *batch*. An agent, an app frame or a plugin's `trigger.toml` cannot grant it. Anyone may revoke it. An agent's edit to the trigger's work clears it.
+
+A granted trigger's coding agents hold every grant the user gave coding agents. Grant it only to a trigger whose input you trust. See `system-knowhow/triggers/grouping-triggers.md` § "Coding-agent grant".
 
 ### Program grant
 An allowance for one program held by a *trigger*. A gated command fails the run when its program grant is missing. The notification opens a *permission request* where the user can grant the program and run again. Settings lists the trigger's active grants.

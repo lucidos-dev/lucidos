@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,29 +21,48 @@ struct Pending {
 
 #[derive(Default)]
 struct Feed {
-    pending: Mutex<Option<Pending>>,
-    running: AtomicBool,
+    pending: Option<Pending>,
+    active_request: Option<String>,
 }
 
 impl Feed {
-    fn publish(&self, pending: Pending) {
-        *lock(&self.pending) = Some(pending);
+    fn publish(&mut self, pending: Pending) {
+        self.pending = Some(pending);
     }
 
-    fn take(&self) -> Option<Pending> {
-        lock(&self.pending).take()
+    fn take_heartbeat(
+        &mut self,
+        version: &str,
+        blocker: Option<&str>,
+    ) -> (String, Option<Pending>) {
+        let progress = self.pending.take();
+        // Keep naming the ticket on the beat that delivers its last queued frame.
+        let active_request = self
+            .active_request
+            .as_deref()
+            .or_else(|| progress.as_ref().map(|p| p.request.as_str()));
+        let body = json!({
+            "version": version,
+            "blocker": blocker,
+            "active_request": active_request,
+            "progress": progress.as_ref().map(|p| json!({ "request": p.request, "frame": p.frame })),
+        })
+        .to_string();
+        (body, progress)
     }
 
-    fn restore(&self, pending: Pending) {
-        lock(&self.pending).get_or_insert(pending);
+    fn restore(&mut self, pending: Pending) {
+        self.pending.get_or_insert(pending);
     }
 
-    fn set_running(&self, running: bool) {
-        self.running.store(running, Ordering::Relaxed);
+    fn finish(&mut self, request: &str) {
+        if self.active_request.as_deref() == Some(request) {
+            self.active_request = None;
+        }
     }
 
     fn interval(&self) -> Duration {
-        if self.running.load(Ordering::Relaxed) || lock(&self.pending).is_some() {
+        if self.active_request.is_some() || self.pending.is_some() {
             RUN_INTERVAL
         } else {
             IDLE_INTERVAL
@@ -59,16 +77,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Clone)]
 pub struct RelayTag {
     request: String,
-    feed: Arc<Feed>,
+    feed: Arc<Mutex<Feed>>,
+    nudge: Sender<()>,
 }
 
 impl RelayTag {
     pub fn publish(&self, frame: &impl Serialize) {
         if let Ok(frame) = serde_json::to_value(frame) {
-            self.feed.publish(Pending {
+            let should_nudge = frame.get("phase").and_then(Value::as_str) != Some("downloading");
+            lock(&self.feed).publish(Pending {
                 request: self.request.clone(),
                 frame,
             });
+            if should_nudge {
+                let _ = self.nudge.send(());
+            }
         }
     }
 }
@@ -85,21 +108,12 @@ struct HeartbeatReply {
     request: Option<Ticket>,
 }
 
-fn heartbeat_body(version: &str, blocker: Option<&str>, progress: Option<&Pending>) -> String {
-    json!({
-        "version": version,
-        "blocker": blocker,
-        "progress": progress.map(|p| json!({ "request": p.request, "frame": p.frame })),
-    })
-    .to_string()
-}
-
 fn requested(reply: &str) -> Option<Ticket> {
     serde_json::from_str::<HeartbeatReply>(reply).ok()?.request
 }
 
 pub fn start(app: AppHandle, port: u16) {
-    let feed = Arc::new(Feed::default());
+    let feed = Arc::new(Mutex::new(Feed::default()));
     let (nudge, nudged) = std::sync::mpsc::channel();
     std::thread::spawn(move || beat_forever(app, port, feed, nudge, nudged));
 }
@@ -107,14 +121,13 @@ pub fn start(app: AppHandle, port: u16) {
 fn beat_forever(
     app: AppHandle,
     port: u16,
-    feed: Arc<Feed>,
+    feed: Arc<Mutex<Feed>>,
     nudge: Sender<()>,
     nudged: Receiver<()>,
 ) {
     loop {
-        let progress = feed.take();
         let blocker = crate::updater::remote_install_blocker();
-        let body = heartbeat_body(HEARTBEAT_VERSION, blocker.as_deref(), progress.as_ref());
+        let (body, progress) = lock(&feed).take_heartbeat(HEARTBEAT_VERSION, blocker.as_deref());
         match crate::desktop::gateway_body(port, "POST", HEARTBEAT_PATH, Some(&body)) {
             Some(reply) => {
                 if let Some(ticket) = requested(&reply) {
@@ -127,32 +140,36 @@ fn beat_forever(
             }
             None => {
                 if let Some(progress) = progress {
-                    feed.restore(progress);
+                    lock(&feed).restore(progress);
                 }
             }
         }
-        match nudged.recv_timeout(feed.interval()) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(feed.interval()),
+        let interval = lock(&feed).interval();
+        match nudged.recv_timeout(interval) {
+            Ok(()) => while nudged.try_recv().is_ok() {},
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(interval),
         }
     }
 }
 
-fn run_relayed(app: &AppHandle, feed: &Arc<Feed>, nudge: &Sender<()>, ticket: Ticket) {
+fn run_relayed(app: &AppHandle, feed: &Arc<Mutex<Feed>>, nudge: &Sender<()>, ticket: Ticket) {
+    let request = ticket.id;
+    lock(feed).active_request = Some(request.clone());
     let tag = RelayTag {
-        request: ticket.id,
+        request: request.clone(),
         feed: Arc::clone(feed),
+        nudge: nudge.clone(),
     };
     let app = app.clone();
     let feed = Arc::clone(feed);
     let nudge = nudge.clone();
-    feed.set_running(true);
     tauri::async_runtime::spawn(async move {
         let run = app.state::<crate::updater::AppUpdateRun>();
         if let Err(e) = crate::updater::run_app_update(app.clone(), &run, Some(tag)).await {
             eprintln!("[update-relay] relayed update ended: {e}");
         }
-        feed.set_running(false);
+        lock(&feed).finish(&request);
         let _ = nudge.send(());
     });
 }
@@ -171,14 +188,18 @@ mod tests {
     #[test]
     fn a_heartbeat_carries_version_blocker_and_progress() {
         let progress = pending("r-1", "downloading");
-        let body: Value =
-            serde_json::from_str(&heartbeat_body("1.0.0", Some("blocked"), Some(&progress)))
-                .unwrap();
+        let mut feed = Feed {
+            active_request: Some(progress.request.clone()),
+            pending: Some(progress.clone()),
+        };
+        let (body, _) = feed.take_heartbeat("1.0.0", Some("blocked"));
+        let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             body,
             json!({
                 "version": "1.0.0",
                 "blocker": "blocked",
+                "active_request": "r-1",
                 "progress": { "request": "r-1", "frame": progress.frame },
             })
         );
@@ -196,8 +217,10 @@ mod tests {
 
     #[test]
     fn an_idle_heartbeat_carries_no_progress() {
-        let body: Value = serde_json::from_str(&heartbeat_body("1.0.0", None, None)).unwrap();
+        let (body, _) = Feed::default().take_heartbeat("1.0.0", None);
+        let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["blocker"], Value::Null);
+        assert_eq!(body.get("active_request"), Some(&Value::Null));
         assert_eq!(body["progress"], Value::Null);
     }
 
@@ -221,45 +244,92 @@ mod tests {
 
     #[test]
     fn only_the_newest_frame_waits_for_the_next_beat() {
-        let feed = Feed::default();
+        let mut feed = Feed::default();
         feed.publish(pending("r-1", "checking"));
         feed.publish(pending("r-1", "downloading"));
-        assert_eq!(feed.take(), Some(pending("r-1", "downloading")));
-        assert_eq!(feed.take(), None);
+        assert_eq!(
+            feed.take_heartbeat("1.0.0", None).1,
+            Some(pending("r-1", "downloading"))
+        );
+        assert_eq!(feed.take_heartbeat("1.0.0", None).1, None);
     }
 
     #[test]
     fn a_frame_that_failed_to_send_never_overwrites_a_newer_one() {
-        let feed = Feed::default();
+        let mut feed = Feed::default();
         feed.restore(pending("r-1", "checking"));
-        assert_eq!(feed.take(), Some(pending("r-1", "checking")));
+        assert_eq!(
+            feed.take_heartbeat("1.0.0", None).1,
+            Some(pending("r-1", "checking"))
+        );
 
         feed.publish(pending("r-1", "failed"));
         feed.restore(pending("r-1", "downloading"));
-        assert_eq!(feed.take(), Some(pending("r-1", "failed")));
+        assert_eq!(
+            feed.take_heartbeat("1.0.0", None).1,
+            Some(pending("r-1", "failed"))
+        );
     }
 
     #[test]
     fn the_heartbeat_speeds_up_while_a_relayed_run_has_news() {
-        let feed = Feed::default();
+        let mut feed = Feed::default();
         assert_eq!(feed.interval(), IDLE_INTERVAL);
-        feed.set_running(true);
+        feed.active_request = Some("r-1".to_string());
         assert_eq!(feed.interval(), RUN_INTERVAL);
-        feed.set_running(false);
+        feed.finish("r-1");
         feed.publish(pending("r-1", "failed"));
         assert_eq!(feed.interval(), RUN_INTERVAL, "a final frame is still owed");
     }
 
     #[test]
-    fn a_tag_publishes_the_frame_under_its_request() {
-        let feed = Arc::new(Feed::default());
+    fn a_running_heartbeat_names_the_current_request_even_without_progress() {
+        let mut feed = Feed {
+            active_request: Some("r-2".to_string()),
+            ..Feed::default()
+        };
+        feed.finish("r-1");
+        let (body, progress) = feed.take_heartbeat("1.0.0", None);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["active_request"], "r-2");
+        assert_eq!(body["progress"], Value::Null);
+        assert_eq!(progress, None);
+    }
+
+    #[test]
+    fn a_finished_request_stays_active_in_the_heartbeat_carrying_its_final_frame() {
+        let mut feed = Feed {
+            active_request: Some("r-1".to_string()),
+            ..Feed::default()
+        };
+        feed.publish(pending("r-1", "failed"));
+        feed.finish("r-1");
+        let (body, progress) = feed.take_heartbeat("1.0.0", None);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["active_request"], "r-1");
+        assert_eq!(body["progress"]["request"], "r-1");
+        assert_eq!(body["progress"]["frame"]["phase"], "failed");
+        assert_eq!(progress, Some(pending("r-1", "failed")));
+        assert_eq!(feed.interval(), IDLE_INTERVAL);
+    }
+
+    #[test]
+    fn a_tag_publishes_progress_but_only_nudges_on_other_phases() {
+        let feed = Arc::new(Mutex::new(Feed::default()));
+        let (nudge, nudged) = std::sync::mpsc::channel();
         let tag = RelayTag {
             request: "r-1".to_string(),
             feed: Arc::clone(&feed),
+            nudge,
         };
+        let downloading = json!({ "phase": "downloading" });
+        tag.publish(&downloading);
+        assert_eq!(nudged.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert_eq!(lock(&feed).pending.as_ref().unwrap().frame, downloading);
         tag.publish(&json!({ "phase": "installing" }));
+        assert_eq!(nudged.try_recv(), Ok(()));
         assert_eq!(
-            feed.take(),
+            lock(&feed).take_heartbeat("1.0.0", None).1,
             Some(Pending {
                 request: "r-1".to_string(),
                 frame: json!({ "phase": "installing" }),

@@ -29,14 +29,27 @@ import {
   _resetImageUploadRunsForTesting,
 } from './imageUploads';
 import { ApiError, uploadThreadBlob, type UploadObserver } from '../../api/client';
+import {
+  clearQueuedUploadSend,
+  queueUploadSend,
+  queuedUploadSends,
+  settleQueuedUploadSends,
+} from '../../components/chat/prompt-input-helpers';
+import * as imageTranscode from '../../utils/imageTranscode';
 import { awaitThreadStarted, isThreadStartPending, sendCompose, sendFollowup } from './compose';
 import { retryUnsentMessage, showRestoredUnsentMessage, sendMessage } from './chat';
 import { unsentMessages } from '../unsentMessages';
 import { _resetUnsentMessageRecordsForTesting, liveUnsentMessageRecords } from '../unsentMessageRecords';
-import { _recordServerComposeForTesting as noteServerDraft } from '../composeSync';
 import {
+  _recordServerComposeForTesting as noteServerDraft,
+  _resetComposeSyncForTesting,
+} from '../composeSync';
+import {
+  PENDING_UPLOAD_MAX_BYTES,
   createMemoryPendingUploadBackend,
+  notePendingUploadsOwnedElsewhere,
   ownedPendingUploadRecords,
+  persistPendingUpload,
   readPendingUploadStore,
   retainSendingImageHashes,
   _resetPendingUploadRecordsForTesting,
@@ -46,6 +59,7 @@ import {
   addPendingUpload,
   getPendingUpload,
   pendingUploads,
+  uploadsGate,
   _resetPendingUploadsForTesting,
   type PendingUploadState,
 } from '../pendingUploads';
@@ -54,7 +68,7 @@ const pendingUploadsMap = () => pendingUploads.value;
 import { connectionStatus, threadMap, toasts } from '../store';
 import { getDraft, patchDraft, _resetComposeDraftsForTesting } from '../composeDrafts';
 import { noteImageLanded, _resetLandedImagesForTesting } from '../landedImages';
-import { _resetSessionBlobUrlsForTesting, getSessionBlobUrlForHash } from '../../components/chat/pastedImages';
+import { _resetSessionBlobUrlsForTesting, getAttachedImages, getSessionBlobUrlForHash } from '../../components/chat/pastedImages';
 import { makeOptimisticThreadState, type ThreadState } from '../thread-events';
 
 const THREAD = 't-1';
@@ -535,6 +549,123 @@ describe('pending upload records', () => {
     expect(uploads[0].localId).toBe(getPendingUploadIds()[0]);
   });
 
+  it('holds Send during preparation, persists source for reload, and hashes/uploads the replacement', async () => {
+    const createUrl = vi.spyOn(URL, 'createObjectURL')
+      .mockReturnValueOnce('blob:original').mockReturnValueOnce('blob:prepared');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    try {
+      const upload = heldUpload();
+      const rawBytes = new Uint8Array([0, 1]).buffer;
+      const original = new File([rawBytes], 'photo.heic', { type: 'image/heic' });
+      const file = new File([pngBytes()], 'photo.jpg', { type: 'image/jpeg' });
+      let finish!: (image: { file: File; localPreviewUsable: boolean }) => void;
+      const prepare = () => new Promise<{ file: File; localPreviewUsable: boolean }>((resolve) => { finish = resolve; });
+      const run = attachPendingUpload({ threadId: THREAD, file: original, bytes: rawBytes, prepare });
+      expect(uploadsGate(THREAD)).toBe('in-flight');
+      expect((await readPendingUploadStore()).uploads[0]).toMatchObject({
+        name: original.name, mime: original.type, bytes: rawBytes,
+      });
+      expect(uploadThreadBlob).not.toHaveBeenCalled();
+
+      finish({ file, localPreviewUsable: true });
+      await uploadStarted();
+      expect(createUrl).toHaveBeenNthCalledWith(1, original);
+      expect(createUrl).toHaveBeenNthCalledWith(2, file);
+      expect(revoke).toHaveBeenCalledWith('blob:original');
+      expect(uploadThreadBlob).toHaveBeenCalledWith(THREAD, file, expect.anything());
+      expect((await readPendingUploadStore()).uploads).toHaveLength(1);
+      expect((await readPendingUploadStore()).uploads[0]).toMatchObject({ name: file.name, mime: file.type, bytes: pngBytes() });
+      await vi.waitFor(() => expect(getPendingUpload(THREAD, onlyEntryId())).toMatchObject({
+        mime: file.type, previewUrl: 'blob:prepared', contentHash: HASH_123,
+      }));
+      upload.answer(HASH_123);
+      await run;
+      expect(uploadsGate(THREAD)).toBe('clear');
+      expect(getAttachedImages(THREAD)).toEqual([{ hash: HASH_123, previewUrl: 'blob:prepared' }]);
+    } finally {
+      createUrl.mockRestore();
+      revoke.mockRestore();
+    }
+  });
+
+  it('cancels a queued Send when preparation fails instead of dispatching without the image', async () => {
+    const rawBytes = new Uint8Array([60, 115, 118, 103]).buffer;
+    const svg = new File([rawBytes], 'broken.svg', { type: 'image/svg+xml' });
+    let fail!: (err: Error) => void;
+    const prepare = () => new Promise<{ file: File; localPreviewUsable: boolean }>((_, reject) => { fail = reject; });
+    const run = attachPendingUpload({ threadId: THREAD, file: svg, bytes: rawBytes, prepare });
+    queueUploadSend(THREAD, { useCodingAgent: false, context: null });
+    const dispatched = vi.fn();
+
+    fail(new Error('the SVG could not be rendered'));
+    await run;
+    settleQueuedUploadSends(dispatched);
+
+    expect(dispatched).not.toHaveBeenCalled();
+    expect(queuedUploadSends.value.has(THREAD)).toBe(false);
+    expect(uploadsGate(THREAD)).toBe('clear');
+    expect(await storedIds()).toEqual([]);
+    clearQueuedUploadSend(THREAD);
+  });
+
+  it('does not expose a raw SVG blob URL on the pending chip before rasterization', async () => {
+    const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:rasterized-png');
+    try {
+      const upload = heldUpload();
+      const rawBytes = new Uint8Array([60, 115, 118, 103]).buffer;
+      const svg = new File([rawBytes], 'icon.svg', { type: 'image/svg+xml' });
+      const png = new File([pngBytes()], 'icon.png', { type: 'image/png' });
+      let finish!: (image: { file: File; localPreviewUsable: boolean }) => void;
+      const prepare = () => new Promise<{ file: File; localPreviewUsable: boolean }>((resolve) => { finish = resolve; });
+      const run = attachPendingUpload({ threadId: THREAD, file: svg, bytes: rawBytes, prepare });
+
+      expect(createUrl).not.toHaveBeenCalled();
+      expect(getPendingUpload(THREAD, onlyEntryId())?.previewUrl).toBe('');
+
+      finish({ file: png, localPreviewUsable: true });
+      await uploadStarted();
+      expect(createUrl).toHaveBeenCalledExactlyOnceWith(png);
+      upload.answer(HASH_123);
+      await run;
+    } finally {
+      createUrl.mockRestore();
+    }
+  });
+
+  it('prepares a restored nonstandard image on resumePendingUpload before uploading', async () => {
+    const png = new File([pngBytes()], 'icon.png', { type: 'image/png' });
+    const spy = vi.spyOn(imageTranscode, 'prepareImageForUpload').mockResolvedValue({
+      file: png,
+      localPreviewUsable: true,
+    });
+    try {
+      const upload = heldUpload();
+      const svg = new File([new Uint8Array([60, 115, 118, 103])], 'icon.svg', { type: 'image/svg+xml' });
+      const run = resumePendingUpload(THREAD, 'u-svg', svg);
+      await uploadStarted();
+      expect(spy).toHaveBeenCalledExactlyOnceWith(svg);
+      expect(uploadThreadBlob).toHaveBeenCalledWith(THREAD, png, expect.anything());
+      upload.answer(HASH_123);
+      await run;
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('does not resurrect a cancelled upload when decode finishes', async () => {
+    const bytes = pngBytes();
+    const file = new File([bytes], 'photo.heic', { type: 'image/heic' });
+    let finish!: (image: { file: File; localPreviewUsable: boolean }) => void;
+    const prepare = () => new Promise<{ file: File; localPreviewUsable: boolean }>((resolve) => { finish = resolve; });
+    const run = attachPendingUpload({ threadId: THREAD, file, bytes, prepare });
+    cancelPendingUpload(THREAD, getPendingUploadIds()[0]);
+    finish({ file: new File([bytes], 'photo.jpg', { type: 'image/jpeg' }), localPreviewUsable: true });
+    await run;
+    expect(uploadsGate(THREAD)).toBe('clear');
+    expect(await storedIds()).toEqual([]);
+    expect(uploadThreadBlob).not.toHaveBeenCalled();
+  });
+
   it('the X deletes the record and aborts the request', async () => {
     const upload = heldUpload();
     void attach();
@@ -698,6 +829,84 @@ describe('pending upload records', () => {
     vi.mocked(uploadThreadBlob).mockRejectedValue(refusal(415, 'That file is a PDF'));
     await attach();
     expect(await storedIds()).toHaveLength(1);
+  });
+
+  it('replaces the stored source in place after transcoding without deleting it first', async () => {
+    const memory = createMemoryPendingUploadBackend();
+    const deleteSpy = vi.spyOn(memory, 'deleteUpload');
+    _resetPendingUploadRecordsForTesting(memory);
+    const upload = heldUpload();
+    const source = new File([new Uint8Array([1, 2, 3])], 'photo.avif', { type: 'image/avif' });
+    const replacement = new File([new Uint8Array([4, 5, 6, 7])], 'photo.png', { type: 'image/png' });
+    const run = attachPendingUpload({
+      threadId: THREAD,
+      file: source,
+      bytes: new Uint8Array([1, 2, 3]).buffer,
+      prepare: async () => ({ file: replacement, localPreviewUsable: true }),
+    });
+    await uploadStarted();
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect((await readPendingUploadStore()).uploads).toEqual([
+      expect.objectContaining({ name: 'photo.png', mime: 'image/png', size: 4 }),
+    ]);
+    expect(await memory.listUploadHistory()).toEqual([
+      expect.objectContaining({ name: 'photo.png', mime: 'image/png', size: 4 }),
+    ]);
+    upload.answer('h-transcoded');
+    await run;
+  });
+
+  it('cleans up the pending entry and queued send when a restored file read rejects during preparation', async () => {
+    queueUploadSend(THREAD, { useCodingAgent: false, context: null });
+    const unreadable = new File([new Uint8Array([1, 2])], 'photo.heic', { type: 'image/heic' });
+    vi.spyOn(unreadable, 'arrayBuffer').mockRejectedValue(new Error('storage evicted'));
+    await resumePendingUpload(THREAD, 'restored-heic', unreadable);
+    expect(getPendingUploadIds()).toEqual([]);
+    expect(queuedUploadSends.value.has(THREAD)).toBe(false);
+    expect(toasts.value.some((t) => t.type === 'error')).toBe(true);
+  });
+
+  it('releases an unreplaced original from storage quota once the server draft confirms the transcoded hash', async () => {
+    try {
+      notePendingUploadsOwnedElsewhere([{
+        localId: 'other',
+        threadId: 'other-thread',
+        name: 'other.png',
+        mime: 'image/png',
+        bytes: new ArrayBuffer(0),
+        size: PENDING_UPLOAD_MAX_BYTES - 10,
+        createdAt: Date.now(),
+        ownerId: 'other-tab',
+      }]);
+      const sourceBytes = new Uint8Array(6);
+      const overCapReplacement = new File([new Uint8Array(11)], 'photo.png', { type: 'image/png' });
+      const upload = heldUpload();
+      const run = attachPendingUpload({
+        threadId: THREAD,
+        file: new File([sourceBytes], 'photo.avif', { type: 'image/avif' }),
+        bytes: sourceBytes.buffer,
+        prepare: async () => ({ file: overCapReplacement, localPreviewUsable: true }),
+      });
+      await uploadStarted();
+      upload.answer('h-png');
+      await run;
+
+      expect((await readPendingUploadStore()).uploads).toEqual([
+        expect.objectContaining({ name: 'photo.avif', transcodedLandedHash: 'h-png' }),
+      ]);
+
+      noteServerDraft(THREAD, '', ['h-png']);
+      expect(await storedIds()).toEqual([]);
+      expect(persistPendingUpload({
+        localId: 'next-upload',
+        threadId: THREAD,
+        name: 'next.png',
+        mime: 'image/png',
+        bytes: new Uint8Array(6).buffer,
+      })).toBe(true);
+    } finally {
+      _resetComposeSyncForTesting();
+    }
   });
 
   it('a device that cannot store still uploads, and says so once', async () => {

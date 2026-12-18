@@ -17,11 +17,12 @@ type ModelRow = (
     Option<String>,
     i32,
     String,
+    bool,
     chrono::DateTime<chrono::Utc>,
 );
 
 const SELECT_COLS: &str = "id, label, routes, preferred_provider, vision, default_effort, \
-     successor, sort_order, source, created_at";
+     successor, sort_order, source, enabled, created_at";
 
 fn row_to_model(row: ModelRow) -> Model {
     let (
@@ -34,6 +35,7 @@ fn row_to_model(row: ModelRow) -> Model {
         successor,
         sort_order,
         source,
+        enabled,
         created_at,
     ) = row;
     Model {
@@ -46,6 +48,7 @@ fn row_to_model(row: ModelRow) -> Model {
         successor,
         sort_order,
         source,
+        enabled,
         created_at,
     }
 }
@@ -140,6 +143,24 @@ impl ModelStore {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn create_then<F, Fut>(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        id: &str,
+        fields: &ModelFields,
+        actor: Option<MessageOrigin>,
+        before_announce: F,
+    ) -> Result<Model, sqlx::Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let model = Self::insert_row(pool, id, fields).await?;
+        before_announce().await;
+        Self::announce_created(event_bus, &model, actor).await;
+        Ok(model)
+    }
+
     pub async fn create(
         pool: &PgPool,
         event_bus: &(impl EventEmitter + ?Sized),
@@ -147,7 +168,72 @@ impl ModelStore {
         fields: &ModelFields,
         actor: Option<MessageOrigin>,
     ) -> Result<Model, sqlx::Error> {
-        let model = Self::insert_row(pool, id, fields).await?;
+        Self::create_then(pool, event_bus, id, fields, actor, || async {}).await
+    }
+
+    pub async fn update_then<F, Fut>(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        id: &str,
+        fields: &ModelFields,
+        actor: Option<MessageOrigin>,
+        before_announce: F,
+    ) -> Result<bool, sqlx::Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let updated = Self::update_row(pool, id, fields).await?;
+        if updated {
+            before_announce().await;
+            Self::announce_update(event_bus, id, actor).await;
+        }
+        Ok(updated)
+    }
+
+    pub async fn update(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        id: &str,
+        fields: &ModelFields,
+        actor: Option<MessageOrigin>,
+    ) -> Result<bool, sqlx::Error> {
+        Self::update_then(pool, event_bus, id, fields, actor, || async {}).await
+    }
+
+    pub async fn delete_then<F, Fut>(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        id: &str,
+        actor: Option<MessageOrigin>,
+        before_announce: F,
+    ) -> Result<bool, sqlx::Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let removed = Self::delete_row(pool, id).await?;
+        if removed {
+            before_announce().await;
+            Self::announce_deleted(event_bus, id, actor).await;
+        }
+        Ok(removed)
+    }
+
+    pub async fn delete(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        id: &str,
+        actor: Option<MessageOrigin>,
+    ) -> Result<bool, sqlx::Error> {
+        Self::delete_then(pool, event_bus, id, actor, || async {}).await
+    }
+
+    async fn announce_created(
+        event_bus: &(impl EventEmitter + ?Sized),
+        model: &Model,
+        actor: Option<MessageOrigin>,
+    ) {
         event_bus
             .emit_or_log(
                 BusEvent::System(SystemEvent::ModelCreated {
@@ -159,42 +245,6 @@ impl ModelStore {
                 "[Models] ModelCreated",
             )
             .await;
-        Ok(model)
-    }
-
-    pub async fn update(
-        pool: &PgPool,
-        event_bus: &(impl EventEmitter + ?Sized),
-        id: &str,
-        fields: &ModelFields,
-        actor: Option<MessageOrigin>,
-    ) -> Result<bool, sqlx::Error> {
-        let updated = Self::update_row(pool, id, fields).await?;
-        if updated {
-            Self::announce_update(event_bus, id, actor).await;
-        }
-        Ok(updated)
-    }
-
-    pub async fn delete(
-        pool: &PgPool,
-        event_bus: &(impl EventEmitter + ?Sized),
-        id: &str,
-        actor: Option<MessageOrigin>,
-    ) -> Result<bool, sqlx::Error> {
-        let removed = Self::delete_row(pool, id).await?;
-        if removed {
-            event_bus
-                .emit_or_log(
-                    BusEvent::System(SystemEvent::ModelDeleted {
-                        id: id.to_string(),
-                        actor,
-                    }),
-                    "[Models] ModelDeleted",
-                )
-                .await;
-        }
-        Ok(removed)
     }
 
     async fn announce_update(
@@ -209,6 +259,22 @@ impl ModelStore {
                     actor,
                 }),
                 "[Models] ModelUpdated",
+            )
+            .await;
+    }
+
+    async fn announce_deleted(
+        event_bus: &(impl EventEmitter + ?Sized),
+        id: &str,
+        actor: Option<MessageOrigin>,
+    ) {
+        event_bus
+            .emit_or_log(
+                BusEvent::System(SystemEvent::ModelDeleted {
+                    id: id.to_string(),
+                    actor,
+                }),
+                "[Models] ModelDeleted",
             )
             .await;
     }
@@ -258,12 +324,6 @@ mod tests {
                 1_000_000,
                 "high",
                 vec!["github-copilot", "anthropic", "claude-gateway"],
-            ),
-            (
-                "gemini-4-argon",
-                1_048_576,
-                "medium",
-                vec!["github-copilot", "vertex"],
             ),
             (
                 "gemini-4-carbon",
@@ -518,15 +578,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_seeds_the_newest_small_models_with_an_openrouter_route() {
+    async fn migration_keeps_the_small_models_and_their_openrouter_routes() {
         let (pool, db_name) = setup_test_db().await;
-        for (id, first_party, openrouter_id, window, effort) in [
+        for (id, first_party, openrouter_id, window, effort, successor) in [
             (
                 "gpt-6-luna",
                 "openai",
                 "openai/gpt-6-luna",
                 1_050_000,
                 "medium",
+                None,
             ),
             (
                 "gemini-3.1-flash-lite",
@@ -534,6 +595,7 @@ mod tests {
                 "google/gemini-3.1-flash-lite",
                 1_048_576,
                 "low",
+                Some("gemini-4-hydrogen"),
             ),
         ] {
             let m = ModelStore::get(&pool, id)
@@ -541,7 +603,7 @@ mod tests {
                 .unwrap()
                 .unwrap_or_else(|| panic!("{id} must be seeded"));
             assert!(m.is_builtin() && m.vision, "{id}");
-            assert_eq!(m.successor, None, "{id}");
+            assert_eq!(m.successor.as_deref(), successor, "{id}");
             assert_eq!(m.default_effort.as_deref(), Some(effort), "{id}");
             let plan = (first_party == "openai").then_some(("chatgpt-plan", None, Some(window)));
             let copilot =
@@ -670,6 +732,8 @@ mod tests {
             "claude-fable-5",
             "claude-haiku-4-5",
             "gemini-3-flash-preview",
+            "gemini-3.8-flash",
+            "gemini-4-argon",
             "gpt-5.6-sol",
             "gpt-5.6-terra",
             "gpt-5.6-luna",
@@ -680,6 +744,11 @@ mod tests {
             "gpt-5.3-codex",
             "grok-4.5",
             "grok-4.3",
+            "gemini-3.1-pro-preview",
+            "gemini-3.1-flash-lite",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "grok-4.20",
         ] {
             let m = ModelStore::get(&pool, id)
                 .await
@@ -693,17 +762,14 @@ mod tests {
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
-            "gemini-3.8-flash",
-            "gemini-3.1-flash-lite",
-            "gpt-6-astra",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gpt-6.3-astra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
-            "gpt-6.1-sol",
             "gpt-6-luna",
             "grok-4.6",
-            "grok-4.20",
             "z-ai/glm-5.2",
-            "gemini-3.1-pro-preview",
         ] {
             let m = ModelStore::get(&pool, id)
                 .await
@@ -950,6 +1016,7 @@ mod tests {
 
     const BUILTINS_WITH_NO_DOCUMENTED_EFFORT: &[&str] = &[
         "gpt-6-astra",
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-5.2-codex",
@@ -1093,6 +1160,7 @@ mod tests {
             ("gpt-5.6-terra", 1_050_000),
             ("gpt-5.6-luna", 1_050_000),
             ("gpt-6-astra", 1_050_000),
+            ("gpt-6.3-astra", 1_050_000),
             ("gpt-6.2-astra", 1_050_000),
             ("gpt-6.2-sol", 1_050_000),
             ("gpt-6-luna", 1_050_000),
@@ -1247,6 +1315,56 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(!custom.is_builtin());
+        assert_eq!(custom.label, "Custom");
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn gpt_6_3_astra_seed_preserves_routes_and_existing_rows() {
+        let (pool, db_name) = setup_test_db().await;
+        let id = "gpt-6.3-astra";
+        let seed = include_str!("../../migrations/20261211205927_seed_gpt_6_3_astra.sql");
+        let model = ModelStore::get(&pool, id).await.unwrap().unwrap();
+        assert!(model.is_builtin());
+        assert!(model.vision);
+        assert_eq!(model.label, "GPT-6.3 Astra");
+        assert_eq!(model.default_effort, None);
+        let routes: Vec<_> = model
+            .routes
+            .iter()
+            .map(|r| (r.provider.as_str(), r.wire_id(id), r.context_window))
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                ("chatgpt-plan", id, Some(1_050_000)),
+                ("github-copilot", id, Some(1_050_000)),
+                ("openai", id, Some(1_050_000)),
+                ("openrouter", "openai/gpt-6.3-astra", Some(1_050_000)),
+            ]
+        );
+        let previous = ModelStore::get(&pool, "gpt-6.2-astra")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(model.sort_order < previous.sort_order);
+        assert_eq!(
+            sqlx::raw_sql(seed)
+                .execute(&pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+            0
+        );
+        sqlx::query("UPDATE models SET source = 'user', label = 'Custom' WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(seed).execute(&pool).await.unwrap();
+        let custom = ModelStore::get(&pool, id).await.unwrap().unwrap();
         assert!(!custom.is_builtin());
         assert_eq!(custom.label, "Custom");
         pool.close().await;
@@ -1592,21 +1710,12 @@ mod tests {
 
     #[tokio::test]
     async fn every_active_builtin_model_declares_a_context_window_on_every_route() {
-        // Legacy Codex rows whose windows are intentionally undeclared
-        // (see migration 20260725211150 and the assertion above).
-        const UNVERIFIED_LEGACY_CODEX: &[&str] =
-            &["gpt-5.3-codex", "gpt-5.3-codex-spark", "gpt-5.2-codex"];
-
         let (pool, db_name) = setup_test_db().await;
         let models: Vec<Model> = ModelStore::list(&pool)
             .await
             .unwrap()
             .into_iter()
-            .filter(|m| {
-                m.is_builtin()
-                    && m.successor.is_none()
-                    && !UNVERIFIED_LEGACY_CODEX.contains(&m.id.as_str())
-            })
+            .filter(|m| m.is_builtin() && m.successor.is_none())
             .collect();
         assert!(!models.is_empty(), "expected active builtin models");
         let missing: Vec<String> = models

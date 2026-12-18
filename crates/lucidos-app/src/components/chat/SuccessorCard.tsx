@@ -10,6 +10,7 @@ import {
   threadMap, type SuccessorOffer,
 } from '../../store/store';
 import { displayAgentEffort } from '../../store/copilotFusion';
+import { LADDER_PREFS } from '../../store/intelligenceLadderPrefs';
 import { getThreadEventsBump } from '../../store/threadActivity';
 import { draftPresentThreadIds } from '../../store/composeDrafts';
 import { continueInSuccessor } from '../../store/actions/successor';
@@ -21,6 +22,7 @@ import { errorDetail } from '../../utils/errorDetail';
 import { formatTokens } from '../../utils/formatTokens';
 import { Disclosure } from '../shared/Disclosure';
 import { OptionIndicator } from './QuestionCard';
+import { checkHeldRung } from './rungSwitch';
 
 type Choice = 'continue' | 'stay' | 'return';
 
@@ -147,12 +149,15 @@ export function SuccessorCard({ onSend }: { onSend: () => void }) {
   }
   const last = shown.current;
 
-  const pick = successorCardPick.value;
-  const model = pick && pick.threadId === threadId ? pick.model : null;
-  const effort = pick && pick.threadId === threadId ? pick.effort : null;
-  const aimed = aimedLabel(thread?.meta.codingAgent, model, effort);
+  const held = successorCardPick.value;
+  const pick = held?.threadId === threadId ? held : null;
+  const expired = pick !== null && pick.ladderVersion !== LADDER_PREFS[pick.agent].version.value;
+  const model = pick?.model ?? null;
+  const effort = pick?.effort ?? null;
+  const aimed = expired ? null : aimedLabel(thread?.meta.codingAgent, model, effort);
 
   async function choose(target: string, choice: Choice): Promise<void> {
+    if (choice === 'continue' && pick?.threadId === target && !checkHeldRung(pick)) return;
     setBusy(choice);
     try {
       if (choice === 'continue') await continueInSuccessor(target, aimedImplementer(model, effort));

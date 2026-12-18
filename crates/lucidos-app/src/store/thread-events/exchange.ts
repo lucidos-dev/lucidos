@@ -1,6 +1,7 @@
 import { COPILOT_FUSION_MODEL_ID } from '../copilotFusion';
 import { MODELS, REASONING_LEVELS } from '../models';
 import { chatModels } from '../store';
+import { CODING_AGENT_NAME } from '../../utils/formatChannel';
 import { ENGINE_LABEL, RESPONSE_CANCELED_SUMMARY, continuationStartedSummary, isChildNote, responseAbortedSummary } from './thread-event-types';
 import { CC_ACTIVITY_EVENTS } from './thread-meta';
 import type { ActorMode, SequencedEvent, StoredEvent, ThreadEvent, ThreadInitiator } from './thread-event-types';
@@ -18,8 +19,10 @@ export type Exchange = {
   cardWaiting?: boolean;
   continuationFragment?: true;
   continuationMoved?: boolean;
+  supersededByContinuation?: true;
   hookStart?: 'parked' | 'settled';
   tookTheTurn?: boolean;
+  turnWorking?: true;
   inputRead?: StoredEvent;
   awaitingRead?: true;
   typedAnswer?: TypedAnswer;
@@ -204,24 +207,42 @@ export function exchangeReasoningEffort(exchange: Exchange): string | undefined 
   });
 }
 
+function codingAgentFromProducer(producer: string): CodingAgent | undefined {
+  const candidate = producer.replace(/_/g, '-');
+  return Object.prototype.hasOwnProperty.call(CODING_AGENT_NAME, candidate)
+    ? candidate as CodingAgent
+    : undefined;
+}
+
 export function sessionCodingAgents(
   exchanges: Exchange[],
   threadBackend?: CodingAgent,
   firstBackend?: CodingAgent,
+  priorBackend?: CodingAgent,
 ): (CodingAgent | undefined)[] {
   const backends: (CodingAgent | undefined)[] = [];
-  let current: CodingAgent | undefined;
+  const turnProducers: (CodingAgent | undefined)[] = [];
+  let current: CodingAgent | undefined = priorBackend;
   for (const exchange of exchanges) {
+    let turnProducer: CodingAgent | undefined;
     for (const { event } of exchange.steps) {
+      if (event.type === 'ContextCaptured' && !parentToolUseIdOf(event)) {
+        turnProducer ??= codingAgentFromProducer(event.producer);
+        continue;
+      }
       if (event.type !== 'SessionStarted') continue;
       const backend = event.coding_agent ?? (current === undefined ? firstBackend : undefined);
       if (!backend) continue;
       if (current === undefined) {
-        backends.fill(event.continuity?.kind === 'handoff' ? firstBackend : backend);
+        const fill = event.continuity?.kind === 'handoff' ? firstBackend : backend;
+        for (let i = 0; i < backends.length; i++) {
+          if (!turnProducers[i]) backends[i] = fill;
+        }
       }
       current = backend;
     }
-    backends.push(current ?? threadBackend);
+    turnProducers.push(turnProducer);
+    backends.push(turnProducer ?? current ?? threadBackend);
   }
   return backends;
 }
@@ -257,6 +278,13 @@ const STATIC_MODEL_LABELS: Record<string, string> = Object.fromEntries([
   ['claude-sonnet-5-5[1m]', 'Sonnet 5.5 (1M)'],
   ['claude-haiku-4-5', 'Haiku 4.5'],
   ['gemini-3-flash-preview', 'Gemini 3 Flash'],
+  ['gemini-3.1-pro-preview', 'Gemini 3.1 Pro'],
+  ['gemini-3.1-flash-lite', 'Gemini 3.1 Flash-Lite'],
+  ['gemini-3.8-flash', 'Gemini 3.8 Flash'],
+  ['gemini-4-argon', 'Gemini 4 Argon'],
+  ['gpt-6-astra', 'GPT-6 Astra'],
+  ['gpt-6.1-sol', 'GPT-6.1 Sol'],
+  ['grok-4.20', 'Grok 4.20'],
   ['gpt-5.6-sol', 'GPT-5.6 Sol'],
   ['gpt-5.6-terra', 'GPT-5.6 Terra'],
   ['gpt-5.6-luna', 'GPT-5.6 Luna'],
@@ -282,9 +310,10 @@ export function displayModelName(modelId: string): string {
   return STATIC_MODEL_LABELS[modelId] ?? modelId;
 }
 
-const EFFORT_LABELS: Record<string, string> = Object.fromEntries(
-  REASONING_LEVELS.map(l => [l.value, l.label]),
-);
+const EFFORT_LABELS: Record<string, string> = Object.fromEntries([
+  ...REASONING_LEVELS.map(l => [l.value, l.label]),
+  ['persistent', 'Persistent'],
+]);
 
 export function displayReasoningEffort(effort: string): string {
   return EFFORT_LABELS[effort] ?? effort;
@@ -339,6 +368,7 @@ export function exchangeResponseText(exchange: Exchange): string {
 }
 
 const ENGINE_LIMIT_PREFIX = '[ENGINE-LIMIT]';
+
 export function exchangeEngineLimitDetail(exchange: Exchange): string {
   for (let i = exchange.steps.length - 1; i >= 0; i--) {
     const event = exchange.steps[i].event;

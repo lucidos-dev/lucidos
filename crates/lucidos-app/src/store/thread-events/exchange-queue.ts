@@ -98,15 +98,16 @@ export function queuedFollowupRun(
     queuedOrder: [],
     queuedIndices: new Set(),
   };
+  const isWaiting = (ex: Exchange) => isUningestedMessage(ex) && !ex.turnWorking;
   const held = (ex: Exchange) => ex.userEvent.queued_for_permission
-    && (threadIsCC ? ex.awaitingRead : isUningestedMessage(ex));
+    && (threadIsCC ? ex.awaitingRead : isWaiting(ex));
   if (!threadBusy && !exchanges.some(held)) return empty;
   if (threadIsCC) return codingAgentQueue(exchanges);
 
   const awaiting: number[] = [];
   const candidates: number[] = [];
   for (let i = 0; i < exchanges.length; i++) {
-    if (!isUningestedMessage(exchanges[i])) continue;
+    if (!isWaiting(exchanges[i])) continue;
     awaiting.push(i);
     if (isWaitingTypedMessage(exchanges[i])) candidates.push(i);
   }
@@ -114,7 +115,7 @@ export function queuedFollowupRun(
   let activeIndex = -1;
   let pendingWake = -1;
   for (let i = exchanges.length - 1; i >= 0; i--) {
-    if (isUningestedMessage(exchanges[i])) continue;
+    if (isWaiting(exchanges[i])) continue;
     if (exchangeHoldsNoTurn(exchanges[i]) || isUnsentExchange(exchanges[i]) || isTurnlessBoundary(exchanges[i].userEvent)) continue;
     if (isQueuedEventWaitWake(exchanges[i])) {
       pendingWake = i;

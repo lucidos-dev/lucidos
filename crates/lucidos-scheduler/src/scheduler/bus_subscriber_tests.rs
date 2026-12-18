@@ -518,6 +518,78 @@ async fn a_replay_never_wakes_a_trigger_with_its_own_fire() {
 }
 
 #[tokio::test]
+async fn factory_ignores_its_verdict_but_wakes_on_the_repair_landing() {
+    use crate::engine::thread_events::{EventMeta, MessageOrigin, ThreadEvent};
+    use crate::scheduler::user_tasks::{forget_chain_depth, register_chain_depth};
+
+    let (pool, db) = setup_test_db().await;
+    let trigger_id = "factory-main-check";
+    let mut trigger = event_trigger(trigger_id, "FactoryMainCheckFailed");
+    trigger
+        .on
+        .push(event_trigger(trigger_id, "ChangeApplied").on.remove(0));
+    let mut h = Harness::new(&pool, vec![trigger]).await;
+    let owner = Uuid::new_v4();
+    let check_id = Uuid::new_v4();
+    let verdict = EVENT_TRIGGER_DEPTH
+        .scope(
+            1,
+            h.bus.emit_factory_main_check_event(
+                "FactoryMainCheckFailed",
+                json!({"check_id": check_id, "fix_thread_id": owner, "summary": "red"}),
+                MessageOrigin::Api {
+                    user_agent: None,
+                    source_thread_id: None,
+                    mode: crate::engine::thread_events::ActorMode::Agent,
+                    emitting_trigger_id: Some(trigger_id.into()),
+                },
+                trigger_id.into(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .event_id;
+    h.step_through(verdict).await;
+    assert_eq!(h.recorder.offers_for(verdict)[0].dispatch.depth, 1);
+    assert!(h.recorder.woken_for(verdict).is_empty());
+
+    let queue_entry = Uuid::new_v4();
+    register_chain_depth(owner, queue_entry, 1);
+    let result = h
+        .bus
+        .emit(BusEvent::Thread {
+            thread_id: owner,
+            event: ThreadEvent::ChangeApplied {
+                content: Default::default(),
+                change_id: Uuid::new_v4().to_string(),
+                requires_restart: false,
+                client_update: false,
+                commits: vec!["c".into()],
+                thread_title: None,
+                actor: None,
+                pre_merge_sha: Some("b".into()),
+                post_merge_sha: Some("c".into()),
+                landing_merge_sha: Some("c".into()),
+                path: String::new(),
+            },
+            meta: EventMeta::NONE,
+        })
+        .await;
+    forget_chain_depth(owner, queue_entry);
+    let landing = result.unwrap().unwrap().event_id;
+    h.lag().await;
+    let offers = h.recorder.offers_for(landing);
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].dispatch.origin_thread_id, Some(owner));
+    assert_eq!(offers[0].dispatch.depth, 1);
+    assert_eq!(offers[0].dispatch.emitting_trigger_id, None);
+    assert_eq!(h.recorder.woken_for(landing), vec![trigger_id]);
+    drop(h);
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn a_replay_dispatches_at_the_live_depth() {
     let (pool, db) = setup_test_db().await;
     let mut h = Harness::new(&pool, vec![event_trigger("t-build", "BuildObserved")]).await;

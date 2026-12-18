@@ -9,13 +9,20 @@ use crate::engine::thread_lifecycle::{
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct FamilyRow {
     pub thread_id: Uuid,
-    pub(crate) is_coding_agent: bool,
-    pub(crate) status: String,
-    pub(crate) archive_state: String,
-    pub(crate) coding_agent_change_state: ChangeStateKind,
-    pub(crate) coding_agent_is_external_repo: bool,
-    pub(crate) holds_live_wait: bool,
-    pub(crate) is_saved: bool,
+    #[doc(hidden)]
+    pub is_coding_agent: bool,
+    #[doc(hidden)]
+    pub status: String,
+    #[doc(hidden)]
+    pub archive_state: String,
+    #[doc(hidden)]
+    pub coding_agent_change_state: ChangeStateKind,
+    #[doc(hidden)]
+    pub coding_agent_is_external_repo: bool,
+    #[doc(hidden)]
+    pub holds_live_wait: bool,
+    #[doc(hidden)]
+    pub is_saved: bool,
     pub is_home: bool,
 }
 
@@ -193,7 +200,8 @@ pub fn every_member(family: &[FamilyRow]) -> Vec<Uuid> {
     family.iter().map(|r| r.thread_id).collect()
 }
 
-pub(crate) fn not_yet_archived(family: &[FamilyRow]) -> Vec<Uuid> {
+#[doc(hidden)]
+pub fn not_yet_archived(family: &[FamilyRow]) -> Vec<Uuid> {
     family
         .iter()
         .filter(|r| r.archive_state_enum() != ArchiveState::Archived)
@@ -207,7 +215,8 @@ pub(crate) fn not_yet_archived(family: &[FamilyRow]) -> Vec<Uuid> {
 ///
 /// Delete has no use for this. It removes the `changes` rows outright, and
 /// emitting `ChangeApplied` would claim a merge that never happened.
-pub(crate) fn external_repo_pending(family: &[FamilyRow]) -> Vec<Uuid> {
+#[doc(hidden)]
+pub fn external_repo_pending(family: &[FamilyRow]) -> Vec<Uuid> {
     family
         .iter()
         .filter(|r| {
@@ -227,7 +236,3 @@ pub fn coding_agent_members(family: &[FamilyRow]) -> Vec<Uuid> {
         .map(|r| r.thread_id)
         .collect()
 }
-
-#[cfg(test)]
-#[path = "family_tests.rs"]
-mod tests;

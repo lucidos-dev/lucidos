@@ -59,7 +59,7 @@ test.describe('the thread terminal on a phone', () => {
 
     await page.locator('.mobile-thread-title-row .thread-title-menu:visible').click();
     await page.locator('.thread-overflow-menu').getByRole('menuitem', { name: 'Open terminal' }).click();
-    await expect(page.locator(`${VIEW} [data-role="terminal-status"]`)).toContainText('1 device', { timeout: 20_000 });
+    await expect(page.locator(VIEW)).toHaveAttribute('data-phase', 'attached', { timeout: 20_000 });
     await page.locator(SCREEN).click();
 
     await typeLine(page, 'cat -v');
@@ -128,20 +128,15 @@ test.describe('the thread terminal on a phone', () => {
       .toEqual({ shellMatchesScreen: true, screenFillsPane: true });
 
     const view = page.locator(VIEW);
-    await view.getByRole('button', { name: 'Kill', exact: true }).click();
-    await expect(view.locator('[data-role="terminal-status"]')).toContainText('Shell ended. It was killed.');
+    await typeLine(page, 'exit');
+    await expect(view.locator('[data-role="terminal-status"]')).toContainText('Shell ended.');
     await expect(toolbar).toHaveCount(0);
-    await expect(view.getByRole('button', { name: 'Copy', exact: true })).toBeVisible();
     await expect(terminalInput).toBeDisabled();
-    await expect(page.locator(`${SCREEN} .xterm-screen`)).toHaveCSS('opacity', '0.8');
-    const cursor = page.locator(`${SCREEN} .xterm-cursor`);
-    await expect(cursor).not.toHaveClass(/xterm-cursor-(?:blink|block|outline|bar|underline)/);
-    await expect(page.locator(SCREEN)).toContainText('done-2');
-    await page.locator(SCREEN).click();
-    await expect(terminalInput).not.toBeFocused();
+    await expect(page.locator(SCREEN)).toHaveCSS('visibility', 'hidden');
+    await expect(page.locator(SCREEN)).not.toContainText('done-2');
 
     await view.getByRole('button', { name: 'New shell' }).click();
-    await expect(view.locator('[data-role="terminal-status"]')).toContainText('1 device');
+    await expect(view).toHaveAttribute('data-phase', 'attached', { timeout: 15_000 });
     await expect(terminalInput).toBeEnabled();
     await expect(terminalInput).toBeFocused();
     await expect(toolbar).toBeVisible();

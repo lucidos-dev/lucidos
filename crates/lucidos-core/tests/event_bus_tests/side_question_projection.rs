@@ -104,7 +104,7 @@ async fn a_side_question_changes_no_column_of_an_archived_idle_thread() {
 }
 
 #[tokio::test]
-async fn a_side_question_does_not_hide_an_unprocessed_card_from_the_boot_sweep() {
+async fn a_transcript_only_event_does_not_hide_an_unprocessed_card_from_the_boot_sweep() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
@@ -117,6 +117,23 @@ async fn a_side_question_does_not_hide_an_unprocessed_card_from_the_boot_sweep()
         "baseline: one live wake"
     );
     record_every_side_question_event(&bus, parent_id).await;
+    record(
+        &bus,
+        parent_id,
+        ThreadEvent::ScriptTriggerRetryFinished {
+            trigger_id: "daily-report".into(),
+            queue_entry_id: Uuid::new_v4(),
+            outcome: lucidos_core::engine::thread_events::ScriptTriggerRetryOutcome::Success {
+                summary: "Done".into(),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        drain_callbacks(&mut callback_rx),
+        0,
+        "the report triggers no wake"
+    );
     drop(callback_rx);
     drop(bus);
 

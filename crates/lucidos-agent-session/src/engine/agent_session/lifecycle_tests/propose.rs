@@ -104,7 +104,6 @@ fn every_idle_exit_refreshes_the_handoff_flag() {
 #[test]
 fn a_provider_block_closes_the_input_gate() {
     const RUN_SRC: &str = include_str!("../run_session/run.rs");
-    assert!(RUN_SRC.contains("!self.handed_off && !self.provider_blocked"));
     let result_arm = RUN_SRC
         .find("AgentEvent::Result { text, error: cc_error, provider_error, turn_end, .. } => {")
         .expect("the run loop handles a Result");

@@ -10,6 +10,15 @@ mod engine_crate_paths;
 
 const FRONT_DOOR_CRATES: &[&str] = &["lucidos-gateway", "lucidos-cli"];
 
+/// The gateway builds in every `lucidos-gateway-*` crate, the same prefix its
+/// build ID and architecture scans read. A crate split off the gateway thus
+/// needs no new entry here.
+const GATEWAY_CRATE_PREFIX: &str = "lucidos-gateway-";
+
+fn is_front_door_crate(name: &str) -> bool {
+    FRONT_DOOR_CRATES.contains(&name) || name.starts_with(GATEWAY_CRATE_PREFIX)
+}
+
 /// INVARIANT: Files outside the binary crates that a binary `include_str!`s or
 /// `include_bytes!`s. A running process serves the copy it was BUILT with, so
 /// only a rebuild picks up an edit. Some read as docs or frontend files by
@@ -57,7 +66,7 @@ pub fn files_require_restart(files: &[String]) -> bool {
             .map(|(name, _)| name);
         let in_binary_crate = !is_test_or_doc
             && crate_name.is_some_and(|name| {
-                FRONT_DOOR_CRATES.contains(&name)
+                is_front_door_crate(name)
                     || engine_crate_paths::engine_crates().any(|engine_crate| engine_crate == name)
             });
         // INVARIANT: The host's @font-face resolves the vendored fonts through Vite, and

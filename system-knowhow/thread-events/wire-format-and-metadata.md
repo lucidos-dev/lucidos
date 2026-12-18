@@ -10,7 +10,7 @@ One part of `system-knowhow/thread-events`, which lists every part.
 Persisted events are stored with `event_type` set to the variant name and `payload` as the variant's JSON object. `EventMeta` merges cross-cutting fields into the payload at persist time (`EventMeta::apply` in `crates/lucidos-events/src/engine/thread_events/meta.rs`):
 
 - `request_event_id`: links response and terminal events back to the originating request.
-- `channel`: `"chat"` / `"claude_code"` / `"trigger"` (`EventChannel`). `"claude_code"` is the coding-agent channel for Claude Code, Codex and Pi, kept for compatibility with existing rows and clients.
+- `channel`: `"chat"` / `"claude_code"` / `"trigger"` (`EventChannel`). `"claude_code"` is the channel for all four coding agents. Its name stays for compatibility with existing rows and clients.
 - `actor`: the `MessageOrigin` of who initiated. Stamped by mutating HTTP handlers via `api/actor::user_actor`.
 - `initial_coding_agent`: the resolved backend when a `MessageReceived` launches a coding-agent session. The thread summary can name the backend before the session starts.
 
@@ -83,7 +83,7 @@ EngineReason wire values:
 `approved_plan_unstarted` identifies a prompt telling a coding agent to build the plan the user approved, after a turn that changed no source file.
 `model_substituted` marks the *model-swap re-entry*: Claude Code swapped the pinned model. The engine asks the agent to put two questions to the owner: which rung to use instead, and whether to take the model off the ladder (`system-knowhow/coding-agent-events/the-full-enumerated-list.md` § Model swaps).
 
-`missing_hardening` marks the boundary before an *Apply* hardens a change. It also marks the engine's message to a coding agent whose turn-end work it withheld because the work never ran `/harden`. `plugin_auto_update` is historical and no longer written.
+`missing_hardening` marks the boundary before an *Apply* hardens a change. It also marks the engine's message to a coding agent whose turn-end work it withheld because `/harden` had not certified the latest commit. `plugin_auto_update` is historical and no longer written.
 
 `cache_keep_alive` marks a *cache keep-alive*: the engine resumed an idle Claude Code session that waits, only to keep its prompt cache warm. The turn leaves no trace. The thread keeps its status, section, `last_activity`, `message_count` and read decision, and no parent, wait or trigger hears its idle. A real input waits the few seconds until the keep-alive ends, then opens its own turn. The keep-alive as a whole shows through `CacheKeepAliveStatusChanged` (§ The cache keep-alive status).
 
@@ -91,7 +91,9 @@ EngineReason wire values:
 
 `merge_conflict` marks the prompt of a merge-conflict resolution: an app change's Tier-2 or Tier-3 merge, or a turn the engine sends a *lane thread*.
 
-`main_check_red` marks the first prompt of a red main repair. `main_check_flaky` marks a repair of flaky findings without red. Both start at once under the `here` main-check setting, or from the owner's Fix now. `MainCheckRepairStarted` records the owner and who started it before the prompt.
+<!-- domain-event: FactoryMainCheckRepairStarted: Software Factory records repair admission before the first prompt. -->
+
+Historical `main_check_red` and `main_check_flaky` origins distinguish built-in repairs of red main and flaky findings. `MainCheckRepairStarted` recorded their owner and admission before the prompt. New Software Factory repairs have trigger provenance and a `FactoryMainCheckRepairStarted` fact.
 
 Every thread the engine spawns carries an origin or a parent link, so its first message says who started it. Older rows may show no origin.
 

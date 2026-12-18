@@ -25,7 +25,12 @@ One part of `system-knowhow/coding-agent-events`, which lists every part.
 - `{ "kind": "FreeText", "text": "...", "image_hashes": [...]? }`
 - `{ "kind": "MultiSelected", "option_ids": [...], "text": "..."?, "image_hashes": [...]? }`
 - `{ "kind": "Canceled" }`: the user dismissed the question or the engine retired it
-- `{ "kind": "Superseded" }`: a follow-up arrived that could not be the answer, so it replaced the question
+- `{ "kind": "Superseded" }`: the engine closed the card because a follow-up replaced it or because the card became obsolete
+
+**A device pick can record a domain event.** Each selected option with `emits` records its event in the same transaction as the answer.
+The engine uses the options in `UserQuestionAsked` and stamps the verified device actor.
+For a multi-select answer, it records each selected option's event once, in card order.
+Free text, cancellation, and supersession record no domain event.
 
 **A quiet pick ends the turn.** `quiet: true` on the event means the pick was only *quiet options*, with nothing typed. The engine derives it from the asked options, never from the client. A card whose every option is quiet is refused before it is written. So is a quiet option without a non-empty *quiet reply*.
 
@@ -35,16 +40,16 @@ The turn ends on the picked options' *quiet replies*, in option order, one per p
 
 **A typed answer can carry images.** `image_hashes` names the blobs the user attached, and `text` may then be empty. A coding agent reads one line per image in its answer, naming the blob's absolute path under `data/blobs/`, and opens it itself. The Lucidos Agent receives the images as image blocks after its question tool's result. An answer naming a blob the workspace never received is refused with a 409.
 
-**Why `Superseded` exists.** The coding agent is parked *inside* the call that asked, and only an answer makes that call return. So a follow-up that cannot be routed as the answer must resolve the question anyway. That releases the agent, which reaches a turn boundary and reads the follow-up. Left open, the thread deadlocked: the follow-up's own `CodingAgentPromptSent` killed the card's buttons and the typed-answer route.
+**When a follow-up supersedes a question.** The coding agent is parked *inside* the call that asked, and only an answer makes that call return. So a follow-up that cannot be routed as the answer must resolve the question anyway. That releases the agent, which reaches a turn boundary and reads the follow-up. Left open, the thread deadlocked: the follow-up's own `CodingAgentPromptSent` killed the card's buttons and the typed-answer route.
 
-Coding-agent lane only. Any message landing on a question the agent already overtook still supersedes it. So does an engine re-entry when no agent session is live.
+In the coding-agent lane, any message landing on a question the agent already overtook still supersedes it. So does an engine re-entry when no agent session is live.
 A follow-up also supersedes questions that land after routing but before `CodingAgentPromptSent`. The engine records those answers and the prompt in one transaction.
 
 Two agent-driven shapes no longer supersede a question the user can still answer. A child-completion wake or an event-wait delivery waits in the agent's input queue (ADR 0255). An agent-sent message, such as a parent's follow-up, becomes a *held message* (ADR 0256). The tool result tells the agent its question was replaced, and that the replacement arrives as its next input.
 
-The card reads "Replaced by your next message", never "Canceled". Like `Canceled`, a supersede emits no resume marker and no `ContinuationRequested`. The follow-up drives the next turn itself. Reasoning and rejected alternatives: ADR 0082.
+The card reads "No longer active". A superseded answer emits no resume marker or `ContinuationRequested`. If a follow-up superseded the card, it drives the next turn itself. The engine also uses `Superseded` to retire obsolete permission cards. See ADR 0082 and ADR 0803.
 
-**Only the engine writes it.** `POST /api/v1/threads/{thread_id}/answer-question` refuses a `Superseded` body with a 400 and leaves the question pending. Only the message router knows a follow-up replaced the question. Use `Canceled` to dismiss a card, or just send the follow-up.
+**Only the engine writes it.** `POST /api/v1/threads/{thread_id}/answer-question` refuses a `Superseded` body with a 400 and leaves the question pending. Use `Canceled` to dismiss a card, or just send the follow-up.
 
 **An engine restart alone does NOT orphan a pending question.** A thread whose newest event is an unanswered `UserQuestionAsked` is a *preserved checkpoint*. Every teardown and recovery path consults one shared predicate (`agent_recovery::thread_has_unanswered_question`) and leaves it alone. That means no boundary `ResponseAborted`, no synthetic `CodingAgentIdled`, no Continue button, and no graceful interrupt to the subprocess. Claude Code's Esc would cancel the pending `AskUserQuestion` and make the agent race past it.
 
@@ -64,7 +69,7 @@ That text lives in the CC binary and CC's private JSONL, outside the engine's re
 
 - The agent process dies before the user answers, the engine restarts, and the coding-agent side never revisits the question. The `Asked` row stays without a matching `Answered`. There is **no engine-side timeout that auto-emits `Answered`** for the AskUserQuestion path. The permission path has an orphan-recovery sweep, but it emits `CodingAgentPermissionResolved { allowed: false, reason: "Coding agent terminated before answering: request expired" }`, a different event family.
 - The user closes the card with the cancel control. That fires `UserQuestionAnswered { answer: { kind: "Canceled" } }`, which still counts as a pair.
-- A follow-up lands that cannot be the answer. That fires `UserQuestionAnswered { answer: { kind: "Superseded" } }`, also a pair, so watch for both kinds before concluding a question went unanswered.
+- A follow-up replaces the question, or the engine retires the card. The resulting `UserQuestionAnswered { answer: { kind: "Superseded" } }` also completes the pair.
 
 So treat a long-pending `Asked` with no matching `Answered` as "the user is still being prompted", not as a guaranteed future event.
 

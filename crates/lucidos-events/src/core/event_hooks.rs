@@ -8,6 +8,20 @@ pub const REFUSAL_AGGREGATE: &str = "event_hook_refusal";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct HookAction {
+    pub label: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalHookRefusal {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<HookAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookChoice {
     pub value: String,
     pub label: String,
@@ -77,6 +91,7 @@ impl HookInputCard {
                 widget: None,
                 quiet: false,
                 quiet_reply: None,
+                emits: None,
             })
             .collect()
     }
@@ -96,6 +111,36 @@ pub fn hook_reply_key(slug: &str, argument: &str) -> String {
     format!("reply:{slug}:{argument}")
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookArmMode {
+    #[default]
+    Enforcing,
+    Observing,
+}
+
+impl HookArmMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enforcing => "enforcing",
+            Self::Observing => "observing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ObservationOutcome {
+    Allowed,
+    Refused,
+    NeedsInput,
+    TimedOut,
+    Crashed,
+    InvalidAnswer,
+    Changed,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RefusalCause {
@@ -110,7 +155,7 @@ pub enum RefusalCause {
 
 #[cfg(test)]
 mod tests {
-    use super::RefusalCause;
+    use super::{HookArmMode, ObservationOutcome, RefusalCause};
 
     #[test]
     fn refusal_cause_serializes_in_kebab_case() {
@@ -126,5 +171,37 @@ mod tests {
             serde_json::to_string(&RefusalCause::MissingInput).unwrap(),
             "\"missing-input\""
         );
+    }
+
+    #[test]
+    fn hook_arm_mode_defaults_to_enforcing_and_serializes_in_kebab_case() {
+        assert_eq!(HookArmMode::default(), HookArmMode::Enforcing);
+        assert_eq!(
+            serde_json::to_string(&HookArmMode::Enforcing).unwrap(),
+            "\"enforcing\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HookArmMode::Observing).unwrap(),
+            "\"observing\""
+        );
+        assert_eq!(HookArmMode::Enforcing.as_str(), "enforcing");
+        assert_eq!(HookArmMode::Observing.as_str(), "observing");
+    }
+
+    #[test]
+    fn observation_outcome_serializes_in_kebab_case() {
+        let cases = [
+            (ObservationOutcome::Allowed, "\"allowed\""),
+            (ObservationOutcome::Refused, "\"refused\""),
+            (ObservationOutcome::NeedsInput, "\"needs-input\""),
+            (ObservationOutcome::TimedOut, "\"timed-out\""),
+            (ObservationOutcome::Crashed, "\"crashed\""),
+            (ObservationOutcome::InvalidAnswer, "\"invalid-answer\""),
+            (ObservationOutcome::Changed, "\"changed\""),
+            (ObservationOutcome::Unavailable, "\"unavailable\""),
+        ];
+        for (outcome, expected) in cases {
+            assert_eq!(serde_json::to_string(&outcome).unwrap(), expected);
+        }
     }
 }

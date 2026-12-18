@@ -87,19 +87,38 @@ impl NotesReminderDue {
     }
 
     /// `input` behind the reminder when one is owed and `input` takes a
-    /// prefix. A verbatim input, such as a slash command, passes it on.
-    pub fn lead(&mut self, mut input: AgentInput) -> AgentInput {
-        if std::mem::take(&mut self.skip_first_input) || forwards_verbatim(&input.text) {
+    /// prefix. The reminder and `skip_first_input` stay unchanged until
+    /// [`Self::delivered`].
+    pub fn led(&self, mut input: AgentInput) -> AgentInput {
+        if self.skip_first_input || forwards_verbatim(&input.text) {
             return input;
         }
-        if let Some(reminder) = self.owed.take() {
+        if let Some(reminder) = self.owed {
             input.text = if input.text.is_empty() {
                 reminder.to_string()
             } else {
                 format!("{reminder}\n\n{}", input.text)
             };
+        }
+        input
+    }
+
+    /// The agent took `input`, as [`Self::led`] shaped it.
+    pub fn delivered(&mut self, input: &AgentInput) {
+        if std::mem::take(&mut self.skip_first_input) || forwards_verbatim(&input.text) {
+            return;
+        }
+        if let Some(reminder) = self.owed.take() {
             self.carried = Some((input.uuid, reminder));
         }
+    }
+
+    /// [`Self::led`], then [`Self::delivered`]: test shorthand for a driver
+    /// that hands the input over immediately.
+    #[cfg(test)]
+    pub fn lead(&mut self, input: AgentInput) -> AgentInput {
+        let input = self.led(input);
+        self.delivered(&input);
         input
     }
 }

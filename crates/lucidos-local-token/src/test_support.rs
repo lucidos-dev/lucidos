@@ -102,6 +102,24 @@ pub fn serve_https(router: axum::Router) -> StandIn {
     serve_https_on(listener, router)
 }
 
+pub async fn serve_https_with_pem(cert: Vec<u8>, key: Vec<u8>, router: axum::Router) -> StandIn {
+    let listener =
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a loopback port");
+    listener
+        .set_nonblocking(true)
+        .expect("a non-blocking listener");
+    let addr = listener.local_addr().expect("a bound listener");
+    let config = axum_server::tls_rustls::RustlsConfig::from_pem(cert, key)
+        .await
+        .expect("a valid PEM certificate and key");
+    let handle = axum_server::Handle::new();
+    let serving = axum_server::from_tcp_rustls(listener, config).handle(handle.clone());
+    tokio::spawn(async move {
+        let _ = serving.serve(router.into_make_service()).await;
+    });
+    StandIn { addr, handle }
+}
+
 pub fn serve_http(router: axum::Router) -> StandIn {
     let listener =
         std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a loopback port");

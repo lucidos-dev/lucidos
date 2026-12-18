@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import { navigateToApp, assertHealthy, openThreadDrawer, ensureOnThreadPane } from './helpers';
-import { psql } from './db-helpers';
+import { projectOpenCard, psql } from './db-helpers';
 import { randomUUID } from 'crypto';
 
 
@@ -26,7 +26,7 @@ function seedQuestion(opts: { title: string; question: string; multiSelect: bool
     `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, is_coding_agent, active_children_count) VALUES ('${threadId}', '${opts.title} ${suffix}', 'claude_code', '${now}', 1, false, false, 'waiting_for_user_answer', 'inbox', true, 0)`,
     `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'MessageReceived', '{"text":"start","channel":"claude_code"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
     `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'SessionStarted', '{"session_id":"sess-stale-e2e"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
-    `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'UserQuestionAsked', '${payload}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
+    projectOpenCard(`INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'UserQuestionAsked', '${payload}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`),
   ].join(';\n'));
 
   return { suffix, threadId, toolUseId, rowTitle: `${opts.title} ${suffix}` };

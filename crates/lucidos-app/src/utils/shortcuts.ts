@@ -23,6 +23,9 @@ export type ShortcutId =
   | 'openThreadActions'
   | 'toggleSubthreads'
   | 'toggleThreadFilter'
+  | 'toggleDrawerGrouping'
+  | 'openHomeThread'
+  | 'openBrandMenu'
   | 'searchThreads'
   | 'toggleMenuDrawer'
   | 'historyBack'
@@ -34,6 +37,7 @@ export type ShortcutId =
   | 'toggleThreadDrawer'
   | 'toggleThreadPane'
   | 'toggleContentPane'
+  | 'toggleDashboardRail'
   | 'maximizePaneGroup'
   | 'narrowThreadPane'
   | 'widenThreadPane'
@@ -45,6 +49,11 @@ export type ShortcutId =
   | 'findInView'
   | 'toggleSourceView'
   | 'toggleLineWrap'
+  | 'popOutContent'
+  | 'copyFilePath'
+  | 'toggleDiffSideBySide'
+  | 'toggleDiffWholeFile'
+  | 'editFilePreview'
   | 'zoomIn'
   | 'zoomOut'
   | 'zoomReset';
@@ -77,11 +86,14 @@ export const SHORTCUT_DEFS: readonly ShortcutDef[] = [
   { id: 'searchFiles', label: 'Search files', category: 'Navigation', defaultBinding: B(true, false, false, 'p'), mnemonic: 'Quick open in VS Code and Zed' },
   { id: 'openSettings', label: 'Open settings', category: 'Navigation', defaultBinding: B(true, false, false, ','), mnemonic: 'Settings in every Mac app' },
   { id: 'showShortcuts', label: 'Show keyboard shortcuts', category: 'Navigation', defaultBinding: B(true, false, false, '/'), mnemonic: 'The shortcut list in ChatGPT and Slack' },
-  { id: 'openNotifications', label: 'Open notifications', category: 'Navigation', defaultBinding: B(true, true, false, 'i'), mnemonic: 'I for Inbox' },
+  { id: 'openNotifications', label: 'Open notifications', category: 'Navigation', defaultBinding: B(true, true, false, 'i'), mnemonic: 'I for Incoming notifications' },
   { id: 'focusNewestToast', label: 'Focus newest toast', category: 'Navigation', defaultBinding: B(true, true, false, 'n'), mnemonic: 'N for Notice' },
   { id: 'openThreadActions', label: 'Open thread actions (highlighted drawer row, else open thread)', category: 'Navigation', defaultBinding: B(true, true, false, 'm'), mnemonic: 'M for Menu' },
   { id: 'toggleSubthreads', label: 'Expand or collapse sub-threads (focused thread)', category: 'Navigation', defaultBinding: B(true, true, false, 'e'), mnemonic: 'E for Expand' },
   { id: 'toggleThreadFilter', label: 'Show the thread filter or the thread list', category: 'Navigation', defaultBinding: B(true, true, false, 'u') },
+  { id: 'toggleDrawerGrouping', label: 'Switch the thread list between Folders and Ongoing', category: 'Navigation', defaultBinding: B(true, true, false, 'y') },
+  { id: 'openHomeThread', label: 'Open Home thread', category: 'Navigation', defaultBinding: B(true, true, false, '5') },
+  { id: 'openBrandMenu', label: 'Open Lucidos menu', category: 'Navigation', defaultBinding: B(true, true, false, ' ') },
   { id: 'searchThreads', label: 'Search threads (thread drawer)', category: 'Navigation', defaultBinding: B(true, true, false, 'k'), mnemonic: 'Search everywhere\'s K, for threads only' },
   { id: 'toggleMenuDrawer', label: 'Open or close the menu drawer', category: 'Navigation', defaultBinding: B(true, true, false, 'x') },
   { id: 'historyBack', label: 'Back (focused pane)', category: 'Navigation', defaultBinding: B(true, false, true, 'ArrowDown') },
@@ -104,6 +116,7 @@ export const SHORTCUT_DEFS: readonly ShortcutDef[] = [
   { id: 'toggleThreadDrawer', label: 'Focus or hide thread drawer', category: 'Panes', defaultBinding: B(true, true, false, '1'), mnemonic: 'Panes count 1, 2, 3 from the left' },
   { id: 'toggleThreadPane', label: 'Focus or hide thread pane', category: 'Panes', defaultBinding: B(true, true, false, '2'), mnemonic: 'Panes count 1, 2, 3 from the left' },
   { id: 'toggleContentPane', label: 'Focus or hide content pane', category: 'Panes', defaultBinding: B(true, true, false, '3'), mnemonic: 'Panes count 1, 2, 3 from the left' },
+  { id: 'toggleDashboardRail', label: 'Show or hide the dashboard', category: 'Panes', defaultBinding: B(true, true, false, '4'), mnemonic: '4, the rightmost pane' },
   { id: 'maximizePaneGroup', label: 'Maximize focused side (Conversation or Canvas)', category: 'Panes', defaultBinding: B(true, true, false, 'Enter') },
   { id: 'narrowThreadPane', label: 'Narrow thread pane', category: 'Panes', defaultBinding: B(true, false, true, 'ArrowLeft') },
   { id: 'widenThreadPane', label: 'Widen thread pane', category: 'Panes', defaultBinding: B(true, false, true, 'ArrowRight') },
@@ -115,6 +128,11 @@ export const SHORTCUT_DEFS: readonly ShortcutDef[] = [
   { id: 'findInView', label: 'Find in the focused pane (app, file or thread)', category: 'View', defaultBinding: B(true, false, false, 'f'), mnemonic: 'Find in every browser' },
   { id: 'toggleSourceView', label: 'Show source or rendered (file preview)', category: 'View', defaultBinding: B(true, true, false, 's'), mnemonic: 'S for Source' },
   { id: 'toggleLineWrap', label: 'Wrap long lines (source view)', category: 'View', defaultBinding: B(true, true, false, 'b'), mnemonic: 'B for line Break' },
+  { id: 'popOutContent', label: 'Open the preview outside Lucidos', category: 'View', defaultBinding: B(true, true, false, 't'), mnemonic: 'T for Tab' },
+  { id: 'copyFilePath', label: 'Copy the previewed file path', category: 'View', defaultBinding: B(true, true, false, 'p'), mnemonic: 'P for Path' },
+  { id: 'toggleDiffSideBySide', label: 'Show side-by-side or unified diff', category: 'View', defaultBinding: B(true, true, false, '8') },
+  { id: 'toggleDiffWholeFile', label: 'Show full file or diff only', category: 'View', defaultBinding: B(true, true, false, 'r') },
+  { id: 'editFilePreview', label: 'Edit the previewed file', category: 'View', defaultBinding: B(true, true, false, 'j') },
   { id: 'zoomIn', label: 'Zoom in', category: 'View', defaultBinding: B(true, false, false, '='), mnemonic: 'Browser zoom' },
   { id: 'zoomOut', label: 'Zoom out', category: 'View', defaultBinding: B(true, false, false, '-'), mnemonic: 'Browser zoom' },
   { id: 'zoomReset', label: 'Reset zoom', category: 'View', defaultBinding: B(true, false, false, '0'), mnemonic: 'Browser zoom' },
@@ -220,6 +238,7 @@ const KEY_GLYPHS: Record<string, string> = {
   ArrowDown: '↓',
   Enter: '↵',
   Escape: 'Esc',
+  ' ': 'Space',
 };
 
 function macModIsCtrl(b: Binding): boolean {

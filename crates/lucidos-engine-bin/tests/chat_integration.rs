@@ -73,6 +73,7 @@ async fn setup_test_db() -> (sqlx::PgPool, String) {
 
 fn register_chat_ports(engine: &Arc<LucidosEngine>) {
     api_threads_wiring::install_test_support();
+    lucidos_engine_boot::register(engine);
     guard_wiring::register(engine);
     tools_wiring::register(engine);
     chat_wiring::register(engine);
@@ -119,10 +120,11 @@ fn a_results_message_built_by_the_real_builder_leaves_nothing_behind() {
         outcome: ToolResultOutcome::Success,
         summary: None,
         event_id: Some(handle),
-        images: vec![ChatImage {
+        answer_images: vec![ChatImage {
             base64: "AAAA".to_string(),
             mime_type: "image/png".to_string(),
         }],
+        source: Default::default(),
     }];
     let request = Message {
         role: "user".to_string(),

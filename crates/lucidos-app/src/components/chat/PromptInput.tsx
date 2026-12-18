@@ -42,7 +42,7 @@ import { TodoPanelSlot, closeTodoPanel, todoIndicatorAction } from './todoIndica
 import { WaitingPanelHost, closeWaitingPanel, waitingIndicatorAction } from './WaitingPanel';
 import { composerBannerState, getBannerActions, getWaitingState, getStandaloneActions } from './WaitingBanner';
 import { ActionSlot, SlotFace } from './ActionSlot';
-import { composeHasContent, sideQuestionModeActive, computeMorphMode, computeAnswerActionMode, computePromptEscapeAction, dispatchSend, computeSubmitMultiCount, recoverableAnswerDraft, findLatestPendingQuestion, promptPlaceholder, threadHasConversation, shouldClearCanceling, shouldClearSubmitting, submittingThreadIds, queuedUploadSends, queueUploadSend, clearQueuedUploadSend, uploadBlockedSends, markUploadBlockedSend, settleQueuedUploadSends, uploadSendNotice, uploadSendNoticeText, clearSubmittingThread, armCancelSettle, isCancelSettling, promptStopRequested, promptSideQuestionRequested, sideQuestionBlocker, composerEnterSends, type UploadSendIntent } from './prompt-input-helpers';
+import { composeHasContent, sideQuestionModeActive, computeMorphMode, computeAnswerActionMode, computePromptEscapeAction, dispatchSend, computeSubmitMultiCount, recoverableAnswerDraft, findLatestPendingQuestion, promptPlaceholder, threadHasConversation, shouldClearCanceling, shouldClearSubmitting, submittingThreadIds, queuedUploadSends, queueUploadSend, clearQueuedUploadSend, uploadBlockedSends, markUploadBlockedSend, settleQueuedUploadSends, uploadSendNotice, uploadSendNoticeText, clearSubmittingThread, armCancelSettle, isCancelSettling, promptStopRequested, promptSideQuestionRequested, sideQuestionBlocker, composerEnterSends, rungPickerDisabledReason, type UploadSendIntent } from './prompt-input-helpers';
 import { currentComposerEnterKey } from '../../store/actions/preferences';
 import { canceledQuestionByThread, setCanceledQuestion, canceledWhileAwaitingByThread, setCanceledWhileAwaiting } from '../../store/canceledQuestions';
 import { NotReadyStrip } from './NotReadyStrip';
@@ -74,7 +74,7 @@ import { attachDrawnCaret } from '../../utils/drawnCaret';
 import { attachedImagesForCurrentThread, getAttachedImages, markHashesAsSent, removeAttachedImage, type AttachedImage } from './pastedImages';
 import { getPendingUploads, hasInFlightUploads, uploadsGate, pendingUploads } from '../../store/pendingUploads';
 import { cancelPendingUpload, retryPendingUpload } from '../../store/actions/imageUploads';
-import { attachImageToActiveDraft } from './attachToDraft';
+import { attachImageToActiveDraft, hasImageExtension, IMAGE_PICKER_ACCEPT } from './attachToDraft';
 import { PendingUploadChip } from './PendingUploadChip';
 import { computeCaptureGeometry, readDeviceAngle } from './cameraGeometry';
 import { isImeComposingKey } from '../../utils/ime';
@@ -106,6 +106,33 @@ export const ANSWER_CANCEL_TOOLTIP = 'Cancel this question and ask something els
 
 export function opensSlashMenu(value: string, claudeCodeMode: boolean): boolean {
   return claudeCodeMode && value === '/';
+}
+
+function isPastedAttachmentMime(type: string): boolean {
+  return !type || type.startsWith('image/') || type === 'application/pdf';
+}
+
+function isPastedAttachmentFile(file: File): boolean {
+  if (file.type.startsWith('image/') || file.type === 'application/pdf') return true;
+  return !file.type && hasImageExtension(file.name);
+}
+
+function firstPastedAttachment(data: DataTransfer | null): File | undefined {
+  if (!data) return undefined;
+  const files: File[] = [];
+  for (const item of Array.from(data.items ?? [])) {
+    if (!isPastedAttachmentMime(item.type)) continue;
+    const file = item.getAsFile();
+    if (file && isPastedAttachmentFile(file)) files.push(file);
+  }
+  if (files.length === 0) {
+    for (const file of Array.from(data.files ?? [])) {
+      if (isPastedAttachmentFile(file)) files.push(file);
+    }
+  }
+  return files.find((file) => file.type.startsWith('image/'))
+    ?? files.find((file) => !file.type)
+    ?? files.find((file) => file.type === 'application/pdf');
 }
 
 function addImageFile(file: File) {
@@ -585,18 +612,11 @@ export function PromptInput() {
   }
 
   function handlePaste(e: ClipboardEvent) {
-    const items = e.clipboardData?.items;
-    if (items) {
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (item.type.startsWith('image/')) {
-          e.preventDefault();
-          const file = item.getAsFile();
-          if (!file) continue;
-          addImageFile(file);
-          return;
-        }
-      }
+    const file = firstPastedAttachment(e.clipboardData);
+    if (file) {
+      e.preventDefault();
+      addImageFile(file);
+      return;
     }
 
     const el = inputRef.current;
@@ -935,9 +955,11 @@ export function PromptInput() {
 
   const pendingRung = !inComposeContext && promptCodingAgent === null && isActiveTurnStatus(focusedStatus)
     && chatTurnSelection(focusedThreadId.value ?? undefined).pending;
-  const rungDisabledReason = answersCard && promptCodingAgent
-    ? 'Answer or cancel the pending question or permission request before changing the model and effort'
-    : null;
+  const rungDisabledReason = rungPickerDisabledReason(
+    answersCard,
+    promptCodingAgent,
+    rawPendingQ?.permissionAction,
+  );
   const bannerActions = bannerState ? getBannerActions(bannerState) : null;
   const situationalActions = bannerActions ? bannerActions.situational : getStandaloneActions();
   const sendButton = morphMode !== 'hidden' ? (
@@ -1186,7 +1208,7 @@ export function PromptInput() {
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept={IMAGE_PICKER_ACCEPT}
           multiple
           class="visually-hidden"
           tabIndex={-1}

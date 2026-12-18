@@ -1,5 +1,5 @@
 
-import type { ApplyEstimates, Change, LandingLane, MainCheck } from '../../api/client';
+import type { ApplyEstimates, Change, LandingLane } from '../../api/client';
 import {
   applyAllBatch,
   applyAllCanceling,
@@ -14,7 +14,6 @@ import {
   frontendRefreshDetail,
   landingLane,
   lanePlace,
-  mainCheck,
   tailscaleServeRun,
   type ApplyAllBatch,
   type ApplyPhaseReading,
@@ -71,7 +70,6 @@ export interface ActivityRowsInput {
   batch: ApplyAllBatch | null;
   pending: readonly Change[] | null;
   lane: LandingLane;
-  mainCheck: MainCheck;
   phases: ReadonlyMap<string, ApplyPhaseReading>;
   applyingNow: ReadonlySet<string>;
   estimates: ApplyEstimates;
@@ -94,7 +92,6 @@ export function liveActivityRows(nowMs: number = Date.now()): ActivityRow[] {
     batch: applyAllBatch.value,
     pending: loaded.status === 'loaded' ? loaded.data : null,
     lane: landingLane.value,
-    mainCheck: mainCheck.value,
     phases: applyPhases.value,
     applyingNow: applyingNowThreadIds.value,
     estimates: applyEstimates.value,
@@ -118,7 +115,7 @@ export function activityRows(input: ActivityRowsInput): ActivityRow[] {
   return rows;
 }
 
-function landingLaneRow({ lane, mainCheck }: ActivityRowsInput): ActivityRow | null {
+function landingLaneRow({ lane }: ActivityRowsInput): ActivityRow | null {
   const row = { key: 'landing-lane', body: { kind: 'landing-lane' } } as const;
   const waiting = lane.waiting.length;
   if (lane.open_batch) {
@@ -130,8 +127,6 @@ function landingLaneRow({ lane, mainCheck }: ActivityRowsInput): ActivityRow | n
     };
   }
   if (waiting > 0) return { ...row, label: `${countOf(waiting)} waiting to land`, queued: true };
-  if (mainCheck.state === 'running') return { ...row, label: 'Checking main', queued: false };
-  if (mainCheck.state === 'red') return { ...row, label: 'Main is red', queued: true };
   if (lane.multiple_landers) return { ...row, label: 'Multiple landers detected', queued: true };
   return null;
 }

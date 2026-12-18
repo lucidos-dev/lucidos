@@ -180,6 +180,11 @@ pub(crate) impl LucidosEngine {
                     if run_awaits_owner(e.as_ref()) {
                         return;
                     }
+                    if let Some(scheduler) = engine.scheduler_service() {
+                        scheduler
+                            .notify_resumed_trigger_failure(&config, e.as_ref())
+                            .await;
+                    }
                     log_legacy!("[Continue] Allowed run on thread {thread_id} failed: {e}");
                 }
                 let status = crate::triggers::TriggerRunStatus::from_success(resumed.is_ok());

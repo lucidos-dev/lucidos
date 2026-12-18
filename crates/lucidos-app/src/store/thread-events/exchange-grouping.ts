@@ -491,9 +491,10 @@ const NON_EXCHANGE_METADATA_EVENTS: ReadonlySet<string> = new Set([
   'HomeBoardArranged',
   'ApplyNowStarted',
   'ApplyNowEnded',
+  'ChangeApplyRequested',
+  'ChangeApplyAnswered',
   'ModelCallFailed',
   'ChatSettingsChanged',
-  'ChatTurnSettingsResolved',
   'CacheKeepAliveTurnedOff',
   'CacheKeepAliveTurnedOn',
   'WakeExpected',
@@ -590,7 +591,8 @@ function isKeepAliveTurnEvent(thread: ThreadState, event: StoredEvent): boolean 
 
 export function hasContentEvents(events: Map<number, StoredEvent>): boolean {
   for (const event of events.values()) {
-    if (event.type === 'CodingAgentCommandReceived' || event.type === 'HookStartParked' || EVENT_CLASSIFICATION[event.type] !== 'metadata') return true;
+    if (event.type === 'CodingAgentCommandReceived' || event.type === 'HookStartParked'
+      || event.type === 'ScriptTriggerRetryFinished' || EVENT_CLASSIFICATION[event.type] !== 'metadata') return true;
   }
   return false;
 }
@@ -858,6 +860,12 @@ function takeTurnFromQueue(state: GroupFoldState, message: Exchange): Exchange {
   return message;
 }
 
+function markTurnWorking(exchange: Exchange, touched: Set<Exchange> | null): void {
+  if (exchange.turnWorking) return;
+  exchange.turnWorking = true;
+  touched?.add(exchange);
+}
+
 function handOverTheTurn(
   state: GroupFoldState,
   previous: Exchange,
@@ -866,6 +874,9 @@ function handOverTheTurn(
 ): void {
   previous.continuationMoved = true;
   touched?.add(previous);
+  if (next.userEvent.type === 'SpokenMessageReceived' && (previous.turnWorking || previous.steps.some(isLoopStep))) {
+    markTurnWorking(next, touched);
+  }
   for (const [reqId, exchange] of state.reqIdRedirect.entries()) {
     if (exchange === previous) state.reqIdRedirect.set(reqId, next);
   }
@@ -1264,12 +1275,13 @@ export function agentWorkedSince(exchanges: Exchange[], from: number): boolean {
   return false;
 }
 
+function requestOwner(state: GroupFoldState, reqId: string): Exchange | null {
+  return state.reqIdRedirect.get(reqId) ?? findExchangeByAnchorId(state.exchanges, reqId);
+}
+
 function chatTurnOwner(state: GroupFoldState, previousCurrent: Exchange | null): Exchange | null {
   const reqId = state.lastChatTurnReqId;
-  if (!reqId) return previousCurrent;
-  return state.reqIdRedirect.get(reqId)
-    ?? findExchangeByAnchorId(state.exchanges, reqId)
-    ?? previousCurrent;
+  return (reqId ? requestOwner(state, reqId) : null) ?? previousCurrent;
 }
 
 function gatedCallOf(
@@ -1321,6 +1333,7 @@ function settleGatedCall(
   }
   const [moved] = gated.exchange.steps.splice(idx, 1);
   if (moved.event.type === 'CodingAgentToolCalled') {
+    gated.exchange.continuationMoved = true;
     const id = toolUseIdOf(moved.event);
     if (id) state.toolCallOwners.set(id, dividerOwner);
   } else if (moved.event.type === 'ToolCalled' && moved.event._eventId) {
@@ -1338,6 +1351,12 @@ function foldEvent(
 ): void {
   const { exchanges, toolCallOwners, chatToolCallOwners, questionDividerOwners, permissionDividerOwners, reqIdRedirect } = state;
   let current = state.current;
+  if (event.type === 'ScriptTriggerRetryFinished') {
+    const report = { userEvent: event, userSeq: seq, steps: [] };
+    exchanges.push(report);
+    touched?.add(report);
+    return;
+  }
   if (event.type === 'HookStartParked') {
     const starter = event.starter as Extract<ThreadEvent, { type: 'MessageReceived' | 'TriggerStarted' }>;
     if (starter?.type !== 'MessageReceived' && starter?.type !== 'TriggerStarted') return;
@@ -1447,6 +1466,11 @@ function foldEvent(
       foldKeepAliveStatus(state, seq, event, touched);
       return;
     }
+    if (event.type === 'ChatTurnSettingsResolved') {
+      const owner = event.request_event_id ? requestOwner(state, event.request_event_id) : null;
+      if (owner) markTurnWorking(owner, touched);
+      return;
+    }
     if (NON_EXCHANGE_METADATA_EVENTS.has(event.type)) return;
     if (isAuxiliaryCapture(event)) return;
     if (isCacheKeepAliveAnchor(event)) {
@@ -1493,9 +1517,7 @@ function foldEvent(
     const callTarget = CALL_ROW_TYPES.has(event.type) ? callRowTarget(exchanges) : null;
     const reqId = shouldRouteByRequestId(event) ? requestEventIdOf(event) : undefined;
     if (reqId) state.lastChatTurnReqId = reqId;
-    const owner = reqId
-      ? (reqIdRedirect.get(reqId) ?? findExchangeByAnchorId(exchanges, reqId))
-      : null;
+    const owner = reqId ? requestOwner(state, reqId) : null;
     const terminalTarget = event.type === 'ResponseAborted' || event.type === 'ResponseCanceled'
       ? owner ?? turnEndedBy(state, current, event)
       : null;
@@ -1726,14 +1748,17 @@ function foldEvent(
       if (previousCurrent && boundaryTakesTheTurn(event.type, previousCurrent)) {
         handOverTheTurn(state, previousCurrent, current, touched);
       }
+      if (previousCurrent && event.type === 'ContinuationStarted') {
+        previousCurrent.supersededByContinuation = true;
+        touched?.add(previousCurrent);
+      }
       if (
         (event.type === 'UserQuestionAsked'
           || event.type === 'CommandPermissionRequested'
           || event.type === 'McpPermissionRequested')
         && state.lastChatTurnReqId
       ) {
-        const priorOwner = reqIdRedirect.get(state.lastChatTurnReqId)
-          ?? findExchangeByAnchorId(exchanges, state.lastChatTurnReqId);
+        const priorOwner = requestOwner(state, state.lastChatTurnReqId);
         if (priorOwner && priorOwner !== current) {
           priorOwner.continuationMoved = true;
           touched?.add(priorOwner);
@@ -1887,6 +1912,17 @@ export function handleEvent(
   let clearedPendingUserMessage = false;
   let retiredUnsentEventId: string | undefined;
 
+  if (seq !== null && !thread.events.has(seq)
+    && event.type === 'QueuedMessageRemoved' && thread.pendingUserMessages.length > 0) {
+    const before = thread.pendingUserMessages.length;
+    thread.pendingUserMessages = thread.pendingUserMessages.filter(
+      p => p.eventId !== event.removed_message_id,
+    );
+    if (thread.pendingUserMessages.length < before) {
+      clearedPendingUserMessage = true;
+    }
+  }
+
   if (aggregate) {
     const prevStatus = thread.meta.status;
     if (applyAggregateToThread(thread, aggregate)) metaChanged = true;
@@ -1906,7 +1942,7 @@ export function handleEvent(
     }
     const stored: StoredEvent = { ...(event as ThreadEvent), created, ...(eventId ? { _eventId: eventId } : {}) };
     thread.events.set(seq, stored);
-    if (!isSideQuestionEvent(event)) thread.streamingBuffer = '';
+    if (!isSideQuestionEvent(event) && event.type !== 'ScriptTriggerRetryFinished') thread.streamingBuffer = '';
     if (isCacheKeepAliveAnchor(stored) && eventId) {
       (thread.keepAliveAnchorIds ??= new Set()).add(eventId);
     }
@@ -1962,15 +1998,6 @@ export function handleEvent(
     }
     if (terminalProjection(thread.meta, event, seq)) {
       metaChanged = true;
-    }
-    if (event.type === 'QueuedMessageRemoved' && thread.pendingUserMessages.length > 0) {
-      const before = thread.pendingUserMessages.length;
-      thread.pendingUserMessages = thread.pendingUserMessages.filter(
-        p => p.eventId !== event.removed_message_id,
-      );
-      if (thread.pendingUserMessages.length < before) {
-        clearedPendingUserMessage = true;
-      }
     }
   } else {
     if ('text' in event && typeof event.text === 'string') {

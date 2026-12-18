@@ -92,12 +92,14 @@ pub(crate) fn claim_for_discard(
 
 pub use crate::engine::agent_host::SettleTerminal;
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_hardening_session(
     engine: &LucidosEngine,
     thread_id: Uuid,
     worktree_path: PathBuf,
     branch_name: String,
     auto_apply_change_id: Option<Uuid>,
+    batch_id: Option<Uuid>,
     actor: Option<MessageOrigin>,
 ) {
     use spawn::CodingAgentSpawnExt;
@@ -106,6 +108,7 @@ pub fn spawn_hardening_session(
         worktree_path,
         branch_name,
         auto_apply_change_id,
+        batch_id,
         actor,
     );
 }
@@ -187,11 +190,12 @@ pub fn spawn_apply_after_session_harden(
     engine: &LucidosEngine,
     thread_id: Uuid,
     change_id: Uuid,
+    batch_id: Option<Uuid>,
     answered: tokio::sync::oneshot::Receiver<crate::engine::types::InputAnswered>,
     actor: Option<MessageOrigin>,
 ) {
     use spawn::CodingAgentSpawnExt;
-    engine.spawn_apply_after_session_harden(thread_id, change_id, answered, actor);
+    engine.spawn_apply_after_session_harden(thread_id, change_id, batch_id, answered, actor);
 }
 
 pub async fn run_agent_thread_spawn(

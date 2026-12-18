@@ -6,9 +6,8 @@ use crate::core::knowhow::{KnowhowDirs, KnowhowSummary};
 use crate::core::response_style::Style;
 use crate::core::{App, CredentialInfo, EmailAccountInfo, Intent, OAuthAccountInfo};
 use crate::engine::prompt_footprint::{
-    app_open_evidence, file_older_than, knowhow_load_evidence, widget_use_evidence, FootprintItem,
-    FootprintLimits, FootprintSection, ItemKind, McpThreadUse, SectionWhen, SystemPromptArea,
-    UseEvidence, UseVerdict, WorkspacePromptFootprint,
+    file_older_than, FootprintItem, FootprintLimits, FootprintSection, ItemKind, McpThreadUse,
+    SectionWhen, SystemPromptArea, UseEvidence, UseVerdict, WorkspacePromptFootprint,
 };
 use crate::engine::widget_guidance::app_description;
 use crate::engine::LucidosEngine;
@@ -596,8 +595,10 @@ pub(crate) impl LucidosEngine {
         let budget_model = self.request_budget_model_for(&model, None);
         let mcp = self.mcp_manager();
         let mcp_budget = mcp.budget(&budget_model, window).await?;
-        let mcp_threads =
-            crate::engine::prompt_footprint::mcp_thread_use(&self.pool, unused_days).await?;
+        let context_service = self
+            .context_service()
+            .ok_or("ContextService not registered")?;
+        let mcp_threads = context_service.mcp_thread_use(unused_days).await?;
         let mcp_schemas = mcp
             .list_servers()
             .await?
@@ -648,10 +649,19 @@ pub(crate) impl LucidosEngine {
         .into_iter()
         .map(|(label, chars)| SystemPromptArea { label, chars })
         .collect();
+        let context_service = self
+            .context_service()
+            .ok_or("ContextService not registered")?;
         let evidence = Evidence {
-            apps: app_open_evidence(&self.pool, limits.unused_days).await?,
-            widgets: widget_use_evidence(&self.pool, limits.unused_days).await?,
-            knowhow: knowhow_load_evidence(&self.pool, limits.unused_days).await?,
+            apps: context_service
+                .app_open_evidence(limits.unused_days)
+                .await?,
+            widgets: context_service
+                .widget_use_evidence(limits.unused_days)
+                .await?,
+            knowhow: context_service
+                .knowhow_load_evidence(limits.unused_days)
+                .await?,
             app_manager: &self.app_manager,
             knowhow_dirs: self.knowhow_dirs(),
             data_dir: self.workspace_path.join(crate::core::DATA_DIR),

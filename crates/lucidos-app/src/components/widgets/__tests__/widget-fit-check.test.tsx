@@ -134,7 +134,7 @@ describe('the widget fit check', () => {
 
   it('takes no longer over a box than the engine waits for one', () => {
     const here = dirname(fileURLToPath(import.meta.url));
-    const rust: string = readFileSync(resolve(here, '../../../../../lucidos-engine/src/engine/widget_fit.rs'), 'utf8');
+    const rust: string = readFileSync(resolve(here, '../../../../../lucidos-content/src/engine/widget_fit.rs'), 'utf8');
     const secs = rust.match(/WIDGET_FIT_BOX_BUDGET: Duration = Duration::from_secs\((\d+)\)/)?.[1];
     expect(secs, 'WIDGET_FIT_BOX_BUDGET is declared in engine/widget_fit.rs').toBeDefined();
     expect(SETTLE_CAP_MS + FIT_ANSWER_SLACK_MS).toBeLessThanOrEqual(Number(secs) * 1000);

@@ -9,6 +9,8 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=storage_root.sh
+source "$SCRIPT_DIR/storage_root.sh"
 # shellcheck source=loopback_curl.sh
 source "$SCRIPT_DIR/loopback_curl.sh"
 unset LUCIDOS_PRIVATE_DIR

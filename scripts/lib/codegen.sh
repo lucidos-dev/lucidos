@@ -28,6 +28,7 @@ CODEGEN_INPUT_ROOTS=(
     crates/lucidos-agent-copilot
     crates/lucidos-agent-loop
     crates/lucidos-agent-pi
+    crates/lucidos-agent-runtime
     crates/lucidos-agent-sandbox
     crates/lucidos-agent-session
     crates/lucidos-api
@@ -96,6 +97,7 @@ CODEGEN_COMPILE_ONLY=(
     crates/crate-tiers.tsv
     crates/engine_crate_paths.rs
     crates/lucidos-store/migrations
+    crates/lucidos-store/tests/fixtures/seed_open_card.sql
     eval/command-guard/cases.toml
     crates/lucidos-app/VERSION
     .gitattributes

@@ -16,7 +16,7 @@ use crate::engine::managed_binary::InstallError;
 use crate::engine::thread_events::MessageOrigin;
 
 const OWNER_MESSAGE: &str =
-    "Only the owner can check, install, remove, or skip coding agent updates in Settings → Coding agents.";
+    "Only the owner can check, install, remove, or skip coding agent updates in Settings → Coding Agents.";
 
 async fn owner(state: &AppState, headers: &HeaderMap) -> Result<MessageOrigin, ApiError> {
     actor::require_attested_owner(headers, OWNER_MESSAGE)?;

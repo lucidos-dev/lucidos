@@ -773,7 +773,7 @@ async fn successor_refuses_an_implementer_the_backend_lacks() {
     assert!(
         body["error"]
             .as_str()
-            .is_some_and(|e| e.contains("gpt-5.6-sol")),
+            .is_some_and(|e| e.contains("gpt-6.2-sol")),
         "the refusal lists the offered models: {body}"
     );
     assert_eq!(handed_off, 0, "a refused handoff records nothing");
@@ -1175,7 +1175,35 @@ async fn the_narrative_handoff_carries_the_request_recorded_at_the_card() {
 }
 
 #[tokio::test]
-async fn control_refuses_an_effort_the_backend_does_not_offer() {
+async fn default_model_preferences_refuse_withdrawn_models() {
+    let client = user_client().await;
+    for (key, model) in [
+        ("model_claude_code", "claude-sonnet-5"),
+        ("model_codex", "gpt-6.1-sol"),
+        ("model_copilot", "gpt-6.1-sol"),
+        ("model_pi", "gpt-6.1-sol"),
+    ] {
+        let body: serde_json::Value = client
+            .put(format!("{}/api/v1/preferences?key={key}", base_url()))
+            .json(&json!({"value": model}))
+            .send()
+            .await
+            .expect("preferences request failed")
+            .json()
+            .await
+            .expect("preferences response was not JSON");
+        assert_eq!(body["success"], false, "{key}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(model)),
+            "{key}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn control_refuses_models_and_efforts_the_backend_does_not_offer() {
     let client = user_client().await;
     let pool = connect().await;
     let thread_id = Uuid::new_v4();
@@ -1202,10 +1230,22 @@ async fn control_refuses_an_effort_the_backend_does_not_offer() {
             "{body}"
         );
     }
+    for model in ["claude-sonnet-5", "claude-example-model"] {
+        let resp = client
+            .post(format!("{}/api/v1/claude-code/control", base_url()))
+            .json(&json!({
+                "thread_id": thread_id,
+                "request": {"subtype": "set_model", "model": model},
+            }))
+            .send()
+            .await
+            .expect("control request failed");
+        assert_eq!(resp.status().as_u16(), 400, "{model} must be refused");
+    }
     assert_eq!(
         count_events_of_type(&pool, thread_id, "CodingAgentSettingsChanged").await,
         1,
-        "a refused effort records nothing beyond the seeded setting"
+        "a refused pick records nothing beyond the seeded setting"
     );
 
     let resp = control("low").await.expect("control request failed");

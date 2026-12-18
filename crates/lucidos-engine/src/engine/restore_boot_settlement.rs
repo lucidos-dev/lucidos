@@ -8,7 +8,9 @@ use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::ports::event_wait::{emit_cancel, live_wait_from_payload};
 use crate::engine::ports::landing::StandingApply;
 use crate::engine::thread_events::apply::ApplyFailure;
-use crate::engine::thread_events::{EventMeta, EventWaitCancelCause, ThreadEvent, UnqueueReason};
+use crate::engine::thread_events::{
+    EventMeta, EventWaitCancelCause, MessageOrigin, ThreadEvent, UnqueueReason,
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
@@ -310,9 +312,8 @@ pub async fn settle_restored_lane(
     Ok(())
 }
 
-/// INVARIANT: Settle archived main checks before any boot subscriber can
-/// dispatch. Keeping this independent of Driver construction lets first boot
-/// fail closed.
+/// INVARIANT: Settle archived main checks before any boot subscriber can dispatch.
+/// The Factory trigger must not adopt a run archived in a snapshot.
 pub async fn settle_restored_checks(
     pool: &sqlx::PgPool,
     bus: &EventBus,
@@ -381,6 +382,146 @@ pub async fn settle_restored_checks(
             }))
             .await?;
         }
+    }
+    Ok(())
+}
+
+pub const APPLY_INTERRUPTED_BRANCH_CHANGED: &str = "Lucidos restarted before this Apply finished, and the branch has changed since. Review the change, then apply it again.";
+pub const APPLY_INTERRUPTED_THREAD_WORKING: &str = "Lucidos restarted before this Apply finished, and the thread is working again. Apply it when the thread is done.";
+pub const APPLY_INTERRUPTED_HOOK_ARMED: &str =
+    "Lucidos restarted before this Apply finished, and an Apply hook is armed. Apply it again.";
+pub const APPLY_INTERRUPTED_TWICE: &str =
+    "Lucidos restarted twice before this Apply finished. Apply it again.";
+pub const APPLY_INTERRUPTED_SNAPSHOT_RESTORED: &str =
+    "This workspace was restored from a snapshot before the Apply finished. Apply it again.";
+
+#[derive(Debug, Clone)]
+pub struct OpenApplyRequest {
+    pub sequence: i64,
+    pub thread_id: Uuid,
+    pub change_id: Uuid,
+    pub attempt: u32,
+    pub commit_sha: Option<String>,
+    pub actor: Option<MessageOrigin>,
+}
+
+/// Shared query for standalone tracked `ChangeApplyRequested` events with no
+/// closing outcome event and a still-`pending` change.
+///
+/// Apply All requests carry `batch_id` and belong to `recover_apply_all_batches`
+/// and `settle_restored_batches`, so standalone recovery excludes them.
+pub async fn open_apply_requests(
+    pool: &sqlx::PgPool,
+    max_sequence: Option<i64>,
+) -> Result<Vec<OpenApplyRequest>, sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        sequence: i64,
+        thread_id: Uuid,
+        change_id: Uuid,
+        attempt: i64,
+        commit_sha: Option<String>,
+        actor: Option<Value>,
+    }
+
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT \
+             req.sequence, \
+             req.thread_id, \
+             c.id AS change_id, \
+             req.attempt, \
+             req.commit_sha, \
+             req.actor \
+         FROM ( \
+             SELECT DISTINCT ON (e.payload->>'change_id') \
+                 e.sequence, \
+                 e.thread_id, \
+                 e.payload->>'change_id' AS change_id, \
+                 COALESCE((e.payload->>'attempt')::bigint, 0) AS attempt, \
+                 COALESCE(NULLIF(e.payload->>'snapshot_sha', ''), NULLIF(e.payload->>'commit_sha', '')) AS commit_sha, \
+                 NULLIF(e.payload->>'batch_id', '') AS batch_id, \
+                 e.payload->'actor' AS actor \
+             FROM events e \
+             WHERE e.aggregate = 'thread' \
+               AND e.thread_id IS NOT NULL \
+               AND e.event_type = 'ChangeApplyRequested' \
+               AND e.payload->>'change_id' IS NOT NULL \
+             ORDER BY e.payload->>'change_id', e.sequence DESC \
+         ) req \
+         JOIN changes c ON c.id::text = req.change_id AND c.status = 'pending' \
+         WHERE req.attempt > 0 \
+           AND req.batch_id IS NULL \
+           AND ($1::bigint IS NULL OR req.sequence <= $1) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM events later \
+               WHERE later.sequence > req.sequence \
+                 AND ( \
+                     ( \
+                         later.event_type = 'ChangeApplyAnswered' \
+                         AND later.payload->>'change_id' = req.change_id \
+                         AND ( \
+                             later.payload->>'request_sequence' IS NULL \
+                             OR (later.payload->>'request_sequence')::bigint = req.sequence \
+                         ) \
+                     ) \
+                     OR ( \
+                         later.event_type IN ( \
+                             'ChangeQueued', \
+                             'ChangeApplied', \
+                             'ChangeApplyFailed', \
+                             'ChangeDiscarded', \
+                             'ChangeSetAside', \
+                             'ChangeWithdrawn', \
+                             'MergeResolutionStarted' \
+                         ) \
+                         AND later.payload->>'change_id' = req.change_id \
+                     ) \
+                 ) \
+           ) \
+         ORDER BY req.sequence ASC",
+    )
+    .bind(max_sequence)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| OpenApplyRequest {
+            sequence: row.sequence,
+            thread_id: row.thread_id,
+            change_id: row.change_id,
+            attempt: u32::try_from(row.attempt).unwrap_or(u32::MAX),
+            commit_sha: row.commit_sha,
+            actor: row.actor.and_then(|v| serde_json::from_value(v).ok()),
+        })
+        .collect())
+}
+
+/// INVARIANT: End archived Apply requests before boot recovery can resume them.
+/// Emitting `ChangeApplyFailed` closes the request, so crash retries stay
+/// idempotent while any fresh post-restore Apply survives.
+pub async fn settle_restored_applies(
+    pool: &sqlx::PgPool,
+    bus: &EventBus,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let Some(boundary) = crate::core::snapshot::boundary::read(pool).await? else {
+        return Ok(());
+    };
+    let open = open_apply_requests(pool, Some(boundary.event_sequence)).await?;
+    for req in open {
+        bus.emit(BusEvent::Thread {
+            thread_id: req.thread_id,
+            event: ThreadEvent::ChangeApplyFailed {
+                pre_merge_sha: None,
+                post_merge_sha: None,
+                landing_merge_sha: None,
+                change_id: req.change_id.to_string(),
+                error: APPLY_INTERRUPTED_SNAPSHOT_RESTORED.into(),
+                actor: None,
+            },
+            meta: EventMeta::NONE,
+        })
+        .await?;
     }
     Ok(())
 }

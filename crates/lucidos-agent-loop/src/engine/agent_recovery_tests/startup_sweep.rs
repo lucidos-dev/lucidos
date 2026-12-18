@@ -408,6 +408,7 @@ mod startup_sweep_branch_work {
                     .into(),
                 app_id: Some("habit-tracker".into()),
                 integrated: false,
+                fork_sha: None,
                 review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,

@@ -204,19 +204,29 @@ fn engine_turn_idles_are_never_subscribable() {
 }
 
 #[test]
-fn side_questions_are_never_subscribable() {
-    let events = crate::test_support::every_side_question_event();
+fn transcript_only_events_are_never_subscribable() {
+    use crate::engine::thread_events::ScriptTriggerRetryOutcome;
+    let mut events = crate::test_support::every_side_question_event();
+    events.push(ThreadEvent::ScriptTriggerRetryFinished {
+        trigger_id: "daily-report".into(),
+        queue_entry_id: Uuid::new_v4(),
+        outcome: ScriptTriggerRetryOutcome::Success {
+            summary: "Done".into(),
+        },
+    });
     let mut names: Vec<&str> = events.iter().map(ThreadEvent::event_type).collect();
     names.sort_unstable();
-    let mut listed = ThreadEvent::SIDE_QUESTION_EVENT_TYPES.to_vec();
+    let mut listed = ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES.to_vec();
     listed.sort_unstable();
     assert_eq!(names, listed, "the const and the predicate disagree");
     for event in &events {
         let name = event.event_type();
-        assert!(event.is_side_question_event(), "{name} fails the predicate");
         assert!(!is_subscribable(event), "the gate admitted {name}");
         for err in [awaitable(name).unwrap_err(), triggerable(name).unwrap_err()] {
-            assert!(err.contains(name) && err.contains("side question"), "{err}");
+            assert!(
+                err.contains(name) && err.contains("transcript-only"),
+                "{err}"
+            );
         }
         for surface in [SubscriptionSurface::Wait, SubscriptionSurface::Trigger] {
             assert!(

@@ -86,8 +86,7 @@ question tools with `--question-tool`. The hook fails open on any read or
 parse error. Codex has no such hook: only its commands and file changes, which
 ask the engine first, are refused while its question is open.
 
-After a workspace restore, a question from an older Claude Code, Codex or Pi
-session returns `restore_generation_changed`. End that turn and ask the user to
+After a workspace restore, an HTTP question from an older coding-agent session returns `restore_generation_changed`. An in-band callback, such as Copilot's, can be canceled instead. End that turn and ask the user to
 start a fresh turn. Review any retained work before submitting the question again.
 
 ### Hidden: `lucidos cc-bash-guard`
@@ -299,15 +298,30 @@ $ lucidos events emit AnalysisCompleted \
 
 The CLI prints the server's JSON response on stdout (`{"success": true, "event_id": "..."}`).
 
-### `lucidos events query [--type T | --types <list>] [--since iso] [--until iso] [--thread-id UUID | --thread-ids <list>] [--before-event-id UUID | --after-event-id UUID] [--limit N]`
+### `lucidos events query [--type T | --types <list>] [--since iso] [--until iso] [--thread-id UUID | --thread-ids <list>] [--before-event-id UUID | --after-event-id UUID] [--after-restore] [--limit N]`
 
-GET events from the parent workspace's event store. Outputs the raw JSON array on stdout, newest-first.
+GET events from the parent workspace's event store. By default, stdout is a
+JSON array, newest-first.
+
+Use `--after-restore` to exclude events at or before the last snapshot restore
+boundary. Stdout is then an object with `events` and `restore_boundary_sequence`.
+The sequence is `null` if the workspace has never been restored. An unreadable
+boundary fails the query.
+
+Use `--after-sequence N` with `--after-restore` for ascending sequence pages.
+The response includes `through_sequence`, `generation`, and `restore_id`.
+For subsequent pages, pass the last row's sequence and the first page's
+`--through-sequence` value. Stop on a short page. Discard the replay if the
+generation, restore ID, or restore boundary changes between pages.
+
+Use `--event-id UUID` to restrict a query to one event. Sequence bounds and
+event ID cursors are mutually exclusive.
 
 This reads the **whole** store, not only what the workspace emitted. Engine thread and system events (`ChildThreadCompleted`, `ResponseGenerated`, `ChangeApplied`, `TriggerCompleted`) are rows in the same table. See `system-knowhow/thread-events/one-table-two-enums.md` § "One table, two enums".
 
 `--thread-id` narrows to one thread, which is how you READ a past conversation. Pair it with `--type MessageReceived` (or `ResponseGenerated`), or the query returns that thread's whole transcript, every streamed token included. Without it the query covers every thread.
 
-With `--thread-id`, the command first prints the thread's *thread liveness* as one line on **stderr**, so stdout stays the JSON array:
+With `--thread-id`, the command first prints the thread's *thread liveness* as one line on **stderr**. Stdout stays JSON:
 
 ```
 # thread: working · running · session 2 (handoff, 9 min) · active 4 s ago
@@ -365,6 +379,17 @@ NEWEST_ID=$(lucidos events query --type SomeEvent --limit 1 | jq -r '.[0].id')
 # ... time passes ...
 lucidos events query --type SomeEvent --after-event-id "$NEWEST_ID"
 ```
+
+Sequence paging exits with an error when the engine returns a legacy page.
+
+### `lucidos events projection-checkpoint`
+
+A local trigger can seal or open a disposable projection through stdin.
+Send JSON with `operation` set to `seal` or `open`, the page metadata in
+`stamp`, and the value in `text`. The result is an object with `text`.
+The stamp contains `generation`, `restore_id`, and `restore_boundary_sequence`.
+Rebuild the projection if the generation or workspace engine key changes.
+
 
 ### `lucidos events count [--type T] [--since iso] [--until iso] [--thread-id UUID]`
 

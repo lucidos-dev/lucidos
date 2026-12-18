@@ -26,7 +26,7 @@ In practice:
 
 - "Notify me when a coding agent is asking for permission" means one of two subscriptions. `UserQuestionAsked` covers AskUserQuestion and any permission-style prompt routed through the question registry. `CodingAgentPermissionRequest` covers true permission prompts. Pick by what the user wants to act on, or wire a trigger to each.
 - For permission notifications, filter `CodingAgentPermissionRequest` to exclude [automatic denials](concrete-payload-shapes-2.md#codingagentpermissionrequest--codingagentpermissionresolved). Those requests already have an answer.
-- Lucidos does NOT seed a default question-push trigger. Workspaces opt in by creating a user trigger (see `system-knowhow/triggers/actor.md` § "Worked example: push when agent needs me").
+- For questions, permissions, and errors together, use the official **Notify When Needed** plugin. Lucidos offers it after the user enables push, but never seeds a trigger. See [Push when an agent needs me](../triggers/actor.md#worked-example-push-when-agent-needs-me) for setup and custom triggers.
 
 ## The error gap
 
@@ -103,7 +103,7 @@ A user follow-up to a live session writes one too, as the run loop forwards it, 
 
 - the merge-conflict explanation injected after `MergeConflictDetected`;
 - the `MissingHardeningDetected` recovery prompt asking the coding agent to run `/harden`;
-- the empty `CodingAgentPromptSent` right after `UserQuestionAnswered`, a "thinking" placeholder while the coding agent processes the answer. It is skipped for two answer kinds, since no turn of their own follows. On `Canceled`, the cancel-stamp path (`claude_code_stop`, `threads(action="archive")`) tears the agent down, so the marker would strand as an empty step. On `Superseded`, the replacing follow-up emits its own `CodingAgentPromptSent` moments later. See `emit_resume_marker_for_cc_answer` in `crates/lucidos-event-wait/src/engine/agent_question.rs`.
+- the empty `CodingAgentPromptSent` right after `UserQuestionAnswered`, a "thinking" placeholder while the coding agent processes the answer. It is skipped for two answer kinds, since no turn of their own follows. On `Canceled`, the cancel-stamp path (`claude_code_stop`, `threads(action="archive")`) tears the agent down, so the marker would strand as an empty step. When a follow-up supersedes the card, that follow-up emits its own `CodingAgentPromptSent`. An engine retirement can supersede a card without a follow-up. See `emit_resume_marker_for_cc_answer` in `crates/lucidos-event-wait/src/engine/agent_question.rs`.
 
 It carries `origin: Some(MessageOrigin::Engine { reason: ... })` on the wire. Workspaces rarely need to subscribe: it is an audit trail event, not a lifecycle signal.
 

@@ -81,6 +81,7 @@ pub(crate) async fn emit_superseding_follow_up_svc(
         for id in retirement.tool_use_ids {
             notify_and_release_waiter(
                 &service.state.question_wait_registry,
+                thread_id,
                 &id,
                 &retirement.answer,
             )
@@ -174,8 +175,7 @@ async fn find_pending_question(
         "SELECT EXISTS(\
              SELECT 1 FROM events a \
              WHERE a.thread_id = q.thread_id \
-               AND a.event_type = 'UserQuestionAnswered' \
-               AND a.payload->>'tool_use_id' = $2 \
+               AND a.event_type = 'UserQuestionAnswered' AND a.payload->>'tool_use_id' = $2 \
          ) \
          FROM events q \
          WHERE q.thread_id = $1 AND q.event_type IN ({CARD_EVENT_TYPES_SQL}) \
@@ -356,10 +356,14 @@ impl EventWaitServiceImpl {
             cc_session_id,
             channel,
             permission_request,
+            prepared_card,
         } = asker;
         let parser_input = serde_json::json!({ "questions": questions });
         let mut parsed =
-            crate::engine::question_parsing::parse_ask_user_question_inputs(&parser_input);
+            crate::engine::question_parsing::parse_ask_user_question_inputs(&parser_input)?;
+        for question in &parsed {
+            crate::engine::event_bus::validate_question_option_events(&question.options)?;
+        }
         let total = parsed.len();
         if total > 1 {
             for option in parsed.iter_mut().flat_map(|q| q.options.iter_mut()) {
@@ -427,47 +431,47 @@ impl EventWaitServiceImpl {
             let mut waiter = self
                 .state
                 .question_wait_registry
-                .register_with_more(&sub_id, i + 1 < total)
+                .register(thread_id, &sub_id)
                 .await;
 
-            match lookup_existing_answer(self.pool(), thread_id, &sub_id).await {
-                Ok(Some(prior)) => {
-                    self.state.question_wait_registry.forget(&sub_id).await;
-                    let ending = batch_ending_answer(&prior);
-                    quiet &= answer_value_is_quiet(&prior, &options);
-                    quiet_reply = answer_value_quiet_reply(&prior, &options);
-                    answer_kinds.push(prior);
-                    if let Some(kind) = ending {
-                        ended_at = Some((i, kind));
-                        break;
-                    }
-                    continue;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    self.state.question_wait_registry.forget(&sub_id).await;
-                    log_legacy!(
-                        "[QuestionWalk] prior-answer lookup failed {thread_id}/{sub_id}: {e}"
-                    );
-                    return Err(format!("DB lookup for question state failed: {e}").into());
-                }
-            }
-
-            let already_asked =
-                match user_question_already_asked(self.pool(), thread_id, &sub_id).await {
-                    Ok(b) => b,
+            let (already_asked, prior) =
+                match question_replay(self.pool(), thread_id, &sub_id, prepared_card.as_deref())
+                    .await
+                {
+                    Ok(replay) => replay,
                     Err(e) => {
-                        self.state.question_wait_registry.forget(&sub_id).await;
-                        log_legacy!(
-                            "[QuestionWalk] already-asked lookup failed {thread_id}/{sub_id}: {e}"
-                        );
-                        return Err(format!("DB lookup for question state failed: {e}").into());
+                        drop(waiter);
+                        self.state
+                            .question_wait_registry
+                            .forget_if_unsubscribed(thread_id, &sub_id)
+                            .await;
+                        return Err(e);
                     }
                 };
+            if let Some(prior) = prior {
+                drop(waiter);
+                self.state
+                    .question_wait_registry
+                    .forget_if_unsubscribed(thread_id, &sub_id)
+                    .await;
+                let ending = batch_ending_answer(&prior);
+                quiet &= answer_value_is_quiet(&prior, &options);
+                quiet_reply = answer_value_quiet_reply(&prior, &options);
+                answer_kinds.push(prior);
+                if let Some(kind) = ending {
+                    ended_at = Some((i, kind));
+                    break;
+                }
+                continue;
+            }
             if !already_asked {
                 if let Some(message) = message.as_ref().filter(|_| i == 0) {
                     if let Err(e) = emit_card_message(&self.event_bus, thread_id, message).await {
-                        self.state.question_wait_registry.forget(&sub_id).await;
+                        drop(waiter);
+                        self.state
+                            .question_wait_registry
+                            .forget_if_unsubscribed(thread_id, &sub_id)
+                            .await;
                         log_legacy!(
                             "[QuestionWalk] emit card message failed {thread_id}/{sub_id}: {e}"
                         );
@@ -495,6 +499,7 @@ impl EventWaitServiceImpl {
                             multi_select: q.multi_select,
                             owner_approval: None,
                             permission_request: permission_request.clone(),
+                            prepared_card: prepared_card.clone(),
                             hook_input: None,
                         },
                         meta: EventMeta {
@@ -504,7 +509,11 @@ impl EventWaitServiceImpl {
                     })
                     .await
                 {
-                    self.state.question_wait_registry.forget(&sub_id).await;
+                    drop(waiter);
+                    self.state
+                        .question_wait_registry
+                        .forget_if_unsubscribed(thread_id, &sub_id)
+                        .await;
                     log_legacy!(
                         "[QuestionWalk] emit UserQuestionAsked failed {thread_id}/{sub_id}: {e}"
                     );
@@ -512,14 +521,13 @@ impl EventWaitServiceImpl {
                 }
             }
 
-            let payload = match waiter.recv().await {
-                Ok(p) => p,
-                Err(_) => {
-                    self.state.question_wait_registry.forget(&sub_id).await;
-                    return Err("wait registry channel closed".into());
-                }
-            };
-            self.state.question_wait_registry.forget(&sub_id).await;
+            let payload = waiter.recv().await;
+            drop(waiter);
+            self.state
+                .question_wait_registry
+                .forget_if_unsubscribed(thread_id, &sub_id)
+                .await;
+            let payload = payload.map_err(|_| "wait registry channel closed")?;
 
             let ending = batch_ending_answer(&payload.answers);
             quiet &= answer_value_is_quiet(&payload.answers, &options);
@@ -666,6 +674,81 @@ pub(crate) fn answer_is_quiet(answer: &AnswerKind, options: &[QuestionOption]) -
     }
 }
 
+/// True when answering a turn-holding trigger grant card grants permission and
+/// resumes the parked intent run in `thread_id`.
+fn resumes_parked_trigger_run(
+    request: &crate::engine::permission::PermissionRequest,
+    thread_id: Uuid,
+    answer: &AnswerKind,
+    actor: Option<&MessageOrigin>,
+    picked_by: &crate::engine::permission::PickedBy,
+) -> bool {
+    use crate::engine::permission::{PermissionChoice, PickedBy};
+    use crate::engine::thread_events::permission::batch::BatchItem;
+
+    if request.prepared.is_some() || !request.holds_a_turn {
+        return false;
+    }
+    if !matches!(actor, Some(MessageOrigin::Device { .. })) {
+        return false;
+    }
+    let AnswerKind::Selected { option_id } = answer else {
+        return false;
+    };
+    let Some(choice @ PermissionChoice::Grant { .. }) = request.choices.get(option_id) else {
+        return false;
+    };
+    if matches!(picked_by, PickedBy::Batch { .. }) && !choice.batch_may_pick() {
+        return false;
+    }
+    request.batch.as_ref().is_some_and(|batch| {
+        batch.items.iter().any(|item| {
+            matches!(
+                item,
+                BatchItem::TriggerProgramGrant {
+                    queue_entry_id: None,
+                    run_thread_id,
+                    ..
+                } | BatchItem::TriggerFolderGrant {
+                    queue_entry_id: None,
+                    run_thread_id,
+                    ..
+                } if *run_thread_id == thread_id
+            )
+        })
+    })
+}
+
+async fn question_replay(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    tool_use_id: &str,
+    prepared_card: Option<&str>,
+) -> Result<(bool, Option<serde_json::Value>), QuestionWalkError> {
+    let (posted, mismatch, matched, answer): (bool, bool, bool, Option<serde_json::Value>) =
+        sqlx::query_as(
+            "WITH claim AS (
+                SELECT event_type, payload->>'prepared_card' AS card FROM events
+                WHERE thread_id = $1 AND event_type IN ('UserQuestionAsked', 'UserQuestionQueued')
+                AND payload->>'tool_use_id' = $2
+             ) SELECT EXISTS(SELECT 1 FROM claim WHERE event_type = 'UserQuestionAsked'),
+                EXISTS(SELECT 1 FROM claim WHERE card IS DISTINCT FROM $3),
+                EXISTS(SELECT 1 FROM claim WHERE card = $3),
+                (SELECT payload->'answer' FROM events WHERE thread_id = $1
+                 AND event_type = 'UserQuestionAnswered' AND payload->>'tool_use_id' = $2
+                 ORDER BY sequence LIMIT 1)",
+        )
+        .bind(thread_id)
+        .bind(tool_use_id)
+        .bind(prepared_card)
+        .fetch_one(pool)
+        .await?;
+    if mismatch || (answer.is_some() && prepared_card.is_some() && !matched) {
+        return Err(crate::engine::permission::prepare::QUESTION_REPLAY_MISMATCH.into());
+    }
+    Ok((posted, answer.filter(|value| !value.is_null())))
+}
+
 pub(crate) async fn lookup_existing_answer(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -787,27 +870,31 @@ pub(crate) fn check_answer_images(
     }
 }
 
-async fn lookup_question_options(
+#[derive(sqlx::FromRow)]
+struct AnswerableQuestion {
+    options: sqlx::types::Json<Vec<QuestionOption>>,
+    multi_select: bool,
+    batch: Option<sqlx::types::Json<QuestionBatch>>,
+}
+
+async fn lookup_answerable_question(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     tool_use_id: &str,
-) -> Result<Option<(Vec<QuestionOption>, bool)>, sqlx::Error> {
-    let row: Option<(serde_json::Value, Option<bool>)> = sqlx::query_as(&format!(
-        "SELECT COALESCE(payload->'options', '[]'::jsonb), \
-                (payload->>'multi_select')::bool \
+) -> Result<Option<AnswerableQuestion>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT COALESCE(payload->'options', '[]'::jsonb) AS options, \
+            COALESCE((payload->>'multi_select')::bool, false) AS multi_select, \
+            NULLIF(payload->'batch', 'null'::jsonb) AS batch \
          FROM events \
          WHERE thread_id = $1 AND event_type IN ({CARD_EVENT_TYPES_SQL}) \
            AND payload->>'tool_use_id' = $2 \
-         ORDER BY sequence DESC LIMIT 1",
+         ORDER BY (event_type = 'UserQuestionAsked') DESC, sequence DESC LIMIT 1",
     ))
     .bind(thread_id)
     .bind(tool_use_id)
     .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(opts_json, multi)| {
-        let options: Vec<QuestionOption> = serde_json::from_value(opts_json).unwrap_or_default();
-        (options, multi.unwrap_or(false))
-    }))
+    .await
 }
 
 pub use crate::engine::thread_events::composer_submission;
@@ -926,6 +1013,15 @@ pub(crate) async fn answer_pending_question_placed_svc(
             "This grant review has been retired. Manage grants in Settings → Permissions.".into(),
         );
     }
+    use crate::engine::permission::{
+        Action, GrantBreadth, Holder, Lifetime, PermissionChoice, PickedBy,
+    };
+    let trigger_start = permission_request
+        .as_ref()
+        .filter(|request| request.action == Action::StartTriggerCodingAgent);
+    let metered_billing = permission_request
+        .as_ref()
+        .filter(|request| request.action == Action::ContinueOnMeteredBilling);
     let engine_card = hook_input.is_some()
         || permission_request
             .as_ref()
@@ -935,26 +1031,32 @@ pub(crate) async fn answer_pending_question_placed_svc(
             .as_ref()
             .is_some_and(|request| request.prepared.is_none() && request.wakes_thread)
         && !answer_resolves_without_resume(&answer);
+    let resumes_parked_run = hook_input.is_none()
+        && permission_request.as_ref().is_some_and(|request| {
+            resumes_parked_trigger_run(request, thread_id, &answer, actor.as_ref(), &picked_by)
+        });
     let trigger_grant = permission_request
         .as_ref()
         .filter(|request| request.action.is_trigger_grant());
     let start_card = permission_request
         .as_ref()
-        .filter(|request| request.action == crate::engine::permission::Action::StartRemoteThread);
-    if start_card.is_some() {
+        .filter(|request| request.action == Action::StartRemoteThread);
+    if start_card.is_some() || trigger_start.is_some() || metered_billing.is_some() {
         match answer {
             AnswerKind::Selected { .. }
                 if !matches!(actor, Some(MessageOrigin::Device { .. }))
-                    || picked_by != crate::engine::permission::PickedBy::Tap =>
+                    || picked_by != PickedBy::Tap =>
             {
                 return AnswerResult::Conflict(
                     "Only the owner's device can answer this card".into(),
                 );
             }
             AnswerKind::Selected { .. } | AnswerKind::Canceled => {}
+            AnswerKind::Superseded
+                if (trigger_start.is_some() || metered_billing.is_some()) && actor.is_none() => {}
             _ => {
                 return AnswerResult::Conflict(
-                    "Tap an option on the remote start card to answer it.".into(),
+                    "Tap an option on the start card to answer it.".into(),
                 );
             }
         }
@@ -973,7 +1075,6 @@ pub(crate) async fn answer_pending_question_placed_svc(
         );
     }
     if let (Some(request), AnswerKind::Selected { option_id }) = (trigger_grant, &answer) {
-        use crate::engine::permission::PermissionChoice;
         let choice = request.choices.get(option_id);
         // INVARIANT: A card asked before Allow once left it still offers it. Saving the
         // grant would make it lasting, so the pick is refused instead.
@@ -1000,14 +1101,35 @@ pub(crate) async fn answer_pending_question_placed_svc(
             trigger_proposal = Some((proposal, decision));
         }
     }
-    let (option_quiet, quiet_reply, picked_label) =
-        match lookup_question_options(engine.pool(), thread_id, &tool_use_id).await {
-            Ok(Some((options, multi_select))) => {
+    let (option_quiet, quiet_reply, picked_label, option_events, batch_continues) =
+        match lookup_answerable_question(engine.pool(), thread_id, &tool_use_id).await {
+            Ok(Some(AnswerableQuestion {
+                options,
+                multi_select,
+                batch,
+            })) => {
                 if let Err(msg) = validate_answer(&answer, &options, multi_select)
                     .and_then(|()| check_answer_images(engine.workspace_path(), &answer))
                 {
                     return AnswerResult::Conflict(msg);
                 }
+                let picked_ids = match &answer {
+                    AnswerKind::Selected { option_id } => std::slice::from_ref(option_id),
+                    AnswerKind::MultiSelected { option_ids, .. } => option_ids.as_slice(),
+                    _ => &[],
+                };
+                if let AnswerKind::Selected { option_id } = &answer {
+                    if options.iter().any(|option| option.emits.is_some())
+                        && !options.iter().any(|option| option.id == *option_id)
+                    {
+                        return AnswerResult::Conflict(format!("Unknown option_id: {option_id}"));
+                    }
+                }
+                let option_events: Vec<_> = options
+                    .iter()
+                    .filter(|option| picked_ids.contains(&option.id))
+                    .filter_map(|option| option.emits.clone())
+                    .collect();
                 let picked_label = match &answer {
                     AnswerKind::Selected { option_id } if wakes_thread => options
                         .iter()
@@ -1019,6 +1141,8 @@ pub(crate) async fn answer_pending_question_placed_svc(
                     answer_is_quiet(&answer, &options),
                     quiet_reply(&answer, &options),
                     picked_label,
+                    option_events,
+                    batch.is_some_and(|b| b.index < b.headers.len().saturating_sub(1)),
                 )
             }
             Ok(None) => {
@@ -1039,7 +1163,7 @@ pub(crate) async fn answer_pending_question_placed_svc(
         };
 
     let quiet = if engine_card {
-        !wakes_thread
+        !wakes_thread && !resumes_parked_run
     } else {
         option_quiet
             && (should_emit_cc_resume_side_effects(original_channel)
@@ -1098,29 +1222,83 @@ pub(crate) async fn answer_pending_question_placed_svc(
         ..EventMeta::NONE
     };
     let trigger_decision = trigger_proposal.as_ref().map(|(_, decision)| *decision);
-    let recorded = if let Some((proposal, decision)) = trigger_proposal {
+    let trigger_start_choice = trigger_start.and_then(|request| match &answer {
+        AnswerKind::Selected { option_id } => request.choices.get(option_id),
+        _ => None,
+    });
+    let recorded = if let Some((request, choice)) = trigger_start
+        .zip(trigger_start_choice)
+        .filter(|(_, choice)| !matches!(choice, PermissionChoice::Refuse))
+    {
+        let Some(trigger_id) = request.breadth.clone() else {
+            return AnswerResult::Conflict("The trigger start request is unreadable".into());
+        };
+        match choice {
+            PermissionChoice::Grant {
+                lifetime: Lifetime::ThisThread,
+                holder: Holder::Thread { thread_id: holder },
+                breadth: GrantBreadth::Asked,
+            } if *holder == thread_id => {
+                let definition_digest = request.choices.values().find_map(|choice| match choice {
+                    PermissionChoice::GrantTriggerCodingAgent { definition_digest } => {
+                        Some(definition_digest)
+                    }
+                    _ => None,
+                });
+                let _write = engine.trigger_write_lock().lock().await;
+                let matches_definition = engine
+                    .trigger_configs
+                    .read()
+                    .unwrap()
+                    .get(&trigger_id)
+                    .is_some_and(|config| {
+                        definition_digest
+                            .is_some_and(|digest| *digest == config.definition_digest())
+                    });
+                if !matches_definition {
+                    return AnswerResult::Conflict(STALE_TRIGGER_GRANT.into());
+                }
+                let grant = ThreadEvent::PermissionGranted {
+                    permission_id: Uuid::new_v4(),
+                    action: Action::StartTriggerCodingAgent,
+                    breadth: Some(trigger_id),
+                    lifetime: Lifetime::ThisThread,
+                    holder: Holder::Thread { thread_id },
+                    request_tool_use_id: tool_use_id.clone(),
+                    picked_by: PickedBy::Tap,
+                    pattern: None,
+                };
+                engine
+                    .event_bus
+                    .emit_question_with_permission_grant(thread_id, (event, meta), placement, grant)
+                    .await
+            }
+            PermissionChoice::GrantTriggerCodingAgent { definition_digest } => {
+                engine
+                    .trigger_registry_writer()
+                    .record_coding_agent_grant_answer(
+                        trigger_id,
+                        definition_digest.clone(),
+                        thread_id,
+                        (event, meta),
+                        placement,
+                    )
+                    .await
+            }
+            _ => return AnswerResult::Conflict("Invalid trigger start choice".into()),
+        }
+    } else if let Some((proposal, decision)) = trigger_proposal {
         engine
             .trigger_registry_writer()
             .record_grant_answer(proposal, decision, thread_id, (event, meta), placement)
             .await
-    } else if let Some((position, epoch)) = placement {
-        engine
-            .event_bus
-            .emit_question_answer(thread_id, event, meta, position, epoch)
-            .await
-            .map(|result| result.is_some())
     } else {
         engine
             .event_bus
-            .emit(BusEvent::Thread {
-                thread_id,
-                event,
-                meta,
-            })
+            .emit_card_answer(thread_id, event, meta, placement, option_events)
             .await
-            .map(|result| result.is_some())
     };
-    if matches!(recorded, Ok(false)) && trigger_decision.is_some() {
+    if matches!(recorded, Ok(false)) && (trigger_decision.is_some() || trigger_start.is_some()) {
         return AnswerResult::Conflict(STALE_TRIGGER_GRANT.into());
     }
     let answer_persisted = matches!(recorded, Ok(true));
@@ -1161,7 +1339,31 @@ pub(crate) async fn answer_pending_question_placed_svc(
             start_choice,
             actor.clone(),
         );
-    } else if let Some(request) = permission_request.filter(|r| !r.action.is_trigger_grant()) {
+    } else if trigger_start.is_some() && engine_card && answer_channel == EventChannel::CODING_AGENT
+    {
+        if answer_persisted {
+            if let Some(sessions) = engine.agent_session_port() {
+                sessions
+                    .settle_trigger_start_answer(&engine, thread_id, &tool_use_id)
+                    .await;
+            }
+        }
+    } else if metered_billing.is_some()
+        && engine_card
+        && answer_channel == EventChannel::CODING_AGENT
+    {
+        if answer_persisted {
+            if let Some(sessions) = engine.agent_session_port() {
+                sessions
+                    .settle_metered_billing_answer(&engine, thread_id, &tool_use_id)
+                    .await;
+            }
+        }
+    } else if let Some(request) = permission_request.filter(|r| {
+        !r.action.is_trigger_grant()
+            && r.action != Action::StartTriggerCodingAgent
+            && r.action != Action::ContinueOnMeteredBilling
+    }) {
         match crate::engine::permission::resolve_answer(
             &engine.event_bus,
             thread_id,
@@ -1293,9 +1495,13 @@ pub(crate) async fn answer_pending_question_placed_svc(
     }
 
     if !should_emit_cc_resume_side_effects(original_channel) {
-        let had_waiter =
-            notify_and_release_waiter(&service.state.question_wait_registry, &tool_use_id, &answer)
-                .await;
+        let had_waiter = notify_and_release_waiter(
+            &service.state.question_wait_registry,
+            thread_id,
+            &tool_use_id,
+            &answer,
+        )
+        .await;
         // INVARIANT: No live in-process loop means the engine restarted while the card was
         // on screen (the chat `ask_user_question` blocks the loop on the wait
         // registry; a restart drops it). Re-enter the loop so answering RESUMES
@@ -1360,19 +1566,16 @@ pub(crate) async fn answer_pending_question_placed_svc(
     //
     // Only a waiting hook ends the live turn quietly. A card whose process died
     // must not mark the newer turn that now holds the session.
-    let more_in_batch = !matches!(answer, AnswerKind::Canceled | AnswerKind::Superseded)
+    // INVARIANT: Batch position comes from the admitted card, not from replay input.
+    let batch_continues =
+        batch_continues && !matches!(answer, AnswerKind::Canceled | AnswerKind::Superseded);
+    let live_waiter = (batch_continues || quiet)
         && service
             .state
             .question_wait_registry
-            .has_more_in_batch(&tool_use_id)
+            .has_waiter(thread_id, &tool_use_id)
             .await;
-    let quiet_wake = quiet
-        && service
-            .state
-            .question_wait_registry
-            .has_waiter(&tool_use_id)
-            .await;
-    let quiet_pick = quiet_wake.then_some(QuietPick { reply: quiet_reply });
+    let quiet_pick = (quiet && live_waiter).then_some(QuietPick { reply: quiet_reply });
     arm_question_resume_if_live(&engine.agent_sessions, thread_id, &answer, quiet_pick).await;
 
     // INVARIANT: Wake the blocked hook (if any). No-op if nothing is registered:
@@ -1385,7 +1588,13 @@ pub(crate) async fn answer_pending_question_placed_svc(
     //   really does re-fire and the endpoint's crash-recovery path reads the
     //   just-persisted UserQuestionAnswered from the DB. This is the one case
     //   that lookup still serves.
-    notify_and_release_waiter(&service.state.question_wait_registry, &tool_use_id, &answer).await;
+    notify_and_release_waiter(
+        &service.state.question_wait_registry,
+        thread_id,
+        &tool_use_id,
+        &answer,
+    )
+    .await;
 
     if !quiet {
         ensure_resume_after_answer(
@@ -1398,7 +1607,7 @@ pub(crate) async fn answer_pending_question_placed_svc(
         .await;
     }
 
-    if !more_in_batch && answer_releases_held_messages(&answer) {
+    if !(batch_continues && live_waiter) && answer_releases_held_messages(&answer) {
         engine
             .agent_host()
             .spawn_held_message_release(&engine, thread_id);
@@ -1423,18 +1632,20 @@ pub(crate) async fn answer_pending_question_placed_svc(
 /// than rely on the in-memory wake.
 async fn notify_and_release_waiter(
     waiters: &QuestionWaitRegistry,
+    thread_id: Uuid,
     tool_use_id: &str,
     answer: &AnswerKind,
 ) -> bool {
     let had_waiter = waiters
         .notify(
+            thread_id,
             tool_use_id,
             crate::engine::cc_question_wait::AnswerPayload {
                 answers: serde_json::to_value(answer).unwrap_or(serde_json::Value::Null),
             },
         )
         .await;
-    waiters.forget(tool_use_id).await;
+    waiters.forget(thread_id, tool_use_id).await;
     had_waiter
 }
 
@@ -1601,6 +1812,27 @@ async fn emit_restart_orphaned_ask_result(
         request_event_id,
     }) = ask
     {
+        match sqlx::query_scalar(
+            "SELECT jsonb_build_array(jsonb_build_object('question', payload->'question',
+                'options', payload->'options', 'multiSelect', payload->'multi_select'))
+             FROM events WHERE thread_id = $1 AND event_type = 'UserQuestionAsked'
+               AND payload->>'tool_use_id' = $2 AND payload->>'prepared_card' IS NOT NULL
+             ORDER BY sequence DESC LIMIT 1",
+        )
+        .bind(thread_id)
+        .bind(sub_tool_use_id)
+        .fetch_optional(engine.pool())
+        .await
+        {
+            Ok(Some(resolved)) => questions = resolved,
+            Ok(None) => {}
+            Err(e) => {
+                log_legacy!(
+                    "[Question] Posted card lookup failed for {thread_id}/{sub_tool_use_id}: {e}"
+                );
+                return (anchor, false);
+            }
+        }
         let mut answer_kinds: Vec<serde_json::Value> = Vec::new();
         let mut i = 0usize;
         let lookup_failed = loop {

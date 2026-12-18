@@ -1,25 +1,23 @@
 import { describe, it, expect } from 'vitest';
 import { exitCauseText, terminalStatusText } from './phase';
 
-const context = { where: 'Worktree', attachments: 2, mobile: false };
-
 describe('the terminal status line', () => {
-  it('names where the shell runs and how many devices watch it', () => {
-    const live = { kind: 'live', state: { kind: 'attached' } } as const;
-    expect(terminalStatusText(live, context)).toBe('Running in worktree · 2 devices attached');
-    expect(terminalStatusText(live, { ...context, mobile: true, attachments: 1 })).toBe('Worktree · 1 device');
+  it('stays hidden while checking, connecting, or attached', () => {
+    expect(terminalStatusText({ kind: 'checking' })).toBe('');
+    expect(terminalStatusText({ kind: 'live', state: { kind: 'connecting' } })).toBe('');
+    expect(terminalStatusText({ kind: 'live', state: { kind: 'attached' } })).toBe('');
   });
 
-  it('says nothing while it is still finding out', () => {
-    expect(terminalStatusText({ kind: 'checking' }, context)).toBe('');
+  it('says when it is reconnecting', () => {
+    expect(terminalStatusText({ kind: 'live', state: { kind: 'reconnecting', attempt: 1 } })).toBe('Reconnecting…');
   });
 
   it('says when the switch is off', () => {
-    expect(terminalStatusText({ kind: 'off' }, context)).toBe('Terminal is off.');
+    expect(terminalStatusText({ kind: 'off' })).toBe('Terminal is off.');
   });
 
   it('says what to do when the relay blocks the live connection', () => {
-    expect(terminalStatusText({ kind: 'relay-blocked', gateway: 'peer' }, context))
+    expect(terminalStatusText({ kind: 'relay-blocked', gateway: 'peer' }))
       .toContain('Open this workspace on "peer" directly');
   });
 

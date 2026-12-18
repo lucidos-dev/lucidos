@@ -70,9 +70,10 @@ export function useThreadSearch() {
     () => composeHandlers(
       openThreadSearch,
       () => {
-        const header = searchInputRef.current?.closest('.mobile-threads-header, .threads-header');
-        if (header) header.classList.add('search-active');
-        searchInputRef.current?.focus();
+        const input = searchInputRef.current;
+        input?.closest('.mobile-threads-header, .threads-header')?.classList.add('search-active');
+        input?.closest('.thread-search-bar')?.removeAttribute('inert');
+        input?.focus();
       },
     ),
     [],

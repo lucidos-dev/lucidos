@@ -3,6 +3,7 @@
 #
 #   ./scripts/e2e-github.sh <all|api|browser|wasm|embedder|confinement> [--commit <sha>] [the suite's own flags]
 #   ./scripts/e2e-github.sh main-check --commit <sha> [--attach <run-url> --branch <branch>]
+#   ./scripts/e2e-github.sh main-check --commit <sha> --dispatch-only [--branch <branch>]
 #
 # The e2e scripts hand over here unless the run must stay local (ADR 0386),
 # so call it as `./scripts/e2e.sh` and friends. Flags mean what they mean locally:
@@ -15,6 +16,8 @@
 # main-check also runs the engine, crates, script and frontend suites.
 # --attach picks up a main check run an earlier driver left going: it waits
 # for that run, reports it and cleans up, and pushes nothing.
+# --dispatch-only leaves the run and branch for a later settlement. A caller
+# can reserve a branch before dispatch so it can recover a lost run link.
 #
 # SIGTERM cancels the run and deletes its branch. SIGUSR2 detaches once the run
 # is found: the driver exits and leaves both for a later --attach.
@@ -77,6 +80,7 @@ commit=""
 commit_given=""
 attach=""
 attach_branch=""
+dispatch_only=""
 suite_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -85,6 +89,7 @@ while [ $# -gt 0 ]; do
         --commit=*) commit_given=1; commit="${1#--commit=}" ;;
         --attach) attach="${2:-}"; shift ;;
         --branch) attach_branch="${2:-}"; shift ;;
+        --dispatch-only) dispatch_only=1 ;;
         *) suite_args+=("$1") ;;
     esac
     shift
@@ -105,6 +110,10 @@ local_fallback=""
 case "$suite" in confinement | main-check) local_fallback=no-local ;; esac
 if [ -n "$attach$attach_branch" ] && [ "$suite" != main-check ]; then
     echo "e2e-github.sh: --attach and --branch pick up a main check run; they need main-check" >&2
+    exit 1
+fi
+if [ -n "$dispatch_only" ] && { [ "$suite" != main-check ] || [ -n "$attach" ]; }; then
+    echo "e2e-github.sh: --dispatch-only needs main-check and cannot be combined with --attach" >&2
     exit 1
 fi
 attach_run=""
@@ -152,7 +161,12 @@ case "$suite" in
         [ $# -eq 0 ] || refuse "an argument to main-check"
         [ -n "$commit" ] || { echo "e2e-github.sh: main-check tests a named commit; pass --commit <sha>" >&2; exit 1; }
         pre_run_exit="$E2E_GITHUB_NO_VERDICT_EXIT"
-        if [ -n "$attach$attach_branch" ]; then
+        if [ -n "$dispatch_only" ]; then
+            if [ -n "$attach_branch" ] && ! e2e_github_is_run_branch "$attach_branch"; then
+                echo "e2e-github.sh: --branch needs an e2e/<run-id> branch" >&2
+                exit "$pre_run_exit"
+            fi
+        elif [ -n "$attach$attach_branch" ]; then
             attach_run="${attach##*/}"
             if ! [[ "$attach_run" =~ ^[0-9]+$ ]] || ! e2e_github_is_run_branch "$attach_branch"; then
                 echo "e2e-github.sh: --attach needs a run URL, and --branch the run's e2e/<run-id> branch" >&2
@@ -192,6 +206,7 @@ done
 
 e2e_github_preflight "$PROJECT_DIR" "$commit" "$local_fallback" || exit "$pre_run_exit"
 # Every gh call below needs a named account, and nothing is pushed without one.
+[ -z "$dispatch_only" ] || unset GH_TOKEN
 github_auth || exit "$pre_run_exit"
 
 # ── Split the browser selection into the remote and local legs ──────────
@@ -222,32 +237,40 @@ EOF
     fi
 fi
 
-if [ -n "$attach_run" ]; then
+if [ -n "$attach_branch" ]; then
     branch="$attach_branch"
     run_id="${branch#"$E2E_GITHUB_BRANCH_PREFIX"}"
 else
     run_id="$(e2e_github_run_id)"
     branch="$(e2e_github_branch "$run_id")"
 fi
-results_dir="$PROJECT_DIR/test-results/github"
-out_dir="$results_dir/$run_id"
-mkdir -p "$results_dir"
-# Reattaching can reuse an old directory without adding a directory entry.
-# Refresh an existing directory immediately so a sweep already holding the
-# exclusive lock sees the new mtime before removing it, then coordinate under
-# the shared lock while ensuring the directory exists.
-if [ -d "$out_dir" ] && [ ! -L "$out_dir" ]; then
-    touch -cm "$out_dir" 2>/dev/null || true
-fi
-if [ ! -L "$results_dir" ]; then
-    (
-        flock_open 9 "$(prune_old_entries_lock_path "$results_dir")" sh >/dev/null 2>&1 || true
+dispatch_dir=""
+tmp_objects=""
+if [ -n "$dispatch_only" ]; then
+    dispatch_dir="$(mktemp -d "${TMPDIR:-/tmp}/lucidos-e2e-dispatch.XXXXXX")" || exit "$pre_run_exit"
+    trap 'rm -rf "$dispatch_dir"' EXIT
+    out_dir="$dispatch_dir"
+else
+    results_dir="$PROJECT_DIR/test-results/github"
+    out_dir="$results_dir/$run_id"
+    mkdir -p "$results_dir"
+    # Reattaching can reuse an old directory without adding a directory entry.
+    # Refresh an existing directory immediately so a sweep already holding the
+    # exclusive lock sees the new mtime before removing it, then coordinate under
+    # the shared lock while ensuring the directory exists.
+    if [ -d "$out_dir" ] && [ ! -L "$out_dir" ]; then
+        touch -cm "$out_dir" 2>/dev/null || true
+    fi
+    if [ ! -L "$results_dir" ]; then
+        (
+            flock_open 9 "$(prune_old_entries_lock_path "$results_dir")" sh >/dev/null 2>&1 || true
+            mkdir -p "$out_dir"
+            if [ ! -L "$out_dir" ]; then touch -cm "$out_dir"; fi
+        )
+    else
         mkdir -p "$out_dir"
         if [ ! -L "$out_dir" ]; then touch -cm "$out_dir"; fi
-    )
-else
-    mkdir -p "$out_dir"
-    if [ ! -L "$out_dir" ]; then touch -cm "$out_dir"; fi
+    fi
 fi
 request="$out_dir/e2e-request.json"
 
@@ -281,7 +304,7 @@ json.dump({
     "browser": {"projects": projects.split(), "specs": specs.split(), "pw_args": rest[split + 1:]},
 }, open(path, "w"), indent=2)
 PY
-prune_old_entries "$results_dir" "$run_id" d "$E2E_GITHUB_RUN_ID_PATTERN"
+[ -n "$dispatch_only" ] || prune_old_entries "$results_dir" "$run_id" d "$E2E_GITHUB_RUN_ID_PATTERN"
 
 echo "[e2e-github] run $run_id: remote ${remote_suites[*]:-nothing}; local Claude Code specs: ${#local_specs[@]}"
 
@@ -300,6 +323,8 @@ cleanup() {
         kill -TERM "$local_pid" 2>/dev/null
         wait "$local_pid" 2>/dev/null
     fi
+    [ -z "$tmp_objects" ] || rm -rf "$tmp_objects"
+    [ -z "$dispatch_dir" ] || rm -rf "$dispatch_dir"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -355,28 +380,61 @@ if [ -n "$attach_run" ] || [ "${#remote_suites[@]}" -gt 0 ]; then
         run_db_id="$attach_run"
         pushed_at="$(e2e_github_branch_started "$branch")"
     else
-        pushed_commit="$(e2e_github_build_commit "$PROJECT_DIR" "$request" "$run_id" "${commit:-HEAD}")" || {
+        # Keep ephemeral e2e commit objects out of the repo's .git/objects so
+        # sandboxed triggers with read-only repo access can build and push.
+        repo_objects="${GIT_OBJECT_DIRECTORY:-$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-path objects 2>/dev/null || true)}"
+        alt_objects=""
+        if [ -n "$repo_objects" ]; then
+            tmp_objects="$(mktemp -d "${TMPDIR:-/tmp}/lucidos-e2e-objects.XXXXXX")" || exit "$E2E_GITHUB_NO_VERDICT_EXIT"
+            if [[ "$repo_objects" == *[:\"\\]* ]]; then
+                quoted_repo_objects="${repo_objects//\\/\\\\}"
+                quoted_repo_objects="\"${quoted_repo_objects//\"/\\\"}\""
+            else
+                quoted_repo_objects="$repo_objects"
+            fi
+            alt_objects="$quoted_repo_objects${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}"
+        fi
+        run_with_tmp_objects() {
+            if [ -n "$tmp_objects" ]; then
+                GIT_OBJECT_DIRECTORY="$tmp_objects" \
+                GIT_ALTERNATE_OBJECT_DIRECTORIES="$alt_objects" \
+                "$@"
+            else
+                "$@"
+            fi
+        }
+        pushed_commit="$(run_with_tmp_objects e2e_github_build_commit "$PROJECT_DIR" "$request" "$run_id" "${commit:-HEAD}")" || {
             echo "ERROR: nothing was pushed." >&2
             exit "$E2E_GITHUB_NO_VERDICT_EXIT"
         }
         pushed_at="$(e2e_github_now)"
-        e2e_github_push "$PROJECT_DIR" "$pushed_commit" "$branch" || {
+        # Keep a possibly accepted push recoverable even if the reply was lost.
+        [ -z "$dispatch_only" ] || detached=1
+        run_with_tmp_objects e2e_github_push "$PROJECT_DIR" "$pushed_commit" "$branch" || {
             echo "ERROR: the push to $E2E_GITHUB_REMOTE/$branch was refused." >&2
             exit "$E2E_GITHUB_NO_VERDICT_EXIT"
         }
+        if [ -n "$tmp_objects" ]; then
+            rm -rf "$tmp_objects"
+            tmp_objects=""
+        fi
         pushed=1
-        run_db_id="$(e2e_github_find_run "$branch" "$pushed_commit")" || exit "$E2E_GITHUB_NO_VERDICT_EXIT"
+        if [ -n "$dispatch_only" ]; then
+            run_db_id="$(E2E_GITHUB_START_WAIT_SECS=15 e2e_github_find_run "$branch" "$pushed_commit")" ||
+                exit "$E2E_GITHUB_NO_VERDICT_EXIT"
+        else
+            run_db_id="$(e2e_github_find_run "$branch" "$pushed_commit")" || exit "$E2E_GITHUB_NO_VERDICT_EXIT"
+        fi
     fi
     echo "$E2E_GITHUB_LINKED_MARK$(e2e_github_run_url "$run_db_id") $branch"
+    [ -z "$dispatch_only" ] || exit 0
     # A wait that gave up exits here, and the EXIT trap then cancels the run.
     e2e_github_settle_run "$run_db_id" "$out_dir" || exit "$E2E_GITHUB_NO_VERDICT_EXIT"
     run_done=1
     run_state="$E2E_GITHUB_RUN_STATE"
     remote_rc="$E2E_GITHUB_SETTLE_RC"
-    if [ -n "$E2E_GITHUB_SETTLE_DOWNLOADED" ] && [ "$suite" = main-check ]; then
-        e2e_github_record_coverage_map "$PROJECT_DIR" "$out_dir" "$commit" "$(e2e_github_run_url "$run_db_id")"
-    fi
-    e2e_github_record_timings "$out_dir" "$run_db_id" "$suite" "$pushed_at" "$remote_rc" "$run_state"
+    e2e_github_record_settlement "$PROJECT_DIR" "$out_dir" "$run_db_id" "$suite" "$commit" \
+        "$pushed_at" "$remote_rc" "$run_state" "$E2E_GITHUB_SETTLE_DOWNLOADED"
 fi
 
 # ── Merge the local leg ──────────────────────────────────────────────────

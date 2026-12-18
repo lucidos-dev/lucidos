@@ -2,7 +2,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::core::{is_build_output_path, ArtifactManager};
-use crate::engine::text_search::{search_workspace_text, TextSearchMode, TextSearchResponse};
+use crate::engine::text_search::{TextSearchMode, TextSearchResponse};
 use crate::engine::thread_search::recency_boost;
 use crate::engine::title_match::{title_rank, TitleRank};
 
@@ -350,8 +350,13 @@ pub(super) async fn search_text(
     let _cancel_on_drop = cancelled.clone().drop_guard();
     let workspace_path = state.workspace_path.clone();
     let q = query.q.unwrap_or_default();
+    let context_service = state
+        .engine
+        .context_service()
+        .cloned()
+        .ok_or_else(|| ApiError::internal("ContextService not registered"))?;
     let response = tokio::task::spawn_blocking(move || {
-        search_workspace_text(&workspace_path, &q, query.mode, &cancelled)
+        context_service.search_workspace_text(&workspace_path, &q, query.mode, &cancelled)
     })
     .await
     .map_err(|e| ApiError::internal(format!("Text search task failed: {e}")))?

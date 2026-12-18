@@ -597,13 +597,22 @@ fn a_cancelled_bounded_clone_never_lands() {
     let target = scratch.path().join("clone");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .max_blocking_threads(1)
         .build()
         .unwrap();
     rt.block_on(async {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv().unwrap());
         let (credentials, limit) = (GitCredentials::none(), Duration::from_secs(30));
         let clone = shallow_clone_within(&url, None, &target, &credentials, limit);
         let polled = tokio::time::timeout(Duration::ZERO, clone).await;
-        assert!(polled.is_err(), "the clone cannot finish in one poll");
+        assert!(
+            polled.is_err(),
+            "the clone is queued behind the blocker and cannot finish"
+        );
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
     });
     drop(rt);
     assert_eq!(entries(scratch.path()), ["origin"]);

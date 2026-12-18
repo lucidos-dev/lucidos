@@ -195,6 +195,7 @@ async fn plugin_hooks_need_owner_confirmation_and_keep_the_disarmed_choice_until
             slug: "another".into(),
             event_type: "MessageReceived".into(),
             content_hash: "unrelated".into(),
+            mode: Default::default(),
             actor: None,
         }))
         .await
@@ -358,6 +359,7 @@ async fn plugin_hooks_report_when_an_update_leaves_a_stale_arming() {
             slug: "gate".into(),
             event_type: "MessageReceived".into(),
             content_hash: edited_hash.into(),
+            mode: Default::default(),
             actor: None,
         }))
         .await
@@ -387,6 +389,36 @@ async fn plugin_hooks_report_when_an_update_leaves_a_stale_arming() {
     assert!(!script.exists());
     assert!(armed_hooks(&pool).await.unwrap().is_empty());
     assert!(event_hook_plugin_ids(&pool).await.unwrap().is_empty());
+    drop(engine);
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn plugin_hooks_arm_observe_only_events_in_observing_mode() {
+    use crate::core::event_hooks::{HookArmMode, PROPOSAL_CHECK_EVENT};
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_mock_engine(&db).await;
+    engine
+        .event_hook_catalog
+        .set(std::sync::Arc::new(TestHooks))
+        .ok()
+        .unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let bundle = archive(
+        source.path(),
+        "plan-rule-pack",
+        "1.0.0",
+        Some((PROPOSAL_CHECK_EVENT, b"# check\n")),
+    );
+    confirm(&engine, &stage(&engine, &bundle).await).await;
+
+    let armed = armed_hooks(&pool).await.unwrap();
+    assert_eq!(armed.len(), 1);
+    assert_eq!(armed[0].slug, "gate");
+    assert_eq!(armed[0].event_type, PROPOSAL_CHECK_EVENT);
+    assert_eq!(armed[0].mode, HookArmMode::Observing);
+
     drop(engine);
     teardown_test_db(&db).await;
 }

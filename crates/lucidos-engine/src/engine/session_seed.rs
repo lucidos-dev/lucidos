@@ -49,7 +49,3 @@ pub async fn seed_branch_work(pool: &PgPool, thread_id: Uuid, repo_root: &Path, 
         );
     }
 }
-
-#[cfg(test)]
-#[path = "session_seed_tests.rs"]
-mod tests;

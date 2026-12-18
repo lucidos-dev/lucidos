@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { bestFirst, rankByTitle, titleRank, TITLE_MATCH_LEVELS, type TitleRank } from './titleMatch';
-import engineTitleMatch from '../../../../lucidos-engine/src/engine/title_match.rs?raw';
+import engineTitleMatch from '../../../../lucidos-events/src/engine/title_match.rs?raw';
 import fixture from '../../generated/title-match-fixture.json';
 
 interface FixtureCase {

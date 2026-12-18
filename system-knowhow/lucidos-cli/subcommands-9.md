@@ -124,13 +124,14 @@ $ lucidos browser forget-login --domain example.com
 ### `lucidos hooks list | choices | arm | disarm | remove`
 
 List every *event hook* under `data/hooks/` with its arming, and arm, disarm or
-remove one. Only the owner does the last three, from Settings > Event Hooks or
+remove one. Only the owner does the last three, from Settings → Event Hooks or
 this CLI. Use `choices` to find values for a declared first-message argument.
 
 ```bash
 $ lucidos hooks list
 $ lucidos hooks choices --slug require-a-ticket --argument ticket --query login
 $ lucidos hooks arm --slug require-a-plan
+$ lucidos hooks arm --slug require-a-plan --observe
 $ lucidos hooks disarm --slug require-a-plan --reason "The plan rule moved."
 $ lucidos hooks remove --slug require-a-plan
 ```
@@ -171,20 +172,25 @@ Each row also carries its arming:
 
 | Field | Meaning |
 |---|---|
-| `arm_state` | `disarmed`, `armed`, or `changed`: armed, but a file in its folder changed since, or the hook broke or left |
-| `armed` | The arming: `event_type`, `content_hash`, `armed_at` and `actor`, or `null` |
+| `arm_state` | `disarmed`, `observing`, `armed`, or `changed`: armed or observing, but a file in its folder changed since, or the hook broke or left |
+| `armed` | The arming: `event_type`, `content_hash`, `mode` (`enforcing` or `observing`), `armed_at` and `actor`, or `null` |
+| `observations_7d` | 7-day `EventHookObserved` counts (`total`, `allowed`, `refused`, `needs_input`, `timed_out`, `crashed`, `invalid_answer`, `changed`, `unavailable`) |
 | `arm_refusal` | Why `arm` would be refused now, or `null` |
 | `remove_refusal` | Why `remove` would be refused now, or `null` |
 
-A changed hook's events are refused until the owner arms the new content or
-disarms it, so an edit never switches a gate off. An armed hook whose folder
-is gone lists with `status: "missing"`. `remove` ends its arming.
+A changed enforcing hook's events are refused until the owner arms the new
+content or disarms it, so an edit never switches a gate off. A changed
+observing hook stops running without blocking and records `changed`. An armed
+hook whose folder is gone lists with `status: "missing"`. `remove` ends its
+arming.
 
-`arm` binds the hook's current content. It is refused for an invalid hook, an
-armed one, or one whose `event_type` Lucidos never asks hooks about. It asks
-about four: a thread's first `MessageReceived`, `TriggerStarted`,
-`ChangeProposed` and `ChangeApplyRequested` (`system-knowhow/event-hooks`).
-`disarm` keeps the folder.
+`arm` binds the hook's current content in `enforcing` mode, or `observing` mode
+with `--observe`. Switching between `observing` and `enforcing` requires no
+file edits. It is refused for an invalid hook, one already armed in the same
+mode, or one whose `event_type` Lucidos never asks hooks about. It asks about
+four: a thread's first `MessageReceived`, `TriggerStarted`, `ChangeProposed`
+and `ChangeApplyRequested` (`system-knowhow/event-hooks`). `disarm` keeps the
+folder.
 
 `remove` deletes `data/hooks/<slug>/`, commits that, and ends any arming. A
 link in the folder's place goes itself, never what it points at. An entry whose
@@ -197,8 +203,8 @@ they did not see.
 
 An agent's `arm`, `disarm` or `remove` needs a `--reason` and the owner's
 Allow once. The first call exits 2 and prints a request id. Ask the owner
-with it, then run the same command again. An arm names the content it allowed,
-so an edit in between asks again.
+with it, then run the same command again. An arm names the content and mode it
+allowed, so an edit or mode change in between asks again.
 
 From a terminal outside Lucidos, the request proves nothing about who sent it.
 The engine asks the owner on a card in Lucidos, and the command exits 2 with

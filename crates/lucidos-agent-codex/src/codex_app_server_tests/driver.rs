@@ -254,7 +254,13 @@ async fn successful_steer(terminal_first: bool) {
         .send(AgentInput {
             defer_on_steer_failure: false,
             text: "Finish the implementation".into(),
-            images: vec![],
+            images: vec![
+                crate::engine::types::ChatImage {
+                    base64: "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA/wAAAA==".into(),
+                    mime_type: "image/bmp".into(),
+                },
+                unreadable_attachment(),
+            ],
             uuid: first,
         })
         .unwrap();
@@ -271,8 +277,8 @@ async fn successful_steer(terminal_first: bool) {
     s.input_tx
         .send(AgentInput {
             defer_on_steer_failure: false,
-            text: "Show me the colors too".into(),
-            images: vec![],
+            text: String::new(),
+            images: vec![unreadable_attachment()],
             uuid: followup,
         })
         .unwrap();
@@ -323,15 +329,36 @@ async fn successful_steer(terminal_first: bool) {
         .find(|r| r["method"] == "turn/steer" && r["params"]["expectedTurnId"] == "turn-1")
         .expect("steer targets the live turn");
     assert_eq!(steer["params"]["threadId"], "t-1");
-    assert_eq!(
-        steer["params"]["input"][0]["text"],
-        "Show me the colors too"
+    let start = requests
+        .iter()
+        .find(|r| r["method"] == "turn/start")
+        .unwrap();
+    let initial = start["params"]["input"].as_array().unwrap();
+    assert_eq!(initial.len(), 2, "{initial:?}");
+    let text = initial[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Finish the implementation") && text.contains("omitted"),
+        "{text}"
     );
+    assert_eq!(initial[1]["type"], "localImage");
+    assert!(initial[1]["path"].as_str().unwrap().ends_with(".jpg"));
+
+    let follow_up = steer["params"]["input"].as_array().unwrap();
+    assert_eq!(follow_up.len(), 1, "{follow_up:?}");
+    assert_eq!(follow_up[0]["type"], "text");
+    assert!(follow_up[0]["text"].as_str().unwrap().contains("omitted"));
     drop(s.input_tx);
     assert!(matches!(
         next_event(&mut s.events_rx).await,
         AgentEvent::Exited { .. }
     ));
+}
+
+fn unreadable_attachment() -> crate::engine::types::ChatImage {
+    crate::engine::types::ChatImage {
+        base64: "AAAA".into(),
+        mime_type: "image/heic".into(),
+    }
 }
 
 fn stub_driver(turn_body: &str, resume: Option<&str>) -> StubSession {
@@ -353,7 +380,23 @@ fn stub_driver_with_env(
 fn stub_driver_with_timeout(
     stub: &str,
     resume: Option<&str>,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    handshake_step_timeout: std::time::Duration,
+) -> StubSession {
+    stub_driver_with_options(
+        stub,
+        resume,
+        env,
+        Some(STUB_SESSION_CONTEXT.into()),
+        handshake_step_timeout,
+    )
+}
+
+fn stub_driver_with_options(
+    stub: &str,
+    resume: Option<&str>,
     mut env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    session_context: Option<crate::runtime::agent_runtime::SessionContextBlock>,
     handshake_step_timeout: std::time::Duration,
 ) -> StubSession {
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -366,7 +409,7 @@ fn stub_driver_with_timeout(
         codex_bin: script.into_os_string(),
         worktree_path: tmp.path().to_path_buf(),
         system_prompt: Some("SYSPROMPT".into()),
-        session_context: Some(STUB_SESSION_CONTEXT.into()),
+        session_context,
         model: None,
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
@@ -1545,4 +1588,58 @@ done
             _ => {}
         }
     }
+}
+
+#[tokio::test]
+async fn first_turn_start_attaches_session_context_images() {
+    let context = crate::runtime::agent_runtime::SessionContextBlock {
+        text: STUB_SESSION_CONTEXT.into(),
+        images: vec![crate::engine::types::ChatImage {
+            base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC".into(),
+            mime_type: "image/png".into(),
+        }],
+    };
+    let mut s = stub_driver_with_options(
+        &stub_script(HAPPY_TURN_BODY),
+        None,
+        Vec::new(),
+        Some(context),
+        HANDSHAKE_STEP_TIMEOUT,
+    );
+    s.input_tx
+        .send(AgentInput {
+            defer_on_steer_failure: false,
+            text: "Continue from earlier image".into(),
+            images: vec![],
+            uuid: uuid::Uuid::new_v4(),
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            next_event(&mut s.events_rx).await,
+            AgentEvent::Result { .. }
+        ) {
+            break;
+        }
+    }
+    drop(s.input_tx);
+    assert!(matches!(
+        next_event(&mut s.events_rx).await,
+        AgentEvent::Exited { .. }
+    ));
+
+    let log = std::fs::read_to_string(&s.requests_log).unwrap();
+    let turn_start: serde_json::Value = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["method"] == "turn/start")
+        .expect("turn/start logged");
+    let items = turn_start["params"]["input"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0]["type"], "text");
+    let text = items[0]["text"].as_str().unwrap();
+    assert!(text.contains(STUB_SESSION_CONTEXT));
+    assert!(text.contains("Continue from earlier image"));
+    assert_eq!(items[1]["type"], "localImage");
+    assert!(items[1]["path"].as_str().unwrap().ends_with(".png"));
 }

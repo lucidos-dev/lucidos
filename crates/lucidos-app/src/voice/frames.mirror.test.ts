@@ -16,8 +16,10 @@ import {
   CALL_REFUSED,
   NO_ROUTE_FOR_A_CALL,
   NO_VOICE_MODEL,
-  isSettingsProblem,
+  VOICE_PROVIDER_UNCONFIGURED,
+  callSettingsSubview,
 } from './refusals';
+import { AUDIBLE_FRAME_ENERGY } from './speechGate';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '../../../..');
@@ -36,7 +38,7 @@ function enumBody(name: string): string {
   return source
     .slice(decl, end)
     .split('\n')
-    .filter((line) => !line.trim().startsWith('//'))
+    .filter((line) => !/^\s*(?:\/\/|#\[)/.test(line))
     .join('\n');
 }
 
@@ -62,16 +64,18 @@ const SERVER_SAMPLES: ServerFrame[] = [
   { type: 'session_started', audio: { sample_rate_hz: 24_000, channels: 1, encoding: 'pcm_s16le' } },
   { type: 'user_transcript', text: '' },
   { type: 'user_turn_ended', transcript: '' },
-  { type: 'talker_transcript', text: '' },
-  { type: 'talker_turn_ended' },
+  { type: 'talker_transcript', text: '', at_ms: 0, reply_event_id: '00000000-0000-0000-0000-000000000000' },
+  { type: 'talker_turn_ended', split_after_ms: 700 },
   { type: 'interrupted' },
   { type: 'session_ended', reason: 'hangup' },
   { type: 'error', message: '' },
 ];
 
 const CLIENT_SAMPLES: ClientControl[] = [
-  { type: 'barge_in' },
-  { type: 'caller_started_speaking' },
+  { type: 'barge_in', reply: 1 },
+  { type: 'playback_stopped', reply: 1, played_ms: 100 },
+  { type: 'cut_quiet', reply: 1 },
+  { type: 'caller_started_speaking', over_reply: 1 },
   { type: 'hang_up' },
 ];
 
@@ -100,17 +104,23 @@ describe('the client and the engine speak one vocabulary', () => {
     expect(SERVER_SAMPLES).toHaveLength(rust.size);
   });
 
-  it('checks the payload field the engine actually sends', () => {
+  it('checks the payload fields the engine actually sends', () => {
     const rust = variants('ServerFrame');
     for (const [tag, payload] of Object.entries(SERVER_FRAME_PAYLOAD)) {
       const fields = rust.get(tag);
       expect(fields, tag).toBeDefined();
-      expect(payload === null ? [] : [payload[0]], tag).toEqual(fields);
+      expect(payload.map(([field]) => field).sort(), tag).toEqual(fields);
     }
   });
 
-  it('sends a control with no payload, as the engine expects', () => {
-    for (const sample of CLIENT_SAMPLES) expect(keysOf(sample)).toEqual([]);
+  it('agrees with the engine on which playback frames are audible', () => {
+    const floor = source.match(/pub const AUDIBLE_FRAME_ENERGY: f64 = ([\d.]+);/);
+    expect(AUDIBLE_FRAME_ENERGY).toBe(Number(floor?.[1]));
+  });
+
+  it('sends the fields the engine expects on each control', () => {
+    const rust = variants('ClientControl');
+    for (const sample of CLIENT_SAMPLES) expect(keysOf(sample)).toEqual(rust.get(sample.type));
     expect(CLIENT_SAMPLES).toHaveLength(variants('ClientControl').size);
   });
 
@@ -127,17 +137,16 @@ describe('the client and the engine speak one vocabulary', () => {
 });
 
 describe('the reason that leads somewhere', () => {
-  const VOICE_RS = 'crates/lucidos-api/src/api/voice.rs';
-  const handler: string = readFileSync(resolve(REPO_ROOT, VOICE_RS), 'utf8');
-
-  it('is worded exactly as the engine sends it', () => {
-    expect(handler, `${NO_VOICE_MODEL} not found in ${VOICE_RS}`).toContain(NO_VOICE_MODEL);
+  it('can open settings for the configuration error sent by the engine', () => {
+    expect(source).toContain(NO_VOICE_MODEL);
+    expect(callSettingsSubview(NO_VOICE_MODEL)).toBe('models');
+    expect(source).toContain(VOICE_PROVIDER_UNCONFIGURED);
+    expect(callSettingsSubview(VOICE_PROVIDER_UNCONFIGURED)).toBe('providers');
   });
 
-  it('is the one reason the client offers a way out of', () => {
-    expect(isSettingsProblem(NO_VOICE_MODEL)).toBe(true);
+  it('keeps other errors out of settings', () => {
     for (const other of [CALL_REFUSED, NO_ROUTE_FOR_A_CALL, 'Something else went wrong.']) {
-      expect(isSettingsProblem(other), other).toBe(false);
+      expect(callSettingsSubview(other), other).toBeUndefined();
     }
   });
 });

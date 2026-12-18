@@ -103,6 +103,15 @@ impl ToolResultSplit {
         }
     }
 
+    /// A result whose text is never parsed for markers, with its own stored text.
+    pub fn literal(llm_text: String, event_text: String) -> Self {
+        Self {
+            llm_text,
+            event_stub: Some(event_text),
+            images: Vec::new(),
+        }
+    }
+
     pub fn event_text(&self) -> &str {
         self.event_stub.as_deref().unwrap_or(&self.llm_text)
     }

@@ -7,7 +7,7 @@ import { activityAction, buildTimerIsLive } from '../../store/actions/background
 import { openApplyPhase } from '../../store/actions/applyProgress';
 import { cancelApplyAllBatch } from '../../store/actions/chat-changes';
 import { LANE_PLACE_LABEL, LANE_WAITING_FOR_LANDER_LABEL } from '../../store/actions/landingLane';
-import { fixMainNow, cancelLaneBatch, closeMainCheck, removeFromLandingLane } from '../../store/actions/laneControls';
+import { cancelLaneBatch, removeFromLandingLane } from '../../store/actions/laneControls';
 import {
   LANE_GATHERING_LABEL,
   LANE_WAITING_FOR_ORIGIN_LABEL,
@@ -15,7 +15,6 @@ import {
   liveLandingLaneView,
   type LaneEntry,
   type LaneView,
-  type MainCheckLine,
 } from '../../store/actions/landingLaneRow';
 import { focusThreadOrBootstrap } from '../../store/actions/threads';
 import { openEngineVersionToast, showEngineBuildLog, triggerRebuild } from '../../store/actions/engine-update';
@@ -54,9 +53,7 @@ export interface ActivityGroupProps {
   onOpenLaneEntry: (entry: LaneEntry) => void;
   onRemoveFromLane: (changeId: string) => void;
   onCancelLaneBatch: (batchId: string) => void;
-  onOpenFixThread: (threadId: string) => void;
-  onCloseMainCheck: (checkId: string) => void;
-  onFixMain?: () => void;
+  onOpenDeferredThread: (threadId: string) => void;
   onOpenPending: () => void;
   onShowBuildLog: () => void;
 }
@@ -154,63 +151,6 @@ function threadLink(thread: ApplyThread, onOpenThread: (thread: ApplyThread) => 
   return linkRow(thread.phase, thread.title, () => onOpenThread(thread));
 }
 
-function mainCheckStatus(line: MainCheckLine, props: ActivityGroupProps): VNode {
-  switch (line.kind) {
-    case 'passing':
-      return <div key="main-check" class="brand-menu-activity-position" data-role="main-check">Main check: passing</div>;
-    case 'running':
-      return line.runUrl ? (
-        <a
-          key="main-check"
-          role="menuitem"
-          class="brand-menu-activity-position"
-          data-role="main-check"
-          href={line.runUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          Main check: running
-        </a>
-      ) : (
-        <div key="main-check" class="brand-menu-activity-position" data-role="main-check">Main check: running</div>
-      );
-    case 'red': {
-      const phase = `${line.flakyOnly ? 'Main flaky' : 'Main red'}: ${line.summary}`;
-      const fix = line.fixThread;
-      return (
-        <div key="main-check" class="brand-menu-activity-entry" data-role="main-check">
-          {fix
-            ? linkRow(phase, fix.title, () => props.onOpenFixThread(fix.threadId))
-            : <div class="brand-menu-activity-position">{phase}</div>}
-          {line.repair && (
-            <div class="brand-menu-activity-position">
-              {line.repair.state === 'running' ? 'Repair running'
-                : line.repair.state === 'waiting'
-                  ? (line.repair.waiting_on.length > 0 ? `Repair waits for ${line.repair.waiting_on.join(', ')}` : 'Repair waiting to start')
-                : 'No repair scheduled'}
-            </div>
-          )}
-          {line.repair && line.repair.state !== 'running' && (
-            <button type="button" role="menuitem" class="action-btn action-btn-secondary" onClick={props.onFixMain}>
-              Fix now
-            </button>
-          )}
-          {!line.closing && !line.flakyOnly && (
-            <button
-              type="button"
-              role="menuitem"
-              class="action-btn action-btn-secondary"
-              onClick={() => props.onCloseMainCheck(line.checkId)}
-            >
-              Close
-            </button>
-          )}
-        </div>
-      );
-    }
-  }
-}
-
 function laneStatusLines(body: LaneView, props: ActivityGroupProps): VNode[] {
   const lines: VNode[] = [];
   const { batch } = body;
@@ -249,7 +189,6 @@ function laneStatusLines(body: LaneView, props: ActivityGroupProps): VNode[] {
       </div>,
     );
   }
-  if (body.mainCheck) lines.push(mainCheckStatus(body.mainCheck, props));
   return lines;
 }
 
@@ -388,7 +327,7 @@ export function activityMenuGroup(props: ActivityGroupProps) {
             </div>
             {props.deferred.threads.map((thread) => (
               <button key={thread.id} type="button" role="menuitem" class="brand-menu-activity-link"
-                data-role="deferred-thread" onClick={() => props.onOpenFixThread(thread.id)}>
+                data-role="deferred-thread" onClick={() => props.onOpenDeferredThread(thread.id)}>
                 {thread.title}{thread.state === 'waiting_for_user_answer' ? ' (waits for your answer)' : ''}
               </button>
             ))}
@@ -464,9 +403,7 @@ export function ActivityMenuGroup({ onClose }: { onClose: () => void }) {
     },
     onRemoveFromLane: (changeId) => void removeFromLandingLane(changeId),
     onCancelLaneBatch: (batchId) => void cancelLaneBatch(batchId),
-    onOpenFixThread: openThread,
-    onCloseMainCheck: (checkId) => void closeMainCheck(checkId),
-    onFixMain: () => void fixMainNow(),
+    onOpenDeferredThread: openThread,
     onOpenPending: () => {
       onClose();
       focusPane('thread');

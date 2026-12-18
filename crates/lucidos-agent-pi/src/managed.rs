@@ -58,7 +58,7 @@ pub fn resolve_for_turn(root: &Path, override_path: Option<&str>) -> Result<Bina
         )?
         .ok_or_else(|| {
             InstallError::InvalidInstall(
-                "Install Pi in Settings → Coding agents before starting a Pi thread".into(),
+                "Install Pi in Settings → Coding Agents before starting a Pi thread".into(),
             )
         })
 }
@@ -69,12 +69,13 @@ pub async fn provider_available(routes: &ModelRoutes) -> bool {
     if routes.configured.is_empty() {
         return false;
     }
-    let menu = crate::models::pi_model_options();
+    use crate::llm::coding_agent_models::current_builtin;
+    use crate::models::pi_route;
     let candidates: Vec<_> = match routes.registry.read() {
         Ok(registry) => registry
             .iter()
-            .filter(|(model, row)| {
-                row.successor.is_none() && menu.iter().any(|opt| opt.value == **model)
+            .filter(|(_, row)| {
+                current_builtin(row) && row.routes.iter().any(|r| pi_route(r.provider))
             })
             .flat_map(|(model, row)| {
                 row.routes

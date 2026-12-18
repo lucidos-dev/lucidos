@@ -69,3 +69,40 @@ test('the ladder fits the phone and a held rung drags to a new place', async ({ 
   expect((await names())[0]).not.toBe(before[0]);
   expect(writes, 'one drag, one write').toHaveLength(1);
 });
+
+test('finds and enables an unestimated Codex effort without scrolling the catalogue', async ({ page }) => {
+  const key = 'intelligence_ladder_codex';
+  await assertHealthy(page);
+  await navigateToApp(page);
+  await openSettingsView(page, 'intelligence');
+  const section = page.locator('.ladder-section', {
+    has: page.locator('[data-search-anchor="intelligence:ladder-codex"]'),
+  });
+  await section.getByRole('textbox', { name: 'Find a model or effort' }).fill('6.3 astra');
+  await expect(section.getByRole('status')).toHaveText('No matching rungs');
+  const off = section.getByRole('button', { name: /^Off \(\d+\)$/ });
+  const offCount = Number(/\((\d+)\)/.exec(await off.innerText())![1]);
+  expect(offCount, 'every Astra effort is off').toBeGreaterThanOrEqual(5);
+  await off.click();
+  const group = section.getByRole('group', { name: 'GPT-6.3 Astra', exact: true });
+  await expect(group.getByText('Not estimated', { exact: true })).toHaveCount(1);
+  await expect(group.getByRole('checkbox')).toHaveCount(offCount);
+  await expect.poll(() => section.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+
+  await section.getByRole('button', { name: 'Filter by effort' }).click();
+  await page.locator('.dropdown-option').getByText('Effort: max', { exact: true }).click();
+  await expect(group.getByRole('checkbox')).toHaveCount(1);
+  const max = section.getByRole('checkbox', { name: 'GPT-6.3 Astra at max on the ladder', exact: true });
+  const toggle = group.locator('label.toggle-switch');
+  await toggle.evaluate(element => element.scrollIntoView({ block: 'center' }));
+  try {
+    const saved = page.waitForResponse(res => res.request().method() === 'PUT' && res.url().includes(`key=${key}`));
+    await toggle.click();
+    expect((await saved).ok()).toBe(true);
+    await expect(max).toHaveCount(0);
+    await section.getByRole('button', { name: 'On (1)' }).click();
+    await expect(max).toBeChecked();
+  } finally {
+    await apiRequest(page).delete(`/api/v1/preferences?key=${key}`);
+  }
+});

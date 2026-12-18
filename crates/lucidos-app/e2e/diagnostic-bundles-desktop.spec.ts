@@ -130,7 +130,7 @@ test('the owner diagnostic journeys require ADR 0883 approval and load real dest
     await expect(settingsDialog.getByText('Your note is sent as you wrote it.', { exact: false })).toBeVisible();
     const send = settingsDialog.getByRole('button', { name: 'Send', exact: true });
     await send.click();
-    await expect(settingsDialog.getByRole('alert')).toHaveText('502 The receiving workspace is not running');
+    await expect(settingsDialog.getByRole('alert')).toHaveText('The receiving workspace is not running');
     await expect(send).toBeEnabled();
     await expect(settingsDialog.getByRole('button', { name: 'Save to file' })).toBeEnabled();
     await expect(count).toBeVisible();

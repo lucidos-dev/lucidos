@@ -89,6 +89,7 @@ const { refreshLlmConfigured } = await import('./entityReferences');
 const { loadReleaseNotices } = await import('./releaseNotices');
 const { loadGatewayUsers } = await import('./gatewayUsers');
 const { loadReaderDevices } = await import('./reader-devices');
+const { CHAT_LADDER_PREF, LADDER_PREFS } = await import('../intelligenceLadderPrefs');
 
 describe('handleGlobalEvent — preference events refresh the preferences cache', () => {
   beforeEach(() => {
@@ -122,6 +123,17 @@ describe('handleGlobalEvent — preference events refresh the preferences cache'
     await Promise.resolve();
     expect(syncClientUpdateFromBuild).not.toHaveBeenCalled();
   });
+});
+
+it('refreshes only the coding-agent picker whose ladder preference changed', () => {
+  const codex = LADDER_PREFS.codex;
+  const claude = LADDER_PREFS['claude-code'];
+  const before = [codex.version.peek(), claude.version.peek()];
+  handleGlobalEvent('PreferencesChanged', { key: CHAT_LADDER_PREF, value: null });
+  expect([codex.version.peek(), claude.version.peek()]).toEqual(before);
+  handleGlobalEvent('PreferencesChanged', { key: codex.ladder, value: null });
+  expect(codex.version.peek()).toBe(before[0] + 1);
+  expect(claude.version.peek()).toBe(before[1]);
 });
 
 describe('handleGlobalEvent: a preference change re-reads the release notices', () => {

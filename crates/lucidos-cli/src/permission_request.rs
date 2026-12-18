@@ -79,7 +79,12 @@ pub(crate) fn send_and_report(
     let text = resp
         .text()
         .map_err(|e| format!("Failed to read response body: {e}"))?;
-    match reply(method, url, status, &text)? {
+    report(method, url, status, &text)
+}
+
+/// Print one act's reply, or name the permission it needs.
+pub(crate) fn report(method: &str, url: &str, status: u16, text: &str) -> Result<u8, BoxError> {
+    match reply(method, url, status, text)? {
         Reply::Done(body) => {
             println!("{}", if body.is_empty() { "Done." } else { &body });
             Ok(0)

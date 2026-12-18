@@ -122,19 +122,27 @@ for future runs. The review does not run the trigger.
 
 To revoke program scopes through the trigger update API, send `revoke_program_grants` with the listed patterns.
 
-A coding-agent thread needs the trigger's coding-agent grant to start. It uses the workspace's coding-agent permissions for its own commands.
+A coding-agent thread needs authorization for every trigger that fed it. It uses the workspace's coding-agent permissions for its own commands.
 
 ### Coding-agent grant
 
-A trigger's runs may start a *coding-agent thread* only when the trigger holds the **coding-agent grant** (`coding_agent_grant`, default `false`). It applies to intent and script triggers alike, since a script can start a thread through the CLI. Without it, the spawn is refused and the run fails with a notification naming the trigger and the missing grant.
+A trigger's standing **coding-agent grant** (`coding_agent_grant`, default `false`) authorizes its runs to start *coding-agent threads*. It covers intent and script triggers.
+
+When `run_coding_agent` encounters an ungranted trigger, the calling chat thread opens a *Coding agent permission* card before creating a thread. *Allow for this thread* authorizes the trigger for work traced through this thread. *Always allow for this trigger* enables the standing grant. *Don't allow* declines the start. A coding-agent thread that encounters a missing grant at start or resume opens the same card and waits for the user's decision.
+
+The thread grant covers the trigger definition on the card, including later fires that continue the thread. The source workspace checks grants before forwarding a start to another workspace. An accepted start follows the destination workspace's remote-start policy.
+
+HTTP and CLI calls return 403 before creating a thread if the caller lacks authorization. For scheduled scripts that start coding agents, the standing grant lets the script run unattended.
 
 The engine traces each coding-agent run to its cause. A child, a top-level spawn or a CLI spawn from a trigger's run all count as that trigger's, however many threads lie between. Moving a thread to top level does not change its cause. A thread a webhook started never starts a coding agent, and neither does anything it spawns.
 
-A trigger whose fire continues another trigger's thread (a shared continue key) needs the grant too, since its input steers that thread's agents. Once such a trigger is deleted, nobody can grant it, so that thread starts no more coding agents: archive it.
+A trigger whose fire continues another trigger's thread (a shared continue key) needs authorization too, since its input steers that thread's agents. Once such a trigger is deleted, that thread starts no more coding agents.
 
 **An agent's edit to the work clears the trigger's grants.** The user granted the trigger as it was. So when an agent or an app frame changes a granted trigger's `run`, `on` or `mcp_servers`, the edit lands. The coding-agent grant and program grants drop, and the reply says so. **Tell the user plainly** that the grants are gone, and ask them to grant what the new version needs if they trust it. A rename, a pause or the user's own edit keeps them.
 
-**Only the user grants it.** The user ticks *Allow coding agents* in the trigger's settings. The `triggers` LLM tool cannot set it. The HTTP API, CLI and SDK refuse `true` from an agent or an app frame when the trigger lacks it, and accept `false` from anyone. A plugin's `trigger.toml` never sets it, and a batch's `trigger_grant` item asks the user for coding-agent access. So when a trigger's intent needs a coding agent, **tell the user** to tick it, and say what steers the trigger: its coding agents hold every grant the user gave coding agents.
+**Only the user grants it.** The user can also tick *Allow coding agents* in the trigger's settings or confirm a batch with a `trigger_grant` item. The `triggers` LLM tool cannot set it. The HTTP API, CLI and SDK refuse `true` from an agent or an app frame when the trigger lacks it, and accept `false` from anyone. A plugin's `trigger.toml` never sets it.
+
+When discussing a grant with the user, name what steers the trigger. Its coding agents hold every grant the user gave coding agents.
 
 **An *unattested caller* gets a 403 when it tries to widen a grant or change the work a granted trigger runs.** A script holding only the machine-local token is unattested. Use the Lucidos app, or use a trigger so the job runs as an agent.
 

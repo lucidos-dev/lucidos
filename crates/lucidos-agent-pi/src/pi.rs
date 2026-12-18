@@ -1,6 +1,7 @@
 //! The Pi runtime: one `pi --mode rpc` process per session. [`PiTracker`]
 //! decides what each record means, and this file owns the process around it.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
@@ -31,12 +32,39 @@ use super::spawn_env::{
 use super::spawn_env::{format_exit_status, EXIT_AFTER_STDOUT_EOF_GRACE, GROUP_TEARDOWN_GRACE};
 use crate::engine::start_failure::AgentStartFailure;
 use crate::engine::thread_events::billing_provider::BillingProvider;
-use crate::llm::model_registry::{ModelRegistry, ProviderKind};
+use crate::engine::thread_events::{TurnEndFacts, TurnEndStatus};
+use crate::engine::types::{ChatImage, ChatImageExt as _};
+use crate::llm::model_registry::{self, ModelRegistry, ProviderKind};
 use crate::llm::LlmProvider;
 use crate::managed;
-use crate::models::pi_model_options;
+use crate::models::model_allowed;
 
 type LlmHandle = std::sync::Arc<std::sync::RwLock<std::sync::Arc<dyn LlmProvider>>>;
+
+pub(super) async fn fit_prompt_images(text: &mut String, images: Vec<ChatImage>) -> Vec<ChatImage> {
+    let count = images.len();
+    if count == 0 {
+        return images;
+    }
+    let fitted = tokio::task::spawn_blocking(move || {
+        images
+            .into_iter()
+            .filter_map(|image| image.try_fit_for_llm().ok())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let omitted = count - fitted.len();
+    if omitted > 0 {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!(
+            "[{omitted} unreadable image attachment(s) omitted.]"
+        ));
+    }
+    fitted
+}
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -173,9 +201,17 @@ impl AgentRuntime for PiRuntime {
             agent_version: binary.version,
             read_only_review: args.read_only_review,
         };
+        let clamped_effort = args
+            .model
+            .zip(args.reasoning_effort)
+            .and_then(|(model, effort)| {
+                crate::models::clamp_pi_effort(&self.registry, Some(&configured), model, effort)
+            });
         let recorder = CallRecorder {
             calls,
-            reasoning_effort: args.reasoning_effort.map(str::to_string),
+            reasoning_effort: clamped_effort,
+            model_registry: self.registry.clone(),
+            configured_providers: configured,
             last_provider: None,
         };
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -240,11 +276,15 @@ pub(super) fn launch(
     let args = launch.args;
     let model = args
         .model
-        .filter(|model| pi_model_options().iter().any(|row| row.value == *model))
+        .filter(|model| model_allowed(launch.model_registry, model, Some(model)))
         .ok_or_else(|| match args.model {
             Some(model) => format!("Pi does not offer model '{model}'"),
             None => "A Pi session needs a model".to_string(),
         })?;
+    key.pin_model(model);
+    if let Some(provider) = args.approved_billing_provider {
+        key.pin_billing_provider(provider);
+    }
     let port = crate::core::base_path::api_port()
         .ok_or("Pi reaches its model through the engine, and LUCIDOS_API_PORT is not set")?;
     let api_v1_origin = format!(
@@ -263,6 +303,7 @@ pub(super) fn launch(
         system_prompt: args.system_prompt,
         model_registry: launch.model_registry,
         configured_providers: launch.configured_providers,
+        pinned_model: Some(model),
     })?;
     let nonce = uuid::Uuid::new_v4().simple().to_string();
 
@@ -273,11 +314,19 @@ pub(super) fn launch(
         .sandbox
         .opening_read_only(&profile.dir)
         .command(launch.binary)?;
+    let clamped_effort = args.reasoning_effort.and_then(|effort| {
+        crate::models::clamp_pi_effort(
+            launch.model_registry,
+            Some(launch.configured_providers),
+            model,
+            effort,
+        )
+    });
     cmd.args(argv(&ArgvInputs {
         profile: &profile,
         wire_family: launch.wire_family,
         model,
-        reasoning_effort: args.reasoning_effort,
+        reasoning_effort: clamped_effort.as_deref(),
         session: launch.session,
         read_only_review: args.read_only_review,
     }))
@@ -350,6 +399,8 @@ pub(super) struct DriverChannels {
 pub(super) struct CallRecorder {
     pub calls: RouteCalls,
     pub reasoning_effort: Option<String>,
+    pub model_registry: ModelRegistry,
+    pub configured_providers: Vec<ProviderKind>,
     pub(super) last_provider: Option<BillingProvider>,
 }
 
@@ -371,7 +422,7 @@ impl CallRecorder {
         self.emit(calls, None, events_tx);
     }
 
-    fn emit(
+    pub(super) fn emit(
         &mut self,
         calls: Vec<RouteCall>,
         mut api_call_id: Option<String>,
@@ -384,11 +435,54 @@ impl CallRecorder {
                     attribution: crate::billing::routed(call.provider),
                 });
             }
+            let chosen = route_provider_kind(call.provider);
+            let context_window = model_registry::resolve_route(
+                &self.model_registry,
+                &call.model,
+                chosen,
+                |provider| {
+                    chosen == Some(provider) || self.configured_providers.contains(&provider)
+                },
+            )
+            .ok()
+            .map(|route| {
+                route
+                    .context_window
+                    .unwrap_or_else(|| model_registry::context_window_from_prefix(&route.wire_id))
+            });
             let id = api_call_id
                 .take()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let _ = events_tx.send(usage_event(call, id, self.reasoning_effort.clone()));
+            let _ = events_tx.send(usage_event(
+                call,
+                id,
+                self.reasoning_effort.clone(),
+                context_window,
+            ));
         }
+    }
+}
+
+fn route_provider_kind(provider: BillingProvider) -> Option<ProviderKind> {
+    match provider {
+        BillingProvider::Anthropic | BillingProvider::AnthropicSubscription => {
+            Some(ProviderKind::Anthropic)
+        }
+        BillingProvider::Vertex => Some(ProviderKind::Vertex),
+        BillingProvider::Openai => Some(ProviderKind::OpenAi),
+        BillingProvider::ChatgptPlan => Some(ProviderKind::ChatGptPlan),
+        BillingProvider::GithubCopilot => Some(ProviderKind::GitHubCopilot),
+        BillingProvider::OpenRouter => Some(ProviderKind::OpenRouter),
+        BillingProvider::XAi => Some(ProviderKind::XAi),
+        BillingProvider::OpencodeFree => Some(ProviderKind::OpenCodeFree),
+        BillingProvider::Local => Some(ProviderKind::Local),
+        BillingProvider::ClaudeGateway => Some(ProviderKind::ClaudeGateway),
+        BillingProvider::Bedrock
+        | BillingProvider::Foundry
+        | BillingProvider::Typesafe
+        | BillingProvider::CloudflareWorkersAi
+        | BillingProvider::SystemOneCustom
+        | BillingProvider::GoogleAi => None,
     }
 }
 
@@ -398,20 +492,31 @@ pub(super) fn usage_event(
     call: RouteCall,
     api_call_id: String,
     reasoning_effort: Option<String>,
+    context_window: Option<usize>,
 ) -> AgentEvent {
+    let model = call.served_model.unwrap_or(call.model);
+    let Some(usage) = call.usage.api_usage() else {
+        return AgentEvent::UsageUnknown {
+            model,
+            api_call_id,
+            duration_ms: call.duration_ms,
+            reasoning_effort,
+            context_window,
+        };
+    };
     AgentEvent::Usage {
-        model: Some(call.model),
-        input_tokens: call.usage.uncached_input_tokens(),
-        output_tokens: call.usage.output_tokens,
-        cache_read_tokens: call.usage.cache_read_tokens,
-        cache_creation_tokens: call.usage.cache_creation_tokens,
-        cache_creation_1h_tokens: call.usage.cache_creation_1h_tokens,
+        model: Some(model),
+        input_tokens: usage.uncached_input_tokens(),
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_creation_tokens: usage.cache_creation_tokens,
+        cache_creation_1h_tokens: usage.cache_creation_1h_tokens,
         parent_tool_use_id: None,
         api_call_id: Some(api_call_id),
         duration_ms: Some(call.duration_ms),
         reasoning_effort,
-        reported_cost_micro_usd: call.usage.reported_cost_micro_usd,
-        context_window: None,
+        reported_cost_micro_usd: usage.reported_cost_micro_usd,
+        context_window,
     }
 }
 
@@ -482,7 +587,7 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
 pub(super) async fn driver_task(
     mut child: Child,
     secrets: Vec<String>,
-    spawn: TrackerSpawn,
+    mut spawn: TrackerSpawn,
     channels: DriverChannels,
     cancel: CancellationToken,
 ) {
@@ -499,17 +604,32 @@ pub(super) async fn driver_task(
     // INVARIANT: Read while pi runs. An undrained stderr pipe blocks pi mid-write.
     let stderr = StderrTail::spawn(child.stderr.take().expect("piped stderr"), secrets);
 
+    let mut cancelled = false;
+    let mut pending_context_fit = spawn
+        .session_context
+        .as_ref()
+        .is_some_and(|context| !context.images.is_empty())
+        .then(|| {
+            let mut context = spawn.session_context.take().expect("checked is_some");
+            tokio::spawn(async move {
+                let images = std::mem::take(&mut context.images);
+                context.images = fit_prompt_images(&mut context.text, images).await;
+                context
+            })
+        });
+    let mut pending_input_fit: Option<(uuid::Uuid, tokio::task::JoinHandle<AgentInput>)> = None;
+    let mut queued_inputs: VecDeque<AgentInput> = VecDeque::new();
+
     let mut tracker = PiTracker::new(spawn);
     let mut steps = tracker.start();
     let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let mut cancelled = false;
     let mut stdout_closed = false;
     // INVARIANT: Set once `child.wait()` reaped pi. It gates the group kill below.
     let mut reaped = false;
     let mut natural_exit = None;
     let mut exit_drain = None;
 
-    loop {
+    while !cancelled {
         if apply(
             std::mem::take(&mut steps),
             &events_tx,
@@ -522,23 +642,167 @@ pub(super) async fn driver_task(
         }
         tokio::select! {
             // INVARIANT: Inputs come before records, so a record that fails the session
-            // still answers every input the engine already sent.
+            // still answers every input the engine already sent. Stop comes before
+            // background fit completions so a completed fit cannot overtake a pending
+            // Stop while the handshake is still running.
             biased;
             _ = cancel.cancelled() => {
                 cancelled = true;
                 break;
             }
             input = input_rx.recv() => match input {
-                Some(input) => steps = tracker.on_input(input),
+                Some(input) => {
+                    queued_inputs.push_back(input);
+                    drain_queued_inputs(
+                        &mut queued_inputs,
+                        pending_context_fit.is_some(),
+                        &mut pending_input_fit,
+                        &mut tracker,
+                        &mut steps,
+                    );
+                }
                 None => {
                     cancelled = true;
                     break;
                 }
             },
-            Some(ControlRequest::Interrupt) = control_rx.recv() => steps = tracker.on_interrupt(),
-            Some(request) = withdraw_rx.recv() => steps = tracker.on_withdraw(request),
+            Some(ControlRequest::Interrupt) = control_rx.recv() => {
+                if pending_context_fit.is_some() {
+                    while let Some(input) = queued_inputs.pop_front() {
+                        let _ = events_tx.send(AgentEvent::InputRejected { input: input.uuid });
+                    }
+                    while let Ok(input) = input_rx.try_recv() {
+                        let _ = events_tx.send(AgentEvent::InputRejected { input: input.uuid });
+                    }
+                    let _ = events_tx.send(AgentEvent::Result {
+                        text: String::new(),
+                        duration_ms: 0,
+                        error: None,
+                        provider_error: None,
+                        turn_end: Some(TurnEndFacts::of_status(TurnEndStatus::Interrupted)),
+                    });
+                } else if tracker.is_idle() {
+                    if pending_input_fit.is_some() || !queued_inputs.is_empty() {
+                        if let Some((uuid, handle)) = pending_input_fit.take() {
+                            handle.abort();
+                            let _ = events_tx.send(AgentEvent::InputRejected { input: uuid });
+                        }
+                        while let Some(input) = queued_inputs.pop_front() {
+                            let _ = events_tx.send(AgentEvent::InputRejected { input: input.uuid });
+                        }
+                        while let Ok(input) = input_rx.try_recv() {
+                            let _ = events_tx.send(AgentEvent::InputRejected { input: input.uuid });
+                        }
+                        let _ = events_tx.send(AgentEvent::Result {
+                            text: String::new(),
+                            duration_ms: 0,
+                            error: None,
+                            provider_error: None,
+                            turn_end: Some(TurnEndFacts::of_status(TurnEndStatus::Interrupted)),
+                        });
+                    } else {
+                        steps = tracker.on_interrupt();
+                    }
+                } else {
+                    // An active turn is running; interrupt it while preserving any
+                    // follow-up still being prepared so it runs afterward, matching
+                    // Pi's normal Stop path.
+                    steps = tracker.on_interrupt();
+                }
+            }
+            res = async { pending_context_fit.as_mut().expect("guarded").await }, if pending_context_fit.is_some() => {
+                pending_context_fit = None;
+                if let Ok(context) = res {
+                    tracker.set_fitted_session_context(context);
+                }
+                drain_queued_inputs(
+                    &mut queued_inputs,
+                    false,
+                    &mut pending_input_fit,
+                    &mut tracker,
+                    &mut steps,
+                );
+            }
+            Some(request) = withdraw_rx.recv() => {
+                while let Ok(input) = input_rx.try_recv() {
+                    queued_inputs.push_back(input);
+                }
+                if pending_input_fit
+                    .as_ref()
+                    .is_some_and(|(uuid, _)| *uuid == request.input_uuid)
+                {
+                    if let Some((_, handle)) = pending_input_fit.take() {
+                        handle.abort();
+                    }
+                    let _ = request.reply.send(
+                        crate::runtime::agent_runtime::InputWithdrawal::Withdrawn,
+                    );
+                } else if let Some(at) = queued_inputs
+                    .iter()
+                    .position(|input| input.uuid == request.input_uuid)
+                {
+                    queued_inputs.remove(at);
+                    let _ = request.reply.send(
+                        crate::runtime::agent_runtime::InputWithdrawal::Withdrawn,
+                    );
+                } else {
+                    steps.extend(tracker.on_withdraw(request));
+                }
+                drain_queued_inputs(
+                    &mut queued_inputs,
+                    pending_context_fit.is_some(),
+                    &mut pending_input_fit,
+                    &mut tracker,
+                    &mut steps,
+                );
+            }
+            res = async { (&mut pending_input_fit.as_mut().expect("guarded").1).await }, if pending_input_fit.is_some() => {
+                let (uuid, _) = pending_input_fit.take().expect("guarded");
+                let mut withdrawn = false;
+                while let Ok(request) = withdraw_rx.try_recv() {
+                    while let Ok(input) = input_rx.try_recv() {
+                        queued_inputs.push_back(input);
+                    }
+                    if request.input_uuid == uuid {
+                        withdrawn = true;
+                        let _ = request.reply.send(
+                            crate::runtime::agent_runtime::InputWithdrawal::Withdrawn,
+                        );
+                    } else if let Some(at) = queued_inputs
+                        .iter()
+                        .position(|input| input.uuid == request.input_uuid)
+                    {
+                        queued_inputs.remove(at);
+                        let _ = request.reply.send(
+                            crate::runtime::agent_runtime::InputWithdrawal::Withdrawn,
+                        );
+                    } else {
+                        steps.extend(tracker.on_withdraw(request));
+                    }
+                }
+                if !withdrawn {
+                    match res {
+                        Ok(input) => steps.extend(tracker.on_input(input)),
+                        Err(_) => {
+                            let _ = events_tx.send(AgentEvent::InputRejected { input: uuid });
+                        }
+                    }
+                }
+                drain_queued_inputs(
+                    &mut queued_inputs,
+                    pending_context_fit.is_some(),
+                    &mut pending_input_fit,
+                    &mut tracker,
+                    &mut steps,
+                );
+            }
             line = lines_rx.recv() => match line {
-                Some(line) => steps = tracker.on_line(&line),
+                Some(line) => {
+                    tracker.set_driver_pending_inputs(
+                        pending_input_fit.is_some() || !queued_inputs.is_empty(),
+                    );
+                    steps = tracker.on_line(&line);
+                }
                 None => {
                     stdout_closed = true;
                     break;
@@ -554,10 +818,25 @@ pub(super) async fn driver_task(
             }
             _ = sleep_until(exit_drain) => break,
             _ = tokio::time::sleep_until(handshake_deadline), if !tracker.is_ready() => {
+                tracker.set_driver_pending_inputs(
+                    pending_input_fit.is_some() || !queued_inputs.is_empty(),
+                );
+                if let Some((_, handle)) = pending_input_fit.take() {
+                    handle.abort();
+                }
+                queued_inputs.clear();
                 steps = tracker.fail(HANDSHAKE_TIMEOUT_ERROR.to_string());
             }
         }
     }
+    let had_pending_inputs = pending_input_fit.is_some() || !queued_inputs.is_empty();
+    if let Some(handle) = pending_context_fit.take() {
+        handle.abort();
+    }
+    if let Some((_, handle)) = pending_input_fit.take() {
+        handle.abort();
+    }
+    queued_inputs.clear();
 
     if stdout_closed && !reaped {
         if let Ok(Ok(status)) =
@@ -592,6 +871,7 @@ pub(super) async fn driver_task(
     recorder.record_last(&events_tx).await;
 
     if !cancelled {
+        tracker.set_driver_pending_inputs(had_pending_inputs);
         while let Ok(input) = input_rx.try_recv() {
             tracker.accept(input);
         }
@@ -616,6 +896,34 @@ pub(super) async fn driver_task(
             stderr_tail,
         },
     });
+}
+
+fn drain_queued_inputs(
+    queued_inputs: &mut VecDeque<AgentInput>,
+    fitting_context: bool,
+    pending_input_fit: &mut Option<(uuid::Uuid, tokio::task::JoinHandle<AgentInput>)>,
+    tracker: &mut PiTracker,
+    steps: &mut Vec<Step>,
+) {
+    if fitting_context || pending_input_fit.is_some() {
+        return;
+    }
+    while let Some(mut input) = queued_inputs.pop_front() {
+        if input.images.is_empty() {
+            steps.extend(tracker.on_input(input));
+        } else {
+            let uuid = input.uuid;
+            *pending_input_fit = Some((
+                uuid,
+                tokio::spawn(async move {
+                    let images = std::mem::take(&mut input.images);
+                    input.images = fit_prompt_images(&mut input.text, images).await;
+                    input
+                }),
+            ));
+            break;
+        }
+    }
 }
 
 #[cfg(test)]

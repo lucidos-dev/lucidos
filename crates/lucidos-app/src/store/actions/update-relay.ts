@@ -3,13 +3,11 @@ import {
   loadRelayedUpdate,
   saveRelayedUpdate,
   settleRelay,
-  type RelaySettlement,
+  type RelayNews,
 } from '../updateRelay';
 import { getGatewayStatus, type GatewayStatus } from '../../api/client/control';
 
 const RELAY_POLL_MS = 2_000;
-
-export type RelayNews = Exclude<RelaySettlement, { kind: 'waiting' }>;
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let listener: ((news: RelayNews) => void) | null = null;
@@ -25,12 +23,14 @@ export function watchRelayedUpdate(marker: RelayedUpdate, onNews: (news: RelayNe
   schedule();
 }
 
-export function resumeRelayedUpdate(onNews: (news: RelayNews) => void): void {
+export function resumeRelayedUpdate(onNews: (news: RelayNews) => void): RelayedUpdate | null {
+  if (relayedUpdate.value) return null;
   const marker = loadRelayedUpdate();
-  if (!marker || relayedUpdate.value) return;
+  if (!marker) return null;
   relayedUpdate.value = marker;
   listener = onNews;
   void lookOnce();
+  return marker;
 }
 
 export async function refreshUpdateRelay(): Promise<void> {
@@ -61,9 +61,13 @@ async function lookOnce(): Promise<void> {
   if (status) updateRelay.value = status.update_relay ?? null;
   const settled = settleRelay(marker, status, Date.now());
   if (settled.kind === 'waiting' || settled.kind === 'progress') {
+    if (settled.marker !== marker) setMarker(settled.marker);
     schedule();
-  } else {
-    setMarker(null);
+    if (settled.kind === 'progress') listener?.({ kind: 'progress', frame: settled.frame });
+    return;
   }
-  if (settled.kind !== 'waiting') listener?.(settled);
+  const onNews = listener;
+  listener = null;
+  setMarker(null);
+  onNews?.(settled);
 }

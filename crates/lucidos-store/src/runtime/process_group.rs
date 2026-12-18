@@ -328,7 +328,7 @@ mod tests {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args([
             "-c",
-            "(trap '' TERM; exec sleep 60) & echo $!; exec sleep 60",
+            "sh -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\"; exec sleep 60' & exec sleep 60",
         ]);
         cmd.stdout(std::process::Stdio::piped());
         isolate_in_process_group(&mut cmd);
@@ -345,9 +345,6 @@ mod tests {
             .trim()
             .parse()
             .expect("valid descendant pid");
-
-        // Give the subshell a moment to install its TERM trap and exec sleep.
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let start = Instant::now();
         graceful_kill_child_process_group(pid, Duration::from_millis(300)).await;

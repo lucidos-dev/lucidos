@@ -5,7 +5,11 @@ edition.workspace = true
 
 [features]
 # Shares fixtures with the orchestration and agent API test targets.
-test-support = ["lucidos-events/test-support", "lucidos-store/test-support"]
+test-support = [
+    "lucidos-events/test-support",
+    "lucidos-store/test-support",
+    "lucidos-local-token/test-support",
+]
 real-embedder-tests = []
 # Keeps the disposable e2e workspace from opening the real grant migration flow.
 e2e-test-hooks = ["lucidos-store/e2e-test-hooks"]

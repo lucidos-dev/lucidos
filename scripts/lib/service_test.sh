@@ -31,6 +31,8 @@ unset LUCIDOS_BIND
 
 # shellcheck source=scripts/lib/service.sh
 source "$SCRIPT_DIR/service.sh"
+# shellcheck source=scripts/lib/storage_root.sh
+source "$SCRIPT_DIR/storage_root.sh"
 # shellcheck source=scripts/lib/loopback_curl.sh
 source "$SCRIPT_DIR/loopback_curl.sh"
 # shellcheck source=scripts/lib/release_staging.sh
@@ -440,7 +442,7 @@ if has "$UNIT2" 'WorkingDirectory=/p/50%% full/test'; then pass "WorkingDirector
 
 echo ""
 echo "test: the shell recognizes the native managed workspace marker"
-marker="$(grep 'const INSTALL_MARKER:' "$PROJECT_DIR/crates/lucidos-gateway/src/workspace_storage.rs" | cut -d '"' -f2)"
+marker="$(grep 'const INSTALL_MARKER:' "$PROJECT_DIR/crates/lucidos-gateway-storage/src/workspace_storage.rs" | cut -d '"' -f2)"
 marker_test="$(mktemp -d)"
 if [ -n "$marker" ] && touch "$marker_test/$marker" && service_install_has_managed_workspaces "$marker_test"; then
     pass "managed install marker agrees with the gateway"

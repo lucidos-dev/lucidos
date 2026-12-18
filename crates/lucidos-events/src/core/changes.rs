@@ -166,6 +166,7 @@ impl From<&crate::core::git::MergeProbe> for ConflictPrediction {
 pub struct PendingApplyOutlook {
     pub phase_started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub predicted_conflict: ConflictPrediction,
+    pub hardening_satisfied: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,8 +248,12 @@ impl Change {
     }
 
     pub fn needs_hardening(&self) -> bool {
-        let owns_hardening = self.thread_state().is_some_and(|t| t.owns_hardening);
-        !owns_hardening && crate::core::git::needs_hardening(self.hardened, &self.files)
+        match &self.state {
+            ChangeStatusData::Pending { thread, apply, .. } => {
+                !thread.owns_hardening && !apply.hardening_satisfied
+            }
+            _ => false,
+        }
     }
 
     pub fn apply_ready(&self) -> bool {

@@ -82,11 +82,6 @@ async fn shutdown_signal(
     ));
     let teardown_actor = engine.begin_teardown();
 
-    let main_check_stopped = {
-        let engine = engine.clone();
-        tokio::spawn(async move { engine.stop_main_check().await })
-    };
-
     engine.abort_in_flight_for_restart(teardown_actor).await;
     timings.lock().unwrap().step("abort in-flight turns");
 
@@ -132,11 +127,6 @@ async fn shutdown_signal(
 
     shutdown_mcp_servers(&engine).await;
     timings.lock().unwrap().step("MCP servers");
-
-    if let Err(e) = main_check_stopped.await {
-        log_legacy!("[Shutdown] Stopping the main check panicked: {}", e);
-    }
-    timings.lock().unwrap().step("main check");
 
     if let Err(e) = scheduler.lock().await.shutdown().await {
         log_legacy!("[Shutdown] Error shutting down scheduler: {}", e);
@@ -194,7 +184,7 @@ fn metadata_probe() -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     if std::env::args().skip(1).any(|a| a == "--build-id") {
         if std::env::args().skip(1).any(|a| a == "--source-state") {
             let state = build_runtime()?
-                .block_on(lucidos_engine::engine::engine_version::own_source_state());
+                .block_on(lucidos_engine_boot::engine::engine_version::own_source_state());
             println!("{state}");
         } else {
             println!("{}", lucidos_engine::build_identity().id);
@@ -218,7 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     if std::env::args().skip(1).any(|a| a == "--wasm-selftest") {
-        return match build_runtime()?.block_on(lucidos_engine::jit_selftest()) {
+        return match build_runtime()?.block_on(lucidos_api_proxy::jit_selftest()) {
             Ok(()) => {
                 log_legacy!("[Selftest] wasm JIT selftest passed");
                 Ok(())
@@ -357,7 +347,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     lucidos_home::ensure_storage_root(&workspace_path)?;
     log_legacy!("[Startup] Using workspace: {}", workspace_path.display());
     if let Some(static_dir) = std::env::var_os("LUCIDOS_STATIC_DIR") {
-        lucidos_engine::engine::register_as_build_watch_consumer(std::path::Path::new(&static_dir));
+        lucidos_engine_boot::register_as_build_watch_consumer(std::path::Path::new(&static_dir));
     }
     let mut boot_stages = lucidos_engine::boot_report::BootStageTimer::start();
     let _owner_lock = own_workspace(&workspace_path).await?;
@@ -495,12 +485,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default());
     let agent_backend: Arc<dyn lucidos_engine::runtime::AgentBackend> =
         Arc::new(lucidos_runtime::LocalAgentBackend);
-    let extracted_drivers: Vec<Arc<dyn lucidos_engine::runtime::CodingAgentDriver>> = vec![
-        Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
-        Arc::new(lucidos_agent_codex::CodexDriver::new()),
-        Arc::new(lucidos_agent_pi::PiDriver::new()),
-        Arc::new(lucidos_agent_copilot::CopilotDriver::new()),
-    ];
+    let extracted_drivers = wiring::agent_drivers::builtin_drivers(&provider_ctx.model_registry);
     let engine = lucidos_engine_boot::construction::construct_engine(
         workspace_path.clone(),
         &database_url,
@@ -692,7 +677,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     wiring::voice::register(&shared_engine);
     wiring::git::register(&shared_engine);
     let landing = wiring::landing::register(&shared_engine);
-    wiring::proxy::register(&shared_engine);
+    wiring::proxy::register(&shared_engine)?;
     wiring::tools::register(&shared_engine);
     wiring::chat::register(&shared_engine);
     wiring::agent_session::register(&shared_engine);
@@ -798,7 +783,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         log_legacy!("[Startup] Failed to create the home thread: {}", e);
     }
 
-    lucidos_engine::engine::todo_consumer::spawn(shared_engine.clone());
+    lucidos_agent_loop::engine::todo_consumer::spawn(shared_engine.clone());
     boot_stages.lap("summary resets");
 
     for driver in shared_engine.agent_registry().iter() {
@@ -876,7 +861,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let held_back_sweep_waits = !matches!(
         shared_engine
             .event_bus
-            .hooks_armed_on("ChangeProposed")
+            .any_hooks_armed_on("ChangeProposed")
             .await,
         Ok(false)
     );
@@ -884,7 +869,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         || !matches!(
             shared_engine
                 .event_bus
-                .hooks_armed_on(lucidos_engine::core::event_hooks::PROPOSAL_CHECK_EVENT,)
+                .any_hooks_armed_on(lucidos_engine::core::event_hooks::PROPOSAL_CHECK_EVENT,)
                 .await,
             Ok(false)
         );
@@ -985,8 +970,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         shared_engine.event_bus.clone(),
         shared_engine.pool().clone(),
     );
-    lucidos_engine::engine::change_summary_consumer::spawn(shared_engine.clone());
-    lucidos_engine::engine::pending_change_watch::spawn(shared_engine.clone());
+    lucidos_engine_boot::engine::change_summary_consumer::spawn(shared_engine.clone());
+    lucidos_engine_boot::engine::pending_change_watch::spawn(shared_engine.clone());
     lucidos_engine::engine::card_queue::spawn(shared_engine.clone());
     wiring::guard::spawn_words(&guard_service);
     wired_memory.spawn_summary_tree();
@@ -1001,12 +986,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     wiring::git::spawn_workers(&shared_engine, workspace_path.clone());
     wiring::agent_cache::spawn_pruner();
 
-    let (_dispatcher_handle, spawn_request_rx) =
-        lucidos_engine::engine::ports::agent_session::SpawnDispatcher::spawn(
-            shared_engine.pool().clone(),
-            std::sync::Arc::new(shared_engine.event_bus.clone()),
-        );
-    shared_engine.start_spawn_request_consumer(spawn_request_rx);
+    lucidos_engine_boot::engine::spawn_request_consumer::start_spawn_dispatch(&shared_engine);
 
     lucidos_chat::engine::thread_triage::archivable_count::ArchivableCountWorker::spawn(
         shared_engine.pool().clone(),

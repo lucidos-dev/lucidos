@@ -2,6 +2,43 @@ use uuid::Uuid;
 
 use super::{Action, GrantBreadth, Holder, Lifetime, PermissionChoice, RequestOption};
 
+pub fn normalized_choice(words: &str) -> String {
+    words
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .trim()
+        .to_lowercase()
+}
+
+/// INVARIANT: Parentheses can contain a spoken qualifier, so keep them literal.
+/// Strip closed square-bracket tags only when no option label contains them.
+pub fn normalized_spoken_choice<'a>(
+    words: &str,
+    labels: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let labels: Vec<String> = labels.into_iter().map(normalized_choice).collect();
+    let mut kept = String::new();
+    let mut from = 0;
+    for tag in crate::engine::spoken_tags::closed_tags(words) {
+        let text = &words[tag.clone()];
+        if !text.starts_with('[') {
+            continue;
+        }
+        let named = text.to_lowercase();
+        if labels.iter().any(|label| label.contains(&named)) {
+            continue;
+        }
+        kept.push_str(&words[from..tag.start]);
+        kept.push(' ');
+        from = tag.end;
+    }
+    if from == 0 {
+        return normalized_choice(words);
+    }
+    kept.push_str(&words[from..]);
+    normalized_choice(&kept.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 pub const ALLOW_ONCE_LABEL: &str = "Allow once";
 pub const ALLOW_FOR_THIS_THREAD_LABEL: &str = "Allow for this thread";
 pub const ALWAYS_ALLOW_LABEL: &str = "Always allow";
@@ -56,6 +93,8 @@ pub fn menu(action: Action) -> Option<Menu> {
         | Action::DenyCommand
         | Action::UseTool
         | Action::UseMcpTool
+        | Action::StartTriggerCodingAgent
+        | Action::ContinueOnMeteredBilling
         | Action::UseRawCredential
         | Action::Harden
         | Action::SetPlanMarker
@@ -153,6 +192,51 @@ pub fn options(action: Action, asker: Uuid, declined: &str) -> Vec<RequestOption
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_square_bracket_tag_no_label_names_drops_out() {
+        let labels = ["Yes", "No"];
+        assert_eq!(normalized_spoken_choice("[sigh] Yes", labels), "yes");
+        assert_eq!(normalized_spoken_choice("Yes [sigh]", labels), "yes");
+        assert_eq!(
+            normalized_spoken_choice("[sigh yes", labels),
+            "[sigh yes",
+            "an unclosed tag keeps its words"
+        );
+    }
+
+    #[test]
+    fn a_parenthesized_qualifier_stays_in_the_spoken_choice() {
+        let labels = ["Yes", "No"];
+        assert_eq!(
+            normalized_spoken_choice("Yes (only if there is a backup)", labels),
+            "yes (only if there is a backup)"
+        );
+        assert_eq!(
+            normalized_spoken_choice("(laughs) yes.", labels),
+            "(laughs) yes"
+        );
+    }
+
+    #[test]
+    fn labels_with_brackets_or_parentheses_match_verbatim() {
+        let labels = [
+            "Yes (once)",
+            "Yes (always)",
+            "Postgres (recommended)",
+            "Yes [now]",
+        ];
+        assert_eq!(normalized_spoken_choice("Yes [now]", labels), "yes [now]");
+        assert_eq!(normalized_spoken_choice("Yes (once)", labels), "yes (once)");
+        assert_eq!(
+            normalized_spoken_choice("[sigh] Yes (once).", labels),
+            "yes (once)"
+        );
+        assert_eq!(
+            normalized_spoken_choice("Postgres (Recommended)", labels),
+            "postgres (recommended)"
+        );
+    }
+
     fn every_action() -> Vec<Action> {
         let all = [
             Action::Archive,
@@ -199,6 +283,8 @@ mod tests {
             Action::GrantTriggerPrograms,
             Action::GrantTriggerFolders,
             Action::StartRemoteThread,
+            Action::StartTriggerCodingAgent,
+            Action::ContinueOnMeteredBilling,
             Action::UseRawCredential,
             Action::CreateTopThread,
             Action::DetachChild,
@@ -250,6 +336,8 @@ mod tests {
                 | Action::GrantTriggerPrograms
                 | Action::GrantTriggerFolders
                 | Action::StartRemoteThread
+                | Action::StartTriggerCodingAgent
+                | Action::ContinueOnMeteredBilling
                 | Action::UseRawCredential
                 | Action::CreateTopThread
                 | Action::DetachChild

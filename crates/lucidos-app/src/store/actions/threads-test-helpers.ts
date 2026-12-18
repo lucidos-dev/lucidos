@@ -47,6 +47,7 @@ export function makeThreadState(id: string, overrides: MakeThreadOverrides = {})
     streamingBuffer: overrides.streamingBuffer || '',
     eventsLoaded: overrides.eventsLoaded || false,
     eventsLoadFailed: overrides.eventsLoadFailed ?? false,
+    hasOlderEvents: overrides.hasOlderEvents,
     lastDbSeq: overrides.lastDbSeq ?? 0,
     pendingUserMessages: overrides.pendingUserMessages || [],
   };

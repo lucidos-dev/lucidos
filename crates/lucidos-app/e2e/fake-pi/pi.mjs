@@ -36,6 +36,7 @@ const models = {
   'google-vertex/gemini-4-argon': ['low', 'medium', 'high'],
   'google-vertex/gemini-4-carbon': ['low', 'medium', 'high'],
   'google-vertex/gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+  'google-vertex/gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
 };
 
 const NO_TOOLS = '--no-tools';

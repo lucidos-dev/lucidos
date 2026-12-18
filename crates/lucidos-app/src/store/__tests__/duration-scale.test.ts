@@ -66,6 +66,11 @@ const MIRRORING_TIMERS: Array<{ file: string; expr: RegExp; what: string }> = [
     what: 'holds `pane-animate` on for the length of the pane geometry transition',
   },
   {
+    file: '../../terminal/layout.ts',
+    expr: /scaledDurationMs\(PANE_TRANSITION_MS\) \+ PANE_SETTLE_SLACK_MS/,
+    what: 'falls back when waiting for the content pane transition before fitting the terminal',
+  },
+  {
     file: '../../components/drawer/ThreadDrawer.tsx',
     expr: /useLingeringFlag\(visible, scaledDurationMs\(PANE_TRANSITION_MS\) \+ 50\)/,
     what: "keeps the drawer's list mounted through its width collapse",

@@ -14,7 +14,7 @@ import { Overlay } from '../shared/Overlay';
 import { ListSkeletonOf, SkText } from '../shared/Skeleton';
 
 function changeLabel(change: Change): string {
-  return (change.description || 'Claude Code changes').split('\n')[0];
+  return (change.description || 'Coding-agent changes').split('\n')[0];
 }
 
 function ChangeOption({ change, active = false, showResolved = false, onPick }: {

@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::engine::child_report_channel::{child_reports_channel, ChildReportsLoopEnd};
 use crate::engine::types::WithdrawInputRequest;
-use crate::engine::types::{AgentSession, AgentUserInput, SessionPhase};
+use crate::engine::types::{AgentSession, AgentUserInput, BackgroundWaitGate, SessionPhase};
 use crate::runtime::CodingAgent;
 
 #[derive(Debug)]
@@ -46,13 +46,14 @@ pub struct RequestedRung<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimFor {
     Run,
+    ParkedStart,
     Apply,
     KeepAlive,
 }
 
 impl ClaimFor {
     pub fn settles_owed_handoff(self) -> bool {
-        self == Self::Run
+        matches!(self, Self::Run | Self::ParkedStart)
     }
 }
 
@@ -73,6 +74,7 @@ pub struct ClaimedEntry {
     pub tools_in_flight: Arc<AtomicI32>,
     pub(crate) last_event_at: Arc<AtomicI64>,
     pub question_flushes: Arc<crate::engine::question_flushes::QuestionFlushes>,
+    pub background_wait_gate: Arc<BackgroundWaitGate>,
 }
 
 pub fn holds_thread(session: &AgentSession) -> bool {
@@ -108,11 +110,16 @@ pub fn claim_thread_for_with_steer(
     purpose: ClaimFor,
     requested: RequestedRung<'_>,
 ) -> Result<ClaimedEntry, ClaimRefused> {
-    let applying = |s: &AgentSession| matches!(s.phase, SessionPhase::Applying);
+    let can_wait_for = |session: &AgentSession| {
+        session.keep_alive
+            || matches!(
+                (purpose, &session.phase),
+                (_, SessionPhase::Applying)
+                    | (ClaimFor::ParkedStart, SessionPhase::Starting { .. })
+            )
+    };
     let previous = match sessions.get(&thread_id) {
-        Some(s) if s.is_live() && !applying(s) && !s.keep_alive => {
-            return Err(ClaimRefused::LiveSession)
-        }
+        Some(s) if s.is_live() && !can_wait_for(s) => return Err(ClaimRefused::LiveSession),
         Some(s) if holds_thread(s) => {
             return Err(ClaimRefused::Held {
                 holder: s.msg_tx.clone(),
@@ -157,6 +164,7 @@ pub fn claim_thread_for_with_steer(
         tools_in_flight: Arc::new(AtomicI32::new(0)),
         last_event_at: Arc::new(AtomicI64::new(0)),
         question_flushes: Default::default(),
+        background_wait_gate: Default::default(),
     };
     sessions.insert(
         thread_id,
@@ -186,9 +194,11 @@ pub fn claim_thread_for_with_steer(
             external_terminal_emitted: entry.external_terminal_emitted.clone(),
             external_continuation_requested: entry.external_continuation_requested.clone(),
             phase: match purpose {
-                ClaimFor::Run | ClaimFor::KeepAlive => SessionPhase::Starting {
-                    startup_cancel: entry.startup_cancel.clone(),
-                },
+                ClaimFor::Run | ClaimFor::ParkedStart | ClaimFor::KeepAlive => {
+                    SessionPhase::Starting {
+                        startup_cancel: entry.startup_cancel.clone(),
+                    }
+                }
                 ClaimFor::Apply => SessionPhase::Applying,
             },
             withdraw_tx,
@@ -204,6 +214,7 @@ pub fn claim_thread_for_with_steer(
             in_ceiling_reentry: false,
             tools_in_flight: entry.tools_in_flight.clone(),
             question_flushes: entry.question_flushes.clone(),
+            background_wait_gate: entry.background_wait_gate.clone(),
             coding_agent,
             can_steer: initial_can_steer,
             agent_cancel: entry.agent_cancel.clone(),
@@ -259,6 +270,19 @@ impl crate::engine::LucidosEngine {
             .await
     }
 
+    pub async fn claim_thread_for_parked_start(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Option<SpawnClaim>, Box<dyn std::error::Error + Send + Sync>> {
+        self.claim_thread_waiting(
+            thread_id,
+            None,
+            ClaimFor::ParkedStart,
+            RequestedRung::default(),
+        )
+        .await
+    }
+
     pub async fn claim_thread_for_keep_alive(
         &self,
         thread_id: Uuid,
@@ -283,6 +307,16 @@ impl crate::engine::LucidosEngine {
     ) -> Result<Option<SpawnClaim>, Box<dyn std::error::Error + Send + Sync>> {
         self.claim_thread_waiting(thread_id, None, ClaimFor::Apply, RequestedRung::default())
             .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn observe_claim_wait(&self, thread_id: Uuid) -> Arc<Notify> {
+        let wait = Arc::new(Notify::new());
+        self.claim_wait_observer
+            .set((thread_id, wait.clone()))
+            .expect("one claim wait observer per test engine");
+        wait
     }
 
     async fn claim_thread_waiting(
@@ -357,6 +391,14 @@ impl crate::engine::LucidosEngine {
                 }) => {
                     // INVARIANT: Registered under the lock, so a hand-off cannot slip by.
                     let handed_off = phase_changed.notified_owned();
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some((_, wait)) = self
+                        .claim_wait_observer
+                        .get()
+                        .filter(|(id, _)| *id == thread_id)
+                    {
+                        wait.notify_one();
+                    }
                     drop(sessions);
                     tokio::select! {
                         _ = holder.closed() => {}
@@ -431,64 +473,10 @@ pub async fn resolve_thread_coding_agent(
         Some(s) => {
             let stored_agent = s.parse::<CodingAgent>()?;
             if requested.is_some_and(|req| req != stored_agent) {
-                log_legacy!(
-                    "[AgentSession] thread {} is locked to {:?} — ignoring requested backend {:?}",
-                    thread_id,
-                    stored_agent,
-                    requested
-                );
+                log_legacy!("[AgentSession] thread {thread_id} is locked to {stored_agent:?}, ignoring requested backend {requested:?}");
             }
             stored_agent
         }
         None => requested.unwrap_or_default(),
     })
-}
-
-#[cfg(test)]
-mod backend_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn backend_resolution_distinguishes_an_absent_backend_from_an_unknown_one() {
-        let (pool, db) = crate::test_support::setup_test_db().await;
-        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
-        let thread_id = Uuid::new_v4();
-
-        assert_eq!(
-            engine.thread_coding_agent(thread_id).await.unwrap(),
-            CodingAgent::ClaudeCode
-        );
-        assert_eq!(
-            resolve_thread_coding_agent(&pool, thread_id, None)
-                .await
-                .unwrap(),
-            CodingAgent::ClaudeCode
-        );
-        sqlx::query(
-            "INSERT INTO thread_summaries
-             (thread_id, title, source, coding_agent, message_count, last_activity, has_response, is_saved)
-             VALUES ($1, 't', 'claude_code', 'pi-next', 1, NOW(), FALSE, FALSE)"
-        )
-        .bind(thread_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        assert!(engine
-            .thread_coding_agent(thread_id)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("pi-next"));
-        assert!(
-            resolve_thread_coding_agent(&pool, thread_id, Some(CodingAgent::ClaudeCode))
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("pi-next")
-        );
-        drop(engine);
-        pool.close().await;
-        crate::test_support::teardown_test_db(&db).await;
-    }
 }

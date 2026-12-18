@@ -59,6 +59,7 @@ pub fn auxiliary_capture_detailed(
         estimated_total_tokens: crate::llm::context_tokens::estimate_tokens_from_chars(
             request_chars,
         ),
+        cost_unknown: !reconstructed && usage.is_none(),
         usage,
         trimmed: false,
         trim_passes: Vec::new(),

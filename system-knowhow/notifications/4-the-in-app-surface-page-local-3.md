@@ -113,7 +113,7 @@ That gap left an iOS PWA showing **icon 1 / bell 0**. It followed a notification
 
 **The aggregate is running workspaces only.** The gateway holds no DB handle (ADR 0014 §1), so it reads each count from a running engine over HTTP. It does not poll. One *row subscription* per engine follows that engine's row stream. It reads the count again on a notification, backup or preference event, a deleted thread and a users change (ADR 0756). A stream silent for three keepalive intervals is dropped and subscribed to again.
 
-Personal listings and push totals use a stamped `GET /api/v1/notifications?limit=0` read as the inbox reader. For a picker listing the gateway holds that answer per device, until the next event that could move it. A push total never uses a held answer: it asks each engine every time. The shared count never substitutes for a failed personal read.
+Personal listings and push totals use a stamped `GET /api/v1/notifications?limit=0` read as the device reading the Notifications panel. For a picker listing the gateway holds that answer per device, until the next event that could move it. A push total never uses a held answer: it asks each engine every time. The shared count never substitutes for a failed personal read.
 
 A stopped workspace reports no count and contributes 0. An engine built before the row stream shows no count on its picker row until it restarts. An unreachable healthy workspace makes the personal aggregate unknown.
 

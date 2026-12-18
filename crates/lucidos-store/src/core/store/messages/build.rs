@@ -1214,7 +1214,7 @@ pub(crate) fn build_session_messages_with(
                 if !reason.trim().is_empty() {
                     messages.push(SessionMessage {
                         role: "assistant".to_string(),
-                        content: format!("[Asked for you] {}", reason.trim()),
+                        content: format!("[Asked for you] {}\nThis summary may be wrong. Follow the caller’s actual words and ask for clarification if they conflict with the summary.", reason.trim()),
                         created_at: event.created,
                         channel: None,
                         steps: vec![],

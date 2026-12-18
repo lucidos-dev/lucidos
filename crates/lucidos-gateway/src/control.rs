@@ -5,22 +5,93 @@
 //! per-workspace health), create (provision a stack), rename (registry-only
 //! edit), delete-to-trash, and a manual restart for an unhealthy stack.
 
-use crate::auth;
-use crate::error::ApiError;
 use crate::gateway_hop::HopCaller;
 use crate::net_config;
 use crate::peers;
-use crate::release_check::ConfigWriteError;
 use crate::server::{GatewayState, RestoreStatus};
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, head, post, put};
 use axum::{Extension, Json, Router};
+use lucidos_gateway_base::auth;
+use lucidos_gateway_base::error::ApiError;
+use lucidos_gateway_releases::release_check::ConfigWriteError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+
+async fn diagnostic_log_query(
+    State(state): State<GatewayState>,
+    local: Option<Extension<auth::AuthenticatedLocalProcess>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Result<impl IntoResponse, ApiError> {
+    use lucidos_diagnostic_log::query::{self, QueryResult, Source, SourceStatus};
+
+    static SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+    if local.is_none() {
+        return Err(ApiError::forbidden(
+            "diagnostic log queries require the local token",
+        ));
+    }
+    let query = query::parse(raw.as_deref(), chrono::Utc::now()).map_err(ApiError::bad_request)?;
+    if query.engine_only() {
+        return Err(ApiError::bad_request(
+            "the gateway serves only gateway and client logs",
+        ));
+    }
+
+    let allow_client = query.includes(Source::Client) && state.allows_client_diagnostics();
+    let client_status = || QueryResult::unavailable(Source::Client, SourceStatus::TeamGateway);
+    let result = if !allow_client && !query.includes(Source::Gateway) {
+        query::merge(&query, [client_status()])
+    } else if let Ok(permit) = SCANS.try_acquire() {
+        let gateway_data = state.app_data().clone();
+        let has_desktop_client = state.has_desktop_client();
+        let filter = query.clone();
+        let (gateway, client) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let gateway = filter.includes(Source::Gateway).then(|| {
+                query::run_source(
+                    &lucidos_gateway_base::diagnostic_log::dir_for(&gateway_data),
+                    &filter,
+                    Source::Gateway,
+                )
+            });
+            let client = allow_client.then(|| {
+                lucidos_gateway_base::diagnostic_log::query_client(
+                    &filter,
+                    &gateway_data,
+                    has_desktop_client,
+                )
+            });
+            (gateway, client)
+        })
+        .await
+        .map_err(|_| ApiError::internal("diagnostic log scan failed"))?;
+        let client = query.includes(Source::Client).then(|| {
+            client
+                .filter(|_| state.allows_client_diagnostics())
+                .unwrap_or_else(client_status)
+        });
+        query::merge(&query, gateway.into_iter().chain(client))
+    } else {
+        query::merge(
+            &query,
+            query.machine_sources().map(|source| {
+                if source == Source::Client && !allow_client {
+                    client_status()
+                } else {
+                    QueryResult::unavailable(source, SourceStatus::Busy)
+                }
+            }),
+        )
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
 
 /// The routes the control hop shares with this gateway's own picker: restore
 /// and the workspace lifecycle (ADR 0811).
@@ -125,7 +196,7 @@ pub fn router() -> Router<GatewayState> {
             crate::badge_events::BADGE_EVENTS_PATH,
             get(crate::badge_events::client_stream),
         )
-        .route("/diagnostic-log", get(crate::diagnostic_log::query))
+        .route("/diagnostic-log", get(diagnostic_log_query))
         // The update relay (ADR 0338). The desktop client beats here, and a
         // session that cannot install asks it to.
         .route("/desktop-client/heartbeat", post(desktop_client_heartbeat))
@@ -183,7 +254,7 @@ pub fn router() -> Router<GatewayState> {
 
 #[derive(Deserialize)]
 struct FreezeCleanupBody {
-    members: Vec<crate::server::cleanup_actions::Selection>,
+    members: Vec<lucidos_gateway_storage::cleanup_actions::Selection>,
 }
 #[derive(Deserialize)]
 struct ConfirmCleanupBody {
@@ -214,7 +285,7 @@ async fn freeze_cleanup(
     device: Option<Extension<auth::AuthenticatedDevice>>,
     headers: HeaderMap,
     Json(body): Json<FreezeCleanupBody>,
-) -> Result<Json<crate::server::cleanup_actions::Batch>, ApiError> {
+) -> Result<Json<lucidos_gateway_storage::cleanup_actions::Batch>, ApiError> {
     cleanup_device(device, &headers)?;
     tokio::task::spawn_blocking(move || state.freeze_cleanup(body.members))
         .await
@@ -231,7 +302,7 @@ async fn freeze_workspace_deletion(
     device: Option<Extension<auth::AuthenticatedDevice>>,
     headers: HeaderMap,
     Json(body): Json<FreezeWorkspaceDeletionBody>,
-) -> Result<Json<crate::server::cleanup_actions::WorkspaceDeletionBatch>, ApiError> {
+) -> Result<Json<lucidos_gateway_storage::cleanup_actions::WorkspaceDeletionBatch>, ApiError> {
     cleanup_device(device, &headers)?;
     state
         .freeze_workspace_deletion(body.workspaces)
@@ -263,13 +334,15 @@ fn job_json(body: impl Serialize) -> Result<crate::control_jobs::JobBody, ApiErr
         .map_err(|e| ApiError::internal(e.to_string()))
 }
 
-async fn cleanup_review(State(state): State<GatewayState>) -> Json<crate::cleanup::Review> {
+async fn cleanup_review(
+    State(state): State<GatewayState>,
+) -> Json<lucidos_gateway_storage::cleanup::Review> {
     Json(state.cleanup_review())
 }
 
 async fn trash_list(
     State(state): State<GatewayState>,
-) -> Result<Json<Vec<crate::trash::Listing>>, ApiError> {
+) -> Result<Json<Vec<lucidos_gateway_storage::trash::Listing>>, ApiError> {
     state.list_trash().await.map(Json)
 }
 
@@ -318,7 +391,7 @@ async fn freeze_empty_trash(
     State(state): State<GatewayState>,
     device: Option<Extension<auth::AuthenticatedDevice>>,
     headers: HeaderMap,
-) -> Result<Json<crate::server::trash_actions::EmptyBatch>, ApiError> {
+) -> Result<Json<lucidos_gateway_storage::trash_actions::EmptyBatch>, ApiError> {
     cleanup_device(device, &headers)?;
     state.freeze_empty_trash().await.map(Json)
 }
@@ -503,7 +576,7 @@ fn referer_is_app_iframe(referer: &str) -> bool {
 /// already only matches registered slugs, but a clean 400 beats a 404 for a
 /// non-slug input, and guards the trash-path construction in delete).
 fn reject_invalid_id(id: &str) -> Result<(), ApiError> {
-    if crate::registry::is_valid_id(id) {
+    if lucidos_gateway_base::registry::is_valid_id(id) {
         Ok(())
     } else {
         Err(ApiError::bad_request("invalid workspace id"))
@@ -518,7 +591,7 @@ struct CreateBody {
 #[derive(Deserialize)]
 struct AdoptBody {
     #[serde(flatten)]
-    cleanup: crate::registry::CleanupRegistration,
+    cleanup: lucidos_gateway_base::registry::CleanupRegistration,
     /// Absolute path to an existing directory. Its basename slugifies to the
     /// workspace address.
     dir: String,
@@ -550,7 +623,7 @@ struct AutostartBody {
 
 #[derive(Deserialize)]
 struct BootPhaseBody {
-    /// Kebab-case phase name (see [`crate::boot_phase::BootPhase::from_wire`]).
+    /// Kebab-case phase name (see [`lucidos_gateway_base::boot_phase::BootPhase::from_wire`]).
     /// An unrecognized value is accepted and ignored (forward-compatible).
     phase: String,
 }
@@ -794,7 +867,7 @@ async fn restore(
     let (id, ws_name) = state
         .restore_workspace(&filename, key, body.name, || claim.take())
         .await?;
-    crate::log_legacy!(
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] restore upload {} committed into '{id}'",
         body.upload
     );
@@ -816,14 +889,19 @@ async fn restore_status(State(state): State<GatewayState>) -> Json<RestoreStatus
 /// PUBLISHED" (ADR 0108). That is the last known answer only: this route is
 /// polled every 2s and must never wait on the origin. An older gateway omits
 /// the field, and the frontend reads that as no offer.
-async fn gateway_status(State(state): State<GatewayState>) -> Json<Value> {
-    Json(json!({
-        "build_id": state.build_id(),
-        "update_available": state.gateway_update_available().await,
-        "packaged": state.packaged(),
-        "release_check": state.release_check().snapshot(),
-        "update_relay": state.update_relay().snapshot(std::time::Instant::now()),
-    }))
+async fn gateway_status(
+    State(state): State<GatewayState>,
+) -> ([(header::HeaderName, &'static str); 1], Json<Value>) {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "build_id": state.build_id(),
+            "update_available": state.gateway_update_available().await,
+            "packaged": state.packaged(),
+            "release_check": state.release_check().snapshot(),
+            "update_relay": state.update_relay().snapshot(std::time::Instant::now()),
+        })),
+    )
 }
 
 /// GET /~/api/v1/control/engine-builds: the newest engine build, and the one
@@ -854,7 +932,7 @@ async fn switch_running_builds(
 async fn desktop_client_heartbeat(
     State(state): State<GatewayState>,
     local: Option<Extension<auth::AuthenticatedLocalProcess>>,
-    Json(beat): Json<crate::update_relay::Heartbeat>,
+    Json(beat): Json<lucidos_gateway_releases::update_relay::Heartbeat>,
 ) -> Result<Json<Value>, ApiError> {
     if local.is_none() {
         return Err(ApiError::forbidden(
@@ -887,6 +965,11 @@ async fn desktop_restart_intent(
     Ok(Json(json!({ "announced": announced })))
 }
 
+#[derive(Default, Deserialize)]
+struct UpdateRelayRequest {
+    client_request_id: Option<String>,
+}
+
 /// POST /~/api/v1/control/update-relay: ask the desktop client to install the
 /// newest published release. 200 with the ticket, or 409 saying why not.
 ///
@@ -898,16 +981,27 @@ async fn desktop_restart_intent(
 async fn request_update_relay(
     State(state): State<GatewayState>,
     device: Option<Extension<auth::AuthenticatedDevice>>,
-) -> Result<Json<crate::update_relay::Ticket>, ApiError> {
+    body: Bytes,
+) -> Result<Json<lucidos_gateway_releases::update_relay::Ticket>, ApiError> {
+    let payload: UpdateRelayRequest = if body.is_empty() {
+        UpdateRelayRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::bad_request("expected an update relay request object"))?
+    };
     let ticket = state
         .update_relay()
-        .request_refreshing(state.release_check(), std::time::Instant::now())
+        .request_refreshing(
+            state.release_check(),
+            std::time::Instant::now(),
+            payload.client_request_id.as_deref(),
+        )
         .await
         .map_err(|refusal| ApiError::conflict(refusal.message()))?;
     let by = device
         .as_deref()
         .map_or("a local process", |d| d.label.as_str());
-    crate::log_legacy!(
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] desktop update {} to {} requested by {by}",
         ticket.id,
         ticket.version
@@ -919,7 +1013,7 @@ async fn request_update_relay(
 /// samples here, so it answers at once however starved the machine is.
 async fn slowness_status(
     State(state): State<GatewayState>,
-) -> Json<crate::slowness::SlownessStatus> {
+) -> Json<lucidos_gateway_diagnostics::slowness::SlownessStatus> {
     Json(state.slowness().snapshot())
 }
 
@@ -1038,7 +1132,7 @@ struct ReleaseCheckBody {
     /// A `latest.json` URL under the shared rule, or `""` for the default.
     update_address: Option<String>,
     channel: Option<String>,
-    custom_upsert: Option<crate::release_check::CustomSlot>,
+    custom_upsert: Option<lucidos_gateway_releases::release_check::CustomSlot>,
     custom_remove: Option<String>,
 }
 
@@ -1201,7 +1295,7 @@ async fn set_external_address(
         let origin =
             net_config::valid_external_address(&requested).map_err(ApiError::bad_request)?;
         let verdict = crate::external_address::probe(&origin).await;
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[NetConfig] external address probe: {}",
             crate::external_address::describe(&origin, &verdict)
         );
@@ -1293,7 +1387,7 @@ async fn restart(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let accepted_at_ms = chrono::Utc::now().timestamp_millis();
     state.note_restart_accepted(&id, accepted_at_ms);
-    crate::log_legacy!(
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] restart of '{id}' returning 202 (request {received_at_ms}, accepted {accepted_at_ms})"
     );
     Ok(StatusCode::ACCEPTED)
@@ -1355,7 +1449,7 @@ async fn set_boot_phase(
     Json(body): Json<BootPhaseBody>,
 ) -> Result<StatusCode, ApiError> {
     reject_invalid_id(&id)?;
-    if let Some(phase) = crate::boot_phase::BootPhase::from_wire(&body.phase) {
+    if let Some(phase) = lucidos_gateway_base::boot_phase::BootPhase::from_wire(&body.phase) {
         state.update_boot_phase(&id, phase);
     }
     Ok(StatusCode::NO_CONTENT)
@@ -1382,7 +1476,10 @@ async fn set_boot_failure(
         // unfixable (its `boot_failure.rs` stays silent when in doubt, so the
         // supervisor keeps retrying). The gateway's own provisioning failures are
         // the ones that can be merely retrying.
-        state.set_boot_failure(&id, crate::boot_failure::BootFailure::terminal(message));
+        state.set_boot_failure(
+            &id,
+            lucidos_gateway_base::boot_failure::BootFailure::terminal(message),
+        );
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2069,7 +2166,7 @@ mod authz_tests {
         // is fetched when somebody opens Settings.
         let state = crate::server::GatewayState::for_tests();
 
-        let Json(status) = gateway_status(State(state.clone())).await;
+        let (_, Json(status)) = gateway_status(State(state.clone())).await;
         assert!(
             status.get("installs").is_none(),
             "an install scan must never ride the picker's poll"
@@ -2206,19 +2303,18 @@ mod authz_tests {
         body: Value,
     ) -> (StatusCode, Value) {
         use tower::ServiceExt as _;
-        let mut builder = axum::extract::Request::builder()
-            .method("POST")
-            .uri(path)
-            .header(header::CONTENT_TYPE, "application/json");
+        let mut builder = Request::builder().method("POST").uri(path);
         for (k, v) in hdrs {
             builder = builder.header(*k, *v);
         }
+        let body = if body.is_null() {
+            axum::body::Body::empty()
+        } else {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            axum::body::Body::from(body.to_string())
+        };
         let response = crate::server::gateway_router(state.clone())
-            .oneshot(
-                builder
-                    .body(axum::body::Body::from(body.to_string()))
-                    .unwrap(),
-            )
+            .oneshot(builder.body(body).unwrap())
             .await
             .unwrap();
         let status = response.status();
@@ -2234,6 +2330,25 @@ mod authz_tests {
     const HEARTBEAT: &str = "/~/api/v1/control/desktop-client/heartbeat";
     const DESKTOP_RESTART: &str = "/~/api/v1/control/desktop-client/restart-intent";
     const REQUEST: &str = "/~/api/v1/control/update-relay";
+
+    #[tokio::test]
+    async fn gateway_status_is_not_stored_by_caches() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, cookie) = state_with_phone(dir.path());
+        let response = crate::server::gateway_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/~/api/v1/control/gateway/status")
+                    .header(header::COOKIE, cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
 
     #[tokio::test]
     async fn only_the_local_token_can_send_a_heartbeat() {
@@ -2285,7 +2400,7 @@ mod authz_tests {
 
     #[tokio::test]
     async fn desktop_restart_delivers_only_resolvable_stamped_device_claims() {
-        use crate::engine_hop::test_engine;
+        use lucidos_gateway_base::engine_hop::test_engine;
         use lucidos_gateway_stamp::{Claim, StampKey, HEADER_GATEWAY_STAMP};
 
         let dir = test_engine::scratch();
@@ -2303,7 +2418,9 @@ mod authz_tests {
             let app = Router::new().route(
                 "/api/v1/internal/restart-intent",
                 post(move |headers: HeaderMap| async move {
-                    let device = headers[crate::stack::HEADER_DEVICE_ID].to_str().unwrap();
+                    let device = headers[lucidos_gateway_base::auth::HEADER_DEVICE_ID]
+                        .to_str()
+                        .unwrap();
                     let stamp = headers[HEADER_GATEWAY_STAMP].to_str().unwrap();
                     assert_eq!(device, expected_device);
                     assert!(key.verify_now(
@@ -2360,24 +2477,24 @@ mod authz_tests {
         // reaches the relay. With no client attached, the relay says so.
         let dir = tempfile::tempdir().unwrap();
         let (state, cookie) = state_with_phone(dir.path());
-        let (status, body) = relay_call(
-            &state,
-            REQUEST,
-            &[
-                ("cookie", &cookie),
-                ("sec-fetch-site", "same-origin"),
-                ("origin", "https://localhost:5251"),
-                ("referer", "https://localhost:5251/dev/"),
-                ("host", "localhost:5251"),
-            ],
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(
-            body["error"],
-            "the desktop app is not running on this machine"
-        );
+        let headers = [
+            ("cookie", cookie.as_str()),
+            ("sec-fetch-site", "same-origin"),
+            ("origin", "https://localhost:5251"),
+            ("referer", "https://localhost:5251/dev/"),
+            ("host", "localhost:5251"),
+        ];
+        for payload in [Value::Null, json!({ "client_request_id": "browser-1" })] {
+            let (status, body) = relay_call(&state, REQUEST, &headers, payload).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(
+                body["error"],
+                "the desktop app is not running on this machine"
+            );
+        }
+        let (status, _) =
+            relay_call(&state, REQUEST, &headers, json!({ "client_request_id": 1 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -2495,10 +2612,10 @@ async fn snapshot_restore_caller(
         .body(body)
         .map_err(|_| refuse())?;
     let verify = async {
-        let response = crate::engine_hop::send(
+        let response = lucidos_gateway_base::engine_hop::send(
             &engine,
             request,
-            crate::engine_hop::Credential::Local(state.local_token()),
+            lucidos_gateway_base::engine_hop::Credential::Local(state.local_token()),
         )
         .await
         .map_err(|_| refuse())?;
@@ -2526,7 +2643,7 @@ mod snapshot_caller_tests {
 
     #[tokio::test]
     async fn approval_is_spent_at_the_source_with_both_exact_target_dimensions() {
-        let dir = crate::engine_hop::test_engine::scratch();
+        let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = calls.clone();
         let app = Router::new().route(
@@ -2551,12 +2668,15 @@ mod snapshot_caller_tests {
                 }
             }),
         );
-        let engine = crate::engine_hop::test_engine::serve(&dir, app);
+        let engine = lucidos_gateway_base::engine_hop::test_engine::serve(&dir, app);
         let state = GatewayState::for_tests();
         state.set_route_for_test("source", engine);
-        let mut target =
-            crate::registry::Workspace::gateway_provisioned("target".into(), "Target".into(), 9101);
-        target.cleanup.origin = crate::registry::WorkspaceOrigin::E2e;
+        let mut target = lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "target".into(),
+            "Target".into(),
+            9101,
+        );
+        target.cleanup.origin = lucidos_gateway_base::registry::WorkspaceOrigin::E2e;
         state.register_for_test(target);
         let call =
             |target: &str, local: bool| {
@@ -2596,7 +2716,7 @@ mod snapshot_caller_tests {
     /// workspace, whether the target arrives on the verify or the spend call.
     #[tokio::test]
     async fn a_user_or_unknown_target_is_refused_before_the_source_is_asked() {
-        let dir = crate::engine_hop::test_engine::scratch();
+        let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = calls.clone();
         let app = Router::new().route(
@@ -2606,15 +2726,24 @@ mod snapshot_caller_tests {
                 async { Json(json!({"workspace_id":"source", "source_thread_id":"thread"})) }
             }),
         );
-        let engine = crate::engine_hop::test_engine::serve(&dir, app);
+        let engine = lucidos_gateway_base::engine_hop::test_engine::serve(&dir, app);
         let state = GatewayState::for_tests();
         state.set_route_for_test("source", engine);
         for (id, origin) in [
-            ("mine", crate::registry::WorkspaceOrigin::User),
-            ("legacy", crate::registry::WorkspaceOrigin::Unknown),
+            (
+                "mine",
+                lucidos_gateway_base::registry::WorkspaceOrigin::User,
+            ),
+            (
+                "legacy",
+                lucidos_gateway_base::registry::WorkspaceOrigin::Unknown,
+            ),
         ] {
-            let mut ws =
-                crate::registry::Workspace::gateway_provisioned(id.into(), id.into(), 9102);
+            let mut ws = lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+                id.into(),
+                id.into(),
+                9102,
+            );
             ws.cleanup.origin = origin;
             state.register_for_test(ws);
         }
@@ -2666,7 +2795,7 @@ mod snapshot_caller_tests {
 
     #[tokio::test]
     async fn verifies_only_through_the_registered_source_socket() {
-        let dir = crate::engine_hop::test_engine::scratch();
+        let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
         let thread = "00000000-0000-4000-8000-000000000001";
         let app = Router::new().route(
             "/api/v1/snapshots/restore-caller",
@@ -2682,7 +2811,7 @@ mod snapshot_caller_tests {
                 Json(json!({"workspace_id":"source", "source_thread_id": thread})).into_response()
             }),
         );
-        let engine = crate::engine_hop::test_engine::serve(&dir, app);
+        let engine = lucidos_gateway_base::engine_hop::test_engine::serve(&dir, app);
         let state = GatewayState::for_tests();
         state.set_route_for_test("source", engine);
         assert_eq!(
@@ -2717,7 +2846,10 @@ mod snapshot_caller_tests {
                 StatusCode::FORBIDDEN
             );
         }
-        state.set_route_for_test("source", crate::engine_hop::test_engine::unreachable(&dir));
+        state.set_route_for_test(
+            "source",
+            lucidos_gateway_base::engine_hop::test_engine::unreachable(&dir),
+        );
         assert_eq!(
             verify(state, true, "source-signed-token").await.status(),
             StatusCode::FORBIDDEN
@@ -2737,8 +2869,8 @@ mod snapshot_caller_tests {
     #[tokio::test]
     async fn an_agent_restore_caller_needs_loopback_an_origin_token_and_a_restore_route() {
         let (source_dir, target_dir) = (
-            crate::engine_hop::test_engine::scratch(),
-            crate::engine_hop::test_engine::scratch(),
+            lucidos_gateway_base::engine_hop::test_engine::scratch(),
+            lucidos_gateway_base::engine_hop::test_engine::scratch(),
         );
         let source = Router::new().route(
             "/api/v1/snapshots/restore-caller",
@@ -2763,11 +2895,11 @@ mod snapshot_caller_tests {
         let state = GatewayState::for_tests();
         state.set_route_for_test(
             "source",
-            crate::engine_hop::test_engine::serve(&source_dir, source),
+            lucidos_gateway_base::engine_hop::test_engine::serve(&source_dir, source),
         );
         state.set_route_for_test(
             "target",
-            crate::engine_hop::test_engine::serve(&target_dir, target),
+            lucidos_gateway_base::engine_hop::test_engine::serve(&target_dir, target),
         );
         let caller = "/~/api/v1/control/workspaces/source/snapshot-restore-caller";
         let status = "/~/api/v1/control/workspaces/target/snapshot-restore-status";
@@ -2864,7 +2996,7 @@ mod snapshot_caller_tests {
             "private primitive error".to_owned(),
             "x".repeat(4097),
         ] {
-            let dir = crate::engine_hop::test_engine::scratch();
+            let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
             let app = Router::new().route(
                 "/api/v1/snapshots/restore-caller",
                 get(move || {
@@ -2872,7 +3004,7 @@ mod snapshot_caller_tests {
                     async move { body }
                 }),
             );
-            let engine = crate::engine_hop::test_engine::serve(&dir, app);
+            let engine = lucidos_gateway_base::engine_hop::test_engine::serve(&dir, app);
             let state = GatewayState::for_tests();
             state.set_route_for_test("source", engine);
             let response = verify(state, true, "source-signed-token").await;

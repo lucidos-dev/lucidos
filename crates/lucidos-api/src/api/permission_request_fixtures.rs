@@ -101,6 +101,7 @@ pub async fn ask_prepared(bus: &EventBus, thread_id: Uuid, request_id: &str) -> 
     let parsed = crate::engine::question_parsing::parse_ask_user_question_inputs(
         &serde_json::json!({ "questions": questions }),
     )
+    .unwrap()
     .remove(0);
     let tool_use_id = format!("toolu-{}#q0", Uuid::new_v4());
     bus.emit(BusEvent::Thread {
@@ -115,6 +116,7 @@ pub async fn ask_prepared(bus: &EventBus, thread_id: Uuid, request_id: &str) -> 
             multi_select: false,
             owner_approval: None,
             permission_request: Some(request.clone()),
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta {

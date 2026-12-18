@@ -95,7 +95,7 @@ it if the sandbox cannot protect file contents and metadata. On Linux, this
 requires Landlock ABI 3 or newer and support for the read-only mount namespace.
 See `system-knowhow/event-hooks.md` § Declared arguments.
 
-A review sub-thread on any backend (Claude Code, Codex, or Pi) uses a strict
+A review sub-thread uses a strict
 review write boundary (ADR 0852). It permits writes only under its private state
 directory and `/dev/null`, never ambient temp roots, the workspace, or the
 checkout. It refuses to start under inherited sandboxes, when the owner opted

@@ -1,15 +1,10 @@
 use crate::engine::thread_events::WakeMode;
+use crate::llm::coding_agent_models::{
+    ALL_CODING_AGENT_EFFORTS, CODEX_PERSISTENT, CODEX_PERSISTENT_MODEL,
+};
 use crate::llm::provider::ToolDefinition;
 use crate::llm::tool_names as tn;
 use serde_json::json;
-
-fn coding_agent_effort_vocabulary() -> Vec<&'static str> {
-    crate::llm::EFFORT_LADDER
-        .iter()
-        .copied()
-        .filter(|tier| crate::llm::coding_agent_models::ALL_CODING_AGENT_EFFORTS.contains(tier))
-        .collect()
-}
 
 fn wake_mode_property() -> serde_json::Value {
     json!({
@@ -107,8 +102,10 @@ pub(super) fn spawn_tools(caps: &crate::llm::ToolCapabilities) -> Vec<ToolDefini
                     },
                     "reasoning_effort": {
                         "type": "string",
-                        "enum": coding_agent_effort_vocabulary(),
-                        "description": "The rung's other half."
+                        "enum": ALL_CODING_AGENT_EFFORTS,
+                        "description": format!(
+                            "The rung's other half. Use {CODEX_PERSISTENT} only with Codex and {CODEX_PERSISTENT_MODEL}."
+                        )
                     },
                     "images": {
                         "type": "array",
@@ -430,20 +427,23 @@ mod tests {
     }
 
     #[test]
-    fn the_effort_enum_is_ordered_by_the_effort_ladder() {
-        let vocabulary = coding_agent_effort_vocabulary();
-        for effort in crate::llm::coding_agent_models::ALL_CODING_AGENT_EFFORTS {
-            assert!(
-                vocabulary.contains(effort),
-                "schema does not advertise '{effort}'"
-            );
-        }
-        let ladder: Vec<&str> = crate::llm::EFFORT_LADDER
-            .iter()
-            .copied()
-            .filter(|t| vocabulary.contains(t))
-            .collect();
-        assert_eq!(vocabulary, ladder, "the enum must read low-to-high");
+    fn only_the_coding_agent_schema_advertises_persistent() {
+        let tools = spawn_tools();
+        let effort_enum = |name| {
+            &tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .parameters["properties"]["reasoning_effort"]["enum"]
+        };
+        let mut coding_efforts = crate::llm::reasoning::CODING_AGENT_EFFORTS.to_vec();
+        coding_efforts.push("persistent");
+        assert_eq!(effort_enum(tn::RUN_CODING_AGENT), &json!(coding_efforts));
+        assert_eq!(
+            effort_enum(tn::RUN_THREAD),
+            &json!(crate::llm::EFFORT_LADDER)
+        );
+        assert!(!crate::llm::EFFORT_LADDER.contains(&"persistent"));
     }
 
     #[test]

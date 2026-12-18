@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
-use crate::error::ApiError;
 use crate::server::GatewayState;
+use lucidos_gateway_base::error::ApiError;
 
 pub const TUS_VERSION: &str = "1.0.0";
 pub const MAX_SESSIONS: usize = 4;
@@ -131,7 +131,9 @@ impl SessionClaim<'_> {
         // The rename transferred ownership. Return the archive even if the
         // session metadata needs to be cleaned up by the next sweep.
         if let Err(error) = std::fs::remove_dir_all(&dir) {
-            crate::log_legacy!("[Gateway] could not remove committed upload session: {error}");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] could not remove committed upload session: {error}"
+            );
         }
         Ok(dest)
     }
@@ -197,7 +199,7 @@ impl RestoreUploads {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
-        crate::log_legacy!("[Gateway] restore upload {id} created ({length} bytes)");
+        lucidos_gateway_base::log_legacy!("[Gateway] restore upload {id} created ({length} bytes)");
         Ok(id)
     }
 
@@ -292,7 +294,7 @@ impl RestoreUploads {
         let claim = self.claim(id, now)?;
         std::fs::remove_dir_all(self.session_dir(&claim.id))
             .map_err(|e| ApiError::internal(format!("remove the upload session: {e}")))?;
-        crate::log_legacy!("[Gateway] restore upload {id} cancelled");
+        lucidos_gateway_base::log_legacy!("[Gateway] restore upload {id} cancelled");
         Ok(())
     }
 
@@ -396,7 +398,9 @@ async fn write_chunk(
 
 async fn discard_after(file: &mut tokio::fs::File, offset: u64) {
     if let Err(e) = file.set_len(offset).await {
-        crate::log_legacy!("[Gateway] restore upload: could not trim a refused chunk: {e}");
+        lucidos_gateway_base::log_legacy!(
+            "[Gateway] restore upload: could not trim a refused chunk: {e}"
+        );
     }
 }
 

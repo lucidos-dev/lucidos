@@ -570,23 +570,30 @@ jobs:
           done
           echo "both front doors exited 0 under /bin/sh"
 
-      # --help returns before the helper libs are sourced, so the run above
-      # never reaches them. Parse them directly. The list is read out of
-      # install.sh so a new lib is covered the day it is added, which is the
-      # same derivation scripts/lib/install_test.sh makes, and the parse fails
-      # closed if that read comes back empty.
-      - name: Parse the libs a piped install sources
+      # Each front door carries its helper libs inline, so parsing the two
+      # files covers every line a piped install can run.
+      - name: Parse both front doors, inlined libs included
         run: |
           set -euo pipefail
-          libs="$(sed -n 's/^LUCIDOS_LIBS="\(.*\)"$/\1/p' install.sh)"
-          if [ -z "$libs" ]; then
-            echo "::error::could not read LUCIDOS_LIBS out of install.sh" >&2
-            exit 1
-          fi
-          for lib in $libs service.sh; do
-            echo "--- /bin/sh -n scripts/lib/$lib"
-            /bin/sh -n "scripts/lib/$lib"
+          for f in install.sh uninstall.sh; do
+            echo "--- /bin/sh -n $f"
+            /bin/sh -n "$f"
           done
+
+      # install.sh checks the release signature with one openssl command, and a
+      # Mac answers it with LibreSSL as /usr/bin/openssl (ADR 0889). Run the
+      # verifier's own tests against exactly that binary. Here and not in
+      # front-door-macos, which must not check out the tree it is testing.
+      - name: Verify release signatures with macOS's LibreSSL
+        run: |
+          set -euo pipefail
+          ver="$(/usr/bin/openssl version)"
+          echo "/usr/bin/openssl: $ver"
+          case "$ver" in
+            LibreSSL*) ;;
+            *) echo "::error::/usr/bin/openssl is no longer LibreSSL ($ver), so this step proves nothing about it" >&2; exit 1 ;;
+          esac
+          PATH="/usr/bin:$PATH" /bin/bash scripts/lib/release_signature_test.sh
 
   dmg-verify:
     name: dmg-verify (macOS, clean)
@@ -1135,6 +1142,28 @@ jobs:
           echo "--- artifacts:"; ls -la dist/headless
           echo "--- checksum self-verify:"; ( cd dist/headless && shasum -a 256 -c ./*.tar.gz.sha256 )
 
+      # The release Mac signs SHA256SUMS, and its key never reaches CI (ADR 0889).
+      # Once install.sh requires a signature, this job signs its own tarball with
+      # a throwaway key and installs through a copy that trusts only that key.
+      # The copy sits beside install.sh, so it resolves the same checkout.
+      - name: Sign the CI-built release with a throwaway key
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/lib/release_sums_fixtures.sh
+          first="$(sed -n 's/^LUCIDOS_FIRST_SIGNED_VERSION="\([^"]*\)".*/\1/p' install.sh | head -1)"
+          if [ -z "$first" ]; then
+            cp install.sh install-smoke.sh
+            echo "install.sh checks no signatures yet: nothing to sign."
+            exit 0
+          fi
+          keys="$RUNNER_TEMP/smoke-key"; mkdir -p "$keys"
+          release_fixture_key "$keys" smoke
+          release_fixture_installer install.sh install-smoke.sh "$first" "$keys/smoke.pem"
+          release_fixture_sign dist/headless "$keys/smoke.key"
+          echo "SMOKE_SIGNED=1" >> "$GITHUB_ENV"
+          echo "signed dist/headless/SHA256SUMS for releases from $first on"
+
       # systemd --user must work BEFORE install.sh runs (else install.sh degrades to a
       # foreground launch that never returns). Persist XDG_RUNTIME_DIR +
       # DBUS_SESSION_BUS_ADDRESS to $GITHUB_ENV so install/verify/teardown inherit them.
@@ -1175,12 +1204,16 @@ jobs:
           export LUCIDOS_RELEASE_BASE_URL="file://$GITHUB_WORKSPACE/dist/headless"
           mkdir -p "$LUCIDOS_PREFIX"
           echo "base url: $LUCIDOS_RELEASE_BASE_URL"
-          bash ./install.sh \
+          bash ./install-smoke.sh \
             --prefix "$LUCIDOS_PREFIX" --name "$SLUG" --port "$GW_PORT" \
             > "$RUNNER_TEMP/install.log" 2>&1
           echo "--- install.sh log tail:"; tail -n 40 "$RUNNER_TEMP/install.log"
           grep -qi "checksum verified" "$RUNNER_TEMP/install.log" \
-            || { echo "::error::install log has no 'Checksum verified' line — the default download path did not run"; exit 1; }
+            || { echo "::error::install log has no 'Checksum verified' line: the default download path did not run"; exit 1; }
+          if [ "${SMOKE_SIGNED:-}" = "1" ]; then
+            grep -q "Signature verified" "$RUNNER_TEMP/install.log" \
+              || { echo "::error::install log has no 'Signature verified' line: the signature step did not run"; exit 1; }
+          fi
 
       - name: Verify service + gateway + engine health
         shell: bash
@@ -1188,6 +1221,7 @@ jobs:
           set -uo pipefail
           unit="lucidos-gateway-${SLUG}.service"   # == service_systemd_unit_name "$SLUG"
           repo_version="$(tr -d ' \t\r\n' < RELEASE)"
+          source scripts/lib/storage_root.sh
           source scripts/lib/loopback_curl.sh
           base="$(loopback_origin "$GW_PORT")"
 
@@ -1279,10 +1313,10 @@ jobs:
           certs="$RUNNER_TEMP/tls"; mkdir -p "$certs"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \
             -keyout "$certs/key.pem" -out "$certs/cert.pem" 2>/dev/null
-          bash ./install.sh --prefix "$LUCIDOS_PREFIX" --name "$SLUG" \
+          bash ./install-smoke.sh --prefix "$LUCIDOS_PREFIX" --name "$SLUG" \
             --tls-cert "$certs/cert.pem" --tls-key "$certs/key.pem" \
             >> "$RUNNER_TEMP/install.log" 2>&1
-          bash ./install.sh --prefix "$LUCIDOS_PREFIX" --name "$SLUG" \
+          bash ./install-smoke.sh --prefix "$LUCIDOS_PREFIX" --name "$SLUG" \
             > "$RUNNER_TEMP/update.log" 2>&1 \
             || { echo "::error::the update-shaped re-run failed"; tail -n 40 "$RUNNER_TEMP/update.log"; exit 1; }
           unit_path="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/lucidos-gateway-${SLUG}.service"
@@ -1290,6 +1324,7 @@ jobs:
             || { echo "::error::the re-run dropped LUCIDOS_TLS_CERT from $unit_path"; exit 1; }
           # Even with an operator certificate configured, loopback serves
           # the loopback CA's leaf. The unit assertion above checks retention.
+          source scripts/lib/storage_root.sh
           source scripts/lib/loopback_curl.sh
           base="$(loopback_origin "$GW_PORT")"
           gw=""
@@ -1348,14 +1383,13 @@ jobs:
   #
   # Every other job in this file tests a TREE: `smoke` installs from this
   # checkout, `tarball-smoke` builds the artifact in-job and serves it over
-  # file://, `dmg-verify` consumes a release asset. In all three, install.sh's
-  # helper libs (scripts/lib/*.sh) are present by construction — they are right
-  # there on disk, or on GitHub. So none of them can see what the DEPLOYED origin
-  # is serving, and on 2026-07-29 that blind spot shipped:
+  # file://, `dmg-verify` consumes a release asset. In all three, what runs is
+  # present by construction, on disk or on GitHub. So none of them can see what
+  # the DEPLOYED origin is serving, and on 2026-07-29 that blind spot shipped:
   #
   #   * The Cloudflare Pages deploy published /install.sh but NOT the
-  #     scripts/lib/*.sh helpers a PIPED install sources (`curl … | sh` has no
-  #     checkout, so _source_libs fetches them from ${INSTALL_URL%/install.sh}/scripts/lib).
+  #     scripts/lib/*.sh helpers a PIPED install then fetched from the origin.
+  #     (Both front doors now carry their libs inline and fetch none.)
   #   * Pages answers an unknown path with the landing-page HTML at status **200**
   #     (SPA fallback), so `curl -fsSL` SUCCEEDED and wrote HTML to the lib file.
   #   * The installer then sourced it as shell:
@@ -1366,25 +1400,23 @@ jobs:
   # This job is that net — it takes the exact path a Show HN reader takes.
   #
   # The two OTHER halves of the fix live elsewhere and are not duplicated here:
-  # the Pages publisher uploads + post-deploy-verifies the helper libs, and
-  # install.sh fails closed on an HTML payload. This job is the CI net that
-  # notices when the deployed origin regresses regardless of either.
+  # the front doors fetch no helper code, and install.sh fails closed on an
+  # HTML payload. This job is the CI net that notices when the deployed origin
+  # regresses regardless of either.
   #
   # ubuntu:22.04 CONTAINER, not the bare runner: the container's /bin/sh is dash,
-  # so `| sh` takes install.sh's dash re-exec branch — it re-fetches itself and
-  # then fetches the helper libs over the network, which is the exact code path
-  # that broke. On the runner image /bin/sh is dash too, but a container also
+  # so `| sh` takes install.sh's dash re-exec branch — it re-fetches itself
+  # from the origin, which is the code path a soft-404 breaks. On the runner
+  # image /bin/sh is dash too, but a container also
   # gives us a machine with only curl + ca-certificates on it, like a real one.
   #
   # Verification ladder (all eight in full mode; rung 1 alone in payload mode):
-  #   1. BEFORE installing: every payload the advertised commands fetch resolves
-  #      to SHELL rather than HTML, meaning install.sh, every helper lib it
-  #      declares, and uninstall.sh. The lib names and both URLs are PARSED out
-  #      of the fetched install.sh (never hardcoded, or the list rots the day a
-  #      lib is added, and a hardcoded origin could check one place while the
-  #      installer fetches another). This is the rung that would have caught the
-  #      2026-07-29 bug outright, and because it touches nothing but payloads it
-  #      is the only one an RC can run.
+  #   1. BEFORE installing: both payloads the advertised commands fetch,
+  #      install.sh and uninstall.sh, resolve to SHELL rather than HTML, pin
+  #      this origin, and fetch no helper code. The uninstaller URL is PARSED
+  #      out of the fetched install.sh, so a hardcoded origin cannot check one
+  #      place while the installer fetches another. Because it touches nothing
+  #      but payloads it is the only rung an RC can run.
   #   2. the install runs with no DOCTYPE / shell syntax error in its log
   #   3. the gateway answers /~/api/v1/health with status: ok (polled)
   #   4. the frontend serves HTTP 200
@@ -1408,7 +1440,7 @@ jobs:
   #               itself once SitePublished lands.
   #   * payload — rung 1 only, then stop green. Auto-runs on every push to rc/**
   #               against https://rc.lucidos.dev, where the RC copy of the
-  #               installer is published (libs at /scripts/lib/ on that host), so the
+  #               installer is published, so the
   #               soft-404 class is caught BEFORE anything reaches the real path.
   #               Rung 1 covers the UNINSTALLER too, so an RC is gated on both
   #               halves of the advertised experience being real shell.
@@ -1674,15 +1706,14 @@ jobs:
       # the reason this job is worth its minutes. `curl -fsSL` is NOT enough on a
       # soft-404 origin: -f only fails on an HTTP error status, and Pages' SPA
       # fallback returns the landing page at 200. So check the PAYLOAD.
-      - name: Every helper lib the installer needs resolves to shell, not HTML
+      - name: Both front doors resolve to self-contained shell, not HTML
         shell: bash
         run: |
           set -uo pipefail
           # A STABLE directory, not `mktemp -d`: the asset preflight below reuses
-          # the payloads this rung already fetched (the served install.sh, and
-          # the served install_common.sh + headless_tarball.sh it derives the
-          # download URL from) rather than fetching the origin a second time and
-          # risking a second, differing answer. Each step is its own shell, so a
+          # the served install.sh this rung already fetched (it derives the
+          # download URL from the libs inlined there) rather than fetching the
+          # origin a second time and risking a second, differing answer. Each step is its own shell, so a
           # random path would not survive to the next one.
           tmp="$RUNNER_TEMP/front-door-payloads"
           rm -rf "$tmp"
@@ -1757,7 +1788,7 @@ jobs:
               # an RC gate that reds with a bare "returned HTML" reads as a
               # production incident when it is really "nothing published here".
               if [ "${FD_MODE:-full}" = "payload" ]; then
-                echo "    NOTE: this is the RC front door. Every path under $FRONT_DOOR/ answers with the landing page at 200 when the RC copy of the installer has not been published there — check that the site publisher uploaded install.sh + scripts/lib/*.sh under $FRONT_DOOR/ for THIS release candidate before treating this as an origin regression."
+                echo "    NOTE: this is the RC front door. Every path under $FRONT_DOOR/ answers with the landing page at 200 when the RC copy of the installer has not been published there — check that the site publisher uploaded install.sh + uninstall.sh under $FRONT_DOOR/ for THIS release candidate before treating this as an origin regression."
               fi
               return 1
             fi
@@ -1960,45 +1991,18 @@ jobs:
           # stale version a re-read had already replaced.
           echo "FD_SERVED_VERSION=$served_version" >> "$GITHUB_ENV"
 
-          # Which libs, from where — both READ OUT of the installer we just
-          # fetched, so this stays correct when the set changes.
-          #
-          # Names: install.sh declares them in two places — `LUCIDOS_LIBS=` (the
-          # download path) and the `_source_libs` call inside source_service_lib
-          # (the launch/register path). Scrape *.sh tokens off exactly those
-          # lines rather than pinning a list here.
-          libs="$(grep -E '^LUCIDOS_LIBS=|_source_libs ' "$tmp/install.sh" \
-                  | grep -oE '[A-Za-z0-9_]+\.sh' | sort -u)"
-          lib_count="$(printf '%s\n' "$libs" | grep -c . || true)"
-          # Fail closed on a broken scrape: a parser that silently finds nothing
-          # would make this whole job report green against a dead front door.
-          # A floor, not a pinned list — install.sh sources 4 libs today.
-          if [ "${lib_count:-0}" -lt 2 ]; then
-            echo "::error::parsed only ${lib_count:-0} helper lib name(s) from install.sh — its lib declaration changed shape and this parser needs updating (it must never silently check nothing)"
-            grep -nE '^LUCIDOS_LIBS=|_source_libs ' "$tmp/install.sh" || true
-            exit 1
-          fi
-
-          # Base URL: the same expression _source_libs uses —
-          # ${LUCIDOS_INSTALL_URL%/install.sh}/scripts/lib — resolved from the
-          # baked LUCIDOS_INSTALL_URL in the copy we were just served. Reading it
-          # instead of assuming keeps rung 1 pointed at the URLs a piped install
-          # will REALLY hit; hardcoding the origin here could check one place
-          # while the installer fetches from another.
+          # The installer's own pin, parsed from the copy we were just served:
+          # a piped dash run re-fetches itself from it, and --uninstall derives
+          # the uninstaller URL from it.
           install_url="$(grep -m1 '^LUCIDOS_INSTALL_URL=' "$tmp/install.sh" | sed -e 's/.*:-//' -e 's/}"$//')"
           case "$install_url" in
             http*://*/install.sh) ;;
             *) echo "::error::could not parse LUCIDOS_INSTALL_URL out of the served install.sh (got '$install_url')"; exit 1 ;;
           esac
-          lib_base="${install_url%/install.sh}/scripts/lib"
-
-          echo "==> Helper libs the installer will fetch when piped"
-          echo "    lib base: $lib_base"
-          echo "    libs:     $(echo "$libs" | tr '\n' ' ')"
 
           # Everything from here on accumulates into ONE verdict instead of
-          # exiting at the first problem. A run that reports "the libs are HTML"
-          # and stops, when the uninstaller is ALSO missing, costs a second round
+          # exiting at the first problem. A run that reports one broken front
+          # door and stops, when the other is ALSO broken, costs a second round
           # trip to learn the second half.
           fail=0
 
@@ -2016,8 +2020,8 @@ jobs:
           # the ONLY rung: a pin pointing somewhere else means the job verified
           # nothing about the origin it was asked to gate.
           #
-          # One helper for all three pin checks below, so their severity and
-          # their wording cannot drift apart.
+          # One helper for both pin checks below, so their severity and their
+          # wording cannot drift apart.
           pin_mismatch() {
             if [ "$FD_MODE" = "payload" ]; then
               echo "::error::$1, and payload mode has no other rung to fall back on. Refusing to report green on a check that never touched $FRONT_DOOR."
@@ -2027,32 +2031,26 @@ jobs:
             fi
           }
 
-          # EQUALITY, not a prefix match. `"$FRONT_DOOR"/*` was vacuous the moment
-          # a second origin existed under the same apex: with FRONT_DOOR set to
-          # https://lucidos.dev, an installer wrongly pinned to the RC copy gives
-          # lib_base=https://rc.lucidos.dev/scripts/lib, which prefix-matches and
-          # passes silently while rung 1 checks the RC's libs instead of
-          # production's. Both real origins produce exactly "<origin>/scripts/lib",
-          # so demand exactly that.
-          expected_lib_base="$FRONT_DOOR/scripts/lib"
-          if [ "$lib_base" != "$expected_lib_base" ]; then
-            pin_mismatch "the served install.sh points its helper-lib fetch at $lib_base, NOT $expected_lib_base, so rung 1 is not exercising this origin's script paths"
+          # EQUALITY, not a prefix match: with FRONT_DOOR set to the apex, an
+          # installer wrongly pinned to the RC copy would prefix-match and pass.
+          if [ "$install_url" != "$FRONT_DOOR/install.sh" ]; then
+            pin_mismatch "the served install.sh pins LUCIDOS_INSTALL_URL at $install_url, NOT $FRONT_DOOR/install.sh, so its re-fetch and its uninstaller come from somewhere else"
           fi
 
-          lib_fail=0
-          for name in $libs; do
-            url="$lib_base/$name"
-            if ! curl -fsSL "${FD_HDR[@]}" "$url" -o "$tmp/$name"; then
-              echo "::error::could not fetch $url (HTTP error)"
-              lib_fail=1
-              continue
-            fi
-            assert_shell_file "$tmp/$name" "$url" || lib_fail=1
-          done
-          if [ "$lib_fail" -ne 0 ]; then
-            echo "::error::at least one helper lib does not resolve to a shell script — 'curl -fsSL $FRONT_DOOR/install.sh | sh' would source that payload as shell and die on a fresh machine"
-            fail=1
-          fi
+          # fetched_code <file> <url>: a served front door must run only what it
+          # carries. Both inline their helper libs, so a code line that sources
+          # a file or names scripts/lib means a piped run executes code its
+          # reader never saw. Comment lines are skipped: the inline markers name
+          # their lib. scripts/lib/front_door_parity.sh applies the same grep.
+          fetched_code() {
+            local hits
+            hits="$(grep -nE '^[[:space:]]*(\.|source)[[:space:]]|scripts/lib' "$1" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+            [ -z "$hits" ] && return 0
+            echo "::error::$2 fetches or sources helper code at run time, so a piped run would execute code its reader never saw. Publish the self-contained front door from the release tree."
+            printf '%s\n' "$hits"
+            return 1
+          }
+          fetched_code "$tmp/install.sh" "$FRONT_DOOR/install.sh" || fail=1
 
           # ── the advertised UNINSTALLER is part of the front door too ──────────
           # Both advertised uninstall paths EXECUTE what this URL serves:
@@ -2060,7 +2058,7 @@ jobs:
           #   curl -fsSL <origin>/install.sh | sh -s -- --uninstall
           #       install.sh's dispatch_uninstall fetches
           #       ${LUCIDOS_INSTALL_URL%/install.sh}/uninstall.sh and runs
-          #       `exec bash -c "$payload"` on it.
+          #       `exec bash -s` on it, with the payload on stdin.
           #   curl -fsSL <origin>/uninstall.sh | sh
           #       the same payload, piped straight into a shell.
           #
@@ -2083,23 +2081,15 @@ jobs:
             echo "::error::FIX: the site publisher must publish the /uninstall.sh route beside /install.sh. That deploy runs on the maintainer's machine off the SitePublished trigger chain, NOT in CI, so no change in this repository can turn this green."
             fail=1
           else
-            # The served uninstaller must PIN ITSELF at this origin, for exactly
-            # the reason the lib base must, and it carries TWO pins:
-            #
-            #   * LUCIDOS_UNINSTALL_SELF_URL, where a PIPED run re-fetches itself
-            #     to get under bash. `curl … | sh` leaves no readable $0 to
-            #     re-exec, so on Linux (where /bin/sh is dash) uninstall.sh
-            #     re-downloads itself from this URL. Left on the GitHub default,
-            #     `curl <origin>/uninstall.sh | sh` silently runs main's
-            #     uninstaller and this rung proves nothing about the origin.
-            #   * LUCIDOS_INSTALL_URL, what its own scripts/lib/service.sh fetch
-            #     derives from. install.sh does NOT export its copy before
-            #     `exec bash -c "$payload"`, so even the DELEGATED uninstaller
-            #     re-resolves this default: an unpinned copy sources service.sh
-            #     from GitHub main although the uninstaller itself came from here.
-            #
-            # Both parses fail closed. A parser that finds nothing must never be
-            # read as "the pin is fine".
+            # The served uninstaller must PIN ITSELF at this origin, through
+            # LUCIDOS_UNINSTALL_SELF_URL, where a PIPED run re-fetches itself
+            # to get under bash. `curl … | sh` leaves no readable $0 to re-exec,
+            # so on Linux (where /bin/sh is dash) uninstall.sh re-downloads
+            # itself from this URL. Left on the GitHub default,
+            # `curl <origin>/uninstall.sh | sh` silently runs main's uninstaller
+            # and this rung proves nothing about the origin. The parse fails
+            # closed: a parser that finds nothing must never read as "fine".
+            # The uninstaller must also fetch no helper code, like the installer.
             u_self="$(grep -m1 '^LUCIDOS_UNINSTALL_SELF_URL=' "$tmp/uninstall.sh" | sed -e 's/.*:-//' -e 's/}"$//')"
             case "$u_self" in
               http*://*/uninstall.sh) ;;
@@ -2113,31 +2103,18 @@ jobs:
             if [ -n "$u_self" ] && [ "$u_self" != "$FRONT_DOOR/uninstall.sh" ]; then
               pin_mismatch "the served uninstall.sh re-execs itself from $u_self, NOT $FRONT_DOOR/uninstall.sh, so a piped 'curl -fsSL $uninstall_url | sh' would run THAT copy instead of this origin's"
             fi
-
-            u_install_url="$(grep -m1 '^LUCIDOS_INSTALL_URL=' "$tmp/uninstall.sh" | sed -e 's/.*:-//' -e 's/}"$//')"
-            case "$u_install_url" in
-              http*://*/install.sh) ;;
-              *)
-                echo "::error::could not parse LUCIDOS_INSTALL_URL out of the served $uninstall_url (got '$u_install_url'). This check must never silently pass, so it fails closed."
-                grep -n '^LUCIDOS_INSTALL_URL=' "$tmp/uninstall.sh" || true
-                fail=1
-                u_install_url=""
-                ;;
-            esac
-            if [ -n "$u_install_url" ] && [ "${u_install_url%/install.sh}/scripts/lib" != "$expected_lib_base" ]; then
-              pin_mismatch "the served uninstall.sh points its service.sh fetch at ${u_install_url%/install.sh}/scripts/lib, NOT $expected_lib_base, so an uninstall run from this origin would source its helper lib from somewhere else"
-            fi
+            fetched_code "$tmp/uninstall.sh" "$uninstall_url" || fail=1
           fi
 
           [ "$fail" -eq 0 ] || exit 1
-          echo "rung 1 OK: the installer, all $lib_count helper libs at $lib_base, and the uninstaller at $uninstall_url all resolve to shell"
+          echo "rung 1 OK: the installer and the uninstaller at $uninstall_url resolve to self-contained shell"
 
           # Be explicit about where a payload-mode run stops and what that green
           # does NOT mean, so nobody reads it as "the RC installs cleanly".
           if [ "$FD_MODE" = "payload" ]; then
             echo
             echo "PAYLOAD MODE — stopping here, green."
-            echo "  verified:     $FRONT_DOOR serves an installer, an uninstaller, and all $lib_count helper libs the installer declares, every one of them as SHELL rather than the landing page (the 2026-07-29 soft-404 class)."
+            echo "  verified:     $FRONT_DOOR serves an installer and an uninstaller as self-contained SHELL rather than the landing page (the 2026-07-29 soft-404 class)."
             echo "  NOT verified: that the install completes. It cannot be: an RC installer resolves its tarball to"
             echo "                https://github.com/lucidos-dev/lucidos/releases/download/v<version>/… and that tag does not"
             echo "                exist during an RC (Phase A publishes only an rc-<version> prerelease, DMG + .sig, no tarballs)."
@@ -2195,16 +2172,16 @@ jobs:
             exit 1
           fi
 
-          # ── the base URL, DERIVED from the served install_common.sh ───────────
+          # ── the base URL, DERIVED from the served install.sh ──────────────────
           # Not hardcoded here. install.sh resolves its download base through
-          # install_default_base_url in that lib, and rung 1 already fetched the
-          # copy THIS origin serves, so deriving from it keeps the preflight and
+          # install_default_base_url, inlined from install_common.sh, and rung 1
+          # already fetched the copy THIS origin serves, so deriving from it keeps the preflight and
           # the install pointed at the same place even if the base moves. The
           # shape is validated: anything that is not a single '%s' at the end of
           # an https:// string fails closed rather than being substituted blind.
-          lib="$payloads/install_common.sh"
+          lib="$payloads/install.sh"
           if [ ! -s "$lib" ]; then
-            echo "::error::rung 1 left no served install_common.sh at $lib, so the download URL cannot be derived from what this origin serves. Fail closed rather than assume the GitHub default."
+            echo "::error::rung 1 left no served install.sh at $lib, so the download URL cannot be derived from what this origin serves. Fail closed rather than assume the GitHub default."
             exit 1
           fi
           base_fmt="$(sed -n '/^install_default_base_url()/,/^}/p' "$lib" \
@@ -2212,7 +2189,7 @@ jobs:
           case "$base_fmt" in
             https://*%s) ;;
             *)
-              echo "::error::could not derive the release base URL from the served install_common.sh: install_default_base_url prints '$base_fmt', which is not the expected 'https://...%s' shape. Update this step to match the lib rather than probing a URL install.sh would never request."
+              echo "::error::could not derive the release base URL from the served install.sh: its inlined install_default_base_url prints '$base_fmt', which is not the expected 'https://...%s' shape. Update this step to match the lib rather than probing a URL install.sh would never request."
               exit 1
               ;;
           esac
@@ -2225,14 +2202,14 @@ jobs:
           esac
           base_url="$base_prefix$version"
 
-          # ── the artifact stem, drift-guarded against the served lib ───────────
+          # ── the artifact stem, drift-guarded against the served installer ─────
           # headless_tarball_stem takes its two arguments positionally, so its
           # format string cannot be substituted safely from the outside; the
           # shape is pinned instead, and a change to it reds HERE with the fix
           # named rather than silently probing the wrong asset.
-          stem_lib="$payloads/headless_tarball.sh"
+          stem_lib="$payloads/install.sh"
           if [ ! -s "$stem_lib" ]; then
-            echo "::error::rung 1 left no served headless_tarball.sh at $stem_lib, so the artifact name cannot be checked against what this origin serves. Fail closed."
+            echo "::error::rung 1 left no served install.sh at $stem_lib, so the artifact name cannot be checked against what this origin serves. Fail closed."
             exit 1
           fi
           stem_fmt="$(sed -n '/^headless_tarball_stem()/,/^}/p' "$stem_lib" \
@@ -2984,9 +2961,8 @@ jobs:
       # The `front-door` job's payload sniff, unchanged in substance: `curl -fsSL`
       # is NOT enough on a soft-404 origin (-f only fails on an HTTP error status,
       # and Cloudflare Pages' SPA fallback returns the landing page at 200), so
-      # check the PAYLOAD. Every helper lib a piped install sources must resolve
-      # to shell, not HTML.
-      - name: Every helper lib the installer needs resolves to shell, not HTML
+      # check the PAYLOAD. Both front doors must resolve to shell, not HTML.
+      - name: Both front doors resolve to self-contained shell, not HTML
         shell: bash
         run: |
           set -uo pipefail
@@ -3060,7 +3036,7 @@ jobs:
               # creates, so "HTML at 200" has a second, much likelier cause than
               # a regressed deploy: the route simply does not exist yet.
               if [ "${FD_MODE:-full}" = "payload" ]; then
-                echo "    NOTE: this is the RC front door. Every path under $FRONT_DOOR/ answers with the landing page at 200 when the RC copy of the installer has not been published there — check that the site publisher uploaded install.sh + scripts/lib/*.sh under $FRONT_DOOR/ for THIS release candidate before treating this as an origin regression."
+                echo "    NOTE: this is the RC front door. Every path under $FRONT_DOOR/ answers with the landing page at 200 when the RC copy of the installer has not been published there — check that the site publisher uploaded install.sh + uninstall.sh under $FRONT_DOOR/ for THIS release candidate before treating this as an origin regression."
               fi
               return 1
             fi
@@ -3221,33 +3197,14 @@ jobs:
           # consumer the stale version a re-read had already replaced.
           echo "FD_SERVED_VERSION=$served_version" >> "$GITHUB_ENV"
 
-          # Which libs, from where — both READ OUT of the installer we just
-          # fetched, so this stays correct when the set changes.
-          libs="$(grep -E '^LUCIDOS_LIBS=|_source_libs ' "$tmp/install.sh" \
-                  | grep -oE '[A-Za-z0-9_]+\.sh' | sort -u)"
-          lib_count="$(printf '%s\n' "$libs" | grep -c . || true)"
-          # Fail closed on a broken scrape: a parser that silently finds nothing
-          # would make this whole job report green against a dead front door.
-          if [ "${lib_count:-0}" -lt 2 ]; then
-            echo "::error::parsed only ${lib_count:-0} helper lib name(s) from install.sh — its lib declaration changed shape and this parser needs updating (it must never silently check nothing)"
-            grep -nE '^LUCIDOS_LIBS=|_source_libs ' "$tmp/install.sh" || true
-            exit 1
-          fi
-
-          # Base URL: the same expression _source_libs uses, resolved from the
-          # baked LUCIDOS_INSTALL_URL in the copy we were just served. Reading it
-          # instead of assuming keeps rung 1 pointed at the URLs a piped install
-          # will REALLY hit.
+          # The installer's own pin, parsed from the copy we were just served:
+          # a piped dash run re-fetches itself from it, and --uninstall derives
+          # the uninstaller URL from it.
           install_url="$(grep -m1 '^LUCIDOS_INSTALL_URL=' "$tmp/install.sh" | sed -e 's/.*:-//' -e 's/}"$//')"
           case "$install_url" in
             http*://*/install.sh) ;;
             *) echo "::error::could not parse LUCIDOS_INSTALL_URL out of the served install.sh (got '$install_url')"; exit 1 ;;
           esac
-          lib_base="${install_url%/install.sh}/scripts/lib"
-
-          echo "==> Helper libs the installer will fetch when piped"
-          echo "    lib base: $lib_base"
-          echo "    libs:     $(echo "$libs" | tr '\n' ' ')"
 
           # Accumulate into ONE verdict rather than exiting at the first problem,
           # so a run reports every broken payload it found (see the Linux job).
@@ -3257,7 +3214,7 @@ jobs:
           # somewhere other than this origin, which would make the rung pass
           # without having touched the front door. FATAL in payload mode (rung 1
           # is the only rung there), loud in full mode (rungs 2-8 still drive
-          # this origin). One helper for all three pin checks below.
+          # this origin). One helper for both pin checks below.
           pin_mismatch() {
             if [ "$FD_MODE" = "payload" ]; then
               echo "::error::$1, and payload mode has no other rung to fall back on. Refusing to report green on a check that never touched $FRONT_DOOR."
@@ -3267,33 +3224,31 @@ jobs:
             fi
           }
 
-          # EQUALITY, not a prefix match — with FRONT_DOOR set to the apex, an
-          # installer wrongly pinned to the RC copy would prefix-match and pass
-          # silently while rung 1 checked the RC's libs instead of production's.
-          expected_lib_base="$FRONT_DOOR/scripts/lib"
-          if [ "$lib_base" != "$expected_lib_base" ]; then
-            pin_mismatch "the served install.sh points its helper-lib fetch at $lib_base, NOT $expected_lib_base, so rung 1 is not exercising this origin's script paths"
+          # EQUALITY, not a prefix match: with FRONT_DOOR set to the apex, an
+          # installer wrongly pinned to the RC copy would prefix-match and pass.
+          if [ "$install_url" != "$FRONT_DOOR/install.sh" ]; then
+            pin_mismatch "the served install.sh pins LUCIDOS_INSTALL_URL at $install_url, NOT $FRONT_DOOR/install.sh, so its re-fetch and its uninstaller come from somewhere else"
           fi
 
-          lib_fail=0
-          for name in $libs; do
-            url="$lib_base/$name"
-            if ! curl -fsSL ${FD_HDR[@]+"${FD_HDR[@]}"} "$url" -o "$tmp/$name"; then
-              echo "::error::could not fetch $url (HTTP error)"
-              lib_fail=1
-              continue
-            fi
-            assert_shell_file "$tmp/$name" "$url" || lib_fail=1
-          done
-          if [ "$lib_fail" -ne 0 ]; then
-            echo "::error::at least one helper lib does not resolve to a shell script — 'curl -fsSL $FRONT_DOOR/install.sh | sh' would source that payload as shell and die on a fresh Mac"
-            fail=1
-          fi
+          # fetched_code <file> <url>: a served front door must run only what it
+          # carries. Both inline their helper libs, so a code line that sources
+          # a file or names scripts/lib means a piped run executes code its
+          # reader never saw. Comment lines are skipped: the inline markers name
+          # their lib. scripts/lib/front_door_parity.sh applies the same grep.
+          fetched_code() {
+            local hits
+            hits="$(grep -nE '^[[:space:]]*(\.|source)[[:space:]]|scripts/lib' "$1" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+            [ -z "$hits" ] && return 0
+            echo "::error::$2 fetches or sources helper code at run time, so a piped run would execute code its reader never saw. Publish the self-contained front door from the release tree."
+            printf '%s\n' "$hits"
+            return 1
+          }
+          fetched_code "$tmp/install.sh" "$FRONT_DOOR/install.sh" || fail=1
 
           # ── the advertised UNINSTALLER is part of the front door too ──────────
           # Same reasoning as the Linux job, which carries the full note: both
           # advertised uninstall paths EXECUTE what this URL serves (install.sh's
-          # dispatch_uninstall runs `exec bash -c "$payload"` on it; the direct
+          # dispatch_uninstall runs `exec bash -s` on it; the direct
           # pipe feeds it to a shell), so a soft-404 here means the landing page
           # RUNS. Checked in BOTH modes, and the URL is DERIVED from the served
           # installer so it follows the pin.
@@ -3308,11 +3263,9 @@ jobs:
             echo "::error::FIX: the site publisher must publish the /uninstall.sh route beside /install.sh. That deploy runs on the maintainer's machine off the SitePublished trigger chain, NOT in CI, so no change in this repository can turn this green."
             fail=1
           else
-            # The served uninstaller carries TWO pins of its own, both of which
-            # must point here (the Linux job documents why in full):
-            # LUCIDOS_UNINSTALL_SELF_URL is where a piped run re-fetches itself,
-            # and LUCIDOS_INSTALL_URL is what its scripts/lib/service.sh fetch
-            # derives from. Both parses fail closed.
+            # The served uninstaller must pin LUCIDOS_UNINSTALL_SELF_URL here,
+            # where a piped run re-fetches itself (the Linux job documents why
+            # in full), and must fetch no helper code. The parse fails closed.
             u_self="$(grep -m1 '^LUCIDOS_UNINSTALL_SELF_URL=' "$tmp/uninstall.sh" | sed -e 's/.*:-//' -e 's/}"$//')"
             case "$u_self" in
               http*://*/uninstall.sh) ;;
@@ -3326,31 +3279,18 @@ jobs:
             if [ -n "$u_self" ] && [ "$u_self" != "$FRONT_DOOR/uninstall.sh" ]; then
               pin_mismatch "the served uninstall.sh re-execs itself from $u_self, NOT $FRONT_DOOR/uninstall.sh, so a piped 'curl -fsSL $uninstall_url | sh' would run THAT copy instead of this origin's"
             fi
-
-            u_install_url="$(grep -m1 '^LUCIDOS_INSTALL_URL=' "$tmp/uninstall.sh" | sed -e 's/.*:-//' -e 's/}"$//')"
-            case "$u_install_url" in
-              http*://*/install.sh) ;;
-              *)
-                echo "::error::could not parse LUCIDOS_INSTALL_URL out of the served $uninstall_url (got '$u_install_url'). This check must never silently pass, so it fails closed."
-                grep -n '^LUCIDOS_INSTALL_URL=' "$tmp/uninstall.sh" || true
-                fail=1
-                u_install_url=""
-                ;;
-            esac
-            if [ -n "$u_install_url" ] && [ "${u_install_url%/install.sh}/scripts/lib" != "$expected_lib_base" ]; then
-              pin_mismatch "the served uninstall.sh points its service.sh fetch at ${u_install_url%/install.sh}/scripts/lib, NOT $expected_lib_base, so an uninstall run from this origin would source its helper lib from somewhere else"
-            fi
+            fetched_code "$tmp/uninstall.sh" "$uninstall_url" || fail=1
           fi
 
           [ "$fail" -eq 0 ] || exit 1
-          echo "rung 1 OK: the installer, all $lib_count helper libs at $lib_base, and the uninstaller at $uninstall_url all resolve to shell"
+          echo "rung 1 OK: the installer and the uninstaller at $uninstall_url resolve to self-contained shell"
 
           # Be explicit about where a payload-mode run stops and what that green
           # does NOT mean, so nobody reads it as "the RC installs cleanly".
           if [ "$FD_MODE" = "payload" ]; then
             echo
             echo "PAYLOAD MODE — stopping here, green."
-            echo "  verified:     $FRONT_DOOR serves an installer, an uninstaller, and all $lib_count helper libs the installer declares, every one of them as SHELL rather than the landing page (the 2026-07-29 soft-404 class)."
+            echo "  verified:     $FRONT_DOOR serves an installer and an uninstaller as self-contained SHELL rather than the landing page (the 2026-07-29 soft-404 class)."
             echo "  NOT verified: that the install completes. It cannot be: an RC installer resolves its tarball to"
             echo "                https://github.com/lucidos-dev/lucidos/releases/download/v<version>/… and that tag does not"
             echo "                exist during an RC (Phase A publishes only an rc-<version> prerelease, DMG + .sig, no tarballs)."
@@ -3385,13 +3325,13 @@ jobs:
             exit 1
           fi
 
-          # The base URL is DERIVED from the served install_common.sh and the
-          # artifact stem is drift-guarded against the served headless_tarball.sh,
-          # both fail closed. See the Linux job for why each shape is validated
+          # The base URL is DERIVED from the served install.sh's inlined
+          # install_default_base_url and the artifact stem is drift-guarded
+          # against its inlined headless_tarball_stem; both fail closed. See the Linux job for why each shape is validated
           # rather than assumed.
-          lib="$payloads/install_common.sh"
+          lib="$payloads/install.sh"
           if [ ! -s "$lib" ]; then
-            echo "::error::rung 1 left no served install_common.sh at $lib, so the download URL cannot be derived from what this origin serves. Fail closed rather than assume the GitHub default."
+            echo "::error::rung 1 left no served install.sh at $lib, so the download URL cannot be derived from what this origin serves. Fail closed rather than assume the GitHub default."
             exit 1
           fi
           base_fmt="$(sed -n '/^install_default_base_url()/,/^}/p' "$lib" \
@@ -3399,7 +3339,7 @@ jobs:
           case "$base_fmt" in
             https://*%s) ;;
             *)
-              echo "::error::could not derive the release base URL from the served install_common.sh: install_default_base_url prints '$base_fmt', which is not the expected 'https://...%s' shape. Update this step to match the lib rather than probing a URL install.sh would never request."
+              echo "::error::could not derive the release base URL from the served install.sh: its inlined install_default_base_url prints '$base_fmt', which is not the expected 'https://...%s' shape. Update this step to match the lib rather than probing a URL install.sh would never request."
               exit 1
               ;;
           esac
@@ -3412,9 +3352,9 @@ jobs:
           esac
           base_url="$base_prefix$version"
 
-          stem_lib="$payloads/headless_tarball.sh"
+          stem_lib="$payloads/install.sh"
           if [ ! -s "$stem_lib" ]; then
-            echo "::error::rung 1 left no served headless_tarball.sh at $stem_lib, so the artifact name cannot be checked against what this origin serves. Fail closed."
+            echo "::error::rung 1 left no served install.sh at $stem_lib, so the artifact name cannot be checked against what this origin serves. Fail closed."
             exit 1
           fi
           stem_fmt="$(sed -n '/^headless_tarball_stem()/,/^}/p' "$stem_lib" \
@@ -4102,10 +4042,9 @@ jobs:
   # folding it into `front-door`, which is where it superficially belongs.
   #
   # A *publish route* is any path a piped run curls back from its own origin and
-  # executes: `/install.sh`, `/uninstall.sh`, and every `/scripts/lib/*.sh` the
-  # two of them source. The site publisher decides that set TWICE, in a
-  # route-discovery path for production and a separate one for the release
-  # candidate, and the two can drift.
+  # executes: `/install.sh` and `/uninstall.sh`. The site publisher decides
+  # that set TWICE, in a route-discovery path for production and a separate one
+  # for the release candidate, and the two can drift.
   #
   # On 2026-07-30 they did. `/uninstall.sh` became a published route and only
   # the production path learned about it. Nothing noticed until the rc/0.18.0
@@ -4114,9 +4053,8 @@ jobs:
   # omission, reported three times, on release morning.
   #
   # WHY NO EXISTING JOB CATCHES IT EARLIER, and why a better rung 1 would not
-  # help: rung 1 is already correct. It derives the checked route list from the
-  # served installer rather than hardcoding it, and it DID fail on the missing
-  # route. Its limit is structural, not a bug: `FRONT_DOOR` holds one origin per
+  # help: rung 1 is already correct, and it DID fail on the missing route.
+  # Its limit is structural, not a bug: `FRONT_DOOR` holds one origin per
   # run, so no amount of care inside a single-origin job can see that the OTHER
   # origin serves a different set. Only a job that fetches both can, which is
   # this one.

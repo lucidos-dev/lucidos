@@ -11,7 +11,7 @@ One part of the `system-knowhow/workspace-audit/triggers` audit section. Load ev
   psql "$LUCIDOS_DATABASE_URL" -At -F ' ' -c "WITH RECURSIVE origin AS (SELECT DISTINCT ON (thread_id) thread_id, payload->'origin' AS o, (payload->>'parent_thread_id')::uuid AS linkage FROM events WHERE event_type IN ('TriggerStarted', 'MessageReceived') AND payload ? 'origin' AND payload->'origin' != 'null'::jsonb ORDER BY thread_id, sequence), edge AS (SELECT thread_id, CASE o->>'kind' WHEN 'thread_link' THEN CASE WHEN o->>'direction' = 'parent' THEN coalesce(linkage, (o->>'thread_id')::uuid) END WHEN 'workspace' THEN (o->>'thread_id')::uuid WHEN 'api' THEN CASE WHEN o->>'mode' <> 'human' THEN (o->>'source_thread_id')::uuid END END AS caused_by FROM origin UNION SELECT thread_id, (payload->'origin'->>'submitted_by_thread_id')::uuid FROM events WHERE event_type IN ('MessageReceived', 'PromptInjected') AND payload->'origin'->>'kind' = 'saved_draft' UNION SELECT thread_id, parent_thread_id FROM thread_summaries WHERE parent_thread_id IS NOT NULL), fire AS (SELECT thread_id, o->'reason'->>'trigger_id' AS trigger_id FROM origin WHERE o->'reason'->>'kind' = 'scheduler' UNION SELECT thread_id, o->>'emitting_trigger_id' FROM origin WHERE o->>'kind' = 'api' AND o ? 'emitting_trigger_id' UNION SELECT thread_id, payload->'origin'->'reason'->>'trigger_id' FROM events WHERE event_type = 'MessageReceived' AND payload->'origin'->'reason'->>'kind' = 'scheduler' UNION SELECT thread_id, trigger_id FROM thread_summaries WHERE trigger_id IS NOT NULL), tree AS (SELECT thread_id, trigger_id, 0 AS depth FROM fire UNION SELECT e.thread_id, t.trigger_id, t.depth + 1 FROM edge e JOIN tree t ON e.caused_by = t.thread_id WHERE t.depth < 16) SELECT t.trigger_id, count(DISTINCT t.thread_id), max(s.last_activity) FROM tree t JOIN thread_summaries s USING (thread_id) WHERE s.is_coding_agent GROUP BY 1"
   ```
 
-  Keep each row whose trigger is live with `coding_agent_grant` false in `lucidos triggers list`. For each one, read its `run.intent`, script and knowhow, and say what steers it. Name every outside source it reads, such as email, chat messages, web pages, issue trackers or webhooks, since that content steers its coding agents too. Link the trigger and tell the user to tick *Allow coding agents* there. Severity: **broken**, since each such run is now refused, with a notification.
+  Keep each row whose trigger is live with `coding_agent_grant` false in `lucidos triggers list`. Read its `run.intent`, script and knowhow. Name the outside sources that steer its coding agents and link the trigger. A fresh run that calls `run_coding_agent` can wait on a *Coding agent permission* card. A script that starts coding agents by HTTP or CLI needs the standing grant for unattended runs. Report that script as **broken** if it has no authorized provenance.
 
 - **A trigger whose recent runs performed a side effect outside its grant.** With the command guard on, irreversible side effects require a matching grant. Check the trigger's approved program scopes (`system-knowhow/triggers/grouping-triggers.md` § "Program grants"). The guard now defaults on, so a trigger that ran unguarded may fail its next run. Find commands with recorded successful tool results over the last 30 days:
 
@@ -91,6 +91,8 @@ Each card saves its grants without running the trigger.
 A blocked intent run's permission request offers Allow once or Always allow, and the run carries on. A blocked script run's request grants and reruns. Both also offer Always deny.
 A run that ended with no card may have hit a *trigger deny* (`system-knowhow/triggers/grouping-triggers.md` § Trigger denies).
 Report a confirmed deny and leave lifting it to the owner.
+If the card or failure notification says the command judge failed, report that failure rather than inferring a deny.
+For a script retried from a folder grant, check the original refusal thread for the retry result.
 If the guard says it could not offer a covering grant or rule out workspace deletion, report that refusal instead.
 See `system-knowhow/running-python/pick-the-right-tool.md` § The command guard.
 
@@ -112,7 +114,7 @@ Recommend an owner-started coding agent where outside content steers the trigger
 
 Three rules the rewrite has to follow:
 
-- **Build the new sub-fields from the call's own sibling fields, and keep those siblings.** They are notification-level context. The §4 in-app matrix and the inbox modal both read them, even when the tap navigates elsewhere.
+- **Build the new sub-fields from the call's own sibling fields, and keep those siblings.** They are notification-level context. The §4 in-app matrix and the notification detail both read them, even when the tap navigates elsewhere.
 - **Reuse the expression when a sibling is computed.** Hoist the app-resolution call into a local, then pass that local to both `app_id` and `to.app_id`. Calling it twice risks two different answers.
 - **Flag a missing sibling, never guess one.** The old form let the engine fill the id in at write time; the new one does not. A navigate with no thread id raises the error toast `Navigation target missing thread id` on tap. Leave a `MIGRATION REVIEW` comment naming the two ways out: supply `to.id`, or fall back to `{ kind: 'modal' }`. List every such site in the report's `## Remediation` section.
 

@@ -13,8 +13,10 @@ use lucidos_engine::LucidosEngine;
 
 pub use proxy_migration::MigrationOutcome;
 
-pub fn register(engine: &LucidosEngine) {
+pub fn register(engine: &LucidosEngine) -> Result<(), String> {
+    lucidos_api_proxy::engine::init_wasm_state(engine)?;
     engine.register_proxy_port(Arc::new(ApiProxyPort));
+    Ok(())
 }
 
 pub fn routes() -> Router<AppState> {

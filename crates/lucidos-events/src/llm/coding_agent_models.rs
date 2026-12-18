@@ -1,8 +1,25 @@
 use super::intelligence_rungs::strip_version_pin;
+use super::reasoning::CODING_AGENT_EFFORTS;
 
-/// All reasoning effort levels accepted across coding-agent backends, used by
-/// generic schema declarations that do not depend on a specific agent driver.
-pub const ALL_CODING_AGENT_EFFORTS: &[&str] = crate::llm::reasoning::CODING_AGENT_EFFORTS;
+mod catalog;
+pub use catalog::*;
+
+pub const CODEX_PERSISTENT: &str = "persistent";
+pub const CODEX_PERSISTENT_MODEL: &str = "gpt-6.3-astra";
+pub const CODEX_ADDITIONAL_MODEL_EFFORTS: &[(&str, &str)] =
+    &[(CODEX_PERSISTENT_MODEL, CODEX_PERSISTENT)];
+pub const CODEX_RESTRICTED_EFFORTS: &[&str] = &["max", CODEX_PERSISTENT];
+pub const CODEX_EFFORTS: &[&str] = &{
+    let mut efforts = [CODEX_PERSISTENT; CODING_AGENT_EFFORTS.len() + 1];
+    efforts
+        .split_at_mut(CODING_AGENT_EFFORTS.len())
+        .0
+        .copy_from_slice(CODING_AGENT_EFFORTS);
+    efforts
+};
+
+/// Union for schemas that accept picks for any coding-agent backend.
+pub const ALL_CODING_AGENT_EFFORTS: &[&str] = CODEX_EFFORTS;
 
 /// INVARIANT: The account profile a thread is bound to: its *account pin*.
 ///
@@ -63,39 +80,19 @@ pub struct CcMenuOption {
     pub value: String,
     #[serde(default)]
     pub resolved_model: Option<String>,
+    #[serde(default)]
+    pub moving_alias: bool,
     pub label: String,
     pub description: String,
     #[serde(default)]
     pub supported_models: Option<Vec<String>>,
-    /// INVARIANT: The window a session on this model actually runs under, in tokens.
-    ///
-    /// Absent on almost every row, because it is an OVERRIDE of what
-    /// `llm::model_registry::context_window_for` infers from the id. Declare it
-    /// only where the backend's window differs, and read it through
-    /// [`context_window_from_options`].
-    ///
-    /// The two answers differ because they describe different requests. The
-    /// registry describes the one LUCIDOS makes, where 1M mode is gated on our
-    /// own `[1m]` suffix. A coding agent makes its own request and picks its
-    /// own context mode, so nothing here bounds a prompt the engine packs.
+    /// INVARIANT: The coding agent's session window, not an override of chat prompt packing.
     #[serde(default)]
     pub context_window: Option<usize>,
     #[serde(default)]
     pub reasoning_efforts: Option<Vec<String>>,
     #[serde(default)]
     pub default_effort: Option<String>,
-    #[serde(default = "offered_by_default")]
-    pub offered: bool,
-}
-
-fn offered_by_default() -> bool {
-    true
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct MenuOptionsFile {
-    pub models: Vec<CcMenuOption>,
-    pub reasoning_efforts: Vec<CcMenuOption>,
 }
 
 pub fn efforts_for_model(model: &str, efforts: &[CcMenuOption]) -> Vec<String> {
@@ -108,19 +105,6 @@ pub fn efforts_for_model(model: &str, efforts: &[CcMenuOption]) -> Vec<String> {
         })
         .map(|e| e.value.clone())
         .collect()
-}
-
-/// INVARIANT: The context window a coding-agent session runs `model` under, when
-/// the curated menu declares an override that differs from the model registry.
-///
-/// The lookup ignores a `@default` version pin while keeping `[1m]` distinct
-/// from its bare sibling.
-pub fn context_window_from_options(curated: &[CcMenuOption], model: &str) -> Option<usize> {
-    let target = strip_version_pin(model);
-    curated
-        .iter()
-        .find(|o| strip_version_pin(&o.value) == target)
-        .and_then(|o| o.context_window)
 }
 
 /// Validate input whose caller will keep the ID as supplied.
@@ -306,13 +290,13 @@ mod tests {
         CcMenuOption {
             value: value.to_string(),
             resolved_model: None,
+            moving_alias: false,
             label: label.to_string(),
             description: String::new(),
             supported_models: None,
             context_window: None,
             reasoning_efforts: None,
             default_effort: None,
-            offered: true,
         }
     }
 

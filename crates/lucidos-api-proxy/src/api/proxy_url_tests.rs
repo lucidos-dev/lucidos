@@ -194,6 +194,150 @@ async fn the_upstream_gets_the_secret_and_the_caller_never_sees_it() {
 }
 
 #[tokio::test]
+async fn absolute_url_records_only_billable_replies_and_preserves_the_bytes() {
+    use crate::core::subprocess_origin::{
+        init_agent_origin_secret, mint_agent_origin_token, HEADER_AGENT_ORIGIN_TOKEN,
+    };
+    use crate::engine::event_bus::{BusEvent, EventBus};
+    use crate::engine::thread_events::billing_provider::BillingProvider;
+    use crate::engine::thread_events::ThreadEvent;
+    use std::time::Duration;
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _callbacks) = EventBus::new(pool.clone());
+    let mut events = bus.subscribe();
+    let thread = uuid::Uuid::new_v4();
+    init_agent_origin_secret("secret-for-actor-tests".into());
+    let token = mint_agent_origin_token(Some(thread), 1, Some("trg-test")).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER_AGENT_ORIGIN_TOKEN, token.parse().unwrap());
+    headers.insert(
+        axum::http::header::ACCEPT_ENCODING,
+        "gzip, br".parse().unwrap(),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let context = ctx(&pool, tmp.path(), &bus);
+    let known = b"data: {\"model\":\"served-model\",\"usage\":{\"prompt_tokens\":9}}\n\n";
+    let speech = r#"{"model":"tts-1-hd","input":"Héllo"}"#.as_bytes();
+    let model = br#"{"model":"test-model"}"#.as_slice();
+    for (status, path, request, reply, expected) in [
+        (
+            StatusCode::OK,
+            "/v1/responses",
+            model,
+            known.as_slice(),
+            Some(Some(9)),
+        ),
+        (
+            StatusCode::OK,
+            "/v1/responses",
+            model,
+            b"finished",
+            Some(None),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "/v1/responses",
+            model,
+            b"refused",
+            None,
+        ),
+        (
+            StatusCode::OK,
+            "/v1/threads/example/messages",
+            model,
+            b"created",
+            None,
+        ),
+        (
+            StatusCode::OK,
+            "/v1/audio/speech",
+            speech,
+            b"\xff\xf3audio",
+            Some(Some(5)),
+        ),
+    ] {
+        let upstream = Router::new().fallback(any(move |req: axum::extract::Request| async move {
+            assert_eq!(req.headers()["authorization"], format!("Bearer {CANARY}"));
+            assert_eq!(
+                req.headers()
+                    .get(axum::http::header::ACCEPT_ENCODING)
+                    .and_then(|value| value.to_str().ok()),
+                Some("identity"),
+                "model provider calls strip caller compression; credential redaction requests identity"
+            );
+            assert_eq!(
+                axum::body::to_bytes(req.into_body(), 1024).await.unwrap(),
+                request
+            );
+            (
+                status,
+                [("content-type", "application/octet-stream")],
+                reply,
+            )
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        seed_credential(&pool, "fixture", &base, AuthType::Bearer, CANARY).await;
+        let mut target = resolve_url_target(&pool, &format!("{base}{path}"), None)
+            .await
+            .unwrap();
+        // Only substitute billing evidence; credential resolution and forwarding stay loopback.
+        target.model_provider = Some(BillingProvider::Openai);
+        let response = dispatch_url_target(
+            &context,
+            target,
+            Method::POST,
+            headers.clone(),
+            Bytes::from_static(request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            reply
+        );
+        server.abort();
+        if let Some(input) = expected {
+            let captured = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(captured.emitting_trigger_id.as_deref(), Some("trg-test"));
+            let BusEvent::Thread {
+                thread_id,
+                event:
+                    ThreadEvent::ContextCaptured {
+                        usage,
+                        cost_unknown,
+                        provider,
+                        ..
+                    },
+                ..
+            } = captured.typed
+            else {
+                panic!("expected a ContextCaptured event");
+            };
+            assert_eq!(thread_id, thread);
+            assert_eq!(provider, Some(BillingProvider::Openai.into()));
+            assert_eq!(usage.map(|u| u.input_tokens), input);
+            assert_eq!(cost_unknown, input.is_none());
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), events.recv())
+            .await
+            .is_err()
+    );
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn a_redirect_to_another_origin_is_refused() {
     let (pool, db) = setup_test_db().await;
     let (base, _) = spawn_echo_upstream().await;

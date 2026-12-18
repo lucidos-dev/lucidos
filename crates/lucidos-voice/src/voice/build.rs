@@ -6,6 +6,7 @@ use super::live::LiveProvider;
 use super::provider::VoiceProvider;
 use super::realtime::RealtimeProvider;
 use crate::core::prefs;
+use crate::engine::ports::voice::VoiceSetupError;
 use crate::engine::LucidosEngine;
 use crate::llm::provider_credentials::openai_api_key;
 
@@ -29,19 +30,28 @@ fn speaks_live(model: &str) -> bool {
 ///
 /// `Err` carries an engine-side sentence for the log, never one for a client:
 /// naming a provider to a browser page is what the plan's decision 3 forbids.
-pub async fn provider_for(engine: &LucidosEngine) -> Result<Arc<dyn VoiceProvider>, String> {
+pub async fn provider_for(
+    engine: &LucidosEngine,
+) -> Result<Arc<dyn VoiceProvider>, VoiceSetupError> {
     let pool = engine.pool();
     let model = talker_model(pool).await;
+    if model.trim().is_empty() {
+        return Err(VoiceSetupError::MissingModel);
+    }
 
     if !crate::llm::provider_preferences::read_provider_switches(pool)
         .await
         .openai
     {
-        return Err("the OpenAI provider is switched off".to_string());
+        return Err(VoiceSetupError::ProviderConfiguration(
+            "the OpenAI provider is switched off".into(),
+        ));
     }
 
     let Some((api_key, source)) = openai_api_key(pool).await else {
-        return Err("no OpenAI key is configured".to_string());
+        return Err(VoiceSetupError::ProviderConfiguration(
+            "no OpenAI key is configured".into(),
+        ));
     };
 
     log_legacy!("[Voice] Calling {} with the key from {}", model, source);

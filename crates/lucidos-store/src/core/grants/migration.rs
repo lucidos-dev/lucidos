@@ -29,7 +29,7 @@ pub fn run(user_dir: Option<&Path>, workspace_path: &Path) {
 }
 
 /// INVARIANT: The registry document, cut down to the one field this needs. Mirrors
-/// `Registry` in `lucidos-gateway/src/registry.rs`; a relative `dir` resolves
+/// `Registry` in `lucidos-gateway-base/src/registry.rs`; a relative `dir` resolves
 /// against the gateway data dir, an absolute one is used as it stands.
 #[derive(serde::Deserialize)]
 struct RegistryDoc {

@@ -1,13 +1,30 @@
 # Lucidos
 
-<a href="https://lucidos.dev">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-banner-dark.png">
-    <img src="docs/images/readme-banner-light.png" alt="Lucidos. On your machine: you describe it, it is running, and you change it while it keeps running. Open standards: a Postgres event store, git-versioned artifacts, HTML apps with no build step.">
-  </picture>
-</a>
+<!--pitch-start-->
+One agent that manages your coding agents, and builds and runs your apps and automations.
 
-<sub>Described in chat, running seconds later in the same window, wired to your own data. [60-second demo](https://www.youtube.com/watch?v=hNN5bL1nq7k) &middot; [lucidos.dev](https://lucidos.dev) &middot; macOS DMG, or one line on macOS and Linux. The public GitHub repo is a release mirror, so its commit count does not show how old the project is.</sub>
+Lucidos runs Claude Code, Codex, Pi and Copilot CLI side by side on your own machine. The apps you describe run in the same place, on your own data, with nothing to deploy. It tells you when it needs you. Answer from your phone.
+<!--pitch-end-->
+
+- **Apps beside chat.** Describe an app in chat and use it in the same window, on your own data.
+- **Automations that hand work on.** A trigger runs on a schedule or an event and can give work to a coding agent.
+- **One list for every agent.** See which threads are working, waiting on you, or ready for review.
+- **A worktree per thread.** Coding-agent threads on a registered repository work in separate checkouts.
+- **Answer from your phone.** Set up push to get notified when a coding agent asks a question or requests permission.
+- **Review the diff.** On your own repository, you decide what to merge and push.
+- **Yours.** MIT licensed, no Lucidos account, and [no telemetry](PRIVACY.md). Use your own provider credentials or a local model.
+
+```bash
+curl -fsSL https://lucidos.dev/install.sh | sh
+```
+
+Install on macOS or Linux, or download the signed [desktop app](https://github.com/lucidos-dev/lucidos/releases/latest) for Apple Silicon. Lucidos installs the four agent CLIs on request and verifies each download.
+
+**Lucidos is built this way.** A coding agent proposes a change to Lucidos's source. A person reviews the diff and applies it. That loop produced more than 120 releases since April 2026. This repository is the release mirror, with one commit per release. See [Contributing](CONTRIBUTING.md) for where development happens.
+
+Pre-1.0. No Windows build.
+
+## Apps and automations
 
 <!--intro-start-->
 Lucidos builds and runs the apps and automations you describe. They run together with the assistant in one workspace, and share its data, memory and connected accounts. Describe an app in chat and you are using it seconds later, in the same window, wired to your own data. Ask for a change and it changes while it keeps running. No build step, no deploy, no separate service to stand up.
@@ -64,6 +81,16 @@ certificate*: the installer does that in a desktop session, and
 `lucidos tls trust` does it any time. Pass `--no-service` to run it in the
 foreground instead (Ctrl-C to stop).
 
+**Read it before you run it.** `install.sh` is one self-contained script: it
+fetches no helper code, only the release artifacts. A reader can diff
+lucidos.dev's copy against the tagged file on GitHub. From the version named by
+`LUCIDOS_FIRST_SIGNED_VERSION` in the script, each release ships a signed
+`SHA256SUMS`. The installer verifies it with `openssl` against public keys baked
+into the script, and refuses the release if the check fails. Without `openssl`, it
+warns and uses the checksum alone. The key fingerprints are in
+[`SECURITY.md`](SECURITY.md), and the design and its limits in
+[ADR 0889](docs/adr/0889-self-contained-installer-signed-checksums.md).
+
 One more way to get the headless runtime:
 
 - **Install a tarball you built yourself** with
@@ -72,7 +99,9 @@ One more way to get the headless runtime:
   ./install.sh --from-tarball /path/to/lucidos-<version>-<triple>.tar.gz
   ```
   It verifies the adjacent `.sha256` (fail-closed on mismatch), extracts, and
-  launches, fully offline.
+  launches, fully offline. For a tarball downloaded from a signed release, keep
+  that release's `SHA256SUMS` and `SHA256SUMS.sig` beside it to check the
+  signature too.
 
 **Running from source is not a third way to install Lucidos: it is how you work
 *on* Lucidos.** Neither shipped runtime carries the platform's own source, so
@@ -95,10 +124,7 @@ machine; `LUCIDOS_DEBUG_BUILD=1` for a faster debug build), and starts the stack
 via `scripts/run.sh`.
 <!--devbootstrap-end-->
 
-> **On a brand-new release**, the per-platform tarballs are attached by CI about
-> 30 minutes *after* the GitHub Release is published, so a download started in
-> that window can still 404. Retry shortly, pass `--version <previous-version>`,
-> or use one of the two paths above.
+If a download fails, pass `--version <older-version>` to install an earlier release.
 
 The installer is idempotent, safe to re-run. The download/tarball paths skip an
 already-extracted runtime for the same version unless you pass `--force`; `--dev`
@@ -234,7 +260,7 @@ Knobs (all optional; flags or environment variables, see `install.sh --help`):
 |---|---|
 | `--name` / `LUCIDOS_INSTANCE` | instance name (default `default`); its data lives at `<prefix>/<name>/` |
 | `--version` / `LUCIDOS_VERSION` | version to download (default: the repo `RELEASE` when run from a checkout, else a baked default) |
-| `--base-url` / `LUCIDOS_RELEASE_BASE_URL` | where `lucidos-<version>-<triple>.tar.gz` + `.sha256` live (default: the GitHub Releases path for `v<version>`) |
+| `--base-url` / `LUCIDOS_RELEASE_BASE_URL` | where `lucidos-<version>-<triple>.tar.gz` + `.sha256` live, with the release's `SHA256SUMS` + `SHA256SUMS.sig` (default: the GitHub Releases path for `v<version>`) |
 | `--prefix` / `LUCIDOS_PREFIX` | install prefix (default `~/.lucidos`); the **shared** runtime extracts to `<prefix>/runtime/lucidos-<version>-<triple>/` |
 | `--port` / `LUCIDOS_PORT` | the instance's gateway port (default `5252`; a new instance auto-picks a free port if it's taken). Pinning it sets/changes that instance's port |
 | `--no-service` / `LUCIDOS_NO_SERVICE=1` | run in the foreground instead of registering a service |
@@ -334,7 +360,7 @@ Env var beats `lucidos.toml`. A pinned port is never walked off: a foreign progr
 | `OPENAI_API_KEY` | (none) | OpenAI key (for `gpt-*` models). Fallback below a stored `openai` credential; if unset too, the engine auto-detects a key from the Codex CLI's `${CODEX_HOME:-~/.codex}/auth.json` (`apikey` login only). |
 | `ANTHROPIC_API_KEY` | (none) | Anthropic key (for direct `claude-*` models). Fallback below a stored `anthropic` credential. Always used as an API key, never as a subscription OAuth token. |
 
-**Per-workspace environment variables:** each workspace can define non-secret variables in **Settings → System → Environment variables** (DB-backed).
+**Per-workspace environment variables:** each workspace can define non-secret variables in **Settings → System → Environment Variables** (DB-backed).
 These supplement the global `.env` loaded at startup.
 The engine injects them into Bash, Python, scheduled scripts, triggers, and coding-agent sessions.
 Stored credentials instead go through the engine proxy by default (ADR 0698).

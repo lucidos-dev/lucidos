@@ -118,8 +118,6 @@ pub async fn clear_unrecorded_user_notice(
     Ok(())
 }
 
-#[cfg(test)]
-use crate::core::store::thread_audience::{audience, fold, RoleEvent};
 pub use crate::core::store::thread_audience::{roles, Audience, ThreadUsers};
 use crate::core::store::thread_audience::{roles_of_many, roots_with_open_escalated_gate};
 
@@ -244,8 +242,9 @@ pub async fn take_on_answer(
     Ok(current.driver.map(|from| Takeover { from, to: who }))
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OverdueGate {
+pub struct OverdueGate {
     pub root: Uuid,
     pub gate_thread_id: Uuid,
     pub tool_use_id: String,
@@ -253,7 +252,8 @@ pub(crate) struct OverdueGate {
     pub driver: UserRef,
 }
 
-pub(crate) async fn overdue_gates(
+#[doc(hidden)]
+pub async fn overdue_gates(
     pool: &PgPool,
     hours: f64,
     snapshot: &UserSnapshot,
@@ -466,7 +466,8 @@ pub struct UserOnlyMessageNotice {
     pub sender: Option<MessageOrigin>,
 }
 
-pub(crate) fn user_only_message_recipients(
+#[doc(hidden)]
+pub fn user_only_message_recipients(
     roles: &ThreadUsers,
     mentions: &[String],
     user_only: bool,
@@ -577,11 +578,12 @@ pub async fn on_user_only_message(
     execute_message_plan(engine, &notice, plan).await
 }
 
+#[doc(hidden)]
 #[derive(serde::Serialize, serde::Deserialize)]
-struct MessagePlan {
-    root: Uuid,
-    watches: Vec<String>,
-    deliveries: Vec<MessageDelivery>,
+pub struct MessagePlan {
+    pub root: Uuid,
+    pub watches: Vec<String>,
+    pub deliveries: Vec<MessageDelivery>,
 }
 
 async fn execute_message_plan(
@@ -600,7 +602,8 @@ async fn execute_message_plan(
     deliver_message(engine, notice, plan.deliveries).await
 }
 
-async fn apply_message_watches(
+#[doc(hidden)]
+pub async fn apply_message_watches(
     pool: &PgPool,
     bus: &EventBus,
     notice: &UserOnlyMessageNotice,
@@ -636,11 +639,12 @@ async fn apply_message_watches(
     Ok(())
 }
 
+#[doc(hidden)]
 #[derive(serde::Serialize, serde::Deserialize)]
-struct MessageDelivery {
+pub struct MessageDelivery {
     recipient_id: String,
     title: String,
-    devices: Vec<String>,
+    pub devices: Vec<String>,
     to_driver: bool,
 }
 
@@ -759,11 +763,3 @@ async fn announce(
     );
     Ok(())
 }
-
-#[cfg(feature = "test-support")]
-#[path = "thread_users_scheduler_tests.rs"]
-pub mod scheduler_cases;
-
-#[cfg(test)]
-#[path = "thread_users_tests.rs"]
-mod tests;

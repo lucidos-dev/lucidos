@@ -164,19 +164,21 @@ impl SavedDraftSnapshot {
         Vec<lucidos_store::core::blobs::ResolvedBlob>,
         Box<dyn std::error::Error + Send + Sync>,
     > {
-        use lucidos_store::core::blobs::{compute_hash, resolve_blob, sniff_image_mime};
+        use lucidos_store::core::blobs::{
+            compute_hash, resolve_blob, sniff_image_mime, stored_mime_matches,
+        };
         self.report
             .image_hashes
             .iter()
             .map(|hash| {
-                let blob = resolve_blob(workspace, hash).ok_or("draft_image_missing")?;
+                let mut blob = resolve_blob(workspace, hash).ok_or("draft_image_missing")?;
                 let bytes = std::fs::read(&blob.path)
                     .map_err(|e| format!("draft_image_unreadable: {e}"))?;
-                if compute_hash(&bytes) != *hash
-                    || sniff_image_mime(&bytes) != Some(blob.mime.as_str())
-                {
+                let sniffed = sniff_image_mime(&bytes).ok_or("draft_image_invalid")?;
+                if compute_hash(&bytes) != *hash || !stored_mime_matches(&blob.mime, sniffed) {
                     return Err("draft_image_invalid".into());
                 }
+                blob.mime = sniffed.to_string();
                 Ok(blob)
             })
             .collect()
@@ -481,5 +483,24 @@ mod tests {
         let snapshot = SavedDraftSnapshot::try_from(SavedDraftRow::new(0, raw)).unwrap();
         std::fs::write(first.path, png(2)).unwrap();
         assert!(snapshot.resolve_images(workspace.path()).is_err());
+    }
+
+    #[test]
+    fn legacy_heic_path_holding_mif1_avif_bytes_resolves_as_avif() {
+        let workspace = tempfile::tempdir().unwrap();
+        let avif = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1avif";
+        let hash = lucidos_store::core::blobs::compute_hash(avif);
+        let legacy_path = lucidos_store::core::blobs::blob_path(workspace.path(), &hash, "heic");
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_path, avif).unwrap();
+
+        let mut raw = row();
+        raw.3 = json!([hash]);
+        let snapshot = SavedDraftSnapshot::try_from(SavedDraftRow::new(0, raw)).unwrap();
+        let resolved = snapshot.resolve_images(workspace.path()).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].hash, hash);
+        assert_eq!(resolved[0].mime, "image/avif");
+        assert_eq!(resolved[0].path, legacy_path);
     }
 }

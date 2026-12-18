@@ -25,7 +25,7 @@ const DISCARD_CHANGE_CONFIRM = 'Discard all changes from this session? This cann
 const DISCARD_DRAFT_TOOLTIP = 'Throw away this unsent draft.';
 const DISCARD_TOOLTIP = "Throw away this thread's change. This cannot be undone.";
 const APPLY_TOOLTIP = "Merge this thread's change and land it.";
-const ARCHIVE_TOOLTIP = 'Move this thread out of the inbox into the archive.';
+const ARCHIVE_TOOLTIP = 'Move this thread to Archive.';
 
 export async function discardDraft(threadId: string): Promise<boolean> {
   if (!(await showConfirm(DISCARD_DRAFT_CONFIRM, 'Discard', { variant: 'danger' }))) return false;

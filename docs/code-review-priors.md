@@ -1,5 +1,42 @@
 # Code-review priors — verified non-bugs
 
+- **Landing delegation designates `another-host` main-check coverage.**
+  Phase 4 retired the separate engine main-check preference (ADR 0464).
+  `coverage.py` maps `landing_setting == "another-host"` to `another-host`, covering human landing followers and machine-made workspaces (ADR 0868).
+  No cross-host probe existed before retirement.
+  Re-flag only if an agent-writable file can grant coverage, or if a `here` workspace without an authorized Factory trigger gets coverage.
+  (`scripts/main-check-factory/coverage.py`.)
+
+- **Observing overflow preflight awaits its four-slot semaphore instead of failing fast.**
+  Failing fast with `try_acquire` misclassifies condition-skipped and changed hooks as unavailable matches during event bursts.
+  Local folder inspection rejects non-regular files before opening and completes in sub-millisecond reads, while upstream event emission is already bounded by Postgres persistence.
+  Re-flag only if preflight holds a slot across database or subprocess I/O or opens non-regular files.
+  (`crates/lucidos-event-hooks/src/asker.rs`, `crates/lucidos-event-hooks/src/lib.rs`.)
+
+- **Observing hooks snapshot only the pending event and hook arguments at the asking site.**
+  They never run database or Git queries synchronously before returning, so they add zero latency to the observed action.
+  When exact pre-apply change facts are needed without racing Apply, hooks subscribe to `ChangeProposalChecked` or `ChangeApplyChecked`, which carry precomputed `change_context`.
+  Re-flag only if an observing hook adds blocking I/O to `judge_hooks` or diverges from enforcing mode's `condition_matches` payload.
+  (`crates/lucidos-core/src/engine/event_bus/hook_gate.rs`, `crates/lucidos-event-hooks/src/asker.rs`.)
+
+- **`EventHookObserved` omits a change-specific `built_in_refused` column.**
+  The event stays generic across all hooked event types while `observe_change_hooks` passes `built_in_refused` inside the script payload.
+  Built-in change verdicts already persist on the thread via `ChangeProposalHeld`, `ChangeProposed`, and `ChangeApplyFailed`.
+  Re-flag only if `observe_change_hooks` stops forwarding `built_in_refused` to the script payload.
+  (`crates/lucidos-core/src/engine/event_bus/hook_gate.rs`, `crates/lucidos-events/src/engine/event_bus_system_event.rs`.)
+
+- **The origin workspace authorizes a forwarded coding-agent start.**
+  It checks the live grant on every request. Once the destination accepts
+  the start, its remote-start policy applies. Revocation blocks later requests
+  that rely on the source grant. Re-flag a request forwarded without a live
+  authorization at the origin. ([ADR 0895](adr/0895-trigger-coding-agent-start-permission.md).)
+
+- **Unset background judgment models follow the configured provider ladder.**
+  `aux_purpose::default::select` chooses the first reachable recommended model across configured providers, falling back to the chat model only when none are served.
+  `ReadDecision`, `ProseHandoff`, and other background tasks share this ladder; human-only preferences let the user pin a provider in Settings.
+  Re-flag a stored preference being silently substituted, rather than default selection picking a configured cloud provider over a local chat model.
+  (`crates/lucidos-llm/src/engine/aux_purpose/default.rs`, ADR 0107.)
+
 - **A workspace with an engine shows no move card.**
   A row with no engine gets the warning card with "Retry move": a stopped
   workspace, or one blocked by an unfinished move (`delete_interrupted`).
@@ -715,15 +752,10 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   and the lifecycle docs already accept that merged/abandoned inputs can
   produce fewer Results than inputs. Emitting per-queued-input failures
   would double-fail turns the engine has already classified.
-- **`xhigh` and GPT-5.6-scoped `max` ARE valid codex reasoning efforts.** A
-  reviewer may flag that `codex_menu_options.json` exceeds the sample config's
-  documented minimal/low/medium/high vocabulary. Verified live via app-server
-  `model/list`: codex-cli 0.144.4 reports `[low, medium, high, xhigh, max]` for
-  GPT-5.6 Sol/Terra/Luna, while GPT-5.5/5.4/5.4-mini stop at `xhigh` (the older
-  0.142.5 probe likewise established `xhigh`). The menu carries that exact
-  model matrix and `validate_codex_effort` enforces it in both drivers. Re-flag
-  only with a reproduced rejection on a current Codex.
-  (`runtime/codex.rs`, `runtime/codex_menu_options.json`.)
+- **Codex supports `xhigh` and `max` on the models that advertise those tiers.**
+  The sample config's shorter vocabulary is not the protocol contract.
+  App-server `model/list` verified both. The Codex picker derives tiers from
+  `supported_efforts(ChatGptPlan, model)`; `max` requires a named model.
 - **The app-server plan mapper's fresh `plan_<n>` ids do NOT fragment the
   timeline vs the exec tracker's stable item id.** A reviewer may claim exec's
   reused `todo_list` item id renders "one evolving card" while the app-server's
@@ -857,7 +889,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
 - **`ProvisionError`'s `From<BoxError>` defaulting every unclassified
   provisioning failure to `Transient` is the deliberate direction, not a silent
-  default.** A reviewer reading `crates/lucidos-gateway/src/postgres.rs` sees a
+  default.** A reviewer reading `crates/lucidos-gateway-storage/src/postgres.rs` sees a
   blanket conversion that assigns a *meaning* (retryable) to an error nobody
   classified, and CLAUDE.md's "No Silent Defaults" rule looks like it applies.
   The asymmetry is the point, and it is ADR-recorded (0014, 2026-08-03): the two
@@ -871,7 +903,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   all, since an unvisited `?` inherits it. Re-flag only if the retry stops being
   bounded, or with a specific failure that is provably unfixable and still
   arrives through the default rather than through an explicit
-  `ProvisionError::terminal`. (`crates/lucidos-gateway/src/postgres.rs`,
+  `ProvisionError::terminal`. (`crates/lucidos-gateway-storage/src/postgres.rs`,
   `crates/lucidos-gateway/src/server.rs::provision_failure_action`.)
 
 - **`CredentialStore::get` and `find_by_url` excluding `oauth_client` is the
@@ -4091,7 +4123,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   first run's entry and spawns nothing. Never two live `--resume` subprocesses.
   Re-flag only if the claim is removed or the default flips.
   (`crates/lucidos-agent-session/src/engine/agent_session/spawn_dispatcher.rs`,
-  `crates/lucidos-engine/src/engine/engine_version.rs`.)
+  `crates/lucidos-engine-boot/src/engine/engine_version.rs`.)
 
 - **The Notifications "Unread" tab has no inline `failed`-state error surface —
   deliberately.** Reviewers flag that `NotificationsView` renders
@@ -4589,7 +4621,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
   Re-flag only if one half is dropped, or if a remedy string gains the power to
   remove an affordance on its own.
-  (`crates/lucidos-engine/src/engine/engine_version.rs`,
+  (`crates/lucidos-engine-boot/src/engine/engine_version.rs`,
   `crates/lucidos-app/src/store/actions/engine-update.ts`.)
 
 - **`arm_question_resume_if_live` guards on `Canceled` alone while its three
@@ -5041,14 +5073,14 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   Missing databases or unavailable activity deliberately disable freezing.
   The approved workspace-cleanup plan requires failed observations to preserve resources.
   Re-flag only if the failure is hidden or partial observations authorize deletion.
-  (`crates/lucidos-gateway/src/cleanup_actions.rs`, `observed_workspace_fingerprint`.)
+  (`crates/lucidos-gateway-storage/src/cleanup_actions.rs`, `observed_workspace_fingerprint`.)
 
 - **Resource publication excludes competing gateways throughout cleanup effects.**
   `ResourcePublicationLock` deliberately spans dumps, moves, drops and restore.
   Releasing it between observation and effects lets another registration claim the resource.
   Contention returns an actionable conflict before mutation, including across source and packaged gateways.
   Re-flag only if an effect runs without exclusion or the conflict is hidden.
-  (`crates/lucidos-gateway/src/cleanup_actions.rs`.)
+  (`crates/lucidos-gateway-storage/src/cleanup_actions.rs`.)
 
 - **An eval resume without its original owner pin must refuse driving.**
   Pins retain original authority or explicit absence forever; legacy missing pins prove neither.
@@ -5061,7 +5093,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   Cleanup batches first land with this branch; main has no cleanup_actions module.
   Revising their confirmation contract before landing needs no upgrade bypass.
   Re-flag when main already publishes batches under the replaced contract.
-  (crates/lucidos-gateway/src/cleanup_actions.rs.)
+  (crates/lucidos-gateway-storage/src/cleanup_actions.rs.)
 
 - **Named cleanup confirmation deliberately matches the displayed phrase exactly.**
   Names and paths can contain Unicode; copying the displayed phrase preserves its form.
@@ -5278,3 +5310,28 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   evicts and re-probes without racing another splash. Re-flag only if a bound
   peer repeats its probe or an unbound peer skips validation.
   (`crates/lucidos-gateway/src/relay.rs`, `open_document`.)
+
+- **A pending voice store write holds a cut and the mic frames behind it.**
+  `Relay::during` lets PCM pass only while no speaker change or reply boundary
+  is queued, so a barge-in keeps its place in the caller's order. The browser
+  stops playback locally at once. A store write stalled for about 5 s fills the
+  128-step queue and ends the call as fallen behind, which is intended.
+  Re-flag a cut that waits on something other than the pinned operation, or a
+  queue that can grow without bound.
+  (`crates/lucidos-voice/src/voice/call.rs`, `Relay::during`.)
+
+- **A voice delegation waits for the words of every committed item.**
+  `Call::forward` refuses a tool call with `NEVER_HEARD` while an item is
+  committed but its transcript has not given evidence. So a second utterance
+  that commits before the first reply's delegation lands refuses that request
+  too. This fails closed, because the engine cannot tell which item's words the
+  tool call spends, and the refusal tells the talker to ask again.
+  Re-flag a refusal the talker never hears, or one that outlives the blank item.
+  (`crates/lucidos-voice/src/voice/call.rs`, `Call::forward`.)
+
+- **A Pi turn keeps its pinned billing provider after the route moves.**
+  The native Vertex endpoint checks only that Vertex matches the session's pin, so a mid-turn route move to OpenRouter refuses nothing.
+  The OpenAI-compatible path behaves the same way across wire families: it falls back to a same-family route that bills the pinned provider.
+  The pin was approved before launch, and the idle route-drift respawn moves the next turn onto the new route through the gate (ADR 0906).
+  Re-flag only if a call can bill a provider other than the approved pin, or if an idle session keeps a drifted route.
+  (`crates/lucidos-agent-pi/src/pi_model_route/vertex.rs`, `crates/lucidos-agent-pi/src/pi_model_route/dispatch.rs`.)

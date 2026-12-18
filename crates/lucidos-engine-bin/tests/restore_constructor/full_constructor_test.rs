@@ -1,3 +1,6 @@
+#[path = "../../src/wiring/agent_drivers.rs"]
+mod agent_drivers;
+
 use lucidos_api::engine;
 use lucidos_api::test_support;
 use lucidos_engine::core::secret_store::key_store::TestKeyStore;
@@ -207,6 +210,7 @@ async fn full_constructor_completes_restore_in_isolated_process() {
         chatgpt_plan_access: None,
         github_copilot_token_cache: None,
     };
+    let drivers = agent_drivers::builtin_drivers(&ctx.model_registry);
     let engine = lucidos_engine_boot::construction::construct_engine(
         workspace.clone(),
         &url,
@@ -214,12 +218,7 @@ async fn full_constructor_completes_restore_in_isolated_process() {
         std::sync::Arc::new(crate::agent_host_wiring::EngineAgentHost),
         Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default()),
         std::sync::Arc::new(lucidos_runtime::LocalAgentBackend),
-        vec![
-            std::sync::Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
-            std::sync::Arc::new(lucidos_agent_codex::CodexDriver::new()),
-            std::sync::Arc::new(lucidos_agent_pi::PiDriver::new()),
-            std::sync::Arc::new(lucidos_agent_copilot::CopilotDriver::new()),
-        ],
+        drivers,
         Some(verified),
         None,
     )

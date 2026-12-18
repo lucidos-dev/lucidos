@@ -244,7 +244,10 @@ fn control(method: &str, path: &str) -> axum::http::request::Builder {
     Request::builder()
         .method(method)
         .uri(path)
-        .header(crate::auth::HEADER_LOCAL_TOKEN, "test-local-token")
+        .header(
+            lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+            "test-local-token",
+        )
         .header("host", "localhost:5251")
         .header("sec-fetch-site", "same-origin")
         .header("origin", "https://localhost:5251")
@@ -383,11 +386,13 @@ async fn the_commit_refuses_an_unknown_upload_and_a_missing_key() {
 #[tokio::test]
 async fn a_refused_commit_keeps_the_upload_and_never_writes_the_key() {
     let (dir, state) = state();
-    state.register_for_test(crate::registry::Workspace::gateway_provisioned(
-        "myws".into(),
-        "myws".into(),
-        5600,
-    ));
+    state.register_for_test(
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "myws".into(),
+            "myws".into(),
+            5600,
+        ),
+    );
     let id = create_through_router(&state, 3).await;
     assert_eq!(
         send(&state, chunk(&id, 0, b"abc".to_vec())).await.status(),

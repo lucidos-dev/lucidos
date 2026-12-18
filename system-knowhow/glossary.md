@@ -1,6 +1,6 @@
 ---
 name: Lucidos Glossary
-description: Canonical user-facing terms: app, artifact, intent, knowhow, plugin, script, thread, trigger, workspace, event, and the coding-agent ones (Apply, change, Claude Code, coding agent, hardening). Load when a term is unclear or a concept has two names.
+description: Canonical user-facing terms for workspaces, apps, artifacts, intents, knowhow, plugins, scripts, threads, triggers, events and coding agents (Claude Code, Codex, Pi and Copilot). Load when a term is unclear or a concept has two names.
 ---
 
 <!-- domain-event: BuildSlotAcquired: The CLI emits this domain event when a contended host build acquires a slot. -->
@@ -19,7 +19,7 @@ Canonical definitions for the words Lucidos uses with the user: one term, one pl
 
 Use the canonical word, not a near-synonym: *sub-thread* for any descendant (not *child thread*), *intent* (not *task*), *knowhow* (not *recipe*), *artifact* (not *attachment*). Add a missing concept in the same change that introduces it.
 
-Two sections: **Core** terms most users meet, and **Advanced (coding agents)**: Claude Code, worktree-based code changes, the Apply / Discard flow, hardening.
+**Core** covers terms most users meet. **Advanced (coding agents)** covers Claude Code, Codex, Pi and Copilot, including worktrees, Apply, Discard and hardening.
 
 This file is the **base layer**. `docs/glossary.md` adds dev-only terms (aggregate, actor, ActorMode, EventBus, BusEvent, ThreadEvent, projection, worktree, …) that the workspace LLM doesn't need.
 
@@ -168,6 +168,7 @@ Core terms (continued).
 - Theme part
 - Theme token catalog
 - Theme mode
+- Voice language
 - Technical literacy
 - Style library
 - Preferred provider
@@ -311,6 +312,7 @@ Core terms (continued).
 - Translation script
 - Review
 - Read decision
+- Prose handoff
 - Wake mode
 - Wake decision
 - Filed report
@@ -469,7 +471,7 @@ Advanced (coding agents) (continued).
 - Arrival hold
 - Lane thread
 - Main check
-- Main-check setting
+- Main-check coverage
 - Main repair
 - Fix thread
 - Flaky fix thread
@@ -549,6 +551,8 @@ Sections include Advanced (coding agents) (continued) and Core terms (continued)
 
 - App coding-agent thread
 - Review sub-thread
+- Review cycle
+- Plan review
 - WIP app preview
 - Hardening
 - Hold

@@ -1,34 +1,37 @@
 #!/usr/bin/env bash
 #
-# install.sh — one-click installer for Lucidos.
+# install.sh: the Lucidos installer.
 #
 #   curl -fsSL https://lucidos.dev/install.sh | sh
 #
-# DEFAULT (download) path — the curl|sh experience: no Docker, no Rust/Node, no
-# clone, no compile. It detects your platform, DOWNLOADS the prebuilt headless
-# runtime tarball (engine + gateway + frontend + relocatable PostgreSQL 18 +
-# pgvector + sdk + system-knowhow), verifies its sha256 checksum, extracts it
-# under an install
-# prefix, and launches the bundled gateway (which provisions the embedded Postgres
-# and spawns the engine — the same runtime model as the macOS .app). First run is
-# seconds, not minutes.
+# What it does, in plain terms:
 #
-#   The tarballs are built by .github/workflows/release-tarballs.yml on the v*
-#   tag push and attached to the Release while it is still a DRAFT, which is
-#   only published once all four are on it. So every visible release carries
-#   them: there is no window in which a brand-new version 404s. Alternatives if
-#   a download fails anyway:
-#     • --version <older>       install the previous release's tarball
-#     • --dev / --source        build from source (clones + compiles)
-#     • --from-tarball <path>   install a tarball you built with scripts/build-headless.sh
+# - Installs: the prebuilt runtime for your platform goes to
+#   ~/.lucidos/runtime/lucidos-<version>-<platform>. Instance data goes to
+#   ~/.lucidos/<name> ("default" unless you pass --name). LUCIDOS_PREFIX moves both.
+# - Service: it registers a per-user service, a launchd LaunchAgent on macOS or
+#   a `systemd --user` unit on Linux. Pass --no-service to run in the foreground.
+# - Privileges: the default path never calls sudo. On macOS, trusting the local
+#   https certificate asks for your password once. Only --dev may call a package
+#   manager (apt, dnf, Homebrew) or a toolchain installer (rustup).
+# - Downloads: from GitHub Releases, lucidos-<version>-<platform>.tar.gz, its
+#   .sha256 file, and the release's SHA256SUMS and SHA256SUMS.sig.
+# - Verification: the tarball must match its sha256 checksum, or nothing is
+#   extracted. From LUCIDOS_FIRST_SIGNED_VERSION (below) on, SHA256SUMS must also
+#   carry a valid signature from a release key baked into this file. A host
+#   without openssl cannot check it: the installer warns and uses the checksum.
+#   SECURITY.md lists the key fingerprints.
+# - Nothing else: no other code is fetched. Every helper is inline below, marked
+#   with the scripts/lib file it came from. A run piped into a shell that is not
+#   bash re-fetches this same file once, to run it under bash (the guard below).
+#   No telemetry is sent.
+# - Removal: `install.sh --uninstall`, or
+#   `curl -fsSL https://lucidos.dev/uninstall.sh | sh`. Data is kept unless you
+#   add --purge. A piped --uninstall fetches uninstall.sh from the same origin
+#   as this file.
 #
-# Modes:
-#   (default)              download the prebuilt tarball for the detected platform and run it
-#   --dev | --source       build from source: bootstrap toolchain, clone, cargo build, run.sh
-#   --from-tarball <path>  install a LOCAL tarball (offline) and run it
-#
-# See `install.sh --help` for the full flag/env contract, and the "One-click
-# install" section of README.md for the user-facing summary.
+# Other modes: --from-tarball <path> installs a local tarball offline, and
+# --dev builds from source. `install.sh --help` lists every flag and variable.
 #
 # ── bash re-exec guard ──────────────────────────────────────────────────────
 # The installer uses bashisms (`set -o pipefail`, arrays). When started by a
@@ -41,11 +44,12 @@
 # copy the user actually piped in (see the piped branch below). release.sh
 # rewrites this line in the same step that bumps RELEASE; install_test.sh and
 # version_sources_test.sh assert the two match.
-LUCIDOS_DEFAULT_VERSION="0.68.1"
-# Where a PIPED dash run re-fetches itself from. A mirror that serves this script
-# under its own domain (lucidos.dev) rewrites this line at publish time so the
-# re-fetch pulls THE SAME copy, not whatever github main happens to hold.
-LUCIDOS_INSTALL_URL="${LUCIDOS_INSTALL_URL:-https://raw.githubusercontent.com/lucidos-dev/lucidos/main/install.sh}"
+LUCIDOS_DEFAULT_VERSION="0.69.0"
+# Where a PIPED dash run re-fetches itself from. Pin to the release tag matching
+# LUCIDOS_DEFAULT_VERSION so a piped tag run cannot re-fetch an older copy from
+# main before main advances. A mirror serving this script under its own domain
+# (lucidos.dev) rewrites this line at publish time so the re-fetch pulls THAT copy.
+LUCIDOS_INSTALL_URL="${LUCIDOS_INSTALL_URL:-https://raw.githubusercontent.com/lucidos-dev/lucidos/v${LUCIDOS_DEFAULT_VERSION}/install.sh}"
 if [ -z "${BASH_VERSION:-}" ]; then
     if command -v bash >/dev/null 2>&1; then
         if [ -f "$0" ] && [ -r "$0" ]; then
@@ -63,16 +67,15 @@ if [ -z "${BASH_VERSION:-}" ]; then
             LUCIDOS_VERSION="${LUCIDOS_VERSION:-$LUCIDOS_DEFAULT_VERSION}"
             export LUCIDOS_VERSION
             # Capture first and fail loudly if the fetch came back empty, rather
-            # than exec'ing an empty `bash -c ""` (a silent no-op exit 0).
+            # than handing bash an empty script (a silent no-op exit 0).
             _lucidos_payload="$(curl -fsSL "$LUCIDOS_INSTALL_URL")" || _lucidos_payload=""
             if [ -z "$_lucidos_payload" ]; then
                 echo "ERROR: could not re-fetch the installer from $LUCIDOS_INSTALL_URL to run it under bash." >&2
                 echo "       Re-run explicitly under bash:  curl -fsSL $LUCIDOS_INSTALL_URL | bash" >&2
                 exit 1
             fi
-            # Shebang sniff BEFORE the payload reaches `exec bash -c`. Same
-            # soft-404 hazard the helper-lib fetch guards against (see
-            # _source_libs): an origin that answers an unknown path with its
+            # Shebang sniff BEFORE the payload reaches bash. An
+            # origin that answers an unknown path with its
             # landing page and a 200 makes `curl -fsSL` succeed and the
             # non-empty test pass, and bash then executes HTML. Assert the
             # shebang rather than reject a leading '<': fail-closed, and it is
@@ -86,7 +89,11 @@ if [ -z "${BASH_VERSION:-}" ]; then
                     echo "       Re-run against a known-good origin, or download install.sh and run it directly." >&2
                     exit 1 ;;
             esac
-            exec bash -c "$_lucidos_payload" bash "$@"
+            # The script goes to bash on stdin, never as a `bash -c` argument:
+            # Linux caps one argument at 128 KiB and this file is larger.
+            exec bash -s -- "$@" <<LUCIDOS_PAYLOAD
+$_lucidos_payload
+LUCIDOS_PAYLOAD
         fi
     else
         echo "ERROR: this installer requires bash, which was not found on PATH." >&2
@@ -118,7 +125,6 @@ LUCIDOS_UNINSTALL=""                                          # set by --uninsta
 LUCIDOS_LIST=""                                               # set by --list: list installed instances (delegates to uninstall.sh)
 LUCIDOS_ALL="${LUCIDOS_ALL:-}"                               # with --uninstall: act on ALL instances (forwarded to uninstall.sh as --all)
 LUCIDOS_PURGE="${LUCIDOS_PURGE:-}"                           # with --uninstall: also delete the instance data (and, with --all, the shared runtime)
-LUCIDOS_LIB_BASE_URL="${LUCIDOS_LIB_BASE_URL:-}"            # base URL for the helper libs when piped (curl|sh); empty = derived from LUCIDOS_INSTALL_URL
 LUCIDOS_UNINSTALL_URL="${LUCIDOS_UNINSTALL_URL:-}"          # URL for uninstall.sh when piped (curl|sh); empty = derived from LUCIDOS_INSTALL_URL
 LUCIDOS_TLS_CERT="${LUCIDOS_TLS_CERT:-}"                    # opt-in TLS (--tls-cert): cert path; with --tls-key the gateway serves https
 LUCIDOS_TLS_KEY="${LUCIDOS_TLS_KEY:-}"                      # opt-in TLS (--tls-key): private-key path; both-or-neither
@@ -133,10 +139,6 @@ LUCIDOS_HOME="${LUCIDOS_HOME:-$HOME/lucidos}"                    # --dev only: w
 LUCIDOS_WORKSPACE="${LUCIDOS_WORKSPACE:-$HOME/workspaces/lucidos}" # --dev only: the workspace (data) directory
 LUCIDOS_DEBUG_BUILD="${LUCIDOS_DEBUG_BUILD:-}"                  # --dev only: set to 1 for a faster (debug) engine build; default is a release build
 LUCIDOS_SKIP_DEPS="${LUCIDOS_SKIP_DEPS:-}"                      # --dev only: set to 1 to skip dependency bootstrap
-
-# The pure helper libs install.sh shares with the build scripts + its unit test.
-# Sourced from the checkout when present, else fetched (see source_install_libs).
-LUCIDOS_LIBS="stage_runtime.sh headless_tarball.sh install_common.sh"
 
 # Provider config — if supplied, made visible to the launched runtime so the
 # engine boots configured. With none set, the gateway boots WITHOUT a provider
@@ -166,17 +168,8 @@ die()  { printf '\n%sERROR:%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# ensure_storage_root <dir>: make <dir> owner-only (ADR 0456), so another local
-# user cannot traverse into what Lucidos stores there. A copy of
-# scripts/lib/storage_root.sh's, kept per ADR 0456. crates/lucidos-home pins
-# the two bodies equal.
-ensure_storage_root() {
-    (umask 077 && mkdir -p "$1") && chmod 700 "$1"
-}
-
-# ── helper library sourcing (download / from-tarball modes) ──────────────────
-# The directory install.sh was invoked from, if it is a real file (a checkout or
-# `bash install.sh`). Empty when piped (`curl … | sh`).
+# installer_self_dir: the directory install.sh was run from, when it is a real
+# file (a checkout, or `bash install.sh`). Empty when piped (`curl … | sh`).
 installer_self_dir() {
     local src=""
     if [ -n "${BASH_SOURCE:-}" ] && [ -f "${BASH_SOURCE[0]:-}" ]; then
@@ -185,69 +178,1799 @@ installer_self_dir() {
     printf '%s' "$src"
 }
 
-# _source_libs <name…> — source each named lib from the checkout's scripts/lib
-# when present (a real file run, i.e. a checkout), else fetch the tiny pure files
-# from the same ref the installer came from. ONE source of truth with the build
-# scripts (no divergent os/arch map, no inlined copy that can drift).
-_source_libs() {
-    local self_dir lib_dir name base first
-    self_dir="$(installer_self_dir)"
-    if [ -n "$self_dir" ] && [ -f "$self_dir/scripts/lib/stage_runtime.sh" ]; then
-        lib_dir="$self_dir/scripts/lib"
-    else
-        # Piped install (no checkout): fetch the helper libs from the same ref as
-        # install.sh itself. These are tiny, pure, public-mirror-safe files.
-        base="${LUCIDOS_LIB_BASE_URL:-${LUCIDOS_INSTALL_URL%/install.sh}/scripts/lib}"
-        lib_dir="$(mktemp -d)"
-        step "Fetching installer helper libraries"
-        info "$base"
-        for name in "$@"; do
-            curl -fsSL "$base/$name" -o "$lib_dir/$name" \
-                || die "Could not fetch helper lib '$name' from $base. Run install.sh from a checkout of the repo, or use --dev to build from source."
-            [ -s "$lib_dir/$name" ] \
-                || die "Fetched helper lib '$name' from $base is empty. Run install.sh from a checkout, or use --dev to build from source."
-            # Content sniff BEFORE the file reaches `.` (source). Neither check
-            # above can see a SOFT-404: an origin that answers an unknown path
-            # with its landing page and a 200 status makes `curl -fsSL` succeed
-            # and the non-empty test pass, and the installer then executes HTML
-            # as shell. That is exactly the 2026-07-29 clean-machine failure
-            # (ubuntu:22.04, `curl -fsSL lucidos.dev/install.sh | sh`): the
-            # Cloudflare Pages SPA fallback served the landing page for
-            # scripts/lib/*.sh, and bash died on `<!DOCTYPE html>`. Defence in
-            # depth — do NOT drop this because the publisher now uploads the
-            # libs; any wrong or hijacked origin can still soft-404. Reject when
-            # the first non-blank line opens a tag (<!DOCTYPE, <html, <?xml),
-            # and reject rather than warn: sourcing an unknown payload is the
-            # failure we are preventing.
-            first="$(awk 'NF { sub(/^[[:space:]]+/, ""); print; exit }' "$lib_dir/$name")"
-            case "$first" in
-                '<'*) die "Helper lib '$name' from $base is HTML, not shell.
-       The origin likely returned its 404/SPA fallback page with a 200 status.
-       Re-run from a checkout of the repo, or use --dev to build from source." ;;
-            esac
-        done
+# ── helper libraries, inlined ───────────────────────────────────────────────
+# Everything this installer runs is in this file: a piped run fetches no code.
+# Each block below is a copy of a lib the build scripts and tests share,
+# written by scripts/sync-installer-libs.sh. Edit the lib, never the block;
+# `/harden` fails on drift.
+
+# >>> inlined from scripts/lib/storage_root.sh (generated: edit the lib, then run scripts/sync-installer-libs.sh)
+#!/usr/bin/env bash
+# storage_root.sh: the storage-root rule for the dev scripts, the shell twin of
+# the lucidos-home crate (ADR 0456).
+#
+# A storage root is a directory Lucidos stores data in, kept at mode 0700 so
+# another local user cannot traverse into it (docs/glossary.md § Storage root).
+#
+# crates/lucidos-home pins the names below and the body of ensure_storage_root.
+# install.sh inlines this file (scripts/sync-installer-libs.sh).
+
+LUCIDOS_HOME_DIR_NAME=".lucidos"
+LUCIDOS_PRIVATE_DIR_NAME="private"
+
+# lucidos_home_dir: $HOME/.lucidos, without touching the disk.
+lucidos_home_dir() {
+    printf '%s/%s\n' "$HOME" "$LUCIDOS_HOME_DIR_NAME"
+}
+
+# lucidos_private_dir: the private subtree, ~/.lucidos/private (ADR 0645), or
+# $LUCIDOS_PRIVATE_DIR when set (lucidos_home::private::relocated).
+lucidos_private_dir() {
+    if [ -n "${LUCIDOS_PRIVATE_DIR:-}" ]; then
+        printf '%s\n' "$LUCIDOS_PRIVATE_DIR"
+        return 0
     fi
+    printf '%s/%s\n' "$(lucidos_home_dir)" "$LUCIDOS_PRIVATE_DIR_NAME"
+}
+
+# lucidos_private_entry_in <lucidos-home> <name>: where the private entry
+# <name> lives, the twin of lucidos_home::private::entry_in. A home an older
+# release used keeps its entries in place, so an older binary and this one
+# meet one copy (docs/temporary-measures.md). Reads the disk, writes nothing.
+lucidos_private_entry_in() {
+    local home="$1" name="$2" legacy
+    local names="network.toml network.toml.lock paired-devices.json webhook-token run secret-keys snapshots gateway local-token hook-socket-token pg-shared-password .local-token.lock .hook-socket-token.lock .pg-shared-password.lock"
+    case " $names " in
+        *" $name "*) ;;
+        *) printf '%s/private/%s\n' "$home" "$name"; return 0 ;;
+    esac
+    if [ -e "$home/$name" ] || [ -L "$home/$name" ]; then
+        printf '%s/%s\n' "$home" "$name"; return 0
+    fi
+    if [ -e "$home/private/$name" ] || [ -L "$home/private/$name" ]; then
+        printf '%s/private/%s\n' "$home" "$name"; return 0
+    fi
+    for legacy in $names; do
+        if [ -e "$home/$legacy" ] || [ -L "$home/$legacy" ]; then
+            printf '%s/%s\n' "$home" "$name"; return 0
+        fi
+    done
+    printf '%s/private/%s\n' "$home" "$name"
+}
+
+# lucidos_private_entry <name>: inside $LUCIDOS_PRIVATE_DIR when set, with no
+# older path considered, else lucidos_private_entry_in for this HOME.
+lucidos_private_entry() {
+    if [ -n "${LUCIDOS_PRIVATE_DIR:-}" ]; then
+        printf '%s/%s\n' "$LUCIDOS_PRIVATE_DIR" "$1"
+        return 0
+    fi
+    lucidos_private_entry_in "$(lucidos_home_dir)" "$1"
+}
+
+# gateway_data_dir: $LUCIDOS_GATEWAY_DATA, else the private entry gateway.
+gateway_data_dir() {
+    printf '%s\n' "${LUCIDOS_GATEWAY_DATA:-$(lucidos_private_entry gateway)}"
+}
+
+# ensure_storage_root <dir>: create <dir> and any missing parents owner-only,
+# then set <dir> to 0700 unconditionally, so an older root converges.
+ensure_storage_root() {
+    (umask 077 && mkdir -p "$1") && chmod 700 "$1"
+}
+# <<< inlined from scripts/lib/storage_root.sh
+
+# >>> inlined from scripts/lib/loopback_curl.sh (generated: edit the lib, then run scripts/sync-installer-libs.sh)
+#!/usr/bin/env bash
+# loopback_curl.sh: the shell twin of `lucidos_local_token::client`, the one
+# way a script reaches a gateway's loopback listener (decision 12,
+# docs/plans/2026-11-19-desktop-window-https.md).
+#
+# Every gateway loopback listener serves TLS from the loopback CA. So a call
+# trusts that CA alone, never `-k`, and has no http fallback: plaintext
+# loopback gets the outbox hand-off or a 301, and `curl -f` passes a 301.
+# A directly launched engine serves plain http and stays outside this file.
+#
+# crates/lucidos-local-token pins the file name and the origin below.
+#
+# Definition-only, because install.sh inlines it: a caller sources
+# storage_root.sh first, for lucidos_home_dir.
+
+LUCIDOS_LOOPBACK_CA_FILE="loopback-ca.pem"
+
+# loopback_ca_cert: the loopback CA's public copy. It sits beside a relocated
+# private subtree, else in the Lucidos home (loopback_cert::public_cert_path).
+loopback_ca_cert() {
+    if [ -n "${LUCIDOS_PRIVATE_DIR:-}" ]; then
+        printf '%s/%s\n' "$(dirname "$LUCIDOS_PRIVATE_DIR")" "$LUCIDOS_LOOPBACK_CA_FILE"
+        return 0
+    fi
+    printf '%s/%s\n' "$(lucidos_home_dir)" "$LUCIDOS_LOOPBACK_CA_FILE"
+}
+
+# loopback_origin <port>: the origin of a gateway loopback listener.
+loopback_origin() {
+    printf 'https://127.0.0.1:%s\n' "$1"
+}
+
+# loopback_curl <curl args...>: curl that trusts only the loopback CA and never
+# routes through an exported proxy. Follows no redirect, like the Rust client.
+loopback_curl() {
+    curl --noproxy '*' --cacert "$(loopback_ca_cert)" "$@"
+}
+# <<< inlined from scripts/lib/loopback_curl.sh
+
+# >>> inlined from scripts/lib/install_common.sh (generated: edit the lib, then run scripts/sync-installer-libs.sh)
+#!/usr/bin/env bash
+# install_common.sh — the PURE, install-specific helpers install.sh shares with its
+# unit test (scripts/lib/install_test.sh): how a target triple + version map to the
+# download URL, how the version is resolved, and where the runtime extracts. Step 3
+# of docs/plans/2026-06-30-installer-step3-download-and-run.md.
+#
+# These live in a lib, which install.sh inlines, so they're unit-testable by
+# sourcing, the same way stage_runtime.sh / headless_tarball.sh are — and so there
+# is exactly ONE source of truth for the artifact name install.sh downloads and the
+# build scripts emit. The tarball STEM comes from headless_tarball_stem and the
+# TRIPLE from stage_runtime.sh's uname maps, so a download URL can never diverge
+# from the artifact a release actually ships.
+#
+# Pure shell — no network, no filesystem writes (install_resolve_version only READS
+# an optional RELEASE file). Depends on headless_tarball_stem, so the caller
+# also loads scripts/lib/headless_tarball.sh (install.sh inlines both).
+
+# install_default_base_url <version> — the default base URL where the per-platform
+# tarball + .sha256 live: the GitHub Releases download path for the umbrella version
+# tag. CI attaches the assets ~30 min AFTER the Release is published, so a download
+# in that window still 404s — install.sh surfaces that and points the user at an
+# older --version / --dev / --from-tarball.
+install_default_base_url() {
+    printf 'https://github.com/lucidos-dev/lucidos/releases/download/v%s' "$1"
+}
+
+# install_tarball_url <base-url> <version> <triple> — the full tarball URL,
+# <base>/<stem>.tar.gz, with the stem from headless_tarball_stem (so it matches the
+# emitted artifact exactly). A trailing slash on <base-url> is tolerated.
+install_tarball_url() {
+    local base="${1%/}" version="$2" triple="$3" stem
+    stem="$(headless_tarball_stem "$version" "$triple")"
+    printf '%s/%s.tar.gz' "$base" "$stem"
+}
+
+# install_checksum_url <base-url> <version> <triple> — the .sha256 sidecar URL
+# (the tarball URL + .sha256), matching headless_tarball_emit's sidecar name.
+install_checksum_url() {
+    printf '%s.sha256' "$(install_tarball_url "$1" "$2" "$3")"
+}
+
+# install_resolve_version <override> <release-file> <default> — resolve the version
+# to download. Precedence: a non-empty <override> (the --version flag / LUCIDOS_VERSION)
+# wins; else the trimmed contents of <release-file> when it exists and is non-empty
+# (the repo-root RELEASE file, present when install.sh runs from a checkout — mirrors
+# stage_runtime_version's first source); else the baked <default>. Pure: it only
+# reads <release-file>.
+install_resolve_version() {
+    local override="$1" release_file="$2" default="$3" v=""
+    if [ -n "$override" ]; then
+        printf '%s' "$override"
+        return 0
+    fi
+    if [ -n "$release_file" ] && [ -f "$release_file" ]; then
+        v="$(tr -d '[:space:]' < "$release_file")"
+    fi
+    if [ -n "$v" ]; then
+        printf '%s' "$v"
+    else
+        printf '%s' "$default"
+    fi
+}
+
+# install_ca_bundle_candidates — the system CA-bundle files rustls-native-certs
+# (the engine's outbound-TLS root source on Linux) actually reads, one per line:
+# Debian/Ubuntu, Fedora/RHEL (two spellings), SUSE, then the Alpine/BSD/macOS
+# fallback. install.sh's preflight warns when NONE exists (a minimal server image
+# without the ca-certificates package — every outbound TLS call would fail).
+# Pure: prints paths, probes nothing.
+install_ca_bundle_candidates() {
+    printf '%s\n' \
+        /etc/ssl/certs/ca-certificates.crt \
+        /etc/pki/tls/certs/ca-bundle.crt \
+        /etc/pki/tls/cacert.pem \
+        /etc/ssl/ca-bundle.pem \
+        /etc/ssl/cert.pem
+}
+
+# install_runtime_dir <prefix> <version> <triple> — where the tarball extracts:
+# <prefix>/runtime/<stem>. The stem (headless_tarball_stem) is also the tarball's
+# own top-level dir, so `tar -C <prefix>/runtime` lands the staged resources exactly here
+# — which makes the idempotency check (does <runtime>/lucidos-gateway exist?) and
+# step 4's uninstall a single, predictable path.
+install_runtime_dir() {
+    local prefix="${1%/}" version="$2" triple="$3" stem
+    stem="$(headless_tarball_stem "$version" "$triple")"
+    printf '%s/runtime/%s' "$prefix" "$stem"
+}
+
+# install_stem_version <stem>: the version in a lucidos-<version>-<triple> stem,
+# the inverse of headless_tarball_stem. Every published triple starts with one of
+# these two architectures (stage_runtime_arch).
+install_stem_version() {
+    local version="${1#lucidos-}"
+    version="${version%-aarch64-*}"
+    printf '%s' "${version%-x86_64-*}"
+}
+
+# install_version_lt <a> <b>: true when release <a> sorts before <b>. Compares
+# the dotted numbers and ignores a pre-release suffix, so 0.70.0-rc.1 is not
+# before 0.70.0. Returns 2 for a part that is not a number.
+install_version_lt() {
+    local a="${1%%-*}" b="${2%%-*}" x y
+    while [ -n "$a" ] || [ -n "$b" ]; do
+        x="${a%%.*}"; y="${b%%.*}"
+        case "${x:-0}${y:-0}" in *[!0-9]*) return 2 ;; esac
+        if [ "${x:-0}" -lt "${y:-0}" ]; then return 0; fi
+        if [ "${x:-0}" -gt "${y:-0}" ]; then return 1; fi
+        case "$a" in *.*) a="${a#*.}" ;; *) a="" ;; esac
+        case "$b" in *.*) b="${b#*.}" ;; *) b="" ;; esac
+    done
+    return 1
+}
+# <<< inlined from scripts/lib/install_common.sh
+
+# >>> inlined from scripts/lib/release_signature.sh (generated: edit the lib, then run scripts/sync-installer-libs.sh)
+#!/usr/bin/env bash
+# release_signature.sh: the signed checksum manifest of a release (ADR 0889).
+#
+# A release carries SHA256SUMS, one "<hex>  <file>" line per tarball, and
+# SHA256SUMS.sig, an ECDSA P-256 signature over it. install.sh inlines this
+# file and checks the signature against its baked public keys. The release
+# signer (scripts/lib/release_sums.sh) writes the manifest with the same
+# functions, and round-trips its own signature before it uploads one.
+#
+# The check is the one command that LibreSSL (macOS /usr/bin/openssl) and
+# OpenSSL 1.1 and 3 all accept:
+#
+#   openssl dgst -sha256 -verify <pem> -signature SHA256SUMS.sig SHA256SUMS
+#
+# Definition-only, because install.sh inlines it (scripts/sync-installer-libs.sh).
+# Tested by scripts/lib/release_signature_test.sh.
+
+RELEASE_SUMS_NAME="SHA256SUMS"
+RELEASE_SUMS_SIG_NAME="SHA256SUMS.sig"
+
+# release_sums_url <base-url>: where a release keeps its manifest.
+release_sums_url() {
+    printf '%s/%s' "${1%/}" "$RELEASE_SUMS_NAME"
+}
+
+# release_sums_sig_url <base-url>: where a release keeps the manifest's signature.
+release_sums_sig_url() {
+    printf '%s/%s' "${1%/}" "$RELEASE_SUMS_SIG_NAME"
+}
+
+# release_sums_line <hex> <file-name>: one manifest line, in sha256sum's format.
+release_sums_line() {
+    printf '%s  %s\n' "$1" "$2"
+}
+
+# release_sums_lookup <manifest> <file-name>: print the hex the manifest gives
+# for <file-name>. Fails unless every line naming it carries the same valid
+# lowercase SHA-256. The C locale keeps [0-9a-f] to the 16 lowercase digits: a
+# UTF-8 collation lets the range admit A-E (bash on macOS does).
+release_sums_lookup() {
+    local LC_ALL=C found
+    found="$(awk -v name="$2" '
+        { file = $2; sub(/^\*/, "", file) }
+        NF == 2 && file == name { print $1 }' "$1" | sort -u)" || return 1
+    case "$found" in
+        "" | *"
+"*) return 1 ;;
+    esac
+    [ "${#found}" -eq 64 ] || return 1
+    case "$found" in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    printf '%s\n' "$found"
+}
+
+# release_key_fingerprint <pem>: the SHA-256 of a public key's DER encoding,
+# in hex. SECURITY.md lists the baked keys by this value.
+release_key_fingerprint() {
+    local fp
+    fp="$(openssl pkey -pubin -in "$1" -outform DER 2>/dev/null \
+        | openssl dgst -sha256 2>/dev/null | sed 's/^.*= *//')" || return 1
+    [ "${#fp}" -eq 64 ] || return 1
+    printf '%s\n' "$fp"
+}
+
+# release_signature_verify <keys> <manifest> <sig>: print the fingerprint of
+# the key that signed <manifest>. <keys> holds PEM public keys, concatenated.
+# Fails when no key verifies, including when <keys> holds none.
+release_signature_verify() {
+    local keys="$1" manifest="$2" sig="$3" dir pem out fp=""
+    dir="$(mktemp -d)" || return 1
+    awk -v dir="$dir" '
+        $0 == "-----BEGIN PUBLIC KEY-----" { n++; file = dir "/key" n ".pem" }
+        file != "" { print > file }
+        $0 == "-----END PUBLIC KEY-----" { if (file != "") close(file); file = "" }' "$keys"
+    for pem in "$dir"/key*.pem; do
+        [ -f "$pem" ] || continue
+        out="$(openssl dgst -sha256 -verify "$pem" -signature "$sig" "$manifest" 2>/dev/null)" || continue
+        [ "$out" = "Verified OK" ] || continue
+        fp="$(release_key_fingerprint "$pem")" || fp=""
+        break
+    done
+    rm -rf "$dir"
+    [ -n "$fp" ] || return 1
+    printf '%s\n' "$fp"
+}
+# <<< inlined from scripts/lib/release_signature.sh
+
+# >>> inlined from scripts/lib/headless_tarball.sh (generated: edit the lib, then run scripts/sync-installer-libs.sh)
+#!/usr/bin/env bash
+# headless_tarball.sh — package the self-contained Lucidos runtime tree (engine +
+# gateway + frontend + postgres + sdk) as a plain per-platform tarball plus a
+# sha256 sidecar: the headless twin of the .app/.dmg.
+#
+# This is step 1 of docs/plans/2026-06-30-installer-step1-headless-tarball.md — the headless
+# artifact a later install.sh rewrite downloads instead of compiling from source.
+#
+# Pure shell + tar/gzip + python3 (sha256 via release_staging_sha256). No git, gh,
+# or network, and NO dependence on build-dmg.sh globals, so the caller passes
+# everything explicitly and scripts/lib/headless_tarball_test.sh exercises it
+# offline with fake resource files. The CALLER chooses the source dir; build-dmg.sh
+# passes the SIGNED .app Contents/Resources so the Mach-O code signatures survive
+# into the tarball (bundle-resources/ itself is never signed). scripts/build-headless.sh
+# (the Linux/Tauri-free path, step 2) passes a plain staged runtime tree.
+#
+# Cross-platform: macOS copies with `ditto` (preserves the embedded Mach-O code
+# signatures of the .app-sourced tree); Linux falls back to `cp -a` (perms +
+# symlinks, no code signatures to preserve), so the same lib runs on a CI Linux
+# runner. COPYFILE_DISABLE=1 keeps BSD tar from emitting AppleDouble members and is
+# a harmless no-op for GNU tar.
+#
+# Depends on release_staging_sha256 from scripts/lib/release_staging.sh — the
+# caller must source that lib first (build-dmg.sh, build-headless.sh, and the test
+# all do).
+
+# headless_tarball_stem <version> <triple> — print the artifact stem (no extension),
+# e.g. lucidos-0.14.0-aarch64-apple-darwin.
+headless_tarball_stem() {
+    printf 'lucidos-%s-%s' "$1" "$2"
+}
+
+# headless_tarball_copy <src> <dst> — copy preserving perms + symlinks. Uses
+# `ditto` on macOS (also preserves embedded Mach-O code signatures); `cp -a`
+# elsewhere (Linux runners have no `ditto`, and there are no signatures to keep).
+headless_tarball_copy() {
+    if command -v ditto >/dev/null 2>&1; then
+        ditto "$1" "$2"
+    else
+        cp -a "$1" "$2"
+    fi
+}
+
+# headless_tarball_emit <resources-dir> <out-dir> <version> <triple> <name…>
+# Copy each <name> out of <resources-dir> into a clean <stem>/ prefix, tar+gzip it
+# to <out-dir>/<stem>.tar.gz, and write <out-dir>/<stem>.tar.gz.sha256 (a
+# `shasum -a 256 -c`-compatible "<hex>  <file>" line). Prints the tarball path on
+# success; returns non-zero with a stderr message on any problem.
+headless_tarball_emit() {
+    local resources="$1" out_dir="$2" version="$3" triple="$4"
+    shift 4
+    [ "$#" -ge 1 ]      || { echo "ERROR: headless_tarball_emit needs at least one resource name" >&2; return 1; }
+    [ -d "$resources" ] || { echo "ERROR: resources dir '$resources' does not exist" >&2; return 1; }
+
+    local stem tar_path sha_path name tmp sum
+    stem="$(headless_tarball_stem "$version" "$triple")"
+    tar_path="$out_dir/$stem.tar.gz"
+    sha_path="$tar_path.sha256"
+
     for name in "$@"; do
-        # shellcheck disable=SC1090
-        . "$lib_dir/$name" || die "Could not source helper lib '$name' from $lib_dir."
+        [ -e "$resources/$name" ] || { echo "ERROR: resource '$name' missing under $resources" >&2; return 1; }
+    done
+
+    mkdir -p "$out_dir" || return 1
+    tmp="$(mktemp -d)"  || return 1
+    mkdir -p "$tmp/$stem" || { rm -rf "$tmp"; return 1; }
+    for name in "$@"; do
+        # headless_tarball_copy preserves perms, symlinks, and (on macOS) the
+        # embedded Mach-O code signatures.
+        headless_tarball_copy "$resources/$name" "$tmp/$stem/$name" || { rm -rf "$tmp"; return 1; }
+    done
+
+    rm -f "$tar_path"
+    # COPYFILE_DISABLE=1 keeps BSD tar from injecting ._ AppleDouble members; the
+    # code signature lives inside the Mach-O file, not in an xattr, so dropping
+    # AppleDouble is safe and yields a clean cross-platform tarball.
+    if ! COPYFILE_DISABLE=1 tar -C "$tmp" -czf "$tar_path" "$stem"; then
+        rm -rf "$tmp"; return 1
+    fi
+    rm -rf "$tmp"
+
+    sum="$(release_staging_sha256 "$tar_path")" || return 1
+    printf '%s  %s\n' "$sum" "$stem.tar.gz" > "$sha_path" || return 1
+
+    printf '%s\n' "$tar_path"
+}
+# <<< inlined from scripts/lib/headless_tarball.sh
+
+# >>> inlined from scripts/lib/stage_runtime.sh (generated: edit the lib, then run scripts/sync-installer-libs.sh)
+#!/usr/bin/env bash
+# stage_runtime.sh — assemble the self-contained Lucidos runtime tree (the 7
+# RESOURCE_NAMES: lucidos-engine + lucidos-gateway + lucidos (CLI) + frontend +
+# relocatable PostgreSQL 18 + pgvector + sdk + system-knowhow) that both delivery
+# vehicles share. The LIST itself lives in scripts/lib/resource_contract.sh, which
+# this file deliberately does not source: install.sh fetches this lib over the
+# network when piped, so a transitive dependency would have to be published
+# beside it. The build scripts own the contract check; this one takes named
+# resources and stages them.
+#
+#   • build-dmg.sh        (macOS) stages into bundle-resources/, wraps it in a
+#                         .app via `cargo tauri build`, codesigns, notarizes.
+#   • build-headless.sh   (Linux + macOS) stages into a plain tree and tars it
+#                         (step 2 of docs/plans/2026-06-30-installer-step2-linux-tarball.md).
+#
+# Both vehicles share assembly. PostgreSQL fetch handles Darwin's PGXS sysroot
+# override and Linux's non-glibc library bundle before either wrapper stages it.
+#
+# These functions take everything explicitly (no build-dmg.sh / build-headless.sh
+# globals) so scripts/lib/stage_runtime_test.sh exercises the pure ones — triple
+# resolution, the theseus/pgvector URL builders, the Darwin-sysroot decision, and
+# stage_runtime_assemble — offline with fake files. The build steps
+# (build_frontend / build_binaries / fetch_postgres) need cargo/npm/network and are
+# covered by a real build (the macOS build-headless smoke + the CI matrix).
+#
+# Linux fetch also needs readelf/patchelf/ldconfig and dpkg-query.
+# Assembly/build helpers shell out to cp/cargo/npm. No dependence on caller `set -e`:
+# every step guards its own failure with `|| return 1`.
+
+# ── target-triple resolution ─────────────────────────────────────────────────
+# The theseus-rs relocatable-PostgreSQL release assets are named by the Rust
+# target triple, e.g. postgresql-18.4.0-x86_64-unknown-linux-gnu.tar.gz. We resolve
+# the SAME triple for the PG fetch and for the tarball name, from `uname`.
+
+# stage_runtime_theseus_os <uname-s> — map `uname -s` to the triple's OS segment.
+stage_runtime_theseus_os() {
+    case "$1" in
+        Darwin) printf 'apple-darwin' ;;
+        Linux)  printf 'unknown-linux-gnu' ;;
+        *) echo "ERROR: unsupported OS '$1' (expected Darwin or Linux)" >&2; return 1 ;;
+    esac
+}
+
+# stage_runtime_arch <uname-m> — map `uname -m` to the triple's arch segment.
+stage_runtime_arch() {
+    case "$1" in
+        arm64|aarch64) printf 'aarch64' ;;
+        x86_64|amd64)  printf 'x86_64' ;;
+        *) echo "ERROR: unsupported arch '$1' (expected arm64/aarch64 or x86_64)" >&2; return 1 ;;
+    esac
+}
+
+# stage_runtime_triple <uname-s> <uname-m> — print the full target triple, e.g.
+# x86_64-unknown-linux-gnu or aarch64-apple-darwin.
+stage_runtime_triple() {
+    local os arch
+    arch="$(stage_runtime_arch "$2")" || return 1
+    os="$(stage_runtime_theseus_os "$1")" || return 1
+    printf '%s-%s' "$arch" "$os"
+}
+
+# stage_runtime_host_triple — the target triple of the current host.
+stage_runtime_host_triple() {
+    stage_runtime_triple "$(uname -s)" "$(uname -m)"
+}
+
+# stage_runtime_version <repo-root> <app-dir> — resolve the version stamped into
+# artifact names: the RELEASE file at the repo root when present + non-empty, else
+# the committed tauri.conf.json version, else 0.0.0. Mirrors how the .dmg is named.
+stage_runtime_version() {
+    local repo_root="$1" app_dir="$2" v=""
+    [ -f "$repo_root/RELEASE" ] && v="$(tr -d '[:space:]' < "$repo_root/RELEASE")"
+    if [ -n "$v" ]; then
+        printf '%s' "$v"
+        return 0
+    fi
+    python3 - "$app_dir/tauri.conf.json" <<'PY' 2>/dev/null || printf '0.0.0'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1]))["version"])
+except Exception:
+    print("0.0.0")
+PY
+}
+
+# ── download URL builders (pure — unit-tested offline) ───────────────────────
+
+# stage_runtime_pg_url <pg-version> <triple> — the theseus-rs relocatable PG asset.
+stage_runtime_pg_url() {
+    printf 'https://github.com/theseus-rs/postgresql-binaries/releases/download/%s/postgresql-%s-%s.tar.gz' \
+        "$1" "$1" "$2"
+}
+
+# stage_runtime_pgvector_url <pgvector-version> — the pgvector source tarball.
+stage_runtime_pgvector_url() {
+    printf 'https://github.com/pgvector/pgvector/archive/refs/tags/v%s.tar.gz' "$1"
+}
+
+# stage_runtime_needs_macos_sysroot <uname-s> — return 0 on Darwin, 1 otherwise.
+# The theseus tarball bakes its CI Xcode SDK path into PGXS, so compiling pgvector
+# against it on a Mac needs PG_SYSROOT overridden to a local SDK. Linux uses system
+# gcc and needs no override. We compile pgvector for the HOST (PGXS needs the host
+# C toolchain), so this keys on the host OS, not the requested triple.
+stage_runtime_needs_macos_sysroot() {
+    [ "$1" = "Darwin" ]
+}
+
+# Linux build tools stay outside the installed runtime and the Darwin path.
+stage_runtime_linux_postgres() {
+    python3 "$(dirname "${BASH_SOURCE[0]}")/stage_runtime_linux.py" "$@"
+}
+
+# ── build steps (network / toolchain — not offline-testable) ─────────────────
+
+# stage_runtime_build_frontend <repo-root> <app-dir> — write the generated files
+# and the SDK bundles (scripts/codegen.sh), then build the bundled frontend (Vite
+# dist/). Runs AFTER stage_runtime_build_binaries: a codegen cache miss renders
+# with the release lucidos-codegen that build left beside the engine.
+stage_runtime_build_frontend() {
+    local repo_root="$1" app_dir="$2" codegen_bin="$1/target/release/lucidos-codegen"
+    [ -x "$codegen_bin" ] || { echo "ERROR: $codegen_bin not found: build the release binaries first" >&2; return 1; }
+    ( cd "$repo_root" && npm ci ) || return 1   # strict: install exactly from the committed package-lock.json
+    "$repo_root/scripts/codegen.sh" --bin "$codegen_bin" || return 1   # also /api/v1/sdk.js for app UIs
+    stage_runtime_assert_sdk_built "$repo_root/packages/lucidos-sdk/dist" || return 1
+    ( cd "$app_dir" && npm run build ) || return 1
+    [ -f "$app_dir/dist/index.html" ] || { echo "ERROR: frontend build did not produce $app_dir/dist/index.html" >&2; return 1; }
+}
+
+# The SDK files the engine reads at runtime from its staged SDK dir. A packaged
+# build missing one serves app frames no boot script, so staging fails closed.
+# `served_sdk_files_are_staged` in api/sdk.rs pins this list to the engine's.
+STAGE_RUNTIME_SERVED_SDK_FILES=(sdk.js appearance-boot.iframe.js sse-worker.js)
+
+# stage_runtime_assert_sdk_built <sdk-dist> — fail naming every served SDK file
+# that is missing from <sdk-dist>.
+stage_runtime_assert_sdk_built() {
+    local dist="$1" name rc=0
+    for name in "${STAGE_RUNTIME_SERVED_SDK_FILES[@]}"; do
+        [ -s "$dist/$name" ] || { echo "ERROR: the SDK build did not produce $dist/$name" >&2; rc=1; }
+    done
+    return "$rc"
+}
+
+# stage_runtime_build_binaries <repo-root> <pkg…> — release-build the given cargo
+# packages. The caller passes the package set it needs (both build-dmg.sh and
+# build-headless.sh build engine + gateway + the load-bearing lucidos CLI).
+stage_runtime_build_binaries() {
+    local repo_root="$1"; shift
+    [ "$#" -ge 1 ] || { echo "ERROR: stage_runtime_build_binaries needs at least one package" >&2; return 1; }
+    local -a pkg_args=()
+    local p
+    for p in "$@"; do pkg_args+=(-p "$p"); done
+    # .cargo/config.toml sets rustc-wrapper=sccache; disable it if sccache is absent
+    # so the build doesn't fail on a missing wrapper (an empty RUSTC_WRAPPER env var
+    # overrides the config). CI runners have no sccache; this is the same guard
+    # build-dmg.sh has always used.
+    command -v sccache >/dev/null || export RUSTC_WRAPPER=""
+    ( cd "$repo_root" && cargo build --locked "${pkg_args[@]}" --release ) || return 1
+}
+
+# stage_runtime_assert_static_onnxruntime <binary> — fail if <binary> loads a
+# libonnxruntime dylib at run time. The vendored ort-sys links the pinned static
+# archive (ADR 0595), so any onnxruntime entry means a host library crept in and
+# the shipped engine would not start on a machine without it. Fails closed when
+# the inspection tool is missing.
+stage_runtime_assert_static_onnxruntime() {
+    local bin="$1" listing
+    if [ "$(uname -s)" = "Darwin" ]; then
+        # The first line of otool -L is the binary's own path, not a load command.
+        listing="$(otool -L "$bin")" || { echo "ERROR: otool -L failed on $bin" >&2; return 1; }
+        listing="$(printf '%s\n' "$listing" | tail -n +2)"
+    else
+        listing="$(readelf -d "$bin")" || { echo "ERROR: readelf -d failed on $bin" >&2; return 1; }
+    fi
+    if printf '%s\n' "$listing" | grep -qi 'onnxruntime'; then
+        echo "ERROR: $bin links a dynamic onnxruntime library; it must link the static archive (ADR 0595)." >&2
+        return 1
+    fi
+}
+
+# stage_runtime_fetch_postgres <pg-version> <pgvector-version> <triple> <work-dir>
+# Fetch the relocatable PostgreSQL <pg-version> for <triple> into <work-dir> and
+# compile pgvector <pgvector-version> against it (cached: re-extract / re-build only
+# when missing). Prints the PG prefix dir on stdout; ALL progress goes to stderr so
+# the caller can capture the prefix via command substitution. Mirrors build-dmg.sh's
+# step 3 / scripts/prototype/desktop-pg-pgvector-spike.sh — the proven recipe.
+stage_runtime_fetch_postgres() {
+    local pg_version="$1" pgvector_version="$2" triple="$3" work="$4"
+    mkdir -p "$work" || return 1
+
+    local dirname="postgresql-${pg_version}-${triple}"
+    local prefix="$work/$dirname"
+    local pgconfig="$prefix/bin/pg_config"
+
+    if [ ! -x "$pgconfig" ]; then
+        echo "--- fetching relocatable PostgreSQL $pg_version ($triple)" >&2
+        curl -fsSL -m 300 -o "$work/$dirname.tar.gz" "$(stage_runtime_pg_url "$pg_version" "$triple")" >&2 || return 1
+        tar -xzf "$work/$dirname.tar.gz" -C "$work" >&2 || return 1
+    fi
+    [ -x "$pgconfig" ] || { echo "ERROR: pg_config missing after extract ($pgconfig)" >&2; return 1; }
+
+    case "$triple" in
+        *-unknown-linux-gnu)
+            stage_runtime_linux_postgres bundle "$prefix" >&2 || return 1 ;;
+    esac
+
+    local sharedir
+    sharedir="$("$pgconfig" --sharedir)" || return 1
+    if [ ! -f "$sharedir/extension/vector.control" ]; then
+        echo "--- compiling pgvector $pgvector_version against the bundled PG" >&2
+        curl -fsSL -m 180 -o "$work/pgvector.tar.gz" "$(stage_runtime_pgvector_url "$pgvector_version")" >&2 || return 1
+        rm -rf "$work/pgvector" && mkdir -p "$work/pgvector" || return 1
+        tar -xzf "$work/pgvector.tar.gz" -C "$work/pgvector" --strip-components=1 >&2 || return 1
+
+        local -a make_args=(PG_CONFIG="$pgconfig")
+        if stage_runtime_needs_macos_sysroot "$(uname -s)"; then
+            # Override the theseus tarball's baked-in CI SDK path with a local SDK.
+            make_args+=(PG_SYSROOT="$(xcrun --show-sdk-path)")
+        fi
+        ( cd "$work/pgvector" \
+            && make -s "${make_args[@]}" \
+            && make -s install "${make_args[@]}" ) >&2 || return 1
+        case "$triple" in
+            *-unknown-linux-gnu)
+                stage_runtime_linux_postgres bundle "$prefix" >&2 || return 1 ;;
+        esac
+    fi
+    [ -f "$sharedir/extension/vector.control" ] || { echo "ERROR: pgvector did not install into the bundled PG" >&2; return 1; }
+
+    printf '%s\n' "$prefix"
+}
+
+# ── assemble (offline — unit-tested with fake inputs) ────────────────────────
+
+# stage_runtime_assemble <stage-dir> <name>=<path> ...
+# Assemble the self-contained runtime tree into a CLEAN <stage-dir>, one entry
+# per named resource. Pure cp/chmod over already-built inputs (no
+# network/toolchain), so the unit test drives it with fakes. Prints <stage-dir>
+# on success. Mirrors build-dmg.sh's step 4.
+#
+# NAMED, not positional. It used to take eight ordered paths, so adding a
+# resource meant a new argument in the middle of two call sites and swapping any
+# two of the same kind staged a tree that looked fine. The name is the
+# destination, so a caller cannot be wrong about which input is which, and a
+# missing one is a missing NAME rather than a shifted list.
+#
+# What each entry is kept honest by the resource contract, not by this function:
+# scripts/lib/resource_contract.sh owns the set, and its
+# resource_contract_assert_staged reads the tree this writes. A directory input
+# is copied recursively; an executable file is copied and chmod +x'd. Anything
+# else is refused rather than guessed at.
+#
+# `lucidos` (the CLI) is load-bearing, not optional: the engine resolves it as a
+# sibling of `lucidos-engine` (find_lucidos_cli_dir) to launch the Claude Code
+# permission-prompt MCP server (`lucidos mcp-permission-server`). Omitting it
+# breaks every coding-agent thread in the packaged build on its first tool call.
+#
+# `system-knowhow/` is the engine-shipped reference set the workspace LLM is told
+# to load (load_knowhow('system-knowhow/…'), GET /api/v1/knowhow, the data-API
+# read path). The engine finds it via LUCIDOS_SYSTEM_KNOWHOW_DIR (set by the
+# desktop/gateway launcher + install service to <resources>/system-knowhow);
+# omitting it silently degrades every packaged install to no reference docs.
+# `system-widgets/` holds the built-in widgets, found the same way through
+# LUCIDOS_SYSTEM_WIDGETS_DIR (ADR 0415).
+stage_runtime_assemble() {
+    local stage="$1"; shift
+    [ -n "$stage" ] || { echo "ERROR: stage_runtime_assemble needs a stage dir" >&2; return 1; }
+    [ "$#" -ge 1 ] || { echo "ERROR: stage_runtime_assemble needs at least one <name>=<path>" >&2; return 1; }
+
+    # Validate EVERY entry before touching the stage. The first act below is an
+    # `rm -rf`, so a refusal halfway through would leave the caller with no tree
+    # at all and no way to tell that from a fresh checkout.
+    local entry name path seen=""
+    for entry in "$@"; do
+        case "$entry" in
+            *=*) ;;
+            *) echo "ERROR: stage_runtime_assemble expects <name>=<path>, got '$entry'" >&2; return 1 ;;
+        esac
+        name="${entry%%=*}"
+        path="${entry#*=}"
+        [ -n "$name" ] || { echo "ERROR: empty resource name in '$entry'" >&2; return 1; }
+        case " $seen " in
+            *" $name "*) echo "ERROR: resource '$name' given twice" >&2; return 1 ;;
+        esac
+        seen="$seen $name"
+        if [ -d "$path" ]; then
+            continue
+        elif [ -f "$path" ] && [ -x "$path" ]; then
+            continue
+        elif [ -e "$path" ]; then
+            echo "ERROR: resource '$name' is neither a directory nor an executable: $path" >&2
+            return 1
+        else
+            echo "ERROR: resource '$name' not found: $path" >&2
+            return 1
+        fi
+    done
+
+    rm -rf "$stage" || return 1
+    mkdir -p "$stage" || return 1
+    for entry in "$@"; do
+        name="${entry%%=*}"
+        path="${entry#*=}"
+        if [ -d "$path" ]; then
+            cp -R "$path" "$stage/$name" || return 1
+        else
+            cp "$path" "$stage/$name" || return 1
+            chmod +x "$stage/$name" || return 1
+        fi
+    done
+
+    printf '%s\n' "$stage"
+}
+
+# ── staged source-tree freshness (the hand-run-build guard) ──────────────────
+
+# stage_runtime_staged_copy_fresh <stage-dir> <live-dir>
+# Exit 0 when <stage-dir>/<basename of live-dir> either does not exist or is
+# byte-identical to <live-dir>; non-zero with the diff on stderr when it has
+# drifted. Asked of every staged SOURCE tree: system-knowhow/ and
+# system-widgets/.
+#
+# WHY THIS EXISTS. stage_runtime_assemble above rm -rf's the stage and re-copies,
+# so every sanctioned build path is correct by construction. What is NOT correct
+# by construction is the stage BETWEEN builds: build-dmg.sh's stage is
+# crates/lucidos-app/bundle-resources/, it is gitignored, and it survives from one
+# run to the next. A `cargo tauri build --config '<resource map>'` typed by hand
+# skips step 4 and hands Tauri whatever that leftover holds, so a months-old copy
+# of a source tree gets packaged and nothing says a word. That is the hole: not
+# a wrong copy (the builds fix that), a stale one nobody is told about. Found
+# with 12,732 chars of stale system-knowhow descriptions staged against 6,584
+# live, including a whole doc that had been rewritten.
+#
+# Only a git-tracked SOURCE tree with an exact live counterpart can be asked,
+# since the comparison is a byte diff. The binaries, postgres/, frontend/ and
+# sdk/ are build outputs where "fresh" is undefined without rebuilding them, and
+# a timestamp heuristic there would fail open.
+#
+# An absent stage, or a stage without this tree in it, is CLEAN. A developer who
+# has never run build-dmg.sh has no bundle-resources/ at all, and this must not
+# turn their `cargo tauri build` red. The fast path tests -e rather than -d so that
+# ABSENT is the only thing it waves through: a staged copy that is not a
+# directory is something gone wrong, and `diff -r` reports the type mismatch as the
+# drift it is instead of the guard reading it as nothing to check.
+stage_runtime_staged_copy_fresh() {
+    local stage="$1" live="$2" name staged drift
+    name="$(basename "$live")"
+    staged="$stage/$name"
+    [ -e "$staged" ] || return 0
+    [ -d "$live" ] || {
+        echo "ERROR: $name dir not found: $live" >&2
+        return 1
+    }
+
+    drift="$(diff -r "$live" "$staged" 2>&1)" && return 0
+
+    {
+        echo "ERROR: the staged $name copy has drifted from the live tree."
+        echo "  live:   $live"
+        echo "  staged: $staged"
+        echo ""
+        echo "$drift"
+        echo ""
+        echo "A packaged build would ship the STAGED copy, not the tree in git. Restage it:"
+        echo "  ./scripts/build-dmg.sh          # restages from scratch, then builds"
+        echo "or drop the leftover so the next build rebuilds it:"
+        echo "  rm -rf '$stage'"
+    } >&2
+    return 1
+}
+# <<< inlined from scripts/lib/stage_runtime.sh
+
+# >>> inlined from scripts/lib/service.sh (generated: edit the lib, then run scripts/sync-installer-libs.sh)
+#!/usr/bin/env bash
+# service.sh — register/unregister the bundled Lucidos GATEWAY as a USER-level
+# service so a terminal install survives terminal-close + reboot and restarts on
+# failure. Step 4 of docs/plans/2026-06-30-installer-step4-service-mode.md — the
+# final step of the bundled-installer rework.
+#
+# SLUG-KEYED INSTANCES. Each gateway is an "instance" identified by a stable
+# slug (`--name`, default `default`). The PORT is a MUTABLE PROPERTY of an
+# instance, not its identity — so an instance's port can be changed on a re-run
+# without orphaning its data dir. Multiple gateways coexist — each instance owns
+# `<prefix>/<slug>/` (registry + embedded PG + fastembed + logs + a `port`
+# marker), while the RUNTIME (binaries + PG + frontend + sdk) is downloaded once
+# and SHARED at `<prefix>/runtime/current`. This is how a terminal install
+# coexists with a dev gateway (`~/.lucidos/gateway`) and the packaged `.app`
+# (port 5252, data under Application Support) without colliding on a port, a data
+# dir, or a service id. The slugs `gateway`/`runtime`/`current` are reserved so a
+# `--name` can never alias the dev data dir or the shared runtime.
+#
+# The service supervises the GATEWAY ONLY (never per-engine): the gateway is the
+# long-lived supervisor (ADR 0014) that provisions the embedded Postgres and
+# spawns/supervises one engine per workspace. This mirrors the packaged macOS
+# .app model in crates/lucidos-app/src/desktop.rs, except the headless tarball has
+# no Tauri `--service` wrapper, so the service runs `lucidos-gateway` DIRECTLY with
+# the same env contract spawn_gateway sets.
+#
+# Two managers: launchd LaunchAgent (macOS) and systemd --user (Linux). The
+# gateway ignores SIGTERM and stops gracefully on SIGUSR1 (crates/lucidos-gateway/
+# src/server.rs install_shutdown), so the systemd unit sets KillSignal=SIGUSR1 +
+# KillMode=process (stop the gateway gracefully; leave engines + PG for a relaunch
+# to re-adopt — engine statelessness). launchd has no kill-signal knob, so a
+# `bootout` SIGTERMs (ignored) then SIGKILLs after the exit timeout; Postgres is
+# crash-safe, so that is acceptable.
+#
+# Split, exactly like stage_runtime.sh / install_common.sh:
+#   • PURE helpers (identity, paths, templating, manager DECISION, compose
+#     decision, env pairs, command-arg builders, slug/port validation, port
+#     candidates, uninstall paths) — no side effects, unit-tested offline by
+#     scripts/lib/service_test.sh.
+#   • EFFECTFUL wrappers (the actual launchctl/systemctl/curl/kill/pg_ctl calls,
+#     port probing, instance listing): thin, clearly sectioned, and never run
+#     against a real service manager by the tests. The launchd pair is the one
+#     exception the tests DO drive, through a stateful fake launchctl on PATH,
+#     because its contract is a TIMING one that no pure helper can express (see
+#     the async-bootout rule further down).
+#
+# Pure shell. No dependence on the caller's `set -e`; helpers return explicit
+# status. install.sh and uninstall.sh inline this file
+# (scripts/sync-installer-libs.sh); the dev scripts and tests source it.
+
+# ════════════════════════════════════════════════════════════════════════════
+# PURE helpers — offline-testable; no side effects.
+# ════════════════════════════════════════════════════════════════════════════
+
+# ── identity (slug-suffixed labels / unit names) ─────────────────────────────
+
+# service_launchd_label <slug> — the macOS LaunchAgent label for an instance.
+# Slug-suffixed so instances coexist and never collide with the DMG's
+# `com.lucidos.engine`.
+service_launchd_label() { printf 'com.lucidos.gateway.%s' "$1"; }
+
+# service_systemd_unit_name <slug> — the systemd --user unit name for an instance.
+service_systemd_unit_name() { printf 'lucidos-gateway-%s.service' "$1"; }
+
+# ── validation ───────────────────────────────────────────────────────────────
+
+# service_is_instance_name <s> — true iff <s> is a valid instance slug: lowercase
+# alphanumerics + internal dashes, and NOT a reserved name (`runtime`/`current`
+# are the shared-runtime paths; `gateway` is the dev gateway's data dir; `logs`).
+# LC_ALL=C forces byte-wise glob ranges — under a UTF-8 locale `[a-z]` collates to
+# include uppercase, so without it "UP" would slip through as valid.
+service_is_instance_name() {
+    local LC_ALL=C
+    case "$1" in
+        ''|*[!a-z0-9-]*) return 1 ;;
+        -*|*-) return 1 ;;
+        runtime|current|gateway|logs) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# service_is_port_number <s> — true iff <s> is a valid 1..65535 port.
+service_is_port_number() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) [ "$1" -ge 1 ] 2>/dev/null && [ "$1" -le 65535 ] 2>/dev/null ;;
+    esac
+}
+
+# ── paths ────────────────────────────────────────────────────────────────────
+
+# service_instance_data_dir <prefix> <slug> — the per-instance data dir
+# `<prefix>/<slug>` (registry + embedded PG + fastembed + logs + `port` marker).
+# Keyed by slug so two gateways never share a data dir, and (since `gateway` is a
+# reserved slug) it is never `~/.lucidos/gateway` (the dev gateway's dir).
+service_instance_data_dir() { printf '%s/%s' "${1%/}" "$2"; }
+
+# service_instance_port_file <data> — the file recording an instance's current
+# port. Its presence marks a registered instance (so listing can find it) and a
+# bare re-run reuses the port it holds.
+service_instance_port_file() { printf '%s/port' "${1%/}"; }
+
+# service_launchd_plist_path <home> <slug> — ~/Library/LaunchAgents/<label>.plist.
+service_launchd_plist_path() {
+    printf '%s/Library/LaunchAgents/%s.plist' "${1%/}" "$(service_launchd_label "$2")"
+}
+
+# service_systemd_unit_path <home> <slug> [xdg-config-home] — the user unit path,
+# honoring $XDG_CONFIG_HOME when set, else <home>/.config.
+service_systemd_unit_path() {
+    local home="${1%/}" slug="$2" xdg="${3:-}" base
+    if [ -n "$xdg" ]; then base="${xdg%/}"; else base="$home/.config"; fi
+    printf '%s/systemd/user/%s' "$base" "$(service_systemd_unit_name "$slug")"
+}
+
+# service_log_dir <data> — where the service writes stdout/stderr (launchd):
+# inside the instance data dir, so everything for an instance lives under
+# `<prefix>/<slug>/`.
+service_log_dir() { printf '%s/logs' "${1%/}"; }
+
+# service_runtime_root <prefix> — the SHARED, upgrade-stable runtime path every
+# instance points at: the `current` symlink install.sh maintains over the active
+# runtime. Downloaded once; not per-instance.
+service_runtime_root() { printf '%s/runtime/current' "${1%/}"; }
+
+# service_health_url <port> — the gateway health endpoint (behind the sigil
+# namespace, ADR 0014 — a bare /api/v1/health resolves as a workspace slug). It
+# is on the loopback listener, which always serves TLS from the loopback CA, so
+# the caller sources loopback_curl.sh for loopback_origin.
+service_health_url() { printf '%s/~/api/v1/health' "$(loopback_origin "$1")"; }
+
+# ── port candidates (pure) ───────────────────────────────────────────────────
+
+# service_port_candidates <base> [count] — print <count> ascending ports from
+# <base> (default 64), one per line. The effectful auto-pick walks these.
+service_port_candidates() {
+    local base="$1" count="${2:-64}" i=0
+    while [ "$i" -lt "$count" ]; do
+        printf '%s\n' "$((base + i))"
+        i=$((i + 1))
     done
 }
 
-# The triple/stem/URL helpers (download + from-tarball stem checks).
-source_install_libs() {
-    # shellcheck disable=SC2086
-    _source_libs $LUCIDOS_LIBS
+# ── network.toml (machine-global bind config, ADR 0014) ─────────────────────
+
+# service_is_bind_value <s> — true iff <s> is a valid --bind value: `all`,
+# `loopback`, or a literal IP (IPv4 dotted quad / IPv6). Mirrors the gateway's
+# parse_bind_value contract (crates/lucidos-gateway/src/net_config.rs), which
+# falls back to loopback on anything unparseable — the installer refuses those
+# up front instead of registering a silently-loopback service the user
+# believes is exposed.
+service_is_bind_value() {
+    local LC_ALL=C s="$1"
+    case "$s" in
+        all|loopback) return 0 ;;
+        '') return 1 ;;
+        *:*)
+            # IPv6-ish (hex, colons, dots for v4-mapped forms).
+            case "$s" in *[!0-9a-fA-F:.]*) return 1 ;; *) return 0 ;; esac
+            ;;
+        *)
+            # IPv4 dotted quad, each octet 0..255.
+            local IFS=. o n=0
+            for o in $s; do
+                case "$o" in ''|*[!0-9]*) return 1 ;; esac
+                [ "$o" -le 255 ] || return 1
+                n=$((n + 1))
+            done
+            [ "$n" -eq 4 ]
+            ;;
+    esac
 }
 
-# The service templating/detection helpers (sourced lazily, only when we are
-# actually about to launch/register — keeps the offline from-tarball verify/
-# extract path from fetching anything it doesn't need). install_common.sh rides
-# along for finish_install's preflight (install_ca_bundle_candidates): on the
-# download path it was already sourced (re-sourcing pure helpers is a no-op),
-# and on the from-tarball path this is where it first loads. The health check
-# reaches loopback through loopback_curl.sh, which sources storage_root.sh from
-# beside itself, so both are fetched before it.
-source_service_lib() { _source_libs storage_root.sh loopback_curl.sh service.sh install_common.sh; }
+# service_network_toml_path <home> — the machine-global file BOTH the gateway
+# and every directly-launched engine read at boot
+# (crates/lucidos-gateway/src/net_config.rs::network_toml_path). Deliberately
+# keyed on $HOME, NOT the install prefix — it is machine-global by design, and
+# it is the SAME knob the picker's Settings → Network access edits, so a later
+# UI change keeps working (unlike baking bind env into the unit, which would
+# permanently shadow the file: env > file in the resolution order).
+# It is a private entry (ADR 0645), resolved by storage_root.sh, which every
+# caller sources beside this file.
+service_network_toml_path() { lucidos_private_entry_in "${1%/}/.lucidos" network.toml; }
+
+# service_network_toml_bind <contents> — extract the current [gateway] bind
+# value ("" when absent). Tolerant single-line parse, used for the
+# changed-value warning.
+service_network_toml_bind() {
+    printf '%s\n' "$1" | sed -n 's/^[[:space:]]*bind[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+}
+
+# service_network_toml_external_entries <contents> — the `<port> = "<origin>"`
+# lines of the [external_address] table, one per gateway port (ADR 0550). The
+# file is machine-global and two gateways can share a machine, hence the key.
+service_network_toml_external_entries() {
+    printf '%s\n' "$1" | awk '
+        /^[[:space:]]*\[/ { in_table = ($0 ~ /^[[:space:]]*\[external_address\][[:space:]]*$/); next }
+        in_table && /^[[:space:]]*[0-9]+[[:space:]]*=[[:space:]]*"[^"]*"/ {
+            sub(/^[[:space:]]+/, ""); print
+        }'
+}
+
+# service_network_toml_external_address <contents> <port> — the origin stored
+# for the gateway on <port> ("" when absent).
+service_network_toml_external_address() {
+    service_network_toml_external_entries "$1" \
+        | sed -n "s/^$2[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -1
+}
+
+# service_is_external_address <value> — a shape pre-check for --external-address:
+# http(s), a host, an optional port, and nothing after. The gateway's
+# net_config::valid_external_address is the authority, and ignores (with a log
+# line) a stored value it refuses. This only stops an obvious typo at install.
+service_is_external_address() {
+    local LC_ALL=C s="$1" authority host port=""
+    case "$s" in
+        https://*) authority="${s#https://}" ;;
+        http://*) authority="${s#http://}" ;;
+        *) return 1 ;;
+    esac
+    case "$authority" in
+        '' | *[/?#@\"\\[:space:]]*) return 1 ;;
+    esac
+    case "$authority" in
+        \[*\]) host="$authority" ;;
+        \[*\]:*) host="${authority%%]*}]"; port="${authority##*]:}" ;;
+        *:*) host="${authority%%:*}"; port="${authority#*:}" ;;
+        *) host="$authority" ;;
+    esac
+    case "$authority" in
+        *:) return 1 ;;
+    esac
+    case "$port" in *[!0-9]*) return 1 ;; esac
+    [ -z "$port" ] || { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } || return 1
+    host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+    # A URL parser reads 127.1, 0x7f.1 or 2130706433 as an IPv4 address, so
+    # a numeric host must be a plain dotted quad for the checks below to hold.
+    local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    case "${host##*.}" in
+        '' | *[!0-9]*) case "${host##*.}" in 0x*) return 1 ;; esac ;;
+        *) [[ "$host" =~ ^$octet\.$octet\.$octet\.$octet$ ]] || return 1 ;;
+    esac
+    # Loopback reaches this machine alone, so it is no address for a phone.
+    # Neither is a link-local or unspecified one (net_config refuses all three).
+    # No VPN hands out an IPv4-mapped IPv6 address, so none passes.
+    case "$host" in
+        '' | localhost | *.localhost | 127.* | '[::1]') return 1 ;;
+        169.254.* | 0.0.0.0 | '[::]' | '[fe8'?:* | '[fe9'?:* | '[fea'?:* | '[feb'?:*) return 1 ;;
+        '[::ffff:'*) return 1 ;;
+    esac
+    return 0
+}
+
+# service_render_network_toml <bind> [<entries>] — the full network.toml
+# content, in the shape the gateway's net_config::render_network_toml writes.
+# <entries> holds the [external_address] lines, as
+# service_network_toml_external_entries prints them. Both writers regenerate
+# the whole file, so keeping the two alike avoids churn when ownership
+# alternates. A legacy [engine] table is dropped (ADR 0826).
+service_render_network_toml() {
+    local bind="$1" entries="${2:-}" table=""
+    [ -z "$entries" ] || table="
+[external_address]
+$entries"
+    cat <<EOF
+# Lucidos machine-level network bind configuration.
+# Read at process start by the gateway. Every engine binds loopback.
+# Environment variables override this file. A bind change takes effect
+# only after a gateway restart (a live socket cannot re-bind).
+#
+# [gateway].bind   "loopback" (default, most secure) | "all" (LAN +
+#                  tailnet) | a literal IP to bind exactly, e.g. your
+#                  Tailscale 100.x address.
+# [external_address]  optional, per gateway port: the origin other
+#                  devices reach that gateway at, such as
+#                  5252 = "https://lucidos.example.com". It goes in
+#                  the pairing QR, and is read live (no restart).
+
+[gateway]
+bind = "$bind"
+EOF
+    [ -z "$table" ] || printf '%s\n' "$table"
+}
+
+# ── env contract (single source of truth, shared with the foreground launcher) ─
+
+# service_runtime_program <runtime-root>: the binary the service RUNS. The
+# gateway is the program itself rather than an env var, so it is the one staged
+# resource service_runtime_env_pairs cannot name. Both launch paths (the
+# foreground exec and the unit's gateway_bin) go through here, which is what
+# lets scripts/lib/resource_contract.sh derive the launcher's whole resource
+# surface instead of restating any of it.
+service_runtime_program() {
+    printf '%s/lucidos-gateway\n' "${1%/}"
+}
+
+# service_runtime_cli <runtime-root> — the `lucidos` CLI beside the gateway.
+service_runtime_cli() {
+    printf '%s/lucidos\n' "${1%/}"
+}
+
+# service_runtime_env_pairs <runtime-root> <data> <port> — the canonical
+# NAME=VALUE env the gateway runs with, identical to
+# crates/lucidos-app/src/desktop.rs::spawn_gateway but resolved against the SHARED
+# <runtime-root> + the per-instance <data> + <port>. One per line.
+service_runtime_env_pairs() {
+    local root="${1%/}" data="${2%/}" port="$3"
+    printf 'LUCIDOS_API_PORT=%s\n' "$port"
+    printf 'LUCIDOS_GATEWAY_DATA=%s\n' "$data"
+    printf 'LUCIDOS_GATEWAY_PG_BACKEND=embedded\n'
+    printf 'LUCIDOS_PG_BIN_DIR=%s/postgres/bin\n' "$root"
+    printf 'LUCIDOS_PG_LIB_DIR=%s/postgres/lib\n' "$root"
+    printf 'LUCIDOS_ENGINE_BIN=%s/lucidos-engine\n' "$root"
+    printf 'LUCIDOS_CLI_BIN=%s\n' "$(service_runtime_cli "$root")"
+    printf 'LUCIDOS_STATIC_DIR=%s/frontend\n' "$root"
+    printf 'LUCIDOS_SDK_DIR=%s/sdk\n' "$root"
+    printf 'LUCIDOS_SYSTEM_KNOWHOW_DIR=%s/system-knowhow\n' "$root"
+    printf 'LUCIDOS_SYSTEM_WIDGETS_DIR=%s/system-widgets\n' "$root"
+    printf 'FASTEMBED_CACHE_DIR=%s/fastembed\n' "$data"
+    printf 'LUCIDOS_BOOT_WITHOUT_PROVIDER=1\n'
+    printf 'LUCIDOS_PACKAGED=1\n'
+}
+
+# service_tls_env_pairs <cert-path> <key-path> — the OPT-IN TLS env pairs
+# (install.sh --tls-cert/--tls-key). The gateway serves TLS iff BOTH
+# LUCIDOS_TLS_CERT and LUCIDOS_TLS_KEY point at non-empty files (ADR 0014); it
+# already strips them from spawned engines (gateway terminates TLS). https is
+# what gives a NON-localhost device a secure context — service worker, PWA
+# install, and web push all require one, so a remote phone/laptop needs this
+# (plus the Settings → Access → Network access bind) to get notifications.
+service_tls_env_pairs() {
+    printf 'LUCIDOS_TLS_CERT=%s\n' "$1"
+    printf 'LUCIDOS_TLS_KEY=%s\n' "$2"
+}
+
+# ── manager detection + compose decision (pure) ──────────────────────────────
+
+# service_decide_manager <uname-s> <has-launchctl 0|1> <has-systemd-user 0|1> —
+# the PURE decision the effectful service_detect_manager wraps.
+service_decide_manager() {
+    local os="$1" has_launchctl="$2" has_systemd_user="$3"
+    case "$os" in
+        Darwin) [ "$has_launchctl" = "1" ] && { printf 'launchd'; return 0; } ;;
+        Linux)  [ "$has_systemd_user" = "1" ] && { printf 'systemd-user'; return 0; } ;;
+    esac
+    printf 'none'
+}
+
+# service_compose_decision <no-service> <manager> — service vs foreground. A
+# non-empty <no-service> (--no-service) or a `none` manager (graceful degrade)
+# both choose foreground; otherwise register the service.
+service_compose_decision() {
+    local no_service="$1" manager="$2"
+    if [ -n "$no_service" ]; then printf 'foreground'; return 0; fi
+    if [ "$manager" = "none" ]; then printf 'foreground'; return 0; fi
+    printf 'service'
+}
+
+# ── launchctl command-arg builders (pure) ────────────────────────────────────
+
+# service_launchd_domain <uid> — gui/<uid> (the per-user launchd domain).
+service_launchd_domain() { printf 'gui/%s' "$1"; }
+
+# service_launchd_target <uid> <label> — gui/<uid>/<label> (the job target).
+service_launchd_target() { printf 'gui/%s/%s' "$1" "$2"; }
+
+# service_launchd_timeout: seconds to wait for a booted-out job to actually leave
+# the domain (see service_launchd_wait_gone). LUCIDOS_LAUNCHD_TIMEOUT overrides it.
+#
+# 30s is headroom, not the expected wait. launchd escalates SIGTERM to SIGKILL
+# only after the job's ExitTimeOut, whose documented default is 20s, and the
+# gateway always takes that path because it ignores SIGTERM. Measured teardown on
+# macOS 26 is ~5s, so the normal case returns long before this; the ceiling is
+# sized so a slow or loaded machine cannot be misreported as a stuck job.
+service_launchd_timeout() { printf '%s' "${LUCIDOS_LAUNCHD_TIMEOUT:-30}"; }
+
+# ── plist / unit templating (pure) ───────────────────────────────────────────
+
+# service_xml_escape <string> — minimal XML escaping for plist values.
+# Bash 5.2 reads an unquoted `&` in a replacement as the matched text, and 3.2
+# keeps a quoted one's quotes inside "${...}". A quoted variable in an unquoted
+# assignment is literal in both.
+service_xml_escape() {
+    local s="$1" amp='&amp;' lt='&lt;' gt='&gt;'
+    s=${s//&/"$amp"}
+    s=${s//</"$lt"}
+    s=${s//>/"$gt"}
+    printf '%s' "$s"
+}
+
+# service_systemd_escape_env <NAME=VALUE line> — escape one env line for a
+# quoted systemd `Environment="…"` assignment so the value round-trips
+# byte-identical through systemd's unit parser: `%` doubles to `%%` (else it is
+# expanded as a unit specifier — an API key containing `%` would reach the
+# gateway silently mangled), and `\`/`"` get C-style backslash escapes (else
+# they terminate/corrupt the quoted string). The launchd twin is
+# service_xml_escape. Env NAMES are plain identifiers, so escaping the whole
+# line uniformly is safe.
+service_systemd_escape_env() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//%/%%}"
+    printf '%s' "$s"
+}
+
+# service_unit_env_value <manager> <unit-contents> <NAME>: the value the unit
+# sets for NAME ("" when it sets none). Reads back what service_launchd_plist or
+# service_systemd_unit wrote, undoing their escapes, so a value round-trips
+# byte-identical. Decoding runs in awk because bash 5.2 reads `&` in a
+# ${s//pattern/replacement} as the match.
+service_unit_env_value() {
+    local manager="$1" contents="$2" name="$3"
+    case "$manager" in
+        launchd)
+            printf '%s\n' "$contents" | awk -v k="<key>$name</key>" '
+                found {
+                    sub(/^[[:space:]]*<string>/, ""); sub(/<\/string>[[:space:]]*$/, "")
+                    gsub(/&lt;/, "<"); gsub(/&gt;/, ">"); gsub(/&amp;/, "\\&")
+                    print; exit
+                }
+                { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line); if (line == k) found = 1 }'
+            ;;
+        systemd-user)
+            printf '%s\n' "$contents" | awk -v p="Environment=\"$name=" '
+                index($0, p) == 1 {
+                    s = substr($0, length(p) + 1); sub(/"$/, "", s); out = ""
+                    for (i = 1; i <= length(s); i++) {
+                        c = substr(s, i, 1)
+                        if ((c == "\\" || c == "%") && i < length(s)) { i++; c = substr(s, i, 1) }
+                        out = out c
+                    }
+                    print out; exit
+                }'
+            ;;
+    esac
+}
+
+# service_launchd_plist <label> <gateway-bin> <workdir> <out-log> <err-log> <env-block>
+# Render the LaunchAgent plist: RunAtLoad + KeepAlive (always-on), ProgramArguments
+# = ONLY the gateway binary (the service supervises the gateway, which spawns the
+# engines), EnvironmentVariables = the env-block (newline NAME=VALUE pairs), and
+# stdout/stderr log paths. Pure string output.
+service_launchd_plist() {
+    local label="$1" gateway_bin="$2" workdir="$3" out_log="$4" err_log="$5" env_block="$6"
+    local env_xml
+    env_xml="$(
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            printf '        <key>%s</key>\n        <string>%s</string>\n' \
+                "${line%%=*}" "$(service_xml_escape "${line#*=}")"
+        done <<EOF
+$env_block
+EOF
+    )"
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$label</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$(service_xml_escape "$gateway_bin")</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+$env_xml
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>$(service_xml_escape "$workdir")</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>$(service_xml_escape "$out_log")</string>
+    <key>StandardErrorPath</key>
+    <string>$(service_xml_escape "$err_log")</string>
+</dict>
+</plist>
+EOF
+}
+
+# service_systemd_unit <gateway-bin> <workdir> <env-block> — render the systemd
+# --user unit. ExecStart = ONLY the gateway binary; Environment= from the env
+# block; Restart=always (always-on, KeepAlive parity); KillSignal=SIGUSR1 +
+# KillMode=process so `stop`/`restart` stop the gateway gracefully and LEAVE the
+# engines + embedded Postgres for the relaunched gateway to re-adopt (engine
+# statelessness). WantedBy=default.target so `enable` starts it at login.
+service_systemd_unit() {
+    local gateway_bin="$1" workdir="$2" env_block="$3" env_lines
+    env_lines="$(
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            printf 'Environment="%s"\n' "$(service_systemd_escape_env "$line")"
+        done <<EOF
+$env_block
+EOF
+    )"
+    # ExecStart is a quoted word (survives spaces) with the same escapes as the
+    # env lines; WorkingDirectory is a bare to-end-of-line value, so only `%`
+    # (specifier expansion) needs doubling there.
+    local exec_quoted workdir_esc
+    exec_quoted="\"$(service_systemd_escape_env "$gateway_bin")\""
+    workdir_esc="${workdir//%/%%}"
+    cat <<EOF
+[Unit]
+Description=Lucidos workspace gateway (always-on)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$exec_quoted
+WorkingDirectory=$workdir_esc
+$env_lines
+Restart=always
+RestartSec=2
+KillSignal=SIGUSR1
+KillMode=process
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+# ── uninstall ────────────────────────────────────────────────────────────────
+
+service_runtime_has_workspace_storage() {
+    [ -x "$1" ] && [ "$("$1" --build-id --workspace-storage 2>/dev/null)" = workspace-storage ]
+}
+
+service_install_has_managed_workspaces() {
+    local marker="${1%/}/managed-workspaces"
+    [ -e "$marker" ] || [ -L "$marker" ]
+}
+
+service_purge_install_data() {
+    local data="${1%/}" gateway
+    gateway="$(service_runtime_program "$2")"
+    if ! service_runtime_has_workspace_storage "$gateway"; then
+        printf 'Cannot verify workspace ownership: need a compatible gateway at %s\n' "$gateway" >&2
+        printf 'Upgrade this instance, then retry --purge. Uninstall without --purge keeps your data.\n' >&2
+        return 1
+    fi
+    "$gateway" --purge-install-data "$data"
+}
+
+# ── the OTHER install vehicle (pure) ─────────────────────────────────────────
+#
+# A machine can carry the macOS .app as well as install.sh instances, and
+# neither uninstaller can remove the other. Saying nothing is what turned one
+# tester's afternoon into a day: they uninstalled the DMG, reinstalled the
+# newest one, and the old install.sh gateway kept answering on 5252.
+#
+# So this half REPORTS the bundle and never touches it. Its Rust twin is
+# `lucidos_installs::leftovers_report`, which the app's own uninstall prints for
+# the mirror case. The four literals below are the same constants that crate
+# declares, and `service_test.sh` greps them out of it to keep the two in step.
+
+# service_bundle_identifier: the .app's bundle id, which also names its support
+# data dir. Mirrors BUNDLE_IDENTIFIER in crates/lucidos-installs/src/lib.rs.
+service_bundle_identifier() { printf 'com.lucidos.app'; }
+
+# service_bundle_name: the .app's on-disk name.
+service_bundle_name() { printf 'Lucidos.app'; }
+
+# service_desktop_agent_labels: the two launchd jobs the .app installs, the
+# always-on service and the login agent that brings the client back.
+service_desktop_agent_labels() {
+    printf '%s\n' 'com.lucidos.engine' 'com.lucidos.client'
+}
+
+# service_desktop_default_port: the port the .app takes when nothing has
+# overridden it. The *stable gateway port*: paired devices and the Tauri
+# capability URL pattern key on it, so the app cannot step off it the way a
+# brand-new instance here can. crates/lucidos-gateway/src/value_pins_tests.rs
+# pins it to DEFAULT_GATEWAY_PORT.
+service_desktop_default_port() { printf '5252'; }
+
+# service_desktop_app_paths <home> [system-applications-dir]: every path the
+# macOS .app owns, one per line, whether or not it exists. Both bundle
+# locations, both LaunchAgent plists, and the support-data dir. Pure; the caller
+# probes. The second argument mirrors `ScanRoots.application_dirs` on the Rust
+# side and exists for the same reason: a test cannot move /Applications.
+service_desktop_app_paths() {
+    local home="${1%/}" apps="${2:-/Applications}" label
+    printf '%s\n' "${apps%/}/$(service_bundle_name)"
+    printf '%s\n' "$home/Applications/$(service_bundle_name)"
+    while IFS= read -r label; do
+        printf '%s\n' "$home/Library/LaunchAgents/$label.plist"
+    done <<EOF
+$(service_desktop_agent_labels)
+EOF
+    printf '%s\n' "$home/Library/Application Support/$(service_bundle_identifier)"
+}
+
+# service_desktop_app_report <path>...: the lines an uninstaller prints for a
+# macOS .app it found and cannot remove. Nothing in, nothing out, so a caller
+# passing the filtered set gets silence when there is nothing to say.
+service_desktop_app_report() {
+    [ "$#" -gt 0 ] || return 0
+    printf '%s\n' 'The macOS Lucidos app is also installed, and this uninstaller cannot remove it:'
+    printf '  %s\n' "$@"
+    printf '%s\n' 'Remove it from the app itself: open Lucidos, then the Lucidos menu, then'
+    printf '%s\n' 'Uninstall Lucidos.'
+}
+
+# ════════════════════════════════════════════════════════════════════════════
+# EFFECTFUL wrappers — the launchctl/systemctl/curl/kill/pg_ctl side effects +
+# port probing + instance listing. The unit tests NEVER call anything below this
+# line (they run offline).
+# ════════════════════════════════════════════════════════════════════════════
+
+# service_detect_manager — probe the host → launchd | systemd-user | none (via
+# the pure service_decide_manager). systemd --user needs a reachable user
+# systemd/D-Bus session; `systemctl --user show-environment` is the cheap probe.
+# service_desktop_app_present <home> [system-applications-dir]: which of the
+# .app-owned paths actually exist, one per line. The single effectful half of
+# the bundle report, so the wording above stays offline-testable. Empty output
+# means no bundle install.
+service_desktop_app_present() {
+    local path
+    while IFS= read -r path; do
+        if [ -e "$path" ]; then printf '%s\n' "$path"; fi
+    done <<EOF
+$(service_desktop_app_paths "$1" "${2:-/Applications}")
+EOF
+    return 0
+}
+
+# service_desktop_app_port <home>: the port the macOS .app is configured for,
+# from its persisted config/engine-port, else the stable default. Mirrors
+# `resolve_engine_port` in crates/lucidos-app/src/desktop.rs, minus the env
+# override, which belongs to a running process rather than to an install.
+service_desktop_app_port() {
+    local home="${1%/}" cfg value
+    cfg="$home/Library/Application Support/$(service_bundle_identifier)/config/engine-port"
+    # The -f guard, not just `2>/dev/null` on `tr`: a missing input file is the
+    # SHELL's redirect error, which tr's own stderr redirect never sees.
+    value=""
+    if [ -f "$cfg" ]; then value="$(tr -d '[:space:]' < "$cfg" 2>/dev/null || true)"; fi
+    if service_is_port_number "$value"; then
+        printf '%s' "$value"
+    else
+        service_desktop_default_port
+    fi
+}
+
+service_detect_manager() {
+    local os has_launchctl=0 has_systemd_user=0
+    os="$(uname -s)"
+    command -v launchctl >/dev/null 2>&1 && has_launchctl=1
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        has_systemd_user=1
+    fi
+    service_decide_manager "$os" "$has_launchctl" "$has_systemd_user"
+}
+
+# service_port_in_use <port> — true if something is LISTENing on the port. Prefers
+# lsof (authoritative for LISTEN on macOS + Linux); falls back to a bash /dev/tcp
+# loopback connect (a successful connect ⇒ in use). Best-effort — on neither, it
+# reports free.
+service_port_in_use() {
+    local port="$1"
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+        return $?
+    fi
+    ( exec 3<>"/dev/tcp/127.0.0.1/$port" ) >/dev/null 2>&1
+}
+
+# service_list_instance_names <prefix> — print the slug of every registered
+# instance (the subdirs of <prefix> that carry a `port` marker; `runtime` and
+# other dirs are skipped), one per line.
+service_list_instance_names() {
+    local prefix="${1%/}" entry base
+    [ -d "$prefix" ] || return 0
+    for entry in "$prefix"/*/; do
+        [ -d "$entry" ] || continue
+        [ -f "${entry}port" ] || continue
+        base="$(basename "$entry")"
+        printf '%s\n' "$base"
+    done
+}
+
+# service_write_file <path> <content> [mode]: create the parent dir and write
+# the content at <mode>. Mode 600 is used when the content carries provider
+# secrets. The content goes into a temp file that mktemp creates at 0600, and
+# only a file already at <mode> is renamed into place. Writing <path> directly
+# exposes the secret until the chmod, and a umask cannot help when a re-run
+# truncates an existing 0644 file.
+service_write_file() {
+    local path="$1" content="$2" mode="${3:-644}" dir tmp
+    dir="$(dirname "$path")"
+    mkdir -p "$dir" || return 1
+    tmp="$(mktemp "$dir/.$(basename "$path").XXXXXX")" || return 1
+    if printf '%s\n' "$content" > "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$path"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# service_launchd_is_loaded <uid> <label> — true if the job is bootstrapped.
+service_launchd_is_loaded() {
+    launchctl print "$(service_launchd_target "$1" "$2")" >/dev/null 2>&1
+}
+
+# service_launchd_domain_reachable <uid>: true if this shell can inspect the
+# per-user launchd domain at all.
+#
+# `service_launchd_is_loaded` cannot tell "the job is not bootstrapped" from
+# "this shell cannot see the domain": both make `launchctl print` exit non-zero.
+# A shell with no console session (headless, logged out, admin over ssh) gets
+# the second. Reading that as "nothing is loaded" made uninstall.sh report a
+# live KeepAlive gateway as stopped, then purge the instance data dir underneath
+# it. Ask about the DOMAIN to tell the two apart. The systemd half already draws
+# this distinction, with its `show-environment` bus probe.
+service_launchd_domain_reachable() {
+    launchctl print "$(service_launchd_domain "$1")" >/dev/null 2>&1
+}
+
+# ── the async-bootout rule, which the two wrappers below both depend on ──────
+#
+# `launchctl bootout` IS ASYNCHRONOUS, AND ITS EXIT CODE IS NOT AN ANSWER. It
+# returns 0 the moment launchd ACCEPTS the request, not when the job is gone.
+# launchd then SIGTERMs the job and, because the gateway deliberately IGNORES
+# SIGTERM (it stops on SIGUSR1: crates/lucidos-gateway/src/server.rs
+# install_shutdown, and the KillSignal note in this file's header), has to wait
+# out ExitTimeOut and SIGKILL it. For that entire window `launchctl print
+# gui/<uid>/<label>` keeps succeeding. Measured on macOS 26: bootout returns 0
+# and the job stays visible for ~5s.
+#
+# So NEITHER wrapper may act on launchctl's exit code. Both decide by OBSERVING
+# the domain, via service_launchd_wait_gone. Do not "simplify" that away: each
+# call site had a real, shipped bug caused by trusting the exit code, described
+# where it happened.
+#
+# The `launchctl load` family is a second trap in the same area: it prints
+# "Load failed: 5: Input/output error" and exits 0, so its status is no evidence
+# either. Only the observed state is.
+#
+# All of this is Darwin-only by construction (nothing else has launchctl), which
+# is why the fractional `sleep` below is safe. systemd needs no equivalent:
+# `systemctl --user disable --now` blocks until the unit has actually stopped.
+
+# service_launchd_wait_gone <uid> <label> [timeout-secs]: block until the job has
+# genuinely left the domain. 0 = gone, non-zero = still there at the deadline.
+service_launchd_wait_gone() {
+    local uid="$1" label="$2" timeout="${3:-$(service_launchd_timeout)}" deadline
+    deadline=$(( $(date +%s) + timeout ))
+    while service_launchd_is_loaded "$uid" "$label"; do
+        [ "$(date +%s)" -ge "$deadline" ] && return 1
+        sleep 0.2
+    done
+    return 0
+}
+
+# service_launchd_load <uid> <plist> <label> — (re)load + (re)start the agent,
+# idempotently: fully unload an existing job first so a rewritten plist takes
+# effect, then bootstrap (legacy `load -w` fallback) and kickstart. Returns
+# non-zero if the job is not loaded afterwards, or if an old job would not go.
+#
+# The unload has to COMPLETE before the bootstrap. Bootstrapping into a domain
+# that still holds the dying job is refused with "Bootstrap failed: 5: Input/
+# output error"; `load -w` then also fails while exiting 0, `kickstart` returns
+# 37, and is_loaded still sees the OLD job. This function therefore used to
+# report success on a re-run over a running instance and, seconds later, leave no
+# job in the domain at all: an upgrade or a --port change silently unregistered
+# the service until the next login. Reproduced deterministically on macOS 26.
+service_launchd_load() {
+    local uid="$1" plist="$2" label="$3" domain target
+    domain="$(service_launchd_domain "$uid")"
+    target="$(service_launchd_target "$uid" "$label")"
+    service_launchd_unload "$uid" "$label" || return 1
+    launchctl bootstrap "$domain" "$plist" >/dev/null 2>&1 \
+        || launchctl load -w "$plist" >/dev/null 2>&1 || true
+    launchctl kickstart -k "$target" >/dev/null 2>&1 || true
+    service_launchd_is_loaded "$uid" "$label"
+}
+
+# service_launchd_unload <uid> <label> [timeout-secs]: bootout the agent (legacy
+# `remove` fallback) and WAIT until it has actually left the domain. A not-loaded
+# job is success. Returns non-zero, with a diagnosis in SERVICE_LAUNCHD_ERR, if
+# the job is STILL bootstrapped at the deadline.
+#
+# Returning 0 straight after the bootout is what made `uninstall.sh` report
+# "Stopped launchd agent" over a job that was still loaded, which install-smoke's
+# front-door rung 7 catches. It also hid the case that actually hurts: when a
+# bootout is REFUSED, the agent carries KeepAlive, so the user who just
+# uninstalled keeps a gateway respawning until they log out. Both readings looked
+# identical from the exit code; only the wait can tell them apart.
+service_launchd_unload() {
+    local uid="$1" label="$2" timeout="${3:-$(service_launchd_timeout)}" target out=""
+    target="$(service_launchd_target "$uid" "$label")"
+    SERVICE_LAUNCHD_ERR=""
+    service_launchd_is_loaded "$uid" "$label" || return 0
+    # Keep launchctl's stderr. It is the only thing that distinguishes "refused"
+    # from "accepted but slow", and discarding it is what made this invisible.
+    out="$(launchctl bootout "$target" 2>&1)" \
+        || out="$out${out:+; }launchctl remove: $(launchctl remove "$label" 2>&1)"
+    service_launchd_wait_gone "$uid" "$label" "$timeout" && return 0
+    # shellcheck disable=SC2034 # out-param: read by uninstall.sh remove_instance + install.sh register_launchd
+    SERVICE_LAUNCHD_ERR="still bootstrapped at $target after ${timeout}s${out:+ (launchctl said: $out)}"
+    return 1
+}
+
+# service_systemd_is_active <unit> — true if the unit is running.
+service_systemd_is_active() {
+    systemctl --user is-active --quiet "$1"
+}
+
+# service_systemd_load <unit-path> <unit-name> — reload, enable (start at login),
+# and restart (start-if-stopped, reload-if-running → idempotent). Returns non-zero
+# if the (re)start fails.
+service_systemd_load() {
+    local unit_name="$2"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    systemctl --user enable "$unit_name" >/dev/null 2>&1 || true
+    systemctl --user restart "$unit_name" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+# service_systemd_stop <unit-name> — stop the unit, keeping it enabled. Returns
+# non-zero if it is still active afterwards.
+service_systemd_stop() {
+    systemctl --user stop "$1" >/dev/null 2>&1 || true
+    ! service_systemd_is_active "$1"
+}
+
+# service_systemd_unload <unit-name> — disable + stop the unit, then reload.
+service_systemd_unload() {
+    systemctl --user disable --now "$1" >/dev/null 2>&1 || true
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    return 0
+}
+
+# service_health_wait <port> <timeout-secs> [interval-secs] — poll the
+# gateway health URL until it answers 200 or the deadline passes. Needs curl and
+# loopback_curl.sh. It trusts only the loopback CA, so a squatter on the port
+# never reads as healthy, and the plaintext 301 never reaches curl.
+service_health_wait() {
+    local port="$1" timeout="${2:-120}" interval="${3:-1}" url deadline now
+    url="$(service_health_url "$port")"
+    deadline=$(( $(date +%s) + timeout ))
+    while :; do
+        if loopback_curl -fsS -o /dev/null --max-time 3 "$url" 2>/dev/null; then
+            return 0
+        fi
+        now="$(date +%s)"
+        [ "$now" -ge "$deadline" ] && return 1
+        sleep "$interval"
+    done
+}
+
+# service_write_network_toml <home> <bind> [<port> <external_address>] —
+# regenerate the machine-global network.toml. An empty <bind> keeps the stored
+# one (else loopback). With <port>, the gateway on that port gets
+# <external_address>, and "" clears it. Every other gateway's entry always
+# stays. Whole-file regenerate + atomic tmp/rename,
+# exactly like the gateway's own writer (net_config::update_network_toml).
+#
+# A running gateway can write the file at the same moment, so the whole
+# read-modify-write holds its lock, SERVICE_NETWORK_TOML_LOCK. Without perl it
+# writes unlocked, since an install must not fail for want of a lock.
+SERVICE_NETWORK_TOML_LOCK=network.toml.lock
+service_write_network_toml() {
+    local path
+    path="$(service_network_toml_path "$1")"
+    (umask 077 && mkdir -p "$(dirname "$path")") || return 1
+    (
+        exec 9>>"$(dirname "$path")/$SERVICE_NETWORK_TOML_LOCK" || exit 1
+        if command -v perl >/dev/null 2>&1; then
+            perl -MFcntl=:flock -e 'open(my $fh, ">&=", 9) or exit 2; flock($fh, LOCK_EX) or exit 2' || exit 1
+        fi
+        _service_write_network_toml_locked "$path" "$2" "${3:-}" "${4:-}"
+    )
+}
+
+_service_write_network_toml_locked() {
+    local path="$1" bind="$2" port="$3" external="$4" existing="" entries tmp
+    [ -f "$path" ] && existing="$(cat "$path" 2>/dev/null || true)"
+    [ -n "$bind" ] || bind="$(service_network_toml_bind "$existing")"
+    [ -n "$bind" ] || bind=loopback
+    entries="$(service_network_toml_external_entries "$existing")"
+    if [ -n "$port" ]; then
+        entries="$(printf '%s\n' "$entries" | grep -v "^${port}[[:space:]]*=" || true)"
+        [ -z "$external" ] || entries="$(printf '%s\n%s = "%s"' "$entries" "$port" "$external")"
+        entries="$(printf '%s\n' "$entries" | sed '/^$/d' | sort -n)"
+    fi
+    tmp="$(mktemp "$path.XXXXXX")" || return 1
+    service_render_network_toml "$bind" "$entries" > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$path"
+}
+
+# _service_engine_live_pid <workspace> — the engine's pid to signal: printed only
+# while it holds <workspace>/.lucidos/engine.lock (ADR 0438) and still runs
+# lucidos-engine. uninstall.sh inlines this file, and an inlined lib cannot
+# source flock.sh. service_test.sh checks it answers as flock.sh's owner check does.
+# Returns 2, printing nothing, when perl is missing.
+#
+# No lock file means no lock-aware engine ever ran there, and the program check
+# alone decides. Temporary measure: docs/temporary-measures.md § "Pre-lock
+# engine pidfile fallback".
+_service_engine_live_pid() {
+    local lock="$1/.lucidos/engine.lock" pid argv0
+    pid="$(tr -d '[:space:]' < "$1/.lucidos/engine.pid" 2>/dev/null || true)"
+    case "$pid" in '' | *[!0-9]*) return 0 ;; esac
+    [ "$pid" -gt 1 ] || return 0
+    if [ -e "$lock" ]; then
+        command -v perl >/dev/null 2>&1 || return 2
+        perl -MFcntl=:flock -e '
+            open(my $fh, "<", $ARGV[0]) or exit 0;
+            exit 0 if flock($fh, LOCK_SH | LOCK_NB);
+            exit($!{EWOULDBLOCK} ? 1 : 0);
+        ' "$lock" && return 0
+    fi
+    argv0="$(ps -o command= -p "$pid" 2>/dev/null)" || return 0
+    argv0="${argv0%% *}"
+    if [ "${argv0##*/}" = lucidos-engine ]; then echo "$pid"; fi
+}
+
+# service_engine_exit_timeout — seconds a signalled engine gets to exit, as the
+# desktop teardown gives it (LAUNCHD_EXIT_TIMEOUT in desktop.rs).
+service_engine_exit_timeout() { printf '%s' 20; }
+
+# _service_wait_engines_gone <secs> <pid>... — wait for signalled engines to exit.
+# A draining engine still writes its teardown events, so Postgres must outlive
+# it. A gateway started next would also adopt one still answering. At the
+# deadline, a pid that still runs lucidos-engine gets SIGKILL.
+_service_wait_engines_gone() {
+    local secs="$1" deadline pid argv0
+    shift
+    deadline=$(( $(date +%s) + secs ))
+    for pid in "$@"; do
+        while kill -0 "$pid" 2>/dev/null && [ "$(date +%s)" -lt "$deadline" ]; do
+            sleep 0.2
+        done
+        kill -0 "$pid" 2>/dev/null || continue
+        argv0="$(ps -o command= -p "$pid" 2>/dev/null)" || continue
+        argv0="${argv0%% *}"
+        if [ "${argv0##*/}" = lucidos-engine ]; then
+            echo "WARNING: engine pid $pid did not exit within ${secs}s; force-killing it." >&2
+            kill -KILL "$pid" >/dev/null 2>&1 || true
+        fi
+    done
+}
+
+# service_stop_embedded_runtime <data> <runtime-root> [engine-exit-secs] —
+# best-effort graceful stop of what the gateway spawned (mirrors
+# crates/lucidos-app/src/desktop.rs shutdown order). SIGUSR1 each workspace
+# engine (engines ignore SIGTERM) and wait for it to exit. Then `pg_ctl -m fast
+# stop` the embedded cluster at <data>/pgdata with the bundled binaries + libpath.
+# No-op for anything missing. Call this AFTER the gateway is unregistered, so it
+# can't respawn the engines. uninstall.sh and an install over a running instance
+# both use it.
+service_stop_embedded_runtime() {
+    local data="${1%/}" root="${2%/}" exit_secs="${3:-$(service_engine_exit_timeout)}"
+    local workspaces="$data/workspaces" pgdata="$data/pgdata"
+    local pidfile ws pid rc pg_bin pg_lib gateway signalled=""
+
+    if service_install_has_managed_workspaces "$data"; then
+        gateway="$(service_runtime_program "$root")"
+        if ! service_runtime_has_workspace_storage "$gateway"; then
+            printf 'Cannot verify managed engines: need a compatible gateway at %s\n' "$gateway" >&2
+            return 1
+        fi
+        "$gateway" --stop-managed-engines "$data" || return 1
+    fi
+    if [ -d "$workspaces" ]; then
+        for pidfile in "$workspaces"/*/.lucidos/engine.pid; do
+            [ -f "$pidfile" ] || continue
+            ws="${pidfile%/.lucidos/engine.pid}"
+            rc=0
+            pid="$(_service_engine_live_pid "$ws")" || rc=$?
+            if [ "$rc" -eq 2 ]; then
+                echo "WARNING: perl is not installed, so the engine of $ws could not be verified and was not signalled." >&2
+                continue
+            fi
+            if [ -n "$pid" ]; then
+                kill -USR1 "$pid" >/dev/null 2>&1 || true
+                signalled="$signalled $pid"
+            fi
+        done
+    fi
+    # shellcheck disable=SC2086 # one word per pid
+    _service_wait_engines_gone "$exit_secs" $signalled
+
+    pg_bin="$root/postgres/bin"
+    pg_lib="$root/postgres/lib"
+    if [ -f "$pgdata/PG_VERSION" ] && [ -x "$pg_bin/pg_ctl" ]; then
+        DYLD_LIBRARY_PATH="$pg_lib" LD_LIBRARY_PATH="$pg_lib" \
+            "$pg_bin/pg_ctl" -D "$pgdata" -m fast -w stop >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+# <<< inlined from scripts/lib/service.sh
 
 # ── checksum verification (download / from-tarball; OS-aware, fail-closed) ────
 ensure_checksum_tool() {
@@ -278,22 +2001,203 @@ verify_checksum_against_sidecar() {
     [ "$got" = "$want" ]
 }
 
+# ── release signature (download / from-tarball; ADR 0889) ────────────────────
+# The first release whose SHA256SUMS must carry a valid signature. Never raise
+# it: signed releases below it would install on the checksum alone. Empty turns
+# the check off, for a fork that does not sign. A plain assignment on purpose:
+# no variable or flag may turn the check off or change the trusted keys.
+LUCIDOS_FIRST_SIGNED_VERSION="0.68.2"
+
+# release_signing_keys: the public keys this installer trusts, as PEM. They are
+# the only trust root, so they live here, where a reader reads them.
+# SECURITY.md lists their fingerprints (release_key_fingerprint).
+release_signing_keys() {
+    cat <<'LUCIDOS_RELEASE_KEYS'
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE/fV7/MxAldHt5SAIGMUhldVRk6E5
+ZkWc2XAPpNaKWFfFkUpDzmpAqdxWRY1vpnYZLBzipTxSv44ubcz9nUyZ2A==
+-----END PUBLIC KEY-----
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEn5WSkzL/NI79/BMdlYkrBZLWzxgm
+zNXVUOIvHJMZBPvzVposjzm4NGIZoRzwbKIm40ywjjkQYJmUY4yxj4wSUQ==
+-----END PUBLIC KEY-----
+LUCIDOS_RELEASE_KEYS
+}
+
+# release_signature_mode <version>: required, predates or off.
+release_signature_mode() {
+    if [ -z "$LUCIDOS_FIRST_SIGNED_VERSION" ]; then
+        printf 'off'
+    elif install_version_lt "$1" "$LUCIDOS_FIRST_SIGNED_VERSION"; then
+        printf 'predates'
+    else
+        printf 'required'
+    fi
+}
+
+warn_no_openssl() {
+    warn "openssl not found: skipping the signature check."
+    warn "Install openssl (apt install openssl, dnf install openssl) to verify release signatures."
+}
+
+# custom_source_hint: what to fix when a custom base URL fails the signature
+# check. Empty for the default source and for a local tarball.
+custom_source_hint() {
+    [ -n "$LUCIDOS_RELEASE_BASE_URL" ] && [ -z "$LUCIDOS_FROM_TARBALL" ] || return 0
+    printf '\n%s\n%s\n%s' \
+        "       These files came from a custom base URL." \
+        "       A mirror must copy $RELEASE_SUMS_NAME and $RELEASE_SUMS_SIG_NAME unchanged." \
+        "       A fork bakes its own keys: see SECURITY.md, \"Mirrors and forks\"."
+}
+
+# verify_signed_manifest <tarball> <name> <sums> <sig> <sums-source> <sig-source>:
+# die unless <sums> is signed by a baked key and gives <tarball>'s hash for
+# <name>. The sources name where the two files came from, for the error.
+verify_signed_manifest() {
+    local tarball="$1" name="$2" sums="$3" sig="$4" keys fp want got
+    step "Verifying signature"
+    keys="$(mktemp)" || die "Could not create a temporary file"
+    release_signing_keys > "$keys"
+    fp="$(release_signature_verify "$keys" "$sums" "$sig")" || fp=""
+    rm -f "$keys"
+    [ -n "$fp" ] || die "Signature verification FAILED for $RELEASE_SUMS_NAME. Refusing to install.
+       manifest:  $5
+       signature: $6
+       No Lucidos release key this installer trusts signed it. Use
+       --from-tarball <path> for a local artifact you trust.$(custom_source_hint)"
+    want="$(release_sums_lookup "$sums" "$name")" \
+        || die "The signed $RELEASE_SUMS_NAME has no single line for $name. Refusing to install."
+    got="$(compute_sha256 "$tarball")" || die "Could not hash $tarball"
+    [ "$got" = "$want" ] \
+        || die "$name does not match its line in the signed $RELEASE_SUMS_NAME. Refusing to install."
+    ok "Signature verified (key $fp)"
+}
+
+# Provenance markers written for an extracted runtime dir. A signed release
+# installed without openssl carries .checksum-only inside the runtime dir. A
+# signature-verified runtime carries a random 128-bit hex token in both
+# <runtime>/.signature-verified and a per-token sibling file
+# <prefix>/runtime/.<stem>.signature-verified.<token>. Keying the sibling path
+# by token lets each run publish proof before activation without colliding with
+# concurrent installs or losing rollback safety.
+RUNTIME_CHECKSUM_ONLY_MARK=".checksum-only"
+RUNTIME_SIGNATURE_VERIFIED_MARK=".signature-verified"
+
+# runtime_signature_token_valid <token>: zero when token is 32 lowercase hex chars.
+runtime_signature_token_valid() {
+    [ "${#1}" -eq 32 ] || return 1
+    case "$1" in
+        *[!0123456789abcdef]*) return 1 ;;
+    esac
+}
+
+# runtime_signature_sibling_mark <runtime-dir> <token>: prints the sibling proof
+# path in <prefix>/runtime/.<stem>.signature-verified.<token>.
+runtime_signature_sibling_mark() {
+    printf '%s/.%s%s.%s' "$(dirname "$1")" "$(basename "$1")" "$RUNTIME_SIGNATURE_VERIFIED_MARK" "$2"
+}
+
+# runtime_read_signature_token <runtime-dir>: prints the validated 32-char
+# lowercase hex token from <runtime-dir>/.signature-verified, or fails.
+runtime_read_signature_token() {
+    local inner="$1/$RUNTIME_SIGNATURE_VERIFIED_MARK" tok
+    [ -f "$inner" ] && [ ! -L "$inner" ] || return 1
+    tok="$(cat "$inner" 2>/dev/null)" || return 1
+    runtime_signature_token_valid "$tok" || return 1
+    printf '%s' "$tok"
+}
+
+# runtime_is_signature_verified <runtime-dir>: zero when the runtime has no
+# .checksum-only marker and holds a matching 32-char lowercase hex token in
+# both its inner marker and per-token sibling proof file.
+runtime_is_signature_verified() {
+    local dir="$1" inner_tok sibling sibling_tok
+    if [ -e "$dir/$RUNTIME_CHECKSUM_ONLY_MARK" ] || [ -L "$dir/$RUNTIME_CHECKSUM_ONLY_MARK" ]; then
+        return 1
+    fi
+    inner_tok="$(runtime_read_signature_token "$dir")" || return 1
+    sibling="$(runtime_signature_sibling_mark "$dir" "$inner_tok")"
+    [ -f "$sibling" ] && [ ! -L "$sibling" ] || return 1
+    sibling_tok="$(cat "$sibling" 2>/dev/null)" || return 1
+    [ "$inner_tok" = "$sibling_tok" ]
+}
+
+# runtime_awaits_signature <runtime-dir> [version]: zero when this host has
+# openssl and the existing runtime lacks valid proof of signature verification.
+runtime_awaits_signature() {
+    have openssl || return 1
+    if [ -e "$1/$RUNTIME_CHECKSUM_ONLY_MARK" ] || [ -L "$1/$RUNTIME_CHECKSUM_ONLY_MARK" ]; then
+        return 0
+    fi
+    [ -n "${2:-}" ] \
+        && [ "$(release_signature_mode "$2")" = "required" ] \
+        && ! runtime_is_signature_verified "$1"
+}
+
+# rm_writable <path>...: restore owner write bits before deleting so a
+# read-only extracted directory cannot block cleanup, without chmod'ing symlinks.
+rm_writable() {
+    local p
+    for p in "$@"; do
+        if [ ! -L "$p" ] && [ -e "$p" ]; then
+            chmod -R u+w "$p" 2>/dev/null || true
+        fi
+    done
+    rm -rf "$@"
+}
+
+# verify_release_signature <tarball> <stem> <version> <base-url> <tmp>: the
+# download path's signature step. It runs after the mandatory checksum, which
+# it never replaces. A missing or bad file fails closed, because the network
+# can cause it. A missing openssl only warns, because the network cannot.
+verify_release_signature() {
+    local tarball="$1" stem="$2" version="$3" base_url="$4" tmp="$5" sums_url sig_url
+    case "$(release_signature_mode "$version")" in
+        off) return 0 ;;
+        predates)
+            warn "Lucidos $version predates release signing: checksum only."
+            return 0 ;;
+    esac
+    sums_url="$(release_sums_url "$base_url")"
+    sig_url="$(release_sums_sig_url "$base_url")"
+    if ! curl -fSL -o "$tmp/$RELEASE_SUMS_NAME" "$sums_url" 2>/dev/null \
+        || ! curl -fSL -o "$tmp/$RELEASE_SUMS_SIG_NAME" "$sig_url" 2>/dev/null; then
+        die "Could NOT fetch the signed checksum manifest for Lucidos $version:
+       $sums_url
+       $sig_url
+       Every release from $LUCIDOS_FIRST_SIGNED_VERSION on carries both. Refusing to
+       install. Use --from-tarball <path> for a local artifact you trust.$(custom_source_hint)"
+    fi
+    if ! have openssl; then
+        warn_no_openssl
+        warn "The sha256 checksum was still verified."
+        : > "$tmp/$RUNTIME_CHECKSUM_ONLY_MARK"
+        return 0
+    fi
+    verify_signed_manifest "$tarball" "$stem.tar.gz" "$tmp/$RELEASE_SUMS_NAME" \
+        "$tmp/$RELEASE_SUMS_SIG_NAME" "$sums_url" "$sig_url"
+    : > "$tmp/$RUNTIME_SIGNATURE_VERIFIED_MARK"
+}
+
 # ── runtime extraction + activation (download / from-tarball) ────────────────
-# extract_tarball <tarball> <stem> — extract the headless tarball into
+# extract_tarball <tarball> <stem> [provenance]: extract the headless tarball into
 # $LUCIDOS_PREFIX/runtime/. Its sole top-level dir IS <stem>, so it lands at
 # $LUCIDOS_PREFIX/runtime/<stem>. Idempotent: a present runtime is left alone
 # unless LUCIDOS_FORCE is set. Prints the runtime dir on stdout.
 extract_tarball() {
-    local tarball="$1" stem="$2"
+    local tarball="$1" stem="$2" provenance="${3:-}"
     # `:?` because --prefix accepts an empty argument, and every rm -rf
     # below is derived from this path.
     local runtime_parent="${LUCIDOS_PREFIX:?}/runtime"
     local runtime_dir="$runtime_parent/$stem"
 
     if [ -x "$runtime_dir/lucidos-gateway" ] && [ -z "$LUCIDOS_FORCE" ]; then
-        ok "Runtime already installed at $runtime_dir (use --force to re-extract)." >&2
-        printf '%s\n' "$runtime_dir"
-        return 0
+        if [ "$provenance" != "signature-verified" ] \
+            || runtime_is_signature_verified "$runtime_dir"; then
+            ok "Runtime already installed at $runtime_dir (use --force to re-extract)." >&2
+            printf '%s\n' "$runtime_dir"
+            return 0
+        fi
     fi
 
     step "Extracting runtime → $runtime_dir" >&2
@@ -314,27 +2218,78 @@ extract_tarball() {
     # which is the outcome this whole staging dance exists to prevent.
     local staging="$runtime_parent/.staging-$stem.$$"
     local previous="$runtime_parent/.previous-$stem.$$"
+    local staging_sibling="$staging/.sibling-signature-verified"
+    local mark token="" sibling_mark="" prev_token="" prev_sibling=""
     mkdir -p "$staging" || die "Could not create $staging"
     tar -xzf "$tarball" -C "$staging" || {
-        rm -rf "$staging"
+        rm_writable "$staging"
         die "Failed to extract $tarball into $staging"
     }
-    [ -x "$staging/$stem/lucidos-gateway" ] || {
-        rm -rf "$staging"
+    [ -d "$staging/$stem" ] && [ ! -L "$staging/$stem" ] && [ -x "$staging/$stem/lucidos-gateway" ] || {
+        rm_writable "$staging"
         die "Extracted runtime is missing the gateway binary at $stem/lucidos-gateway. The tarball is not a valid Lucidos runtime."
     }
+    # Strip any provenance marker packed inside the tarball, then write only
+    # the marker earned by this run. Ensure the unpacked root is writable so a
+    # read-only archive root cannot block marker removal or fail silently inside $().
+    chmod u+w "$staging/$stem" 2>/dev/null || true
+    for mark in "$RUNTIME_CHECKSUM_ONLY_MARK" "$RUNTIME_SIGNATURE_VERIFIED_MARK"; do
+        if [ -e "$staging/$stem/$mark" ] || [ -L "$staging/$stem/$mark" ]; then
+            rm_writable "$staging/$stem/$mark" || {
+                rm_writable "$staging"
+                die "Could not strip provenance marker $mark from $stem."
+            }
+            if [ -e "$staging/$stem/$mark" ] || [ -L "$staging/$stem/$mark" ]; then
+                rm_writable "$staging"
+                die "Could not strip provenance marker $mark from $stem."
+            fi
+        fi
+    done
+    case "$provenance" in
+        checksum-only)
+            : > "$staging/$stem/$RUNTIME_CHECKSUM_ONLY_MARK" || {
+                rm_writable "$staging"
+                die "Could not mark $stem for signature verification on a later install."
+            } ;;
+        signature-verified)
+            token="$(openssl rand -hex 16 2>/dev/null)" || token=""
+            if ! runtime_signature_token_valid "$token"; then
+                rm_writable "$staging"
+                die "Could not generate signature provenance token for $stem."
+            fi
+            sibling_mark="$(runtime_signature_sibling_mark "$runtime_dir" "$token")"
+            if ! printf '%s\n' "$token" > "$staging/$stem/$RUNTIME_SIGNATURE_VERIFIED_MARK" \
+                || ! printf '%s\n' "$token" > "$staging_sibling" \
+                || ! mv "$staging_sibling" "$sibling_mark"; then
+                rm_writable "$staging"
+                die "Could not record signature verification for $stem."
+            fi ;;
+        "") ;;
+        *)
+            rm_writable "$staging"
+            die "Unknown runtime provenance '$provenance'." ;;
+    esac
     if [ -e "$runtime_dir" ] && ! mv "$runtime_dir" "$previous"; then
-        rm -rf "$staging"
+        [ -n "$sibling_mark" ] && rm_writable "$sibling_mark"
+        rm_writable "$staging"
         die "Could not move the existing runtime aside at $runtime_dir"
     fi
     if ! mv "$staging/$stem" "$runtime_dir"; then
         # Put the old runtime back: a failed re-install must not leave the
         # shared path missing for the instances still pointing at it.
         [ -e "$previous" ] && mv "$previous" "$runtime_dir"
-        rm -rf "$staging"
+        [ -n "$sibling_mark" ] && rm_writable "$sibling_mark"
+        rm_writable "$staging"
         die "Could not activate the extracted runtime at $runtime_dir"
     fi
-    rm -rf "$staging" "$previous"
+    if [ -d "$previous" ] && [ ! -L "$previous" ]; then
+        prev_token="$(runtime_read_signature_token "$previous" 2>/dev/null || true)"
+        if [ -n "$prev_token" ] && [ "$prev_token" != "$token" ]; then
+            prev_sibling="$(runtime_signature_sibling_mark "$runtime_dir" "$prev_token")"
+            rm_writable "$prev_sibling" || true
+        fi
+    fi
+    rm_writable "$staging" "$previous"
     ok "Extracted $stem" >&2
     printf '%s\n' "$runtime_dir"
 }
@@ -352,9 +2307,8 @@ run_download_install() {
     have curl || die "curl is required for the download path. Install curl, or use --dev to build from source."
     have tar  || die "tar is required."
     ensure_checksum_tool
-    source_install_libs
 
-    local triple version base_url stem url sha_url tmp runtime_dir
+    local triple version base_url stem url sha_url tmp runtime_dir recheck="" provenance=""
     triple="$(stage_runtime_host_triple)" \
         || die "Unsupported platform $(uname -s)/$(uname -m). Lucidos publishes macOS (arm64/x86_64) and Linux (x86_64/aarch64) tarballs."
     version="$(install_resolve_version "$LUCIDOS_VERSION" "$(installer_self_dir)/RELEASE" "$LUCIDOS_DEFAULT_VERSION")"
@@ -373,10 +2327,15 @@ run_download_install() {
     info "runtime: $runtime_dir"
 
     if [ -x "$runtime_dir/lucidos-gateway" ] && [ -z "$LUCIDOS_FORCE" ]; then
-        ok "Runtime already installed (use --force to re-download)."
-        link_current "$runtime_dir"
-        finish_install "$runtime_dir"
-        return 0
+        if runtime_awaits_signature "$runtime_dir" "$version"; then
+            info "This runtime was installed without a signature check. Downloading it again to verify."
+            recheck=1
+        else
+            ok "Runtime already installed (use --force to re-download)."
+            link_current "$runtime_dir"
+            finish_install "$runtime_dir"
+            return 0
+        fi
     fi
 
     tmp="$(mktemp -d)"
@@ -401,8 +2360,19 @@ run_download_install() {
         die "Checksum verification FAILED for $stem.tar.gz — refusing to install a corrupt or tampered download."
     fi
     ok "Checksum verified"
+    # A subshell, so its die still reaches the cleanup below.
+    if ! (verify_release_signature "$tmp/$stem.tar.gz" "$stem" "$version" "$base_url" "$tmp"); then
+        rm -rf "$tmp"
+        exit 1
+    fi
 
-    runtime_dir="$(extract_tarball "$tmp/$stem.tar.gz" "$stem")"
+    # A re-check replaces the unverified tree, so it extracts as --force does.
+    if [ -f "$tmp/$RUNTIME_SIGNATURE_VERIFIED_MARK" ]; then
+        provenance="signature-verified"
+    elif [ -f "$tmp/$RUNTIME_CHECKSUM_ONLY_MARK" ]; then
+        provenance="checksum-only"
+    fi
+    runtime_dir="$(LUCIDOS_FORCE="${recheck:-$LUCIDOS_FORCE}" extract_tarball "$tmp/$stem.tar.gz" "$stem" "$provenance")"
     rm -rf "$tmp"
     link_current "$runtime_dir"
     finish_install "$runtime_dir"
@@ -432,7 +2402,7 @@ download_failed() {
 
 # ── local tarball install (--from-tarball) ──────────────────────────────────
 run_from_tarball_install() {
-    local tarball="$LUCIDOS_FROM_TARBALL" stem runtime_dir sidecar
+    local tarball="$LUCIDOS_FROM_TARBALL" stem runtime_dir sidecar sums sig verified recheck="" provenance=""
     have tar || die "tar is required."
     [ -f "$tarball" ] || die "--from-tarball: file not found: $tarball"
 
@@ -448,13 +2418,18 @@ run_from_tarball_install() {
         *) die "--from-tarball: top-level dir '$stem' is not a lucidos-<version>-<triple> runtime tree." ;;
     esac
 
+    runtime_dir="$LUCIDOS_PREFIX/runtime/$stem"
     step "Installing Lucidos from $tarball"
     info "prefix:  $LUCIDOS_PREFIX"
-    info "runtime: $LUCIDOS_PREFIX/runtime/$stem"
+    info "runtime: $runtime_dir"
 
-    # Verify the adjacent sidecar when present (fail closed on mismatch); warn if
-    # absent (a local artifact the user explicitly pointed at).
+    # Verify the adjacent sidecar and signed manifest when present, failing
+    # closed on a mismatch. Warn when nothing was checked: the user pointed at
+    # this local artifact explicitly.
     sidecar="$tarball.sha256"
+    sums="$(dirname "$tarball")/$RELEASE_SUMS_NAME"
+    sig="$(dirname "$tarball")/$RELEASE_SUMS_SIG_NAME"
+    verified=""
     if [ -f "$sidecar" ]; then
         ensure_checksum_tool
         step "Verifying checksum"
@@ -462,11 +2437,34 @@ run_from_tarball_install() {
             die "Checksum verification FAILED for $tarball (sidecar $sidecar) — refusing to install."
         fi
         ok "Checksum verified"
-    else
+        verified=1
+    fi
+    if [ -n "$LUCIDOS_FIRST_SIGNED_VERSION" ] && { [ -f "$sums" ] || [ -f "$sig" ]; }; then
+        [ -f "$sums" ] && [ -f "$sig" ] \
+            || die "--from-tarball: found only one of $sums and $sig. Keep both beside the tarball, or neither."
+        if have openssl; then
+            ensure_checksum_tool
+            verify_signed_manifest "$tarball" "$stem.tar.gz" "$sums" "$sig" "$sums" "$sig"
+            verified=1
+            provenance="signature-verified"
+            if [ -x "$runtime_dir/lucidos-gateway" ] && [ -z "$LUCIDOS_FORCE" ] \
+                && ! runtime_is_signature_verified "$runtime_dir"; then
+                info "This runtime was installed without a signature check. Replacing it with the verified tarball."
+                recheck=1
+            fi
+        else
+            warn_no_openssl
+            provenance="checksum-only"
+        fi
+    elif [ "$(release_signature_mode "$(install_stem_version "$stem")")" = required ]; then
+        warn "The release signature was NOT checked: no $RELEASE_SUMS_NAME and $RELEASE_SUMS_SIG_NAME beside the tarball."
+        warn "Download both from the release to check it. A tarball you built yourself has neither."
+    fi
+    if [ -z "$verified" ]; then
         warn "No checksum sidecar ($sidecar) next to the tarball — installing WITHOUT verification."
     fi
 
-    runtime_dir="$(extract_tarball "$tarball" "$stem")"
+    runtime_dir="$(LUCIDOS_FORCE="${recheck:-$LUCIDOS_FORCE}" extract_tarball "$tarball" "$stem" "$provenance")"
     link_current "$runtime_dir"
     finish_install "$runtime_dir"
 }
@@ -532,7 +2530,6 @@ EOF
 # graceful degrade when no service manager is available).
 finish_install() {
     local runtime_dir="$1" manager decision
-    source_service_lib
     service_is_instance_name "$LUCIDOS_INSTANCE" \
         || die "--name must be a slug of lowercase letters/digits/dashes and not a reserved name (got '$LUCIDOS_INSTANCE')."
     validate_remote_access_flags
@@ -1181,11 +3178,11 @@ dispatch_uninstall() {
     info "$url"
     payload="$(curl -fsSL "$url")" || die "Could not fetch the uninstaller from $url"
     [ -n "$payload" ] || die "Fetched uninstaller from $url is empty."
-    # Shebang sniff before `exec bash -c`, for the same reason _source_libs
-    # sniffs a fetched helper lib: `curl -fsSL` plus a non-empty test cannot see
+    # Shebang sniff before the payload reaches bash, for the same reason the re-exec
+    # guard sniffs: `curl -fsSL` plus a non-empty test cannot see
     # a SOFT-404, and this line hands unknown remote content straight to bash.
-    # It was not hypothetical: the front door once served install.sh and
-    # scripts/lib/*.sh but NOT uninstall.sh, so <origin>/uninstall.sh returned
+    # It was not hypothetical: the front door once served install.sh but NOT
+    # uninstall.sh, so <origin>/uninstall.sh returned
     # the landing page at status 200 and a piped `install.sh --uninstall`
     # executed that HTML. Fail loud and name the
     # fallback instead. Drop this only if you also want a hijacked or
@@ -1197,7 +3194,8 @@ dispatch_uninstall() {
        Run the uninstaller directly from a checkout of the repo instead:
          ./uninstall.sh ${fwd[*]}" ;;
     esac
-    exec bash -c "$payload" bash "${fwd[@]}"
+    # On stdin, like the re-exec guard: one argument is capped at 128 KiB.
+    exec bash -s -- "${fwd[@]}" <<<"$payload"
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1639,9 +3637,10 @@ Usage:
 
 Modes:
   (default)             download the prebuilt headless tarball for your platform,
-                        verify its sha256, extract it, and register the bundled
-                        gateway as an always-on USER service (launchd LaunchAgent
-                        on macOS, systemd --user unit on Linux) so it survives
+                        verify its sha256 and the release's signed SHA256SUMS,
+                        extract it, and register the bundled gateway as an
+                        always-on USER service (launchd LaunchAgent on macOS,
+                        systemd --user unit on Linux) so it survives
                         terminal-close + reboot and restarts on failure.
   --no-service          after extract, run the gateway in the FOREGROUND instead
                         of registering a service (Ctrl-C to stop). Also the
@@ -1654,6 +3653,8 @@ Modes:
                         (unless --no-service).
   --uninstall           stop + unregister an instance and remove its plist/unit
                         (delegates to uninstall.sh). Keeps your data unless --purge.
+                        When piped, it fetches uninstall.sh from the same origin
+                        as this script.
   --list                list installed instances + their ports (delegates to
                         uninstall.sh).
 
@@ -1668,7 +3669,8 @@ Flags:
                         digits/dashes; 'gateway'/'runtime'/'current'/'logs' are reserved.
   --version V           version to download (default: RELEASE when run from a
                         checkout, else $LUCIDOS_DEFAULT_VERSION)
-  --base-url URL        base URL holding lucidos-<version>-<triple>.tar.gz + .sha256
+  --base-url URL        base URL holding lucidos-<version>-<triple>.tar.gz + .sha256,
+                        and the release's SHA256SUMS + SHA256SUMS.sig
                         (default: the GitHub Releases path for v<version>)
   --prefix DIR          install prefix (default: \$HOME/.lucidos). The SHARED runtime
                         extracts to <prefix>/runtime/lucidos-<version>-<triple>/.
@@ -1731,7 +3733,6 @@ Environment variables:
   LUCIDOS_TLS_KEY            same as --tls-key
   LUCIDOS_NO_TLS=1           same as --no-tls
   LUCIDOS_NO_PROVIDER_KEYS=1 same as --no-provider-keys
-  LUCIDOS_LIB_BASE_URL       base URL for the helper libs when piped (curl|sh)
   OPENAI_API_KEY             provider: GPT via OpenAI (exported / baked into the service;
                              a re-run without it keeps the service's value,
                              unless --no-provider-keys)

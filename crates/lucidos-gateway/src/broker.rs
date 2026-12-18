@@ -1,11 +1,11 @@
-use crate::auth;
-use crate::error::ApiError;
-use crate::registry::{CreatedBy, WorkspaceOrigin};
 use crate::server::GatewayState;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
+use lucidos_gateway_base::auth;
+use lucidos_gateway_base::error::ApiError;
+use lucidos_gateway_base::registry::{CreatedBy, WorkspaceOrigin};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -54,7 +54,7 @@ pub(crate) fn local_engine(
 }
 
 pub(crate) fn valid_caller(caller: &CreatedBy) -> Result<(), ApiError> {
-    if crate::registry::is_valid_id(&caller.workspace_id)
+    if lucidos_gateway_base::registry::is_valid_id(&caller.workspace_id)
         && !caller.thread_id.is_empty()
         && caller.thread_id.len() <= 64
     {
@@ -66,7 +66,7 @@ pub(crate) fn valid_caller(caller: &CreatedBy) -> Result<(), ApiError> {
 }
 
 fn valid_id(id: &str) -> Result<(), ApiError> {
-    if crate::registry::is_valid_id(id) {
+    if lucidos_gateway_base::registry::is_valid_id(id) {
         return Ok(());
     }
     Err(ApiError::bad_request("invalid workspace id"))
@@ -89,7 +89,10 @@ async fn create(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| crate::registry::slugify(name), str::to_owned);
+        .map_or_else(
+            || lucidos_gateway_base::registry::slugify(name),
+            str::to_owned,
+        );
     let status = state
         .create_agent_workspace(name, &slug, body.autostart, body.created_by)
         .await?;

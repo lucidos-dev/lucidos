@@ -5,19 +5,20 @@ export const ALLOWED_IMAGE_MIMES = [
   'image/webp',
   'image/gif',
   'image/heic',
+  'image/tiff',
+  'image/bmp',
+  'image/x-icon',
+  'image/avif',
 ] as const;
 
 export type AllowedImageMime = (typeof ALLOWED_IMAGE_MIMES)[number];
 
 export const HEIC_BRANDS = ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'] as const;
+export const AVIF_BRANDS = ['avif', 'avis'] as const;
 
 export const UNSUPPORTED_IMAGE_FORMATS = [
-  { id: 'TIFF', label: 'a TIFF image' },
-  { id: 'BMP', label: 'a BMP image' },
-  { id: 'AVIF', label: 'an AVIF image' },
   { id: 'SVG', label: 'an SVG vector image' },
   { id: 'PDF', label: 'a PDF document' },
-  { id: 'ICO', label: 'an icon file' },
 ] as const;
 
 export type UnsupportedImageId = (typeof UNSUPPORTED_IMAGE_FORMATS)[number]['id'];
@@ -54,11 +55,29 @@ export function sniffImageMime(bytes: Uint8Array): AllowedImageMime | null {
     return 'image/webp';
   }
   if (matches(bytes, asciiCodes('GIF87a')) || matches(bytes, asciiCodes('GIF89a'))) return 'image/gif';
-  if (bytes.length >= 12 && matches(bytes, asciiCodes('ftyp'), 4)) {
-    const brand = asciiAt(bytes, 8, 4);
-    if ((HEIC_BRANDS as readonly string[]).includes(brand)) return 'image/heic';
+  if (matches(bytes, [0x49, 0x49, 0x2a, 0x00]) || matches(bytes, [0x4d, 0x4d, 0x00, 0x2a])) return 'image/tiff';
+  if (matches(bytes, asciiCodes('BM'))) return 'image/bmp';
+  if (matches(bytes, [0x00, 0x00, 0x01, 0x00])) return 'image/x-icon';
+  return sniffFtyp(bytes);
+}
+
+function sniffFtyp(bytes: Uint8Array): AllowedImageMime | null {
+  if (bytes.length < 12 || asciiAt(bytes, 4, 4) !== 'ftyp') return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const size = view.getUint32(0);
+  const major = size === 1 ? 16 : 8;
+  if (bytes.length < major + 4) return null;
+  const boxSize = size === 1 ? Number(view.getBigUint64(8)) : size || bytes.length;
+  const end = Math.min(bytes.length, boxSize);
+  if (end < major + 4) return null;
+
+  let heic = false;
+  for (let offset = major; offset + 4 <= end; offset += offset === major ? 8 : 4) {
+    const brand = asciiAt(bytes, offset, 4);
+    if ((AVIF_BRANDS as readonly string[]).includes(brand)) return 'image/avif';
+    heic ||= (HEIC_BRANDS as readonly string[]).includes(brand);
   }
-  return null;
+  return heic ? 'image/heic' : null;
 }
 
 const SVG_SNIFF_LIMIT = 512;
@@ -71,14 +90,7 @@ function looksLikeSvg(bytes: Uint8Array): boolean {
 }
 
 export function describeUnsupportedImage(bytes: Uint8Array): UnsupportedImageId | null {
-  if (matches(bytes, [0x49, 0x49, 0x2a, 0x00]) || matches(bytes, [0x4d, 0x4d, 0x00, 0x2a])) return 'TIFF';
-  if (matches(bytes, asciiCodes('BM'))) return 'BMP';
-  if (bytes.length >= 12 && matches(bytes, asciiCodes('ftyp'), 4)) {
-    const brand = asciiAt(bytes, 8, 4);
-    if (brand === 'avif' || brand === 'avis') return 'AVIF';
-  }
   if (matches(bytes, asciiCodes('%PDF-'))) return 'PDF';
-  if (matches(bytes, [0x00, 0x00, 0x01, 0x00])) return 'ICO';
   if (looksLikeSvg(bytes)) return 'SVG';
   return null;
 }

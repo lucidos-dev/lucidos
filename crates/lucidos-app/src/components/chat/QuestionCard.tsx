@@ -454,7 +454,7 @@ export function typedAnswerText(answer: AnswerKind): string | undefined {
   return answer.kind === 'FreeText' || answer.kind === 'MultiSelected' ? answer.text : undefined;
 }
 
-export const QUESTION_SUPERSEDED_NOTE = 'Replaced by your next message';
+export const QUESTION_SUPERSEDED_NOTE = 'No longer active';
 
 export function AnsweredBody({
   threadId,

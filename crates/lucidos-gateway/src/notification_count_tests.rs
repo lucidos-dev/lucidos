@@ -4,9 +4,9 @@ use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
-use crate::auth;
-use crate::engine_hop::test_engine;
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth;
+use lucidos_gateway_base::engine_hop::test_engine;
 
 pub(crate) async fn install_inbox(state: &GatewayState, first_device: String) -> tempfile::TempDir {
     let dir = test_engine::scratch();
@@ -20,7 +20,7 @@ pub(crate) async fn install_inbox(state: &GatewayState, first_device: String) ->
             let first_device = first_device.clone();
             async move {
                 let id = headers
-                    .get(crate::stack::HEADER_DEVICE_ID)
+                    .get(lucidos_gateway_base::auth::HEADER_DEVICE_ID)
                     .and_then(|v| v.to_str().ok());
                 let count = match id {
                     None => 12,
@@ -61,7 +61,10 @@ pub(crate) async fn listing(state: &GatewayState, credential: &str) -> Value {
                     header::COOKIE,
                     format!("{}={credential}", state.device_cookie_name()),
                 )
-                .header(crate::stack::HEADER_DEVICE_ID, "spoofed-device")
+                .header(
+                    lucidos_gateway_base::auth::HEADER_DEVICE_ID,
+                    "spoofed-device",
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -125,7 +128,7 @@ async fn total(
 ) -> (StatusCode, Value) {
     let mut request = Request::builder()
         .uri(format!("/~/api/v1/control/unread-total{query}"))
-        .header(crate::stack::HEADER_DEVICE_ID, "second");
+        .header(lucidos_gateway_base::auth::HEADER_DEVICE_ID, "second");
     if let Some(credential) = credential {
         request = request.header(
             header::COOKIE,

@@ -128,6 +128,42 @@ describe('answerThreadQuestion', () => {
     }
   });
 
+  it('marks a parked intent trigger card answering on a grant pick, not on refusal', async () => {
+    threadMap.value = new Map([['t1', { events: new Map([[1, {
+      type: 'UserQuestionAsked', tool_use_id: 'tool-use-1',
+      options: [
+        { id: 'opt-allow', label: 'Always allow' },
+        { id: 'opt-deny', label: "Don't allow" },
+      ],
+      permission_request: {
+        action: 'run-batch',
+        holds_a_turn: true,
+        choices: {
+          'opt-allow': { kind: 'grant', holder: { kind: 'trigger', trigger_id: 'tr1' }, lifetime: 'once' },
+          'opt-deny': { kind: 'refuse' },
+        },
+        batch: {
+          digest: 'd1',
+          items: [{
+            kind: 'trigger_program_grant',
+            trigger_id: 'tr1',
+            definition_digest: 'def1',
+            pattern: 'Bash(psql:*)',
+            run_thread_id: 't1',
+          }],
+        },
+      },
+    }]]) }]]);
+    try {
+      await answerThreadQuestion('t1', 'tool-use-1', { kind: 'Selected', option_id: 'opt-deny' });
+      expect(markThreadAnswering).not.toHaveBeenCalled();
+      await answerThreadQuestion('t1', 'tool-use-1', { kind: 'Selected', option_id: 'opt-allow' });
+      expect(markThreadAnswering).toHaveBeenCalledWith('t1');
+    } finally {
+      threadMap.value = new Map();
+    }
+  });
+
   it('lets a waking engine card override option-level quiet, but never wakes on teardown', async () => {
     threadMap.value = new Map([['t1', { events: new Map([[1, {
       type: 'UserQuestionAsked', tool_use_id: 'tool-use-1',

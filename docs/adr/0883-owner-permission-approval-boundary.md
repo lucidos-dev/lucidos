@@ -23,6 +23,7 @@ Relying on `Referer` or paired cookies alone cannot separate the trusted workspa
 3. Require a request-bound owner-approval claim inside `x-lucidos-gateway-stamp` across all four permission-card answer routes through one unified `require_owner_approval` gate.
 4. Generate a non-extractable ECDSA P-256 keypair in workspace-shell JS memory and register its public key on the gateway once per shell session.
    Registration requires WebAuthn (`userVerification: 'required'`) on browsers, silent Tauri IPC in the macOS `.app`, or out-of-band confirmation on plain-HTTP LAN.
+   Enrolling the first passkey also needs one out-of-band confirmation. Later sessions need only the passkey.
 
 ## Rationale
 
@@ -41,7 +42,7 @@ Ordinary `UserQuestionAsked` cards (`!is_engine_card`) remain distinct and outsi
 - Standalone app tabs execute with `window.origin === 'null'` and keep working `lucidos.*` `App`-reach capabilities while `Host`-only routes are refused.
 - All four permission-card routes enforce one unified owner-approval contract; cookie-only stamps, replayed nonces, and mutated payloads are refused.
 - Revoking a paired device immediately clears all registered ephemeral approval keys for that device.
-- Browser and phone users see one biometric or passkey prompt per shell session; Tauri desktop approvals stay silent and single-click.
+- Browser and phone users see one biometric or passkey prompt per shell session. The first passkey enrollment adds one out-of-band code. Tauri desktop approvals stay silent and single-click.
 - Plain-HTTP non-localhost LAN and authenticator-less browsers use one-time out-of-band confirmation (`lucidos approvals confirm <code>` or a paired device).
 
 ## Alternatives considered

@@ -22,7 +22,7 @@ impl ModelSource {
     }
 }
 
-pub(crate) const AUX_FALLBACKS: &[&str] = &["gpt-6-luna", "gemini-3.1-flash-lite"];
+pub(crate) const AUX_FALLBACKS: &[&str] = &["gpt-6-luna", "gemini-4-hydrogen"];
 
 const EXTRACTION_MODEL_ENV: &str = "LUCIDOS_EXTRACTION_MODEL";
 
@@ -40,8 +40,12 @@ fn first_reachable<'a>(
 fn purpose_lead(purpose: ContextPurpose) -> Vec<&'static str> {
     match purpose {
         ContextPurpose::Memory => vec!["gpt-6-luna"],
-        ContextPurpose::ReadDecision => vec!["gemini-3.8-flash", "gpt-6-luna"],
-        ContextPurpose::WakeDecision => vec!["gemini-3.8-flash", "gpt-6.1-sol"],
+        ContextPurpose::ReadDecision
+        | ContextPurpose::ProseHandoff
+        | ContextPurpose::VoiceAnswerCheck => {
+            vec!["gemini-4-hydrogen", "gpt-6-luna"]
+        }
+        ContextPurpose::WakeDecision => vec!["gemini-4-hydrogen", "gpt-6.2-sol"],
         ContextPurpose::ConversationSummary => {
             COMPACTOR_DEFAULTS.iter().map(|entry| entry.model).collect()
         }

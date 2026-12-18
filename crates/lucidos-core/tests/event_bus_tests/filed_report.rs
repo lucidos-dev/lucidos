@@ -262,6 +262,7 @@ async fn an_integrated_hardening_hold_wakes_the_parent_without_a_branch() {
             branch_name: "claude-code/test".into(),
             files: vec!["README.md".into()],
             reason: UnproposedReason::HardeningMissing,
+            hook_refusal: None,
             agent_returns: false,
         },
     )
@@ -305,6 +306,7 @@ async fn an_ordinary_hardening_hold_prefixes_the_summary_without_forcing_a_wake(
             branch_name: "claude-code/ordinary".into(),
             files: vec!["README.md".into()],
             reason: UnproposedReason::HardeningMissing,
+            hook_refusal: None,
             agent_returns: false,
         },
     )
@@ -422,6 +424,7 @@ async fn an_unchanged_integrated_report_files_without_waking_again() {
                 branch_name: "claude-code/test".into(),
                 files: vec!["README.md".into()],
                 reason: UnproposedReason::IntegratedIntoParent,
+                hook_refusal: None,
                 agent_returns: false,
             },
         )

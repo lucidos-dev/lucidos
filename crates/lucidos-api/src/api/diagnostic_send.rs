@@ -179,6 +179,23 @@ async fn send(
     headers: HeaderMap,
     Json(request): Json<AgentRequest>,
 ) -> Result<Json<Reply>, ApiError> {
+    send_with(
+        state,
+        headers,
+        request,
+        gateway_stamp::diagnostic_send_source(),
+        crate::core::base_path::gateway_port(),
+    )
+    .await
+}
+
+async fn send_with(
+    state: AppState,
+    headers: HeaderMap,
+    request: AgentRequest,
+    source: Option<&str>,
+    port: Option<String>,
+) -> Result<Json<Reply>, ApiError> {
     let caller = calling_thread(&state.pool, &headers).await?;
     let no_gateway = || {
         ApiError::new(
@@ -186,8 +203,8 @@ async fn send(
             "Diagnostic sends require a gateway-managed engine",
         )
     };
-    let source = gateway_stamp::diagnostic_send_source().ok_or_else(no_gateway)?;
-    let port = crate::core::base_path::gateway_port().ok_or_else(no_gateway)?;
+    let source = source.ok_or_else(no_gateway)?;
+    let port = port.ok_or_else(no_gateway)?;
     let unpinned_pair = matches!(
         &request.destination,
         ReportDestination::PairedWorkspace {

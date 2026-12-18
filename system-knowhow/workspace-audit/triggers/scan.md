@@ -15,6 +15,8 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 
 ## Checks
 
+- **Voice event metadata assumed present on historical rows.** Flag filters that require new fields on old events as **broken**. This includes result IDs recorded on orderly voice close. See `system-knowhow/thread-events/voice-session-a-thread-being-spoken-to.md` § Voice session (a thread being spoken to).
+
 - **Unattended raw credential reads.** Apply `cross-cutting`'s credentials check to each live trigger's scripts and knowhow.
   Reference `system-knowhow/triggers/actor.md`; report an ungranted scheduled lookup as **broken**, and recommend the proxy.
 
@@ -76,6 +78,9 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 
 - **Every proposal hold treated as owner action.** Check `ProposalWithheld` filters against `system-knowhow/thread-events/concrete-payload-shapes-selected-3.md` § `ProposalWithheld`.
   Flag recipes asking the owner to act while `agent_returns` is true as **stale**.
+
+- **A proposal treated as proof that the current branch is hardened.** Check `ChangeProposed` filters against `system-knowhow/thread-events/changes-per-thread-coding-agent-change-p.md`.
+  Flag recipes that read a proposal's `hardened` flag as a live readiness check as **stale**.
 
 - **Applied settings counted as user picks.** `ChatSettingsChanged` records user picks; `ChatTurnSettingsResolved` records turn admission.
   Check subscription intent against `system-knowhow/thread-events.md` before treating automatic admission as a person changing the rung.

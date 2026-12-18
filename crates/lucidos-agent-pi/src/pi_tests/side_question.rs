@@ -14,6 +14,15 @@ async fn ask(
     question: &str,
     within: Duration,
 ) -> Result<Result<String, String>, Error> {
+    ask_with_images(script, question, &[], within).await
+}
+
+async fn ask_with_images(
+    script: &str,
+    question: &str,
+    images: &[ChatImage],
+    within: Duration,
+) -> Result<Result<String, String>, Error> {
     let mut cmd = Sandbox::unsandboxed().command("sh").unwrap();
     cmd.arg("-c")
         .arg(script)
@@ -22,7 +31,7 @@ async fn ask(
         .stderr(std::process::Stdio::piped());
     let child = spawn_below_engine(&mut cmd).unwrap();
     let deadline = tokio::time::Instant::now() + within;
-    ask_child(child, NONCE, question, &[], Vec::new(), deadline).await
+    ask_child(child, NONCE, question, images, Vec::new(), deadline).await
 }
 
 fn proof() -> String {
@@ -68,6 +77,40 @@ async fn the_copy_is_asked_after_its_gate_proved_itself_and_its_last_answer_is_t
     .await
     .unwrap();
     assert_eq!(reply, Ok("side answer".to_string()));
+}
+
+#[tokio::test]
+async fn a_side_question_keeps_the_decodable_attachment_and_notes_the_other() {
+    let images = [
+        ChatImage {
+            base64:
+                "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA/wAAAA=="
+                    .into(),
+            mime_type: "image/bmp".into(),
+        },
+        ChatImage {
+            base64: "AAAA".into(),
+            mime_type: "image/heic".into(),
+        },
+    ];
+    let check = r#"case "$b" in *'image/bmp'*|*'image/heic'*) exit 8;; *'image/jpeg'*'omitted'*|*'omitted'*'image/jpeg'*) ;; *) exit 9;; esac"#;
+    let reply = ask_with_images(
+        &script(&[
+            &proof(),
+            STATE,
+            ASKED,
+            check,
+            &answer("side answer"),
+            SETTLED,
+            "read c",
+        ]),
+        "what is in the picture?",
+        &images,
+        Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, Ok("side answer".into()));
 }
 
 #[tokio::test]

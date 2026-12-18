@@ -1224,7 +1224,7 @@ describe('Service Worker notificationclick handler — deep-link routing', () =>
     );
   });
 
-  it('modal tap posts the deep link to the existing client so the page opens the inbox modal', async () => {
+  it('modal tap posts the deep link to the existing client so the page opens notification detail', async () => {
     const { handlers, matchAll, mockFetch } = loadSw();
     mockFetch.mockResolvedValue(new Response('ok'));
     const client = topLevelClient();

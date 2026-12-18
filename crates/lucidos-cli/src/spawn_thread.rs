@@ -8,32 +8,7 @@ use crate::http::ConnectRetry;
 use crate::workspace::{read_ports, BoxError};
 use crate::{CliMode, CliRelation, SpawnThreadArgs};
 
-pub(crate) const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
-pub(crate) const CC_MENU: &str =
-    include_str!("../../lucidos-agent-claude-code/src/cc_menu_options.json");
-pub(crate) const CODEX_MENU: &str =
-    include_str!("../../lucidos-agent-codex/src/codex_menu_options.json");
-
-fn effort_rows(menu: &str) -> Vec<serde_json::Value> {
-    serde_json::from_str::<serde_json::Value>(menu)
-        .ok()
-        .and_then(|parsed| parsed["reasoning_efforts"].as_array().cloned())
-        .unwrap_or_default()
-}
-
-fn models_offering(menu: &str, effort: &str) -> Option<Vec<String>> {
-    let row = effort_rows(menu)
-        .into_iter()
-        .find(|row| row["value"] == effort)?;
-    let allowed = row["supported_models"].as_array()?;
-    Some(
-        allowed
-            .iter()
-            .filter_map(|m| m.as_str().map(str::to_string))
-            .collect(),
-    )
-}
+pub(crate) const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "persistent"];
 
 enum SpawnDestination {
     Direct(PathBuf),
@@ -85,14 +60,6 @@ pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
             use_coding_agent,
             args.folder.is_some(),
             args.mode,
-        )?;
-    }
-
-    if let Some(effort) = args.reasoning_effort.as_deref() {
-        check_effort_fits_model(
-            selected_coding_agent,
-            args.coding_agent_model.as_deref(),
-            effort,
         )?;
     }
 
@@ -163,7 +130,10 @@ pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
         .filter(|s| !s.is_empty())
     };
 
-    let thread_id = uuid::Uuid::new_v4().to_string();
+    let thread_id = args
+        .thread_id
+        .unwrap_or_else(uuid::Uuid::new_v4)
+        .to_string();
 
     let mut body = serde_json::json!({
         "message": args.message,
@@ -545,33 +515,6 @@ fn inline_images(paths: &[PathBuf]) -> Result<Vec<serde_json::Value>, BoxError> 
         .collect()
 }
 
-fn check_effort_fits_model(
-    agent: Option<crate::CliCodingAgent>,
-    model: Option<&str>,
-    effort: &str,
-) -> Result<(), BoxError> {
-    let menu = match agent {
-        Some(crate::CliCodingAgent::Codex) => CODEX_MENU,
-        // Pi and Copilot query capabilities from the engine registry.
-        Some(crate::CliCodingAgent::Pi | crate::CliCodingAgent::Copilot) => return Ok(()),
-        _ => CC_MENU,
-    };
-    let Some(allowed) = models_offering(menu, effort) else {
-        return Ok(());
-    };
-    let named = model.filter(|m| !m.is_empty() && *m != "default");
-    if named.is_some_and(|m| allowed.iter().any(|a| a == m)) {
-        return Ok(());
-    }
-    Err(format!(
-        "--reasoning-effort {} runs only on: {}. Pass --coding-agent-model with one of them; \
-         on any other model the backend drops the level and runs at its own default.",
-        effort,
-        allowed.join(", ")
-    )
-    .into())
-}
-
 fn spawn_title(title: Option<&str>, message: &str) -> String {
     match title {
         Some(t) if !t.trim().is_empty() => t.to_string(),
@@ -695,15 +638,12 @@ pub(crate) fn resolve_target(name_or_path: &str) -> Result<PathBuf, BoxError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_actor_mode, check_effort_fits_model, check_integrated_spawn, effort_rows,
-        inline_images, link_label, models_offering, not_on_this_gateway_cause, require_input,
-        spawn_thread_link, unverified_spawn_note, workspaces_root, CC_MENU, CODEX_MENU,
-        EFFORT_LEVELS, NOTHING_TO_SEND,
+        check_actor_mode, check_integrated_spawn, inline_images, link_label,
+        not_on_this_gateway_cause, require_input, spawn_thread_link, unverified_spawn_note,
+        workspaces_root, NOTHING_TO_SEND,
     };
-    use crate::CliCodingAgent;
     use crate::CliMode;
     use crate::CliRelation;
-    use std::collections::BTreeSet;
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -783,19 +723,6 @@ mod tests {
         }
     }
 
-    fn menu_levels(menu: &str) -> BTreeSet<String> {
-        let rows = effort_rows(menu);
-        assert!(!rows.is_empty(), "menu file must parse and declare rows");
-        rows.iter()
-            .map(|e| {
-                e["value"]
-                    .as_str()
-                    .expect("every effort row has a value")
-                    .to_string()
-            })
-            .collect()
-    }
-
     #[test]
     fn an_integrated_spawn_needs_a_coding_agent_child_relation() {
         let child = Some(CliRelation::Child);
@@ -819,88 +746,6 @@ mod tests {
                 .to_string();
             assert!(refusal.contains(names), "{refusal}");
             assert!(!refusal.contains("  "), "a run of spaces in: {refusal:?}");
-        }
-    }
-
-    #[test]
-    fn effort_levels_match_the_backend_menus() {
-        let ours: BTreeSet<String> = EFFORT_LEVELS.iter().map(|s| s.to_string()).collect();
-        assert_eq!(
-            menu_levels(CC_MENU),
-            ours,
-            "cc_menu_options.json moved: update EFFORT_LEVELS"
-        );
-        assert_eq!(
-            menu_levels(CODEX_MENU),
-            ours,
-            "codex_menu_options.json moved: update EFFORT_LEVELS"
-        );
-    }
-
-    #[test]
-    fn only_codex_max_names_the_models_that_offer_it() {
-        let codex_max = models_offering(CODEX_MENU, "max").expect("codex max names its models");
-        assert!(
-            codex_max
-                .iter()
-                .all(|m| m.starts_with("gpt-5.6") || m.starts_with("gpt-6")),
-            "unexpected models for codex max: {:?}",
-            codex_max
-        );
-        for level in EFFORT_LEVELS.iter().filter(|l| **l != "max") {
-            assert_eq!(
-                models_offering(CODEX_MENU, level),
-                None,
-                "only Codex `max` is restricted, so {} must stay universal",
-                level
-            );
-        }
-        for level in EFFORT_LEVELS {
-            assert_eq!(
-                models_offering(CC_MENU, level),
-                None,
-                "Claude Code restricts no level, so {} must stay universal",
-                level
-            );
-        }
-    }
-
-    #[test]
-    fn an_effort_the_named_codex_model_lacks_is_refused() {
-        let err = check_effort_fits_model(Some(CliCodingAgent::Codex), Some("gpt-5.5"), "max")
-            .expect_err("gpt-5.5 does not offer max");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("gpt-5.6-sol"),
-            "names a model that fits: {msg}"
-        );
-    }
-
-    #[test]
-    fn a_supported_pairing_is_accepted() {
-        assert!(
-            check_effort_fits_model(Some(CliCodingAgent::Codex), Some("gpt-5.6-sol"), "max")
-                .is_ok()
-        );
-        assert!(
-            check_effort_fits_model(Some(CliCodingAgent::ClaudeCode), Some("opus"), "max").is_ok()
-        );
-        assert!(check_effort_fits_model(None, Some("opus"), "max").is_ok());
-        assert!(check_effort_fits_model(Some(CliCodingAgent::Codex), None, "high").is_ok());
-        assert!(
-            check_effort_fits_model(Some(CliCodingAgent::Copilot), Some("fusion"), "max").is_ok()
-        );
-    }
-
-    #[test]
-    fn a_restricted_level_needs_a_named_model() {
-        for model in [None, Some(""), Some("default")] {
-            let err = check_effort_fits_model(Some(CliCodingAgent::Codex), model, "max")
-                .expect_err("codex max always drops without a named model");
-            assert!(
-                err.to_string().contains("--coding-agent-model"),
-                "must say what to pass: {model:?}"
-            );
         }
     }
 
@@ -1074,5 +919,10 @@ mod tests {
         assert!(direct.contains("do not send it again"), "{direct}");
         assert!(note.contains("do not send it again"), "{note}");
         assert!(!note.to_lowercase().contains("failed"), "{note}");
+    }
+
+    #[test]
+    fn effort_levels_accepts_persistent_for_codex_astra() {
+        assert!(super::EFFORT_LEVELS.contains(&"persistent"));
     }
 }

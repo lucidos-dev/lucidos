@@ -1,5 +1,5 @@
 import { deriveChanges, dropReemits, mergeEvidence, unionLength, USER_WAITS } from './stage-rules.mjs';
-import { LUCIDOS_STAGE_MAP } from './lucidos-stage-map.mjs';
+import { LUCIDOS_STAGE_MAP, MAIN_CHECK_OUTCOMES, mainCheckVerdicts } from './lucidos-stage-map.mjs';
 import { frontendRefreshBreakdown } from './frontend-refresh.mjs';
 import { countBy, summarize, TOO_FEW_BELOW } from './statistics.mjs';
 
@@ -20,7 +20,6 @@ export const SCOREBOARD_EVIDENCE = mergeEvidence(LUCIDOS_STAGE_MAP.evidence, {
   MessageReceived: ['mode'],
   BuildSlotReleased: ['label', 'wait_ms', 'hold_ms', 'outcome', 'request_id', 'class'],
   BuildSlotStepCompleted: ['label', 'request_id', 'duration_ms', 'outcome'],
-  MainCheckFailed: [],
 });
 
 const COMMIT_KINDS = ['feat', 'fix', 'perf', 'refactor', 'test', 'docs', 'chore', 'build', 'ci', 'style', 'revert'];
@@ -69,7 +68,8 @@ export function buildScoreboard(events, { observedAt, days, crates = null }) {
     rework: {
       reverted: distinct.filter((e) => e.type === 'ChangeReverted' && after(e)).length,
       apply_failed: distinct.filter((e) => e.type === 'ChangeApplyFailed' && after(e)).length,
-      main_check_failed: distinct.filter((e) => e.type === 'MainCheckFailed' && after(e)).length,
+      main_check_failed: mainCheckVerdicts(distinct.slice().sort((a, b) => a.seq - b.seq))
+        .filter((e) => MAIN_CHECK_OUTCOMES[e.type] === 'MainCheckFailed' && after(e)).length,
     },
     changes: rows.map(publicRow),
   };
@@ -178,6 +178,14 @@ function changeRow(change, { threads, crates }) {
 
 function publicRow({ change, rounds, classes }) {
   const visible = (ms) => (ms == null ? null : new Date(ms).toISOString());
+  const redMain = change.conditions.filter(c => c.kind === 'red-main')
+    .map(({ start, end, from_sha, to_sha, censored }) => ({
+      start: visible(start),
+      end: visible(end),
+      ...(from_sha && { from_sha }),
+      ...(to_sha && { to_sha }),
+      ...(censored && { censored }),
+    }));
   return {
     thread: change.thread,
     change_id: change.changeId,
@@ -194,6 +202,7 @@ function publicRow({ change, rounds, classes }) {
     unknown_stages: change.unknownStages,
     rounds: rounds.length,
     waits: countBy(change.conditions.filter((c) => USER_WAITS.has(c.kind)).map((c) => c.kind)),
+    ...(redMain.length && { red_main: redMain }),
     classes,
   };
 }

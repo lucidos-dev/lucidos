@@ -183,40 +183,41 @@ impl EventWaitServiceImpl {
 #[async_trait]
 impl EventWaitPort for EventWaitServiceImpl {
     // --- QuestionWaitRegistry ---
-    async fn question_wait_register_with_more(
+    async fn question_wait_register(
         &self,
+        thread_id: Uuid,
         tool_use_id: &str,
-        has_more_in_batch: bool,
     ) -> broadcast::Receiver<AnswerPayload> {
         self.state
             .question_wait_registry
-            .register_with_more(tool_use_id, has_more_in_batch)
+            .register(thread_id, tool_use_id)
             .await
     }
 
-    async fn question_wait_notify(&self, tool_use_id: &str, payload: AnswerPayload) -> bool {
+    async fn question_wait_notify(
+        &self,
+        thread_id: Uuid,
+        tool_use_id: &str,
+        payload: AnswerPayload,
+    ) -> bool {
         self.state
             .question_wait_registry
-            .notify(tool_use_id, payload)
+            .notify(thread_id, tool_use_id, payload)
             .await
     }
 
-    async fn question_wait_has_waiter(&self, tool_use_id: &str) -> bool {
+    async fn question_wait_has_waiter(&self, thread_id: Uuid, tool_use_id: &str) -> bool {
         self.state
             .question_wait_registry
-            .has_waiter(tool_use_id)
+            .has_waiter(thread_id, tool_use_id)
             .await
     }
 
-    async fn question_wait_has_more_in_batch(&self, tool_use_id: &str) -> bool {
+    async fn question_wait_forget(&self, thread_id: Uuid, tool_use_id: &str) {
         self.state
             .question_wait_registry
-            .has_more_in_batch(tool_use_id)
-            .await
-    }
-
-    async fn question_wait_forget(&self, tool_use_id: &str) {
-        self.state.question_wait_registry.forget(tool_use_id).await;
+            .forget(thread_id, tool_use_id)
+            .await;
     }
 
     // --- BackgroundBashRegistry ---

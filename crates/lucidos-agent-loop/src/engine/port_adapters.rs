@@ -46,6 +46,12 @@ pub(crate) impl LucidosEngine {
             .await
     }
 
+    async fn judge_prose_handoff(&self, thread_id: Uuid, reply: &str) -> bool {
+        chat_port(self)
+            .judge_prose_handoff(self, thread_id, reply)
+            .await
+    }
+
     async fn gate_chat_turn_end(
         &self,
         thread_id: Uuid,
@@ -159,12 +165,12 @@ pub(crate) mod question_card_gate {
         pool: &PgPool,
         thread_id: Uuid,
         tool_use_id: &str,
-        questions: &serde_json::Value,
+        card: crate::engine::permission::prepare::ResolvedCard<'_>,
         message: Option<&str>,
         round: Option<ChatRound<'_>>,
     ) -> Option<QuestionCardRefusal> {
         chat_port(engine)
-            .refuse_card(pool, thread_id, tool_use_id, questions, message, round)
+            .refuse_card(pool, thread_id, tool_use_id, card, message, round)
             .await
     }
 }

@@ -680,6 +680,7 @@ mod a_stale_recovery_keeps_withheld_work_visible {
         };
         for event in [
             ThreadEvent::ProposalWithheld {
+                hook_refusal: None,
                 agent_returns: false,
                 branch_name: branch.into(),
                 files: vec!["a.txt".into()],

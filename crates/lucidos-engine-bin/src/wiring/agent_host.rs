@@ -66,6 +66,7 @@ impl AgentHost for EngineAgentHost {
         chat_port(engine).start_successor_session(engine, thread_id);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_hardening(
         &self,
         engine: &LucidosEngine,
@@ -73,6 +74,7 @@ impl AgentHost for EngineAgentHost {
         worktree_path: PathBuf,
         branch_name: String,
         auto_apply_change_id: Option<Uuid>,
+        batch_id: Option<Uuid>,
         actor: Option<MessageOrigin>,
     ) {
         lucidos_agent_loop::engine::coding_agent::spawn_hardening_session(
@@ -81,6 +83,7 @@ impl AgentHost for EngineAgentHost {
             worktree_path,
             branch_name,
             auto_apply_change_id,
+            batch_id,
             actor,
         );
     }
@@ -347,11 +350,12 @@ impl AgentHost for EngineAgentHost {
         engine: &LucidosEngine,
         thread_id: Uuid,
         change_id: Uuid,
+        batch_id: Option<Uuid>,
         answered: oneshot::Receiver<InputAnswered>,
         actor: Option<MessageOrigin>,
     ) {
         lucidos_agent_loop::engine::coding_agent::spawn_apply_after_session_harden(
-            engine, thread_id, change_id, answered, actor,
+            engine, thread_id, change_id, batch_id, answered, actor,
         )
     }
 

@@ -4,6 +4,7 @@ import contextlib
 import copy
 import io
 import json
+from datetime import date
 import estimate_rungs as rungs
 from estimate_rungs import add_coding
 
@@ -13,7 +14,9 @@ from estimate_rungs import add_coding
 class MeasuredCostTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.inputs = rungs.Inputs(rungs.ROOT / "docs/plans/rung-estimate-inputs")
+        cls.shipped = json.loads(rungs.TARGET.read_text())
+        as_of = date.fromisoformat(cls.shipped["estimated"])
+        cls.inputs = rungs.Inputs(rungs.ROOT / "docs/plans/rung-estimate-inputs", as_of)
         with contextlib.redirect_stderr(io.StringIO()):
             cls.found = rungs.estimates(cls.inputs)
 
@@ -27,7 +30,10 @@ class MeasuredCostTests(unittest.TestCase):
         import random
         randomizer = random.Random(20261117)
         for name, profile in rungs.SURFACES.items():
-            metadata = rungs.surface(self.found, name)
+            shipped = self.shipped["surfaces"][name]
+            eligible = {(row["model"], row["effort"]) for row in shipped}
+            metadata = rungs.surface(self.found, name, eligible)
+            self.assertEqual(metadata, shipped, name)
             for _ in range(100):
                 available = {(p["model"], p["effort"]) for p in metadata
                              if randomizer.choice([True, False])}
@@ -41,8 +47,7 @@ class MeasuredCostTests(unittest.TestCase):
                 self.assertEqual(actual, expected, name)
 
     def test_shipped_fable_medium_ratio_respects_measured_ratio_and_rounding(self):
-        shipped = {(r["model"], r["effort"]): r
-                   for r in json.loads(rungs.TARGET.read_text())["pairs"]}
+        shipped = {(r["model"], r["effort"]): r for r in self.shipped["pairs"]}
         fable, opus = ("claude-fable-5-2", "medium"), ("claude-opus-5-5", "xhigh")
         ratio = (2 ** ((shipped[fable]["token_band"] - shipped[opus]["token_band"])
                        / rungs.COST_STEPS_PER_DOUBLING)
@@ -201,6 +206,15 @@ class EffortOrderTests(unittest.TestCase):
 
 
 class DominanceTests(unittest.TestCase):
+    def test_retired_observation_never_competes_on_a_surface(self):
+        pairs = {(model, "high"): dict(model=model, effort="high", general=score, coding=score,
+                                       coding_estimated=False, shipped_cost=1, cost=1, time=1)
+                 for model, score in [("current", 4), ("retired", 8)]}
+        self.assertEqual(rungs.surface(pairs, "chat", {("current", "high")}), [
+            dict(model="current", effort="high", on=True, pinned=False, dominators=[]),
+        ])
+        self.assertIn(("retired", "high"), pairs)
+
     def test_all_subsets_match_direct_frontiers_with_ties_and_chains(self):
         # The middle point dominates the last even when the global winner is absent.
         model = "gpt-6.1-sol"
@@ -210,7 +224,7 @@ class DominanceTests(unittest.TestCase):
             rows[(model, effort)] = dict(model=model, effort=effort, general=score,
                                          coding=score, coding_estimated=False,
                                          shipped_cost=cost, cost=cost, time=1)
-        metadata = rungs.surface(rows, "chat")
+        metadata = rungs.surface(rows, "chat", rows.keys())
         for mask in range(1 << len(rows)):
             available = {key for i, key in enumerate(rows) if mask & (1 << i)}
             actual = {(p["model"], p["effort"]) for p in metadata

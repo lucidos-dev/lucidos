@@ -159,6 +159,7 @@ pub async fn run_accepted_saved_chat_executes_with_original_identity_and_saved_p
     let service = lucidos_agent_loop::engine::draft_submission::DraftSubmissionService {
         bus: &engine.event_bus,
         pool: &pool,
+        trigger_configs: &engine.trigger_configs,
         workspace: workspace_path,
         defaults: lucidos_engine::core::ModelDefaults {
             registry: &registry,
@@ -638,7 +639,7 @@ async fn verify_urgent_question_http(
     open_turn(pool, thread, actor.clone()).await;
     let parsed = lucidos_engine::engine::question_parsing::parse_ask_user_question_inputs(&json!({
         "questions": [{ "question":"Synthetic question", "options":[{"label":"Continue"},{"label":"Stop"}] }]
-    })).remove(0);
+    })).unwrap().remove(0);
     let tool = format!("synthetic-question-{}", Uuid::new_v4());
     engine
         .event_bus
@@ -654,6 +655,7 @@ async fn verify_urgent_question_http(
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                prepared_card: None,
                 hook_input: None,
             },
             meta: EventMeta {
@@ -666,7 +668,7 @@ async fn verify_urgent_question_http(
         .unwrap();
     let epoch: i64 = sqlx::query_scalar("UPDATE thread_summaries SET compose_text='synthetic answer' WHERE thread_id=$1 RETURNING compose_epoch").bind(thread).fetch_one(pool).await.unwrap();
     let _waiting_turn = engine.input_order.join(thread);
-    let mut waiter = engine.question_wait_registry.register(&tool).await;
+    let mut waiter = engine.question_wait_registry.register(thread, &tool).await;
     let url = format!(
         "{}/threads/{thread}/answer-question",
         chat_url.strip_suffix("/chat/stream").unwrap()

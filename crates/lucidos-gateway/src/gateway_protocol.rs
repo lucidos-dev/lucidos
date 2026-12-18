@@ -9,14 +9,14 @@ use axum::routing::{any, get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{self, ct_eq};
-use crate::error::ApiError;
 use crate::pairing::{
     self, OwnerGate, PairingAnswer, PairingChannel, PairingKind, PairingRequest, PendingPairings,
     Redemption,
 };
 use crate::server::GatewayState;
 use crate::stack::Health;
+use lucidos_gateway_base::auth::{self, ct_eq};
+use lucidos_gateway_base::error::ApiError;
 use lucidos_gateway_stamp::remote_start::RemoteStartSetting;
 use lucidos_gateway_stamp::WORKSPACE_CALLS_PATH;
 
@@ -175,7 +175,7 @@ pub struct PairedGatewayStore {
 }
 
 impl PairedGatewayStore {
-    pub fn load(path: PathBuf) -> Result<Self, crate::BoxError> {
+    pub fn load(path: PathBuf) -> Result<Self, lucidos_gateway_base::BoxError> {
         let gateways = auth::load_store(&path)?;
         Ok(Self {
             path,
@@ -257,7 +257,10 @@ impl PairedGatewayStore {
             return_route: None,
             badge_address: None,
         };
-        crate::log_legacy!("[Gateway] paired with a remote gateway: {}", gateway.label);
+        lucidos_gateway_base::log_legacy!(
+            "[Gateway] paired with a remote gateway: {}",
+            gateway.label
+        );
         self.write(|store| store.gateways.push(gateway))?;
         Ok(GatewayRedemption::Paired {
             pairing_id,
@@ -407,7 +410,7 @@ impl PairedGatewayStore {
             removed = store.gateways.len() != before;
         })?;
         if removed {
-            crate::log_legacy!("[Gateway] unpaired a remote gateway");
+            lucidos_gateway_base::log_legacy!("[Gateway] unpaired a remote gateway");
         }
         Ok(removed)
     }
@@ -430,7 +433,7 @@ impl PairedGatewayStore {
             }
         })?;
         if let Some(gateway) = &updated {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] {} the {} grant for '{}'",
                 if on { "turned on" } else { "turned off" },
                 grant.name(),
@@ -453,7 +456,7 @@ impl PairedGatewayStore {
             }
         })?;
         if let Some(gateway) = &updated {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] set remote starts from '{}' to {}",
                 gateway.label,
                 setting.as_str()
@@ -554,7 +557,9 @@ impl PairedGatewayStore {
     pub(crate) fn discard_return_receipt(&self, receipt: &str) {
         match self.receipts.lock() {
             Ok(mut receipts) => receipts.forget(receipt),
-            Err(_) => crate::log!("[Gateway] Return receipt cleanup state is unavailable"),
+            Err(_) => {
+                lucidos_gateway_base::log!("[Gateway] Return receipt cleanup state is unavailable")
+            }
         }
     }
 
@@ -1017,7 +1022,7 @@ async fn gateway_pairing_code(
     }
     let (minter, remote_starts) = match &hop_caller {
         Some(Extension(caller)) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] '{}' via '{}' minted a gateway pairing secret",
                 caller.device,
                 caller.gateway

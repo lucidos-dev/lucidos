@@ -95,9 +95,10 @@ and a model can then be on the ladder but missing from the picker.
   The engine writes them into the chat override at its next boot, since the
   rung order lives where SQL cannot read it. A new database has no events at
   migration time, so it keeps the shipped chat ladder.
-- A model the shipped pairs never name, a user's own included, lists on the
-  chat ladder off and unbanded, at the rung it joins at: its default effort,
-  else the tier nearest `medium` its first route takes.
+- Catalogue efforts missing from the ladder appear off in Settings. A missing
+  estimate does not hide a supported effort or put it on the shipped ladder.
+  The legacy chat upgrade still uses a single joining effort: the model's
+  default, else the tier nearest `medium` that its first route takes.
 - Retiring a model moves its chat ladder rungs to the successor, each at a
   tier it takes, and drops a rung the ladder already holds.
 - Token Cost needs a one-time migration of its cards into the override.

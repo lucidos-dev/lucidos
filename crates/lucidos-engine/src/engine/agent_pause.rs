@@ -97,7 +97,3 @@ pub async fn set_agent_paused(
     record_pause_change(bus, thread_id, change, AgentPauseCause::Chip, actor).await?;
     Ok(paused)
 }
-
-#[cfg(test)]
-#[path = "agent_pause_tests.rs"]
-mod tests;

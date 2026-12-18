@@ -84,6 +84,7 @@ const GATED_ROUTES: &[&str] = &[
     "/engine/rebuild",
     "/env-vars",
     "/events/emit",
+    "/events/projection-checkpoint",
     "/follow-main/nudge",
     "/form-requests/:request_id/cancel",
     "/frontend-preview/start",
@@ -110,8 +111,6 @@ const GATED_ROUTES: &[&str] = &[
     "/internal/start-plan",
     "/themes/resolve",
     "/mcp-allowed-tools",
-    "/main-check/close",
-    "/main-check/fix-now",
     "/mcp-permission/consent",
     "/mcp/auto-approve",
     "/mcp/consent",
@@ -135,6 +134,7 @@ const GATED_ROUTES: &[&str] = &[
     "/operators/changed",
     "/pairing-requests/changed",
     "/permission-requests",
+    "/question-cards",
     "/permissions/:permission_id",
     "/permissions/batches",
     "/pinned-apps",
@@ -510,6 +510,7 @@ async fn review_origin_cannot_call_mutating_routes_except_harness_and_driver_rou
         "/events/emit",
         "/chat/stream",
         "/internal/ask-user-question",
+        "/question-cards",
         "/data/edit",
     ] {
         let mounted = format!("{}{route}", crate::net_config::API_V1_PREFIX);

@@ -11,6 +11,7 @@ pub use crate::runtime::agent_runtime::UNREQUESTED_INTERRUPT_ERROR;
 use crate::codex_parse::{parse_codex_line, TurnTracker};
 use crate::engine::start_failure::AgentStartFailure;
 use crate::engine::thread_events::{TurnEndFacts, TurnEndStatus};
+use crate::engine::types::{ChatImage, ChatImageExt as _};
 use crate::log_legacy;
 use crate::runtime::agent_runtime::{
     AgentEvent, AgentExitFacts, AgentInput, AgentRuntime, CodingAgent, ControlRequest,
@@ -23,8 +24,6 @@ use crate::runtime::spawn_env::{
     apply_lucidos_env, command_secret_values, format_exit_status, AgentSandbox, StderrTail,
     GROUP_TEARDOWN_GRACE,
 };
-
-pub use crate::models::{codex_model_options, codex_reasoning_effort_options};
 
 /// INVARIANT: Reasoning-summary mode both Codex drivers request. Codex's default
 /// (`auto`) resolves to NO summaries over the app-server/exec protocols —
@@ -44,15 +43,9 @@ pub(super) fn validate_codex_effort<'a>(
     effort: Option<&'a str>,
 ) -> Option<&'a str> {
     let e = effort.filter(|e| !e.is_empty())?;
-    let supported = codex_reasoning_effort_options()
-        .iter()
-        .find(|o| o.value == e)
-        .is_some_and(|option| {
-            option.supported_models.as_ref().is_none_or(|models| {
-                model.is_some_and(|model| models.iter().any(|supported| supported == model))
-            })
-        });
-    if supported {
+    // INVARIANT: Keep these CLI-only max pins on playback without offering them on Chat.
+    let legacy_max = e == "max" && matches!(model, Some("gpt-6-sol" | "gpt-6-luna"));
+    if legacy_max || crate::models::codex_accepts_effort(model, e) {
         Some(e)
     } else {
         log_legacy!(
@@ -63,8 +56,6 @@ pub(super) fn validate_codex_effort<'a>(
         None
     }
 }
-
-pub use crate::models::codex_command_definitions;
 
 pub(super) struct CodexConfig {
     pub(super) codex_bin: std::ffi::OsString,
@@ -101,6 +92,11 @@ pub struct CodexRuntime;
 impl AgentRuntime for CodexRuntime {
     fn kind(&self) -> CodingAgent {
         CodingAgent::Codex
+    }
+
+    fn emits_per_step_usage(&self) -> bool {
+        codex_protocol_from_env(std::env::var("LUCIDOS_CODEX_PROTOCOL").ok().as_deref())
+            != CodexProtocol::Exec
     }
 
     async fn spawn(
@@ -679,44 +675,81 @@ fn send_prompt_on_stdin(stdin: Option<tokio::process::ChildStdin>, prompt: Strin
     });
 }
 
-pub(super) fn write_image_files(
-    images: &[crate::engine::types::ChatImage],
-) -> (Vec<PathBuf>, Vec<tempfile::TempPath>) {
-    let mut paths = Vec::new();
-    let mut guards = Vec::new();
-    for img in images {
-        match write_single_image_file(img) {
-            Ok((path, guard)) => {
-                paths.push(path);
-                guards.push(guard);
+#[derive(Default)]
+pub(super) struct PreparedImages {
+    pub paths: Vec<PathBuf>,
+    pub guards: Vec<tempfile::TempPath>,
+    pub write_error: Option<String>,
+    omitted: usize,
+}
+
+impl PreparedImages {
+    pub(super) fn text_with_omissions(&self, text: &str) -> String {
+        if self.omitted == 0 {
+            return text.to_owned();
+        }
+        let separator = if text.is_empty() { "" } else { "\n\n" };
+        format!(
+            "{text}{separator}[{} image attachment(s) could not be prepared and were omitted.]",
+            self.omitted
+        )
+    }
+}
+
+pub(super) async fn prepare_images(images: &[ChatImage]) -> PreparedImages {
+    let count = images.len();
+    if count == 0 {
+        return PreparedImages::default();
+    }
+    let images = images.to_vec();
+    match tokio::task::spawn_blocking(move || fit_and_write_images(images, write_single_image_file))
+        .await
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let error = format!("Image preparation task failed: {error}");
+            log_legacy!("[Codex] {error}");
+            PreparedImages {
+                omitted: count,
+                write_error: Some(error),
+                ..PreparedImages::default()
             }
-            Err(e) => crate::log_legacy!("[Codex] {e}"),
         }
     }
-    (paths, guards)
 }
 
-pub(super) fn try_write_image_files(
-    images: &[crate::engine::types::ChatImage],
-) -> Result<(Vec<PathBuf>, Vec<tempfile::TempPath>), String> {
-    let mut paths = Vec::with_capacity(images.len());
-    let mut guards = Vec::with_capacity(images.len());
-    for img in images {
-        let (path, guard) = write_single_image_file(img)?;
-        paths.push(path);
-        guards.push(guard);
+fn fit_and_write_images(
+    images: Vec<ChatImage>,
+    mut write: impl FnMut(&ChatImage) -> Result<(PathBuf, tempfile::TempPath), String>,
+) -> PreparedImages {
+    let mut prepared = PreparedImages::default();
+    for image in images {
+        let Ok(image) = image.try_fit_for_llm() else {
+            prepared.omitted += 1;
+            continue;
+        };
+        match write(&image) {
+            Ok((path, guard)) => {
+                prepared.paths.push(path);
+                prepared.guards.push(guard);
+            }
+            Err(error) => {
+                log_legacy!("[Codex] {error}");
+                prepared.omitted += 1;
+                prepared.write_error.get_or_insert(error);
+            }
+        }
     }
-    Ok((paths, guards))
+    prepared
 }
 
-fn write_single_image_file(
-    img: &crate::engine::types::ChatImage,
-) -> Result<(PathBuf, tempfile::TempPath), String> {
+fn write_single_image_file(img: &ChatImage) -> Result<(PathBuf, tempfile::TempPath), String> {
     let ext = match img.mime_type.as_str() {
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
         "image/webp" => "webp",
-        _ => "png",
+        "image/png" => "png",
+        mime => return Err(format!("Unexpected MIME type for a fitted image: {mime}")),
     };
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -755,6 +788,62 @@ pub(super) fn answer_withdraw(
         None => InputWithdrawal::AlreadyRead,
     };
     let _ = request.reply.send(outcome);
+}
+
+/// INVARIANT: Outcome of waiting on image preparation while staying responsive
+/// to cancellation, withdrawals, and user interrupts.
+pub(super) enum ImagePrepOutcome {
+    Prepared(PreparedImages),
+    Withdrawn,
+    Interrupted,
+    Shutdown,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_input_images_with_control(
+    input_uuid: uuid::Uuid,
+    prep: impl std::future::Future<Output = PreparedImages>,
+    input_rx: &mut mpsc::UnboundedReceiver<AgentInput>,
+    control_rx: &mut mpsc::UnboundedReceiver<ControlRequest>,
+    withdraw_rx: &mut mpsc::UnboundedReceiver<WithdrawRequest>,
+    queue: &mut VecDeque<AgentInput>,
+    input_in_queue: bool,
+    cancel: &CancellationToken,
+) -> ImagePrepOutcome {
+    tokio::pin!(prep);
+    let handle_withdraw = |withdraw: WithdrawRequest,
+                           queue: &mut VecDeque<AgentInput>,
+                           input_rx: &mut mpsc::UnboundedReceiver<AgentInput>|
+     -> bool {
+        if !input_in_queue && withdraw.input_uuid == input_uuid {
+            let _ = withdraw.reply.send(InputWithdrawal::Withdrawn);
+            return true;
+        }
+        answer_withdraw(queue, input_rx, withdraw);
+        input_in_queue && queue.front().is_none_or(|front| front.uuid != input_uuid)
+    };
+    let prepared = loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return ImagePrepOutcome::Shutdown,
+            Some(withdraw) = withdraw_rx.recv() => {
+                if handle_withdraw(withdraw, queue, input_rx) {
+                    return ImagePrepOutcome::Withdrawn;
+                }
+            }
+            req = control_rx.recv() => match req {
+                Some(ControlRequest::Interrupt) => return ImagePrepOutcome::Interrupted,
+                None => return ImagePrepOutcome::Shutdown,
+            },
+            images = &mut prep => break images,
+        }
+    };
+    while let Ok(withdraw) = withdraw_rx.try_recv() {
+        if handle_withdraw(withdraw, queue, input_rx) {
+            return ImagePrepOutcome::Withdrawn;
+        }
+    }
+    ImagePrepOutcome::Prepared(prepared)
 }
 
 /// INVARIANT: Outcome of one turn — tells the driver loop what to do next.
@@ -881,7 +970,6 @@ async fn run_turn(
     let turn_effort =
         validate_codex_effort(config.model.as_deref(), config.reasoning_effort.as_deref())
             .map(String::from);
-    tracker.begin_turn(turn_effort.clone());
     let turn_start = std::time::Instant::now();
 
     let resume_sid = tracker.session_id.clone();
@@ -889,11 +977,47 @@ async fn run_turn(
         (None, Some(context)) => context.lead(input),
         _ => input,
     };
-    let (image_paths, _image_guards) = write_image_files(&input.images);
-    let text = if input.text.is_empty() && !image_paths.is_empty() {
-        "See the attached image(s).".to_string()
+    let images = match prepare_input_images_with_control(
+        input.uuid,
+        prepare_images(&input.images),
+        input_rx,
+        control_rx,
+        withdraw_rx,
+        queue,
+        false,
+        cancel,
+    )
+    .await
+    {
+        ImagePrepOutcome::Prepared(images) => images,
+        ImagePrepOutcome::Withdrawn => return TurnOutcome::Continue,
+        ImagePrepOutcome::Interrupted => {
+            log_legacy!("[Codex] interrupt during image preparation: skipping turn spawn");
+            let _ = events_tx.send(AgentEvent::InputRejected { input: input.uuid });
+            let _ = events_tx.send(AgentEvent::Result {
+                text: String::new(),
+                duration_ms: turn_start.elapsed().as_millis() as u64,
+                error: None,
+                provider_error: None,
+                turn_end: Some(TurnEndFacts::of_status(TurnEndStatus::Interrupted)),
+            });
+            return TurnOutcome::Continue;
+        }
+        ImagePrepOutcome::Shutdown => {
+            log_legacy!("[Codex] cancellation signalled during image preparation");
+            return TurnOutcome::Shutdown;
+        }
+    };
+    tracker.begin_turn(turn_effort.clone());
+    let text = images.text_with_omissions(&input.text);
+    let text = if text.is_empty() {
+        if images.paths.is_empty() {
+            "[No message text or readable image attachments.]".into()
+        } else {
+            "See the attached image(s).".into()
+        }
     } else {
-        input.text
+        text
     };
     let prompt = if resume_sid.is_none() {
         compose_first_turn_prompt(config.system_prompt.as_deref(), &text)
@@ -906,7 +1030,7 @@ async fn run_turn(
         config.model.as_deref(),
         turn_effort.as_deref(),
         resume_sid.as_deref(),
-        &image_paths,
+        &images.paths,
     )
     .and_then(|mut cmd| {
         let secrets = command_secret_values(&cmd);

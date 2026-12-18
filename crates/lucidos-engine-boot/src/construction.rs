@@ -22,7 +22,7 @@ pub async fn construct_engine(
     restore_boot: Option<VerifiedRestoreBoot<'_>>,
     boot_stages: Option<&mut lucidos_engine::boot_report::BootStageTimer>,
 ) -> Result<LucidosEngine, Box<dyn std::error::Error + Send + Sync>> {
-    let mut engine = LucidosEngine::new_with_settlement_timed(
+    let engine = LucidosEngine::new_with_settlement_timed(
         workspace_path,
         database_url,
         provider_ctx,
@@ -35,7 +35,7 @@ pub async fn construct_engine(
         boot_stages,
     )
     .await?;
-    engine.register_engine_build_runner(crate::engine_build::CheckoutEngineBuildRunner);
+    crate::register_with_checkout_runner(&engine);
     Ok(engine)
 }
 

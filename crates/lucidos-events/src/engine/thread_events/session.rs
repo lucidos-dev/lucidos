@@ -329,6 +329,10 @@ pub struct IntegratedBranch {
 pub struct ReviewRange {
     pub base_sha: String,
     pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
 }
 
 #[cfg(test)]

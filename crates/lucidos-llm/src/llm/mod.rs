@@ -6,6 +6,7 @@ pub mod cache_probe;
 pub mod call_trace;
 pub mod chatgpt_plan_pause;
 pub mod github_copilot;
+pub mod http_model_usage;
 pub mod judgment;
 pub mod metered;
 pub mod mock;

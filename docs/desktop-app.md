@@ -274,6 +274,10 @@ They can't run from a CC worktree; do them on a Mac with the secrets present.
 > file so artifacts are named `Lucidos_<version>_<arch>`. Coverage is the
 > **host architecture only** — an Intel-only or Apple-Silicon-only `latest.json`;
 > dual-arch is the CI follow-up below.
+>
+> The release also needs `LUCIDOS_RELEASE_SIGNING_KEY_PATH`, the key that signs
+> `SHA256SUMS` for `install.sh`. It is separate from the updater key. See
+> [Release signing key](release-pipeline-notes.md#release-signing-key).
 
 ### Build-once / verify-first / publish-verified
 
@@ -734,7 +738,7 @@ loaded the old UI from an engine that was about to exit. An engine in teardown
 also answers `/api/v1/health` with a 503, so no gateway adopts one on any other
 path. See `docs/plans/2026-09-23-update-restart-waits-for-engines.md`.
 
-**A restart brings back the workspaces it stopped** (`crates/lucidos-gateway/src/next_boot.rs`).
+**A restart brings back the workspaces it stopped** (`crates/lucidos-gateway-base/src/next_boot.rs`).
 The service teardown stops every workspace engine and the embedded Postgres,
 which is right for a full stop and wrong for a restart: the gateway that comes up
 afterwards re-adopts only engines that survived (none did) and spawns only

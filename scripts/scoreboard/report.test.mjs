@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { cell, fetchAll, formatText, githubBuilds, pageSql, parseArgs, pgEnv } from './report.mjs';
+import { cell, fetchAll, formatText, githubBuilds, mainCheckSql, pageSql, parseArgs, pgEnv } from './report.mjs';
 import { buildScoreboard, ENGINE_BUILD_LABEL, SCOREBOARD_EVIDENCE, suiteTimings } from './unit-costs.mjs';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/two-changes.json', import.meta.url), 'utf8'));
@@ -36,7 +36,19 @@ test('the page query selects the declared evidence after a sequence', () => {
   assert.match(sql, /limit 100/);
   for (const type of Object.keys(SCOREBOARD_EVIDENCE)) assert.ok(sql.includes(`'${type}'`), type);
   assert.match(sql, /'HardeningStarted' then jsonb_build_object\('head_sha', p->'head_sha', 'iteration', p->'iteration', 'tier', p->'tier'\)/);
+  assert.match(sql, /'FactoryMainCheckFailed' then jsonb_build_object\('check_id', p->'check_id', 'from_sha', p->'from_sha', 'to_sha', p->'to_sha', 'superseded_by_fix', p->'superseded_by_fix'\)/);
+  assert.match(sql, /'FactoryMainCheckPassed' then jsonb_build_object\('check_id', p->'check_id', 'from_sha', p->'from_sha', 'to_sha', p->'to_sha'\)/);
   assert.throws(() => pageSql(SCOREBOARD_EVIDENCE, '1; drop table events', 100), /integers/);
+});
+
+test('main check timing SQL reads both payload families and chooses one verdict per check', () => {
+  const sql = mainCheckSql("TIMESTAMPTZ '2026-11-02 00:00:00Z'");
+  assert.match(sql, /payload->>'type' = e.event_type and e.payload \? 'data'/);
+  assert.match(sql, /'MainCheckStarted', 'FactoryMainCheckStarted'/);
+  assert.match(sql, /when 'FactoryMainCheckPassed' then 'MainCheckPassed'/);
+  assert.match(sql, /when 'FactoryMainCheckFailed' then 'MainCheckFailed'/);
+  assert.match(sql, /distinct on \(id\).*sequence/);
+  assert.match(sql, /order by id, sequence/);
 });
 
 test('the database URL becomes PG variables, read-only, and never an argument', () => {

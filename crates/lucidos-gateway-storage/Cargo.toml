@@ -1,0 +1,44 @@
+[package]
+name = "lucidos-gateway-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The gateway's workspace storage (ADR 0738): Postgres provisioning, Trash,
+# cleanup review and workspace moves. It owns the data operations. The binary
+# keeps the flows that take operation locks or drive engine lifecycle. It builds
+# on `lucidos-gateway-base` alone among gateway crates. Like the gateway, it has
+# NO dependency on `lucidos-engine` (ADR 0014).
+
+[features]
+# Hooks the gateway's own tests set: the relocation query stand-in and the
+# inherited cleanup lock descriptor. The gateway enables it only in
+# `[dev-dependencies]`, so no shipped build has it.
+test-support = []
+
+[dependencies]
+lucidos-gateway-base = { path = "../lucidos-gateway-base" }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-engine-socket = { path = "../lucidos-engine-socket" }
+lucidos-gateway-constants = { path = "../lucidos-gateway-constants" }
+lucidos-home = { path = "../lucidos-home" }
+lucidos-installs = { path = "../lucidos-installs" }
+lucidos-local-token = { path = "../lucidos-local-token" }
+lucidos-owner-lock = { path = "../lucidos-owner-lock" }
+lucidos-pg-url = { path = "../lucidos-pg-url" }
+chrono = { version = "0.4", features = ["serde"] }
+# The cleanup batch lock, the same call the engine makes.
+fs2 = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# Trash stages each entry in an owner-only temp directory before publishing it.
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+urlencoding = "2.1.3"
+
+[dev-dependencies]
+lucidos-gateway-base = { path = "../lucidos-gateway-base", features = ["test-support"] }
+lucidos-engine-socket = { path = "../lucidos-engine-socket", features = ["test-support"] }
+axum = { version = "0.7", features = ["macros"] }

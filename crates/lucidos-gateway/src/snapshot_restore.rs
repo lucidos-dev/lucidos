@@ -1,4 +1,5 @@
 use super::*;
+use lucidos_gateway_base::operation_lock::{BatchGuard, BatchKey, OperationGuard, OperationKey};
 use serde::{Deserialize, Serialize};
 
 const RESTORE_FAILURE: &str =
@@ -101,25 +102,22 @@ fn records(root: &Path, workspace: &str) -> Result<Vec<Status>, BoxError> {
 }
 
 impl GatewayState {
-    pub(super) async fn workspace_operation(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.workspace_operation_mutex(id).lock_owned().await
+    pub(crate) async fn workspace_operation(&self, id: &str) -> OperationGuard {
+        self.operation(OperationKey::workspace(id)).await
     }
 
-    pub(super) fn try_workspace_operation(
-        &self,
-        id: &str,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        self.workspace_operation_mutex(id).try_lock_owned().ok()
+    pub(crate) async fn operation(&self, key: OperationKey) -> OperationGuard {
+        self.inner.operation_locks.lock(key).await
     }
 
-    fn workspace_operation_mutex(&self, id: &str) -> Arc<AsyncMutex<()>> {
+    pub(crate) fn try_workspace_operation(&self, id: &str) -> Option<OperationGuard> {
         self.inner
-            .workspace_operations
-            .lock()
-            .unwrap()
-            .entry(id.to_owned())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+            .operation_locks
+            .try_lock(OperationKey::workspace(id))
+    }
+
+    pub(crate) async fn batch_operation(&self, key: BatchKey) -> BatchGuard {
+        self.inner.operation_locks.lock_batch(key).await
     }
 
     pub(super) fn snapshot_root(&self, id: &str) -> Result<PathBuf, BoxError> {
@@ -127,20 +125,20 @@ impl GatewayState {
         if database.len() > lucidos_pg_url::PG_MAX_IDENTIFIER_BYTES {
             return Err("snapshot database identity invalid".into());
         }
-        let snapshots = match &self.inner.relocated_private {
+        let snapshots = match &self.inner.storage.relocated_private {
             Some(private) => private.join(lucidos_home::private::SNAPSHOTS_DIR),
             None => lucidos_home::private::entry_in(
-                &self.inner.snapshot_home,
+                &self.inner.storage.snapshot_home,
                 lucidos_home::private::SNAPSHOTS_DIR,
             ),
         };
         Ok(snapshots.join(database))
     }
 
-    pub(super) fn trash_snapshots(&self, id: &str, trash: &Path) -> Result<(), BoxError> {
+    pub(crate) fn trash_snapshots(&self, id: &str, trash: &Path) -> Result<(), BoxError> {
         let root = self.snapshot_root(id)?;
         if root.try_exists()? {
-            crate::trash::rename_exclusive(&root, &trash.join("snapshots"))?;
+            lucidos_gateway_storage::trash::rename_exclusive(&root, &trash.join("snapshots"))?;
             std::fs::File::open(trash)?.sync_all()?;
             std::fs::File::open(root.parent().ok_or("snapshot root unavailable")?)?.sync_all()?;
         }
@@ -266,14 +264,14 @@ impl GatewayState {
     }
 
     fn trash_failure(&self, id: &str) -> Option<&'static str> {
-        match crate::trash::blocks(&self.app_data().join("deleted"), id) {
+        match lucidos_gateway_storage::trash::blocks(&self.app_data().join("deleted"), id) {
             Ok(false) => None,
             Ok(true) => Some(CLEANUP_INTERRUPTED),
             Err(_) => Some("Workspace cleanup records could not be read. Recovery is required before opening the workspace to protect its data."),
         }
     }
 
-    pub(super) fn recovery_blocks_workspace(&self, id: &str) -> bool {
+    pub(crate) fn recovery_blocks_workspace(&self, id: &str) -> bool {
         self.trash_failure(id).is_some()
             || self
                 .snapshot_records(id)
@@ -501,7 +499,7 @@ impl GatewayState {
                         });
                     }
                 }
-                Err(_) => crate::log_legacy!(
+                Err(_) => lucidos_gateway_base::log_legacy!(
                     "[Gateway] snapshot journal for '{}' needs attention; engine blocked",
                     id
                 ),
@@ -756,7 +754,7 @@ mod lifecycle_tests {
         let temp = tempfile::tempdir().unwrap();
         let mut state = GatewayState::for_tests_with_static_dir(Some(temp.path().to_owned()));
         let private = temp.path().join("moved-private");
-        Arc::get_mut(&mut state.inner).unwrap().relocated_private = Some(private.clone());
+        state.storage_mut().relocated_private = Some(private.clone());
         let root = state.snapshot_root("snapshot-demo").unwrap();
         assert!(root.starts_with(private.join(lucidos_home::private::SNAPSHOTS_DIR)));
     }
@@ -859,9 +857,10 @@ mod lifecycle_tests {
                     .iter_mut()
                     .find(|ws| ws.id == "snapshot-demo")
                     .unwrap();
-                workspace.cleanup.origin = crate::registry::WorkspaceOrigin::Eval;
+                workspace.cleanup.origin = lucidos_gateway_base::registry::WorkspaceOrigin::Eval;
                 workspace.cleanup.ephemeral = true;
-                workspace.cleanup.owner_token_digest = Some(crate::auth::digest("test-owner"));
+                workspace.cleanup.owner_token_digest =
+                    Some(lucidos_gateway_base::auth::digest("test-owner"));
             }
             let response = state
                 .delete_workspace_authorized("snapshot-demo", Some("Demo"), Some("test-owner"))
@@ -1149,7 +1148,10 @@ mod lifecycle_tests {
                 "/~/api/v1/control/workspaces/snapshot-demo/snapshot-restore-status{query}"
             ));
             if credential {
-                request = request.header(crate::auth::HEADER_LOCAL_TOKEN, state.local_token());
+                request = request.header(
+                    lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+                    state.local_token(),
+                );
             }
             let response = crate::server::gateway_router(state.clone())
                 .oneshot(request.body(axum::body::Body::empty()).unwrap())

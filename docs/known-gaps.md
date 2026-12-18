@@ -184,7 +184,7 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Open — user must "Add to Home Screen" first. Structural iOS/WebKit limitation, no engine-side fix.
 
 ### An iOS home-screen app pairs separately from Safari
-- **Where:** `crates/lucidos-gateway/src/auth.rs` (`COOKIE_DEVICE_CREDENTIAL`), `crates/lucidos-app/src/components/picker/PairingGate.tsx` (`pairingScreenBranch`), `system-knowhow/remote-access/settings-access.md` § A phone installs before it pairs
+- **Where:** `crates/lucidos-gateway-base/src/auth.rs` (`COOKIE_DEVICE_CREDENTIAL`), `crates/lucidos-app/src/components/picker/PairingGate.tsx` (`pairingScreenBranch`), `system-knowhow/remote-access/settings-access.md` § A phone installs before it pairs
 - **Gap:** Pairing in an iOS Safari tab does not let the installed home-screen app in. Scanning the Access-page QR with the Camera app always opens Safari, never the app.
 - **Why:** iOS gives a home-screen web app its own WebKit storage container. Cookies, localStorage, IndexedDB and the Cache API all live inside it, so nothing web-storage-shaped crosses from Safari. iOS also offers no way to route a scanned link into an installed web app, which is what Android's PWA scope capture does.
 - **Status:** Worked around, not closed. Three paths carry a code across. The manifest's `start_url` pairs a fresh install. The shared pasteboard covers an install that already exists. The app's own camera reads the QR. The storage boundary itself is a WebKit platform rule with no engine-side fix.
@@ -224,7 +224,7 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Open by design — packaged gateway updates are delivered by the updater, not an in-place reload.
 
 ### Frontend-only in-process Apply refresh is dev-only
-- **Where:** `crates/lucidos-engine/src/engine/frontend_refresh.rs` (`refresh_served_frontend_after_rebuild`), `crates/lucidos-engine-boot/src/frontend_tasks.rs` (peer `spawn_served_frontend_sync`), `.claude/rules/dev-runtime.md` § "Exception: a frontend-only Apply…" and § "Shared build-watch"
+- **Where:** `crates/lucidos-engine-boot/src/engine/frontend_refresh.rs` (`refresh_served_frontend_after_rebuild`), `crates/lucidos-engine-boot/src/frontend_tasks.rs` (peer `spawn_served_frontend_sync`), `.claude/rules/dev-runtime.md` § "Exception: a frontend-only Apply…" and § "Shared build-watch"
 - **Gap:** The fast path where a pure frontend change advances the served client without an engine restart exists only in dev — both for the applying workspace (in-process re-snapshot on Apply) and for **peer** workspaces (a ~10s periodic re-snapshot of the checkout-shared `dist/` when INV-A-safe, emitting `ServedFrontendAdvanced`); packaged Applies don't get an in-process client swap.
 - **Why:** In dev the engine serves a pinned snapshot of a live `dist/` and can re-snapshot in place. Packaged serves an immutable bundled Resources directory that is already one unit — there is no live `dist/` to re-snapshot, so the refresh is a no-op there. (Packaged is also single-workspace-per-install, so the cross-workspace peer case doesn't arise.)
 - **Status:** Open by design — packaged frontend updates ship via the updater's full restart. The cross-workspace peer propagation gap (a peer serving a stale client with no badge) is **closed in dev** by the periodic sync — see `docs/plans/2026-07-03-cross-workspace-frontend-only-refresh.md`.
@@ -408,7 +408,7 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 
 ### A coding-agent thread's backend is locked at first session
 - **Where:** `crates/lucidos-api-threads/src/api/chat.rs` (`validate_thread_continuity` → `StatusCode::CONFLICT`), `docs/adr/0004-codex-as-second-coding-agent.md`
-- **Gap:** Claude Code, Codex and Pi are fixed for the life of a session. A follow-up requesting a different backend receives HTTP 409.
+- **Gap:** The coding-agent backend is fixed for the life of a session. A follow-up requesting a different backend receives HTTP 409.
 - **Why:** The backend is chosen at first send and locked. Each backend resumes only its own sessions, so a mid-thread flip would silently lose the conversation context.
 - **Status:** Open by design. Start a new thread to use another backend.
 
@@ -443,7 +443,7 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Open, deferred to the same Successor card redesign as the gap above.
 
 ### Pi runs only where the workspace's Vertex provider serves Gemini 4
-- **Where:** `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`provider_available`, `usable`), `crates/lucidos-core/src/llm/pi_menu_options.json`, `crates/lucidos-agent-pi/src/pi_model_route/`, `docs/adr/0836-github-copilot-provider-and-universal-pi-model-route.md`
+- **Where:** `crates/lucidos-agent-pi/src/managed.rs`, `crates/lucidos-agent-pi/src/pi_model_route/`, `docs/adr/0836-github-copilot-provider-and-universal-pi-model-route.md`
 - **Gap:** Pi previously offered only three Gemini 4 models routed exclusively through Vertex, locking out workspaces without Vertex ("Pi needs Vertex").
 - **Why:** Pi's original model route only spoke the Vertex wire protocol.
 - **Status:** Resolved (ADR 0836). Pi's loopback model route now serves four native wire families (`vertex`, `anthropic`, `openai-responses`, `openai-completions`) through `model_registry::resolve_route`. Pi unlocks whenever any configured provider serves a Pi model (`provider-missing` replaces `vertex-missing`).
@@ -451,7 +451,7 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 ### Pi gets no cache keep-alive
 - **Where:** `crates/lucidos-event-wait/src/engine/event_wait/keep_alive.rs` (`status`, `Agent::Pi`), `crates/lucidos-core/src/engine/thread_events/keep_alive_status.rs` (`CacheKeepAliveNotKeptReason::Pi`)
 - **Gap:** A waiting Pi thread is never pinged. Its keep-alive status is `not_kept` with reason `pi`, whatever `cache_keep_alive_mode` says.
-- **Why:** The keep-alive pings a Claude Code session or a Lucidos Agent thread. It has no ping for a pi process, as it has none for Codex.
+- **Why:** The keep-alive pings a Claude Code session or a Lucidos Agent thread. Codex, Pi and Copilot do not get these pings.
 - **Status:** Open, deferred.
 
 ### Pi has no sub-agents
@@ -467,13 +467,13 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Open by design. The review-time check scripts cover what a write-time hook would have caught.
 
 ### Old managed coding-agent releases stay on disk until the agent is removed
-- **Where:** `crates/lucidos-engine/src/engine/managed_binary/mod.rs` (`install_resolved`, `remove`)
+- **Where:** `crates/lucidos-agent-runtime/src/engine/managed_binary/mod.rs` (`install_resolved`, `remove`)
 - **Gap:** An update publishes a new versioned tree and repoints `current`. Older trees stay on disk until the owner removes the managed agent in Settings.
 - **Why:** A running process can still use the tree it started from.
-- **Status:** Open. Remove and reinstall the managed agent in Settings → Coding agents to reclaim the space.
+- **Status:** Open. Remove and reinstall the managed agent in Settings → Coding Agents to reclaim the space.
 
 ### Removing a managed coding agent does not wait for its running sessions
-- **Where:** `crates/lucidos-engine/src/engine/managed_binary/installer.rs` (`remove`)
+- **Where:** `crates/lucidos-agent-runtime/src/engine/managed_binary/installer.rs` (`remove`)
 - **Gap:** Remove in Settings deletes every managed release tree and the managed profiles for Pi and Copilot. A running session can fail when it next reads a removed file.
 - **Why:** Remove serializes against installs. Running sessions use the versioned trees directly.
 - **Status:** Open. Stop the agent's running threads before removing its managed copy.

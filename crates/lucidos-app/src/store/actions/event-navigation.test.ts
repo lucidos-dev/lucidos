@@ -24,7 +24,12 @@ const landOnEvent = vi.hoisted(() => vi.fn());
 vi.mock('./threads', () => ({ focusThread, landOnEvent }));
 
 const paneOnScreen = signal(true);
-vi.mock('./seen-target', () => ({ threadPaneOnScreen: () => paneOnScreen.value }));
+const releaseLandingHold = vi.hoisted(() => vi.fn());
+const holdReadSeenWhileLanding = vi.hoisted(() => vi.fn(() => releaseLandingHold));
+vi.mock('./seen-target', () => ({
+  holdReadSeenWhileLanding,
+  threadPaneOnScreen: () => paneOnScreen.value,
+}));
 
 const {
   _resetEventTargetCacheForTesting,
@@ -727,6 +732,155 @@ describe('openOngoingThread from Review', () => {
 
     expect(focusThread).toHaveBeenCalledWith('warming');
     expect(landOnEvent).toHaveBeenCalledWith('warming', 'start-2');
+  });
+
+  it.each([null, 'live-edge', 'row:-20:reply-2'])(
+    'lands on the unread ThreadReadRequested turn when a No-read-needed turn trails it (saved: %s)',
+    saved => {
+      const events = new Map<number, unknown>([
+        [1, { type: 'MessageReceived', text: 'what about the freeze', mode: 'human', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' }],
+        [2, { type: 'ThreadReadRequested', _eventId: 'asked-1', created: '2026-08-06T10:00:01Z' }],
+        [3, { type: 'ResponseGenerated', text: 'it was the mutex deadlock', _eventId: 'reply-1', created: '2026-08-06T10:00:02Z' }],
+        [4, { type: 'ChildThreadCompleted', child_thread_id: 'c-1', child_thread_title: 'Fix', status: 'success', summary: 'hardening', _eventId: 'start-2', created: '2026-08-06T12:00:00Z' }],
+        [5, { type: 'ThreadReadNotRequested', _eventId: 'no-read-2', created: '2026-08-06T12:00:01Z' }],
+        [6, { type: 'ResponseGenerated', text: 'waiting for hardening', _eventId: 'reply-2', created: '2026-08-06T12:00:02Z' }],
+      ]);
+      threadMap.value = new Map([['asked', {
+        meta: { id: 'asked', status: 'idle', readRequested: true, codingAgentChangeState: { kind: 'none' } },
+        events,
+        pendingUserMessages: [],
+        eventsLoaded: true,
+      } as unknown as ThreadState]]);
+
+      if (saved) localStorage.setItem('lucidos-scroll-thread-asked', saved);
+      openOngoingThread('asked', 'review');
+
+      expect(focusThread).toHaveBeenCalledWith('asked');
+      expect(landOnEvent).toHaveBeenCalledWith('asked', 'start-1');
+    },
+  );
+
+  it('lands on the first unread ThreadReadRequested turn when multiple unread turns precede a trailing update', () => {
+    const events = new Map<number, unknown>([
+      [1, { type: 'ChildThreadCompleted', child_thread_id: 'c-1', child_thread_title: 'A', status: 'success', summary: 'a', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' }],
+      [2, { type: 'ThreadReadRequested', _eventId: 'asked-1', created: '2026-08-06T10:00:01Z' }],
+      [3, { type: 'ResponseGenerated', text: 'first unread', _eventId: 'reply-1', created: '2026-08-06T10:00:02Z' }],
+      [4, { type: 'ChildThreadCompleted', child_thread_id: 'c-2', child_thread_title: 'B', status: 'success', summary: 'b', _eventId: 'start-2', created: '2026-08-06T11:00:00Z' }],
+      [5, { type: 'ThreadReadRequested', _eventId: 'asked-2', created: '2026-08-06T11:00:01Z' }],
+      [6, { type: 'ResponseGenerated', text: 'second unread', _eventId: 'reply-2', created: '2026-08-06T11:00:02Z' }],
+      [7, { type: 'ChildThreadCompleted', child_thread_id: 'c-3', child_thread_title: 'C', status: 'success', summary: 'c', _eventId: 'start-3', created: '2026-08-06T12:00:00Z' }],
+      [8, { type: 'ThreadReadNotRequested', _eventId: 'no-read-3', created: '2026-08-06T12:00:01Z' }],
+      [9, { type: 'ResponseGenerated', text: 'routine', _eventId: 'reply-3', created: '2026-08-06T12:00:02Z' }],
+    ]);
+    threadMap.value = new Map([['asked', {
+      meta: { id: 'asked', status: 'idle', readRequested: true, codingAgentChangeState: { kind: 'none' } },
+      events,
+      pendingUserMessages: [],
+      eventsLoaded: true,
+    } as unknown as ThreadState]]);
+
+    openOngoingThread('asked', 'review');
+
+    expect(landOnEvent).toHaveBeenCalledWith('asked', 'start-1');
+  });
+
+  it('loads older events when a paged Review thread only has No-read-needed turns on the newest page', async () => {
+    const events = new Map<number, unknown>([
+      [10, { type: 'ChildThreadCompleted', child_thread_id: 'c-2', child_thread_title: 'Fix', status: 'success', summary: 'hardening', _eventId: 'start-2', created: '2026-08-06T12:00:00Z' }],
+      [11, { type: 'ThreadReadNotRequested', _eventId: 'no-read-2', created: '2026-08-06T12:00:01Z' }],
+      [12, { type: 'ResponseGenerated', text: 'waiting', _eventId: 'reply-2', created: '2026-08-06T12:00:02Z' }],
+    ]);
+    const thread = {
+      meta: { id: 'paged', status: 'idle', readRequested: true, codingAgentChangeState: { kind: 'none' } },
+      events,
+      pendingUserMessages: [],
+      eventsLoaded: true,
+      hasOlderEvents: true,
+    } as unknown as ThreadState;
+    threadMap.value = new Map([['paged', thread]]);
+    focusedThreadId.value = 'paged';
+    ensureWholeThreadLoaded.mockImplementationOnce(async () => {
+      events.set(1, { type: 'MessageReceived', text: 'old question', mode: 'human', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' });
+      events.set(2, { type: 'ThreadReadRequested', _eventId: 'asked-1', created: '2026-08-06T10:00:01Z' });
+      events.set(3, { type: 'ResponseGenerated', text: 'old answer', _eventId: 'reply-1', created: '2026-08-06T10:00:02Z' });
+      thread.hasOlderEvents = false;
+    });
+
+    openOngoingThread('paged', 'review');
+    await settle();
+
+    expect(ensureWholeThreadLoaded).toHaveBeenCalledWith('paged');
+    expect(landOnEvent).toHaveBeenCalledWith('paged', 'start-1');
+  });
+
+  it('loads older events when a paged Review thread has an unread turn on the newest page with no prior clearing event', async () => {
+    const events = new Map<number, unknown>([
+      [10, { type: 'ChildThreadCompleted', child_thread_id: 'c-2', child_thread_title: 'B', status: 'success', summary: 'b', _eventId: 'start-2', created: '2026-08-06T12:00:00Z' }],
+      [11, { type: 'ThreadReadRequested', _eventId: 'asked-2', created: '2026-08-06T12:00:01Z' }],
+      [12, { type: 'ResponseGenerated', text: 'newer unread', _eventId: 'reply-2', created: '2026-08-06T12:00:02Z' }],
+    ]);
+    const thread = {
+      meta: { id: 'paged-2', status: 'idle', readRequested: true, codingAgentChangeState: { kind: 'none' } },
+      events,
+      pendingUserMessages: [],
+      eventsLoaded: true,
+      hasOlderEvents: true,
+    } as unknown as ThreadState;
+    threadMap.value = new Map([['paged-2', thread]]);
+    focusedThreadId.value = 'paged-2';
+    ensureWholeThreadLoaded.mockImplementationOnce(async () => {
+      events.set(1, { type: 'MessageReceived', text: 'old question', mode: 'human', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' });
+      events.set(2, { type: 'ThreadReadRequested', _eventId: 'asked-1', created: '2026-08-06T10:00:01Z' });
+      events.set(3, { type: 'ResponseGenerated', text: 'older unread', _eventId: 'reply-1', created: '2026-08-06T10:00:02Z' });
+      thread.hasOlderEvents = false;
+    });
+
+    openOngoingThread('paged-2', 'review');
+    await settle();
+
+    expect(ensureWholeThreadLoaded).toHaveBeenCalledWith('paged-2');
+    expect(landOnEvent).toHaveBeenCalledWith('paged-2', 'start-1');
+  });
+
+  it('loads older events when a clearing human answer starts a continuation fragment whose unread turn starter is on an older page', async () => {
+    holdReadSeenWhileLanding.mockClear();
+    releaseLandingHold.mockClear();
+    const events = new Map<number, unknown>([
+      [10, { type: 'UserQuestionAnswered', question_id: 'q-1', answer: 'yes', actor: { kind: 'device', device_id: 'dev-a' }, _eventId: 'ans-1', created: '2026-08-06T12:00:00Z' }],
+      [11, { type: 'ThreadReadRequested', _eventId: 'asked-1', created: '2026-08-06T12:00:01Z' }],
+      [12, { type: 'ResponseGenerated', text: 'resumed reply', _eventId: 'reply-1', created: '2026-08-06T12:00:02Z' }],
+    ]);
+    const thread = {
+      meta: { id: 'paged-frag', status: 'idle', readRequested: true, codingAgentChangeState: { kind: 'none' } },
+      events,
+      pendingUserMessages: [],
+      eventsLoaded: true,
+      hasOlderEvents: true,
+    } as unknown as ThreadState;
+    threadMap.value = new Map([['paged-frag', thread]]);
+    focusedThreadId.value = 'paged-frag';
+    let releaseLoad!: () => void;
+    ensureWholeThreadLoaded.mockImplementationOnce(() => new Promise<void>(resolve => {
+      releaseLoad = () => {
+        events.set(1, { type: 'MessageReceived', text: 'initial question', mode: 'human', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' });
+        events.set(2, { type: 'UserQuestionAsked', question_id: 'q-1', question: 'proceed?', _eventId: 'ask-1', created: '2026-08-06T10:00:01Z' });
+        thread.hasOlderEvents = false;
+        resolve();
+      };
+    }));
+
+    openOngoingThread('paged-frag', 'review');
+    await settle();
+
+    expect(ensureWholeThreadLoaded).toHaveBeenCalledWith('paged-frag');
+    expect(holdReadSeenWhileLanding).toHaveBeenCalledWith('paged-frag');
+    expect(releaseLandingHold).not.toHaveBeenCalled();
+
+    releaseLoad();
+    await settle();
+
+    expect(releaseLandingHold).toHaveBeenCalledTimes(1);
+    expect(landOnEvent).toHaveBeenCalledWith('paged-frag', 'ask-1');
   });
 });
 

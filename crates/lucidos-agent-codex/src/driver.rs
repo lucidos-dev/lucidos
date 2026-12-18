@@ -10,12 +10,16 @@ use tokio_util::sync::CancellationToken;
 use lucidos_core::core::preference_catalog::PrefSpec;
 use lucidos_core::engine::thread_events::AgentSignInTarget;
 use lucidos_core::runtime::{
-    AgentCapabilities, AgentId, McpSignInTrigger, PermissionModel, SignInKind, SkillInvocation,
+    AgentCapabilities, AgentId, CodingAgent, McpSignInTrigger, PermissionModel, SignInKind,
+    SkillInvocation,
 };
 use lucidos_engine::engine::types::ChatImage;
 use lucidos_engine::engine::CcCommandsInfo;
-use lucidos_engine::llm::coding_agent_models::CcMenuOption;
+use lucidos_engine::llm::coding_agent_models::{
+    validate_effort_against, CcMenuOption, CODEX_PERSISTENT, CODEX_PERSISTENT_MODEL,
+};
 use lucidos_engine::llm::intelligence_rungs::{LadderSurface, SurfacePair};
+use lucidos_engine::llm::model_registry::{self, ModelRegistry};
 use lucidos_engine::runtime::agent_commands::scan_repo_commands_and_skills;
 use lucidos_engine::runtime::agent_driver::{CanonicalTool, CodingAgentDriver, FILE_TOOL_NO_BROAD};
 use lucidos_engine::runtime::agent_runtime::{
@@ -34,6 +38,7 @@ pub const PROTOCOL_REVISION: u32 = 1;
 pub struct CodexDriver {
     id: AgentId,
     runtime: crate::codex::CodexRuntime,
+    model_registry: ModelRegistry,
 }
 
 impl Default for CodexDriver {
@@ -45,9 +50,15 @@ impl Default for CodexDriver {
 impl CodexDriver {
     pub fn new() -> Self {
         Self {
-            id: lucidos_core::runtime::CodingAgent::Codex.agent_id(),
+            id: CodingAgent::Codex.agent_id(),
             runtime: crate::codex::CodexRuntime,
+            model_registry: model_registry::empty(),
         }
+    }
+
+    pub fn with_model_registry(mut self, registry: ModelRegistry) -> Self {
+        self.model_registry = registry;
+        self
     }
 }
 
@@ -172,19 +183,11 @@ impl CodingAgentDriver for CodexDriver {
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {
-        models::codex_model_options().into()
+        crate::models::codex_model_options(&self.model_registry).into()
     }
 
-    fn effort_options(&self) -> &'static [CcMenuOption] {
-        models::codex_reasoning_effort_options()
-    }
-
-    fn command_definitions(&self) -> serde_json::Value {
-        models::codex_command_definitions()
-    }
-
-    fn validate_model_id(&self, value: &str) -> Result<(), String> {
-        models::validate_codex_model_id(value)
+    fn effort_options(&self) -> Vec<CcMenuOption> {
+        crate::models::codex_effort_options(&self.model_options())
     }
 
     fn validate_effort(
@@ -192,11 +195,21 @@ impl CodingAgentDriver for CodexDriver {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<Option<String>, String> {
-        models::validate_codex_effort(model, effort)
-    }
-
-    fn context_window(&self, model: &str) -> Option<usize> {
-        models::context_window_for_codex_model(model)
+        if effort.map(str::trim) == Some(CODEX_PERSISTENT)
+            && !models::codex_accepts_effort(model.map(str::trim), CODEX_PERSISTENT)
+        {
+            return Err(format!(
+                "reasoning_effort '{CODEX_PERSISTENT}' requires model '{CODEX_PERSISTENT_MODEL}' on Codex."
+            ));
+        }
+        let models = self.model_options();
+        validate_effort_against(
+            self.id().as_str(),
+            model,
+            effort,
+            &models,
+            &models::codex_effort_options(&models),
+        )
     }
 
     fn reconcile_model_id(&self, _requested: Option<&str>, reported: &str) -> String {
@@ -212,7 +225,7 @@ impl CodingAgentDriver for CodexDriver {
     }
 
     fn effort_vocabulary(&self) -> &'static [&'static str] {
-        models::CODEX_EFFORTS
+        crate::models::codex_effort_vocabulary()
     }
 
     fn shipped_ladder_pairs(&self) -> &'static [SurfacePair] {
@@ -234,9 +247,7 @@ impl CodingAgentDriver for CodexDriver {
         images: &[ChatImage],
         deadline: tokio::time::Instant,
     ) -> Result<SessionCopyReply, Box<dyn std::error::Error + Send + Sync>> {
-        let (paths, _guards) = crate::codex::try_write_image_files(images)
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        crate::codex_side_question::ask_side_question(args, question, &paths, deadline).await
+        crate::codex_side_question::ask_side_question(args, question, images, deadline).await
     }
 
     fn canonicalize_tool_name(&self, raw_tool: &str) -> CanonicalTool {

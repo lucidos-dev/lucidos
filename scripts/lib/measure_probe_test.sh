@@ -48,4 +48,57 @@ if measure_probe "$file" 7 missing > "$scratch/log" 2>&1; then
 fi
 diff -u "$scratch/original" "$file"
 
+row() { # <step> <seconds> <jobs> <rustc rss> <samples> [probe order]
+    printf '%s\t%s\t%s\t?\t?\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "${6-$MEASURE_PROBE_ORDER}"
+}
+gate_case() { # <expect pass|fail> <message pattern>
+    if measure_gate "$scratch/base.tsv" "$scratch/cur.tsv" "$scratch/limits.tsv" 3 > "$scratch/log"; then
+        [ "$1" = pass ] || { echo "expected the gate to fail: $2" >&2; exit 1; }
+    else
+        [ "$1" = fail ] || { echo "expected the gate to pass" >&2; cat "$scratch/log" >&2; exit 1; }
+        grep -q "$2" "$scratch/log" || { echo "expected '$2' in:" >&2; cat "$scratch/log" >&2; exit 1; }
+    fi
+}
+{ row cold_build 100 8 4000 3; row edit_server_build 20 8 3000 3; } > "$scratch/base.tsv"
+{ row cold_build 105 8 4000 3; row edit_server_build 16 8 2900 3; } > "$scratch/cur.tsv"
+printf '# step\twall\trss\ncold_build\t1.10\t1.00\nedit_server_build\t0.85\t-\n' > "$scratch/limits.tsv"
+gate_case pass ""
+
+printf 'cold_test\t1.10\t-\n' >> "$scratch/limits.tsv"
+gate_case fail "missing row cold_test"
+
+printf 'cold_build\t1.10\t1.00\n' > "$scratch/limits.tsv"
+row cold_build 105 8 4000 2 > "$scratch/cur.tsv"
+gate_case fail "missing sample in cold_build"
+row cold_build 105 4 4000 3 > "$scratch/cur.tsv"
+gate_case fail "ran with 8 and 4 jobs"
+row cold_build 120 8 4000 3 > "$scratch/cur.tsv"
+gate_case fail "wall 1.20x exceeds 1.10x"
+row cold_build 100 8 4100 3 > "$scratch/cur.tsv"
+gate_case fail "RSS 1.02x exceeds 1.00x"
+row cold_build 100 8 0 3 > "$scratch/cur.tsv"
+gate_case fail "missing RSS in cold_build"
+row cold_build 0 8 4000 3 > "$scratch/base.tsv"
+row cold_build 100 8 4000 3 > "$scratch/cur.tsv"
+gate_case fail "missing wall time in cold_build"
+: >"$scratch/limits.tsv"
+gate_case fail "no limits"
+
+order_case() { # <expect pass|fail> <message pattern>
+    if measure_probe_order_check "$scratch/base.tsv" "$scratch/cur.tsv" > "$scratch/log"; then
+        [ "$1" = pass ] || { echo "expected the order check to fail: $2" >&2; exit 1; }
+    else
+        [ "$1" = fail ] || { echo "expected the order check to pass" >&2; cat "$scratch/log" >&2; exit 1; }
+        grep -q "$2" "$scratch/log" || { echo "expected '$2' in:" >&2; cat "$scratch/log" >&2; exit 1; }
+    fi
+}
+{ row cold_build 100 8 4000 3; row noop_build 1 8 0 3; } > "$scratch/base.tsv"
+row cold_build 105 8 4000 3 > "$scratch/cur.tsv"
+order_case pass ""
+row noop_build 1 8 0 3 "" >> "$scratch/base.tsv"
+order_case fail "base.tsv step noop_build records probe order none"
+row cold_build 100 8 4000 3 > "$scratch/base.tsv"
+row cold_build 105 8 4000 3 interleaved > "$scratch/cur.tsv"
+order_case fail "cur.tsv step cold_build records probe order interleaved"
+
 echo "measure_probe tests passed"

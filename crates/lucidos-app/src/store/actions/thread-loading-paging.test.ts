@@ -103,7 +103,7 @@ describe('a cold open takes a page', () => {
   it('records the floor and that older events remain', async () => {
     threadMap.value = new Map([[THREAD, makeThreadState(THREAD, { eventsLoaded: false })]]);
     const rows = page(100, 3);
-    fetchEvents.mockResolvedValue({ events: rows, currentAggregate: null, hasMore: true });
+    fetchEvents.mockResolvedValue({ events: rows, currentAggregate: null, hasMore: true, priorCodingAgent: 'pi' });
 
     await loadThreadEvents(THREAD);
     await settle();
@@ -111,6 +111,7 @@ describe('a cold open takes a page', () => {
     const thread = threadMap.value.get(THREAD)!;
     expect(thread.historyFloor).toEqual({ created: rows[0].created, sequence: 100 });
     expect(thread.hasOlderEvents).toBe(true);
+    expect(thread.priorCodingAgent).toBe('pi');
   });
 
   it('takes the FORWARD watermark from the server, not from the page', async () => {
@@ -173,6 +174,21 @@ describe('a backfill takes the page behind the floor', () => {
 
     const thread = threadMap.value.get(THREAD)!;
     expect([...thread.events.keys()]).toEqual([50, 51, 52, 100, 101, 102]);
+    expect(thread.priorCodingAgent).toBeUndefined();
+  });
+
+  it('updates priorCodingAgent as older pages load', async () => {
+    fetchEvents.mockResolvedValue({
+      events: page(50, 3),
+      currentAggregate: null,
+      hasMore: true,
+      priorCodingAgent: 'claude-code',
+    });
+
+    await loadOlderThreadEvents(THREAD);
+    await settle();
+
+    expect(threadMap.value.get(THREAD)!.priorCodingAgent).toBe('claude-code');
   });
 
   it('REPLACES the events Map, which the incremental fold contract requires', async () => {

@@ -19,11 +19,11 @@ import {
   type ViewMenuAction, type ViewMenuItemState, type ViewMenuPane,
 } from '../../utils/tauri';
 
-const PANE_SHORTCUTS: Record<ViewMenuPane, ShortcutId | null> = {
+const PANE_SHORTCUTS: Record<ViewMenuPane, ShortcutId> = {
   'thread-drawer': 'toggleThreadDrawer',
   'thread-pane': 'toggleThreadPane',
   'content-pane': 'toggleContentPane',
-  dashboard: null,
+  dashboard: 'toggleDashboardRail',
 };
 
 const MOBILE_PANES: Record<Exclude<ViewMenuPane, 'dashboard'>, { pane: MobileView; hideTo: MobileView }> = {
@@ -77,7 +77,7 @@ export function viewMenuItems(): ViewMenuItemState[] {
       pane,
       shown: state.action !== 'show',
       ...state,
-      accelerator: shortcut ? formatMenuAccelerator(bindingFor(shortcut)) : null,
+      accelerator: formatMenuAccelerator(bindingFor(shortcut)),
     };
   });
 }

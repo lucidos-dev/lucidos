@@ -1,4 +1,5 @@
 import { observeSourceGeneration } from '../../utils/restoreSourceGeneration';
+import * as imageTranscode from '../../utils/imageTranscode';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 (globalThis as any).URL.createObjectURL = () => 'blob:fake';
@@ -229,6 +230,50 @@ describe('restorePendingUploads', () => {
     expect((await readPendingUploadStore()).uploads[0].landedHash).toBeUndefined();
   });
 
+  it('forgets an unreplaced original without re-uploading when its transcodedLandedHash is already in the draft', async () => {
+    setDraft(LIVE, { text: '', image_hashes: ['png-hash'], mode: null });
+    await seed(record('u-1', { transcodedLandedHash: 'png-hash' }));
+    await restorePendingUploads(NOW);
+    expect(chipIds()).toEqual([]);
+    expect(uploadThreadBlob).not.toHaveBeenCalled();
+    expect(await storedIds()).toEqual([]);
+  });
+
+  it('resumes an unreplaced original when the draft never saved its transcodedLandedHash', async () => {
+    await seed(record('u-1', { transcodedLandedHash: 'png-hash' }));
+    await restorePendingUploads(NOW);
+    expect(chipIds()).toEqual(['u-1']);
+    expect((await readPendingUploadStore()).uploads[0].transcodedLandedHash).toBeUndefined();
+  });
+
+  it('forgets an unreplaced original referenced by a durable send so settling the send never re-uploads it on a later reload', async () => {
+    await seed(record('u-1', { transcodedLandedHash: 'png-hash' }));
+    await messages.put({ eventId: 'send-1', threadId: LIVE, ownerId: EARLIER_PAGE, phase: 'unsent', failedRetries: 0,
+      body: { message: 'keep photo', mode: 'human', image_hashes: ['png-hash'] },
+      sentAt: new Date(NOW).toISOString(), settlement: { kind: 'follow-up' } });
+    await restorePendingUploads(NOW);
+    expect(await storedIds()).toEqual([]);
+    expect(chipIds()).toEqual([]);
+    expect(uploadThreadBlob).not.toHaveBeenCalled();
+
+    await messages.delete('send-1');
+    await restorePendingUploads(NOW);
+    expect(await storedIds()).toEqual([]);
+    expect(chipIds()).toEqual([]);
+    expect(uploadThreadBlob).not.toHaveBeenCalled();
+  });
+
+  it.each(['landedHash', 'transcodedLandedHash'] as const)(
+    'restores a %s even if another thread sent identical bytes', async (field) => {
+      await seed(record('u-1', { [field]: 'shared-hash' }));
+      await messages.put({ eventId: 'send-1', threadId: 't-other', ownerId: EARLIER_PAGE,
+        phase: 'unsent', failedRetries: 0, body: { message: 'sent elsewhere', mode: 'human', image_hashes: ['shared-hash'] },
+        sentAt: new Date(NOW).toISOString(), settlement: { kind: 'follow-up' } });
+      expect((await restorePendingUploads(NOW)).restored).toBe(1);
+      expect(chipIds()).toEqual(['u-1']);
+    },
+  );
+
   it("leaves another open tab's images alone", async () => {
     const prefix = PAGE_OWNER_LOCK_PREFIX;
     Object.defineProperty(globalThis.navigator, 'locks', {
@@ -258,6 +303,27 @@ describe('a send queued at reload time', () => {
     await restorePendingUploads(NOW);
     expect(queuedUploadSends.value.get(LIVE)).toEqual(intent);
     expect((await readPendingUploadStore()).queuedUploadSendRecords.map((q) => q.threadId)).toEqual([LIVE]);
+  });
+
+  it('does not requeue a send after its SVG fails while another draft is loading', async () => {
+    const prepare = vi.spyOn(imageTranscode, 'prepareImageForUpload').mockRejectedValueOnce(new Error('invalid SVG'));
+    try {
+      vi.mocked(ensureThreadByIdInMap).mockImplementation(async (id) => {
+        if (id !== LIVE) await new Promise((resolve) => setTimeout(resolve, 0));
+        return threadMap.value.has(id);
+      });
+      await seed(record('u-svg', { name: 'photo.svg', mime: imageTranscode.SVG_MIME }),
+        record('u-other', { threadId: 't-other' }));
+      await queuedOn(['u-svg']);
+      await restorePendingUploads(NOW);
+      await vi.waitFor(() => {
+        expect(prepare).toHaveBeenCalledOnce();
+        expect(chipIds()).toEqual([]);
+        expect(queuedUploadSends.value.has(LIVE)).toBe(false);
+      });
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   it('is reported, not restored, when its draft is gone', async () => {

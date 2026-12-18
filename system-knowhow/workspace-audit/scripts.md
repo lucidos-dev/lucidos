@@ -21,12 +21,15 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 
 ## Checks
 
+- **Sequence pages combined across history changes.** Check that each page uses the first page's horizon.
+  Restart the read if the generation, restore ID, or restore boundary differs.
+
 - **Ungranted credential lookups.** Compare script uses with `lucidos credentials raw-uses`; apply `cross-cutting`'s credentials check.
   Reference `system-knowhow/lucidos-cli/subcommands-13.md` § `lucidos credentials raw-uses`; recommend proxy or mailbox broker migration; general scripts cannot obtain raw grants.
 
 - **A pipeline's output mistaken for success.** `run_bash` can return stdout with a failed status. Check the outcome before reporting a completed run. A background task needs its final exit status, not just its start receipt. See `system-knowhow/running-python/pick-the-right-tool.md`.
 
-- **A Pi or Copilot spawn read as a started session.** The spawn reply does not say whether the agent started. Pi needs Vertex; Copilot needs GitHub Copilot auth and a usable binary in the destination workspace.
+- **A Pi or Copilot spawn read as a started session.** The spawn reply does not say whether the agent started. Pi needs a usable binary and a provider serving the selected model in the destination workspace. Copilot needs GitHub Copilot auth and a usable binary there.
   Flag a script that reports success on the reply to `lucidos spawn-thread --coding-agent pi` or `copilot` alone as **stale**.
   The target thread's `SessionStarted` or `ResponseFailed` is the evidence. See `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`.
 - **An arming report read only through its first page.** A `lucidos await-event`
@@ -45,7 +48,10 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 
 - **Review sub-threads invoking repository scripts.** Review command hooks require statically proven read-only commands and never open approval cards.
   Flag review recipes that execute repository scripts or write files as **broken**.
-  Flag recipes that expect `--tier` to downgrade the engine floor, or treat a `skipped: true` response from `--scope delta` as a spawn failure, as **stale**.
+  Flag recipes that expect `--tier` to downgrade the floor or treat `skipped: true` from `--scope delta` as failure as **stale**.
+  Flag recipes that parse prose instead of querying `ReviewVerdictRecorded` by event type as **stale**.
+  Pass `--reviewers <n>` for an explicit panel size, repeatable `--slot <agent>:<model>:<effort>` for explicit slots (conflicts with `--families` and `--reviewers`), and `--cycle <label>` to isolate rounds.
+  Query available harnesses, models, efforts, and author identity with `lucidos review capabilities`.
 
 
 - **Routed scripts moving source credentials.** Keep inherited source-engine configuration when using `--via` and `--to`.
@@ -56,8 +62,8 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
   Flag scripts deleting custom slots merely to switch to Stable as **broken**; `set stable` preserves them.
   Flag scripts treating exit 3 as success or retrying before the owner's Allow once as **broken**.
 
-- **Retrying a spawn that awaits permission.** The CLI explains direct fallback on stderr, including a generic note when gateway routing cannot carry the workspace name.
-  Follow `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`; waiting for Allow is not a failed delivery.
+- **Retrying a spawn that awaits permission.** HTTP 403 for a coding-agent spawn means admission refused the start. The CLI explains direct fallback on stderr.
+  Check the result against `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`.
   A routed spawn whose `remote_start` names the target owner's card is waiting too. Flag scripts that spawn again on it as **broken**.
   A routed spawn can succeed with `link: null` on an older engine. Preserve its returned thread ID and avoid retrying it.
 
@@ -78,12 +84,18 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 - **Scripts treating a ladder refusal as failure.** Check ladder edits against `system-knowhow/lucidos-cli/subcommands-4.md` § Editing a ladder.
   Exit 2 with a request id means the owner has not allowed the edit yet; ask with the id, then run it again.
   Flag scripts that retry on a timer or write `intelligence_ladder_*` preferences directly as **broken**.
+  Flag a script that routes an edit with `--via` or `--to <workspace>@<remote>` as **broken**: both are refused.
 
 - **Plan approval inferred from marker commands alone.** Calling-thread planning commands record lifecycle facts atomically with marker transitions.
   For reused approval, follow `inherited_from_event_id` to the original decision.
   Flag scripts that treat a parent's message as implementation approval for a child.
   Check inherited approval against `system-knowhow/lucidos-cli/subcommands-11.md` § `lucidos planned mark`.
   Do not reconstruct approval from plan prose or replay old events to recreate edit permission.
+
+- **Scripts waiting for a prepared question's answer.** Check against
+  [`lucidos prepare-question`](../lucidos-cli.md#lucidos-prepare-question).
+  A script returns the id, and the agent asks with its native tool. Flag a
+  script that runs the retired blocking command as **broken**.
 
 - **Workspace deletion repeated after batch approval.** Check `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § `lucidos workspaces delete`.
   The batch form runs on Allow once. Use the batch receipt to tell which workspaces moved to Trash.
@@ -94,7 +106,10 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
   Apply `system-knowhow/workspace-audit/cross-cutting`'s direct-port device-authority check to session minting and retries.
 
 - **Parsing thread-scoped event output.** Parse CLI stdout as JSON and treat its stderr liveness header as current metadata.
-  See `system-knowhow/lucidos-cli/subcommands.md` § `lucidos events query`; HTTP event response shapes remain unchanged.
+  See `system-knowhow/lucidos-cli/subcommands.md` § `lucidos events query`.
+  The HTTP query returns an array by default. Check restore-scoped consumers
+  against the [SDK route reference](../js-sdk/lucidos-apiurl.md); the scoped
+  query returns an object and the caller must not fall back to unscoped events.
 
 - **Scripts calling a gateway over plain loopback HTTP.** A gateway's loopback answers https only, with the local certificate.
   Plain `http://localhost:<gateway port>` gets a `301` or the hand-off page, never the API.
@@ -118,7 +133,8 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
   Recommend the documented single-draft read. Do not submit, clear or alter drafts during this audit.
 
 - **Draft creation retried without a key.** Check scripts against `system-knowhow/lucidos-cli/subcommands-3.md` § `lucidos threads create-draft`.
-  Flag a script that retries a call without passing the same `--retry-key` as **broken**: each retry hands the owner another draft.
+  Flag a script that retries after an unknown outcome without the same `--retry-key` as **broken**: it may hand the owner another draft.
+  A 415 is a definitive refusal, not an unknown outcome. Flag scripts that retry it unchanged as **broken**.
 
 - **Draft submission retried with a fresh key.** Check scripts against `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos threads submit-draft`.
   Flag a script that retries `threads submit-draft` with a new `--retry-key` as **broken**: a fresh key is a new send, not a receipt read.
@@ -157,6 +173,7 @@ Per `system-knowhow/best-practices/workspace-layout.md` § "The workspace databa
   Flag each `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` sent through `$LUCIDOS_DATABASE_URL` as **broken**, and name the command from the reference's table.
   A script that pipes several statements with no `ON_ERROR_STOP` exits zero after the refusal, so say that it fails in silence.
   In a machine-made workspace the write still works. Do not call it broken there: say that it announces nothing, so an open page shows the old data.
+  Event-history generation stays read-only. Direct event writes invalidate disposable projections.
   Never recommend broader grants or an origin change to bypass the refusal.
 
 - **Database access that leans on the engine's old `PG*` defaults.** The engine used to set `PGHOST`, `PGUSER`, `PGPASSWORD`, `PGPORT` and `PGDATABASE` in every subprocess, and its own `DATABASE_URL` leaked into many. It sets neither now (ADR 0481). So a `psql`, `pg_dump`, `psycopg.connect()` or `pg.Client()` with no connection argument now reaches no database. Code reading `PG*` or `DATABASE_URL` for the workspace database finds nothing. Judge each `db-defaults` hit:
@@ -206,3 +223,4 @@ Flag direct writes to `diagnostic_bundles` or `diagnostic_drop_cursor` as **brok
 - **Agent-started frontend preview processes.** Use `lucidos frontend-preview start` so the engine supervises the process beyond the agent turn.
   Flag procedures starting Vite directly as **broken** when they promise a preview that outlives that turn.
   Reference: `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.
+- **Hardening scripts assuming `main` or bare reviewed heads.** Check branch-scope scripts against `system-knowhow/lucidos-cli/subcommands-10.md`. Use `lucidos hardened base` instead of hardcoding `main`, and accept `<fork_sha>..<head_sha>` ranges from `lucidos hardened reviewed-heads`. Flag scripts that reject ranges as **stale**.

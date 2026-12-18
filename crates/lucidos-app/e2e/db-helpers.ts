@@ -85,6 +85,13 @@ export function psql(sql: string): string {
   ).trim();
 }
 
+export function projectOpenCard(insert: string): string {
+  return `WITH posted AS (${insert} RETURNING thread_id, event_type, sequence, payload)
+    UPDATE thread_summaries s
+    SET open_cards = open_cards || jsonb_build_array(open_card_summary(posted.event_type, posted.sequence, posted.payload))
+    FROM posted WHERE s.thread_id = posted.thread_id`;
+}
+
 export function seedThreadRow({
   id, title, parentId, totalChildren = 0, now, source = 'chat', status = 'idle', archiveState = 'archived',
 }: {
@@ -258,6 +265,7 @@ export function createCCThreadWithChange(titlePrefix: string, suffix: string, op
   writeFileSync(resolve(WORKSPACE, file), `test content ${suffix}`);
   git(['add', '.']);
   git(['commit', '-m', `e2e test ${suffix}`]);
+  const head = git(['rev-parse', 'HEAD']).trim();
   git(['checkout', 'main']);
 
   const msgEventId = randomUUID();
@@ -270,7 +278,8 @@ export function createCCThreadWithChange(titlePrefix: string, suffix: string, op
     `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${respEventId}', 'ResponseGenerated', '{"text":"Done.","images":[]}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
     `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${idleEventId}', 'CodingAgentIdled', '{"has_changes":true,"is_external_repo":false,"requires_restart":${requiresRestart}}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
     `INSERT INTO changes (id, request_id, branch_name, repo_root, description, file_count, files, requires_restart, hardened, thread_id) VALUES ('${changeId}', '${requestId}', '${branch}', '${WORKSPACE}', '${titlePrefix} change ${suffix}', 1, ARRAY['${file}'], ${requiresRestart}, true, '${threadId}')`,
-    `INSERT INTO planned_branches (repo_root, branch_name, state, head_sha) VALUES ('${WORKSPACE_CANONICAL}', '${branch}', 'acknowledged_simple', 'seeded') ON CONFLICT (repo_root, branch_name) DO NOTHING`,
+    `INSERT INTO planned_branches (repo_root, branch_name, state, head_sha) VALUES ('${WORKSPACE_CANONICAL}', '${branch}', 'acknowledged_simple', '${head}') ON CONFLICT (repo_root, branch_name) DO NOTHING`,
+    `INSERT INTO hardened_branches (repo_root, branch_name, head_sha, tier) VALUES ('${WORKSPACE_CANONICAL}', '${branch}', '${head}', 'full') ON CONFLICT (repo_root, branch_name) DO NOTHING`,
   ].join(';\n'));
 
   return { threadId, changeId, branch, file };
@@ -281,7 +290,8 @@ export function cleanupCCThread(threadId: string, changeId?: string, branch?: st
   if (branch) try { git(['branch', '-D', branch]); } catch {  }
   try { psql([
     ...(changeId ? [`DELETE FROM changes WHERE id = '${changeId}'`] : []),
-    ...(branch ? [`DELETE FROM planned_branches WHERE branch_name = '${branch}'`] : []),
+    ...(branch ? ['planned_branches', 'hardened_branches'].map(table =>
+      `DELETE FROM ${table} WHERE repo_root = '${WORKSPACE_CANONICAL}' AND branch_name = '${branch}'`) : []),
     `DELETE FROM events WHERE aggregate_id = '${threadId}'`,
     `DELETE FROM thread_summaries WHERE thread_id = '${threadId}'`,
   ].join(';\n')); } catch {  }

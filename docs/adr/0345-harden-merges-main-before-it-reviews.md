@@ -75,9 +75,9 @@ spawn-path decision stands, and `catchup_with_main` stays private.
 **Merge `main` into every running agent on each Apply.** The user's first
 proposal. Rejected on four grounds:
 
-- The harden marker is keyed on HEAD, and Apply trusts a stale marker. So a
-  merge into a hardened, pending branch lands code that no hardening run ever
-  tested together.
+- At the time, Apply trusted a stale harden marker. A merge into a pending
+  branch could land untested code. [ADR 0890](0890-hardening-certifies-the-commit-that-lands.md)
+  now binds Apply to the checked commit.
 - About 100 applies a day would rewrite files under live turns in every
   worktree. That is the hazard ADR 0060 names and leaves open.
 - It brings back ADR 0241's merge-commit volume.

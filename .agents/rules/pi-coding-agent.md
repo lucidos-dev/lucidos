@@ -4,7 +4,7 @@ paths:
   - "crates/lucidos-app/e2e/fake-pi/**"
   - "crates/lucidos-app/e2e/pi-*.ts"
   - "crates/lucidos-e2e/tests/api_support/pi_install_test.rs"
-  - "crates/lucidos-engine/src/engine/managed_binary/**"
+  - "crates/lucidos-agent-runtime/src/engine/managed_binary/**"
   - "crates/lucidos-agent-pi/**"
   - "crates/lucidos-core/src/core/pi_tools.rs"
   - "crates/lucidos-cli/src/pi_gate.rs"
@@ -61,7 +61,7 @@ Pi calls four engine loopback routes. `pi_model_route/mod.rs` registers the Vert
 
 - **The session key is the caller's only credential.** It lives in memory and ends with its pi process.
 - **The Vertex route path holds no `v<digits>` part of its own.** pi would read one as its API version and drop its own.
-- **The route refuses a model outside the Pi menu, and a method outside its list.**
+- **The route accepts current Pi models and the key's recorded model pin.** It refuses other withdrawn or unknown models, and any method outside its list.
 - **The route reads each call's usage from the provider's answer** and sends turn usage to the key's holder. It never uses pi's own usage stream.
 - **The tracker reads no usage figure.** It emits `Step::RecordCalls`, and the driver's `CallRecorder` turns the route's reports into `AgentEvent::Usage`.
 - **The route records a turn call that outlives its session** under `ContextPurpose::Proxy` on the thread its key named.

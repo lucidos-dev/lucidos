@@ -1,8 +1,6 @@
 #[cfg(unix)]
-use lucidos_engine::engine::engine_version::disk_build_id_at;
-use lucidos_engine::engine::engine_version::{
-    DeferredBuild, FrontendBuildWatchStopped, QueuedBuild,
-};
+use crate::engine::engine_version::disk_build_id_at;
+use crate::engine::engine_version::{DeferredBuild, FrontendBuildWatchStopped, QueuedBuild};
 
 #[test]
 fn version_status_watch_is_dev_only() {

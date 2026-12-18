@@ -1,3 +1,4 @@
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::{PermissionRequest, RequestCard};
@@ -31,54 +32,169 @@ pub async fn prepare_request(
     Ok(request_id)
 }
 
+const QUESTION_CARD_PREFIX: &str = "qcard-";
+
+pub const QUESTION_REPLAY_MISMATCH: &str =
+    "This question tool call already names a different card. Run the question tool with a new call.";
+
+pub const QUIET_ANSWER_NOTE: &str = "The user picked a quiet option: \
+    end this turn now. Do not call tools or write a reply. Lucidos will show the option’s fixed reply.";
+
+pub async fn prepare_question_card(
+    bus: &EventBus,
+    thread_id: Uuid,
+    questions: Value,
+) -> Result<String, BoxError> {
+    let card_id = format!("{QUESTION_CARD_PREFIX}{}", Uuid::new_v4());
+    bus.emit(BusEvent::Thread {
+        thread_id,
+        event: ThreadEvent::QuestionCardPrepared {
+            card_id: card_id.clone(),
+            questions,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await?;
+    Ok(card_id)
+}
+
 #[derive(Debug)]
 pub enum PreparedAsk {
     Ordinary,
     Request {
         request: PermissionRequest,
-        questions: serde_json::Value,
+        questions: Value,
+    },
+    Question {
+        card_id: String,
+        questions: Value,
     },
 }
 
-pub fn names_permission_request(questions: &serde_json::Value) -> bool {
-    question_texts(questions)
-        .iter()
-        .any(|t| t.starts_with(CARD_ID_PREFIX))
+#[derive(Clone, Copy, Debug, Default)]
+pub enum QuestionCardKind<'a> {
+    #[default]
+    Ordinary,
+    PermissionRequest,
+    Prepared(&'a str),
 }
 
-fn question_texts(questions: &serde_json::Value) -> Vec<String> {
-    questions
-        .as_array()
-        .map(|qs| {
-            qs.iter()
-                .filter_map(crate::engine::question_parsing::question_text)
-                .collect()
-        })
-        .unwrap_or_default()
+#[derive(Clone, Copy)]
+pub struct ResolvedCard<'a> {
+    pub questions: &'a Value,
+    pub kind: QuestionCardKind<'a>,
 }
 
-/// INVARIANT: Is this ask a prepared permission request? An agent asks one by putting
-/// the id `lucidos ask-permission` printed as its only question. The request
-/// must be prepared on this same thread, after the last snapshot restore.
-///
-/// `Err` carries the refusal the agent reads, and no card is raised.
+impl PreparedAsk {
+    pub fn resolved<'a>(&'a self, original: &'a Value) -> ResolvedCard<'a> {
+        ResolvedCard {
+            questions: self.questions(original),
+            kind: self.kind(),
+        }
+    }
+
+    pub fn questions<'a>(&'a self, original: &'a Value) -> &'a Value {
+        match self {
+            Self::Ordinary => original,
+            Self::Request { questions, .. } | Self::Question { questions, .. } => questions,
+        }
+    }
+
+    pub fn kind(&self) -> QuestionCardKind<'_> {
+        match self {
+            Self::Ordinary => QuestionCardKind::Ordinary,
+            Self::Request { .. } => QuestionCardKind::PermissionRequest,
+            Self::Question { card_id, .. } => QuestionCardKind::Prepared(card_id),
+        }
+    }
+
+    pub fn into_binding(self) -> (Option<PermissionRequest>, Option<String>) {
+        match self {
+            Self::Ordinary => (None, None),
+            Self::Request { request, .. } => (Some(request), None),
+            Self::Question { card_id, .. } => (None, Some(card_id)),
+        }
+    }
+}
+
+/// INVARIANT: A prepared id resolves on its own thread, after the last restore.
 pub async fn prepared_ask(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     questions: &serde_json::Value,
 ) -> Result<PreparedAsk, String> {
-    let texts = question_texts(questions);
-    let Some(request_id) = texts.iter().find(|t| t.starts_with(CARD_ID_PREFIX)) else {
+    let Some(entries) = questions.as_array() else {
         return Ok(PreparedAsk::Ordinary);
     };
-    if texts.len() != 1 {
-        return Err(
-            "Ask a permission request on its own: one question, whose text is the \
-                    request id and nothing else."
-                .to_string(),
-        );
+    let Some(request_id) = entries
+        .iter()
+        .filter_map(crate::engine::question_parsing::question_text)
+        .find(|t| t.starts_with(CARD_ID_PREFIX) || t.starts_with(QUESTION_CARD_PREFIX))
+    else {
+        return Ok(PreparedAsk::Ordinary);
+    };
+    let is_question_card = request_id.starts_with(QUESTION_CARD_PREFIX);
+    if entries.len() != 1 {
+        let kind = if is_question_card {
+            "prepared question card"
+        } else {
+            "permission request"
+        };
+        return Err(format!(
+            "Ask a {kind} on its own: one question, whose text is the id and nothing else."
+        ));
     }
-    let row: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(concat!(
+    if entries[0]
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|option| option.get("emits").is_some_and(|value| !value.is_null()))
+    {
+        return Err(if is_question_card {
+            "Bind option events when you run `lucidos prepare-question`, not on the native question call."
+        } else {
+            "Option events require an ordinary question card."
+        }.into());
+    }
+    if is_question_card {
+        return resolve_question_card(pool, thread_id, request_id).await;
+    }
+    resolve_permission_request(pool, thread_id, &request_id).await
+}
+
+async fn resolve_question_card(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    card_id: String,
+) -> Result<PreparedAsk, String> {
+    let questions = sqlx::query_scalar(concat!(
+        "SELECT payload->'questions' FROM events \
+         WHERE aggregate_id = $1 AND event_type = 'QuestionCardPrepared' \
+           AND payload->>'card_id' = $2 AND sequence > ",
+        crate::restore_floor_sql!(),
+        " ORDER BY sequence DESC LIMIT 1"
+    ))
+    .bind(thread_id.to_string())
+    .bind(&card_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Could not read the prepared question card: {e}"))?
+    .ok_or_else(|| {
+        format!(
+        "No prepared question card {card_id} exists on this thread. Run `lucidos prepare-question` \
+         on this thread, then ask with the id it prints."
+    )
+    })?;
+    Ok(PreparedAsk::Question { card_id, questions })
+}
+
+async fn resolve_permission_request(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    request_id: &str,
+) -> Result<PreparedAsk, String> {
+    let row: Option<(Value, Value)> = sqlx::query_as(concat!(
         "SELECT payload->'request', payload->'card' FROM events \
          WHERE aggregate_id = $1 AND event_type = 'PermissionRequestPrepared' \
            AND payload->>'request_id' = $2 \

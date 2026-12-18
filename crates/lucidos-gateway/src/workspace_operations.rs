@@ -14,14 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
-use crate::auth::AuthenticatedLocalProcess;
-use crate::error::ApiError;
 use crate::gateway_protocol::{
     AuthenticatedGateway, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL, OPERATIONS_PROTOCOL,
 };
-use crate::registry::Workspace;
 use crate::remote_gateways::RemoteGateway;
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth::AuthenticatedLocalProcess;
+use lucidos_gateway_base::error::ApiError;
+use lucidos_gateway_base::registry::Workspace;
 
 const TIMEOUT: Duration = lucidos_gateway_stamp::workspace_operation::ENGINE_HOP_TIMEOUT;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -377,7 +377,7 @@ pub(crate) async fn receive_peer(
     let now = lucidos_gateway_stamp::now_unix();
     let text = signature_text(&signed.envelope, issued)?;
     if now.abs_diff(issued) > lucidos_gateway_stamp::WINDOW_SECS
-        || !crate::auth::ct_eq(mac, &crate::relay::sign(credential, &text))
+        || !lucidos_gateway_base::auth::ct_eq(mac, &crate::relay::sign(credential, &text))
     {
         return Err(ApiError::forbidden(
             "The peer's operation signature does not verify.",
@@ -567,10 +567,10 @@ async fn dispatch(
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let response = tokio::time::timeout(
         TIMEOUT,
-        crate::engine_hop::send(
+        lucidos_gateway_base::engine_hop::send(
             &address,
             request,
-            crate::engine_hop::Credential::Local(state.local_token()),
+            lucidos_gateway_base::engine_hop::Credential::Local(state.local_token()),
         ),
     )
     .await
@@ -578,7 +578,7 @@ async fn dispatch(
         ApiError::bad_gateway("The target operation timed out; its outcome may be uncertain.")
     })?
     .map_err(|error| {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] Could not dispatch a routed operation to the target engine: {error}"
         );
         ApiError::bad_gateway("Could not reach and verify the target workspace's engine.")

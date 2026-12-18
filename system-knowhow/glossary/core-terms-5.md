@@ -74,18 +74,20 @@ On a *coding-agent thread* the engine records each read as `CodingAgentInputRead
 
 On a *Lucidos Agent* thread a message is read once the agent starts its turn, or takes it into the running one. What a caller says on a call carries no marker.
 
-Until read, a queued message offers **Edit** and a bin, on a Lucidos Agent or Claude Code thread. The bin takes it back. Edit takes it back into the compose box, text and images, so resending puts it at the back of the queue. Once read, both refuse and say so. Codex cannot take a message back, so its queued messages offer neither.
+Unread mid-turn steering messages offer **Edit** and a bin on Lucidos Agent, Claude Code, Pi and Copilot threads, but not on Codex threads. Messages held behind an open permission card (`queued_for_permission`) offer both on all four coding agents, including Codex. The bin removes the message. **Edit** puts its text and images back in the compose box, so resending puts it at the back of the queue. Both actions refuse once the agent reads the message.
 
 A Claude Code process can stop before it reads a queued message, as when Lucidos restarts under it. The next session then sends the message again, with a note that it is late. Until the agent reads it, it stays queued and removable (ADR 0506).
 
 ### Reasoning effort
-How hard a *model* is told to think before it answers, chosen beside the model in the picker and in **Settings → Models**. Six levels: Off, Low, Med, High, X-High, Max.
+How hard a *model* is told to think before it answers. The chat *rung control* picks the model and effort together. Chat has six levels: Off, Low, Med, High, X-High, Max.
+
+Codex offers **Persistent** for GPT-6.3 Astra only. This mode lets Codex continue reasoning across tool calls on a longer time budget. Its rung is off by default.
 
 Which levels a model offers depends on its *provider* as much as the model. Gemini stops at High, since every level above sends an identical request. OpenAI before GPT-5.6 stops at X-High. A non-OpenAI OpenAI-compatible server stops at High: X-High is OpenAI's own word, and a third party answers 400.
 
 A level the model lacks snaps to the nearest one it offers, ties going up. So switching model never quietly spends less thought than you asked for.
 
-Chat remembers a level per model, set in **Settings → Models** (the `chat_reasoning_efforts` *preference*). A model you never set one for runs at its *default effort*, and the picker's **Default** row returns a model to it. Switching a thread to another model never carries the old model's level along.
+Chat remembers a level per model, set in **Settings → Models** (the `chat_reasoning_efforts` *preference*). The picker there has a **Default** row that restores the model's *default effort*. The chat *rung control* lists model and effort pairs and has no **Default** row. Switching models never carries over the previous model's level.
 
 ### Default effort
 The *reasoning effort* a model runs at when nothing stored names one: the level its *provider* documents as the default, for example Medium for Opus 5.5 and High for Opus 5. Each row in the *model registry* carries it, and `manage_models` `list` shows it. A model whose provider documents none runs at "Provider default": Lucidos sends no level, and the provider picks. A background task keeps its own level on its recommended models, and runs any other model at that model's default effort. A coding-agent pick that names a model and no effort runs at that model's default effort too.
@@ -118,6 +120,10 @@ Every token a *theme* can tune, with its group, a description, its default in ea
 
 ### Theme mode
 Light, dark, or system (follow the OS): the `theme-mode` *preference*, per device. The shell and every app frame paint the resolved value as `data-theme-mode` on `<html>`. Distinct from a *theme*, which picks the colours a mode paints.
+
+### Voice language
+The language Lucidos speaks on calls. **Automatic** follows the caller and keeps the last clear language for short, ambiguous replies.
+Choose a fixed language in Settings → Models → Voice for the next call. Locale still controls written replies.
 
 ### Technical literacy
 How technical the user is, and so how technical the words are in every answer. Three levels, shown on every card as **Keep it plain** (non-technical), **Technical** and **I write software** (developer). It is the *response style*'s second part. The first chat asks for it during first-run setup. It can also be set in the *setup interview*, by telling the agent, or in Settings (row **How technical**). It reaches chat and *triggers* from the next message, and a *coding-agent thread* or a voice call from its next start.

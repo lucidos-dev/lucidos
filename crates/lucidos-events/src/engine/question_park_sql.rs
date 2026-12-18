@@ -1,4 +1,79 @@
+use serde::Deserialize;
+use sqlx::types::Json;
 use uuid::Uuid;
+
+use crate::engine::thread_events::permission::legacy::LegacyLane;
+
+pub const TRIGGER_START_SETTLED_EVENT_TYPES: &[&str] = &[
+    "SessionStarted",
+    "ResponseGenerated",
+    "ResponseFailed",
+    "ResponseCanceled",
+    "ResponseAborted",
+];
+
+fn trigger_start_settled_event_types_sql() -> &'static str {
+    static SQL: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| quoted_list(TRIGGER_START_SETTLED_EVENT_TYPES.iter().copied()));
+    &SQL
+}
+
+pub fn coding_trigger_start_card_sql(alias: &str) -> String {
+    use crate::engine::thread_events::{
+        permission::{action_wire, Action},
+        EventChannel,
+    };
+
+    static ACTIONS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let trigger = action_wire(Action::StartTriggerCodingAgent)
+            .expect("permission actions serialize as strings");
+        let billing = action_wire(Action::ContinueOnMeteredBilling)
+            .expect("permission actions serialize as strings");
+        format!("'{trigger}', '{billing}'")
+    });
+    format!(
+        "(COALESCE({alias}.payload->'permission_request'->>'action', '') IN ({}) \
+          AND COALESCE({alias}.payload->>'channel', '') = '{}')",
+        *ACTIONS,
+        EventChannel::CODING_AGENT.as_str()
+    )
+}
+
+pub fn overtaken_trigger_start_sql(alias: &str) -> String {
+    format!(
+        "({card} AND EXISTS (SELECT 1 FROM events later
+            WHERE later.aggregate_id = {alias}.aggregate_id
+              AND later.sequence > COALESCE((
+                  SELECT min(queued.sequence) FROM events queued
+                   WHERE queued.aggregate_id = {alias}.aggregate_id
+                     AND queued.event_type = 'UserQuestionQueued'
+                     AND queued.payload->>'tool_use_id' = {alias}.payload->>'tool_use_id'
+              ), {alias}.sequence)
+              AND later.event_type IN ({settled})))",
+        card = coding_trigger_start_card_sql(alias),
+        settled = trigger_start_settled_event_types_sql(),
+    )
+}
+
+pub async fn trigger_start_overtaken(
+    conn: &mut sqlx::PgConnection,
+    thread_id: Uuid,
+    tool_use_id: &str,
+) -> Result<bool, sqlx::Error> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT EXISTS (SELECT 1 FROM events q
+              WHERE q.aggregate_id = $1 AND q.event_type IN ({CARD_EVENT_TYPES_SQL})
+                AND q.payload->>'tool_use_id' = $2 AND {overtaken})",
+            overtaken = overtaken_trigger_start_sql("q")
+        )
+    });
+    sqlx::query_scalar(&SQL)
+        .bind(thread_id.to_string())
+        .bind(tool_use_id)
+        .fetch_one(conn)
+        .await
+}
 
 pub fn unanswered_question_exists_sql(id_expr: &str) -> String {
     format!(
@@ -8,12 +83,9 @@ pub fn unanswered_question_exists_sql(id_expr: &str) -> String {
 }
 
 pub const PERMISSION_PROMPT_EVENT_TYPES: [(&str, &str); 3] = [
-    (
-        "CodingAgentPermissionRequest",
-        "CodingAgentPermissionResolved",
-    ),
-    ("CommandPermissionRequested", "CommandPermissionResolved"),
-    ("McpPermissionRequested", "McpPermissionResolved"),
+    LegacyLane::CodingAgent.event_types(),
+    LegacyLane::Command.event_types(),
+    LegacyLane::Mcp.event_types(),
 ];
 
 pub fn unresolved_permission_prompt_exists_sql(id_expr: &str) -> String {
@@ -64,26 +136,42 @@ pub fn open_posted_card_before_sql(alias: &str, id_expr: &str, before_expr: &str
             format!("AND later.sequence < {before_expr}"),
         )
     };
+    let later = format!(
+        "SELECT 1 FROM events later WHERE later.thread_id = {alias}.thread_id \
+         AND later.sequence > {alias}.sequence {fence}"
+    );
     format!(
-        "({alias}.aggregate_id = {id_expr} AND {alias}.event_type = 'UserQuestionAsked' {posted} \
-          AND NOT EXISTS (SELECT 1 FROM events later \
-            WHERE later.aggregate_id = {id_expr} AND later.sequence > {alias}.sequence {fence} \
-              AND (CASE WHEN {engine_raised} \
-                     THEN (later.event_type = 'UserQuestionAnswered' \
-                           AND later.payload->>'tool_use_id' = {alias}.payload->>'tool_use_id') \
-                     ELSE {closes} END)))",
+        "({alias}.thread_id = ({id_expr})::uuid AND {alias}.event_type = 'UserQuestionAsked' {posted} \
+          AND CASE WHEN {engine_raised} THEN NOT EXISTS ({later} \
+            AND later.event_type = 'UserQuestionAnswered' \
+            AND later.payload->>'tool_use_id' = {alias}.payload->>'tool_use_id') \
+          ELSE NOT EXISTS ({later} AND {closes}) END)",
         engine_raised = engine_raised_card_sql(alias),
         closes = closes_question_sql(alias, "later"),
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OpenCardKind {
     AgentQuestion,
     HookInput,
     PreparedRequest,
     EngineRequest,
-    PermissionPrompt,
+    PermissionPrompt {
+        #[serde(rename = "prompt_type", deserialize_with = "deserialize_prompt_lane")]
+        lane: LegacyLane,
+    },
+}
+
+fn deserialize_prompt_lane<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<LegacyLane, D::Error> {
+    let event_type = String::deserialize(de)?;
+    LegacyLane::ALL
+        .into_iter()
+        .find(|lane| lane.requested_event() == event_type)
+        .ok_or_else(|| serde::de::Error::custom("unknown permission prompt type"))
 }
 
 impl OpenCardKind {
@@ -104,66 +192,33 @@ pub async fn agent_question_open(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    Ok(open_cards(&mut conn, thread_id)
+    Ok(open_cards(pool, thread_id)
         .await?
         .iter()
         .any(|card| card.kind.asked_by_the_agent()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OpenCard {
     pub id: String,
     pub sequence: i64,
+    #[serde(flatten)]
     pub kind: OpenCardKind,
+    pub payload: serde_json::Value,
 }
 
-fn open_card_rows_sql(fence: &str) -> String {
-    format!(
-        "SELECT c.payload->>'tool_use_id' AS id, c.sequence, \
-           CASE WHEN c.payload ? 'hook_input' THEN 'hook_input' \
-                WHEN {engine_raised} THEN 'engine_request' \
-                WHEN c.payload ? 'permission_request' THEN 'prepared_request' \
-                ELSE 'agent_question' END AS kind \
-         FROM events c WHERE {posted} {fence} \
-         UNION ALL \
-         SELECT c.payload->>'request_id', c.sequence, 'permission_prompt' \
-         FROM events c WHERE c.aggregate_id = $1 {fence} AND {prompts}",
-        engine_raised = engine_raised_card_sql("c"),
-        posted = open_posted_card_sql("c", "$1"),
-        prompts = unresolved_permission_prompt_sql("c"),
-    )
-}
+pub const OPEN_CARDS_SQL: &str = "SELECT open_cards FROM thread_summaries WHERE thread_id = $1";
 
-fn open_card_kind(wire: &str) -> OpenCardKind {
-    match wire {
-        "hook_input" => OpenCardKind::HookInput,
-        "engine_request" => OpenCardKind::EngineRequest,
-        "prepared_request" => OpenCardKind::PreparedRequest,
-        "permission_prompt" => OpenCardKind::PermissionPrompt,
-        _ => OpenCardKind::AgentQuestion,
-    }
-}
-
-pub async fn open_cards(
-    conn: &mut sqlx::PgConnection,
+/// Read the current cards in posting order from one summary row.
+pub async fn open_cards<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     thread_id: Uuid,
 ) -> Result<Vec<OpenCard>, sqlx::Error> {
-    let rows: Vec<(Option<String>, i64, String)> = sqlx::query_as(&format!(
-        "SELECT id, sequence, kind FROM ({}) o ORDER BY sequence",
-        open_card_rows_sql("")
-    ))
-    .bind(thread_id.to_string())
-    .fetch_all(conn)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, sequence, kind)| OpenCard {
-            id: id.unwrap_or_default(),
-            sequence,
-            kind: open_card_kind(&kind),
-        })
-        .collect())
+    Ok(sqlx::query_scalar::<_, Json<Vec<OpenCard>>>(OPEN_CARDS_SQL)
+        .bind(thread_id)
+        .fetch_optional(executor)
+        .await?
+        .map_or_else(Vec::new, |Json(cards)| cards))
 }
 
 pub async fn open_card(
@@ -180,26 +235,21 @@ pub async fn open_permission_card_exists(
     open_permission_card_before(conn, thread_id, None).await
 }
 
+/// Whether a permission card is open now and was posted before the fence.
 pub async fn open_permission_card_before(
     conn: &mut sqlx::PgConnection,
     thread_id: Uuid,
     before: Option<i64>,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(&format!(
-        "SELECT EXISTS (SELECT 1 FROM ({}) o WHERE o.kind NOT IN ('agent_question','hook_input'))",
-        open_card_rows_sql("AND ($2::bigint IS NULL OR c.sequence < $2)")
-    ))
-    .bind(thread_id.to_string())
-    .bind(before)
-    .fetch_one(conn)
-    .await
+    Ok(open_cards(conn, thread_id).await?.into_iter().any(|card| {
+        card.kind.holds_typed_messages() && before.is_none_or(|fence| card.sequence < fence)
+    }))
 }
 
 pub fn open_card_exists_sql(id_expr: &str) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM events oc WHERE {}) OR {})",
-        open_posted_card_sql("oc", id_expr),
-        unresolved_permission_prompt_exists_sql(id_expr)
+        "EXISTS (SELECT 1 FROM thread_summaries cards WHERE cards.thread_id = ({id_expr})::uuid \
+         AND cards.open_cards <> '[]'::jsonb)"
     )
 }
 
@@ -210,7 +260,7 @@ pub async fn open_card_exists(
     thread_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar::<_, bool>(&format!("SELECT {}", open_card_exists_sql("$1")))
-        .bind(thread_id.to_string())
+        .bind(thread_id)
         .fetch_one(conn)
         .await
 }

@@ -1,15 +1,25 @@
 import { setAppUpdateProgressHandler } from './appUpdateProgressEvents';
 export { startAppUpdateProgress, stopAppUpdateProgress } from './appUpdateProgressEvents';
-import { showToast, removeToast, clientOfferedRelease, latestTauriAppNotes, appUpdateCheckError, appUpdateCheckInFlight, appUpdateProgress, lucidosRelease, relayedUpdate, releaseCheck, settingsScrollTarget } from '../store';
+import { showToast, removeToast, clientOfferedRelease, latestTauriAppNotes, appUpdateCheckError, appUpdateCheckInFlight, appUpdateProgress, lucidosRelease, relayedUpdate, releaseCheck, settingsScrollTarget, updateRelay, type RelayedUpdate } from '../store';
 import { isNewerVersion } from '../../utils/version';
 import type { ToastAction } from '../types';
 import { packagedUpdateVersion } from '../packagedUpdate';
-import { relayAvailable, relayClientReady } from '../updateRelay';
-import { refreshUpdateRelay, resumeRelayedUpdate, watchRelayedUpdate, type RelayNews } from './update-relay';
+import {
+  confirmRelayedUpdate,
+  loadRelayedUpdate,
+  RELAY_GIVE_UP_MS,
+  relayAvailable,
+  relayClientReady,
+  saveRelayedUpdate,
+  type RelayNews,
+} from '../updateRelay';
+import { refreshUpdateRelay, resumeRelayedUpdate, watchRelayedUpdate } from './update-relay';
 import { openWhatsNew, openSettingsSubview } from './menu';
 import { isTauri, thisDeviceIsMobile } from '../../utils/platform';
 import { errorDetail } from '../../utils/errorDetail';
-import { requestUpdateRelay, requestUpdateCheck } from '../../api/client/control';
+import { generateUuid } from '../../utils/uuid';
+import { isTransportError } from '../../api/client/_core';
+import { GatewayError, requestUpdateRelay, requestUpdateCheck } from '../../api/client/control';
 import {
   checkAppUpdate,
   installAppUpdateAndRestart,
@@ -28,6 +38,7 @@ const RELAY_DID_NOT_RUN =
   'The desktop app did not run the update. Make sure Lucidos is open on that Mac, then try again.';
 
 let installing = false;
+let startingRelay = false;
 let lastOfferedVersion: string | null = null;
 let inFlightCheck: Promise<UpdateCheckVerdict> | null = null;
 
@@ -41,7 +52,7 @@ export type UpdateCheckVerdict =
 function offerAppUpdate(version: string): void {
   if (thisDeviceIsMobile()) return;
   const route = updateRoute(true);
-  const follow = () => { void followUpdateRoute(route); };
+  const follow = () => { void followUpdateRoute(route, version); };
   const action: ToastAction = route === 'install'
     ? { label: 'Update & restart', variant: 'confirm', onClick: follow }
     : route === 'relay'
@@ -151,13 +162,13 @@ export function updateControlLabel(route: UpdateRoute, checking: boolean): strin
   return route === 'check' ? 'Check for Updates' : 'How to Update';
 }
 
-export async function followUpdateRoute(route: UpdateRoute): Promise<void> {
+export async function followUpdateRoute(route: UpdateRoute, targetVersion?: string | null): Promise<void> {
   if (route === 'install') {
     await installAppUpdate();
     return;
   }
   if (route === 'relay') {
-    await relayUpdateToDesktop();
+    await relayUpdateToDesktop(targetVersion);
     return;
   }
   if (route === 'check') {
@@ -244,32 +255,60 @@ export async function installAppUpdate(): Promise<void> {
   }
 }
 
+function couldHaveStartedRelay(error: unknown): boolean {
+  return isTransportError(error)
+    || (error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError'))
+    || (error instanceof GatewayError && (error.status === 0 || error.status >= 500));
+}
 
-export async function relayUpdateToDesktop(): Promise<void> {
-  if (relayedUpdate.value) return;
+function relayRequestFailed(reason: string): void {
+  showToast(`Couldn't update the desktop app: ${reason}`, 'error', { key: UPDATE_TOAST_KEY });
+}
+
+export async function relayUpdateToDesktop(targetVersion?: string | null): Promise<void> {
+  if (relayedUpdate.value || startingRelay) return;
   const fromVersion = releaseCheck.value?.current_version;
   if (!fromVersion) {
-    showToast("Couldn't update the desktop app: the running version is not known yet", 'error', {
-      key: UPDATE_TOAST_KEY,
-    });
+    relayRequestFailed('the running version is not known yet');
     return;
   }
-  let ticket;
+  const clientRequestId = generateUuid();
+  let marker: RelayedUpdate = {
+    id: null,
+    version: targetVersion ?? packagedUpdateVersion(),
+    fromVersion,
+    since: Date.now(),
+    clientRequestId,
+    previousRequestId: updateRelay.value?.request?.id ?? null,
+  };
+  const prior = loadRelayedUpdate();
+  const savedUnconfirmed = !prior || Date.now() - prior.since >= RELAY_GIVE_UP_MS;
+  startingRelay = true;
+  if (savedUnconfirmed) saveRelayedUpdate(marker);
   try {
-    ticket = await requestUpdateRelay();
-  } catch (e) {
-    showToast(`Couldn't update the desktop app: ${errorDetail(e)}`, 'error', { key: UPDATE_TOAST_KEY });
-    return;
+    try {
+      marker = confirmRelayedUpdate(marker, await requestUpdateRelay(clientRequestId));
+    } catch (e) {
+      if (!couldHaveStartedRelay(e)) {
+        if (savedUnconfirmed && loadRelayedUpdate()?.clientRequestId === clientRequestId) {
+          saveRelayedUpdate(null);
+        }
+        relayRequestFailed(errorDetail(e));
+        return;
+      }
+      marker = { ...marker, requestError: errorDetail(e) };
+    }
+    watchRelayedUpdate(marker, handleRelayNews);
+    handleAppUpdateProgress({ version: marker.version, phase: 'checking' });
+  } finally {
+    startingRelay = false;
   }
-  handleAppUpdateProgress({ version: ticket.version, phase: 'checking' });
-  watchRelayedUpdate(
-    { id: ticket.id, version: ticket.version, fromVersion, since: Date.now() },
-    handleRelayNews,
-  );
 }
 
 export function resumeUpdateRelay(): void {
-  resumeRelayedUpdate(handleRelayNews);
+  if (startingRelay) return;
+  const marker = resumeRelayedUpdate(handleRelayNews);
+  if (marker) handleAppUpdateProgress({ version: marker.version, phase: 'checking' });
 }
 
 function handleRelayNews(news: RelayNews): void {
@@ -280,6 +319,8 @@ function handleRelayNews(news: RelayNews): void {
   appUpdateProgress.value = null;
   if (news.kind === 'succeeded') {
     showToast(`The desktop app is now on Lucidos ${news.version}`, 'success', { key: UPDATE_TOAST_KEY });
+  } else if (news.requestError !== undefined) {
+    relayRequestFailed(news.requestError);
   } else {
     showToast(RELAY_DID_NOT_RUN, 'error', { key: UPDATE_TOAST_KEY });
   }

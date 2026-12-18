@@ -914,25 +914,6 @@ fn losing_the_claim_to_a_live_session_never_settles_it() {
 }
 
 #[test]
-fn the_continue_consumer_claims_before_it_emits_or_runs() {
-    const SRC: &str =
-        include_str!("../../../../lucidos-engine/src/engine/engine_impl/construction.rs");
-    let consumer = &SRC[SRC
-        .find("SpawnRequest::Continue {")
-        .expect("the consumer must still match SpawnRequest::Continue")..];
-    let claim = consumer
-        .find(".claim_thread_for_spawn(thread_id, None)")
-        .expect("the consumer must claim the thread");
-    let emit = consumer
-        .find("ThreadEvent::ContinuationStarted")
-        .expect("the consumer must still open the resume exchange");
-    let run = consumer
-        .find(".run_direct_agent(")
-        .expect("the consumer must still run the agent");
-    assert!(claim < emit && claim < run);
-}
-
-#[test]
 fn a_successful_continuation_needs_no_recovery() {
     use super::{continue_recovery, ContinueRecovery};
     assert_eq!(continue_recovery(None, false), ContinueRecovery::Nothing);

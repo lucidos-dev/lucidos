@@ -10,12 +10,11 @@ async fn rebuild_missing_from_events_recovers_applied_change() {
     let change_id = Uuid::new_v4();
     start_cc_thread(&bus, thread).await;
 
-    emit(
-        &bus,
-        thread,
-        aggregate_proposed(change_id, "branch-rebuild", "/r"),
-    )
-    .await;
+    let mut proposal = aggregate_proposed(change_id, "branch-rebuild", "/r");
+    if let ThreadEvent::ChangeProposed { commit_sha, .. } = &mut proposal {
+        *commit_sha = Some("certified-commit".into());
+    }
+    emit(&bus, thread, proposal).await;
     emit(
         &bus,
         thread,

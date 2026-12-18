@@ -504,6 +504,7 @@ async fn test_cc_child_stale_resume_does_not_decrement_parent() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,

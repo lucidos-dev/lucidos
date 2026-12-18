@@ -31,6 +31,7 @@ import {
   latestTauriAppNotes,
   lucidosRelease,
   releaseCheck,
+  relayedUpdate,
   updateRelay,
   whatsNewSeenRelease,
   whatsNewTargetRelease,
@@ -84,6 +85,7 @@ describe('What’s New offers a route to every release it marks', () => {
     appUpdateProgress.value = null;
     whatsNewTargetRelease.value = null;
     releaseCheck.value = gateway();
+    relayedUpdate.value = null;
   });
 
   afterEach(() => {
@@ -91,6 +93,8 @@ describe('What’s New offers a route to every release it marks', () => {
     host.remove();
     whatsNewSeenRelease.value = null;
     localStorage.removeItem('lucidos-whats-new-seen-release');
+    localStorage.removeItem('lucidos.relayed-update');
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -198,6 +202,28 @@ describe('What’s New offers a route to every release it marks', () => {
       await draw();
       expect(row('0.31.1'), `mobile=${mobile}`).toEqual({ mark: 'Newer', action: 'Update Desktop App' });
     }
+  });
+
+  it('requires the changelog release after a cut-off relay request', async () => {
+    updateRelay.value = { client: { version: '0.31.0', blocker: null }, request: null };
+    const fetch = vi.fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ release_check: gateway({ current_version: '0.31.1-rc.1' }) }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ release_check: gateway({ current_version: '0.31.1' }) }) });
+    vi.stubGlobal('fetch', fetch);
+    await draw();
+    vi.useFakeTimers();
+    await act(async () => { host.querySelector<HTMLButtonElement>('.whats-new-release-action')!.click(); });
+    expect(fetch).toHaveBeenCalledWith('/~/api/v1/control/update-relay', expect.objectContaining({ method: 'POST' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(relayedUpdate.value?.version).toBe('0.31.1');
+    expect(appUpdateProgress.value?.phase).toBe('checking');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(relayedUpdate.value).not.toBeNull();
+    expect(appUpdateProgress.value?.phase).toBe('checking');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(relayedUpdate.value).toBeNull();
+    expect(appUpdateProgress.value).toBeNull();
   });
 
   it('keeps the old answer when the desktop app cannot take it', async () => {

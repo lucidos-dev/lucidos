@@ -207,6 +207,7 @@ pub(crate) impl LucidosEngine {
             RungPick::SetModel { model, effort } => (Some(model), effort),
             RungPick::SetReasoningEffort { effort } => (None, Some(effort)),
         };
+        let picked_model = model.clone();
         self.event_bus
             .emit(crate::engine::event_bus::BusEvent::Thread {
                 thread_id,
@@ -220,11 +221,18 @@ pub(crate) impl LucidosEngine {
                 },
                 meta: crate::engine::thread_events::EventMeta {
                     channel: Some(crate::engine::thread_events::EventChannel::CODING_AGENT),
-                    actor,
+                    actor: actor.clone(),
                     ..crate::engine::thread_events::EventMeta::NONE
                 },
             })
             .await?;
+        if let Some(new_model) = picked_model.as_deref() {
+            if let Some(sessions) = self.agent_session_port() {
+                sessions
+                    .retire_open_metered_billing_card(self, thread_id, new_model, actor)
+                    .await?;
+            }
+        }
         let snapshot = self.cc_settings_snapshot(thread_id).await;
         let options = self
             .agent_registry()

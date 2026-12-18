@@ -34,11 +34,17 @@ enum Resolver {
 #[derive(Debug)]
 pub(crate) struct BuiltinProxy {
     pub name: &'static str,
-    pub default_base_url: Option<&'static str>,
     resolver: Resolver,
 }
 
 impl BuiltinProxy {
+    fn default_base_url(&self) -> Option<&'static str> {
+        match self.resolver {
+            Resolver::Local => Some(prefs::LOCAL_BASE_URL.default_text()),
+            _ => crate::engine::http_model_usage::default_model_base_url(self.billing_provider()),
+        }
+    }
+
     pub(crate) const fn billing_provider(&self) -> BillingProvider {
         match self.resolver {
             Resolver::Anthropic => BillingProvider::Anthropic,
@@ -58,42 +64,34 @@ impl BuiltinProxy {
 pub(crate) const BUILTIN_PROXIES: [BuiltinProxy; 8] = [
     BuiltinProxy {
         name: "anthropic",
-        default_base_url: Some(ANTHROPIC_API_BASE_URL),
         resolver: Resolver::Anthropic,
     },
     BuiltinProxy {
         name: "claude-gateway",
-        default_base_url: None,
         resolver: Resolver::ClaudeGateway,
     },
     BuiltinProxy {
         name: "local",
-        default_base_url: Some(prefs::LOCAL_BASE_URL.default_text()),
         resolver: Resolver::Local,
     },
     BuiltinProxy {
         name: "openai",
-        default_base_url: Some(OPENAI_DEFAULT_BASE_URL),
         resolver: Resolver::OpenAi,
     },
     BuiltinProxy {
         name: "openrouter",
-        default_base_url: Some(OPENROUTER_BASE_URL),
         resolver: Resolver::OpenRouter,
     },
     BuiltinProxy {
         name: TYPESAFE_CREDENTIAL_SERVICE,
-        default_base_url: Some(TYPESAFE_API_BASE_URL),
         resolver: Resolver::TypeSafe,
     },
     BuiltinProxy {
         name: "vertex",
-        default_base_url: None,
         resolver: Resolver::Vertex,
     },
     BuiltinProxy {
         name: "xai",
-        default_base_url: Some(XAI_BASE_URL),
         resolver: Resolver::XAi,
     },
 ];
@@ -215,7 +213,7 @@ pub(crate) fn render_builtin_proxies_block(
     for (proxy, state) in states {
         let base = match state {
             BuiltinProxyState::Configured { base_url, .. } => Some(base_url.as_str()),
-            _ => proxy.default_base_url,
+            _ => proxy.default_base_url(),
         };
         let base_part = match base {
             Some(url) if base_includes_v1(url) => format!("{url} (base includes /v1)"),
@@ -860,7 +858,7 @@ mod tests {
     #[test]
     fn every_shipped_default_base_includes_v1() {
         for proxy in &BUILTIN_PROXIES {
-            if let Some(base) = proxy.default_base_url {
+            if let Some(base) = proxy.default_base_url() {
                 assert!(base_includes_v1(base), "{}: {base}", proxy.name);
             }
         }

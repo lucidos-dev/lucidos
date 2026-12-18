@@ -1,17 +1,18 @@
 import { test, expect, request as pwRequest } from './fixtures';
-import { navigateToApp, assertHealthy, openThreadDrawer, ensureOnThreadPane, getBaseUrl } from './helpers';
+import { navigateToApp, assertHealthy, openThreadDrawer, ensureOnThreadPane, getBaseUrl, setDevicePreference, waitForEventStream } from './helpers';
 import { psql } from './db-helpers';
 import { randomUUID } from 'crypto';
 import type { Page } from '@playwright/test';
 
-const UI_SCALE = '112.5%';
+const UI_SCALE = '112.5';
 const UI_SCALE_ROOT_PX = '18px';
 
 async function setUiScale(page: Page): Promise<void> {
-  await page.evaluate((s) => document.documentElement.style.setProperty('--user-ui-scale', s), UI_SCALE);
+  await waitForEventStream(page);
+  await setDevicePreference(page, 'ui-scale', UI_SCALE);
   await expect
     .poll(() => page.evaluate(() => getComputedStyle(document.documentElement).fontSize),
-      { timeout: 5_000, message: `the root never settled at ui-scale ${UI_SCALE}` })
+      { timeout: 10_000, message: `the root never settled at ui-scale ${UI_SCALE}%` })
     .toBe(UI_SCALE_ROOT_PX);
 }
 
@@ -78,6 +79,7 @@ test('a tapped Always allow in the Remember menu stores its grant at ui-scale 11
     await apiContext.put('/api/v1/cc-allowed-tools', { data: { contents: snapshot } }).catch(() => undefined);
     await apiContext.dispose();
     await parked;
+    await setDevicePreference(page, 'ui-scale', '100').catch(() => undefined);
     psql([
       `DELETE FROM events WHERE aggregate_id = '${threadId}'`,
       `DELETE FROM thread_summaries WHERE thread_id = '${threadId}'`,

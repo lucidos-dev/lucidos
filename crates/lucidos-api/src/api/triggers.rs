@@ -14,6 +14,7 @@ use crate::triggers::{
     ActorField, ContinueKeySpec, EventSubscription, TriggerConfig, TriggerCronExt, TriggerRun,
     TriggerRunStatus, ACTOR_FIELD_KEY,
 };
+use futures::{stream, StreamExt};
 
 #[derive(Serialize)]
 pub struct TriggerInfo {
@@ -23,6 +24,7 @@ pub struct TriggerInfo {
     pub cron_expressions: Vec<String>,
     pub timezone: String,
     pub paused: bool,
+    pub standing_instruction: bool,
     pub last_run: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run_status: Option<TriggerRunStatus>,
@@ -79,7 +81,7 @@ pub struct TriggerFolderGrantInfo {
 }
 
 impl TriggerInfo {
-    fn from_config(config: &TriggerConfig) -> Self {
+    fn from_config(config: &TriggerConfig, standing_instruction: bool) -> Self {
         let run = serde_json::to_value(&config.run).unwrap_or_else(|e| {
             log_legacy!(
                 "[Triggers] Failed to serialize run for trigger '{}': {}",
@@ -96,6 +98,7 @@ impl TriggerInfo {
             cron_expressions: config.schedule.clone(),
             timezone: config.timezone.clone(),
             paused: config.paused,
+            standing_instruction,
             last_run: config.last_run.map(|t| t.to_rfc3339()),
             last_run_status: config.last_run_status,
             next_run: next_runs.first().map(|t| t.to_rfc3339()),
@@ -329,8 +332,17 @@ pub(super) async fn list_triggers(State(state): State<AppState>) -> Json<Trigger
 }
 
 pub(super) async fn read_triggers(state: &AppState) -> TriggersListResponse {
+    use crate::engine::standing_instruction::carries_standing_instruction;
+
+    let pool = &state.pool;
     let configs = state.scheduler.list_trigger_configs().await;
-    let triggers: Vec<TriggerInfo> = configs.iter().map(TriggerInfo::from_config).collect();
+    let triggers = stream::iter(configs.into_iter().map(|config| async move {
+        let authorized = carries_standing_instruction(pool, None, Some(&config.id)).await;
+        TriggerInfo::from_config(&config, authorized)
+    }))
+    .buffered(8)
+    .collect()
+    .await;
     TriggersListResponse { triggers }
 }
 
@@ -425,18 +437,20 @@ async fn refuse_agent_chat_pick(
     headers: &HeaderMap,
     model: Option<&str>,
     effort: Option<&str>,
+    provider: Option<&str>,
+    continuing: bool,
 ) -> Result<(), String> {
     let origin = crate::api::actor::user_actor(headers, None);
     if !super::intelligence_ladder::is_agent_caller(headers, origin.as_ref()) {
         return Ok(());
     }
-    crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
+    crate::runtime::intelligence_ladder::check_trigger_agent_pick(
         &state.pool,
         &state.engine.model_routes(),
-        state.engine.agent_registry(),
-        crate::runtime::intelligence_ladder::LadderSurface::Chat,
         model,
         effort,
+        provider,
+        continuing,
     )
     .await
 }
@@ -619,6 +633,8 @@ pub(super) async fn create_trigger(
         &headers,
         payload["model"].as_str(),
         payload["reasoning_effort"].as_str(),
+        payload["provider"].as_str(),
+        !payload["continue_key"].is_null(),
     )
     .await
     {
@@ -826,21 +842,6 @@ pub(super) async fn update_trigger(
             Err(e) => return Ok(ApiResult::err(e)),
         }
     }
-    if request.model.is_some() || request.reasoning_effort.is_some() {
-        let model = match &request.model {
-            Some(v) => normalize_route_setting(v.as_deref()),
-            None => existing.model.clone(),
-        };
-        let effort = match &request.reasoning_effort {
-            Some(v) => normalize_route_setting(v.as_deref()),
-            None => existing.reasoning_effort.clone(),
-        };
-        if let Err(e) =
-            refuse_agent_chat_pick(&state, &headers, model.as_deref(), effort.as_deref()).await
-        {
-            return Ok(ApiResult::err(e));
-        }
-    }
     match resolve_trigger_provider_update(
         state.engine.model_registry(),
         &existing,
@@ -864,6 +865,23 @@ pub(super) async fn update_trigger(
     }
     let mut next = existing.clone();
     next.apply_update(&update_payload);
+    if crate::runtime::intelligence_ladder::trigger_update_needs_ladder_check(
+        &update_payload,
+        next.continue_key.is_some(),
+    ) {
+        if let Err(e) = refuse_agent_chat_pick(
+            &state,
+            &headers,
+            next.model.as_deref(),
+            next.reasoning_effort.as_deref(),
+            next.provider.as_deref(),
+            next.continue_key.is_some(),
+        )
+        .await
+        {
+            return Ok(ApiResult::err(e));
+        }
+    }
     if let Err(e) = ContinueKeySpec::check_run(next.continue_key.as_ref(), &next.run)
         .and_then(|()| ActorField::check_run(next.actor.as_ref(), &next.run))
     {
@@ -1222,7 +1240,7 @@ mod tests {
             "model": "claude-opus-5", "provider": "anthropic",
         }))
         .unwrap();
-        let info = serde_json::to_value(TriggerInfo::from_config(&config)).unwrap();
+        let info = serde_json::to_value(TriggerInfo::from_config(&config, false)).unwrap();
         assert_eq!(info["provider"], "anthropic");
     }
 
@@ -1253,7 +1271,7 @@ mod tests {
             "folder_grants": [{ "folder": "/outside/reports", "device": 1, "inode": 10 }],
         }))
         .unwrap();
-        let info = serde_json::to_value(TriggerInfo::from_config(&config)).unwrap();
+        let info = serde_json::to_value(TriggerInfo::from_config(&config, false)).unwrap();
         assert_eq!(
             info["folder_grants"],
             serde_json::json!([{ "folder": "/outside/reports" }])
@@ -1278,7 +1296,7 @@ mod tests {
             "side_effect_grant": ["email"]
         }))
         .unwrap();
-        let info = serde_json::to_value(TriggerInfo::from_config(&config)).unwrap();
+        let info = serde_json::to_value(TriggerInfo::from_config(&config, false)).unwrap();
         assert_eq!(
             info["program_grants"],
             serde_json::json!([
@@ -1327,7 +1345,7 @@ mod tests {
             "run": { "type": "intent", "intent": "x" },
         }))
         .unwrap();
-        let info = serde_json::to_value(TriggerInfo::from_config(&config)).unwrap();
+        let info = serde_json::to_value(TriggerInfo::from_config(&config, false)).unwrap();
         assert_eq!(info["coding_agent_grant"], serde_json::json!(false));
     }
 
@@ -1339,7 +1357,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(config.app_id, None);
-        let info = serde_json::to_value(TriggerInfo::from_config(&config)).unwrap();
+        let info = serde_json::to_value(TriggerInfo::from_config(&config, false)).unwrap();
         assert_eq!(info["app_id"], "trigger-workflow");
     }
 
@@ -1430,6 +1448,31 @@ mod tests {
             config.app_id.clone()
         };
         assert_eq!(app_id.as_deref(), Some("trigger-workflow"));
+        let unowned = TriggerConfig::from_created_payload(&serde_json::json!({
+            "trigger_id": "unowned", "name": "Unowned", "schedule": ["0 0 8 * * *"],
+            "timezone": "UTC", "run": { "type": "intent", "intent": "x" },
+        }))
+        .unwrap();
+        state
+            .engine
+            .trigger_configs
+            .write()
+            .unwrap()
+            .insert(unowned.id.clone(), unowned);
+        let Json(list) = list_triggers(State(state.clone())).await;
+        let auth: std::collections::BTreeMap<_, _> = list
+            .triggers
+            .into_iter()
+            .map(|trigger| {
+                let wire = serde_json::to_value(trigger).unwrap();
+                (
+                    wire["name"].as_str().unwrap().to_owned(),
+                    wire["standing_instruction"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(auth["Morning"], true);
+        assert_eq!(auth["Unowned"], false);
         crate::test_support::teardown_test_db(&db).await;
     }
 

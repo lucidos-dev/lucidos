@@ -102,6 +102,7 @@ Lucidos is prompt-first: events as single source of truth, versioned artifacts i
 - **Broadcast and subscribe — never direct coupling.** Backend: state changes go through EventBus; consumers (SSE, projections, side effects) subscribe. Frontend: state flows through signals + SSE; components react to signal changes, never reach into other components or store internals. If you import a consumer into a producer, you've broken the pattern.
 - **System events are individual variants, never wrappers.** Each event type is its own `SystemEvent` enum variant. Grouping is provided by `aggregate()` ("trigger", "app", …), not by `event_type: String` discriminators.
 - **Rust is the source of truth for event types.** `SystemEvent` + `#[serde(tag = "type", content = "data")]` produces the wire format. Frontend handles the same names — no translation layers, no meta-events, no "entity changed" wrappers.
+- **The engine owns primitives; repositories own flows** (ADRs 0505, 0746). Dogfood Lucidos's own process (planning, review, hardening, release) as another repository would. It lives in `scripts/`, skills and flow text, and it posts domain events. The engine gains only what every repository needs. Each plan states this in its `Layer Placement` section.
 
 ## Environment Variables
 

@@ -34,7 +34,7 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
 
 - **Results classified from output text.** Flag a recipe that treats text starting with `Error:` as proof a tool failed. Check its recorded `outcome` and `failure_kind`, or the legacy `success` bit. See `system-knowhow/thread-events/concrete-payload-shapes-selected-3.md` § `ToolResult`.
 
-- **Trigger grant writes assumed to wake the thread.** Default trigger grant cards save quietly. Pass `wake_on_grant_answer: true` or `--wake-on-grant-answer true` only when the calling thread must follow up after an answer. See `system-knowhow/triggers/grouping-triggers.md`.
+- **Program or folder grant writes assumed to wake the thread.** These grant requests save quietly by default. Pass `wake_on_grant_answer: true` or `--wake-on-grant-answer true` only when the calling thread must follow up after an answer. Coding-agent start cards settle the pending start as part of answering. See `system-knowhow/triggers/grouping-triggers.md`.
 
 - Broken references: missing `knowhow:` ID, missing script path, manifest pointing at a deleted asset.
 
@@ -70,6 +70,11 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
 - **Relay openings counted as a thread's own card history.** `SubThreadCardOpened`
   carries routing metadata in the `sub_thread_card` aggregate. Read the source
   thread's events to audit the original card and its resolution.
+- **Review workflows parsing legacy prose verdicts.** Query `ReviewVerdictRecorded`
+  by type and match the returned review thread IDs, cycle label, round and range.
+  Each validated finding carries `category` and `severity`.
+  See `system-knowhow/lucidos-cli/subcommands-15.md`.
+- **Hardening flows assuming `main` or bare SHAs.** Parent-forked integrated sub-threads resolve their review base through `lucidos hardened base`. `lucidos hardened reviewed-heads` also emits `<fork_sha>..<head_sha>` ranges alongside bare SHAs. Flag scripts assuming `main` or bare SHAs as **stale**.
 - **Coding-agent sources.** SQL accepts `coding_agent` and legacy
   `claude_code`. The API channel stays `claude_code`.
 - **Historical path compared with a current thread summary.** A workspace move

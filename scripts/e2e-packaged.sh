@@ -30,6 +30,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+# shellcheck source=scripts/lib/storage_root.sh
+source "$SCRIPT_DIR/lib/storage_root.sh"
 # shellcheck source=scripts/lib/loopback_curl.sh
 source "$SCRIPT_DIR/lib/loopback_curl.sh"
 

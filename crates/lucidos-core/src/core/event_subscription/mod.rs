@@ -101,7 +101,7 @@ pub enum SubscriptionSurface {
 
 pub fn is_subscribable(event: &ThreadEvent) -> bool {
     !event.is_per_token_streaming()
-        && !event.is_side_question_event()
+        && !ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES.contains(&event.event_type())
         && !event.is_engine_turn_idle()
 }
 
@@ -142,11 +142,9 @@ pub fn validate_subscribable_event_type(
              condition on `name`)."
         ));
     }
-    if ThreadEvent::SIDE_QUESTION_EVENT_TYPES.contains(&name) {
+    if ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES.contains(&name) {
         return Err(format!(
-            "'{name}' records a side question, which no agent, trigger or \
-             event wait ever sees. It is dropped before any subscriber, so a \
-             subscription on it can never match."
+            "'{name}' is transcript-only. Triggers and event waits cannot subscribe to it."
         ));
     }
     if surface == SubscriptionSurface::Trigger && is_wait_only_event_type(name) {

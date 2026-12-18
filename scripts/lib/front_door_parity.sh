@@ -8,9 +8,9 @@
 # ── WHY THIS EXISTS ──────────────────────────────────────────────────────────
 #
 # A *publish route* is any path a piped run would curl back from its own origin
-# and execute. `install.sh` and `uninstall.sh`, when piped, have no checkout:
-# they fetch their helper libs and each other from the origin they were served
-# from and run the result. Cloudflare Pages answers an unknown path with the SPA
+# and execute. There are two, `/install.sh` and `/uninstall.sh`: each front door
+# carries its helper libs inline, and `install.sh --uninstall` fetches the
+# uninstaller from its own origin. Cloudflare Pages answers an unknown path with the SPA
 # fallback (the landing page) at status 200, so a missing route is not a 404, it
 # is "pipe a web page into sh". That is the 2026-07-29 clean-machine failure the
 # whole front-door gate exists to prevent.
@@ -28,11 +28,10 @@
 #
 # ── WHAT IT READS, AND WHAT IT DELIBERATELY DOES NOT ─────────────────────────
 #
-# The route set for an origin is derived from THAT ORIGIN'S OWN served
-# `install.sh` and `uninstall.sh`, exactly as the CI rung-1 sniff does. It is
-# never read from the tree this script lives in and never hardcoded, so a route
-# added to the installers is covered the day it ships rather than the day
-# somebody remembers to update a list here.
+# It reads each origin's OWN served `install.sh` and `uninstall.sh`, exactly as
+# the CI rung-1 sniff does, never the tree this script lives in. Each served
+# front door must pin its own origin and must fetch no helper code: a copy
+# that still sources a lib from the origin runs code its reader never read.
 #
 # That distinction is load-bearing when this runs in CI. The `front-door` jobs
 # take no checkout at all, so that they can know nothing about the tree they
@@ -57,9 +56,9 @@
 # ── FAIL CLOSED ──────────────────────────────────────────────────────────────
 #
 # Every parse and every precondition exits non-zero rather than reporting
-# parity: an origin serving no installer, an installer that is HTML, a lib
-# declaration that scrapes to nothing, an unparsable or foreign-pinned
-# `LUCIDOS_INSTALL_URL`. A comparison that could not be made must never read as
+# parity: an origin serving no installer, an installer that is HTML, a served
+# front door that fetches helper code, an unparsable or foreign-pinned self
+# URL. A comparison that could not be made must never read as
 # "the two origins agree".
 #
 # Offline-tested by scripts/lib/front_door_parity_test.sh (file:// origins).
@@ -207,28 +206,17 @@ fdp_probe() {
     rm -f "$tmp"
 }
 
-# fdp_derive_libs <served-script>: the helper-lib file names a piped run of this
-# script would fetch, one per line.
-#
-# Scraped off the declaration sites rather than pinned here, so the set stays
-# correct when it changes. Three shapes are read, covering both scripts:
-#
-#   ^LUCIDOS_LIBS=   install.sh's download-path list
-#   _source_libs     install.sh's launch/register path (source_service_lib)
-#   $base/           the literal fetch inside uninstall.sh's own
-#                    source_service_lib, which install.sh does NOT declare.
-#                    Reading it here is what keeps the uninstaller's helper from
-#                    being covered only by coincidence (its one lib, service.sh,
-#                    happens to be in install.sh's list today).
-#
-# `install.sh` and `uninstall.sh` are filtered out: they are top-level routes in
-# their own right, and both appear as `.sh` tokens on lines that also carry a
-# lib-base expression.
-fdp_derive_libs() {
-    grep -E '^LUCIDOS_LIBS=|_source_libs |\$\{?base\}?/' "$1" 2>/dev/null \
-        | grep -oE '[A-Za-z0-9_]+\.sh' \
-        | grep -vxE 'install\.sh|uninstall\.sh' \
-        | sort -u
+# The publish routes: the two front doors. Each carries its helper libs inline
+# (scripts/sync-installer-libs.sh), so a piped run fetches nothing else.
+FDP_ROUTES="/install.sh /uninstall.sh"
+
+# fdp_fetched_code <served-script>: every code line through which a served
+# front door would fetch or source helper code, numbered. Empty means it runs
+# only what it carries. Comment lines are skipped: the inlined blocks name
+# their source lib in a comment.
+fdp_fetched_code() {
+    grep -nE '^[[:space:]]*(\.|source)[[:space:]]|scripts/lib' "$1" 2>/dev/null \
+        | grep -vE '^[0-9]+:[[:space:]]*#' || true
 }
 
 # fdp_parse_pinned_url <served-script> <var-name>: the URL a served script bakes
@@ -238,14 +226,42 @@ fdp_parse_pinned_url() {
     grep -m1 "^$2=" "$1" 2>/dev/null | sed -e 's/.*:-//' -e 's/}"$//' -e 's/"$//'
 }
 
-# fdp_derive_routes <origin> <workdir>: the publish routes a piped run FROM THIS
-# ORIGIN would fetch, one path per line, or non-zero with a diagnosis.
+# fdp_check_front_door <origin> <file> <var-name> <route>: a served front door
+# must pin <var-name> at exactly <origin><route>, and must fetch no helper
+# code. Non-zero with a diagnosis otherwise.
 #
-# Fetches the origin's own install.sh + uninstall.sh into <workdir> and reads
-# the route set out of them. Every step fails closed.
-fdp_derive_routes() {
-    local origin="$1" work="$2"
-    local code served install_url u_install_url lib_base expected libs count name
+# EQUALITY, never a prefix match: with two origins under one apex a prefix
+# match is vacuous, and a script pinned at the other origin would re-fetch
+# itself, or the uninstaller, from there.
+fdp_check_front_door() {
+    local origin="$1" file="$2" var="$3" route="$4" pinned hits
+    pinned="$(fdp_parse_pinned_url "$file" "$var")"
+    case "$pinned" in
+        http*://*"$route"|file://*"$route") ;;
+        *)
+            echo "ERROR: could not parse $var out of $origin$route (got '$pinned')." >&2
+            echo "       This must never silently pass, so it fails closed." >&2
+            return 1 ;;
+    esac
+    if [ "$pinned" != "$origin$route" ]; then
+        echo "ERROR: $origin$route pins $var at $pinned, not $origin$route." >&2
+        echo "       A piped run from this origin would fetch its follow-up script from somewhere else." >&2
+        return 1
+    fi
+    hits="$(fdp_fetched_code "$file")"
+    if [ -n "$hits" ]; then
+        echo "ERROR: $origin$route fetches or sources helper code at run time:" >&2
+        printf '%s\n' "$hits" | sed 's/^/         /' >&2
+        echo "       A piped run would execute code its reader never saw. Publish the self-contained" >&2
+        echo "       front door from the release tree; its helper libs are inlined." >&2
+        return 1
+    fi
+}
+
+# fdp_check_origin <origin> <workdir>: validate what <origin> serves as its
+# front doors, or non-zero with a diagnosis. Every step fails closed.
+fdp_check_origin() {
+    local origin="$1" work="$2" code served
 
     code="$(fdp_fetch "$origin/install.sh" "$work/install.sh")"
     served="$(fdp_classify "$work/install.sh" "$code")"
@@ -253,82 +269,34 @@ fdp_derive_routes() {
         shell) ;;
         *)
             echo "ERROR: $origin/install.sh does not serve a shell script (got $served, HTTP $code)." >&2
-            echo "       The route set for this origin cannot be derived, so no parity claim can be made about it." >&2
+            echo "       Nothing can be said about this origin, so no parity claim can be made about it." >&2
             echo "       For the RC origin this usually means the front door has never been published, or was reset:" >&2
             echo "       re-arm it with 'release.sh --push-rc <version>' (rc_front_door_arm) before reading anything into this." >&2
             return 1 ;;
     esac
+    fdp_check_front_door "$origin" "$work/install.sh" LUCIDOS_INSTALL_URL /install.sh || return 1
 
-    # The lib base a piped run would really hit, resolved the same way
-    # _source_libs resolves it. EQUALITY against this origin, never a prefix
-    # match: with two origins under one apex a prefix match is vacuous, and an
-    # installer pinned at the other origin would make every path probed below
-    # the wrong path.
-    install_url="$(fdp_parse_pinned_url "$work/install.sh" LUCIDOS_INSTALL_URL)"
-    case "$install_url" in
-        http*://*/install.sh|file://*/install.sh) ;;
-        *)
-            echo "ERROR: could not parse LUCIDOS_INSTALL_URL out of $origin/install.sh (got '$install_url')." >&2
-            echo "       This must never silently pass, so it fails closed." >&2
-            return 1 ;;
-    esac
-    lib_base="${install_url%/install.sh}/scripts/lib"
-    expected="$origin/scripts/lib"
-    if [ "$lib_base" != "$expected" ]; then
-        echo "ERROR: $origin/install.sh points its helper-lib fetch at $lib_base, not $expected." >&2
-        echo "       A piped install from this origin would source its libs from somewhere else, so comparing" >&2
-        echo "       this origin's script paths against the other's would compare the wrong things." >&2
-        return 1
-    fi
-
-    libs="$(fdp_derive_libs "$work/install.sh")"
-    count="$(printf '%s\n' "$libs" | grep -c . || true)"
-    if [ "${count:-0}" -lt 2 ]; then
-        echo "ERROR: scraped only ${count:-0} helper lib name(s) from $origin/install.sh." >&2
-        echo "       Its lib declaration changed shape and this scrape needs updating; it must never check nothing." >&2
-        return 1
-    fi
-
-    # The uninstaller is a publish route AND a second script with fetches of its
-    # own, so its lib declarations join the set. A soft 404 here is reported by
-    # the comparison rather than fatally: "the uninstaller is missing at one
-    # origin" is precisely the divergence this script exists to name, and dying
-    # here would report it as an unrelated derivation failure.
+    # A soft 404 here is reported by the comparison rather than fatally: "the
+    # uninstaller is missing at one origin" is precisely the divergence this
+    # script exists to name. A served uninstaller is held to the same rules.
     code="$(fdp_fetch "$origin/uninstall.sh" "$work/uninstall.sh")"
     if [ "$(fdp_classify "$work/uninstall.sh" "$code")" = "shell" ]; then
-        u_install_url="$(fdp_parse_pinned_url "$work/uninstall.sh" LUCIDOS_INSTALL_URL)"
-        case "$u_install_url" in
-            http*://*/install.sh|file://*/install.sh)
-                if [ "${u_install_url%/install.sh}/scripts/lib" != "$expected" ]; then
-                    echo "ERROR: $origin/uninstall.sh points its service.sh fetch at ${u_install_url%/install.sh}/scripts/lib, not $expected." >&2
-                    return 1
-                fi ;;
-            *)
-                echo "ERROR: could not parse LUCIDOS_INSTALL_URL out of $origin/uninstall.sh (got '$u_install_url')." >&2
-                echo "       This must never silently pass, so it fails closed." >&2
-                return 1 ;;
-        esac
-        libs="$(printf '%s\n%s\n' "$libs" "$(fdp_derive_libs "$work/uninstall.sh")" | grep . | sort -u)"
+        fdp_check_front_door "$origin" "$work/uninstall.sh" LUCIDOS_UNINSTALL_SELF_URL /uninstall.sh || return 1
     fi
-
-    printf '/install.sh\n/uninstall.sh\n'
-    for name in $libs; do
-        printf '/scripts/lib/%s\n' "$name"
-    done
 }
 
 # fdp_compare <prod-url> <rc-url>: the whole check. Prints the route table and
 # the verdict; returns 0 when the two front doors agree (warnings allowed) and 1
-# on a divergence or on any failure to derive.
+# on a divergence or on any failure to check an origin.
 fdp_compare() {
     # Strip EVERY trailing slash, not one: "<origin>//install.sh" would soft-404
-    # into a confusing HTML diagnosis, and the lib-base EQUALITY check below
-    # would fail against a base that is really correct. Same normalisation the
+    # into a confusing HTML diagnosis, and the pin EQUALITY check below
+    # would fail against a pin that is really correct. Same normalisation the
     # workflow's own origin validation does.
     local prod="$1" rc="$2"
     while [ "${prod%/}" != "$prod" ]; do prod="${prod%/}"; done
     while [ "${rc%/}" != "$rc" ]; do rc="${rc%/}"; done
-    local work prod_routes rc_routes union path sp sr
+    local work path sp sr
     local fatal=0 warned=0 label
 
     fdp_require_access "$prod" || return 1
@@ -338,19 +306,13 @@ fdp_compare() {
     mkdir -p "$work/prod" "$work/rc"
     : > "$work/verdicts"
 
-    echo "==> Deriving the publish routes each origin's OWN scripts would fetch"
+    echo "==> Checking the front doors each origin serves"
     echo "    production: $prod"
     echo "    candidate:  $rc"
     echo
 
-    prod_routes="$(fdp_derive_routes "$prod" "$work/prod")" || { rm -rf "$work"; return 1; }
-    rc_routes="$(fdp_derive_routes "$rc" "$work/rc")" || { rm -rf "$work"; return 1; }
-
-    echo "    production declares: $(printf '%s' "$prod_routes" | tr '\n' ' ')"
-    echo "    candidate declares:  $(printf '%s' "$rc_routes" | tr '\n' ' ')"
-    echo
-
-    union="$(printf '%s\n%s\n' "$prod_routes" "$rc_routes" | grep . | sort -u)"
+    fdp_check_origin "$prod" "$work/prod" || { rm -rf "$work"; return 1; }
+    fdp_check_origin "$rc" "$work/rc" || { rm -rf "$work"; return 1; }
 
     # Probe ONCE per route and keep the verdicts, rather than re-fetching for
     # the detail pass below. Halves the requests, and more importantly means the
@@ -359,7 +321,7 @@ fdp_compare() {
     # which has none.
     echo "==> What each origin actually serves"
     printf '    %-34s %-12s %-12s %s\n' ROUTE PRODUCTION CANDIDATE VERDICT
-    for path in $union; do
+    for path in $FDP_ROUTES; do
         sp="$(fdp_probe "$prod" "$path")"
         sr="$(fdp_probe "$rc" "$path")"
         printf '%s\t%s\t%s\n' "$path" "$sp" "$sr" >> "$work/verdicts"
@@ -393,10 +355,8 @@ fdp_compare() {
             echo "       change in this repository can turn this green."
         elif [ "$sr" = "shell" ] && [ "$sp" != "shell" ]; then
             echo "WARNING: $prod$path is not a shell script (it is $sp), but $rc$path is."
-            echo "         Expected while a candidate that ADDS this route is in flight: production gets it at"
-            echo "         publish. Not expected otherwise, and it becomes a hard failure the moment the release"
-            echo "         publishes, because production's own installer will then declare a route production does"
-            echo "         not serve. Make sure the publisher's production route discovery knows about $path."
+            echo "         The candidate is ahead of production. The front-door job reds on production's missing"
+            echo "         route in this same run. Make sure the publisher's production route discovery knows about $path."
         elif [ "$sp" != "shell" ] && [ "$sr" != "shell" ]; then
             echo "WARNING: neither front door serves $path (production: $sp, candidate: $sr)."
             echo "         The two agree, so this is not a divergence. It is the front-door job's verdict to give,"

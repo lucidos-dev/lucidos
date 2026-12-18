@@ -3,7 +3,11 @@ use super::bulk_limits::{bulk_threshold_error, BulkContext, MAX_BULK_BYTES};
 use crate::core::oauth::{self, AccountLookupError, UrlAccount};
 use crate::core::WriteAnnouncement;
 use crate::core::{auth_header_value, credential_for_url, OAuthStore};
+use crate::engine::http_model_usage::{
+    model_host_provider, ModelRequest, RequestEvidence, Upstream,
+};
 use crate::engine::thread_events::http_tool_failure;
+use crate::engine::{AuxCapture, ContextPurpose};
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use sqlx::PgPool;
@@ -90,6 +94,23 @@ pub(crate) async fn read_response_body(response: reqwest::Response) -> reqwest::
     response.bytes().await
 }
 
+async fn read_metered_body(
+    response: reqwest::Response,
+    model_request: Option<ModelRequest<'_>>,
+    capture: &AuxCapture,
+) -> reqwest::Result<Bytes> {
+    let Some(model_request) = model_request else {
+        return read_response_body(response).await;
+    };
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = read_response_body(response).await?;
+    if let Some(call) = model_request.observe(status, &headers, &bytes) {
+        call.record(capture).await;
+    }
+    Ok(bytes)
+}
+
 /// The OAuth access token `http_request` sends to `provider`, refreshed first.
 ///
 /// INVARIANT: Only an unconnected account allows sending without its token.
@@ -130,12 +151,22 @@ pub(crate) impl LucidosEngine {
         args: &serde_json::Value,
         thread_id: uuid::Uuid,
     ) -> Result<HttpDelivery, BoxError> {
-        let method = args["method"].as_str().unwrap_or("GET");
-        let url = args["url"].as_str().unwrap_or("");
-        if url.is_empty() {
-            return Err("URL is required".into());
-        }
         let client = build_http_tool_client(HTTP_TOOL_REQUEST_TIMEOUT)?;
+        self.execute_http_tool_with_client(args, thread_id, client)
+            .await
+    }
+
+    async fn execute_http_tool_with_client(
+        &self,
+        args: &serde_json::Value,
+        thread_id: uuid::Uuid,
+        client: reqwest::Client,
+    ) -> Result<HttpDelivery, BoxError> {
+        let method = args["method"].as_str().unwrap_or("GET");
+        let url = args["url"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .ok_or("URL is required")?;
         let mut request = match method {
             "GET" => client.get(url),
             "POST" => client.post(url),
@@ -222,21 +253,39 @@ pub(crate) impl LucidosEngine {
         };
 
         let request = request.build().map_err(reqwest::Error::without_url)?;
+        let upstream = model_host_provider(request.url()).map(Upstream::Direct);
+        let request_body = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .unwrap_or_default();
+        let capture = AuxCapture::new(&self.event_bus, thread_id, ContextPurpose::Proxy)
+            .for_trigger_fire(crate::scheduler::user_tasks::current_trigger_id());
         let mut attempts = 0;
         let mut failures = Vec::new();
-        let response = loop {
+        let (response, model_request) = loop {
             let mut next = request
                 .try_clone()
                 .ok_or("HTTP request cannot be retried")?;
             *next.headers_mut() = headers.clone();
-            let (outcome, reason, error_response) = match client.execute(next).await {
-                Ok(response) if response.status().is_success() => break response,
+            let wire_method = next.method().clone();
+            let evidence = upstream.map(|_| RequestEvidence::on_wire(&next));
+            let (outcome, reason, error_response, model_request) = match client.execute(next).await
+            {
                 Ok(response) => {
+                    let model_request = upstream.zip(evidence).and_then(|(upstream, evidence)| {
+                        evidence
+                            .after_response(&wire_method, response.url())
+                            .for_upstream(upstream, request.url().path(), request_body)
+                    });
+                    if response.status().is_success() {
+                        break (response, model_request);
+                    }
                     let status = response.status().as_u16();
                     (
                         AttemptOutcome::Status(status),
                         http_tool_failure(status),
                         Some((status, response)),
+                        model_request,
                     )
                 }
                 Err(e) => (
@@ -250,12 +299,13 @@ pub(crate) impl LucidosEngine {
                     }
                     .to_owned(),
                     None,
+                    None,
                 ),
             };
             attempts += 1;
             if attempts > MAX_RETRIES || !retry_allowed(method, outcome) {
                 if let Some((status, response)) = error_response {
-                    let snippet = match read_response_body(response).await {
+                    let snippet = match read_metered_body(response, model_request, &capture).await {
                         Ok(bytes) => String::from_utf8_lossy(&bytes)
                             .chars()
                             .take(500)
@@ -298,7 +348,7 @@ pub(crate) impl LucidosEngine {
                 .into());
             }
         }
-        let body_bytes = read_response_body(response)
+        let body_bytes = read_metered_body(response, model_request, &capture)
             .await
             .map_err(|e| format!("Request failed reading response body: {}", e.without_url()))?;
 
@@ -684,6 +734,149 @@ mod tests {
             }
         });
         (addr, hit)
+    }
+
+    #[tokio::test]
+    async fn http_model_usage_is_persisted_before_delivery() {
+        use crate::test_support::{
+            boot_mock_engine, in_engine_child, setup_test_db, teardown_test_db,
+        };
+        use serde_json::{json, Value};
+
+        if !in_engine_child(
+            "engine::tools::http::tests::http_model_usage_is_persisted_before_delivery",
+        )
+        .await
+        {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let known = "data: {\"model\":\"served-model\",\"usage\":{\"prompt_tokens\":9}}\n\n";
+        for (status, path, request_body, reply_body, save, expected) in [
+            (
+                reqwest::StatusCode::OK,
+                "/v1/responses",
+                json!({"model":"test-model"}),
+                known.as_bytes(),
+                true,
+                Some(("test-model", Some(9))),
+            ),
+            (
+                reqwest::StatusCode::OK,
+                "/v1/responses",
+                json!({"model":"test-model"}),
+                b"finished",
+                false,
+                Some(("test-model", None)),
+            ),
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                "/v1/responses",
+                json!({"model":"test-model"}),
+                known.as_bytes(),
+                false,
+                Some(("test-model", Some(9))),
+            ),
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                "/v1/responses",
+                json!({"model":"test-model"}),
+                b"refused",
+                false,
+                None,
+            ),
+            (
+                reqwest::StatusCode::OK,
+                "/v1/threads/example/messages",
+                json!({"model":"test-model"}),
+                b"created",
+                false,
+                None,
+            ),
+            (
+                reqwest::StatusCode::OK,
+                "/v1/audio/speech",
+                json!({"model":"tts-1-hd", "input":"Héllo"}),
+                b"\xff\xf3audio",
+                true,
+                Some(("tts-1-hd", Some(5))),
+            ),
+        ] {
+            let thread = uuid::Uuid::new_v4();
+            let request_body = request_body.to_string();
+            let expected_request = request_body.clone();
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |req: axum::extract::Request| {
+                    let expected_request = expected_request.clone();
+                    async move {
+                        assert_eq!(req.uri().path(), path);
+                        assert_eq!(
+                            axum::body::to_bytes(req.into_body(), 1024).await.unwrap(),
+                            expected_request.as_bytes()
+                        );
+                        (
+                            status,
+                            [("content-type", "application/octet-stream")],
+                            reply_body,
+                        )
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let host = "api.openai.com";
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .no_proxy()
+                .resolve(host, addr)
+                .build()
+                .unwrap();
+            let args = json!({
+                "method": "POST",
+                "url": format!("http://{host}:{}{path}", addr.port()),
+                "body": request_body,
+                "temp_path": save.then_some("metered-reply.bin"),
+            });
+            let result = engine
+                .execute_http_tool_with_client(&args, thread, client)
+                .await;
+            let rows: Vec<Value> = sqlx::query_scalar("SELECT payload FROM events WHERE event_type = 'ContextCaptured' AND thread_id = $1")
+                .bind(thread).fetch_all(&pool).await.unwrap();
+            assert_eq!(rows.len(), usize::from(expected.is_some()));
+            if let Some((model, input)) = expected {
+                assert_eq!(rows[0]["provider"], "openai");
+                assert_eq!(rows[0]["model"], model);
+                assert_eq!(rows[0]["usage"]["input_tokens"].as_u64(), input);
+                assert_eq!(
+                    rows[0]["cost_unknown"].as_bool().unwrap_or(false),
+                    input.is_none()
+                );
+            }
+            if save {
+                assert!(result.unwrap().text.starts_with("[SAVED]"));
+                let path = format!("{}/metered-reply.bin", crate::core::TMP_DIR);
+                let (_, full_path) = engine.resolve_data_path(&path).unwrap();
+                assert_eq!(std::fs::read(full_path).unwrap(), reply_body);
+            } else if status.is_success() {
+                assert_eq!(result.unwrap().text.as_bytes(), reply_body);
+            } else {
+                let failure = result.unwrap_err();
+                assert_eq!(
+                    failure.downcast_ref::<HttpStatusFailure>().unwrap().status,
+                    status.as_u16()
+                );
+                assert!(failure
+                    .to_string()
+                    .contains(std::str::from_utf8(reply_body).unwrap().trim_end()));
+            }
+            server.abort();
+        }
+        engine.pool().close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
     }
 
     #[tokio::test]

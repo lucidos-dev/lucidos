@@ -41,7 +41,7 @@ let openIntent: string | null = null;
 
 export function takeTerminalOpenIntent(threadId: string): boolean {
   const wanted = openIntent === threadId;
-  openIntent = null;
+  if (wanted) openIntent = null;
   return wanted;
 }
 

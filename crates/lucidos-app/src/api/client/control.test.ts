@@ -10,6 +10,8 @@ import {
   stopWorkspace,
   restoreBackup,
   getGatewayStatus,
+  requestUpdateRelay,
+  GatewayError,
   reloadGateway,
   openWorkspace,
   parseWorkspaceNameFromArchive,
@@ -43,6 +45,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   localStorage.removeItem(DEVICE_ID_KEY);
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 function headersOf(mock: ReturnType<typeof vi.fn>, call = 0): Record<string, string> {
@@ -185,9 +188,49 @@ describe('control client', () => {
     );
     const status = await getGatewayStatus();
     expect(String(mock.mock.calls[0][0])).toBe('/~/api/v1/control/gateway/status');
+    expect(mock.mock.calls[0][1]?.cache).toBe('no-store');
     expect(status.update_available).toBe(true);
     expect(status.build_id).toBe('abc123');
     expect(status.packaged).toBe(false);
+  });
+
+  it('correlates a relay POST and preserves a refusal’s HTTP status and reason', async () => {
+    const mock = withFetch(async () => Response.json({ error: 'desktop is not open' }, { status: 409 }));
+    const result = requestUpdateRelay('browser-ticket');
+    await expect(result).rejects.toBeInstanceOf(GatewayError);
+    await expect(result).rejects.toMatchObject({ status: 409, message: 'desktop is not open' });
+    expect(mock).toHaveBeenCalledWith('/~/api/v1/control/update-relay', expect.objectContaining({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_request_id: 'browser-ticket' }),
+    }));
+  });
+
+  it.each([
+    { label: 'status', call: getGatewayStatus, timeout: 10_000 },
+    { label: 'relay POST', call: () => requestUpdateRelay('browser-ticket'), timeout: 20_000 },
+  ])('bounds the entire $label request and preserves known HTTP error statuses', async ({ call, timeout }) => {
+    vi.useFakeTimers();
+    const hang = new Promise<never>(() => {});
+    const mock = withFetch(() => hang);
+    for (const status of [null, 200, 409, 503]) {
+      const json = vi.fn(() => hang);
+      if (status !== null) {
+        mock.mockImplementationOnce(async () => {
+          await new Promise(resolve => setTimeout(resolve, timeout / 2));
+          return { ok: status === 200, status, statusText: '', json };
+        });
+      }
+      const result = call();
+      const rejected = status !== null && status >= 400
+        ? expect(result).rejects.toMatchObject({ name: 'GatewayError', status, message: `HTTP ${status}` })
+        : expect(result).rejects.toMatchObject({ name: 'TimeoutError' });
+      await vi.advanceTimersByTimeAsync(timeout - 1);
+      if (status !== null) expect(json).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      await rejected;
+      expect(mock.mock.lastCall?.[1]?.signal.aborted).toBe(true);
+    }
   });
 
   it('reports packaged=true from the gateway status (picker hides the dev reload control)', async () => {

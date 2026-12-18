@@ -67,7 +67,7 @@ Lucidos source change.
 An OAuth client registration is identified by its provider name **plus** its
 auth type. Pass `dropbox` to `request_credential` with
 `auth_type: "oauth_client"` and it is stored as exactly `dropbox`. The Add
-Credential form in Settings > Accounts does the same.
+Credential form in Settings → Accounts does the same.
 
 The type marks it, so the name needs no namespace. The same provider can hold
 two credentials: a plain `dropbox` API key and the `dropbox` app registration

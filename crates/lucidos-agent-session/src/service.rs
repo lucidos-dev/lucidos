@@ -15,7 +15,9 @@ use crate::engine::agent_session::external_watchdog;
 use crate::engine::agent_session::run_session::run::RunAgentSessionExt;
 use crate::engine::agent_session::runtime_helpers::RuntimeHelpersExt;
 use crate::engine::agent_session::side_question::AgentSessionSideQuestionExt;
+use crate::engine::agent_session::spawn_gate::metered_billing;
 use crate::engine::agent_session::spawn_gate::remote_start::{self, RemoteStartGateExt};
+use crate::engine::agent_session::spawn_gate::trigger_start;
 use crate::engine::agent_session::withdraw::WithdrawExt;
 use crate::engine::bash_background::CompletionDelivery;
 use crate::engine::change_ops::apply_claim::ApplyClaim;
@@ -329,6 +331,57 @@ impl AgentSessionPort for AgentSessionServiceImpl {
 
     async fn begin_allowed_starts_on_startup(&self, engine: &Arc<LucidosEngine>) {
         remote_start::begin_allowed_starts_on_startup(engine).await;
+        trigger_start::recover_answers(engine).await;
+        metered_billing::recover_answers(engine).await;
+    }
+
+    async fn settle_trigger_start_answer(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        card_id: &str,
+    ) {
+        trigger_start::settle_answer(engine, thread_id, card_id).await;
+    }
+
+    async fn settle_metered_billing_answer(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        card_id: &str,
+    ) {
+        metered_billing::settle_answer(engine, thread_id, card_id).await;
+    }
+
+    async fn gate_metered_billing_admission(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        origin_id: Uuid,
+        coding_agent: crate::runtime::CodingAgent,
+        model: Option<&str>,
+        explicit_effort: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        metered_billing::gate_holding_turn_start(
+            engine,
+            thread_id,
+            origin_id,
+            coding_agent,
+            model,
+            explicit_effort,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn retire_open_metered_billing_card(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        new_model: &str,
+        actor: Option<MessageOrigin>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        metered_billing::retire_open_for_model_change(engine, thread_id, new_model, actor).await
     }
 
     async fn withdraw_coding_agent_input(

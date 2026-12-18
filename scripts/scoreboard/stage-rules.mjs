@@ -61,7 +61,9 @@ function planOnlyStage(kind) {
   return kind === 'design' ? 'planning' : 'ready-to-build';
 }
 
-export function extendStageMap(base, { stages = [], rules = [], reemitted = {}, evidence = {} }) {
+export function extendStageMap(base, {
+  stages = [], rules = [], reemitted = {}, evidence = {}, globalTypes = [], observeConditions = base.observeConditions,
+}) {
   const order = base.stages.slice();
   for (const { after, ...stage } of stages) {
     const at = order.findIndex((s) => s.name === after);
@@ -73,6 +75,8 @@ export function extendStageMap(base, { stages = [], rules = [], reemitted = {}, 
     rules: [...rules, ...base.rules],
     reemitted: { ...base.reemitted, ...reemitted },
     evidence: mergeEvidence(base.evidence, evidence),
+    globalTypes: new Set([...(base.globalTypes ?? []), ...globalTypes]),
+    observeConditions,
   };
 }
 
@@ -94,7 +98,7 @@ export function deriveChanges(events, { map, observedAt }) {
   const threads = new Map();
   const global = [];
   for (const event of ordered) {
-    if (event.thread == null) global.push(event);
+    if (event.thread == null || map.globalTypes?.has(event.type)) global.push(event);
     else (threads.get(event.thread) || threads.set(event.thread, []).get(event.thread)).push(event);
   }
   const landingsByRepo = new Map();
@@ -112,12 +116,13 @@ export function deriveChanges(events, { map, observedAt }) {
     }
   }
   const observedBuilds = global.filter((e) => e.type === 'EngineBuildCompleted' && toMs(e.at) <= now);
+  const observeConditions = map.observeConditions?.(global, now);
   return units
-    .map(({ unit, armed, applied, repo }) => ({
-      ...deriveUnit(unit, { map, now, armed, global, applied, observedBuilds, landings: landingsByRepo.get(repo) ?? [] }),
-      applied,
-      repo,
-    }))
+    .map(({ unit, armed, applied, repo }) => {
+      const change = deriveUnit(unit, { map, now, armed, global, applied, observedBuilds, landings: landingsByRepo.get(repo) ?? [] });
+      if (observeConditions) change.conditions.push(...observeConditions(change));
+      return { ...change, applied, repo };
+    })
     .sort((a, b) => a.events[0].seq - b.events[0].seq);
 }
 

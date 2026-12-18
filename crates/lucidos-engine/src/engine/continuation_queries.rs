@@ -33,6 +33,23 @@ pub fn continuation_superseded_events_sql() -> String {
 /// can drive. Emit on DB errors so a transient read failure cannot silently
 /// drop the resume.
 pub async fn thread_has_unactuated_continuation(pool: &PgPool, thread_id: Uuid) -> bool {
+    has_unactuated_continuation(pool, thread_id, None).await
+}
+
+pub async fn thread_has_unactuated_start_approval(pool: &PgPool, thread_id: Uuid) -> bool {
+    has_unactuated_continuation(
+        pool,
+        thread_id,
+        Some(crate::engine::continuation_reason::OWNER_ALLOWED_START_REASON),
+    )
+    .await
+}
+
+async fn has_unactuated_continuation(
+    pool: &PgPool,
+    thread_id: Uuid,
+    anchored_reason: Option<&str>,
+) -> bool {
     sqlx::query_scalar::<_, bool>(&format!(
         "SELECT EXISTS ( \
              SELECT 1 FROM events e \
@@ -42,6 +59,8 @@ pub async fn thread_has_unactuated_continuation(pool: &PgPool, thread_id: Uuid) 
                AND e.aggregate = 'thread' \
                AND t.source IN ('coding_agent', 'claude_code') \
                AND t.status = {} \
+               AND ($2::text IS NULL OR (e.payload->>'reason' = $2
+                    AND e.payload ? 'request_event_id')) \
                AND NOT EXISTS ( \
                    SELECT 1 FROM events e2 \
                    WHERE e2.aggregate_id = e.aggregate_id \
@@ -53,14 +72,11 @@ pub async fn thread_has_unactuated_continuation(pool: &PgPool, thread_id: Uuid) 
         continuation_superseded_events_sql()
     ))
     .bind(thread_id.to_string())
+    .bind(anchored_reason)
     .fetch_one(pool)
     .await
     .unwrap_or_else(|e| {
-        log_legacy!(
-            "[SpawnDispatcher] unactuated-continuation probe failed for {}: {}; emitting anyway",
-            thread_id,
-            e
-        );
+        log_legacy!("[SpawnDispatcher] unactuated-continuation probe failed for {thread_id}: {e}; emitting anyway");
         false
     })
 }

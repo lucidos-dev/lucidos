@@ -137,14 +137,25 @@ bare conditional render, or one element swapped for another (a card replaced
 by a row). Every expand and collapse rolls through `<Disclosure>`, per
 `.claude/rules/frontend.md` § Every Expand and Collapse Rolls.
 
-**Journey.** Run this when the branch adds or changes an implementation plan
-under `docs/plans/`. Compare the diff with that plan's *User Journey* and
-*Visual Decisions* sections, and flag:
+**Journey.** Run this on any diff that changes what a user sees, or a response
+or state a screen renders. A plan is not required. For each state the diff
+makes reachable, walk the step before, the screen and the step after. Flag:
 
+- Copy that describes a different entry into the same screen, or a
+  continuation that reads as failure or fallback.
+- A state type that cannot tell its entries apart, so every entry gets one copy.
+
+When the branch adds or changes an implementation plan under `docs/plans/`,
+also compare the diff with its *User Journey* and *Visual Decisions*, and flag:
+
+- A journey check the plan promised that the diff does not deliver.
 - A diff that changes what is drawn, or a step the user takes, while a section
   reads `None`.
 - A built step that departs from the planned journey: an extra step, a typed
   command where the plan had a tap, or a missing error or empty state.
+- An engine change that builds a repository's own process: a Lucidos-only
+  threshold, stop rule, prompt or step name in Rust. Compare it with the plan's
+  *Layer Placement* (ADR 0746).
 - A drawn element no visual decision covers, or one that differs from its
   picked picture.
 
@@ -182,7 +193,9 @@ look on every diff, because no script sees them:
 
 - **Glossary and knowhow drift.** A new, renamed or retired term without its
   glossary entry (`.claude/rules/glossary.md`). A `system-knowhow/` file whose
-  meaning the diff made stale, though its names still resolve.
+  meaning the diff made stale, though its names still resolve. Check drawer and
+  notification terms against the UI, coding-agent claims against each `driver.rs`,
+  and `Settings → …` breadcrumbs against `searchIndex.ts`.
 - **An untracked temporary measure.** Apply the inclusion test in
   `.claude/rules/temporary-measures.md`. A `remove after X` or `workaround
   until` comment, a new flag or kill-switch, a sunset shim, and a bare `TODO`,

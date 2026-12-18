@@ -105,6 +105,7 @@ export interface Band {
 }
 
 export interface ServedIntelligenceRung extends IntelligenceRung {
+  model_group?: string;
   label: string;
   on: boolean;
   estimated: boolean;

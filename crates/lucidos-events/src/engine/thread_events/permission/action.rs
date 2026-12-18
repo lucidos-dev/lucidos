@@ -54,6 +54,11 @@ pub enum Action {
     /// pairing's remote start setting is Ask. The engine raises it, so no
     /// agent proposes it.
     StartRemoteThread,
+    StartTriggerCodingAgent,
+    /// INVARIANT: Continuing a pinned Pi coding-agent thread when its unchanged model
+    /// moves from a served plan provider to a token-metered provider (ADR 0906).
+    /// The engine raises it, so no agent proposes it, and only an owner tap answers it.
+    ContinueOnMeteredBilling,
     /// INVARIANT: Letting an app read one OAuth provider's access token (ADR 0698).
     /// Its card records a raw credential grant, never a permission row.
     UseRawCredential,
@@ -115,6 +120,8 @@ impl Action {
             Self::GrantTriggerPrograms => "grant programs to the trigger",
             Self::GrantTriggerFolders => "grant folders to the trigger",
             Self::StartRemoteThread => "start a thread from a paired gateway on",
+            Self::StartTriggerCodingAgent => "let a trigger start a coding agent on",
+            Self::ContinueOnMeteredBilling => "continue on metered billing on",
             Self::UseRawCredential => "read a credential's plain value on",
         }
     }
@@ -168,6 +175,8 @@ impl Action {
             Self::GrantTriggerPrograms => "granting programs to a trigger",
             Self::GrantTriggerFolders => "granting folders to a trigger",
             Self::StartRemoteThread => "starting a thread from a paired gateway",
+            Self::StartTriggerCodingAgent => "letting a trigger start a coding agent",
+            Self::ContinueOnMeteredBilling => "continuing on metered billing",
             Self::UseRawCredential => "reading a credential's plain value",
         }
     }
@@ -190,6 +199,8 @@ impl Action {
                 | Self::DisarmEventHook
                 | Self::RemoveEventHook
                 | Self::StartRemoteThread
+                | Self::StartTriggerCodingAgent
+                | Self::ContinueOnMeteredBilling
                 | Self::UseRawCredential
         ) && !self.is_engine_step()
     }
@@ -208,6 +219,8 @@ impl Action {
                 | Self::GrantTriggerPrograms
                 | Self::GrantTriggerFolders
                 | Self::StartRemoteThread
+                | Self::StartTriggerCodingAgent
+                | Self::ContinueOnMeteredBilling
                 | Self::UseRawCredential
         )
     }

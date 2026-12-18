@@ -84,7 +84,7 @@ pub struct QuestionFlushes {
 struct Flushed {
     hook_tool_uses: HashSet<String>,
     mcp_flushed: u64,
-    mcp_asked: u64,
+    mcp_asks: std::collections::HashMap<String, u64>,
     loop_ended: bool,
 }
 
@@ -118,15 +118,19 @@ impl QuestionFlushes {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// INVARIANT: The card a request for `tool_use_id` asks. Called once per request
-    /// from this session's agent, since an MCP ask takes the next ordinal.
+    /// INVARIANT: An MCP ask takes one ordinal per tool use, including its retries.
     pub fn ask(&self, tool_use_id: &str) -> CardAsk {
         if !tool_use_id.starts_with(MCP_ASK_ID_PREFIX) {
             return CardAsk::ToolUse(tool_use_id.to_string());
         }
         let mut state = self.lock();
-        state.mcp_asked += 1;
-        CardAsk::McpAsk(state.mcp_asked)
+        let next = state.mcp_asks.len() as u64 + 1;
+        CardAsk::McpAsk(
+            *state
+                .mcp_asks
+                .entry(tool_use_id.to_string())
+                .or_insert(next),
+        )
     }
 
     pub async fn wait_for(&self, ask: CardAsk) {
@@ -800,7 +804,7 @@ pub fn resolve_message_images(
     workspace_path: &Path,
     hashes: &[String],
 ) -> Result<Option<Vec<crate::engine::types::ChatImage>>, BoxError> {
-    use crate::core::blobs::{compute_hash, resolve_blob, sniff_image_mime};
+    use crate::core::blobs::{compute_hash, resolve_blob, sniff_image_mime, stored_mime_matches};
     use base64::Engine as _;
 
     if hashes.is_empty() {
@@ -812,13 +816,15 @@ pub fn resolve_message_images(
             let blob = resolve_blob(workspace_path, hash)
                 .ok_or_else(|| format!("Image {hash} is missing; the message was not sent."))?;
             let bytes = std::fs::read(&blob.path)?;
-            if compute_hash(&bytes) != *hash || sniff_image_mime(&bytes) != Some(blob.mime.as_str())
-            {
+            let Some(sniffed) = sniff_image_mime(&bytes) else {
+                return Err(format!("Image {hash} is invalid; the message was not sent.").into());
+            };
+            if compute_hash(&bytes) != *hash || !stored_mime_matches(&blob.mime, sniffed) {
                 return Err(format!("Image {hash} is invalid; the message was not sent.").into());
             }
             Ok(crate::engine::types::ChatImage {
                 base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-                mime_type: blob.mime,
+                mime_type: sniffed.to_string(),
             })
         })
         .collect::<Result<Vec<_>, BoxError>>()?;
@@ -1217,6 +1223,7 @@ pub struct QuestionAsker {
     pub cc_session_id: String,
     pub channel: EventChannel,
     pub permission_request: Option<crate::engine::permission::PermissionRequest>,
+    pub prepared_card: Option<String>,
 }
 
 fn pending_question_sql(filter: &str) -> String {
@@ -1600,12 +1607,28 @@ pub async fn answered_question_recap(
     workspace: &Path,
     thread_id: Uuid,
 ) -> Option<String> {
-    let newest = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT payload->>'tool_use_id' FROM events \
-         WHERE thread_id = $1 AND event_type = 'UserQuestionAnswered' \
-         ORDER BY sequence DESC LIMIT 1",
-    )
+    let excluded_actions = vec![
+        crate::engine::permission::action_wire(
+            crate::engine::permission::Action::StartTriggerCodingAgent,
+        )
+        .ok()?,
+        crate::engine::permission::action_wire(
+            crate::engine::permission::Action::ContinueOnMeteredBilling,
+        )
+        .ok()?,
+    ];
+    let newest = sqlx::query_scalar::<_, Option<String>>(&format!(
+        "SELECT a.payload->>'tool_use_id' FROM events a
+         WHERE a.thread_id = $1 AND a.event_type = 'UserQuestionAnswered'
+           AND NOT EXISTS (
+               SELECT 1 FROM events q
+                WHERE q.thread_id = a.thread_id AND q.event_type IN ({CARD_EVENT_TYPES_SQL})
+                  AND q.payload->>'tool_use_id' = a.payload->>'tool_use_id'
+                  AND q.payload->'permission_request'->>'action' = ANY($2))
+         ORDER BY a.sequence DESC LIMIT 1",
+    ))
     .bind(thread_id)
+    .bind(&excluded_actions)
     .fetch_optional(pool)
     .await
     .unwrap_or_else(|e| {
@@ -1733,6 +1756,7 @@ pub mod aq_test_helpers {
             widget: None,
             quiet: false,
             quiet_reply: None,
+            emits: None,
         }
     }
 
@@ -1775,6 +1799,7 @@ pub mod aq_test_helpers {
                 coding_agent_folder: String::new(),
                 app_id: None,
                 integrated: false,
+                fork_sha: None,
                 review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
@@ -1829,6 +1854,7 @@ pub mod aq_test_helpers {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                prepared_card: None,
                 hook_input: None,
             },
             meta: cc_meta(),
@@ -1846,15 +1872,19 @@ pub mod aq_test_helpers {
 #[async_trait]
 pub trait EventWaitPort: Send + Sync {
     // --- QuestionWaitRegistry ---
-    async fn question_wait_register_with_more(
+    async fn question_wait_register(
         &self,
+        thread_id: Uuid,
         tool_use_id: &str,
-        has_more_in_batch: bool,
     ) -> broadcast::Receiver<AnswerPayload>;
-    async fn question_wait_notify(&self, tool_use_id: &str, payload: AnswerPayload) -> bool;
-    async fn question_wait_has_waiter(&self, tool_use_id: &str) -> bool;
-    async fn question_wait_has_more_in_batch(&self, tool_use_id: &str) -> bool;
-    async fn question_wait_forget(&self, tool_use_id: &str);
+    async fn question_wait_notify(
+        &self,
+        thread_id: Uuid,
+        tool_use_id: &str,
+        payload: AnswerPayload,
+    ) -> bool;
+    async fn question_wait_has_waiter(&self, thread_id: Uuid, tool_use_id: &str) -> bool;
+    async fn question_wait_forget(&self, thread_id: Uuid, tool_use_id: &str);
 
     // --- BackgroundBashRegistry ---
     async fn bash_spawn_task_with_extra_secrets(
@@ -2067,45 +2097,37 @@ impl QuestionWaitHandle {
         self.slot.get()
     }
 
-    pub async fn register(&self, tool_use_id: &str) -> broadcast::Receiver<AnswerPayload> {
-        self.register_with_more(tool_use_id, false).await
-    }
-
-    pub async fn register_with_more(
+    pub async fn register(
         &self,
+        thread_id: Uuid,
         tool_use_id: &str,
-        has_more_in_batch: bool,
     ) -> broadcast::Receiver<AnswerPayload> {
         self.port()
             .expect(EVENT_WAIT_UNREGISTERED)
-            .question_wait_register_with_more(tool_use_id, has_more_in_batch)
+            .question_wait_register(thread_id, tool_use_id)
             .await
     }
 
-    pub async fn notify(&self, tool_use_id: &str, payload: AnswerPayload) -> bool {
+    pub async fn notify(&self, thread_id: Uuid, tool_use_id: &str, payload: AnswerPayload) -> bool {
         match self.port() {
-            Some(p) => p.question_wait_notify(tool_use_id, payload).await,
+            Some(p) => {
+                p.question_wait_notify(thread_id, tool_use_id, payload)
+                    .await
+            }
             None => false,
         }
     }
 
-    pub async fn has_waiter(&self, tool_use_id: &str) -> bool {
+    pub async fn has_waiter(&self, thread_id: Uuid, tool_use_id: &str) -> bool {
         match self.port() {
-            Some(p) => p.question_wait_has_waiter(tool_use_id).await,
+            Some(p) => p.question_wait_has_waiter(thread_id, tool_use_id).await,
             None => false,
         }
     }
 
-    pub async fn has_more_in_batch(&self, tool_use_id: &str) -> bool {
-        match self.port() {
-            Some(p) => p.question_wait_has_more_in_batch(tool_use_id).await,
-            None => false,
-        }
-    }
-
-    pub async fn forget(&self, tool_use_id: &str) {
+    pub async fn forget(&self, thread_id: Uuid, tool_use_id: &str) {
         if let Some(p) = self.port() {
-            p.question_wait_forget(tool_use_id).await;
+            p.question_wait_forget(thread_id, tool_use_id).await;
         }
     }
 }
@@ -2116,7 +2138,8 @@ pub struct BackgroundBashHandle {
 }
 
 impl BackgroundBashHandle {
-    pub(crate) fn new(slot: PortSlot) -> Self {
+    #[doc(hidden)]
+    pub fn new(slot: PortSlot) -> Self {
         Self { slot }
     }
 
@@ -2562,8 +2585,8 @@ pub async fn emit_watchdog_continuation(
                 answers: serde_json::to_value(&retirement.answer).unwrap_or(Value::Null),
             };
             for id in retirement.tool_use_ids {
-                waiters.notify(&id, payload.clone()).await;
-                waiters.forget(&id).await;
+                waiters.notify(thread_id, &id, payload.clone()).await;
+                waiters.forget(thread_id, &id).await;
             }
         }
         Ok(None) => log_legacy!(

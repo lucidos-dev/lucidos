@@ -32,7 +32,7 @@ lucidos successor start --narrative .lucidos/handoff.md \
 |---|---|
 | `--coding-agent <claude-code\|codex\|copilot\|pi>` | this thread's backend |
 | `--coding-agent-model <id>` | this thread's model on the same backend, else the backend's default implementer. Naming this thread's model without a `[1m]` suffix keeps its exact id, `[1m]` included, so the session reads the same prompt cache |
-| `--reasoning-effort <low\|medium\|high\|xhigh\|max>` | this thread's effort on the same backend while the new model accepts it, else the backend's default implementer |
+| `--reasoning-effort <low\|medium\|high\|xhigh\|max\|persistent>` | this thread's effort on the same backend while the new model accepts it, else the backend's default implementer |
 
 Pass model ids, not picker labels. The engine refuses a model or effort the backend does not offer, before anything is recorded, with reason `implementer-not-offered` and the offered list. A model or effort the agent names must also be a rung on the intelligence ladder. Otherwise the engine refuses with reason `off-intelligence-ladder`, and the command prints the ladder. Carrying this thread's own implementer over is never refused, even off the ladder, since the owner may have picked it by hand. The command prints the implementer the session runs on.
 
@@ -42,7 +42,7 @@ What the handoff does:
 - **The current session ends with its turn**, and the successor session then starts in the same thread. Its first message is the narrative, and its `SessionStarted` records continuity `handoff`. Another message arriving first starts it too, with the narrative ahead of that message.
 - **Past the *context ceiling*, a natural turn end waits for input.** If ceiling re-entry interrupted running work, the agent’s narrative handoff starts after its turn instead. An engine brief keeps waiting. The input is a message, a finished task, a wake or a child's report. The input follows the narrative in the first message. Input that arrives meanwhile waits for the new session.
 - **The narrative ends on a "Still running" list**: the background tasks, event waits and working children the session leaves behind. Their results reach the new session.
-- **The backend may change.** A successor session can use Claude Code, Codex or Pi. The thread's backend follows its newest session.
+- **The backend may change.** A successor session can use Claude Code, Codex, Pi or Copilot. The thread's backend follows its newest session.
 - **A parent sees nothing change.** It keeps waiting on this thread, and hears from it once, at the real end.
 - **No authority is needed**, and no permission card is ever asked for. A thread can hand off only itself.
 - **Refused** for a thread that is not a coding-agent thread, or an archived thread. An *integrated sub-thread* hands off like any other: its successor session keeps the branch its parent merges. A thread with a handoff already pending is refused with reason `handoff-pending`. A handoff past the context ceiling is refused with reason `ceiling-lifted` when a person raised the ceiling first. Hand off again if you still mean to. A second request racing a handoff waits for the first, then is refused.
@@ -133,7 +133,7 @@ $ lucidos knowhow read system-knowhow/building-an-app
 [END SYSTEM-KNOWHOW]
 ```
 
-**Why this exists.** The chat Lucidos Agent loads `system-knowhow/*.md` with its in-process `load_knowhow` tool, using the same id. An *app coding-agent thread* runs in a sparse-checkout *worktree* narrowed to one `data/apps/<id>/` folder, with neither the files nor that tool. This subcommand is how such a session (Claude Code, Codex or Pi) pulls the same guidance on demand:
+**Why this exists.** The chat Lucidos Agent loads `system-knowhow/*.md` with its in-process `load_knowhow` tool, using the same id. An *app coding-agent thread* runs in a sparse-checkout *worktree* narrowed to one `data/apps/<id>/` folder, with neither the files nor that tool. This subcommand is how such a session pulls the same guidance on demand:
 
 - `system-knowhow/building-an-app`: when an app is the right answer, scaffolding defaults, common mistakes.
 - `system-knowhow/js-sdk`: the `lucidos.*` SDK surface.

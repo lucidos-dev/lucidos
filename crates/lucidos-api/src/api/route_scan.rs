@@ -76,7 +76,7 @@ fn scan_routes_in(root: &std::path::Path) -> Vec<RouteHit> {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
+            if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
                 continue;
             }
             if name == "route_scan.rs" {
@@ -90,7 +90,44 @@ fn scan_routes_in(root: &std::path::Path) -> Vec<RouteHit> {
     found
 }
 
+fn strip_cfg_test_blocks(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(pos) = rest.find("#[cfg(test)]") {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos + "#[cfg(test)]".len()..];
+        let mut depth = 0usize;
+        let mut saw_brace = false;
+        let mut end = tail.len();
+        for (i, ch) in tail.char_indices() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    saw_brace = true;
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if saw_brace && depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                ';' if !saw_brace => {
+                    end = i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn collect_routes(src: &str, file: &str, source_path: &std::path::Path, found: &mut Vec<RouteHit>) {
+    let prod = strip_cfg_test_blocks(src);
+    let src = prod.as_str();
     let mut cursor = 0usize;
     let mut func: Option<String> = None;
     while let Some(rel) = src[cursor..].find(".route(") {
@@ -263,5 +300,20 @@ mod tests {
             found[1].methods.iter().cloned().collect::<Vec<_>>(),
             ["POST"]
         );
+    }
+
+    #[test]
+    fn cfg_test_mock_routers_are_ignored() {
+        let src = r#"
+pub fn router() -> X { Router::new().route("/real", get(real)) }
+#[cfg(test)]
+mod tests {
+    fn mock() { let _ = Router::new().route("/archive", get(stub)); }
+}
+"#;
+        let mut found = Vec::new();
+        collect_routes(src, "x.rs", std::path::Path::new("x.rs"), &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "/real");
     }
 }

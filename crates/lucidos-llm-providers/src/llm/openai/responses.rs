@@ -589,22 +589,7 @@ impl OpenAiProvider {
                     request_id.as_deref().unwrap_or("none"),
                     &error_body[..error_body.floor_char_boundary(500)]
                 );
-                if self.provider_kind == crate::llm::ProviderKind::GitHubCopilot {
-                    return Err(Box::new(
-                        ProviderError::from_http(
-                            self.provider_kind.label(),
-                            status.as_u16(),
-                            &error_body,
-                        )
-                        .with_attempts(attempt),
-                    ));
-                }
-                return Err(crate::llm::not_served::failure(
-                    self.provider_kind.label(),
-                    status.as_u16(),
-                    &error_body,
-                    attempt,
-                ));
+                return Err(self.http_failure(status.as_u16(), &error_body, attempt));
             }
 
             match self.parse_responses_stream(resp, &on_token).await {

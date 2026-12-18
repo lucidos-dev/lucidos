@@ -87,6 +87,9 @@ pub enum PermissionChoice {
     Refuse,
     RefuseStanding,
     Revoke,
+    GrantTriggerCodingAgent {
+        definition_digest: String,
+    },
     GrantAppToken {
         provider: String,
         app_id: String,
@@ -124,6 +127,7 @@ impl PermissionChoice {
             Self::RetiredUnpause
             | Self::RefuseStanding
             | Self::Revoke
+            | Self::GrantTriggerCodingAgent { .. }
             | Self::GrantAppToken { .. } => false,
         }
     }
@@ -158,9 +162,17 @@ pub enum PickedBy {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeFailureInfo {
+    pub reason: String,
+    pub permanent: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_failure: Option<JudgeFailureInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breadth: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +195,7 @@ impl PermissionRequest {
         self.prepared.is_none()
             && !self.choices.is_empty()
             && self.action != Action::UseRawCredential
+            && self.action != Action::ContinueOnMeteredBilling
     }
 
     pub fn waits_for_turn_end(&self) -> bool {

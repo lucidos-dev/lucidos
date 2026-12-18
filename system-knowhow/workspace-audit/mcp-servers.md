@@ -17,6 +17,8 @@ owns the rule.
 
 Command permission decisions carry a trace of their deciding layer and evidence.
 The trace does not change this audit: inspect the registered launch line.
+A judge failure on a launch permission card is not a verdict on that line.
+Use the static result and approval status from `mcp(action="list")` for this audit.
 For a trigger, check the launch command against its effective program grants. Category records confer no authority. Folder grants cover sandboxed trigger writes. MCP tool access and launch approval have separate checks.
 A launch permission card waits while its thread shows another card, so a missing card is not a missing check.
 The guard does not infer Bash tool launch evidence from a rendered MCP launch line.

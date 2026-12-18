@@ -420,3 +420,52 @@ test('a fix marker starts implementation without a human approval wait', () => {
   assert.equal(change.visits[0].stage, 'implementing');
   assert.equal(change.conditions.some((c) => c.kind === 'plan-approval'), false);
 });
+
+test('red main overlaps landing stages and a Factory pass closes the legacy episode', () => {
+  const events = [
+    rolloutEvent(1, 'MainCheckFailed', { check_id: 'red' }),
+    rolloutEvent(2, 'ChangeProposed', { change_id: 'one', content: 'code', hardened: true }, 'one'),
+    rolloutEvent(3, 'FactoryMainCheckRedClosed', { check_id: 'unrelated' }, 'trigger'),
+    rolloutEvent(4, 'ChangeApplyRequested', { change_id: 'one' }, 'one'),
+    rolloutEvent(5, 'FactoryMainCheckPassed', { check_id: 'green' }, 'trigger'),
+    rolloutEvent(6, 'FactoryMainCheckFailed', { check_id: 'red' }, 'trigger'),
+    rolloutEvent(7, 'ChangeApplied', { change_id: 'one', content: 'code' }, 'one'),
+    rolloutEvent(8, 'FactoryMainCheckFailed', { check_id: 'stale', superseded_by_fix: 'fix' }, 'trigger'),
+    rolloutEvent(9, 'ChangeProposed', { change_id: 'two', content: 'code', hardened: true }, 'two'),
+    rolloutEvent(10, 'FactoryMainCheckFailed', { check_id: 'current' }, 'trigger'),
+  ];
+  const [landed, pending] = deriveChanges(events, { map: LUCIDOS_STAGE_MAP, observedAt: 11 * MIN });
+  assert.deepEqual(landed.conditions.filter(c => c.kind === 'red-main'), [
+    { kind: 'red-main', start: 2 * MIN, end: 5 * MIN },
+  ]);
+  assert.deepEqual(pending.conditions.filter(c => c.kind === 'red-main'), [
+    { kind: 'red-main', start: 10 * MIN, end: 11 * MIN, censored: true },
+  ]);
+  const [closed] = deriveChanges([
+    ...events.slice(0, 4),
+    rolloutEvent(5, 'FactoryMainCheckRedClosed', { check_id: 'red' }, 'trigger'),
+  ], { map: LUCIDOS_STAGE_MAP, observedAt: 11 * MIN });
+  assert.deepEqual(closed.conditions.filter(c => c.kind === 'red-main'), [
+    { kind: 'red-main', start: 2 * MIN, end: 5 * MIN },
+  ]);
+});
+
+test('red main carries the commit range from Factory results and spans follow-up failures', () => {
+  const events = [
+    rolloutEvent(1, 'FactoryMainCheckFailed', { check_id: 'red-1', from_sha: 'aaaa111', to_sha: 'bbbb222' }, 'trigger'),
+    rolloutEvent(2, 'ChangeProposed', { change_id: 'one', content: 'code', hardened: true }, 'one'),
+    rolloutEvent(3, 'FactoryMainCheckFailed', { check_id: 'red-2', from_sha: 'bbbb222', to_sha: 'cccc333' }, 'trigger'),
+    rolloutEvent(4, 'FactoryMainCheckPassed', { check_id: 'green', from_sha: 'cccc333', to_sha: 'dddd444' }, 'trigger'),
+    rolloutEvent(5, 'ChangeApplied', { change_id: 'one', content: 'code' }, 'one'),
+    rolloutEvent(6, 'ChangeProposed', { change_id: 'two', content: 'code', hardened: true }, 'two'),
+    rolloutEvent(7, 'MainCheckFailed', { check_id: 'legacy' }),
+    rolloutEvent(8, 'FactoryMainCheckFailed', { check_id: 'mixed', from_sha: 'dddd444', to_sha: 'eeee555' }, 'trigger'),
+  ];
+  const [landed, pending] = deriveChanges(events, { map: LUCIDOS_STAGE_MAP, observedAt: 9 * MIN });
+  assert.deepEqual(landed.conditions.filter(c => c.kind === 'red-main'), [
+    { kind: 'red-main', start: 2 * MIN, end: 4 * MIN, from_sha: 'aaaa111', to_sha: 'cccc333' },
+  ]);
+  assert.deepEqual(pending.conditions.filter(c => c.kind === 'red-main'), [
+    { kind: 'red-main', start: 7 * MIN, end: 9 * MIN, from_sha: 'dddd444', to_sha: 'eeee555', censored: true },
+  ]);
+});

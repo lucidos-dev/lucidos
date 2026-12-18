@@ -44,7 +44,7 @@ test.describe('Thread drawer — single keyboard focus (aria-activedescendant)',
     await expect(row.locator('button[aria-haspopup="menu"]')).toHaveAttribute('tabindex', '-1');
   });
 
-  test('focusing the drawer sets aria-activedescendant; ↓ moves it (= the highlight); Tab stays on the tree', async ({ page }) => {
+  test('focusing the drawer sets aria-activedescendant; ↓ moves it (= the highlight); Tab moves to the drawer header, not row buttons', async ({ page }) => {
     const t = Date.now();
     const seeded = Array.from({ length: 30 }, (_, i) => ({
       id: randomUUID(),
@@ -79,14 +79,20 @@ test.describe('Thread drawer — single keyboard focus (aria-activedescendant)',
     const stoppedOn = () => page.evaluate(() => {
       const d = document.querySelector('.thread-drawer:not(.thread-drawer-collapsed)');
       const a = document.activeElement;
-      if (!d || !a || !d.contains(a)) return 'outside';
+      if (!d || !a) return 'outside';
       if (a.matches('.thread-drawer-tree')) return 'the tree';
+      if (a.closest('.app-header .threads-header, .app-header .thread-toggle-slot')) return 'drawer header';
+      if (!d.contains(a)) return 'outside';
       const cls = typeof a.className === 'string' ? a.className : '';
       return `${a.tagName.toLowerCase()}${cls ? `.${cls.trim().split(/\s+/).join('.')}` : ''}`;
     });
     await page.keyboard.press('Tab');
+    expect(await stoppedOn()).toBe('drawer header');
+    await page.keyboard.press('Shift+Tab');
     expect(await stoppedOn()).toBe('the tree');
     await page.keyboard.press('Shift+Tab');
+    expect(await stoppedOn()).toBe('drawer header');
+    await page.keyboard.press('Tab');
     expect(await stoppedOn()).toBe('the tree');
   });
 

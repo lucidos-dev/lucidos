@@ -116,7 +116,7 @@ you mid-turn.
 
 ### `lucidos notify --title <T> --message <M> [--app-id <APP>] [--tap <T>] [--thread-id <UUID>] [--event-id <UUID>] [--fragment <FRAG>]`
 
-Send a push notification via the parent workspace. It persists to the inbox AND fans out as a web push to subscribed devices, exactly like a `send_notification` LLM tool call. Any subprocess (Python script, bash script, scheduled `script:`-typed trigger) can call it without an LLM thread.
+Send a notification via the parent workspace. Like `send_notification`, it appears in the Notifications panel and can send an OS push. Any subprocess (Python script, bash script, scheduled `script:`-typed trigger) can call it without an LLM thread.
 
 ```bash
 $ lucidos notify --title "Nightly backup done" --message "Backup completed: 1,240 rows archived"
@@ -131,8 +131,8 @@ $ lucidos notify --title "Nightly backup done" --message "Backup completed: 1,24
 
 For event-driven triggers ("coding agent is asking", "credential needed", …) the tap should land on the exact card the user must act on. Four flags wire this up:
 
-- **`--tap <modal|navigate>`**: which kind of tap. `modal` (default) opens the inbox detail. Use it for purely informational pushes too ("Backup complete", "Sync finished"): every notification is openable, and there is no passive kind (the old `none` kind is retired). `navigate` deep-links to the target the other flags name: `--thread-id` opens that thread (scrolling to and pulsing `--event-id` when set), and `--app-id` opens that app. With both, the thread wins, since "answer this question" is the common shape.
-- **`--thread-id <UUID>`**: the originating thread. With `--tap navigate`, the tap opens this thread instead of the inbox modal. Even without `--tap`, it stamps the notification so the modal's "Open thread" button resolves.
+- **`--tap <modal|navigate>`**: `modal` opens the notification detail. `navigate` opens `--thread-id` and pulses `--event-id` if set, or opens `--app-id` when no thread is named. Omit `--tap` to open the source event when both IDs are present, and the detail otherwise. The passive `none` kind is retired.
+- **`--thread-id <UUID>`**: the originating thread. With `--tap navigate`, the tap opens this thread instead of the notification detail. Even without `--tap`, it links the detail's "Open thread" button to the thread.
 - **`--event-id <UUID>`**: a specific event id inside `--thread-id` to scroll to and briefly pulse when the tap lands. Ignored when `--thread-id` is absent. An event that is not in that thread fails the command with a 400, and so does a domain event, which lives in no thread.
 - **`--fragment <string>`**: the place INSIDE the app the tap lands on. It arrives as the app's `location.hash`, so an app that routes on the hash opens on that item. Only read on the `--app-id` branch, since a thread deep-link names no app. An app that ignores the hash still opens.
 
@@ -146,7 +146,7 @@ lucidos notify \
   --event-id "$TRIGGER_EVENT_ID"
 ```
 
-The engine sets `TRIGGER_EVENT_THREAD_ID` and `TRIGGER_EVENT_ID` on every script trigger fired by a thread-scoped event (see `system-knowhow/triggers/actor.md` § "Script trigger env vars"). A schedule-fired trigger gets neither, so `--tap modal` (the default) is the only meaningful choice.
+The engine sets `TRIGGER_EVENT_THREAD_ID` and `TRIGGER_EVENT_ID` on every script trigger fired by a thread-scoped event (see `system-knowhow/triggers/actor.md` § "Script trigger env vars"). A schedule-fired trigger gets neither. An informational reminder can omit `--tap`; an app reminder can use `--tap navigate` with `--app-id`.
 
 An app deep-link takes `--fragment` the same way, so the tap lands on the item:
 
@@ -177,25 +177,25 @@ The CLI prints the engine's JSON response on stdout (`{"success": true, "notific
 
 ### `lucidos notifications list | read --id <uuid> | read-all`
 
-Read and clear the notification *inbox* (`notify` only *sends*). It is generated
+Read and clear notifications in the Notifications panel (`notify` only sends). It is generated
 from the capability parity manifest, so it uses the same gateway-safe HTTP
 client as every other subcommand. Use it instead of hand-rolled `curl`, which
 would have to guess the engine port and the gateway `/<slug>/` path prefix.
 
 ```bash
-# What's unread? (default filter is unread; pass --filter all for everything)
-$ lucidos notifications list
-[ { "id": "c3dac86b-…", "title": "Backup failed", "message": "…", "read": false, "created_at": "…" } ]
+# What's unread? Omit --filter to include read notifications too.
+$ lucidos notifications list --filter unread
+{"notifications":[{"id":"c3dac86b-…","title":"Backup failed","message":"…","read":false,"created_at":"…"}],"unread_count":1,"has_more":false}
 
 # Clear one by id (from the list above)
 $ lucidos notifications read --id c3dac86b-bfd1-4f1e-a9d2-b47567957d25
 
-# Clear the whole unread inbox
+# Mark all notifications read
 $ lucidos notifications read-all
 ```
 
-`list` accepts `--filter unread|all` and `--limit N` (1–50, default 20). `read`
-requires `--id <uuid>`. Both `read`/`read-all` emit `NotificationRead` /
+`list` accepts `--filter unread|all` and `--limit N`. Use `--limit 0` for the unread count without rows.
+`read` requires `--id <uuid>`. Both `read`/`read-all` emit `NotificationRead` /
 `NotificationsAllRead` so other devices' unread state syncs over SSE. Exit
 non-zero on transport / HTTP error.
 
@@ -262,7 +262,7 @@ $ lucidos triggers delete --id <uuid>
 # Fire an existing trigger once, right now, outside its schedule
 $ lucidos triggers run --id <uuid>
 # Pin an intent trigger to its own model and thinking budget
-$ lucidos triggers update --id <uuid> --model gemini-3.8-flash --reasoning-effort low
+$ lucidos triggers update --id <uuid> --model gemini-4-hydrogen --reasoning-effort low
 # Pin which backend serves a model that has more than one route
 $ lucidos triggers update --id <uuid> --model claude-opus-5-5 --provider anthropic
 # Unpin all three, back to the account default
@@ -294,6 +294,10 @@ offending fields. A successful write returns a `cron_preview` object with
 `next_runs` (the next few fire times) plus any `warnings`. Read the preview
 back rather than assuming the schedule means what you intended.
 `system-knowhow/triggers/writing-cron-expressions.md` § "Writing cron expressions" has the recipes.
+
+`list` includes `standing_instruction` on each trigger. This read-only flag
+reports whether the engine recognizes owner authorization for the trigger.
+It does not say whether the trigger is paused or has upcoming runs.
 
 `create`/`update` accept `--name`, `--run`, `--cron-expressions`, `--on`,
 `--app-id`, `--go-to-review`, `--group-id`, `--side-effect-grant`,

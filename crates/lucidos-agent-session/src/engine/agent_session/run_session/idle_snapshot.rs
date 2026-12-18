@@ -17,11 +17,9 @@ pub(crate) impl LucidosEngine {
                 .get(&thread_id)
                 .and_then(|s| s.backend_session_id.clone())
         };
-        let worktree_head_sha = match snapshot.worktree_path {
-            Some(p) if snapshot.turn != IdleTurn::KeepAlive => {
-                external_edits::git_head_sha(p).await
-            }
-            _ => None,
+        let worktree_head_sha = match (snapshot.turn, snapshot.worktree_path) {
+            (IdleTurn::KeepAlive, _) | (_, None) => None,
+            (_, Some(path)) => external_edits::git_head_sha(path).await,
         };
         crate::engine::agent_permission::resolve_pending_permissions_as_session_ended(
             self.pool(),

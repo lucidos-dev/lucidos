@@ -11,12 +11,13 @@ use crate::engine::managed_binary::UpstreamSpec;
 use crate::engine::types::{CcCommandsInfo, ChatImage};
 use crate::llm::coding_agent_models::{AccountPin, CcMenuOption};
 use crate::llm::intelligence_rungs::{LadderSurface, SurfacePair};
+use crate::llm::model_registry::{self, ModelRegistry};
 use crate::runtime::agent_driver::{
     canonicalize_standard_file_tool, CanonicalTool, FILE_TOOL_NO_BROAD,
 };
 use crate::runtime::intelligence_ladder::ModelRoutes;
 use crate::runtime::{
-    AgentBinaryStatus, AgentCapabilities, AgentId, AgentRuntime, CodingAgentContext,
+    AgentBinaryStatus, AgentCapabilities, AgentId, AgentRuntime, CodingAgent, CodingAgentContext,
     CodingAgentDriver, McpSignInTrigger, PermissionModel, RunningAgent, SessionCopyReply,
     SignInKind, SpawnArgs,
 };
@@ -27,13 +28,15 @@ use lucidos_core::runtime::SkillInvocation;
 pub struct CopilotDriver {
     id: AgentId,
     context: OnceLock<CodingAgentContext>,
+    model_registry: ModelRegistry,
 }
 
 impl Default for CopilotDriver {
     fn default() -> Self {
         Self {
-            id: lucidos_core::runtime::CodingAgent::Copilot.agent_id(),
+            id: CodingAgent::Copilot.agent_id(),
             context: OnceLock::new(),
+            model_registry: model_registry::empty(),
         }
     }
 }
@@ -41,6 +44,11 @@ impl Default for CopilotDriver {
 impl CopilotDriver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_model_registry(mut self, registry: ModelRegistry) -> Self {
+        self.model_registry = registry;
+        self
     }
 
     fn context(&self) -> Result<&CodingAgentContext, &'static str> {
@@ -130,7 +138,7 @@ impl CodingAgentDriver for CopilotDriver {
         cancel: CancellationToken,
     ) -> Result<RunningAgent, Box<dyn std::error::Error + Send + Sync>> {
         let context = self.context()?;
-        CopilotRuntime::new(context.event_bus.clone())
+        CopilotRuntime::new(context.event_bus.clone(), self.model_registry.clone())
             .spawn(args, cancel)
             .await
     }
@@ -144,7 +152,7 @@ impl CodingAgentDriver for CopilotDriver {
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {
-        models::copilot_model_options()
+        models::copilot_model_options(&self.model_registry)
     }
 
     fn is_model_refused(&self, model: &str) -> bool {
@@ -221,6 +229,7 @@ impl CodingAgentDriver for CopilotDriver {
                 agent_run: lucidos_engine::runtime::agent_run_marker::AgentRun::unrecorded(),
                 sandbox,
                 read_only_review: false,
+                approved_billing_provider: None,
             };
             match model_discovery::probe_copilot_models(&pool, args).await {
                 Ok(found) => {
@@ -287,20 +296,24 @@ impl CodingAgentDriver for CopilotDriver {
         model_discovery::observe_live_account(workspace_path, live);
     }
 
-    fn effort_options(&self) -> &'static [CcMenuOption] {
-        models::copilot_reasoning_effort_options()
+    fn effort_options(&self) -> Vec<CcMenuOption> {
+        models::copilot_effort_options(&[])
     }
 
-    fn command_definitions(&self) -> serde_json::Value {
-        models::copilot_command_definitions()
-    }
-
-    fn validate_model_id(&self, value: &str) -> Result<(), String> {
-        models::validate_copilot_model_id(value)
+    fn reconcile_model_id(&self, _requested: Option<&str>, reported: &str) -> String {
+        models::canonical_id(&self.model_registry, reported)
     }
 
     fn validate_model(&self, model: Option<&str>) -> Result<Option<String>, String> {
-        models::validate_copilot_model(model)
+        let canonical = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| models::canonical_id(&self.model_registry, m));
+        crate::llm::coding_agent_models::validate_model_against(
+            self.id().as_str(),
+            canonical.as_deref(),
+            &self.model_options(),
+        )
     }
 
     fn validate_effort(
@@ -308,11 +321,11 @@ impl CodingAgentDriver for CopilotDriver {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<Option<String>, String> {
-        models::validate_copilot_effort(model, effort)
+        models::copilot_effort(&self.model_registry, model, effort)
     }
 
     fn context_window(&self, model: &str) -> Option<usize> {
-        models::context_window_for_copilot_model(model)
+        models::context_window_for_copilot_model(&self.model_registry, model)
     }
 
     fn discover_repo_commands(&self, root: &Path) -> Option<CcCommandsInfo> {
@@ -338,9 +351,8 @@ impl CodingAgentDriver for CopilotDriver {
                     auto_allow_safe_without_opt_in: true,
                 }
             }
-            "edit" | "create" | "write" | "apply_patch" | "str_replace_editor" => {
-                CanonicalTool::FileWrite
-            }
+            "apply_patch" => CanonicalTool::MultiFilePatch,
+            "edit" | "create" | "write" | "str_replace_editor" => CanonicalTool::FileWrite,
             "view" | "read" | "grep" | "glob" | "rg" | "list_dir" => CanonicalTool::FileRead,
             "skill" => CanonicalTool::Skill,
             _ => canonicalize_standard_file_tool(raw_tool),
@@ -378,6 +390,7 @@ impl CodingAgentDriver for CopilotDriver {
         let context = self.context()?;
         crate::side_question::ask_side_question(
             context.event_bus.pool(),
+            &self.model_registry,
             args,
             question,
             images,

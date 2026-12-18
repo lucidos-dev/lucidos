@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { APP_RESULT, BUILD_RESULT, SAMPLE_COUNT } from './lab.mjs';
 import { perfSamplesSection } from './perf-samples.mjs';
+import { MAIN_CHECK_OUTCOMES } from './lucidos-stage-map.mjs';
 import { ACTIVATION_PROOF } from './frontend-refresh.mjs';
 import { buildScoreboard, crateGraph, SCOREBOARD_EVIDENCE, suiteTimings, summarize } from './unit-costs.mjs';
 
@@ -51,10 +52,13 @@ export function pageSql(evidence, afterSeq, limit) {
          coalesce(e.thread_id::text, p->>'thread_id', p->'actor'->>'source_thread_id') thread,
          jsonb_strip_nulls(case e.event_type ${types.map((t) => `when ${lit(t)} then ${fields(evidence[t])}`).join(' ')} end) data
   from events e,
-       lateral (select case when e.payload->>'type' = e.event_type and e.payload ? 'data'
-                            then e.payload->'data' else e.payload end p) u
+       lateral (select ${eventDataSql()} p) u
   where e.event_type in (${types.map(lit).join(', ')}) and e.sequence > ${afterSeq}
   order by e.sequence limit ${limit}) r`;
+}
+
+function eventDataSql() {
+  return "case when e.payload->>'type' = e.event_type and e.payload ? 'data' then e.payload->'data' else e.payload end";
 }
 
 function lit(s) {
@@ -101,13 +105,25 @@ function labRunsSql(since) {
   ) r`;
 }
 
-function mainCheckSql(since) {
-  return `with s as (select payload->'data'->>'check_id' id, min(created) t0 from events
-           where event_type = 'MainCheckStarted' and created > ${since} group by 1),
-     v as (select payload->'data'->>'check_id' id, event_type outcome, min(created) t1 from events
-           where event_type in ('MainCheckPassed', 'MainCheckFailed') and created > ${since} group by 1, 2)
-select coalesce(json_agg(json_build_object('outcome', v.outcome, 'seconds', extract(epoch from v.t1 - s.t0))), '[]')
-from s join v using (id)`;
+export function mainCheckSql(since) {
+  const started = ['MainCheckStarted', 'FactoryMainCheckStarted'].map(lit).join(', ');
+  const outcomes = Object.entries(MAIN_CHECK_OUTCOMES)
+    .map(([type, outcome]) => `when ${lit(type)} then ${lit(outcome)}`).join(' ');
+  const verdictTypes = Object.keys(MAIN_CHECK_OUTCOMES).map(lit).join(', ');
+  return `with facts as (
+    select (${eventDataSql()})->>'check_id' id, created, sequence,
+           case event_type ${outcomes} end outcome
+      from events e where event_type in (${started}, ${verdictTypes})
+  ), starts as (
+    select id, min(created) t0 from facts where outcome is null group by id
+  ), verdicts as (
+    select distinct on (id) id, outcome, created t1, sequence
+      from facts where outcome is not null order by id, sequence
+  )
+  select coalesce(json_agg(json_build_object('outcome', v.outcome, 'seconds', extract(epoch from v.t1 - s.t0))
+                           order by v.sequence), '[]')
+    from starts s join verdicts v using (id)
+   where s.t0 > ${since} and v.t1 >= s.t0`;
 }
 
 function laneBatchSql(since) {

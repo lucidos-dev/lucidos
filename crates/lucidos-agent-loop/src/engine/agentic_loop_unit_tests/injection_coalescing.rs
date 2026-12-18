@@ -1,12 +1,19 @@
 mod injection_coalescing_tests {
     use super::super::{
-        coalesced_images_for_reprocess, coalesced_user_text_for_reprocess,
-        coalesced_user_text_message, framed_injected_prompt, group_injected_prompts,
-        InjectedPromptGroup, InjectionDelivery,
+        append_injected_prompts_to_messages, coalesced_images_for_reprocess,
+        coalesced_user_text_for_reprocess, combine_injected_messages, framed_injected_prompt,
+        group_injected_prompts, prepare_injected_messages, InjectedPromptGroup, InjectionDelivery,
     };
     use crate::engine::{thread_events::ActorMode, InjectedPrompt, InjectedPromptKind};
-    use crate::llm::{ContentBlock, MessageContent};
+    use crate::llm::{ContentBlock, Message, MessageContent};
     use uuid::Uuid;
+
+    fn coalesced_user_text_message(
+        workspace: &std::path::Path,
+        prompts: &[InjectedPrompt],
+    ) -> Message {
+        combine_injected_messages(prepare_injected_messages(workspace, prompts)).unwrap()
+    }
 
     fn prompt(text: &str, kind: InjectedPromptKind) -> InjectedPrompt {
         InjectedPrompt {
@@ -178,11 +185,76 @@ mod injection_coalescing_tests {
         }
     }
 
+    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    #[tokio::test]
+    async fn stopped_image_follow_up_is_not_claimed() {
+        use crate::engine::{event_bus::EventBus, thread_events::EventMeta};
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        use crate::tokio_util::sync::CancellationToken;
+
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        let mut injection = prompt("keep this photo", InjectedPromptKind::UserText);
+        injection.images = Some(vec![crate::engine::types::ChatImage {
+            base64: PNG_1X1.into(),
+            mime_type: "image/png".into(),
+        }]);
+        let mut messages = Vec::new();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let appended = append_injected_prompts_to_messages(
+            std::path::Path::new(""),
+            &bus,
+            thread_id,
+            &EventMeta::NONE,
+            &mut messages,
+            vec![injection],
+            &stop,
+        )
+        .await;
+        let claimed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE thread_id = $1 AND event_type = 'PromptInjected')",
+        ).bind(thread_id).fetch_one(&pool).await.unwrap();
+        drop(bus);
+        drop(pool);
+        teardown_test_db(&db_name).await;
+        assert!(!appended.appended);
+        assert!(messages.is_empty());
+        assert!(!claimed);
+    }
+
+    #[test]
+    fn corrupt_injected_image_is_omitted_without_losing_the_good_one() {
+        let mut injection = prompt("", InjectedPromptKind::UserText);
+        injection.images = Some(vec![
+            crate::engine::types::ChatImage {
+                base64: "AAAA".into(),
+                mime_type: "image/heic".into(),
+            },
+            crate::engine::types::ChatImage {
+                base64: PNG_1X1.into(),
+                mime_type: "image/png".into(),
+            },
+        ]);
+        let MessageContent::Blocks(blocks) =
+            coalesced_user_text_message(std::path::Path::new(""), &[injection]).content
+        else {
+            panic!("expected blocks")
+        };
+        assert_eq!(blocks.len(), 2);
+        assert!(
+            matches!(&blocks[0], ContentBlock::Text { text } if text.contains("1 attached image could not be included"))
+        );
+        assert!(matches!(&blocks[1], ContentBlock::Image { data, .. } if data == PNG_1X1));
+    }
+
     #[test]
     fn coalesced_message_preserves_images_in_prompt_order() {
         let mut first = prompt("with image", InjectedPromptKind::UserText);
         first.images = Some(vec![crate::engine::types::ChatImage {
-            base64: "abc".to_string(),
+            base64: PNG_1X1.to_string(),
             mime_type: "image/png".to_string(),
         }]);
         let second = prompt("after image", InjectedPromptKind::UserText);
@@ -199,7 +271,7 @@ mod injection_coalescing_tests {
                     } => {
                         assert_eq!(source_type, "base64");
                         assert_eq!(media_type, "image/png");
-                        assert_eq!(data, "abc");
+                        assert_eq!(data, PNG_1X1);
                     }
                     other => panic!("expected image block after first text, got {other:?}"),
                 }
@@ -211,13 +283,9 @@ mod injection_coalescing_tests {
 
     #[test]
     fn a_mid_turn_image_is_labeled_with_its_handle() {
-        use base64::Engine as _;
         let tmp = tempfile::TempDir::new().unwrap();
-        let png = [
-            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D,
-        ];
         let image = crate::engine::types::ChatImage {
-            base64: base64::engine::general_purpose::STANDARD.encode(png),
+            base64: PNG_1X1.to_string(),
             mime_type: "image/png".to_string(),
         };
         let images = std::slice::from_ref(&image);

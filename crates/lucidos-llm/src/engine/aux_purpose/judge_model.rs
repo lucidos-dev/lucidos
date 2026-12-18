@@ -11,8 +11,8 @@ use crate::llm::judgment::{system_one_for, JudgmentSite};
 use crate::llm::model_registry::ModelRegistry;
 use crate::llm::LlmProvider;
 
-const FIX: &str = "Pick a judge model under Settings → Models → Command judge, or turn \
-                   the judge off under Settings → Permissions → Command safety";
+const FIX: &str = "Pick a judge model under Settings → Models → Background tasks → Command judge, \
+                   or turn the judge off under Settings → Permissions → Command safety";
 
 pub async fn guarded_turn_refusal(
     pool: &PgPool,
@@ -94,10 +94,7 @@ mod tests {
     }
 
     fn list() -> Vec<String> {
-        vec![
-            "gemini-3.1-flash-lite".to_string(),
-            "gpt-6-luna".to_string(),
-        ]
+        vec!["gemini-4-hydrogen".to_string(), "gpt-6-luna".to_string()]
     }
 
     #[test]
@@ -118,12 +115,9 @@ mod tests {
             &list(),
         )
         .expect("unresolved");
+        assert!(reason.contains("gemini-4-hydrogen, gpt-6-luna"), "{reason}");
         assert!(
-            reason.contains("gemini-3.1-flash-lite, gpt-6-luna"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("Settings → Models → Command judge"),
+            reason.contains("Settings → Models → Background tasks → Command judge"),
             "{reason}"
         );
         assert!(!reason.contains("claude-opus-5-5"), "{reason}");

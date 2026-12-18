@@ -165,8 +165,12 @@ export function clampToOffered(
   if (options.some((o) => o.value === effort)) return effort;
   const target = EFFORT_LADDER.indexOf(effort);
   if (target === -1) return options[options.length - 1].value;
+  const rank = (value: string) => {
+    const idx = EFFORT_LADDER.indexOf(value);
+    return idx === -1 ? EFFORT_LADDER.length : idx;
+  };
   return options
-    .map((o) => ({ value: o.value, dist: Math.abs(EFFORT_LADDER.indexOf(o.value) - target) }))
+    .map((o) => ({ value: o.value, dist: Math.abs(rank(o.value) - target) }))
     .reduce((best, cur) => (cur.dist <= best.dist ? cur : best))
     .value;
 }

@@ -387,11 +387,13 @@ async fn remote_migration_marker_reads_all_http2_cookie_fields() {
 #[tokio::test]
 async fn remote_health_preserves_the_stopped_workspace_signal() {
     let p = paired_with_engine(malicious_engine).await;
-    p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
-        "dev".into(),
-        "Dev".into(),
-        51996,
-    ));
+    p.b.register_for_test(
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "dev".into(),
+            "Dev".into(),
+            51996,
+        ),
+    );
     p.b.stop_workspace("dev", None).await.unwrap();
     let response = p.device_get("/dev@cloud/api/v1/health", &[]).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -591,9 +593,9 @@ async fn running_engine_contract_is_checked_fresh_and_rejects_malformed_support(
             format!("{}-{}", version + 1, version + 3),
         ),
         (
-            serde_json::json!({"workspace_client": {"min": 0, "max": version - 1, "capabilities": []}}),
+            serde_json::json!({"workspace_client": {"min": 0, "max": minimum - 1, "capabilities": ["workspace-api-v1"]}}),
             "remote-engine",
-            format!("0-{}", version - 1),
+            format!("0-{}", minimum - 1),
         ),
         (
             serde_json::json!({"workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::gateway()}),
@@ -615,7 +617,7 @@ async fn running_engine_contract_is_checked_fresh_and_rejects_malformed_support(
         assert!(location.contains(&format!("theirs={range}&")));
     }
     *health.lock().unwrap() = serde_json::json!({"workspace_client": {
-        "min": 3, "max": 3, "capabilities": ["workspace-api-v1"]
+        "min": minimum, "max": minimum, "capabilities": ["workspace-api-v1"]
     }});
     assert_eq!(
         p.device_get("/dev@cloud/", PAGE_LOAD).await.status(),
@@ -818,7 +820,7 @@ async fn remote_production_client_continuity() {
     let p = paired_with_engine_token(malicious_engine, &token).await;
     p.b.set_route_for_test(
         slug,
-        crate::engine_hop::EngineAddress::at(
+        lucidos_gateway_base::engine_hop::EngineAddress::at(
             lucidos_engine_socket::path_for(&workspace).unwrap(),
             std::env::var("VITE_PORT").unwrap().parse().unwrap(),
         ),

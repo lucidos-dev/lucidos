@@ -701,23 +701,27 @@ mod tests {
     async fn copilot_errors_return_typed_provider_error_with_no_silent_fallback() {
         let (pool, db_name) = setup_test_db().await;
         let fallback_hits = Arc::new(AtomicUsize::new(0));
-        let fallback_hits_clone = fallback_hits.clone();
 
-        let copilot_app = Router::new().route(
-            "/v1/messages",
-            post(|| async {
-                (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({
-                        "type": "error",
-                        "error": {
-                            "type": "not_found_error",
-                            "message": "model: claude-opus-5.5 disabled by org policy"
-                        }
-                    })),
-                )
-            }),
-        );
+        async fn deprecated() -> impl IntoResponse {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({"error": {"code": "model_deprecated", "message": "Pick a replacement."}}),
+                ),
+            )
+        }
+        let copilot_app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error": {"type": "not_found_error", "message": "model not found"}})),
+                    )
+                }),
+            )
+            .route("/chat/completions", post(deprecated))
+            .route("/responses", post(deprecated));
         let copilot_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let copilot_addr = copilot_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -745,67 +749,188 @@ mod tests {
                 _call: CallToken,
             ) -> Result<LlmResponse, BoxError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                panic!("silent fallback to pay-per-token provider must not happen");
+                Err("unexpected metered call".into())
             }
         }
 
-        let registry: ModelRegistry =
-            Arc::new(std::sync::RwLock::new(std::collections::HashMap::from([(
-                "claude-opus-5-5".to_string(),
-                ModelRouting {
-                    routes: vec![
-                        RouteEntry {
-                            provider: ProviderKind::GitHubCopilot,
-                            wire_id: "claude-opus-5.5".to_string(),
-                            context_window: None,
+        let copilot = Arc::new(copilot);
+        for (wire_id, status, code) in [
+            ("claude-opus-5.5", 404, "not_found_error"),
+            ("gemini-4-neon", 400, "model_deprecated"),
+            ("gpt-6.2-sol", 400, "model_deprecated"),
+        ] {
+            let route = |provider, wire_id: &str| RouteEntry {
+                provider,
+                wire_id: wire_id.to_string(),
+                context_window: None,
+            };
+            let registry: ModelRegistry =
+                Arc::new(std::sync::RwLock::new(std::collections::HashMap::from([
+                    (
+                        "metered".to_string(),
+                        ModelRouting {
+                            successor: Some("copilot".into()),
+                            routes: vec![route(ProviderKind::Anthropic, "claude-opus-5-5")],
+                            ..ModelRouting::default()
                         },
-                        RouteEntry {
-                            provider: ProviderKind::Anthropic,
-                            wire_id: "claude-opus-5-5".to_string(),
-                            context_window: None,
+                    ),
+                    (
+                        "copilot".to_string(),
+                        ModelRouting {
+                            routes: vec![route(ProviderKind::GitHubCopilot, wire_id)],
+                            ..ModelRouting::default()
                         },
-                    ],
-                    preferred: None,
-                    default_effort: None,
-                    successor: None,
-                    vision: true,
+                    ),
+                ])));
+            let selection = ModelSelection::model("metered");
+            let router = RoutingProvider::new(
+                RoutingBackends {
+                    github_copilot: Some(copilot.clone()),
+                    anthropic: Some(Arc::new(CountingBackend(fallback_hits.clone()))),
+                    ..RoutingBackends::default()
                 },
-            )])));
-        let router = RoutingProvider::new(
-            RoutingBackends {
-                github_copilot: Some(Arc::new(copilot)),
-                anthropic: Some(Arc::new(CountingBackend(fallback_hits_clone))),
-                ..RoutingBackends::default()
-            },
-            registry,
-            "claude-opus-5-5".to_string(),
-        );
+                registry,
+                "metered".to_string(),
+            );
+            assert_eq!(
+                router.resolved_provider_kind(&selection).unwrap(),
+                Some(ProviderKind::GitHubCopilot)
+            );
 
-        let err = router
+            let err = router
+                .chat(
+                    vec![Message {
+                        role: "user".into(),
+                        content: MessageContent::Text("hi".into()),
+                    }],
+                    vec![],
+                    selection,
+                    None,
+                    None,
+                    CallToken::for_test(),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                !err.is::<ModelNotServed>(),
+                "unexpected metered fallback signal: {err}"
+            );
+            let pe = err
+                .downcast_ref::<ProviderError>()
+                .expect("typed provider error");
+            assert_eq!(pe.provider, "GitHub Copilot");
+            assert_eq!(pe.status, Some(status));
+            assert_eq!(pe.code.as_deref(), Some(code));
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+            let ledger = router.not_served_ledger().unwrap();
+            assert!(!ledger.refused(ProviderKind::GitHubCopilot, "copilot"));
+            ledger.mark(ProviderKind::GitHubCopilot, "copilot");
+            assert_eq!(
+                router.resolved_provider_kind(&selection).unwrap(),
+                Some(ProviderKind::Anthropic)
+            );
+        }
+
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_4_hydrogen_uses_openai_completions_with_reasoning_effort_and_preserves_adr_0836(
+    ) {
+        let (pool, db_name) = setup_test_db().await;
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies_clone = bodies.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let bodies = bodies_clone.clone();
+                async move {
+                    let is_deprecated = body["model"] == "gemini-3.8-flash";
+                    bodies.lock().unwrap().push(body);
+                    if is_deprecated {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": {
+                                    "message": "The requested model gemini-3.8-flash is deprecated.",
+                                    "code": "model_deprecated"
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            OPENAI_COMPLETIONS_SSE,
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cache = seeded_cache(&format!("http://{addr}"), "copilot-session-tok");
+        let provider =
+            GitHubCopilotProvider::new(pool.clone(), cache, "gemini-4-hydrogen".to_string())
+                .unwrap();
+
+        let msg = vec![Message {
+            role: "user".into(),
+            content: MessageContent::Text("hi".into()),
+        }];
+
+        for effort in ["low", "xhigh"] {
+            let resp = provider
+                .chat(
+                    msg.clone(),
+                    vec![],
+                    ModelSelection::model("gemini-4-hydrogen").with_effort(Some(effort)),
+                    None,
+                    None,
+                    CallToken::for_test(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.provider, Some(ProviderKind::GitHubCopilot));
+        }
+
+        // ADR 0836: Copilot 400 model_deprecated stays a typed ProviderError, never ModelNotServed.
+        let err = provider
             .chat(
-                vec![Message {
-                    role: "user".into(),
-                    content: MessageContent::Text("hi".into()),
-                }],
+                msg,
                 vec![],
-                ModelSelection::model("claude-opus-5-5"),
+                ModelSelection::model("gemini-3.8-flash"),
                 None,
                 None,
                 CallToken::for_test(),
             )
             .await
             .unwrap_err();
-
         assert!(
             !err.is::<ModelNotServed>(),
-            "Copilot errors must never become ModelNotServed: {err}"
+            "Copilot 400 model_deprecated must not become ModelNotServed: {err}"
         );
         let pe = err
             .downcast_ref::<ProviderError>()
             .expect("expected typed ProviderError");
         assert_eq!(pe.provider, "GitHub Copilot");
-        assert_eq!(pe.status, Some(404));
-        assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(pe.status, Some(400));
+
+        {
+            let recorded = bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            assert_eq!(recorded[0]["model"], "gemini-4-hydrogen");
+            assert_eq!(recorded[0]["reasoning_effort"], "low");
+            assert_eq!(recorded[1]["model"], "gemini-4-hydrogen");
+            assert_eq!(recorded[1]["reasoning_effort"], "xhigh");
+        }
 
         teardown_test_db(&db_name).await;
     }

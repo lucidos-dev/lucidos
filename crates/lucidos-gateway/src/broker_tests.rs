@@ -1,7 +1,7 @@
 use super::*;
-use crate::registry::{Workspace, WorkspaceOrigin};
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Request};
+use lucidos_gateway_base::registry::{Workspace, WorkspaceOrigin};
 use tower::ServiceExt as _;
 
 const MACHINE_MADE: [WorkspaceOrigin; 4] = [
@@ -155,7 +155,7 @@ fn an_agent_may_delete_exactly_the_machine_made_origins() {
             .unwrap();
         assert_eq!(
             actor,
-            crate::cleanup_audit::Actor::Agent {
+            lucidos_gateway_base::cleanup_audit::Actor::Agent {
                 workspace_id: "dev".into(),
                 thread_id: "thread-1".into(),
             }
@@ -178,7 +178,7 @@ async fn trash_restore_refuses_a_protected_entry_before_touching_it() {
         let (temp, state) = state();
         let source = temp.path().join("source");
         std::fs::create_dir(&source).unwrap();
-        let (entry, root) = crate::trash::Entry::prepare(
+        let (entry, root) = lucidos_gateway_storage::trash::Entry::prepare(
             &state.app_data().join("deleted"),
             &workspace("fixture", origin),
             source,
@@ -246,7 +246,8 @@ async fn classify_moves_only_an_unknown_entry() {
         registered(&state, "mine").unwrap().cleanup.origin,
         WorkspaceOrigin::User
     );
-    let saved = crate::registry::Registry::load(&state.registry_path_for_test()).unwrap();
+    let saved =
+        lucidos_gateway_base::registry::Registry::load(&state.registry_path_for_test()).unwrap();
     assert_eq!(
         saved.get("legacy").unwrap().cleanup.origin,
         WorkspaceOrigin::Demo

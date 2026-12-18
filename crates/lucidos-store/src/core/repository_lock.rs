@@ -12,51 +12,157 @@
 /// `commit_all_dirty`. Lock order: [`MERGE_MUTEX`] first, then this.
 pub static WORKSPACE_REPO_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub struct WorkspaceRepoLock {
+#[derive(Clone, Copy)]
+enum LockHolder {
+    Named(&'static str),
+    Caller(&'static std::panic::Location<'static>),
+}
+
+impl std::fmt::Display for LockHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Named(name) => f.write_str(name),
+            Self::Caller(loc) => write!(f, "{}:{}", loc.file(), loc.line()),
+        }
+    }
+}
+
+struct HolderGuard {
+    slot: &'static std::sync::Mutex<Option<LockHolder>>,
+}
+
+impl HolderGuard {
+    fn set(slot: &'static std::sync::Mutex<Option<LockHolder>>, holder: LockHolder) -> Self {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(holder);
+        Self { slot }
+    }
+}
+
+impl Drop for HolderGuard {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub struct MergeLock {
+    /// INVARIANT: Declared before `_guard` so the holder clears while the lock is still held.
+    _holder: HolderGuard,
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
-pub async fn lock_workspace_repo() -> WorkspaceRepoLock {
-    MAIN_LOCKS.lock_repo().await
+pub struct WorkspaceRepoLock {
+    /// INVARIANT: Declared before `_guard` so the holder clears while the lock is still held.
+    _holder: HolderGuard,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[track_caller]
+pub fn lock_workspace_repo() -> impl std::future::Future<Output = WorkspaceRepoLock> {
+    let caller = std::panic::Location::caller();
+    MAIN_LOCKS.lock_repo_holder(LockHolder::Caller(caller))
 }
 
 /// INVARIANT: One merge to `main` at a time. Taken before [`WORKSPACE_REPO_MUTEX`].
 static MERGE_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static MERGE_HOLDER: std::sync::Mutex<Option<LockHolder>> = std::sync::Mutex::new(None);
+static REPO_HOLDER: std::sync::Mutex<Option<LockHolder>> = std::sync::Mutex::new(None);
 
 pub struct MainLocks {
     merge: &'static tokio::sync::Mutex<()>,
     repo: &'static tokio::sync::Mutex<()>,
+    merge_holder: &'static std::sync::Mutex<Option<LockHolder>>,
+    repo_holder: &'static std::sync::Mutex<Option<LockHolder>>,
 }
 
 pub static MAIN_LOCKS: MainLocks = MainLocks {
     merge: &MERGE_MUTEX,
     repo: &WORKSPACE_REPO_MUTEX,
+    merge_holder: &MERGE_HOLDER,
+    repo_holder: &REPO_HOLDER,
 };
 
 impl MainLocks {
-    pub async fn lock_merge(&self) -> tokio::sync::MutexGuard<'static, ()> {
-        self.merge.lock().await
+    #[track_caller]
+    pub fn lock_merge(&self) -> impl std::future::Future<Output = MergeLock> + '_ {
+        let caller = std::panic::Location::caller();
+        self.lock_merge_holder(LockHolder::Caller(caller))
     }
 
-    pub async fn lock_repo(&self) -> WorkspaceRepoLock {
-        WorkspaceRepoLock {
-            _guard: self.repo.lock().await,
+    pub async fn lock_merge_named(&self, holder: &'static str) -> MergeLock {
+        self.lock_merge_holder(LockHolder::Named(holder)).await
+    }
+
+    async fn lock_merge_holder(&self, holder: LockHolder) -> MergeLock {
+        let guard = self.merge.lock().await;
+        let holder = HolderGuard::set(self.merge_holder, holder);
+        MergeLock {
+            _holder: holder,
+            _guard: guard,
         }
     }
 
-    pub async fn lock_repo_with_timeout(
+    #[track_caller]
+    pub fn lock_repo(&self) -> impl std::future::Future<Output = WorkspaceRepoLock> + '_ {
+        let caller = std::panic::Location::caller();
+        self.lock_repo_holder(LockHolder::Caller(caller))
+    }
+
+    pub async fn lock_repo_named(&self, holder: &'static str) -> WorkspaceRepoLock {
+        self.lock_repo_holder(LockHolder::Named(holder)).await
+    }
+
+    async fn lock_repo_holder(&self, holder: LockHolder) -> WorkspaceRepoLock {
+        let guard = self.repo.lock().await;
+        let holder = HolderGuard::set(self.repo_holder, holder);
+        WorkspaceRepoLock {
+            _holder: holder,
+            _guard: guard,
+        }
+    }
+
+    #[track_caller]
+    pub fn lock_repo_with_timeout(
         &self,
         wait: std::time::Duration,
-    ) -> Option<WorkspaceRepoLock> {
-        tokio::time::timeout(wait, self.lock_repo()).await.ok()
+    ) -> impl std::future::Future<Output = Option<WorkspaceRepoLock>> + '_ {
+        let caller = std::panic::Location::caller();
+        async move {
+            tokio::time::timeout(wait, self.lock_repo_holder(LockHolder::Caller(caller)))
+                .await
+                .ok()
+        }
     }
 
-    pub async fn lock_main(&self) -> MainMoveLock {
-        let merge = self.lock_merge().await;
+    #[track_caller]
+    pub fn lock_main(&self) -> impl std::future::Future<Output = MainMoveLock> + '_ {
+        let caller = std::panic::Location::caller();
+        self.lock_main_holder(LockHolder::Caller(caller))
+    }
+
+    pub async fn lock_main_named(&self, holder: &'static str) -> MainMoveLock {
+        self.lock_main_holder(LockHolder::Named(holder)).await
+    }
+
+    async fn lock_main_holder(&self, holder: LockHolder) -> MainMoveLock {
+        let merge = self.lock_merge_holder(holder).await;
         MainMoveLock {
-            _repo: self.lock_repo().await,
+            _repo: self.lock_repo_holder(holder).await,
             _merge: merge,
         }
+    }
+
+    pub fn merge_holder(&self) -> Option<String> {
+        read_holder(self.merge_holder)
+    }
+
+    pub fn repo_holder(&self) -> Option<String> {
+        read_holder(self.repo_holder)
+    }
+
+    pub fn describe_holders(&self) -> String {
+        let merge = self.merge_holder().unwrap_or_else(|| "free".to_string());
+        let repo = self.repo_holder().unwrap_or_else(|| "free".to_string());
+        format!("merge={merge}, repo={repo}")
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -69,67 +175,26 @@ impl MainLocks {
         Box::leak(Box::new(MainLocks {
             merge: Box::leak(Box::new(tokio::sync::Mutex::new(()))),
             repo: Box::leak(Box::new(tokio::sync::Mutex::new(()))),
+            merge_holder: Box::leak(Box::new(std::sync::Mutex::new(None))),
+            repo_holder: Box::leak(Box::new(std::sync::Mutex::new(None))),
         }))
     }
 }
 
 pub struct MainMoveLock {
     _repo: WorkspaceRepoLock,
-    _merge: tokio::sync::MutexGuard<'static, ()>,
+    _merge: MergeLock,
+}
+
+fn read_holder(slot: &std::sync::Mutex<Option<LockHolder>>) -> Option<String> {
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|h| h.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn a_bounded_repo_wait_times_out_and_leaves_the_lock_available() {
-        use std::time::Duration;
-
-        let locks = MainLocks::private_for_test();
-        let held = locks.lock_repo().await;
-        let wait = Duration::from_secs(20);
-        let started = tokio::time::Instant::now();
-        assert!(locks.lock_repo_with_timeout(wait).await.is_none());
-        let elapsed = started.elapsed();
-        assert!((wait..wait + Duration::from_millis(10)).contains(&elapsed));
-
-        drop(held);
-        assert!(locks.lock_repo_with_timeout(wait).await.is_some());
-        assert_eq!(started.elapsed(), elapsed);
-    }
-
-    #[tokio::test]
-    async fn merge_mutex_serializes_concurrent_access() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        use std::sync::Arc;
-
-        let counter = Arc::new(AtomicU32::new(0));
-        let max_concurrent = Arc::new(AtomicU32::new(0));
-
-        let mut handles = Vec::new();
-        for _ in 0..5 {
-            let counter = counter.clone();
-            let max_concurrent = max_concurrent.clone();
-            handles.push(tokio::spawn(async move {
-                let _guard = MERGE_MUTEX.lock().await;
-                let active = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                max_concurrent.fetch_max(active, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                counter.fetch_sub(1, Ordering::SeqCst);
-            }));
-        }
-
-        for h in handles {
-            h.await.unwrap();
-        }
-
-        assert_eq!(
-            max_concurrent.load(Ordering::SeqCst),
-            1,
-            "MERGE_MUTEX must serialize access -- max concurrent holders should be 1"
-        );
-    }
 
     #[test]
     fn production_merges_take_the_global_merge_and_repo_locks() {

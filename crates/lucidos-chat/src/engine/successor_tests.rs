@@ -79,11 +79,11 @@ fn the_named_implementer_reaches_the_successor() {
     assert_eq!(
         resolve_implementer(
             &old,
-            &asking(Some(CodingAgent::Codex), Some("gpt-5.6-sol"), Some("max"))
+            &asking(Some(CodingAgent::Codex), Some("gpt-6.2-sol"), Some("max"))
         ),
         Ok(implementer(
             CodingAgent::Codex,
-            Some("gpt-5.6-sol"),
+            Some("gpt-6.2-sol"),
             Some("max")
         ))
     );
@@ -112,8 +112,8 @@ fn an_implementer_the_backend_lacks_is_refused() {
             "not offered by codex",
         ),
         (
-            asking(Some(CodingAgent::Codex), Some("gpt-5.4"), Some("max")),
-            "runs only on",
+            asking(Some(CodingAgent::Codex), Some("gpt-6-luna"), Some("max")),
+            "not offered for model 'gpt-6-luna'",
         ),
     ] {
         let refusal = resolve_implementer(&old, &request).unwrap_err();
@@ -123,16 +123,16 @@ fn an_implementer_the_backend_lacks_is_refused() {
 
 #[test]
 fn a_carried_effort_never_outlives_its_model() {
-    let old = implementer(CodingAgent::Codex, Some("gpt-5.6-sol"), Some("max"));
+    let old = implementer(CodingAgent::Codex, Some("gpt-6.2-sol"), Some("max"));
     assert_eq!(
-        resolve_implementer(&old, &asking(None, Some("gpt-5.4"), None)),
-        Ok(implementer(CodingAgent::Codex, Some("gpt-5.4"), None))
+        resolve_implementer(&old, &asking(None, Some("gpt-6-luna"), None)),
+        Ok(implementer(CodingAgent::Codex, Some("gpt-6-luna"), None))
     );
     assert_eq!(
-        resolve_implementer(&old, &asking(None, Some("gpt-5.6-terra"), None)),
+        resolve_implementer(&old, &asking(None, Some("gpt-6.2-astra"), None)),
         Ok(implementer(
             CodingAgent::Codex,
-            Some("gpt-5.6-terra"),
+            Some("gpt-6.2-astra"),
             Some("max")
         ))
     );
@@ -570,6 +570,7 @@ mod db {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,

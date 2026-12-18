@@ -34,12 +34,29 @@ A workspace move does not change its trigger subscriptions or workspace address.
 
 Prompt and watchdog question retirement writes `UserQuestionAnswered` (`Superseded` or `Canceled`) before `CodingAgentPromptSent` or `ContinuationRequested`, without changing trigger event names or subscriptions.
 
+A trigger for a prepared card's decision subscribes to the bound domain event,
+not `QuestionCardPrepared`. The prepare event means only that the card was
+stored. The verified device pick records the bound event with its answer.
+
 Engine-raised permission cards record answers quietly by default. A card opens a new turn only when `permission_request.wakes_thread` is `true`, and waking never runs a trigger by itself.
 
 A trigger cannot use the `send-diagnostic-bundle` permission. Flag trigger instructions that depend on sending a diagnostic bundle as **broken**.
 See `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`.
 
 Permission-card signature bindings do not change trigger event names, payloads, or subscriptions.
+
+`ChangeApplyRequested` (with optional `attempt`, `commit_sha`, `snapshot_sha`, and `files`), `ProposalWithheld` (with optional `hook_refusal`), and `ChangeApplyAnswered` do not change trigger subscriptions.
+
+`ReviewVerdictRecorded` is a system event emitted per validated review verdict; query it by event type rather than thread ID. Optional `cycle` and `round` fields on `SessionStarted` (`review_range`) do not change trigger subscriptions.
+
+Codex `persistent` reasoning applies only to `run_coding_agent` with `gpt-6.3-astra` and does not change trigger event names or subscriptions.
+
+Optional `fork_sha` on `SessionStarted` records a parent-forked integrated sub-thread's base commit and does not change trigger event names or subscriptions.
+
+Keep carried main repair subscriptions. See
+[`thread-events.md`](../thread-events.md) for compatible Factory verdicts.
+For Factory check authority, inspect the effective `standing_instruction`
+flag in the trigger listing, not a writable field in trigger configuration.
 
 ## Parts
 

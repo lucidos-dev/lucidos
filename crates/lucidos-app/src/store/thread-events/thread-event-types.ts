@@ -73,9 +73,21 @@ export function isWakingEnginePermission(event: Extract<ThreadEvent, { type: 'Us
   return !event.hook_input && request?.wakes_thread === true && request.prepared === undefined;
 }
 
+export function isParkedTriggerRunCard(
+  event: Extract<ThreadEvent, { type: 'UserQuestionAsked' }>,
+): boolean {
+  const request = event.permission_request;
+  if (!request || request.prepared !== undefined || !request.holds_a_turn) return false;
+  return request.batch?.items.some((item) =>
+    (item.kind === 'trigger_program_grant' || item.kind === 'trigger_folder_grant')
+    && !item.queue_entry_id,
+  ) ?? false;
+}
+
 export function wakesNoAgent(event: Extract<ThreadEvent, { type: 'UserQuestionAsked' }>): boolean {
   return isEngineRaisedCard(event)
     && !isWakingEnginePermission(event)
+    && !isParkedTriggerRunCard(event)
     && !engineSteps.has(event.permission_request?.action ?? '');
 }
 
@@ -207,6 +219,7 @@ export function isChildNote(event: { type: string }): boolean {
 export function isTurnlessBoundary(event: { type: string; cause?: string }): boolean {
   return isUserStoppedWait(event)
     || isChildNote(event)
+    || event.type === 'ScriptTriggerRetryFinished'
     || event.type === 'CacheKeepAliveStatusChanged'
     || event.type === 'UserOnlyMessagePosted'
     || event.type === 'CodingAgentCommandReceived'

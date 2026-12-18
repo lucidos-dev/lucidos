@@ -21,11 +21,15 @@ A routed spawn prints a JSON result, not a markdown link. Its `link` field is th
 
 Both output formats use the accepting workspace's ID when it provides one, even when you pass a directory alias. An older engine may omit the ID. If the supplied workspace name cannot appear in a thread link, stdout still reports the accepted thread ID, with `link: null` in routed JSON.
 
-**How the target trusts you.** From a thread, a spawn into another workspace goes to your own engine first. It checks your thread as it checks a coding-agent start, and the gateway carries that verdict to the target. A thread the owner started spawns with no tap. A trigger with no coding-agent grant cannot start a coding agent there either, and the refusal names it.
+Use `--thread-id <uuid>` when a script must record the new thread ID before
+starting it. After an uncertain response, look up that ID before retrying.
+Omit the flag for ordinary spawns.
+
+**How the target trusts you.** From a thread, a spawn into another workspace goes to your own engine first. It checks your thread as it checks a coding-agent start, and the gateway carries that verdict to the target. A coding-agent spawn without permission for every feeding trigger returns 403. The refusal names the first trigger that blocks the start.
 
 A workspace on another gateway on this machine works the same way after one *gateway pairing* (`system-knowhow/remote-access/settings-access-2.md` § Paired gateways). Your gateway asks each paired gateway, and relays the spawn to the one that serves the target.
 
-With no gateway between the two workspaces, an unpaired one, or from a plain terminal, the spawn reaches the target unverified. A coding agent it starts there waits for the owner's Allow. From a thread, the CLI names a missing gateway or pairing on stderr. If the workspace name cannot use gateway routing, it prints a generic direct-call note instead.
+Without a gateway stamp, a cross-workspace coding-agent spawn returns 403 before creating a thread. A paired gateway can require a remote start card for an otherwise permitted spawn. From a thread, the CLI names a missing gateway or pairing on stderr. If the workspace name cannot use gateway routing, it prints a generic direct-call note instead.
 
 When the name or path matches no gateway, the CLI reads this gateway's outgoing pairings. If there are any, it names `--to <workspace>@<pairing>` for each, and repeats that hint if the direct call then fails. With none, it points to **Add gateway** under **Settings → Access → Paired gateways** on the target. Then add that remote gateway here.
 
@@ -56,7 +60,7 @@ The images travel inside the spawn request as base64, which the engine caps at 1
 **Model and reasoning level:**
 
 - `--coding-agent-model <m>`: the model the coding agent runs on, as the ladder or the picker names it. The engine checks it against the backend's list when it creates the thread, and answers 400 with the valid ids. The CLI prints that answer and holds no list of its own. A follow-up on an existing thread is not checked.
-- `--reasoning-effort <level>`: how hard the coding agent thinks. One of `low`, `medium`, `high`, `xhigh`, `max`. It pins the level for this spawn only. It needs a coding-agent flag, and the CLI refuses an unknown level before sending anything. A chat-thread spawn reads a different ladder and does not take this flag.
+- `--reasoning-effort <level>`: how hard the coding agent thinks. One of `low`, `medium`, `high`, `xhigh`, `max`, or `persistent` (Codex `gpt-6.3-astra` only). It pins the level for this spawn only. It needs a coding-agent flag, and the CLI refuses an unknown level before sending anything. A chat-thread spawn reads a different ladder and does not take this flag.
 
 **An agent picks an intelligence rung.** From a coding-agent session, whatever `--mode` says, a model or effort you name must be an *intelligence rung* on the backend's *intelligence ladder*. Lucidos refuses any other pick with reason `off-intelligence-ladder`, and the CLI prints the ladder under the refusal. A model with no effort is judged at that model's default effort. Naming neither runs on the *default implementer*: Opus 5.5 for Claude Code, GPT-6.2 Sol for Codex and Gemini 4 Neon for Pi. All three ship at `medium`.
 
@@ -149,6 +153,14 @@ Each verb takes `--surface chat|claude-code|codex|copilot|pi` and `--reason <R>`
 The owner edits freely. **An agent needs the owner's `edit-intelligence-ladder` permission** (ADR 0750). With none, the command prints a request id and exits 2. Ask your question tool with that id alone, then run the same command again once the owner allows it. `--reason` is required then: the card quotes it. The card offers Allow once (one edit) and Allow for this thread (every edit), never Always allow.
 
 A refused edit changes nothing and gives an Allow once grant back. `lucidos ask-permission edit-intelligence-ladder --reason <R>` asks ahead, with no `--thread`.
+
+**An edit honours `--to <workspace>`** (or `--workspace`) for a machine-made workspace this workspace created, on this gateway (ADR 0867). The card then names that workspace, and its grant pays only for edits there. A local grant never pays for a routed edit, nor one workspace's grant for another. Ask ahead with:
+
+```bash
+$ lucidos ask-permission edit-intelligence-ladder --workspace <slug> --reason "<why>"
+```
+
+An edit refuses `--via <gateway>` and `--to <workspace>@<remote>`. A routed read still takes both.
 
 ```bash
 $ lucidos intelligence-ladder remove-model claude-fable-5-2 --surface claude-code --reason "The owner chose to remove it after the swap."

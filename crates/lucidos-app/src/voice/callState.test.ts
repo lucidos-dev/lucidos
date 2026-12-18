@@ -30,6 +30,7 @@ const PRESS: CallInput = { kind: 'toggle', threadId: THREAD };
 const SPOKE: CallInput = { kind: 'speech', open: true, quietMs: 4_000 };
 const RESUMED: CallInput = { kind: 'speech', open: true, quietMs: 200 };
 const HUSHED: CallInput = { kind: 'speech', open: false, quietMs: 0 };
+const CUT: CallInput = { kind: 'cut', playing: false, currentAudio: false };
 const TIMED_OUT: CallInput = { kind: 'utterance-timeout' };
 const frame = (f: ServerFrame): CallInput => ({ kind: 'frame', frame: f });
 const HEARD: CallInput = frame({ type: 'user_turn_ended', transcript: 'what is on today' });
@@ -146,16 +147,15 @@ describe('every terminal path reaches idle exactly once', () => {
 });
 
 describe('the reason a call could not run', () => {
-  it('survives the teardown, because it is the only explanation left', () => {
-    const { state } = drive(
-      [
-        frame({ type: 'error', message: 'No voice model is configured. Set one in Settings.' }),
-        { kind: 'socket-closed' },
-      ],
-      live(),
-    );
+  it('survives the teardown when the call never went live', () => {
+    const { state, effects } = drive([
+      PRESS,
+      frame({ type: 'error', message: 'No voice model is configured. Set one in Settings.' }),
+      { kind: 'socket-closed' },
+    ]);
     expect(state.phase).toBe('idle');
     expect(state.note).toBe('No voice model is configured. Set one in Settings.');
+    expect(has(effects, 'report')).toBe(false);
   });
 
   it('does not end a call on its own, because the engine carries on too', () => {
@@ -164,7 +164,9 @@ describe('the reason a call could not run', () => {
       live(),
     );
     expect(state.phase).toBe('listening');
-    expect(effects).toEqual([]);
+    expect(effects).toEqual([
+      { kind: 'report', message: 'That control was not one this call understands.' },
+    ]);
   });
 
   it('is left empty by a refused handshake, which is still being measured', () => {
@@ -172,6 +174,26 @@ describe('the reason a call could not run', () => {
     expect(state.phase).toBe('idle');
     expect(state.note).toBeNull();
   });
+});
+
+describe('a problem during a live call', () => {
+  const PROBLEM = 'The voice is not answering. Your question went to Lucidos anyway.';
+  const phases: [string, () => CallState][] = [
+    ['listening', live],
+    ['speaking', talking],
+    ['ending', () => drive([PRESS], live()).state],
+  ];
+
+  for (const [phase, from] of phases) {
+    it(`is reported on arrival while ${phase}, and never kept for the hangup`, () => {
+      const before = from();
+      expect(before.phase).toBe(phase);
+      const { state, effects } = drive([frame({ type: 'error', message: PROBLEM })], before);
+      expect(effects).toEqual([{ kind: 'report', message: PROBLEM }]);
+      expect(state.note).toBeNull();
+      expect(drive([{ kind: 'socket-closed' }], state).state.note).toBeNull();
+    });
+  }
 });
 
 describe('leaving the thread', () => {
@@ -201,6 +223,19 @@ describe('who has the floor', () => {
   it('returns it when the talker finishes', () => {
     const { state } = drive([frame({ type: 'talker_turn_ended' })], talking());
     expect(state.phase).toBe('listening');
+  });
+
+  it('separates speaking from revealing and draining the reply caption', () => {
+    const started = drive([{ kind: 'talker-started' }], live()).state;
+    expect(started).toMatchObject({ phase: 'speaking', said: '', replyCount: 0 });
+    const ended = drive([
+      { kind: 'caption', text: 'One ' },
+      { kind: 'talker-ended' },
+      { kind: 'caption', text: 'moment.' },
+    ], started).state;
+    expect(ended).toMatchObject({ phase: 'listening', said: 'One moment.', replyCount: 1 });
+    const drained = drive([{ kind: 'captions-drained' }], ended).state;
+    expect(drained).toMatchObject({ phase: 'listening', said: '', replyCount: 1 });
   });
 
   it('leaves a finished caller utterance alone: the floor was already theirs', () => {
@@ -283,15 +318,54 @@ describe('a frame landing mid-word captions nothing', () => {
 });
 
 describe('barge-in', () => {
-  it('stops playback and tells the engine, while the talker is speaking', () => {
+  it('holds the cut when the gate opens over the talker, and cuts nothing yet', () => {
     const { state, effects } = drive([SPOKE], talking());
+    expect(effects).toEqual([
+      { kind: 'send', control: { type: 'caller_started_speaking' } },
+      { kind: 'hold-cut' },
+    ]);
+    expect(state.phase).toBe('speaking');
+  });
+
+  it('holds no cut on the caller\'s own floor', () => {
+    expect(has(drive([SPOKE], live()).effects, 'hold-cut')).toBe(false);
+  });
+
+  it('holds a cut over earlier audio still playing while listening', () => {
+    expect(has(drive([{ ...SPOKE, playing: true }], live()).effects, 'hold-cut')).toBe(true);
+  });
+
+  it('stops audible queued playback while listening', () => {
+    const { effects } = drive([{ ...SPOKE, playing: true }, { ...CUT, playing: true }], live());
+    expect(effects.filter((e) => e.kind === 'stop-playback')).toHaveLength(1);
+    expect(cuts(effects)).toEqual([]);
+  });
+
+  it('stops playback and tells the engine, while the talker is speaking', () => {
+    const { state, effects } = drive([SPOKE, CUT], talking());
     expect(state.phase).toBe('listening');
     expect(cuts(effects)).toEqual(['barge_in']);
     expect(has(effects, 'stop-playback')).toBe(true);
   });
 
+  it('cuts the current reply\'s audio even before its words arrive', () => {
+    const { effects } = drive([{ ...CUT, playing: true, currentAudio: true }], live());
+    expect(effects).toEqual([{ kind: 'stop-playback' }, { kind: 'send', control: { type: 'barge_in' } }]);
+  });
+
+  it('cuts nothing when the playback ended before the cut came due', () => {
+    expect(drive([SPOKE, CUT], live()).effects).toEqual([
+      { kind: 'send', control: { type: 'caller_started_speaking' } },
+    ]);
+  });
+
+  it('cuts nothing once the call is ending', () => {
+    const ending = drive([PRESS], talking()).state;
+    expect(drive([{ ...CUT, playing: true, currentAudio: true }], ending).effects).toEqual([]);
+  });
+
   it('cuts the talker off once, however long the caller keeps talking', () => {
-    const { effects } = drive([SPOKE, HUSHED, SPOKE], talking());
+    const { effects } = drive([SPOKE, CUT, HUSHED, SPOKE, CUT], talking());
     expect(cuts(effects)).toEqual(['barge_in']);
   });
 
@@ -308,6 +382,7 @@ describe('barge-in', () => {
   it('leaves the talker speaking when the caller finishes their sentence', () => {
     const { state, effects } = drive([RESUMED], talking());
     expect(cuts(effects)).toEqual([]);
+    expect(has(effects, 'hold-cut')).toBe(false);
     expect(has(effects, 'stop-playback')).toBe(false);
     expect(state.phase).toBe('speaking');
   });
@@ -319,13 +394,13 @@ describe('barge-in', () => {
   });
 
   it('cuts the talker off for a caller who gave the floor up', () => {
-    const { state, effects } = drive([SPOKE], talking());
+    const { state, effects } = drive([SPOKE, CUT], talking());
     expect(cuts(effects)).toEqual(['barge_in']);
     expect(state.phase).toBe('listening');
   });
 
   it('cuts once however many breaths the caller takes over it', () => {
-    const { effects } = drive([SPOKE, HUSHED, RESUMED, HUSHED, SPOKE], talking());
+    const { effects } = drive([SPOKE, CUT, HUSHED, RESUMED, HUSHED, SPOKE, CUT], talking());
     expect(cuts(effects)).toEqual(['barge_in']);
     expect(effects.filter((e) => e.kind === 'stop-playback')).toHaveLength(1);
   });
@@ -343,7 +418,8 @@ describe('the caller speaking', () => {
   it('tells the engine they opened their mouth, on every edge', () => {
     expect(sent(drive([SPOKE], live()).effects)).toEqual(['caller_started_speaking']);
     expect(sent(drive([RESUMED], talking()).effects)).toEqual(['caller_started_speaking']);
-    expect(sent(drive([SPOKE], talking()).effects)).toEqual([
+    expect(sent(drive([SPOKE], talking()).effects)).toEqual(['caller_started_speaking']);
+    expect(sent(drive([SPOKE, CUT], talking()).effects)).toEqual([
       'caller_started_speaking',
       'barge_in',
     ]);
@@ -353,8 +429,9 @@ describe('the caller speaking', () => {
     expect(sent(drive([SPOKE], drive([PRESS]).state).effects)).toEqual([]);
   });
 
-  it('opens one over the talker too, in the same step as the barge-in', () => {
+  it('opens one over the talker too, before any cut', () => {
     expect(drive([SPOKE], talking()).state.utterance).toBe('live');
+    expect(drive([SPOKE, CUT], talking()).state.utteranceCount).toBe(1);
   });
 
   it('waits on the provider once they stop', () => {
@@ -414,7 +491,7 @@ describe('the caller speaking', () => {
     const { state, effects } = drive([frame({ type: 'talker_transcript', text: 'well' })], speaking);
     expect(state.phase).toBe('speaking');
     expect(state.utterance).toBe('transcribed');
-    expect(has(effects, 'forget-speech')).toBe(true);
+    expect(effects).toEqual([]);
   });
 });
 

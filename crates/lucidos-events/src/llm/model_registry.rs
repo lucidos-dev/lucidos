@@ -21,8 +21,12 @@ impl RouteEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelRouting {
+    pub label: String,
+    pub sort_order: i32,
+    pub enabled: bool,
+    pub is_builtin: bool,
     /// Backends that can serve this model, in priority order. A stored row can have none.
     pub routes: Vec<RouteEntry>,
     pub preferred: Option<ProviderKind>,
@@ -35,10 +39,8 @@ impl ModelRouting {
     pub fn single(provider: ProviderKind, wire_id: impl Into<String>) -> Self {
         Self {
             routes: vec![RouteEntry::new(provider, wire_id)],
-            preferred: None,
-            vision: false,
-            default_effort: None,
-            successor: None,
+            enabled: true,
+            ..Self::default()
         }
     }
 
@@ -58,7 +60,7 @@ pub fn empty() -> ModelRegistry {
 /// Google Cloud: /models/start/get-started-with-gemini-4.
 pub fn unified_output_limit(model: &str) -> Option<usize> {
     match model {
-        "gemini-4-neon" => Some(65_536),
+        "gemini-4-neon" | "gemini-4-hydrogen" => Some(65_536),
         "gemini-4-argon" | "gemini-4-carbon" => Some(32_768),
         _ => None,
     }
@@ -137,6 +139,10 @@ pub fn routes_from_models(models: Vec<Model>) -> HashMap<String, ModelRouting> {
                 .as_deref()
                 .and_then(ProviderKind::from_name);
             let routing = ModelRouting {
+                is_builtin: m.is_builtin(),
+                label: m.label,
+                sort_order: m.sort_order,
+                enabled: m.enabled,
                 routes,
                 preferred,
                 vision: m.vision,
@@ -639,6 +645,7 @@ mod tests {
             successor: None,
             sort_order: 0,
             source: crate::core::model_types::SOURCE_USER.into(),
+            enabled: true,
             created_at: chrono::DateTime::UNIX_EPOCH,
         };
         let registry = Arc::new(RwLock::new(routes_from_models(vec![
@@ -911,10 +918,7 @@ mod tests {
                 RouteEntry::new(ProviderKind::Vertex, id),
                 RouteEntry::new(ProviderKind::Anthropic, id),
             ],
-            preferred: None,
-            vision: false,
-            default_effort: None,
-            successor: None,
+            ..ModelRouting::default()
         }
     }
 
@@ -1091,10 +1095,7 @@ mod tests {
                     },
                     RouteEntry::new(ProviderKind::OpenRouter, "anthropic/claude-opus-5-5"),
                 ],
-                preferred: None,
-                vision: false,
-                default_effort: None,
-                successor: None,
+                ..ModelRouting::default()
             },
         )]);
         let id = "claude-opus-5-5[1m]";

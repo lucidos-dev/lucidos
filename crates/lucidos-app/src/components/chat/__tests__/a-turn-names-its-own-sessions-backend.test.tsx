@@ -11,7 +11,12 @@ import { step } from '../../../store/__tests__/fixtures';
 
 const TS = '2026-10-23T12:00:00Z';
 
-function makeThread(codingAgent: CodingAgent, codingAgents?: CodingAgent[]): ThreadState {
+function makeThread(
+  codingAgent: CodingAgent,
+  codingAgents?: CodingAgent[],
+  hasOlderEvents?: boolean,
+  priorCodingAgent?: CodingAgent,
+): ThreadState {
   return {
     meta: {
       id: 't1',
@@ -46,6 +51,8 @@ function makeThread(codingAgent: CodingAgent, codingAgents?: CodingAgent[]): Thr
     eventsLoadFailed: false,
     lastDbSeq: 0,
     pendingUserMessages: [],
+    hasOlderEvents,
+    priorCodingAgent,
   };
 }
 
@@ -89,8 +96,14 @@ afterEach(() => {
   host.remove();
 });
 
-function draw(exchanges: Exchange[], threadBackend: CodingAgent, codingAgents?: CodingAgent[]): void {
-  threadMap.value = new Map([['t1', makeThread(threadBackend, codingAgents)]]);
+function draw(
+  exchanges: Exchange[],
+  threadBackend: CodingAgent,
+  codingAgents?: CodingAgent[],
+  hasOlderEvents?: boolean,
+  priorCodingAgent?: CodingAgent,
+): void {
+  threadMap.value = new Map([['t1', makeThread(threadBackend, codingAgents, hasOlderEvents, priorCodingAgent)]]);
   act(() => { render(<div>{renderExchanges(exchanges, 't1', '')}</div>, host); });
 }
 
@@ -139,5 +152,26 @@ describe('a turn header names its own session backend', () => {
     const legacy = step(1.1, { type: 'SessionStarted', session_id: '', created: TS, _eventId: 's-legacy' });
     draw([turn(1, legacy), turn(2, sessionStarted(2.1, 'codex', HANDOFF))], 'codex', ['claude-code', 'codex']);
     expect(headers()).toEqual(['Claude', 'Codex']);
+  });
+
+  it('uses the server-supplied prior coding agent before a handoff when older events are unloaded', () => {
+    draw(
+      [turn(1), turn(2, sessionStarted(2.1, 'codex', HANDOFF))],
+      'codex',
+      ['claude-code', 'pi', 'codex'],
+      true,
+      'pi',
+    );
+    expect(headers()).toEqual(['Pi', 'Codex']);
+  });
+
+  it('keeps earlier turns neutral before a handoff when older events are unloaded and no prior backend is recorded', () => {
+    draw([turn(1), turn(2, sessionStarted(2.1, 'codex', HANDOFF))], 'codex', ['claude-code', 'codex'], true);
+    expect(headers()).toEqual(['Coding agent', 'Codex']);
+  });
+
+  it('uses priorCodingAgent even when no SessionStarted is in the loaded page', () => {
+    draw([turn(1), turn(2)], 'codex', ['pi', 'codex'], true, 'pi');
+    expect(headers()).toEqual(['Pi', 'Pi']);
   });
 });

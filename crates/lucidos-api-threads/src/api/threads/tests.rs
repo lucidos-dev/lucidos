@@ -844,6 +844,61 @@ async fn a_token_for_one_thread_cannot_write_or_discard_another_thread_s_draft()
     teardown_test_db(&db_name).await;
 }
 
+#[tokio::test]
+async fn create_draft_route_saves_the_draft_under_its_token_caller() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+    engine.model_registry().write().unwrap().insert(
+        "mock".into(),
+        crate::llm::model_registry::ModelRouting::single(crate::llm::ProviderKind::OpenAi, "mock"),
+    );
+    let (caller, _) = two_top_threads(&engine.event_bus).await;
+    let state = crate::test_support::test_state(engine.clone(), workspace.path().into()).await;
+    let router = super::router().with_state(state);
+    let text = "Review this draft before sending.\n";
+    let mut request = Request::post("/threads/drafts")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "mode": "lucidos",
+                "text": text,
+                "model": "mock",
+                "retry_key": "route-test",
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    request.headers_mut().extend(agent_headers(Some(caller)));
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 16_384).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["drafted_by"], caller.to_string());
+    let draft: Uuid = body["thread_id"].as_str().unwrap().parse().unwrap();
+    let saved: (String, Uuid) = sqlx::query_as(
+        "SELECT compose_text, drafted_by_thread_id FROM thread_summaries WHERE thread_id = $1",
+    )
+    .bind(draft)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, (text.into(), caller));
+
+    engine.pool().close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
 #[test]
 fn a_before_cursor_needs_both_halves() {
     use super::events_snapshot::before_cursor;

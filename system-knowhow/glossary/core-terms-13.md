@@ -45,17 +45,15 @@ It starts and ends at the *call toggle*. It also ends when you open another thre
 
 During a call the handset stays green; there is no separate panel. What each of you says lands in the thread as it is said. Your bubble appears as you start speaking and pulses until your words arrive. Speaking over the assistant stops it mid-word, as on the phone.
 
-**Not in a workspace opened through another gateway.** That gateway relays pages and requests, but no call. Settings → Models → Voice says so there, with no switch.
+**Calls work through paired gateways.** Open Home in the remote workspace. Revoking the pairing closes the connection.
 
-**Experimental, and off until you turn it on** at **Settings → Models → Voice**. The voice page also holds the call's two models, its voice, and what it loads before starting. One model talks; the other turns your speech into text. A call with no talker says so, with a button straight there.
+Turn on experimental calls in **Settings → Models → Voice**. Choose a talker, spoken voice and voice language. Automatic follows the language you speak. Realtime uses the selected transcriber. GPT Live handles transcription itself.
 
-**Speaking wakes the thread**, unless Lucidos answers you itself. A sentence it hands on lands as a message and starts an ordinary turn, as typing would. One it answers from what it knows starts nothing, but is still written down.
+**Speaking can start work.** Lucidos records your words even when it answers directly. When it hands a request to the agent, the work can continue after you hang up. A reply that arrives later sends one notification linking to the answer in Home.
 
-**You can answer out loud what Lucidos is waiting on.** A pending question or permission is read to you, and saying your choice settles it, writing what the on-screen buttons write. A permission card reads every button, each "Always allow" naming the line it stores. An "Always allow" is settled only by your own words, and only when they clearly ask for that reach, such as "always allow git". The talker never picks one for you. While something waits, no new request starts: Lucidos is stuck inside the question, and says so.
+**Name the option you want.** Both talkers accept spoken answers to ordinary questions. GPT Live sends your words verbatim. For an eligible permission, say the full button label. Lucidos checks your words independently of the talker. Tap the card for screen-only permissions or labels that are hard to pronounce.
 
-**How much of that works depends on the talker.** A Realtime one settles everything out loud. GPT Live holds no tools, so it settles a question by sending your words verbatim, as typing a reply would. There a permission is a tap, and so is ringing off. The talker row in Settings says which you are on.
-
-**Saying you are done ends the call.** "That's all, thanks" rings off after the goodbye, and running work keeps running.
+**End a call with the handset.** On Realtime you can also say you're done.
 
 **The audio is thrown away, the words are not.** Nothing is recorded. The thread keeps what you said, what the assistant answered, and what was said out loud. It also keeps when the session opened and closed, and what the call spent.
 
@@ -90,7 +88,7 @@ What a release asks you to know or do after upgrading. A release has one notice,
 
 On open, the modal shows owed releases oldest first. **Read more** expands an item's details. **Got it** answers the items shown, and **Check my workspace** starts one Lucidos Agent thread with the checks and requests from those items. A successful start also answers them. **Later**, Escape, the X and following a link leave the items owed.
 
-**Settings > System > Release Notices** keeps visible items available. Owed items show at the top, the same ones the modal shows. Answered items fold under **Already answered**, so a release you partly answered appears in both places. A fully answered release keeps its check button there.
+**Settings → System → Release Notices** keeps visible items available. Owed items show at the top, the same ones the modal shows. Answered items fold under **Already answered**, so a release you partly answered appears in both places. A fully answered release keeps its check button there.
 
 The workspace remembers answers across devices. A brand new workspace starts level and hears from its next upgrade.
 
@@ -100,7 +98,7 @@ One change a *release notice* asks you to read or act on. Each item has a summar
 A newer item can replace an older item when the newer one applies. The old item then disappears from the modal and Settings, even if you answered it. Work you already started stays in its thread.
 
 ### What's New
-The release notes panel, at **Settings > System > What's New**. It lists every published Lucidos release newest first, with the running one open and marked **Running**, and the rest as expandable rows. The notes are the project's changelog prose.
+The release notes panel, at **Settings → System → What's New**. It lists published Lucidos releases newest first. The running release opens with the **Running** label, and you can expand the other rows. The notes come from the changelog.
 
 Opening the panel reads the published changelog, so releases newer than your copy are listed too. When it cannot be reached, the panel falls back to the copy **inside the engine binary**. That keeps it working offline and on an install with no source checkout. The fetch happens on panel open, never on a schedule.
 
@@ -110,14 +108,14 @@ One exception applies when the desktop app is open on the Mac that runs the work
 
 An offered version is newer than the running binary, so its notes are not in that binary's history. They arrive with the update check. So the offer's notes appear only where a real update is pending, and never fall back to the installed list. That would show your CURRENT version's contents under the heading of the one you were about to install.
 
-Three ways in. The Lucidos menu's version row opens it (tap the Lucidos mark in the header). That row carries a dot until this device reads the notes for the release it runs; the dot is per device. The update notice on Settings > Updates & Installs links here too, as does the update toast, next to Update & restart.
+Three ways open it: the Lucidos menu's version row, the update notice in **Settings → Updates & Installs**, and the update toast. The version row shows a dot until you read the running release's notes on this device.
 
 The two update links open the release they announced, since they answer "what is in it". They open the panel at the top, so an offer never lands you mid-list. Every other way in opens the release you are running.
 
 ### System attention badge
 A small blue dot on the way into **Settings**, saying something there awaits you. It appears at every step in: the hamburger that opens the menu drawer, that drawer's **Settings** row, and the row of the page that holds the work.
 
-Two things raise it, on two pages. A Lucidos update you can take dots **Settings > Updates & Installs**. An unanswered *release notice* dots **Settings > System** and its **Release Notices** row. Both are work, which separates the dot from news you might simply read. Hovering the hamburger says which.
+An available Lucidos update puts a dot on **Settings → Updates & Installs**. An unanswered *release notice* puts one on **Settings → System** and its **Release Notices** row. Hover over the menu icon to see which action awaits you.
 
 Upstream of those pages one dot stands for both. On a Settings row it means work on that row's page, so an update never dots System.
 
@@ -128,7 +126,7 @@ See also: *What's New*, *release notice*.
 
 <!--gloss-webhook-start-->
 ### Webhook
-An endpoint you point a third party at, so their service can tell Lucidos something happened. Each webhook emits exactly one *domain event*, which a *trigger* can then react to. Manage them at **Settings > Webhooks**, or with `lucidos webhooks`.
+An endpoint you point a third party at, so their service can tell Lucidos something happened. Each webhook emits exactly one *domain event*, which a *trigger* can then react to. Manage them at **Settings → Webhooks**, or with `lucidos webhooks`.
 
 **The event is pinned when you create the webhook**, and no caller can change it. So an endpoint you gave GitHub only ever fires the event you chose, whatever GitHub posts. For several kinds of message from one sender, fire one event and discriminate in the trigger's `condition` on the sender's own fields.
 

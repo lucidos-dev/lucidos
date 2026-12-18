@@ -16,10 +16,9 @@ use crate::engine::change_ops::apply_claim::ApplyClaim;
 use crate::engine::event_bus::{BusEvent, EventBus, HookRefusal, SystemEvent};
 use crate::engine::git_ops::{
     any_iframe_bundled_file_changed, bounded_fix_refusal_for, branch_head_sha, canonical_repo_root,
-    full_harden_marker_state, harden_marker, has_full_harden_marker, lands_plan_files_only,
-    lane_branch, needs_hardening, plan_marker_snapshot, worktrees_dir, BoundedFixInputs,
-    HardenMarkerState, HardenTier, LandingOrder, PlanMarkerKind, PlanMarkerSnapshot,
-    PlanMarkerState,
+    lands_plan_files_only, lane_branch, needs_hardening, plan_marker_snapshot, worktrees_dir,
+    BoundedFixInputs, HardenCertificate, HardenTier, LandingOrder, PlanMarkerKind,
+    PlanMarkerSnapshot, PlanMarkerState,
 };
 use crate::engine::thread_events::landing_lane::lane_batch_of_thread;
 use crate::engine::thread_events::{
@@ -33,9 +32,6 @@ pub use crate::core::changes::settling_thread_ids;
 pub use crate::engine::thread_events::change_hold::{PlanHold, ProposalHold};
 pub use crate::engine::thread_events::landing_lane::{
     lane_batch_ended, LaneHoldRelease, LaneMember, LaneSnapshot,
-};
-pub use crate::engine::thread_events::main_check::{
-    FailedTest, MainCheckSetting, MainCheckSnapshot, MainRepairStartedBy, RedCloseReason,
 };
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -94,7 +90,7 @@ pub struct ProposeChangeInput<'a> {
     pub files: &'a [String],
     pub requires_restart: bool,
     pub channel: EventChannel,
-    pub hardened: bool,
+    pub head_sha: Option<&'a str>,
     pub origin: Option<MessageOrigin>,
 }
 
@@ -202,30 +198,6 @@ pub fn bind_in_place_conflict_resolution(
 ) {
     if let Some(s) = sessions.get_mut(&thread_id) {
         s.conflict = Some(crate::engine::types::ConflictBinding::InPlace { change_id });
-    }
-}
-
-pub async fn branch_is_hardened(
-    pool: &sqlx::PgPool,
-    changes: &crate::core::changes_projection::ChangesProjection,
-    repo_root: &Path,
-    branch_name: &str,
-) -> bool {
-    match full_harden_marker_state(pool, repo_root, branch_name).await {
-        HardenMarkerState::Fresh | HardenMarkerState::Stale => true,
-        HardenMarkerState::Missing => match changes.get_open_by_branch(branch_name).await {
-            Ok(Some(c)) => c.hardened,
-            Ok(None) => false,
-            Err(e) => {
-                log_legacy!(
-                    "[Changes] branch_is_hardened: get_open_by_branch({}): {}; \
-                     treating as not hardened (safer than letting a stale check pass)",
-                    branch_name,
-                    e
-                );
-                false
-            }
-        },
     }
 }
 
@@ -347,6 +319,7 @@ pub async fn read_proposal_floor(
         PlanMarkerSnapshot {
             state: PlanMarkerState::Missing,
             file_bound: None,
+            verified_plan_path: None,
         }
     };
     let floor = PlanFloor::decide(&context, marker.state).with_landing(files);
@@ -393,22 +366,52 @@ pub async fn read_proposal_hold(
     branch_name: &str,
     files: &[String],
 ) -> Option<ProposalHold> {
+    let head = branch_head_sha(repo_root, branch_name).await;
+    read_proposal_readiness(
+        pool,
+        bus,
+        thread_id,
+        repo_root,
+        branch_name,
+        files,
+        head.as_deref(),
+    )
+    .await
+    .err()
+}
+
+pub async fn read_proposal_readiness(
+    pool: &sqlx::PgPool,
+    bus: &EventBus,
+    thread_id: Uuid,
+    repo_root: &Path,
+    branch_name: &str,
+    files: &[String],
+    head_sha: Option<&str>,
+) -> Result<bool, ProposalHold> {
     if crate::engine::handoff_state::handed_off(pool, thread_id).await {
-        return Some(ProposalHold::CarriedBySuccessor);
+        return Err(ProposalHold::CarriedBySuccessor);
     }
     match read_proposal_floor(pool, thread_id, repo_root, branch_name, files, Some(bus)).await {
-        PlanFloor::Held(hold) => Some(ProposalHold::Plan(hold)),
-        PlanFloor::Exempt => None,
+        PlanFloor::Held(hold) => Err(ProposalHold::Plan(hold)),
+        PlanFloor::Exempt => Ok(false),
         PlanFloor::Clear(_) => {
+            let certificate = HardenCertificate::load(pool, repo_root, branch_name).await;
+            let covers = |tier| {
+                head_sha
+                    .is_some_and(|sha| certificate.as_ref().is_some_and(|c| c.covers(sha, tier)))
+            };
             if crate::engine::integrated::thread_is_integrated(pool, thread_id).await {
-                let fresh = harden_marker(pool, repo_root, branch_name)
-                    .await
-                    .state_for(HardenTier::Fast)
-                    == HardenMarkerState::Fresh;
-                return integrated_hold(fresh, files);
+                if let Some(hold) = integrated_hold(covers(HardenTier::Fast), files) {
+                    return Err(hold);
+                }
             }
-            let hardened = has_full_harden_marker(pool, repo_root, branch_name).await;
-            needs_hardening(hardened, files).then_some(ProposalHold::HardeningMissing)
+            let hardened = covers(HardenTier::Full);
+            if needs_hardening(hardened, files) {
+                Err(ProposalHold::HardeningMissing)
+            } else {
+                Ok(hardened)
+            }
         }
     }
 }
@@ -491,10 +494,51 @@ pub async fn emit_proposal_withheld(
     reason: UnproposedReason,
     agent_returns: bool,
 ) {
+    emit_held_proposal(
+        bus,
+        thread_id,
+        branch_name,
+        files,
+        reason,
+        agent_returns,
+        None,
+    )
+    .await;
+}
+
+pub async fn emit_refused_proposal(
+    bus: &EventBus,
+    thread_id: Uuid,
+    branch_name: &str,
+    files: &[String],
+    refusal: &HookRefusal,
+) {
+    emit_held_proposal(
+        bus,
+        thread_id,
+        branch_name,
+        files,
+        UnproposedReason::HookRefused,
+        false,
+        Some(refusal.proposal_refusal()),
+    )
+    .await;
+}
+
+async fn emit_held_proposal(
+    bus: &EventBus,
+    thread_id: Uuid,
+    branch_name: &str,
+    files: &[String],
+    reason: UnproposedReason,
+    agent_returns: bool,
+    hook_refusal: Option<crate::core::event_hooks::ProposalHookRefusal>,
+) {
     bus.emit_or_log(
         BusEvent::Thread {
             thread_id,
             event: ThreadEvent::ProposalWithheld {
+                hook_refusal,
                 agent_returns,
                 branch_name: branch_name.to_string(),
                 files: files.to_vec(),
@@ -516,6 +560,15 @@ pub async fn branch_moved_since_last_idle(
     repo_root: &Path,
     branch_name: &str,
 ) -> bool {
+    let current = branch_head_sha(repo_root, branch_name).await;
+    head_differs_from_last_idle(pool, thread_id, current.as_deref()).await
+}
+
+pub async fn head_differs_from_last_idle(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    current: Option<&str>,
+) -> bool {
     let recorded: Option<String> = sqlx::query_scalar(
         "SELECT payload->>'worktree_head_sha' FROM events \
          WHERE thread_id = $1 AND event_type = ANY($2) \
@@ -531,7 +584,6 @@ pub async fn branch_moved_since_last_idle(
         None
     })
     .flatten();
-    let current = branch_head_sha(repo_root, branch_name).await;
     match (recorded, current) {
         (Some(recorded), Some(current)) => recorded != current,
         _ => true,
@@ -673,7 +725,9 @@ pub fn withheld(reason: UnproposedReason) -> &'static str {
         UnproposedReason::OutsideBound => {
             "The work is not ready: it reaches past the files its security fix named."
         }
-        UnproposedReason::HardeningMissing => "The work is not ready: it has not been hardened.",
+        UnproposedReason::HardeningMissing => {
+            "The work is not ready: its latest commit has not been hardened."
+        }
         UnproposedReason::TurnIncomplete => "The work is not ready: its turn did not finish.",
         UnproposedReason::AwaitingLanding => {
             "The work is not ready: the thread's change is still waiting in the landing lane."
@@ -850,6 +904,30 @@ pub async fn queued_changes(
         .collect())
 }
 
+pub async fn handoff_started(pool: &sqlx::PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+    let latest: Option<String> = sqlx::query_scalar(
+        "SELECT event_type FROM events
+         WHERE event_type IN ('ChangeHandoffStarted', 'ChangeUnqueued', 'ChangeApplied')
+           AND payload->>'change_id' = $1
+         ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    Ok(latest.as_deref() == Some("ChangeHandoffStarted"))
+}
+
+/// INVARIANT: Whether any of `change_ids` still waits for another host to land it.
+/// The landing setting does not decide this: a hand-off outlives a switch to Here.
+pub async fn any_handed_off(pool: &sqlx::PgPool, change_ids: &[Uuid]) -> Result<bool, sqlx::Error> {
+    for id in change_ids {
+        if handoff_started(pool, *id).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub async fn queued_snapshot(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -895,12 +973,6 @@ pub async fn lane_batch_of_stale_session(
     Ok((!discard || session_branch == Some(worktree.branch.as_str())).then_some(batch_id))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseRefusal {
-    NoRed,
-    StateUnread,
-}
-
 pub async fn repair_build_class(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -916,11 +988,15 @@ pub async fn repair_build_class(
             ON t.thread_id = l.parent_thread_id OR t.thread_id = l.successor_of
             WHERE l.depth < 16
         )
-        SELECT COALESCE((SELECT e.payload->'data'->>'started_by' = 'auto'
-            FROM events e JOIN lineage l
-            ON e.payload->'data'->>'fix_thread_id' = l.thread_id::text
+        SELECT COALESCE((SELECT started_by = 'auto' FROM (
+            SELECT e.sequence, e.payload->'data'->>'started_by' AS started_by
+            FROM events e JOIN lineage l ON e.payload->'data'->>'fix_thread_id' = l.thread_id::text
             WHERE e.event_type = 'MainCheckRepairStarted'
-            ORDER BY e.sequence DESC LIMIT 1), FALSE)",
+            UNION ALL
+            SELECT e.sequence, e.payload->>'started_by' AS started_by
+            FROM events e JOIN lineage l ON e.payload->>'fix_thread_id' = l.thread_id::text
+            WHERE e.event_type = 'FactoryMainCheckRepairStarted'
+        ) repairs ORDER BY sequence DESC LIMIT 1), FALSE)",
     )
     .bind(thread_id)
     .fetch_one(pool)
@@ -943,6 +1019,7 @@ pub trait LandingPort: Send + Sync {
         change_id: &str,
         actor: Option<MessageOrigin>,
         log_tag: &str,
+        batch_id: Option<Uuid>,
     );
     async fn emit_change_hardened(&self, thread_id: Uuid, change_id: Uuid, log_tag: &str);
     #[allow(clippy::too_many_arguments)]
@@ -971,6 +1048,7 @@ pub trait LandingPort: Send + Sync {
         change_id: Uuid,
         error: &str,
         actor: Option<MessageOrigin>,
+        batch_id: Option<Uuid>,
     );
     #[allow(clippy::too_many_arguments)]
     async fn start_merge_and_get_prompt(
@@ -981,9 +1059,16 @@ pub trait LandingPort: Send + Sync {
         target_branch: &str,
         body_intro: Option<&str>,
         description: Option<&str>,
+        batch_id: Option<Uuid>,
     ) -> String;
     async fn apply_change(
         &self,
+        change_id: Uuid,
+        actor: Option<MessageOrigin>,
+    ) -> Result<ApplyResult, BoxError>;
+    async fn apply_change_for_batch(
+        &self,
+        batch_id: Uuid,
         change_id: Uuid,
         actor: Option<MessageOrigin>,
     ) -> Result<ApplyResult, BoxError>;
@@ -992,6 +1077,14 @@ pub trait LandingPort: Send + Sync {
         change: Change,
         claim: ApplyClaim,
         actor: Option<MessageOrigin>,
+        snapshot_sha: String,
+    ) -> Result<ApplyResult, BoxError>;
+    async fn retry_queued_in_landing_lane(
+        &self,
+        change: Change,
+        claim: ApplyClaim,
+        actor: Option<MessageOrigin>,
+        snapshot_sha: String,
     ) -> Result<ApplyResult, BoxError>;
     async fn bounded_fix_refusal_for_resolution(
         &self,
@@ -1130,17 +1223,16 @@ pub trait LandingPort: Send + Sync {
         &self,
     ) -> Result<crate::engine::thread_events::landing_lane::LandingSetting, String>;
     async fn landing_order(&self) -> LandingOrder;
-    fn main_check_snapshot(&self) -> MainCheckSnapshot;
-    async fn close_main_check_red(
-        &self,
-        actor: Option<MessageOrigin>,
-    ) -> Result<Result<(), CloseRefusal>, String>;
-    async fn fix_main_now(
-        &self,
-        actor: Option<MessageOrigin>,
-    ) -> Result<Result<(), CloseRefusal>, String>;
-    async fn stop_main_check(&self);
     fn landing_setting_gate(&self) -> Arc<tokio::sync::Mutex<()>>;
+    async fn apply_estimates(
+        &self,
+    ) -> sqlx::Result<crate::engine::thread_events::apply::ApplyEstimates>;
+    async fn reviewed_heads(&self, branch_name: &str) -> Result<Vec<String>, sqlx::Error>;
+    async fn send_approved_plan_reentry(
+        &self,
+        thread_id: Uuid,
+        msg_tx: &tokio::sync::mpsc::UnboundedSender<AgentUserInput>,
+    ) -> Result<(), BoxError>;
 }
 
 const LANDING_UNREGISTERED: &str = "landing service is not registered";
@@ -1294,9 +1386,10 @@ impl LucidosEngine {
         change_id: &str,
         actor: Option<MessageOrigin>,
         log_tag: &str,
+        batch_id: Option<Uuid>,
     ) {
         if let Some(s) = self.landing_service() {
-            s.emit_apply_failed_unhardened(thread_id, change_id, actor, log_tag)
+            s.emit_apply_failed_unhardened(thread_id, change_id, actor, log_tag, batch_id)
                 .await;
         }
     }
@@ -1361,9 +1454,10 @@ impl LucidosEngine {
         change_id: Uuid,
         error: &str,
         actor: Option<MessageOrigin>,
+        batch_id: Option<Uuid>,
     ) {
         if let Some(s) = self.landing_service() {
-            s.emit_apply_failed(thread_id, change_id, error, actor)
+            s.emit_apply_failed(thread_id, change_id, error, actor, batch_id)
                 .await;
         }
     }
@@ -1377,6 +1471,7 @@ impl LucidosEngine {
         target_branch: &str,
         body_intro: Option<&str>,
         description: Option<&str>,
+        batch_id: Option<Uuid>,
     ) -> String {
         let Some(s) = self.landing_service() else {
             return String::new();
@@ -1388,6 +1483,7 @@ impl LucidosEngine {
             target_branch,
             body_intro,
             description,
+            batch_id,
         )
         .await
     }
@@ -1403,16 +1499,44 @@ impl LucidosEngine {
         s.apply_change(change_id, actor).await
     }
 
-    pub async fn queue_in_landing_lane(
+    pub async fn apply_change_for_batch(
         &self,
-        change: Change,
-        claim: ApplyClaim,
+        batch_id: Uuid,
+        change_id: Uuid,
         actor: Option<MessageOrigin>,
     ) -> Result<ApplyResult, BoxError> {
         let Some(s) = self.landing_service() else {
             return Err(LANDING_UNREGISTERED.into());
         };
-        s.queue_in_landing_lane(change, claim, actor).await
+        s.apply_change_for_batch(batch_id, change_id, actor).await
+    }
+
+    pub async fn queue_in_landing_lane(
+        &self,
+        change: Change,
+        claim: ApplyClaim,
+        actor: Option<MessageOrigin>,
+        snapshot_sha: String,
+    ) -> Result<ApplyResult, BoxError> {
+        let Some(s) = self.landing_service() else {
+            return Err(LANDING_UNREGISTERED.into());
+        };
+        s.queue_in_landing_lane(change, claim, actor, snapshot_sha)
+            .await
+    }
+
+    pub async fn retry_queued_in_landing_lane(
+        &self,
+        change: Change,
+        claim: ApplyClaim,
+        actor: Option<MessageOrigin>,
+        snapshot_sha: String,
+    ) -> Result<ApplyResult, BoxError> {
+        let Some(s) = self.landing_service() else {
+            return Err(LANDING_UNREGISTERED.into());
+        };
+        s.retry_queued_in_landing_lane(change, claim, actor, snapshot_sha)
+            .await
     }
 
     pub async fn bounded_fix_refusal_for_resolution(
@@ -1461,6 +1585,7 @@ impl LucidosEngine {
                 PlanMarkerSnapshot {
                     state: PlanMarkerState::Unreadable,
                     file_bound: None,
+                    verified_plan_path: None,
                 },
             ),
         }
@@ -1781,36 +1906,135 @@ impl LucidosEngine {
         }
     }
 
-    pub fn main_check_snapshot(&self) -> MainCheckSnapshot {
+    pub async fn apply_estimates(
+        &self,
+    ) -> sqlx::Result<crate::engine::thread_events::apply::ApplyEstimates> {
         match self.landing_service() {
-            Some(s) => s.main_check_snapshot(),
-            None => MainCheckSnapshot::default(),
+            Some(s) => s.apply_estimates().await,
+            None => Ok(crate::engine::thread_events::apply::ApplyEstimates::default()),
         }
     }
 
-    pub async fn close_main_check_red(
-        &self,
-        actor: Option<MessageOrigin>,
-    ) -> Result<Result<(), CloseRefusal>, String> {
-        let Some(s) = self.landing_service() else {
-            return Err(LANDING_UNREGISTERED.into());
-        };
-        s.close_main_check_red(actor).await
-    }
-
-    pub async fn fix_main_now(
-        &self,
-        actor: Option<MessageOrigin>,
-    ) -> Result<Result<(), CloseRefusal>, String> {
-        let Some(s) = self.landing_service() else {
-            return Err(LANDING_UNREGISTERED.into());
-        };
-        s.fix_main_now(actor).await
-    }
-
-    pub async fn stop_main_check(&self) {
-        if let Some(s) = self.landing_service() {
-            s.stop_main_check().await;
+    pub async fn reviewed_heads(&self, branch_name: &str) -> Result<Vec<String>, sqlx::Error> {
+        match self.landing_service() {
+            Some(s) => s.reviewed_heads(branch_name).await,
+            None => Ok(Vec::new()),
         }
+    }
+
+    pub async fn send_approved_plan_reentry(
+        &self,
+        thread_id: Uuid,
+        msg_tx: &tokio::sync::mpsc::UnboundedSender<AgentUserInput>,
+    ) -> Result<(), BoxError> {
+        let Some(s) = self.landing_service() else {
+            return Err(LANDING_UNREGISTERED.into());
+        };
+        s.send_approved_plan_reentry(thread_id, msg_tx).await
+    }
+
+    pub async fn claim_pending_change(
+        &self,
+        change_id: Uuid,
+    ) -> Result<Option<ApplyClaim>, BoxError> {
+        let Some(claim) = self.apply_claims.try_claim(change_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .changes()
+            .get_by_id(change_id)
+            .await?
+            .filter(|change| change.is_pending())
+            .map(|_| claim))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
+    use crate::engine::thread_events::{main_check::MainRepairStartedBy, ActorMode};
+    use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
+    use lucidos_build_slot::SlotClass;
+
+    #[tokio::test]
+    async fn repair_build_class_uses_durable_provenance_before_spawn_and_through_lineage() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _callbacks) = EventBus::new(pool.clone());
+        for factory in [false, true] {
+            for (started_by, expected) in [
+                (MainRepairStartedBy::Auto, SlotClass::Background),
+                (MainRepairStartedBy::FixNow, SlotClass::Ordinary),
+            ] {
+                let root = Uuid::new_v4();
+                let check_id = Uuid::new_v4();
+                if factory {
+                    let trigger_id = "test-trigger".to_string();
+                    bus.emit_factory_main_check_event(
+                        "FactoryMainCheckRepairStarted",
+                        serde_json::json!({
+                            "check_id": check_id,
+                            "fix_thread_id": root,
+                            "started_by": started_by,
+                        }),
+                        MessageOrigin::Api {
+                            user_agent: None,
+                            mode: ActorMode::Agent,
+                            source_thread_id: None,
+                            emitting_trigger_id: Some(trigger_id.clone()),
+                        },
+                        trigger_id,
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    bus.emit(BusEvent::System(SystemEvent::MainCheckRepairStarted {
+                        check_id,
+                        fix_thread_id: root,
+                        started_by,
+                        actor: None,
+                    }))
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(repair_build_class(&pool, root).await.unwrap(), expected);
+
+                let child = Uuid::new_v4();
+                let successor = Uuid::new_v4();
+                start_cc_session(&bus, root, "lucidos-repair", None).await;
+                start_cc_session(&bus, child, "lucidos-child", None).await;
+                start_cc_session(&bus, successor, "lucidos-successor", None).await;
+                sqlx::query(
+                    "UPDATE thread_summaries SET parent_thread_id = $2 WHERE thread_id = $1",
+                )
+                .bind(child)
+                .bind(root)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query("UPDATE thread_summaries SET successor_of = $2 WHERE thread_id = $1")
+                    .bind(successor)
+                    .bind(child)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                for thread in [root, child, successor] {
+                    assert_eq!(repair_build_class(&pool, thread).await.unwrap(), expected);
+                }
+            }
+        }
+        assert_eq!(
+            repair_build_class(&pool, Uuid::new_v4()).await.unwrap(),
+            SlotClass::Ordinary
+        );
+        teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn hardening_hold_names_the_latest_commit() {
+        assert_eq!(
+            withheld(UnproposedReason::HardeningMissing),
+            "The work is not ready: its latest commit has not been hardened."
+        );
     }
 }

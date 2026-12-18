@@ -1,8 +1,8 @@
 use super::*;
-use crate::auth;
 use crate::gateway_protocol::HEADER_GATEWAY_CREDENTIAL;
 use crate::relay::tests::{paired, Paired};
 use axum::http::HeaderMap;
+use lucidos_gateway_base::auth;
 use lucidos_local_token::test_support::serve_https;
 use tower::ServiceExt as _;
 

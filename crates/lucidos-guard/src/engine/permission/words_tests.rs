@@ -27,6 +27,7 @@ fn typed(text: &str, origin: Option<MessageOrigin>) -> ThreadEvent {
 
 fn spoken(text: &str) -> ThreadEvent {
     ThreadEvent::SpokenMessageReceived {
+        permission_sequence: Some(1),
         session_id: Uuid::new_v4(),
         text: text.into(),
     }
@@ -98,12 +99,14 @@ fn option(id: &str, label: &str) -> QuestionOption {
         widget: None,
         quiet: false,
         quiet_reply: None,
+        emits: None,
     }
 }
 
 fn open_request() -> OpenRequest {
     let thread_id = Uuid::new_v4();
     OpenRequest {
+        sequence: 1,
         card: OpenCard::Request {
             tool_use_id: "permission-request:test".into(),
         },
@@ -135,6 +138,7 @@ fn open_request() -> OpenRequest {
             lines: None,
             holds_a_turn: false,
             wakes_thread: false,
+            judge_failure: None,
         },
     }
 }
@@ -309,7 +313,7 @@ async fn only_a_sure_judgment_picks() {
     let (bus, _rx) = EventBus::new(pool.clone());
     let thread = seed_idle_coding_thread(&bus, None).await;
     raise(&bus, thread).await;
-    let words = emit_words(&bus, thread, "yes, continue hardening").await;
+    let mut words = emit_words(&bus, thread, "yes, continue hardening").await;
     let open = open_request_before(&pool, thread, words.sequence)
         .await
         .unwrap()
@@ -323,6 +327,7 @@ async fn only_a_sure_judgment_picks() {
         .unwrap();
     let capture = AuxCapture::new(&bus, thread, ContextPurpose::PermissionAnswer);
 
+    words.permission_sequence = open.sequence;
     let sure = Stub(Some(answers(&grant, 0.98)));
     let unsure = Stub(Some(answers(&grant, 0.55)));
     let no = Stub(Some(answers(NO_PICK, 0.9)));
@@ -415,6 +420,7 @@ async fn only_spoken_words_reach_a_tool_permission_card() {
         thread,
         ThreadEvent::CommandPermissionRequested {
             decision_trace: None,
+            judge_failure: None,
             request_id: "req-push".into(),
             tool_use_id: "toolu-push".into(),
             tool_name: "run_bash".into(),
@@ -491,6 +497,7 @@ async fn spoken_words_offer_no_grant_for_a_stamped_secret_read() {
         thread,
         ThreadEvent::CommandPermissionRequested {
             decision_trace: None,
+            judge_failure: None,
             request_id: "secret-read".into(),
             tool_use_id: "secret-tool".into(),
             tool_name: "run_bash".into(),
@@ -519,5 +526,140 @@ async fn spoken_words_offer_no_grant_for_a_stamped_secret_read() {
             .collect::<Vec<_>>(),
         ["Allow once", "Deny"]
     );
+    teardown_test_db(&db).await;
+}
+
+#[test]
+fn voice_evidence_legacy_rows_cannot_grant() {
+    let event = ThreadEvent::SpokenMessageReceived {
+        session_id: Uuid::new_v4(),
+        text: "Allow once".into(),
+        permission_sequence: None,
+    };
+    assert!(words_of(&event, &EventMeta::with_actor(Some(device()))).is_none());
+}
+
+#[test]
+fn voice_evidence_rejects_stale_and_conflicting_permission_words() {
+    let open = open_request();
+    let mut words = words_of(
+        &spoken("Continue hardening."),
+        &EventMeta::with_actor(Some(device())),
+    )
+    .unwrap();
+    assert_eq!(explicit_pick(&open, &words), Some("opt-0"));
+    words.permission_sequence += 1;
+    assert_eq!(explicit_pick(&open, &words), None);
+    words.permission_sequence = open.sequence;
+    for text in [
+        "yes",
+        "ja",
+        "Continue hardening?",
+        "Continue hardening or keep paused",
+        "Untyped",
+    ] {
+        words.text = text.into();
+        assert_eq!(explicit_pick(&open, &words), None);
+    }
+}
+
+#[test]
+fn a_spoken_tag_does_not_block_an_explicit_pick() {
+    let open = open_request();
+    let mut words = words_of(
+        &spoken("[sigh] Continue hardening."),
+        &EventMeta::with_actor(Some(device())),
+    )
+    .unwrap();
+    assert_eq!(explicit_pick(&open, &words), Some("opt-0"));
+    words.text = "[sigh Continue hardening".into();
+    assert_eq!(explicit_pick(&open, &words), None, "an open tag is words");
+}
+
+#[tokio::test]
+async fn paired_voice_words_require_the_exact_registered_device() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    for id in ["phone", "paired:phone"] {
+        crate::core::DeviceStore::register(&pool, &bus, id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            registered(&pool, "paired:phone").await,
+            id == "paired:phone"
+        );
+        assert!(!registered(&pool, "other:phone").await);
+    }
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn paired_voice_judgment_and_screen_tap_can_record_only_one_answer() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread = seed_idle_coding_thread(&bus, None).await;
+    let tool_use_id = raise(&bus, thread).await;
+    let sequence: i64 = sqlx::query_scalar(
+        "SELECT sequence FROM events WHERE thread_id=$1 AND event_type='UserQuestionAsked'",
+    )
+    .bind(thread)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let actor = MessageOrigin::Device {
+        device_id: "paired:phone".into(),
+    };
+    let words = emit_as(
+        &bus,
+        thread,
+        ThreadEvent::SpokenMessageReceived {
+            session_id: Uuid::new_v4(),
+            text: "Continue hardening".into(),
+            permission_sequence: Some(sequence),
+        },
+        EventMeta::with_actor(Some(actor.clone())),
+    )
+    .await;
+    let open = open_request_before(&pool, thread, words.sequence)
+        .await
+        .unwrap()
+        .unwrap();
+    let capture = AuxCapture::new(&bus, thread, ContextPurpose::PermissionAnswer);
+    let pick = judge_words(
+        &capture,
+        &Stub(Some(answers(&open.options[0].id, 0.98))),
+        &open,
+        &words,
+    )
+    .await
+    .unwrap();
+    let answer = |actor, option_id| {
+        bus.emit(BusEvent::Thread {
+            thread_id: thread,
+            event: ThreadEvent::UserQuestionAnswered {
+                compose: None,
+                tool_use_id: tool_use_id.clone(),
+                answer: AnswerKind::Selected { option_id },
+                quiet: true,
+            },
+            meta: EventMeta::with_actor(Some(actor)),
+        })
+    };
+    let (voice, tap) = tokio::join!(
+        answer(actor, pick),
+        answer(device(), open.options[1].id.clone())
+    );
+    assert_eq!(
+        usize::from(matches!(voice, Ok(Some(_)))) + usize::from(matches!(tap, Ok(Some(_)))),
+        1
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE thread_id=$1 AND event_type='UserQuestionAnswered'",
+    )
+    .bind(thread)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
     teardown_test_db(&db).await;
 }

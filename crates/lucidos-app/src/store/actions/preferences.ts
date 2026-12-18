@@ -1,4 +1,4 @@
-import { PREF_AGENTS_UNSANDBOXED, PREF_AGENT_ICON_COLORS, PREF_AUTOCORRECT, PREF_CACHE_CARDS, PREF_CACHE_KEEP_ALIVE_MODE, PREF_CAPTURE_CONTEXT, PREF_CHATGPT_PLAN_WELCOME_SHOWN, PREF_CHAT_MODEL, PREF_CHAT_REASONING_EFFORTS, PREF_CODING_AGENT_AUTO_ANSWER, PREF_CODING_AGENT_CLAUDE_PERMISSION_MODE, PREF_CODING_AGENT_CONTEXT_CEILING, PREF_CODING_AGENT_DEFAULT, PREF_COMMAND_GUARD, PREF_COMMAND_GUARD_JUDGE, PREF_COMPOSER_ENTER_KEY, PREF_EXTERNAL_LINK_TARGET, PREF_IMAGE_MODEL, PREF_LANDING_SETTING, PREF_LOCAL_BASE_URL, PREF_MAIN_CHECK_SETTING, PREF_MAX_TOOL_CALLS, PREF_MEMORY_MODULE, PREF_MOBILE_DYNAMIC_BARS, PREF_MODEL_CHANGE_SUMMARY, PREF_MODEL_COMMAND_JUDGE, PREF_MODEL_CONVERSATION_SUMMARY, PREF_MODEL_EXPECTED_WAKE_DECISION, PREF_MODEL_IMAGE_DESCRIPTION, PREF_MODEL_MEMORY, PREF_MODEL_PERMISSION_ANSWER, PREF_MODEL_QUERY_CLASSIFICATION, PREF_MODEL_READ_DECISION, PREF_MODEL_SUMMARY_COMPACTION, PREF_MODEL_TITLE, PREF_MODEL_VOICE_TALKER, PREF_MODEL_VOICE_TRANSCRIBER, PREF_MODEL_WAKE_DECISION, PREF_MOTION, PREF_NOTIFICATIONS_FILTER, PREF_NOTIFICATION_TOASTS, PREF_OPENCODE_FREE_ENABLED, PREF_REASONING_CHANGE_SUMMARY, PREF_REASONING_COMMAND_JUDGE, PREF_REASONING_CONVERSATION_SUMMARY, PREF_REASONING_EXPECTED_WAKE_DECISION, PREF_REASONING_IMAGE_DESCRIPTION, PREF_REASONING_MEMORY, PREF_REASONING_PERMISSION_ANSWER, PREF_REASONING_QUERY_CLASSIFICATION, PREF_REASONING_READ_DECISION, PREF_REASONING_SUMMARY_COMPACTION, PREF_REASONING_TITLE, PREF_REASONING_WAKE_DECISION, PREF_RESPONSE_STYLE, PREF_TECHNICAL_LITERACY, PREF_TERMINAL_ENABLED, PREF_THEME_EFFECTS, PREF_THEME_MODE, PREF_TRIGGER_MODEL, PREF_VERTEX_REGION, PREF_VOICE_ENABLED, PREF_VOICE_RESIDENT_SECTIONS, PREF_VOICE_TALKER_VOICE } from '@lucidos/preference-catalog';
+import { PREF_AGENTS_UNSANDBOXED, PREF_AGENT_ICON_COLORS, PREF_AUTOCORRECT, PREF_CACHE_CARDS, PREF_CACHE_KEEP_ALIVE_MODE, PREF_CAPTURE_CONTEXT, PREF_CHATGPT_PLAN_WELCOME_SHOWN, PREF_CHAT_MODEL, PREF_CHAT_REASONING_EFFORTS, PREF_CODING_AGENT_AUTO_ANSWER, PREF_CODING_AGENT_CLAUDE_PERMISSION_MODE, PREF_CODING_AGENT_CONTEXT_CEILING, PREF_CODING_AGENT_DEFAULT, PREF_COMMAND_GUARD, PREF_COMMAND_GUARD_JUDGE, PREF_COMPOSER_ENTER_KEY, PREF_EXTERNAL_LINK_TARGET, PREF_IMAGE_MODEL, PREF_LANDING_SETTING, PREF_LOCAL_BASE_URL, PREF_MAX_TOOL_CALLS, PREF_MEMORY_MODULE, PREF_MOBILE_DYNAMIC_BARS, PREF_MODEL_CHANGE_SUMMARY, PREF_MODEL_COMMAND_JUDGE, PREF_MODEL_CONVERSATION_SUMMARY, PREF_MODEL_EXPECTED_WAKE_DECISION, PREF_MODEL_IMAGE_DESCRIPTION, PREF_MODEL_MEMORY, PREF_MODEL_PERMISSION_ANSWER, PREF_MODEL_PROSE_HANDOFF, PREF_MODEL_QUERY_CLASSIFICATION, PREF_MODEL_READ_DECISION, PREF_MODEL_SUMMARY_COMPACTION, PREF_MODEL_TITLE, PREF_MODEL_VOICE_ANSWER_CHECK, PREF_MODEL_VOICE_TALKER, PREF_MODEL_VOICE_TRANSCRIBER, PREF_MODEL_WAKE_DECISION, PREF_MOTION, PREF_NOTIFICATIONS_FILTER, PREF_NOTIFICATION_TOASTS, PREF_OPENCODE_FREE_ENABLED, PREF_REASONING_CHANGE_SUMMARY, PREF_REASONING_COMMAND_JUDGE, PREF_REASONING_CONVERSATION_SUMMARY, PREF_REASONING_EXPECTED_WAKE_DECISION, PREF_REASONING_IMAGE_DESCRIPTION, PREF_REASONING_MEMORY, PREF_REASONING_PERMISSION_ANSWER, PREF_REASONING_PROSE_HANDOFF, PREF_REASONING_QUERY_CLASSIFICATION, PREF_REASONING_READ_DECISION, PREF_REASONING_SUMMARY_COMPACTION, PREF_REASONING_TITLE, PREF_REASONING_VOICE_ANSWER_CHECK, PREF_REASONING_WAKE_DECISION, PREF_RESPONSE_STYLE, PREF_TECHNICAL_LITERACY, PREF_TERMINAL_ENABLED, PREF_THEME_EFFECTS, PREF_THEME_MODE, PREF_TRIGGER_MODEL, PREF_VERTEX_REGION, PREF_VOICE_ENABLED, PREF_VOICE_LANGUAGE, PREF_VOICE_RESIDENT_SECTIONS, PREF_VOICE_TALKER_VOICE } from '@lucidos/preference-catalog';
 import { applyCodingAgentDefault } from '../composeSelections';
 import { computed, effect, signal, untracked } from '@preact/signals';
 import { clampDashboardRailWidth } from '../dashboardRail';
@@ -7,7 +7,7 @@ import type { CodingAgent } from '../../api/types';
 import type { ThreadState } from '../thread-events';
 import { failedIfFresh, type Loadable } from '../types';
 import { startSliceLoad, type SliceOf } from '../bootstrapSliceLoads';
-import { getPreferences, setPreference, isTransientFetchError, retryTransient, getTheme, ApiError, type LandingSetting, type LastSuccessfulBackupResponse, type MainCheckSetting } from '../../api/client';
+import { getPreferences, setPreference, isTransientFetchError, retryTransient, getTheme, ApiError, type LandingSetting, type LastSuccessfulBackupResponse } from '../../api/client';
 import { isDarkHex, resolvedTokenHex } from '../../utils/cssColor';
 import { getDeviceId } from './devices';
 import { errorDetail } from '../../utils/errorDetail';
@@ -86,7 +86,6 @@ const READ_PREFERENCES = {
   'external_link_target': PREF_EXTERNAL_LINK_TARGET,
   'image_model': PREF_IMAGE_MODEL,
   'landing_setting': PREF_LANDING_SETTING,
-  'main_check_setting': PREF_MAIN_CHECK_SETTING,
   'memory_module': PREF_MEMORY_MODULE,
   'mobile_dynamic_bars': PREF_MOBILE_DYNAMIC_BARS,
   'model_change_summary': PREF_MODEL_CHANGE_SUMMARY,
@@ -96,6 +95,8 @@ const READ_PREFERENCES = {
   'model_image_description': PREF_MODEL_IMAGE_DESCRIPTION,
   'model_memory': PREF_MODEL_MEMORY,
   'model_permission_answer': PREF_MODEL_PERMISSION_ANSWER,
+  [PREF_MODEL_PROSE_HANDOFF.key]: PREF_MODEL_PROSE_HANDOFF,
+  [PREF_MODEL_VOICE_ANSWER_CHECK.key]: PREF_MODEL_VOICE_ANSWER_CHECK,
   'model_query_classification': PREF_MODEL_QUERY_CLASSIFICATION,
   'model_read_decision': PREF_MODEL_READ_DECISION,
   'model_summary_compaction': PREF_MODEL_SUMMARY_COMPACTION,
@@ -114,6 +115,8 @@ const READ_PREFERENCES = {
   'reasoning_image_description': PREF_REASONING_IMAGE_DESCRIPTION,
   'reasoning_memory': PREF_REASONING_MEMORY,
   'reasoning_permission_answer': PREF_REASONING_PERMISSION_ANSWER,
+  [PREF_REASONING_PROSE_HANDOFF.key]: PREF_REASONING_PROSE_HANDOFF,
+  [PREF_REASONING_VOICE_ANSWER_CHECK.key]: PREF_REASONING_VOICE_ANSWER_CHECK,
   'reasoning_query_classification': PREF_REASONING_QUERY_CLASSIFICATION,
   'reasoning_read_decision': PREF_REASONING_READ_DECISION,
   'reasoning_summary_compaction': PREF_REASONING_SUMMARY_COMPACTION,
@@ -125,6 +128,7 @@ const READ_PREFERENCES = {
   'trigger_model': PREF_TRIGGER_MODEL,
   'vertex_region': PREF_VERTEX_REGION,
   'voice_enabled': PREF_VOICE_ENABLED,
+  'voice_language': PREF_VOICE_LANGUAGE,
   'voice_talker_voice': PREF_VOICE_TALKER_VOICE,
 } as const;
 type ReadPreferenceKey = keyof typeof READ_PREFERENCES;
@@ -763,16 +767,6 @@ export function setLandingSetting(value: LandingSetting): Promise<void> {
 }
 
 
-export function currentMainCheckSetting(): MainCheckSetting | null {
-  if (preferences.value.status !== 'loaded') return null;
-  return acceptedValue('main_check_setting', preferences.value.data.main_check_setting) as MainCheckSetting | null;
-}
-
-export function setMainCheckSetting(value: MainCheckSetting): Promise<void> {
-  return savePreference('main_check_setting', value);
-}
-
-
 export function currentAutocorrect(): boolean {
   return currentPreference('autocorrect', AUTOCORRECT_STORAGE_KEY) === 'true';
 }
@@ -1210,6 +1204,8 @@ export type BackgroundModelKey =
   | 'model_summary_compaction'
   | 'model_command_judge'
   | 'model_read_decision'
+  | typeof PREF_MODEL_PROSE_HANDOFF.key
+  | typeof PREF_MODEL_VOICE_ANSWER_CHECK.key
   | 'model_wake_decision'
   | 'model_expected_wake_decision'
   | 'model_permission_answer';
@@ -1224,6 +1220,8 @@ export type BackgroundReasoningKey =
   | 'reasoning_summary_compaction'
   | 'reasoning_command_judge'
   | 'reasoning_read_decision'
+  | typeof PREF_REASONING_PROSE_HANDOFF.key
+  | typeof PREF_REASONING_VOICE_ANSWER_CHECK.key
   | 'reasoning_wake_decision'
   | 'reasoning_expected_wake_decision'
   | 'reasoning_permission_answer';
@@ -1463,6 +1461,16 @@ export function currentVoiceTranscriberModel(): string {
 
 export function setVoiceTranscriberModel(model: string): Promise<void> {
   return savePreference('model_voice_transcriber', model.trim());
+}
+
+export const DEFAULT_VOICE_LANGUAGE = PREF_VOICE_LANGUAGE.fallback;
+
+export function currentVoiceLanguage(): string {
+  return currentPreference('voice_language');
+}
+
+export function setVoiceLanguage(language: string): Promise<void> {
+  return savePreference('voice_language', language.trim());
 }
 
 export const DEFAULT_VOICE_TALKER_VOICE = PREF_VOICE_TALKER_VOICE.fallback;

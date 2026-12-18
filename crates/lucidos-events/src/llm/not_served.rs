@@ -132,21 +132,67 @@ const UNKNOWN_MODEL_PHRASES: &[&str] = &[
 /// id alone, so it carries no "model" to pair with.
 const NO_ENDPOINTS: &str = "no endpoints found for";
 
-/// Whether a failed answer from the direct Anthropic API or an
-/// OpenAI-compatible backend says the model does not exist there.
-///
-/// A rate limit, an auth failure or a 404 for anything else is not one. Reading
-/// those as "not served" would hide a model the user can still reach.
-fn names_unknown_model(status: u16, body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    match status {
-        404 => {
-            lower.contains(NO_ENDPOINTS)
-                || (lower.contains("model")
-                    && UNKNOWN_MODEL_PHRASES.iter().any(|p| lower.contains(p)))
+/// Whether a 400 message names a deprecated or invalid model rather than a
+/// deprecated request parameter. A deprecation phrase counts only when the
+/// model is its subject: `model <id> is deprecated` or
+/// `requested model has been deprecated`.
+fn names_deprecated_or_invalid_model_400(lower: &str) -> bool {
+    lower.contains("is not a valid model id")
+        || lower.contains("model_deprecated")
+        || lower.contains("deprecated model")
+        || lower
+            .match_indices("model")
+            .any(|(at, word)| model_is_deprecation_subject(&lower[..at], &lower[at + word.len()..]))
+}
+
+/// `before` and `after` surround one occurrence of "model".
+fn model_is_deprecation_subject(before: &str, after: &str) -> bool {
+    let deprecated = |rest: &str| {
+        let rest = rest.trim_start();
+        rest.starts_with("is deprecated") || rest.starts_with("has been deprecated")
+    };
+    if before.ends_with("requested ") && deprecated(after) {
+        return true;
+    }
+    let Some(rest) = after.strip_prefix(' ') else {
+        return false;
+    };
+    let (id, tail) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
+    looks_like_model_id(id) && deprecated(tail)
+}
+
+/// A model id carries a version digit, a separator or quotes; a plain word
+/// such as `parameter` or `is` does not.
+fn looks_like_model_id(token: &str) -> bool {
+    token
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | '/' | '`' | '"' | '\''))
+}
+
+/// Whether a provider says it does not serve the model, regardless of fallback policy.
+pub fn is_model_unavailable(error: &ProviderError) -> bool {
+    if error.tools_unsupported() {
+        return false;
+    }
+    let body = error.message.to_ascii_lowercase();
+    let code = error
+        .code
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match error.status {
+        Some(404) => {
+            code == "model_not_found"
+                || body.contains(NO_ENDPOINTS)
+                || (body.contains("model")
+                    && UNKNOWN_MODEL_PHRASES
+                        .iter()
+                        .any(|p| body.contains(p) || code.contains(p)))
         }
-        // OpenRouter answers an id it has never listed with a 400.
-        400 => lower.contains("is not a valid model id"),
+        // OpenRouter answers an id it has never listed with a 400, and
+        // OpenAI-compatible providers answer a retired model with a 400
+        // `model_deprecated` or deprecation phrase.
+        Some(400) => code == "model_deprecated" || names_deprecated_or_invalid_model_400(&body),
         _ => false,
     }
 }
@@ -161,7 +207,7 @@ pub fn failure(
     attempts: u32,
 ) -> Box<dyn std::error::Error + Send + Sync> {
     let error = ProviderError::from_http(provider, status, body).with_attempts(attempts);
-    match !error.tools_unsupported() && names_unknown_model(status, body) {
+    match is_model_unavailable(&error) {
         true => Box::new(ModelNotServed::new(error.to_string())),
         false => Box::new(error),
     }
@@ -193,12 +239,77 @@ mod tests {
                 r#"{"error":{"message":"anthropic/claude-nope is not a valid model ID","code":400}}"#,
             ),
             (
+                400,
+                r#"{"error":{"message":"The requested model gemini-3.8-flash is deprecated.","code":"model_deprecated"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"The requested model has been deprecated and is no longer available."}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"Cannot use deprecated model gemini-3.8-flash"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"Model `gemini-3.8-flash` has been deprecated."}}"#,
+            ),
+            (
                 404,
                 r#"{"error":{"message":"model \"llama9\" not found, try pulling it first"}}"#,
             ),
         ];
         for (status, body) in cases {
-            assert!(names_unknown_model(status, body), "{status}: {body}");
+            assert!(
+                failure("Example", status, body, 1).is::<ModelNotServed>(),
+                "{status}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn deprecated_model_is_not_served_but_an_unrelated_deprecation_is_not_a_model_refusal() {
+        for body in [
+            r#"{"error":{"code":"model_deprecated","message":"Pick a replacement."}}"#,
+            r#"{"error":{"message":"The model example-v1 has been deprecated."}}"#,
+            r#"{"error":{"message":"The model `example-v1` has been deprecated, learn more here."}}"#,
+        ] {
+            assert!(failure("Example", 400, body, 1).is::<ModelNotServed>());
+            assert!(failure("Example", 429, body, 1).is::<ProviderError>());
+        }
+        for body in [
+            r#"{"error":{"message":"The max_tokens parameter has been deprecated."}}"#,
+            r#"{"error":{"message":"The max_tokens parameter for this model has been deprecated."}}"#,
+            r#"{"error":{"message":"The 'functions' parameter has been deprecated for this model; use 'tools'."}}"#,
+            r#"{"error":{"message":"The model's functions parameter has been deprecated."}}"#,
+        ] {
+            assert!(
+                failure("Example", 400, body, 1).is::<ProviderError>(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_codes_classify_in_any_case() {
+        for (status, body) in [
+            (
+                404,
+                r#"{"error":{"code":"MODEL_NOT_FOUND","message":"unknown"}}"#,
+            ),
+            (
+                404,
+                r#"{"error":{"code":404,"status":"NOT_FOUND","message":"model foo"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"code":"MODEL_DEPRECATED","message":"Pick another."}}"#,
+            ),
+        ] {
+            assert!(
+                failure("Example", status, body, 1).is::<ModelNotServed>(),
+                "{status}: {body}"
+            );
         }
     }
 
@@ -225,9 +336,48 @@ mod tests {
                 400,
                 r#"{"error":{"message":"max_tokens: too large for model"}}"#,
             ),
+            (
+                400,
+                r#"{"error":{"message":"parameter X has been deprecated for this model"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"The parameter `functions` is deprecated for this model."}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"The requested model does not support `functions`, which is deprecated; use `tools`"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"For model gpt-5, the functions parameter is deprecated"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"For model gemini-4-hydrogen, `thinking.type: enabled` is deprecated"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"The max_tokens parameter is deprecated for the requested model"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"Setting temperature for this model is deprecated"}}"#,
+            ),
+            (
+                400,
+                r#"{"model":"gpt-5","error":{"message":"The functions parameter is deprecated"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"The model parameter is deprecated; use `models`"}}"#,
+            ),
         ];
         for (status, body) in cases {
-            assert!(!names_unknown_model(status, body), "{status}: {body}");
+            assert!(
+                failure("Example", status, body, 1).is::<ProviderError>(),
+                "{status}: {body}"
+            );
         }
     }
 

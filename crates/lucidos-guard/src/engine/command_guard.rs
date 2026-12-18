@@ -1181,6 +1181,7 @@ pub fn fallback_classify(ji: &JudgeInput, site: CommandSite<'_>) -> JudgedClassi
     if let Some(cat) = static_side_effect_category(&ji.command) {
         return JudgedClassification {
             judge_reason: None,
+            judge_failure: None,
             lane: RiskLane::IrreversibleDanger,
             summary: Some(format!("May perform {}.", cat.reason())),
             category: Some(cat),
@@ -1200,6 +1201,7 @@ pub fn fallback_classify(ji: &JudgeInput, site: CommandSite<'_>) -> JudgedClassi
     match scope {
         Some(DestructionScope::OutOfWorkspace) => JudgedClassification {
             judge_reason: None,
+            judge_failure: None,
             lane: RiskLane::IrreversibleDanger,
             summary: Some(format!(
                 "May perform {}.",
@@ -1212,6 +1214,7 @@ pub fn fallback_classify(ji: &JudgeInput, site: CommandSite<'_>) -> JudgedClassi
         {
             JudgedClassification {
                 judge_reason: None,
+                judge_failure: None,
                 lane: RiskLane::ReversibleDanger,
                 summary: None,
                 category: None,
@@ -1219,6 +1222,7 @@ pub fn fallback_classify(ji: &JudgeInput, site: CommandSite<'_>) -> JudgedClassi
         }
         Some(DestructionScope::Unresolved) => JudgedClassification {
             judge_reason: None,
+            judge_failure: None,
             lane: RiskLane::IrreversibleDanger,
             summary: Some(
                 "The guard cannot tell where this command deletes or overwrites, and the command judge is off."
@@ -1228,6 +1232,7 @@ pub fn fallback_classify(ji: &JudgeInput, site: CommandSite<'_>) -> JudgedClassi
         },
         _ if ji.fast_path_refused => JudgedClassification {
             judge_reason: None,
+            judge_failure: None,
             lane: RiskLane::IrreversibleDanger,
             summary: Some(
                 "The guard cannot see what this command runs, and the command judge is off."
@@ -1237,6 +1242,7 @@ pub fn fallback_classify(ji: &JudgeInput, site: CommandSite<'_>) -> JudgedClassi
         },
         _ => JudgedClassification {
             judge_reason: None,
+            judge_failure: None,
             lane: RiskLane::Safe,
             summary: None,
             category: None,
@@ -12765,6 +12771,7 @@ subprocess.run('ls\x3b id', shell=True)",
             StaticVerdict::NeedsJudge(ji) => fallback_classify(&ji, site),
             StaticVerdict::Settled(lane) => JudgedClassification {
                 judge_reason: None,
+                judge_failure: None,
                 lane,
                 summary: None,
                 category: None,

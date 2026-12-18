@@ -53,14 +53,20 @@ fn gate_listing(content_hash: &str) -> HookListing {
 }
 
 #[cfg(test)]
-fn armed(slug: &str, content_hash: &str) -> ArmedHook {
+fn armed_with_mode(slug: &str, content_hash: &str, mode: HookArmMode) -> ArmedHook {
     ArmedHook {
         slug: slug.into(),
         event_type: HOOKED.into(),
         content_hash: content_hash.into(),
+        mode,
         armed_at: chrono::Utc::now(),
         actor: None,
     }
+}
+
+#[cfg(test)]
+fn armed(slug: &str, content_hash: &str) -> ArmedHook {
+    armed_with_mode(slug, content_hash, HookArmMode::Enforcing)
 }
 
 #[test]
@@ -105,6 +111,21 @@ fn only_an_armed_first_message_hook_offers_choices_with_its_effective_timeout() 
         row[0].choices_timeout_secs,
         Some(effective_timeout(None).as_secs())
     );
+    let observing_row = rows(
+        vec![(listing.clone(), None)],
+        vec![armed_with_mode(GATE, "abc", HookArmMode::Observing)],
+        &[HOOKED],
+    );
+    assert_eq!(observing_row[0].arm_state, ArmState::Observing);
+    assert_eq!(observing_row[0].choices_timeout_secs, None);
+    assert_eq!(observing_row[0].arm_refusal, None);
+    assert!(observing_row[0]
+        .armable(&[HOOKED], HookArmMode::Observing)
+        .is_err());
+    assert!(observing_row[0]
+        .armable(&[HOOKED], HookArmMode::Enforcing)
+        .is_ok());
+    assert!(row[0].armable(&[HOOKED], HookArmMode::Observing).is_ok());
     let row = rows(vec![(listing, None)], vec![armed(GATE, "old")], &[HOOKED]);
     assert_eq!(row[0].choices_timeout_secs, None);
 }
@@ -161,7 +182,14 @@ fn a_hook_arms_only_when_valid_asked_and_not_armed_already() {
     )
     .remove(0);
     assert_eq!(changed.arm_state, ArmState::Changed);
-    assert_eq!(changed.armable(&[HOOKED]).unwrap(), (HOOKED, "new"));
+    assert_eq!(
+        changed.armable(&[HOOKED], HookArmMode::Enforcing).unwrap(),
+        (HOOKED, "new")
+    );
+    assert_eq!(
+        changed.armable(&[HOOKED], HookArmMode::Observing).unwrap(),
+        (HOOKED, "new")
+    );
 }
 
 #[test]
@@ -525,4 +553,207 @@ async fn refuses_choices_for_an_unarmed_hook() {
     assert!(body["error"].as_str().unwrap().contains("not armed"));
     drop(state);
     teardown_test_db(&db).await;
+}
+
+#[cfg(feature = "test-support")]
+pub async fn owner_observes_transitions_modes_and_reads_7d_observation_counts_case(
+    engine: crate::engine::types::SharedEngine,
+    workspace_path: PathBuf,
+) {
+    let (state, hooks) = hooks_state(engine, &workspace_path, &[HOOKED]).await;
+    let arm = "/hooks/gate/arm";
+
+    let (status, row) = call(&state, "POST", arm, owner(), json!({ "mode": "observing" })).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["arm_state"], "observing");
+    assert_eq!(row["armed"]["mode"], "observing");
+    assert_eq!(row["observations_7d"]["total"], 0);
+
+    let (status, body) = call(&state, "POST", arm, owner(), json!({ "mode": "observing" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    for outcome in [
+        ObservationOutcome::Allowed,
+        ObservationOutcome::Allowed,
+        ObservationOutcome::Refused,
+        ObservationOutcome::TimedOut,
+    ] {
+        state
+            .engine
+            .event_bus
+            .emit(BusEvent::System(SystemEvent::EventHookObserved {
+                slug: GATE.into(),
+                content_hash: "first".into(),
+                event_type: HOOKED.into(),
+                thread_id: None,
+                duration_ms: 5,
+                returned_event_count: 0,
+                outcome,
+                argument: None,
+                reason: None,
+            }))
+            .await
+            .unwrap();
+    }
+    // Insert one observation older than 7 days to verify the 7-day window.
+    let stale_payload = serde_json::to_value(SystemEvent::EventHookObserved {
+        slug: GATE.into(),
+        content_hash: "first".into(),
+        event_type: HOOKED.into(),
+        thread_id: None,
+        duration_ms: 5,
+        returned_event_count: 0,
+        outcome: ObservationOutcome::Crashed,
+        argument: None,
+        reason: None,
+    })
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created) \
+         VALUES ($1, $2, $3, $4, $5, NOW() - INTERVAL '8 days')",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(HOOK_AGGREGATE)
+    .bind(GATE)
+    .bind(OBSERVED_EVENT_TYPE)
+    .bind(stale_payload)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let rows = listed(&state).await;
+    let obs = &rows[0]["observations_7d"];
+    assert_eq!(obs["total"], 4, "{obs}");
+    assert_eq!(obs["allowed"], 2, "{obs}");
+    assert_eq!(obs["refused"], 1, "{obs}");
+    assert_eq!(obs["timed_out"], 1, "{obs}");
+    assert_eq!(obs["crashed"], 0, "{obs}");
+
+    // Editing the hook and re-observing a new content_hash starts fresh at 0.
+    hooks.edit("second");
+    let (status, row) = call(&state, "POST", arm, owner(), json!({ "mode": "observing" })).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["arm_state"], "observing");
+    assert_eq!(row["armed"]["content_hash"], "second");
+    assert_eq!(row["observations_7d"]["total"], 0, "{row}");
+    hooks.edit("first");
+    let (status, row) = call(&state, "POST", arm, owner(), json!({ "mode": "observing" })).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["observations_7d"]["total"], 4, "{row}");
+
+    // Promote observing -> enforcing with zero file edits.
+    let (status, row) = call(&state, "POST", arm, owner(), json!({ "mode": "enforcing" })).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["arm_state"], "armed");
+    assert_eq!(row["armed"]["mode"], "enforcing");
+
+    // Step back down enforcing -> observing with zero file edits.
+    let (status, row) = call(&state, "POST", arm, owner(), json!({ "mode": "observing" })).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["arm_state"], "observing");
+    assert_eq!(row["armed"]["mode"], "observing");
+}
+
+#[test]
+fn observe_only_event_types_refuse_enforcing_and_allow_observing() {
+    use crate::core::event_hooks::{APPLY_CHECK_EVENT, PROPOSAL_CHECK_EVENT};
+
+    for event_type in [PROPOSAL_CHECK_EVENT, APPLY_CHECK_EVENT] {
+        let listing = HookListing::Valid {
+            slug: "shadow".into(),
+            event_kind: HookedEventKind::Thread,
+            definition: HookDefinition {
+                name: "Shadow".into(),
+                event_type: event_type.into(),
+                condition: None,
+                script: "check.py".into(),
+                arguments: Default::default(),
+                timeout_secs: None,
+            },
+            content_hash: "h1".into(),
+        };
+        let row = HookRow::new(
+            Folder::Listed(Box::new(listing)),
+            None,
+            None,
+            ASKED_EVENT_TYPES,
+        );
+        assert!(
+            row.arm_refusal
+                .as_deref()
+                .is_some_and(|msg| msg.contains("observation-only")),
+            "expected observation-only arm_refusal for {event_type}, got {:?}",
+            row.arm_refusal
+        );
+        assert_eq!(
+            row.observe_refusal, None,
+            "observing must stay allowed for {event_type}"
+        );
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub async fn agent_observing_permission_grant_cannot_arm_as_enforcing_case(
+    engine: crate::engine::types::SharedEngine,
+    workspace_path: PathBuf,
+) {
+    let (state, _hooks) = hooks_state(engine, &workspace_path, &[HOOKED]).await;
+    let bus = state.engine.event_bus.clone();
+    let thread = agent_thread(&bus).await;
+    let agent = || agent_headers(Some(thread));
+
+    let observe_body = json!({
+        "reason": "Dry-run the gate first.",
+        "mode": "observing",
+    });
+    let enforce_body = json!({
+        "reason": "Upgrade the gate to enforcing.",
+        "mode": "enforcing",
+    });
+
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/hooks/gate/arm",
+        agent(),
+        observe_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason"], "permission_required", "{body}");
+    let observe_req_id = body["request_id"].as_str().unwrap().to_owned();
+
+    let card = ask_prepared(&bus, thread, &observe_req_id).await;
+    let picked = card.pick(ALLOW_ONCE_LABEL);
+    assert!(matches!(
+        answer_and_tap(&bus, thread, &card, picked).await,
+        Resolution::Granted(_)
+    ));
+
+    // Trying to spend the observing grant on enforcing must be refused with a new request id.
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/hooks/gate/arm",
+        agent(),
+        enforce_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason"], "permission_required", "{body}");
+    let enforce_req_id = body["request_id"].as_str().unwrap().to_owned();
+    assert_ne!(enforce_req_id, observe_req_id);
+
+    // The observing grant itself still works for observing.
+    let (status, row) = call(
+        &state,
+        "POST",
+        "/hooks/gate/arm",
+        agent(),
+        observe_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["arm_state"], "observing");
+    assert_eq!(row["armed"]["mode"], "observing");
 }

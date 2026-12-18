@@ -3,7 +3,7 @@ import { SAMPLE_RATE_HZ } from '../pcm';
 import type { AudioDevice, CallPorts } from '../ports';
 
 const NOTHING = (): void => undefined;
-const A_LITTLE_AUDIO = new ArrayBuffer(4);
+const A_LITTLE_AUDIO = new Int16Array([2_000, 2_000]).buffer;
 
 function graphNode() {
   return { connect: vi.fn<(target: unknown) => void>(), disconnect: NOTHING };
@@ -108,7 +108,7 @@ function getUserMedia(): Promise<unknown> {
 
 function speaks(device: AudioDevice): boolean {
   try {
-    device.play(A_LITTLE_AUDIO);
+    device.play(A_LITTLE_AUDIO, 0);
     return true;
   } catch {
     return false;
@@ -182,8 +182,8 @@ describe('one context per call', () => {
     expect(muted.gain.value).toBe(0);
     expect(muted.connect.mock.calls[0]?.[0]).toBe(context.destination);
 
-    device.play(A_LITTLE_AUDIO);
-    device.play(A_LITTLE_AUDIO);
+    device.play(A_LITTLE_AUDIO, 0);
+    device.play(A_LITTLE_AUDIO, 0);
     expect(context.chunks).toHaveLength(2);
     for (const chunk of context.chunks) {
       expect(chunk.connect.mock.calls[0]?.[0]).toBe(speaker);

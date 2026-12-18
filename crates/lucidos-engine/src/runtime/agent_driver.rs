@@ -243,14 +243,14 @@ pub trait CodingAgentDriver: Send + Sync {
         Arc::from([])
     }
 
-    fn effort_options(&self) -> &'static [CcMenuOption] {
-        &[]
+    fn effort_options(&self) -> Vec<CcMenuOption> {
+        Vec::new()
     }
 
     fn command_definitions(&self) -> serde_json::Value {
         super::agent_commands::model_and_effort_commands(
             &self.model_options(),
-            self.effort_options(),
+            &self.effort_options(),
         )
     }
 
@@ -263,12 +263,11 @@ pub trait CodingAgentDriver: Send + Sync {
     }
 
     fn validate_model_id(&self, value: &str) -> Result<(), String> {
-        let options = self.model_options();
-        if options.iter().any(|m| m.value == value) {
-            Ok(())
-        } else {
-            Err(format!("Unknown {} model: {value:?}", self.display_name()))
-        }
+        crate::llm::coding_agent_models::validate_model_id_against(
+            self.id().as_str(),
+            value,
+            &self.model_options(),
+        )
     }
 
     /// Context window override for `model` when this agent runs a different
@@ -293,18 +292,34 @@ pub trait CodingAgentDriver: Send + Sync {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<Option<String>, String> {
-        let _ = model;
-        let Some(effort) = effort else {
-            return Ok(None);
-        };
-        if self.effort_options().iter().any(|e| e.value == effort) {
-            Ok(Some(effort.to_string()))
-        } else {
-            Err(format!(
-                "Unknown {} reasoning effort: {effort:?}",
-                self.display_name()
-            ))
-        }
+        crate::llm::coding_agent_models::validate_effort_against(
+            self.id().as_str(),
+            model,
+            effort,
+            &self.model_options(),
+            &self.effort_options(),
+        )
+    }
+
+    /// Clamp a saved default effort to the closest effort currently offered for
+    /// `model` on this workspace's active route. Drivers without route-dependent
+    /// effort tiers return `effort` unchanged.
+    fn clamp_default_effort(&self, _model: &str, effort: &str) -> Option<String> {
+        Some(effort.to_string())
+    }
+
+    /// Snapshot of the live route parameters `(wire_family, clamped_effort,
+    /// billing_provider)` that an idle subprocess was launched with. When the
+    /// fingerprint changes before a follow-up turn, the idle subprocess exits so
+    /// the next turn respawns against the updated route.
+    async fn live_route_fingerprint(
+        &self,
+        _pool: &PgPool,
+        _routes: &crate::runtime::intelligence_ladder::ModelRoutes,
+        _model: Option<&str>,
+        _effort: Option<&str>,
+    ) -> Option<String> {
+        None
     }
 
     /// Reconcile a model id echoed by the agent back to the canonical model id
@@ -559,7 +574,7 @@ pub(crate) fn first_canonical_tool(
 }
 
 /// Generic test-only driver with no reference to any concrete coding agent.
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub struct StubAgentDriver {
     id: AgentId,
     display_name: String,
@@ -581,7 +596,6 @@ pub struct StubAgentDriver {
     review_unavailable_reason: Option<&'static str>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 impl StubAgentDriver {
     pub fn new(id: &str) -> Self {
         let parsed = AgentId::new(id).expect("stub agent id must be valid kebab-case");
@@ -677,14 +691,12 @@ impl StubAgentDriver {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 impl Default for StubAgentDriver {
     fn default() -> Self {
         Self::new("stub-agent")
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl CodingAgentDriver for StubAgentDriver {
     fn id(&self) -> &AgentId {

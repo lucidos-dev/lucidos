@@ -3,7 +3,11 @@ import type { Exchange } from '../../store/thread-events';
 import { lastResponseText } from './copyLastResponse';
 
 function turn(...texts: string[]): Exchange {
-  return { steps: texts.map((text) => ({ event: { type: 'TextStreamed', text } })) } as unknown as Exchange;
+  return {
+    userEvent: { type: 'MessageReceived', text: 'Send a reply.' },
+    userSeq: 1,
+    steps: texts.map((text, i) => ({ seq: i + 2, event: { type: 'TextStreamed', text } })),
+  };
 }
 
 describe('lastResponseText', () => {

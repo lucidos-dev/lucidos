@@ -48,6 +48,7 @@ something, hesitate, set a condition, or are about something else.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerWords {
+    permission_sequence: i64,
     pub(crate) thread_id: Uuid,
     pub(crate) event_id: Uuid,
     pub(crate) sequence: i64,
@@ -63,14 +64,20 @@ impl OwnerWords {
         event: &ThreadEvent,
         meta: &EventMeta,
     ) -> Option<Self> {
-        let ThreadEvent::SpokenMessageReceived { text, .. } = event else {
+        let ThreadEvent::SpokenMessageReceived {
+            text,
+            permission_sequence: Some(permission_sequence),
+            ..
+        } = event
+        else {
             return None;
         };
         let MessageOrigin::Device { device_id } = meta.actor.as_ref()? else {
             return None;
         };
         let text = text.trim();
-        (!text.is_empty()).then(|| Self {
+        (!text.is_empty() && *permission_sequence < sequence).then(|| Self {
+            permission_sequence: *permission_sequence,
             thread_id,
             event_id,
             sequence,
@@ -112,6 +119,7 @@ pub(crate) enum OpenCard {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenRequest {
+    pub(crate) sequence: i64,
     pub(crate) card: OpenCard,
     pub(crate) question: String,
     pub(crate) options: Vec<QuestionOption>,
@@ -134,7 +142,7 @@ pub async fn open_request_before(
            AND q.payload ? 'permission_request' AND q.sequence < $2 \
            AND NOT q.payload->'permission_request' ? 'prepared' \
            AND NOT q.payload->'permission_request' ? 'unattested_act' \
-           AND q.payload->'permission_request'->>'action' <> 'use-raw-credential' \
+           AND q.payload->'permission_request'->>'action' NOT IN ('use-raw-credential', 'continue-on-metered-billing') \
            AND q.payload #> '{permission_request,choices}' <> '{}'::jsonb \
            AND NOT EXISTS ( \
              SELECT 1 FROM events a \
@@ -155,13 +163,14 @@ pub async fn open_request_before(
     {
         let (options, request) = (card.options(), card.request());
         return Ok(Some(OpenRequest {
+            sequence: card.sequence,
             question: card.question.clone(),
             options: options.into_iter().map(|(_, option)| option).collect(),
             request,
             card: OpenCard::Tool(card),
         }));
     }
-    let Some((_, payload)) = row else {
+    let Some((sequence, payload)) = row else {
         return Ok(None);
     };
     let text = |key: &str| {
@@ -172,6 +181,7 @@ pub async fn open_request_before(
             .ok_or_else(|| format!("permission request on {thread_id} has no {key}"))
     };
     Ok(Some(OpenRequest {
+        sequence,
         card: OpenCard::Request {
             tool_use_id: text("tool_use_id")?,
         },
@@ -206,6 +216,7 @@ pub(crate) fn judgment_question(open: &OpenRequest) -> Vec<(String, Question)> {
                 PermissionChoice::RetiredUnpause
                 | PermissionChoice::Revoke
                 | PermissionChoice::RefuseStanding
+                | PermissionChoice::GrantTriggerCodingAgent { .. }
                 | PermissionChoice::GrantAppToken { .. } => true,
                 PermissionChoice::Refuse => false,
             };
@@ -234,17 +245,37 @@ pub(crate) fn picked_option(answers: &Answers, open: &OpenRequest) -> Option<Str
     (answer.probability(option) >= PICK_THRESHOLD).then(|| option.to_string())
 }
 
+fn explicit_pick<'a>(open: &'a OpenRequest, words: &OwnerWords) -> Option<&'a str> {
+    use super::menu::{normalized_choice, normalized_spoken_choice};
+    if words.permission_sequence != open.sequence {
+        return None;
+    }
+    let labels = open.options.iter().map(|o| o.label.as_str());
+    let said = normalized_spoken_choice(&words.text, labels);
+    let said = said.strip_prefix("yes, ").unwrap_or(&said);
+    if matches!(said, "" | "yes" | "no" | "ja" | "nei") || said.ends_with('?') {
+        return None;
+    }
+    let mut matching = open
+        .options
+        .iter()
+        .filter(|o| normalized_choice(&o.label) == said);
+    let id = &matching.next()?.id;
+    (matching.next().is_none() && open.request.choices.contains_key(id)).then_some(id)
+}
+
 pub(crate) async fn judge_words<J: JudgmentProvider + ?Sized>(
     capture: &AuxCapture,
     judge: &J,
     open: &OpenRequest,
     words: &OwnerWords,
 ) -> Option<String> {
+    let explicit = explicit_pick(open, words)?;
     match capture
         .judge(judge, judgment_state(open, words), judgment_question(open))
         .await
     {
-        Ok(judgment) => picked_option(&judgment.answers, open),
+        Ok(judgment) => picked_option(&judgment.answers, open).filter(|id| id == explicit),
         Err(e) => {
             crate::log_legacy!(
                 "[Permission] Could not judge the owner's words on {}, so they grant nothing: {e}",
@@ -277,6 +308,9 @@ pub async fn answer_permission_in_words(host: &Arc<dyn GuardHost>, words: OwnerW
             return;
         }
     };
+    if explicit_pick(&open, &words).is_none() {
+        return;
+    }
     if !registered(host.pool(), &words.device_id).await {
         crate::log_legacy!(
             "[Permission] Words on {} came from no registered device, so they grant nothing",

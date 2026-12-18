@@ -1,6 +1,6 @@
 use super::*;
-use crate::engine_hop::test_engine;
 use axum::routing::get;
+use lucidos_gateway_base::engine_hop::test_engine;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt as _;
 
@@ -44,7 +44,7 @@ fn engine(status: StatusCode, page: &'static str) -> (tempfile::TempDir, EngineS
 }
 
 struct EngineSeen {
-    address: crate::engine_hop::EngineAddress,
+    address: lucidos_gateway_base::engine_hop::EngineAddress,
     seen: Seen,
 }
 
@@ -230,8 +230,10 @@ async fn a_local_callback_reaches_its_engine_with_the_callback_fields_only() {
     );
     req.headers_mut()
         .insert("cookie", "lucidos_device=secret".parse().unwrap());
-    req.headers_mut()
-        .insert(crate::auth::HEADER_LOCAL_TOKEN, "forged".parse().unwrap());
+    req.headers_mut().insert(
+        lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+        "forged".parse().unwrap(),
+    );
     let response = router(state).oneshot(req).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
@@ -246,7 +248,9 @@ async fn a_local_callback_reaches_its_engine_with_the_callback_fields_only() {
     assert!(headers.get("cookie").is_none());
     assert!(headers.get("x-forwarded-prefix").is_none());
     assert_eq!(
-        headers.get(crate::auth::HEADER_LOCAL_TOKEN).unwrap(),
+        headers
+            .get(lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN)
+            .unwrap(),
         "test-local-token"
     );
 }
@@ -374,7 +378,7 @@ async fn a_remote_callback_crosses_the_relay_device_less_with_the_callback_field
         target,
         "get /api/v1/internal/oauth/callback?code=c0de&state=%2fdev%40cloud%2f~n0nce&client_id=app_1"
     );
-    let token = crate::auth::HEADER_LOCAL_TOKEN.to_lowercase();
+    let token = lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN.to_lowercase();
     assert!(headers.contains(&format!("{token}: test-local-token")));
     for absent in ["cookie", "x-forwarded-prefix", "x-lucidos-device-id"] {
         assert!(
@@ -404,10 +408,10 @@ fn the_callback_port_binds_both_loopback_families() {
 fn workspace_gateway() -> (GatewayState, tempfile::TempDir, Seen) {
     let state = GatewayState::for_tests();
     state
-        .seed_device_for_test(crate::auth::PairedDevice {
+        .seed_device_for_test(lucidos_gateway_base::auth::PairedDevice {
             id: "device-1".into(),
             label: "My iPhone".into(),
-            credential_digest: crate::auth::digest("cred-abc"),
+            credential_digest: lucidos_gateway_base::auth::digest("cred-abc"),
             paired_at: "2020-01-01T00:00:00Z".into(),
             last_seen_at: None,
         })

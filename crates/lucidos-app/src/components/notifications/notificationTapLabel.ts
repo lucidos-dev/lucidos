@@ -1,4 +1,11 @@
 import type { NavigateUi } from '@lucidos/sdk';
+import { CHANGE_JUDGE_MODEL_LABEL, COMMAND_JUDGE_SETTINGS } from '../../utils/commandJudgeSettings';
+
+export function isCommandJudgeSettingsTap(to: NavigateUi | null): boolean {
+  return to?.target === COMMAND_JUDGE_SETTINGS.target
+    && to.settings_view === COMMAND_JUDGE_SETTINGS.settings_view
+    && to.fragment === COMMAND_JUDGE_SETTINGS.fragment;
+}
 
 export function navigateTapLabel(to: NavigateUi): string {
   switch (to.target) {
@@ -19,7 +26,7 @@ export function navigateTapLabel(to: NavigateUi): string {
     case 'notifications':
       return 'View notifications';
     case 'settings':
-      return 'Open settings';
+      return isCommandJudgeSettingsTap(to) ? CHANGE_JUDGE_MODEL_LABEL : 'Open settings';
     case 'app':
       return 'Open app';
     case 'file':

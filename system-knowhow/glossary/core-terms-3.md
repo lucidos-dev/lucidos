@@ -191,7 +191,7 @@ See also: `system-knowhow/thread-events/one-table-two-enums.md` § "Today the sc
 ### Dynamic bars
 On a phone, the header, the thread title and the prompt glide away as you scroll down a thread. The header also glides away over an app that loads the SDK, once your finger lifts. They glide back as you scroll up or swipe to another pane. The header returns near the top of the thread, the prompt near the end, and the prompt stays put while you type. A reply never moves them, even while the follow toggle carries you through it.
 
-The installed iOS app always runs dynamic bars, whatever the setting says: iOS keeps its status bar clear there, so the header runs behind it with its controls lowered 24px. Elsewhere it is on by default, and set in Settings > Appearance & Behavior > Mobile or the `mobile_dynamic_bars` preference.
+The installed iOS app always uses dynamic bars. Its header runs behind the iOS status bar and lowers its controls by 24px. Dynamic bars are on by default elsewhere. Change them in **Settings → Appearance & Behavior → Mobile → Dynamic bars** or with the `mobile_dynamic_bars` preference.
 
 ### Endpoint catalog
 The knowhow half of a *derived proxy entry*: a `data/knowhow/<name>-api.md` file listing the endpoints observed on a site, each with its params, response shape and quirks. The `apis.json` entry beside it is pure transport and names no paths. Without the catalog the LLM knows only that a proxy exists, so a derivation that emits one without the other has failed. It never records the user's own rows, only field names and types.

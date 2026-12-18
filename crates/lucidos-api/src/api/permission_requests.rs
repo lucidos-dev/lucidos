@@ -312,12 +312,34 @@ pub(crate) fn hook_ask(
 
 pub(crate) const LADDER_BREADTH: &str = "intelligence-ladder";
 
-pub(crate) fn ladder_ask(reason: &str) -> Result<Ask, ApiError> {
+/// The grant breadth for an edit to `workspace`'s ladders, or this
+/// workspace's own with `None`. A grant pays only for its own workspace.
+pub(crate) fn ladder_breadth(workspace: Option<&str>) -> Result<String, ApiError> {
+    match workspace {
+        None => Ok(LADDER_BREADTH.to_owned()),
+        Some(slug) if lucidos_gateway_constants::is_valid_workspace_id(slug) => {
+            Ok(format!("{LADDER_BREADTH}:{slug}"))
+        }
+        Some(_) => Err(ApiError::bad_request(
+            "Name the workspace whose ladders to edit by its slug: lowercase letters, digits and \
+             hyphens.",
+        )),
+    }
+}
+
+pub(crate) fn ladder_ask(workspace: Option<&str>, reason: &str) -> Result<Ask, ApiError> {
+    let question = match workspace {
+        None => "Let this thread edit your intelligence ladders?".to_owned(),
+        Some(slug) => format!(
+            "Let this thread edit the intelligence ladders of workspace {}?",
+            inline_code(slug)
+        ),
+    };
     Ok(Ask {
         device_scope: None,
         action: Action::EditIntelligenceLadder,
-        breadth: LADDER_BREADTH.to_owned(),
-        question: PermissionCardText::new("Let this thread edit your intelligence ladders?")
+        breadth: ladder_breadth(workspace)?,
+        question: PermissionCardText::new(&question)
             .paragraph(
                 "It may turn rungs on or off, reorder them, or set a default rung, on any \
              surface. Allow once lets it make one edit.",
@@ -551,15 +573,13 @@ pub(in crate::api) async fn prepare_permission_request(
             )?
         }
         Action::EditIntelligenceLadder => {
-            if body.target_thread_id.is_some()
-                || body.target_workspace_id.is_some()
-                || body.snapshot_handle.is_some()
-            {
+            if body.target_thread_id.is_some() || body.snapshot_handle.is_some() {
                 return Err(ApiError::bad_request(
-                    "A ladder edit request names no thread, workspace or snapshot.",
+                    "A ladder edit request names no thread or snapshot. \
+                     Name another workspace with --workspace.",
                 ));
             }
-            ladder_ask(&body.reason)?
+            ladder_ask(body.target_workspace_id.as_deref(), &body.reason)?
         }
         action => {
             if body.target_workspace_id.is_some() || body.snapshot_handle.is_some() {
@@ -615,16 +635,20 @@ pub(crate) fn permission_required(request_id: &str) -> axum::response::Response 
 }
 
 pub(super) fn calling_agent_thread(headers: &HeaderMap) -> Result<Uuid, ApiError> {
+    attested_agent_thread(
+        headers,
+        "A permission request is prepared by an agent inside its own \
+        thread, through `lucidos ask-permission`. The card lands on that thread.",
+    )
+}
+
+pub(super) fn attested_agent_thread(headers: &HeaderMap, refusal: &str) -> Result<Uuid, ApiError> {
     match crate::core::subprocess_origin::subprocess_origin(headers) {
         SubprocessOrigin::Subprocess {
             source_thread_id: Some(caller),
             ..
         } => Ok(caller),
-        _ => Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "A permission request is prepared by an agent inside its own thread, through \
-             `lucidos ask-permission`. The card lands on that thread.",
-        )),
+        _ => Err(ApiError::new(StatusCode::FORBIDDEN, refusal)),
     }
 }
 

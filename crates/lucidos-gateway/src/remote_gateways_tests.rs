@@ -1,6 +1,7 @@
 use super::*;
 use crate::gateway_protocol::{GATEWAY_PROTOCOL, HEADER_GATEWAY_CREDENTIAL};
 use crate::peers::GATEWAY_HEALTH_PATH;
+use lucidos_gateway_base::auth::remote_gateways_path;
 use lucidos_local_token::test_support::serve_https;
 use serde_json::json;
 
@@ -270,10 +271,10 @@ async fn a_pairs_with_b_over_https_and_b_records_the_grant() {
 async fn a_waits_for_b_s_owner_then_pairs_on_a_retry() {
     let b = gateway_b().await;
     b.state
-        .seed_device_for_test(crate::auth::PairedDevice {
+        .seed_device_for_test(lucidos_gateway_base::auth::PairedDevice {
             id: "device-1".into(),
             label: "My iPhone".into(),
-            credential_digest: crate::auth::digest("cred-phone"),
+            credential_digest: lucidos_gateway_base::auth::digest("cred-phone"),
             paired_at: "2020-01-01T00:00:00Z".into(),
             last_seen_at: None,
         })
@@ -2179,7 +2180,7 @@ async fn add_http_handler_names_the_existing_remote_in_a_conflict() {
         let req = axum::http::Request::builder()
             .method("POST")
             .uri("/~/api/v1/remote-gateways")
-            .header(crate::auth::HEADER_LOCAL_TOKEN, "test-local-token")
+            .header(lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN, "test-local-token")
             .header("content-type", "application/json")
             .body(axum::body::Body::from(json!({"name":name, "address":format!("https://localhost:{port}"), "code":mint(&b)}).to_string())).unwrap();
         let response = crate::server::gateway_router(a.clone())

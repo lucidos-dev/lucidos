@@ -70,6 +70,7 @@ fn register_tools_ports(engine: &Arc<LucidosEngine>) {
     chat_wiring::register(engine);
     agent_session_wiring::register(engine);
     agent_loop_wiring::register(engine);
+    lucidos_engine_boot::register(engine);
 }
 
 async fn boot_tools_engine(db: &str) -> (Arc<LucidosEngine>, tempfile::TempDir) {
@@ -411,6 +412,36 @@ async fn an_unasked_hook_and_an_unattested_caller_are_refused() {
     let (_pool, db) = setup_test_db().await;
     let (engine, workspace) = boot_tools_engine(&db).await;
     hooks_tools_cases::an_unasked_hook_and_an_unattested_caller_are_refused_case(
+        engine,
+        workspace.path().to_path_buf(),
+    )
+    .await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn owner_observes_transitions_modes_and_reads_7d_observation_counts() {
+    if !in_engine_child("owner_observes_transitions_modes_and_reads_7d_observation_counts").await {
+        return;
+    }
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_tools_engine(&db).await;
+    hooks_tools_cases::owner_observes_transitions_modes_and_reads_7d_observation_counts_case(
+        engine,
+        workspace.path().to_path_buf(),
+    )
+    .await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn agent_observing_permission_grant_cannot_arm_as_enforcing() {
+    if !in_engine_child("agent_observing_permission_grant_cannot_arm_as_enforcing").await {
+        return;
+    }
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_tools_engine(&db).await;
+    hooks_tools_cases::agent_observing_permission_grant_cannot_arm_as_enforcing_case(
         engine,
         workspace.path().to_path_buf(),
     )

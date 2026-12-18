@@ -2,12 +2,14 @@ use crate::billing::{
     codex_account, codex_endpoint_checked, CodexEndpointConfig, CodexModelProvider,
     CodexProviderEndpoints, ACCOUNT_READ, BILLING_READ_TIMEOUT, MODEL_PROVIDER_LIST,
 };
+use crate::codex::prepare_images;
 use crate::codex_app_server_parse::{parse_app_server_line, AppServerLine, AppServerTracker};
 use crate::engine::side_question_policy::{
     kept_reaching_for_tools, side_question_timeout_message, SIDE_QUESTION_INSTRUCTIONS,
     SIDE_QUESTION_MAX_TURNS, SIDE_QUESTION_TOOL_REFUSAL,
 };
 use crate::engine::thread_events::billing_provider::BillingAttribution;
+use crate::engine::types::ChatImage;
 use crate::log_legacy;
 use crate::runtime::agent_runtime::{AgentEvent, SessionCopyCost, SessionCopyReply, SpawnArgs};
 use crate::runtime::spawn_env::{tear_down_cold_child, ColdProcessGroup};
@@ -152,7 +154,7 @@ async fn request(
 pub async fn ask_side_question(
     args: SpawnArgs<'_>,
     question: &str,
-    image_paths: &[std::path::PathBuf],
+    images: &[ChatImage],
     deadline: tokio::time::Instant,
 ) -> Result<SessionCopyReply, Error> {
     let session = args
@@ -195,7 +197,7 @@ pub async fn ask_side_question(
         child,
         fork_params(session, args.worktree_path, args.model),
         question,
-        image_paths,
+        images,
         args.model,
         args.reasoning_effort,
         secrets,
@@ -209,7 +211,7 @@ async fn ask_child(
     mut child: tokio::process::Child,
     mut fork: Value,
     question: &str,
-    images: &[std::path::PathBuf],
+    images: &[ChatImage],
     model: Option<&str>,
     effort: Option<&str>,
     secrets: Vec<String>,
@@ -227,6 +229,10 @@ async fn ask_child(
     let mut seen_usage = false;
     let mut billing = BillingAttribution::default();
     let exchange = async {
+        let images = prepare_images(images).await;
+        if let Some(error) = &images.write_error {
+            return Err(error.clone().into());
+        }
         request(&mut input, 1, "initialize", json!({"clientInfo":{"name":"lucidos-side-question","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
         let mut thread = String::new();
         let mut tracker = AppServerTracker::default();
@@ -250,13 +256,18 @@ async fn ask_child(
                 tracker = AppServerTracker::new(Some(thread.clone()));
                 tracker.begin_turn(effort.map(str::to_owned));
                 turns += 1;
-                let text = format!("{SIDE_QUESTION_INSTRUCTIONS}\n\n{question}");
+                let text = images
+                    .text_with_omissions(&format!("{SIDE_QUESTION_INSTRUCTIONS}\n\n{question}"));
                 request(
                     &mut input,
                     3,
                     "turn/start",
                     super::codex_app_server::build_turn_start_params(
-                        &thread, &text, images, model, effort,
+                        &thread,
+                        &text,
+                        &images.paths,
+                        model,
+                        effort,
                     ),
                 )
                 .await?;
@@ -542,15 +553,30 @@ mod tests {
         body: &str,
         timeout: std::time::Duration,
     ) -> (Result<SessionCopyReply, Error>, String) {
-        stub_with_config(
+        stub_with_images(body, timeout, &[]).await
+    }
+
+    async fn stub_with_images(
+        body: &str,
+        timeout: std::time::Duration,
+        images: &[ChatImage],
+    ) -> (Result<SessionCopyReply, Error>, String) {
+        stub_with_hook_lists(
             body,
             timeout,
             json!({"id":5,"result":{"config":{
                 "chatgpt_base_url":"https://chatgpt.com/backend-api",
                 "mcp_servers":{"inherited":{"enabled":true}}
             }}}),
+            default_pre_fork_hooks(),
+            valid_guard(),
+            images,
         )
         .await
+    }
+
+    fn default_pre_fork_hooks() -> Value {
+        json!({"id":7,"result":{"data":[{"errors":[],"hooks":[{"key":"user","isManaged":false}]}]}})
     }
 
     async fn stub_with_config(
@@ -575,7 +601,15 @@ mod tests {
         config_reply: Value,
         guard_reply: Value,
     ) -> (Result<SessionCopyReply, Error>, String) {
-        stub_with_hook_lists(body, timeout, config_reply, json!({"id":7,"result":{"data":[{"errors":[],"hooks":[{"key":"user","isManaged":false}]}]}}), guard_reply).await
+        stub_with_hook_lists(
+            body,
+            timeout,
+            config_reply,
+            default_pre_fork_hooks(),
+            guard_reply,
+            &[],
+        )
+        .await
     }
 
     async fn stub_with_hook_lists(
@@ -584,6 +618,7 @@ mod tests {
         config_reply: Value,
         pre_reply: Value,
         guard_reply: Value,
+        images: &[ChatImage],
     ) -> (Result<SessionCopyReply, Error>, String) {
         let guard_reply = guard_reply.to_string().replace('\'', "'\"'\"'");
         let pre_reply = pre_reply.to_string().replace('\'', "'\"'\"'");
@@ -628,7 +663,7 @@ done
             child,
             fork_params("main", dir.path(), None),
             "question",
-            &[],
+            images,
             None,
             None,
             secrets,
@@ -667,6 +702,7 @@ done
                 json!({"id":5,"result":{"config":{"mcp_servers":{}}}}),
                 reply,
                 valid_guard(),
+                &[],
             )
             .await;
             assert!(error.unwrap_err().to_string().contains("Update Codex"));
@@ -694,7 +730,7 @@ done
     }
 
     #[tokio::test]
-    async fn answer_reports_resolved_model_usage_and_billing() {
+    async fn answer_with_mixed_attachments_reports_resolved_model_usage_and_billing() {
         let body = r#"
 printf '%s\n' '{"id":2,"result":{"thread":{"id":"fork"},"model":"resolved","modelProvider":"openai"}}'
 while IFS= read -r line; do
@@ -711,9 +747,33 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        let (reply, log) = stub(body, std::time::Duration::from_secs(3)).await;
+        let images = [
+            crate::engine::types::ChatImage {
+                base64: "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA/wAAAA==".into(),
+                mime_type: "image/bmp".into(),
+            },
+            crate::engine::types::ChatImage {
+                base64: "not valid base64".into(),
+                mime_type: "image/heic".into(),
+            },
+        ];
+        let (reply, log) = stub_with_images(body, std::time::Duration::from_secs(3), &images).await;
         let reply = reply.unwrap();
         assert_eq!(reply.answer.unwrap(), "Forty two");
+        let turn = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|request| request["method"] == "turn/start")
+            .unwrap();
+        let input = turn["params"]["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2, "{input:?}");
+        let text = input[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("question") && text.contains("omitted"),
+            "{text}"
+        );
+        assert_eq!(input[1]["type"], "localImage");
+        assert!(input[1]["path"].as_str().unwrap().ends_with(".jpg"));
         assert_eq!(reply.model.as_deref(), Some("resolved"));
         let SessionCopyCost::Cli { usage, billing } = reply.cost else {
             panic!("expected CLI usage");

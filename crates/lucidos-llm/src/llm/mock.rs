@@ -27,6 +27,9 @@ pub const MOCK_TOOL_CALL_SENTINEL: &str = "MOCK_TOOL_CALL:";
 
 pub const MOCK_READ_BESIDE_REPLY_SENTINEL: &str = "MOCK_READ_BESIDE_REPLY";
 
+/// Makes the final reply list the tool results and images the model was sent.
+pub const MOCK_DESCRIBE_RESULTS_SENTINEL: &str = "MOCK_DESCRIBE_RESULTS";
+
 pub const MOCK_READ_YES_SENTINEL: &str = "MOCK_READ_YES";
 
 pub const MOCK_FAIL_AFTER_MS_SENTINEL: &str = "MOCK_FAIL_AFTER_MS:";
@@ -63,14 +66,19 @@ fn forced_arguments(
             |b| matches!(b, ContentBlock::Text { text, .. } if text.contains(MOCK_READ_YES_SENTINEL)),
         ),
     });
-    let probability = if yes { 1.0 } else { 0.0 };
+    let handoff = messages.iter().any(|m| {
+        matches!(&m.content, MessageContent::Text(text) if text.contains(MOCK_PROSE_HANDOFF_END))
+    });
     let answers: serde_json::Map<String, serde_json::Value> = schema
         .and_then(|s| s.get("properties"))
         .and_then(serde_json::Value::as_object)
         .into_iter()
         .flatten()
         .filter(|(_, property)| property.get("type").and_then(|t| t.as_str()) == Some("number"))
-        .map(|(id, _)| (id.clone(), serde_json::json!(probability)))
+        .map(|(id, _)| {
+            let yes = if id == "prose_handoff" { handoff } else { yes };
+            (id.clone(), serde_json::json!(f64::from(u8::from(yes))))
+        })
         .collect();
     serde_json::Value::Object(answers)
 }
@@ -78,6 +86,15 @@ fn forced_arguments(
 pub const MOCK_ASK_IN_PROSE_SENTINEL: &str = "MOCK_ASK_IN_PROSE:";
 
 pub const MOCK_PROSE_NUDGE_REASON: &str = "Rhetorical, so no answer is needed.";
+
+pub const MOCK_PROSE_HANDOFF_SENTINEL: &str = "MOCK_PROSE_HANDOFF";
+pub const MOCK_PROSE_HANDOFF_PLAIN_SENTINEL: &str = "MOCK_PROSE_HANDOFF_PLAIN";
+const MOCK_PROSE_HANDOFF_END: &str = "Tell me when that's saved and I'll give you step 2.";
+pub const MOCK_PROSE_HANDOFF_REPLY: &str = concat!(
+    "The command is staged above with a Run in terminal button. Tap it, then press Enter. ",
+    "It copies the key file to your clipboard and prints nothing.\n\n",
+    "Next, paste the key into your password manager. Tell me when that's saved and I'll give you step 2."
+);
 
 pub const MOCK_REENTRY_RESPONSE: &str = "Picked the watch back up and finished the work.";
 
@@ -213,6 +230,24 @@ pub fn scripted_prose_question(messages: &[Message]) -> Option<String> {
 
 fn sentinel_line(messages: &[Message], sentinel: &str) -> Option<String> {
     sentinel_line_in(messages.last()?, sentinel)
+}
+
+/// One line per tool result and image block of the latest message, in order.
+fn describe_results(messages: &[Message]) -> Option<String> {
+    let MessageContent::Blocks(blocks) = &messages.last()?.content else {
+        return None;
+    };
+    let lines: Vec<String> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(format!("result: {content}")),
+            ContentBlock::Image {
+                media_type, data, ..
+            } => Some(format!("image: {media_type} {data}")),
+            _ => None,
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn request_line_has(messages: &[Message], sentinel: &str) -> bool {
@@ -412,11 +447,65 @@ impl LlmProvider for MockProvider {
             });
         }
 
-        let beside_reply = request_line_has(&messages, MOCK_READ_BESIDE_REPLY_SENTINEL)
-            && offers(crate::llm::tool_names::REQUEST_READ)
-            && !already_called(&messages, crate::llm::tool_names::REQUEST_READ);
+        let request = messages
+            .iter()
+            .rev()
+            .filter(|m| m.role == "user")
+            .find_map(request_text)
+            .unwrap_or_default();
+        let plain_handoff = request.contains(MOCK_PROSE_HANDOFF_PLAIN_SENTINEL);
+        let prose_handoff = request.contains(MOCK_PROSE_HANDOFF_SENTINEL);
+        let ask = crate::llm::tool_names::ASK_USER_QUESTION;
+        let read = crate::llm::tool_names::REQUEST_READ;
+        let read_tool_use_id = "toolu_mock_request_read";
+        if prose_handoff
+            && offers(ask)
+            && !already_called(&messages, ask)
+            && messages.last().is_some_and(|m| match &m.content {
+                MessageContent::Text(text) => plain_handoff && text.contains(ask),
+                MessageContent::Blocks(blocks) => {
+                    let has_nudge = blocks
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::Text { text } if text.contains(ask)));
+                    let read_paired = already_called(&messages, read)
+                        && blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == read_tool_use_id));
+                    has_nudge && (plain_handoff || read_paired)
+                }
+            })
+        {
+            return Ok(LlmResponse {
+                tool_calls: vec![ToolCall {
+                    id: "toolu_mock_handoff_card".to_string(),
+                    name: ask.to_string(),
+                    arguments: serde_json::json!({"questions": [{
+                        "question": "Is the key saved?",
+                        "options": [
+                            {"label": "Saved, next step"},
+                            {"label": "Not yet", "quiet": true, "quiet_reply": "Stopped here."}
+                        ]
+                    }]}),
+                    thought_signature: None,
+                }],
+                stop_reason: Some("tool_use".to_string()),
+                ..LlmResponse::default()
+            });
+        }
 
-        let body = if let Some(text) = scripted_prose_question(&messages) {
+        let handoff_beside_read =
+            prose_handoff && !plain_handoff && offers(read) && !already_called(&messages, read);
+        let beside_reply = request_line_has(&messages, MOCK_READ_BESIDE_REPLY_SENTINEL)
+            && offers(read)
+            && !already_called(&messages, read);
+
+        let body = if handoff_beside_read || plain_handoff {
+            MOCK_PROSE_HANDOFF_REPLY.to_string()
+        } else if let Some(text) = scripted_prose_question(&messages) {
+            text
+        } else if let Some(text) = request
+            .contains(MOCK_DESCRIBE_RESULTS_SENTINEL)
+            .then(|| describe_results(&messages))
+            .flatten()
+        {
             text
         } else if already_called(&messages, crate::llm::tool_names::AWAIT_EVENT) {
             MOCK_REENTRY_RESPONSE.to_string()
@@ -435,13 +524,13 @@ impl LlmProvider for MockProvider {
             }
         }
 
-        if beside_reply {
+        if beside_reply || handoff_beside_read {
             return Ok(LlmResponse {
                 content: Some(body),
                 tool_calls: vec![ToolCall {
-                    id: "toolu_mock_request_read".to_string(),
-                    name: crate::llm::tool_names::REQUEST_READ.to_string(),
-                    arguments: serde_json::json!({ crate::llm::tools::READ_ARG: true }),
+                    id: read_tool_use_id.to_string(),
+                    name: read.to_string(),
+                    arguments: serde_json::json!({ crate::llm::tools::READ_ARG: !handoff_beside_read }),
                     thought_signature: None,
                 }],
                 stop_reason: Some("tool_use".to_string()),

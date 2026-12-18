@@ -100,7 +100,7 @@ impl ProposalHold {
         match self {
             ProposalHold::Plan(hold) => hold.apply_refusal(),
             ProposalHold::HardeningMissing => {
-                "This branch's work has not been hardened, so Lucidos did not propose it. \
+                "This branch's latest work has not been hardened, so Lucidos did not propose it. \
                  Press Harden on the thread: the hardening run proposes the change when it \
                  finishes."
             }
@@ -113,9 +113,8 @@ impl ProposalHold {
         match self {
             ProposalHold::Plan(hold) => hold.agent_nudge(),
             ProposalHold::HardeningMissing => {
-                "Lucidos did not propose this branch's change. The branch never ran `/harden`, \
-                 so Apply would have to harden it first. Run `/harden` now over the whole \
-                 batch of commits, then end your turn: Lucidos then proposes the change."
+                "Lucidos did not propose this branch's change because its latest commit has not \
+                 been hardened. Run `/harden` now, then end your turn so Lucidos can propose the change."
             }
             ProposalHold::IntegratedIntoParent => INTEGRATED_HAS_NO_APPLY,
             ProposalHold::CarriedBySuccessor => CARRIED_HAS_NO_APPLY,

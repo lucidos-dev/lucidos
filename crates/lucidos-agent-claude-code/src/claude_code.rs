@@ -8,7 +8,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::start_failure::AgentStartFailure;
-use crate::engine::types::ChatImageExt as _;
+use crate::engine::thread_events::{TurnEndFacts, TurnEndStatus};
+use crate::engine::types::{ChatImage, ChatImageExt as _};
 use crate::notes::NotesReminderDue;
 use crate::parse;
 use crate::runtime::agent_runtime::{
@@ -30,8 +31,7 @@ use crate::startup_instructions::{self, claude_version, StartupDecision, Startup
 pub use crate::llm::coding_agent_models::CcMenuOption;
 pub use crate::models::{
     cc_command_definitions, cc_model_base, cc_model_options, cc_reasoning_effort_options,
-    curated_cc_model_options, normalize_cc_model_id, reconcile_cc_model, substituted_cc_model,
-    CcSettingsScope,
+    normalize_cc_model_id, reconcile_cc_model, substituted_cc_model, CcSettingsScope,
 };
 #[cfg(test)]
 pub(super) use crate::models::{cc_picker_rows, offered_cc_model_options};
@@ -59,17 +59,46 @@ fn side_question_text(question: &str) -> String {
     format!("<system-reminder>{instructions}</system-reminder>\n\n{question}")
 }
 
-/// The one stream-json line a session copy reads: `text` as a text block, then
-/// each image as a base64 block.
-fn session_copy_message(text: &str, images: &[crate::engine::types::ChatImage]) -> String {
-    let mut content = vec![serde_json::json!({ "type": "text", "text": text })];
-    content.extend(images.iter().map(|image| {
-        let fitted = image.clone().fit_for_llm();
-        serde_json::json!({
-            "type": "image",
-            "source": { "type": "base64", "media_type": fitted.mime_type, "data": fitted.base64 },
-        })
-    }));
+async fn user_content(text: &str, images: &[ChatImage], always_blocks: bool) -> serde_json::Value {
+    let count = images.len();
+    let mut blocks = if count == 0 {
+        Vec::new()
+    } else {
+        let images = images.to_vec();
+        tokio::task::spawn_blocking(move || {
+            images.into_iter().filter_map(|image| {
+                let fitted = image.try_fit_for_llm().ok()?;
+                Some(serde_json::json!({
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": fitted.mime_type, "data": fitted.base64 },
+                }))
+            }).collect::<Vec<_>>()
+        }).await.unwrap_or_default()
+    };
+    let omitted = count - blocks.len();
+    let mut text = text.to_owned();
+    if omitted > 0 && !crate::runtime::agent_runtime::forwards_verbatim(&text) {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!(
+            "[{omitted} unreadable image attachment(s) omitted.]"
+        ));
+    }
+    if blocks.is_empty() && text.is_empty() {
+        text = "[No message text or readable image attachments.]".into();
+    }
+    if blocks.is_empty() && !always_blocks {
+        return text.into();
+    }
+    if !text.is_empty() {
+        blocks.insert(0, serde_json::json!({ "type": "text", "text": text }));
+    }
+    serde_json::Value::Array(blocks)
+}
+
+async fn session_copy_message(text: &str, images: &[ChatImage]) -> String {
+    let content = user_content(text, images, true).await;
     let mut line = serde_json::to_string(&serde_json::json!({
         "type": "user",
         "message": { "role": "user", "content": content },
@@ -184,6 +213,49 @@ fn withdrawal(body: ControlBody) -> InputWithdrawal {
     }
 }
 
+/// Tracks whether Claude Code has a running or queued turn that will emit a
+/// `Result`, per ADR 0268. An interrupted image prep synthesizes `Interrupted`
+/// only when this tracker reports idle.
+#[derive(Default)]
+pub(crate) struct CcTurnTracker {
+    turn_active: bool,
+    unread_inputs: std::collections::HashSet<uuid::Uuid>,
+}
+
+impl CcTurnTracker {
+    pub(crate) fn on_input_written(&mut self, input_uuid: uuid::Uuid) {
+        self.unread_inputs.insert(input_uuid);
+    }
+
+    pub(crate) fn on_withdrawn(&mut self, input_uuid: uuid::Uuid) {
+        self.unread_inputs.remove(&input_uuid);
+    }
+
+    pub(crate) fn on_event(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::InputRead { input } => {
+                if self.unread_inputs.remove(input) {
+                    self.turn_active = true;
+                }
+            }
+            AgentEvent::Message { .. }
+            | AgentEvent::Thought { .. }
+            | AgentEvent::ToolUse { .. }
+            | AgentEvent::ToolResult { .. } => {
+                self.turn_active = true;
+            }
+            AgentEvent::Result { .. } => {
+                self.turn_active = false;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.turn_active || !self.unread_inputs.is_empty()
+    }
+}
+
 /// Withdraws the driver has written and CC has not answered yet, by request
 /// id, with the input each names. Dropping one tells its caller the process
 /// ended first.
@@ -192,11 +264,12 @@ type PendingReplies =
 
 /// Parse one stdout line. A reply to a pending withdraw goes to its caller and
 /// yields no event, so it never reaches the session's history. A dropped input
-/// gives back the notes reminder it carried.
+/// gives back the notes reminder it carried and clears its unread turn debt.
 pub(crate) fn route_stdout_line(
     state: &mut CcStreamState,
     pending: &mut PendingReplies,
     notes_reminder: &mut NotesReminderDue,
+    turn_tracker: &mut CcTurnTracker,
     line: &str,
 ) -> Vec<AgentEvent> {
     if let Some((request_id, body)) = control_reply(line) {
@@ -204,22 +277,28 @@ pub(crate) fn route_stdout_line(
             let outcome = withdrawal(body);
             if outcome == InputWithdrawal::Withdrawn {
                 notes_reminder.withdrawn(input_uuid);
+                turn_tracker.on_withdrawn(input_uuid);
             }
             // A caller that gave up dropped its receiver; the reply has nowhere to go.
             let _ = reply.send(outcome);
             return Vec::new();
         }
     }
-    parse_line(state, line)
+    let events = parse_line(state, line);
+    for ev in &events {
+        turn_tracker.on_event(ev);
+    }
+    events
 }
 
 async fn route_stdout_line_async(
     state: &mut CcStreamState,
     pending: &mut PendingReplies,
     notes_reminder: &mut NotesReminderDue,
+    turn_tracker: &mut CcTurnTracker,
     line: &str,
 ) -> Vec<AgentEvent> {
-    let mut events = route_stdout_line(state, pending, notes_reminder, line);
+    let mut events = route_stdout_line(state, pending, notes_reminder, turn_tracker, line);
     for flush in state.take_pending_transcript_flushes() {
         let wanted = flush.message_ids();
         let path = flush.output_file.clone();
@@ -281,8 +360,10 @@ pub async fn ask_session_copy(
     warm_claude_version(&args).await;
     let mut command =
         build_session_copy_command(&args, lucidos_cli_dir(), &settings, copy.max_turns)?;
+    let message = tokio::time::timeout_at(copy.deadline, session_copy_message(text, images))
+        .await
+        .map_err(|_| copy.timeout_message.clone())?;
     let child = crate::runtime::spawn_env::spawn_below_engine(&mut command.cmd)?;
-    let message = session_copy_message(text, images);
     ask_session_copy_of(child, &message, copy.deadline, &copy.timeout_message).await
 }
 
@@ -1431,29 +1512,8 @@ fn permission_mcp_config_json(cli_dir: Option<&Path>) -> String {
 
 /// Format a user input as the JSON line CC expects on stdin. `session_id` is
 /// the Claude Code session id (from the latest Init event, or the resumed id).
-fn format_user_input(input: &AgentInput, session_id: Option<&str>) -> String {
-    let content = if input.images.is_empty() {
-        serde_json::Value::String(input.text.clone())
-    } else {
-        let mut blocks = Vec::new();
-        if !input.text.is_empty() {
-            blocks.push(serde_json::json!({
-                "type": "text",
-                "text": input.text,
-            }));
-        }
-        for img in &input.images {
-            blocks.push(serde_json::json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": img.mime_type,
-                    "data": img.base64,
-                },
-            }));
-        }
-        serde_json::Value::Array(blocks)
-    };
+async fn format_user_input(input: &AgentInput, session_id: Option<&str>) -> String {
+    let content = user_content(&input.text, &input.images, false).await;
     let msg = serde_json::json!({
         "type": "user",
         "message": {
@@ -1551,18 +1611,76 @@ fn forward_stdout_events(
     true
 }
 
-/// `input` as the session writes it: behind the notes reminder, then behind the
-/// session context. A note that arrived since the last input promotes first.
-fn lead_input(
-    session_context: &mut SessionContextDue,
+enum PreparedInput {
+    Ready { led: AgentInput, line: String },
+    Interrupted,
+    Cancelled,
+}
+
+fn emit_synthetic_interrupted(events_tx: &mpsc::UnboundedSender<AgentEvent>) {
+    let _ = events_tx.send(AgentEvent::Result {
+        text: String::new(),
+        duration_ms: 0,
+        error: None,
+        provider_error: None,
+        turn_end: Some(TurnEndFacts::of_status(TurnEndStatus::Interrupted)),
+    });
+}
+
+/// Shape `input` behind owed leads and format it for CC's stdin while still
+/// honoring cancellation and soft interrupts. Leads stay owed until the caller
+/// writes the formatted line, so a rejected input never consumes them.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_user_input(
+    input: AgentInput,
+    session_id: Option<&str>,
+    session_context: &SessionContextDue,
     notes_reminder: &mut NotesReminderDue,
     stream_state: &mut CcStreamState,
-    input: AgentInput,
-) -> AgentInput {
+    stdin: &mut ChildStdin,
+    control_rx: &mut mpsc::UnboundedReceiver<ControlRequest>,
+    events_tx: &mpsc::UnboundedSender<AgentEvent>,
+    cancel: &CancellationToken,
+) -> PreparedInput {
     if stream_state.take_promotion() {
         notes_reminder.promoted();
     }
-    session_context.lead(notes_reminder.lead(input))
+    let led = session_context.led(notes_reminder.led(input));
+    let ready_line = {
+        let prep = format_user_input(&led, session_id);
+        tokio::pin!(prep);
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    log_legacy!("[ClaudeCode] cancellation signalled during image preparation");
+                    break Err(PreparedInput::Cancelled);
+                }
+                req = control_rx.recv() => {
+                    let Some(req) = req else {
+                        break Err(PreparedInput::Cancelled);
+                    };
+                    let request_id = uuid::Uuid::new_v4().to_string();
+                    let mut ctrl_line = cc_control_request_to_json(&req, &request_id);
+                    ctrl_line.push('\n');
+                    if !write_stdin_line(stdin, &ctrl_line, "control_request").await {
+                        break Err(PreparedInput::Cancelled);
+                    }
+                    if matches!(req, ControlRequest::Interrupt) {
+                        let _ = events_tx.send(AgentEvent::InputRejected { input: led.uuid });
+                        break Err(PreparedInput::Interrupted);
+                    }
+                }
+                line = &mut prep => {
+                    break Ok(line);
+                }
+            }
+        }
+    };
+    match ready_line {
+        Ok(line) => PreparedInput::Ready { led, line },
+        Err(early) => early,
+    }
 }
 
 /// Drive the CC process: forward stdout → events_tx, input/control → stdin,
@@ -1612,6 +1730,11 @@ async fn driver_task(
     // `line_buf`. `read_line` holds them inside its future and loses them.
     let mut line_buf: Vec<u8> = Vec::new();
     let mut pending_replies = PendingReplies::new();
+    let mut turn_tracker = CcTurnTracker::default();
+    // Inputs drained during an interrupted withdraw flush that were not the
+    // withdrawn message; kept in order for subsequent delivery.
+    let mut deferred_inputs: std::collections::VecDeque<AgentInput> =
+        std::collections::VecDeque::new();
     loop {
         tokio::select! {
             read_result = stdout_reader.read_until(b'\n', &mut line_buf) => {
@@ -1625,6 +1748,7 @@ async fn driver_task(
                                 &mut stream_state,
                                 &mut pending_replies,
                                 &mut notes_reminder,
+                                &mut turn_tracker,
                                 &String::from_utf8_lossy(&line_buf),
                             )
                             .await;
@@ -1645,6 +1769,7 @@ async fn driver_task(
                             &mut stream_state,
                             &mut pending_replies,
                             &mut notes_reminder,
+                            &mut turn_tracker,
                             &String::from_utf8_lossy(&line_buf),
                         )
                         .await;
@@ -1667,14 +1792,47 @@ async fn driver_task(
                     }
                 }
             }
-            input = input_rx.recv() => {
-                let Some(input) = input else { break };
-                let line = format_user_input(
-                    &lead_input(&mut session_context, &mut notes_reminder, &mut stream_state, input),
+            next = async {
+                if !deferred_inputs.is_empty() {
+                    Some(None)
+                } else {
+                    input_rx.recv().await.map(Some)
+                }
+            } => {
+                let input = match next {
+                    Some(Some(input)) => input,
+                    Some(None) => deferred_inputs.pop_front().expect("guarded non-empty"),
+                    None => break,
+                };
+                let input_uuid = input.uuid;
+                match prepare_user_input(
+                    input,
                     session_id.as_deref(),
-                );
-                if !write_stdin_line(&mut stdin, &line, "user input").await {
-                    break;
+                    &session_context,
+                    &mut notes_reminder,
+                    &mut stream_state,
+                    &mut stdin,
+                    &mut control_rx,
+                    &events_tx,
+                    &cancel,
+                )
+                .await
+                {
+                    PreparedInput::Ready { led, line } => {
+                        if !write_stdin_line(&mut stdin, &line, "user input").await {
+                            break;
+                        }
+                        notes_reminder.delivered(&led);
+                        session_context.delivered(&led);
+                        turn_tracker.on_input_written(input_uuid);
+                    }
+                    PreparedInput::Interrupted => {
+                        if !turn_tracker.is_busy() {
+                            emit_synthetic_interrupted(&events_tx);
+                        }
+                        continue;
+                    }
+                    PreparedInput::Cancelled => break,
                 }
             }
             req = control_rx.recv() => {
@@ -1688,26 +1846,76 @@ async fn driver_task(
             }
             // A dropped sender only disables this arm: withdraws are optional.
             Some(withdraw) = withdraw_rx.recv() => {
-                // Inputs and withdraws arrive on separate channels. Writing
+                // Inputs and withdraws arrive on separate channels. Draining
                 // every input already handed over first keeps a cancel from
                 // overtaking the message it names.
                 let mut flushed = true;
-                while let Ok(input) = input_rx.try_recv() {
-                    let line = format_user_input(
-                        &lead_input(&mut session_context, &mut notes_reminder, &mut stream_state, input),
+                let mut reply = Some(withdraw.reply);
+                while let Some(input) = deferred_inputs
+                    .pop_front()
+                    .or_else(|| input_rx.try_recv().ok())
+                {
+                    let input_uuid = input.uuid;
+                    match prepare_user_input(
+                        input,
                         session_id.as_deref(),
-                    );
-                    flushed = write_stdin_line(&mut stdin, &line, "user input").await;
-                    if !flushed {
-                        break;
+                        &session_context,
+                        &mut notes_reminder,
+                        &mut stream_state,
+                        &mut stdin,
+                        &mut control_rx,
+                        &events_tx,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        PreparedInput::Ready { led, line } => {
+                            if !write_stdin_line(&mut stdin, &line, "user input").await {
+                                flushed = false;
+                                break;
+                            }
+                            notes_reminder.delivered(&led);
+                            session_context.delivered(&led);
+                            turn_tracker.on_input_written(input_uuid);
+                        }
+                        PreparedInput::Interrupted => {
+                            if input_uuid == withdraw.input_uuid {
+                                if let Some(tx) = reply.take() {
+                                    let _ = tx.send(InputWithdrawal::Withdrawn);
+                                }
+                            }
+                            while let Ok(later) = input_rx.try_recv() {
+                                deferred_inputs.push_back(later);
+                            }
+                            if let Some(at) = deferred_inputs
+                                .iter()
+                                .position(|later| later.uuid == withdraw.input_uuid)
+                            {
+                                deferred_inputs.remove(at);
+                                if let Some(tx) = reply.take() {
+                                    let _ = tx.send(InputWithdrawal::Withdrawn);
+                                }
+                            }
+                            if !turn_tracker.is_busy() {
+                                emit_synthetic_interrupted(&events_tx);
+                            }
+                            break;
+                        }
+                        PreparedInput::Cancelled => {
+                            flushed = false;
+                            break;
+                        }
                     }
                 }
                 if !flushed {
                     break;
                 }
+                let Some(tx) = reply.take() else {
+                    continue;
+                };
                 let request_id = uuid::Uuid::new_v4().to_string();
                 let line = cc_cancel_async_message_json(withdraw.input_uuid, &request_id);
-                pending_replies.insert(request_id, (withdraw.input_uuid, withdraw.reply));
+                pending_replies.insert(request_id, (withdraw.input_uuid, tx));
                 if !write_stdin_line(&mut stdin, &line, "withdraw").await {
                     break;
                 }
@@ -1756,6 +1964,7 @@ async fn driver_task(
                                 &mut stream_state,
                                 &mut pending_replies,
                                 &mut notes_reminder,
+                                &mut turn_tracker,
                                 &String::from_utf8_lossy(&line_buf),
                             )
                             .await;
@@ -1776,6 +1985,7 @@ async fn driver_task(
                         &mut stream_state,
                         &mut pending_replies,
                         &mut notes_reminder,
+                        &mut turn_tracker,
                         &String::from_utf8_lossy(&line_buf),
                     )
                     .await;
@@ -1935,6 +2145,7 @@ pub mod build_command_test_support {
             agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
             sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
             read_only_review: false,
+            approved_billing_provider: None,
         }
     }
 }

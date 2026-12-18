@@ -109,6 +109,7 @@ pub async fn plan_marker_state(
 pub struct PlanMarkerSnapshot {
     pub state: PlanMarkerState,
     pub file_bound: Option<Vec<String>>,
+    pub verified_plan_path: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -125,6 +126,25 @@ pub async fn plan_marker_snapshot(
     repo_root: &Path,
     branch_name: &str,
 ) -> PlanMarkerSnapshot {
+    let branch_ref = format!("refs/heads/{branch_name}");
+    plan_marker_snapshot_at_rev(pool, repo_root, branch_name, &branch_ref).await
+}
+
+pub async fn plan_marker_snapshot_at_commit(
+    pool: &sqlx::PgPool,
+    repo_root: &Path,
+    branch_name: &str,
+    commit_sha: &str,
+) -> PlanMarkerSnapshot {
+    plan_marker_snapshot_at_rev(pool, repo_root, branch_name, commit_sha).await
+}
+
+async fn plan_marker_snapshot_at_rev(
+    pool: &sqlx::PgPool,
+    repo_root: &Path,
+    branch_name: &str,
+    rev: &str,
+) -> PlanMarkerSnapshot {
     let stored: Result<Option<StoredPlanMarker>, _> = sqlx::query_as(
         "SELECT state, plan_path, plan_version, carried_without_plan, files FROM planned_branches WHERE repo_root = $1 AND branch_name = $2",
     )
@@ -138,6 +158,7 @@ pub async fn plan_marker_snapshot(
             return PlanMarkerSnapshot {
                 state: PlanMarkerState::Missing,
                 file_bound: None,
+                verified_plan_path: None,
             }
         }
         Err(e) => {
@@ -145,32 +166,39 @@ pub async fn plan_marker_snapshot(
             return PlanMarkerSnapshot {
                 state: PlanMarkerState::Unreadable,
                 file_bound: None,
+                verified_plan_path: None,
             };
         }
     };
     let kind = PlanMarkerKind::parse(&row.state);
-    let state = match (row.plan_path, row.plan_version) {
+    let (state, verified_plan_path) = match (row.plan_path, row.plan_version) {
         (Some(path), Some(version)) => {
-            match committed_plan_version(repo_root, branch_name, &path).await {
-                Ok(Some(current)) if current == version => PlanMarkerState::Present(kind),
-                Ok(None) if row.carried_without_plan => PlanMarkerState::Present(kind),
-                Ok(_) => changed_plan_state(kind),
+            match committed_plan_version_at_rev(repo_root, rev, &path).await {
+                Ok(Some(current)) if current == version => {
+                    (PlanMarkerState::Present(kind), Some(path))
+                }
+                Ok(None) if row.carried_without_plan => (PlanMarkerState::Present(kind), None),
+                Ok(_) => (changed_plan_state(kind), None),
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                    changed_plan_state(kind)
+                    (changed_plan_state(kind), None)
                 }
                 Err(error) => {
                     log_legacy!("[Plan] Failed to verify the committed plan: {}", error);
-                    PlanMarkerState::Unreadable
+                    (PlanMarkerState::Unreadable, None)
                 }
             }
         }
-        _ => PlanMarkerState::Present(kind),
+        _ => (PlanMarkerState::Present(kind), None),
     };
     let file_bound = match state {
         PlanMarkerState::Present(PlanMarkerKind::BoundedSecurityFix) => row.files,
         _ => None,
     };
-    PlanMarkerSnapshot { state, file_bound }
+    PlanMarkerSnapshot {
+        state,
+        file_bound,
+        verified_plan_path,
+    }
 }
 
 fn changed_plan_state(kind: PlanMarkerKind) -> PlanMarkerState {
@@ -673,7 +701,16 @@ pub async fn committed_plan_version(
     branch: &str,
     path: &str,
 ) -> Result<Option<String>, std::io::Error> {
-    let Some(sha) = plan_blob_if_present(repo, branch, path).await? else {
+    let branch_ref = format!("refs/heads/{branch}");
+    committed_plan_version_at_rev(repo, &branch_ref, path).await
+}
+
+async fn committed_plan_version_at_rev(
+    repo: &Path,
+    rev: &str,
+    path: &str,
+) -> Result<Option<String>, std::io::Error> {
+    let Some(sha) = plan_blob_at_rev(repo, rev, path).await? else {
         return Ok(None);
     };
     plan_version(repo, &sha).await.map(Some)
@@ -682,6 +719,15 @@ pub async fn committed_plan_version(
 pub async fn plan_blob_if_present(
     repo: &Path,
     branch: &str,
+    path: &str,
+) -> Result<Option<String>, std::io::Error> {
+    let branch_ref = format!("refs/heads/{branch}");
+    plan_blob_at_rev(repo, &branch_ref, path).await
+}
+
+async fn plan_blob_at_rev(
+    repo: &Path,
+    rev: &str,
     path: &str,
 ) -> Result<Option<String>, std::io::Error> {
     use std::io::{Error as PlanReadError, ErrorKind};
@@ -697,16 +743,8 @@ pub async fn plan_blob_if_present(
             "plan_path must be a relative file path without traversal",
         ));
     }
-    let branch_ref = format!("refs/heads/{branch}");
     let output = super::git_cmd(
-        &[
-            "--literal-pathspecs",
-            "ls-tree",
-            "-z",
-            &branch_ref,
-            "--",
-            path,
-        ],
+        &["--literal-pathspecs", "ls-tree", "-z", rev, "--", path],
         repo,
     )
     .await

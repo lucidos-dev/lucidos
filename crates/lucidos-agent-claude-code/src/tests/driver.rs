@@ -686,16 +686,17 @@ fn init_model_reads_only_the_init_line() {
     assert_eq!(init_model(r#"{"type":"result","result":"init"}"#), None);
 }
 
-#[test]
-fn a_side_question_message_carries_the_question_then_each_image() {
-    let image = crate::engine::types::ChatImage {
-        base64: "iVBORw0KGgo=".to_string(),
-        mime_type: "image/png".to_string(),
-    };
-    let line = session_copy_message(
-        &side_question_text("what is this?"),
-        std::slice::from_ref(&image),
-    );
+#[tokio::test]
+async fn a_side_question_message_carries_the_question_and_only_readable_images() {
+    use crate::engine::types::ChatImage;
+    let images = [
+        ChatImage {
+            base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC".into(),
+            mime_type: "image/png".into(),
+        },
+        ChatImage { base64: "AAAA".into(), mime_type: "image/heic".into() },
+    ];
+    let line = session_copy_message(&side_question_text("what is this?"), &images).await;
     assert!(line.ends_with('\n'));
     let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(value["type"], "user");
@@ -703,9 +704,13 @@ fn a_side_question_message_carries_the_question_then_each_image() {
     assert_eq!(content.len(), 2);
     let text = content[0]["text"].as_str().unwrap();
     assert!(text.starts_with("<system-reminder>This is a side question"));
-    assert!(text.ends_with("what is this?"));
+    assert!(
+        text.contains("what is this?") && text.contains("omitted"),
+        "{text}"
+    );
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["source"]["type"], "base64");
+    assert_eq!(content[1]["source"]["data"], images[0].base64);
 }
 
 const SIDE_QUESTION_REPLAY: &str =
@@ -1284,6 +1289,7 @@ async fn lines_forwarded_after_the_child_exits_still_settle_the_startup_follow_u
             &mut state,
             &mut pending,
             &mut NotesReminderDue::default(),
+            &mut CcTurnTracker::default(),
             line,
         );
         assert!(forward_stdout_events(
@@ -1320,4 +1326,86 @@ async fn output_ended_then_exited_after_results(
             return;
         }
     }
+}
+
+fn empty_result_event() -> AgentEvent {
+    AgentEvent::Result {
+        text: String::new(),
+        duration_ms: 1,
+        error: None,
+        provider_error: None,
+        turn_end: None,
+    }
+}
+
+#[test]
+fn turn_tracker_settles_merged_mid_turn_followup_on_single_result() {
+    let mut tracker = CcTurnTracker::default();
+    assert!(!tracker.is_busy());
+
+    let u1 = uuid::Uuid::new_v4();
+    let u2 = uuid::Uuid::new_v4();
+    tracker.on_input_written(u1);
+    assert!(tracker.is_busy());
+    tracker.on_event(&AgentEvent::InputRead { input: u1 });
+    assert!(tracker.is_busy());
+
+    tracker.on_input_written(u2);
+    tracker.on_event(&AgentEvent::InputRead { input: u2 });
+    assert!(tracker.is_busy());
+
+    tracker.on_event(&empty_result_event());
+    assert!(
+        !tracker.is_busy(),
+        "a single Result settles both the original turn and a merged follow-up"
+    );
+}
+
+#[test]
+fn turn_tracker_stays_busy_when_queued_followup_runs_as_separate_turn() {
+    let mut tracker = CcTurnTracker::default();
+    let u1 = uuid::Uuid::new_v4();
+    let u2 = uuid::Uuid::new_v4();
+
+    tracker.on_input_written(u1);
+    tracker.on_event(&AgentEvent::InputRead { input: u1 });
+    tracker.on_input_written(u2);
+
+    // Turn 1 ends while u2 is still queued for a separate turn.
+    tracker.on_event(&empty_result_event());
+    assert!(
+        tracker.is_busy(),
+        "unread follow-up keeps the tracker busy after turn 1 Result"
+    );
+
+    // CC starts turn 2 by replaying u2.
+    tracker.on_event(&AgentEvent::InputRead { input: u2 });
+    assert!(
+        tracker.is_busy(),
+        "InputRead restores turn_active for the separate follow-up turn"
+    );
+
+    // Turn 2 ends.
+    tracker.on_event(&empty_result_event());
+    assert!(!tracker.is_busy());
+}
+
+#[test]
+fn turn_tracker_clears_withdrawn_unread_input_and_ignores_unknown_replay() {
+    let mut tracker = CcTurnTracker::default();
+    let u1 = uuid::Uuid::new_v4();
+    let u2 = uuid::Uuid::new_v4();
+
+    tracker.on_input_written(u1);
+    tracker.on_event(&AgentEvent::InputRead { input: u1 });
+    tracker.on_input_written(u2);
+    tracker.on_withdrawn(u2);
+    tracker.on_event(&empty_result_event());
+    assert!(!tracker.is_busy());
+
+    // A replay with an unknown uuid (e.g. /compact stdout) must not mark busy.
+    tracker.on_event(&AgentEvent::InputRead {
+        input: uuid::Uuid::new_v4(),
+    });
+    assert!(!tracker.is_busy());
 }

@@ -1,3 +1,4 @@
+import { COMMAND_JUDGE_SETTINGS } from '../../utils/commandJudgeSettings';
 import { removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
 import {
   activeMenuItem,
@@ -98,8 +99,8 @@ export function openMaintenanceSettings(): void {
 }
 
 export function openCommandJudgeModelSettings(): void {
-  settingsScrollTarget.value = 'models:command-judge';
-  openSettingsSubview('models');
+  settingsScrollTarget.value = COMMAND_JUDGE_SETTINGS.fragment;
+  openSettingsSubview(COMMAND_JUDGE_SETTINGS.settings_view);
 }
 
 export function openAgentSandboxSettings(): void {

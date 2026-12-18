@@ -14,7 +14,6 @@ import { isNewerBuildId } from '../../utils/version';
 import { errorDetail, isAbortError } from '../../utils/errorDetail';
 import { reconcileApplyProgress } from './applyProgress';
 import { setLandingLaneFromServer } from './landingLane';
-import { setMainCheckFromServer } from './mainCheck';
 import type { Change } from '../../api/client';
 
 export const RESTART_FAILURE_TOAST_KEY = 'restart-required';
@@ -271,7 +270,6 @@ export const changesStateSlice: SliceOf<'changes_state'> = {
       if (!state.apply_all_in_progress) applyAllCanceling.value = false;
       applyAllInProgress.value = state.apply_all_in_progress ?? false;
       setLandingLaneFromServer(state.landing_lane);
-      setMainCheckFromServer(state.main_check);
       standingApplyThreadIds.value = new Set(state.standing_apply_thread_ids ?? []);
       if (state.apply_estimates) applyEstimates.value = state.apply_estimates;
       reconcileApplyProgress(previousPending, state.pending, applied);

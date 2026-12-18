@@ -4,9 +4,9 @@ pub use lucidos_store::test_support::{
     aux_captures, delete_credential, event_wait_started, every_side_question_event,
     in_engine_child, install_agent_database_url, make_repo_and_worktree, message_received,
     offline_pool, read_change_state, read_change_state_kind, refuse_event_type,
-    run_on_engine_runtime, seed_change_state, seed_credential, seed_device, seed_pre_gate_card,
-    seed_preference, seed_preference_for_device, seed_thread_event, seed_trigger_event,
-    self_signed_pem, server_error, source_scan, teardown_test_db, test_db_url,
+    run_on_engine_runtime, seed_change_state, seed_credential, seed_device, seed_open_card,
+    seed_pre_gate_card, seed_preference, seed_preference_for_device, seed_thread_event,
+    seed_trigger_event, self_signed_pem, server_error, source_scan, teardown_test_db, test_db_url,
     wait_until_blocked_on_locks, JudgmentChatStub, MockEventEmitter, RecordedRequest,
     ScriptedProvider, AGENT_DATABASE_URL, DIAGNOSTIC_QUERY_TEST_LOCK,
 };
@@ -73,6 +73,7 @@ pub async fn start_cc_session(
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
@@ -219,6 +220,7 @@ pub fn offline_event_bus() -> EventBus {
 pub struct FakeHookAsker {
     verdict: crate::core::event_hooks::HookVerdict,
     asked: std::sync::Mutex<Vec<crate::core::event_hooks::PendingEvent>>,
+    asked_args: std::sync::Mutex<Vec<crate::core::event_hooks::HookArgs>>,
     hold: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
@@ -234,12 +236,17 @@ impl FakeHookAsker {
         std::sync::Arc::new(Self {
             verdict,
             asked: std::sync::Mutex::new(Vec::new()),
+            asked_args: std::sync::Mutex::new(Vec::new()),
             hold,
         })
     }
 
     pub fn asked(&self) -> Vec<crate::core::event_hooks::PendingEvent> {
         self.asked.lock().unwrap().clone()
+    }
+
+    pub fn asked_args(&self) -> Vec<crate::core::event_hooks::HookArgs> {
+        self.asked_args.lock().unwrap().clone()
     }
 }
 
@@ -250,6 +257,7 @@ impl crate::core::event_hooks::EventHookAsker for FakeHookAsker {
         ask: crate::core::event_hooks::HookAsk<'_>,
     ) -> crate::core::event_hooks::HookVerdict {
         self.asked.lock().unwrap().push(ask.pending.clone());
+        self.asked_args.lock().unwrap().push(ask.arguments.clone());
         if let Some(hold) = &self.hold {
             hold.notified().await;
         }
@@ -258,11 +266,8 @@ impl crate::core::event_hooks::EventHookAsker for FakeHookAsker {
 }
 
 pub fn hook_refuses(reason: &str) -> crate::core::event_hooks::HookVerdict {
-    crate::core::event_hooks::HookVerdict::Refused(crate::core::event_hooks::Refusal {
-        cause: crate::core::event_hooks::RefusalCause::Refused,
-        reason: reason.into(),
-        detail: None,
-    })
+    use crate::core::event_hooks::{HookVerdict, Refusal, RefusalCause};
+    HookVerdict::Refused(Refusal::new(RefusalCause::Refused, reason.into(), None))
 }
 
 pub async fn arm_hook(bus: &EventBus, slug: &str, event_type: &str) {
@@ -270,6 +275,19 @@ pub async fn arm_hook(bus: &EventBus, slug: &str, event_type: &str) {
         slug: slug.into(),
         event_type: event_type.into(),
         content_hash: "abc".into(),
+        mode: Default::default(),
+        actor: None,
+    }))
+    .await
+    .unwrap();
+}
+
+pub async fn arm_observing_hook(bus: &EventBus, slug: &str, event_type: &str) {
+    bus.emit(BusEvent::System(SystemEvent::EventHookArmed {
+        slug: slug.into(),
+        event_type: event_type.into(),
+        content_hash: "abc".into(),
+        mode: crate::core::event_hooks::HookArmMode::Observing,
         actor: None,
     }))
     .await

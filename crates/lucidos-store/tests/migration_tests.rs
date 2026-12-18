@@ -6,6 +6,37 @@ mod migration_tests {
     use sqlx::PgPool;
     use uuid::Uuid;
 
+    #[tokio::test]
+    async fn catalog_probe_reports_migrated_columns() {
+        std::env::var("TEST_DATABASE_URL").expect("run the catalog probe through test-engine.sh");
+        let (pool, db_name) = setup_test_db().await;
+        let columns = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT c.relname::text, a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)
+             FROM pg_catalog.pg_attribute a
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE current_database()::text = $1 AND n.nspname = 'public'
+               AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND a.attnum > 0 AND NOT a.attisdropped
+             ORDER BY c.relname, a.attnum",
+        )
+        .bind(&db_name)
+        .fetch_all(&pool)
+        .await;
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+
+        let columns = columns.expect("read the migrated fixture catalog");
+        assert!(
+            columns.iter().any(|(table, column, ty)| {
+                table == "events" && column == "event_type" && ty == "text"
+            }),
+            "expected the migrated fixture to contain public.events.event_type (text)"
+        );
+        for (table, column, ty) in columns {
+            lucidos_store::log_legacy!(@CatalogProbe, "public.{table}.{column}: {ty}");
+        }
+    }
+
     const FIX_INVOCATION_SQL: &str =
         include_str!("../migrations/20260420195145_fix_trigger_invocation_event_only_backfill.sql");
 

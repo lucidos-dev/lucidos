@@ -1,11 +1,11 @@
-use crate::engine_hop::{self, Credential};
-use crate::registry::SIGIL;
 use crate::server::GatewayState;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use lucidos_gateway_base::engine_hop::{self, Credential};
+use lucidos_gateway_base::registry::SIGIL;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -83,7 +83,9 @@ async fn deliver(
     };
 
     let Ok(path) = engine_delivery_path(&hook_id) else {
-        crate::log_legacy!("[Hook] '{slug}' delivery could not construct the engine URL");
+        lucidos_gateway_base::log_legacy!(
+            "[Hook] '{slug}' delivery could not construct the engine URL"
+        );
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let mut request = axum::http::Request::post(path);
@@ -94,7 +96,9 @@ async fn deliver(
         request = request.header(name.as_str(), value);
     }
     let Ok(request) = request.body(Body::from(body)) else {
-        crate::log_legacy!("[Hook] '{slug}' delivery could not build the engine request");
+        lucidos_gateway_base::log_legacy!(
+            "[Hook] '{slug}' delivery could not build the engine request"
+        );
         return StatusCode::BAD_GATEWAY.into_response();
     };
 
@@ -108,7 +112,9 @@ async fn deliver(
             (status, Body::from(bytes)).into_response()
         }
         Err(e) => {
-            crate::log_legacy!("[Hook] '{slug}' delivery could not reach the engine: {e}");
+            lucidos_gateway_base::log_legacy!(
+                "[Hook] '{slug}' delivery could not reach the engine: {e}"
+            );
             StatusCode::BAD_GATEWAY.into_response()
         }
     }
@@ -294,8 +300,8 @@ mod tests {
             assert!(!forwarded_to_engine(name), "{name} must be dropped");
         }
         for name in [
-            crate::auth::HEADER_LOCAL_TOKEN,
-            crate::auth::HEADER_HOOK_SOCKET_TOKEN,
+            lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+            lucidos_gateway_base::auth::HEADER_HOOK_SOCKET_TOKEN,
         ] {
             assert!(!forwarded_to_engine(name), "{name} must be dropped");
         }
@@ -310,12 +316,12 @@ mod tests {
 
     async fn capturing_engine() -> (
         tempfile::TempDir,
-        crate::engine_hop::EngineAddress,
+        lucidos_gateway_base::engine_hop::EngineAddress,
         std::sync::Arc<tokio::sync::Mutex<String>>,
     ) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let dir = crate::engine_hop::test_engine::scratch();
-        let (listener, engine) = crate::engine_hop::test_engine::bind(&dir);
+        let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
+        let (listener, engine) = lucidos_gateway_base::engine_hop::test_engine::bind(&dir);
         let captured = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
         let sink = captured.clone();
         tokio::spawn(async move {
@@ -337,8 +343,8 @@ mod tests {
     #[tokio::test]
     async fn a_delivery_to_a_strangers_socket_sends_nothing() {
         let state = crate::server::GatewayState::for_tests();
-        let dir = crate::engine_hop::test_engine::scratch();
-        let (engine, recorded) = crate::engine_hop::test_engine::record_one(&dir);
+        let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
+        let (engine, recorded) = lucidos_gateway_base::engine_hop::test_engine::record_one(&dir);
         state.set_route_for_test("dev", engine.held_by_a_stranger());
 
         let response = router(state)
@@ -370,7 +376,10 @@ mod tests {
                     .method("POST")
                     .uri("/dev/abc")
                     .header("x-hub-signature-256", "sha256=deadbeef")
-                    .header(crate::auth::HEADER_LOCAL_TOKEN, "sender-forged-full-token")
+                    .header(
+                        lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+                        "sender-forged-full-token",
+                    )
                     .body(Body::from("{\"hello\":\"world\"}"))
                     .unwrap(),
             )
@@ -382,7 +391,7 @@ mod tests {
         assert!(
             got.contains(&format!(
                 "{}: test-hook-socket-token",
-                crate::auth::HEADER_HOOK_SOCKET_TOKEN
+                lucidos_gateway_base::auth::HEADER_HOOK_SOCKET_TOKEN
             )),
             "the delivery must present the hook socket token; engine saw:\n{got}"
         );

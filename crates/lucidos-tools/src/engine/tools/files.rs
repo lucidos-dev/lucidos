@@ -824,13 +824,15 @@ fn read_resolved_file(
 }
 
 fn image_media_type(ext: &str) -> Option<&'static str> {
-    match ext {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        _ => None,
-    }
+    let canonical = match ext {
+        "jpeg" => "jpg",
+        "heif" => "heic",
+        "tif" => "tiff",
+        ext => ext,
+    };
+    crate::core::blobs::ALLOWED_IMAGE_MIME_EXT
+        .iter()
+        .find_map(|&(mime, ext)| (ext == canonical).then_some(mime))
 }
 
 pub(crate) fn encode_image_for_read(
@@ -842,16 +844,8 @@ pub(crate) fn encode_image_for_read(
         base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
         mime_type: media_type.to_string(),
     }
-    .fit_for_llm();
-
-    // `fit_for_llm` compresses only when over target, and `compress` can't shrink bytes it
-    // can't decode (a corrupt file with an image extension), so the payload may still be over
-    // target. Don't emit an oversized IMAGE_CONTENT block the model API would reject with an
-    // opaque error — fail fast with a clear message instead.
-    if fitted.base64.len() > crate::engine::types::MAX_IMAGE_BASE64_BYTES {
-        let mb = fitted.base64.len() as f64 / (1024.0 * 1024.0);
-        return Err(format!("Image could not be resized to fit ({mb:.1} MB after compression). The file may be corrupt or invalid."));
-    }
+    .try_fit_for_llm()
+    .map_err(|error| format!("Image could not be read: {error}"))?;
 
     Ok(format!(
         "[IMAGE_CONTENT:{}]\n{}",
@@ -1064,8 +1058,12 @@ pub(crate) impl LucidosEngine {
                 // against `data/`. Everything past resolution is shared.
                 if let Some(repo_arg) = args.get("repo").and_then(|v| v.as_str()) {
                     let (display, full) = self.resolve_repo_path(repo_arg, raw_path).await?;
-                    access.check_read(&full)?;
-                    return read_resolved_file(&display, &full, args);
+                    let args = args.clone();
+                    return tokio::task::spawn_blocking(move || {
+                        access.check_read(&full)?;
+                        read_resolved_file(&display, &full, &args)
+                    })
+                    .await?;
                 }
 
                 // Archive traversal: a path like
@@ -1102,8 +1100,12 @@ pub(crate) impl LucidosEngine {
                 }
 
                 let (data_path, full_path) = self.resolve_data_path(raw_path)?;
-                access.check_read(&full_path)?;
-                read_resolved_file(data_path.as_str(), &full_path, args)
+                let args = args.clone();
+                tokio::task::spawn_blocking(move || {
+                    access.check_read(&full_path)?;
+                    read_resolved_file(data_path.as_str(), &full_path, &args)
+                })
+                .await?
             }
             "write_file" => {
                 let writer = crate::core::artifact_writer::ArtifactWriterOrigin::Thread(thread_id)

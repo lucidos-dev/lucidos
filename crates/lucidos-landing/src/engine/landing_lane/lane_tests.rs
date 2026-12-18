@@ -49,6 +49,10 @@ async fn emit(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) {
 }
 
 async fn propose(bus: &EventBus, thread_id: Uuid, change_id: Uuid, branch: &str) {
+    propose_in(bus, thread_id, change_id, branch, "/repo").await;
+}
+
+async fn propose_in(bus: &EventBus, thread_id: Uuid, change_id: Uuid, branch: &str, repo: &str) {
     emit(
         bus,
         thread_id,
@@ -61,7 +65,7 @@ async fn propose(bus: &EventBus, thread_id: Uuid, change_id: Uuid, branch: &str)
             origin: None,
             commit_sha: None,
             branch_name: branch.into(),
-            repo_root: "/repo".into(),
+            repo_root: repo.into(),
             hardened: true,
             incomplete: false,
             set_aside: false,
@@ -139,6 +143,60 @@ async fn a_change_is_queued_until_it_lands_or_leaves() {
     );
 
     teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_change_stays_handed_off_until_it_lands_or_leaves() {
+    use crate::engine::ports::landing::any_handed_off;
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread = Uuid::new_v4();
+    start_cc_session(&bus, thread, "work", None).await;
+    let queued = Uuid::new_v4();
+    let change = Uuid::new_v4();
+    propose(&bus, thread, change, "work").await;
+    emit(&bus, thread, queued_event(queued, "snap1")).await;
+    let handoff = || ThreadEvent::ChangeHandoffStarted {
+        change_id: change.to_string(),
+    };
+    assert!(!any_handed_off(&pool, &[queued, change]).await.unwrap());
+
+    emit(&bus, thread, handoff()).await;
+    assert!(any_handed_off(&pool, &[queued, change]).await.unwrap());
+    assert!(!any_handed_off(&pool, &[queued]).await.unwrap());
+    assert!(!any_handed_off(&pool, &[]).await.unwrap());
+
+    let left = ThreadEvent::ChangeUnqueued {
+        change_id: change.to_string(),
+        reason: UnqueueReason::Removed,
+    };
+    emit(&bus, thread, left).await;
+    assert!(!any_handed_off(&pool, &[change]).await.unwrap());
+
+    emit(&bus, thread, handoff()).await;
+    emit(&bus, thread, applied(change, Some("landing"))).await;
+    assert!(!any_handed_off(&pool, &[change]).await.unwrap());
+    teardown_test_db(&db).await;
+}
+
+#[test]
+fn origin_answers_never_pile_up_behind_a_slow_pass() {
+    let state = crate::service::LandingState::new();
+    assert!(state.claim_origin_answer());
+    assert!(!state.claim_origin_answer(), "one unread answer is enough");
+    state.take_origin_answer();
+    assert!(
+        state.claim_origin_answer(),
+        "an answer during a pass buys one more"
+    );
+
+    let driver = include_str!("driver.rs");
+    assert!(fn_body(driver, "notify_origin_answered").contains("claim_origin_answer()"));
+    let handle = fn_body(driver, "handle");
+    let (_, arm) = handle.split_once("LaneMsg::OriginAnswered =>").unwrap();
+    let taken = arm.find("take_origin_answer()").expect("frees the slot");
+    let read = arm.find("heal_landed_waiting()").expect("reads main");
+    assert!(taken < read, "the slot frees before the pass reads");
 }
 
 #[tokio::test]
@@ -499,6 +557,7 @@ async fn a_lane_thread_that_still_works_has_not_settled() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
     )
@@ -525,7 +584,7 @@ fn every_landing_setting_read_resolves_through_the_machine_made_guard() {
             "{reader}"
         );
     }
-    let follow = include_str!("../../../../lucidos-engine/src/engine/follow_main.rs");
+    let follow = include_str!("../../../../lucidos-engine-boot/src/engine/follow_main.rs");
     let host = &follow[follow.find("impl FollowHost for LucidosEngine").unwrap()..];
     assert!(fn_body(host, "landing_order").contains("self.landing_setting()"));
     assert!(!follow.contains("LANDING_SETTING"));
@@ -677,23 +736,28 @@ async fn a_failed_batch_leaves_every_member_pending_apply_ready_and_unqueued() {
             device_id: "test-device".into(),
         }),
     ] {
+        use crate::engine::git_ops::{branch_head_sha, record_hardened, HardenTier};
         let members: Vec<(Uuid, Uuid)> = (0..2).map(|_| (Uuid::new_v4(), Uuid::new_v4())).collect();
+        let mut repos = Vec::new();
+        let mut lane_members = Vec::new();
         for (n, (thread, change)) in members.iter().enumerate() {
             let branch = format!("lucidos-b{n}-{thread}");
+            let (tmp, repo, _wt) = crate::test_support::make_repo_and_worktree(&branch).await;
+            repos.push(tmp);
+            let snapshot_sha = branch_head_sha(&repo, &branch).await.unwrap();
+            record_hardened(&pool, &repo, &branch, &snapshot_sha, HardenTier::Full)
+                .await
+                .unwrap();
             start_cc_session(&bus, *thread, &branch, None).await;
-            propose(&bus, *thread, *change, &branch).await;
-            emit(&bus, *thread, queued_event(*change, &format!("snap{n}"))).await;
+            propose_in(&bus, *thread, *change, &branch, repo.to_str().unwrap()).await;
+            emit(&bus, *thread, queued_event(*change, &snapshot_sha)).await;
+            lane_members.push(LaneMember {
+                change_id: *change,
+                snapshot_sha,
+                remote: None,
+            });
         }
         let batch_id = Uuid::new_v4();
-        let lane_members = members
-            .iter()
-            .enumerate()
-            .map(|(n, (_, change))| LaneMember {
-                change_id: *change,
-                snapshot_sha: format!("snap{n}"),
-                remote: None,
-            })
-            .collect();
         emit_system(&bus, started(batch_id, Uuid::new_v4(), lane_members)).await;
         emit_system(
             &bus,
@@ -1613,7 +1677,7 @@ mod guard_tests {
             ("engine/landing_lane/landing.rs", "the landing lane"),
             ("engine/landing_lane/integration.rs", "the landing lane"),
             (
-                "engine/follow_main.rs",
+                "../../lucidos-engine-boot/src/engine/follow_main.rs",
                 "following origin/main, a fast-forward only (ADR 0589)",
             ),
             (
@@ -1648,11 +1712,27 @@ mod guard_tests {
     #[test]
     fn a_landing_member_refuses_apply_discard_and_set_aside() {
         use crate::engine::change_ops::apply_claim::{ApplyClaims, APPLY_IN_PROGRESS_MESSAGE};
-        for (file, surface) in [
-            ("engine/change_ops/apply.rs", "apply_change_inner"),
-            ("engine/change_ops/discard.rs", "discard_change"),
-            ("engine/change_ops/discard.rs", "discard_change_quietly"),
-            ("engine/change_ops/set_aside.rs", "set_aside_change"),
+        for (file, surface, expected_claim) in [
+            (
+                "engine/change_ops/apply.rs",
+                "apply_change_with_attempt",
+                "self.apply_claims.try_claim(change_id)",
+            ),
+            (
+                "engine/change_ops/discard.rs",
+                "discard_change",
+                "self.apply_claims.try_claim_as(change_id,super::apply_claim::ApplyClaimKind::Discard)",
+            ),
+            (
+                "engine/change_ops/discard.rs",
+                "discard_change_quietly",
+                "self.apply_claims.try_claim_as(change_id,super::apply_claim::ApplyClaimKind::Discard)",
+            ),
+            (
+                "engine/change_ops/set_aside.rs",
+                "set_aside_change",
+                "self.apply_claims.try_claim_as(change_id,super::apply_claim::ApplyClaimKind::SetAside)",
+            ),
         ] {
             let body: String = fn_body(&production(file), surface)
                 .split_whitespace()
@@ -1661,7 +1741,7 @@ mod guard_tests {
                 .find("self.")
                 .unwrap_or_else(|| panic!("{surface} does nothing"));
             assert!(
-                body[first_act..].starts_with("self.apply_claims.try_claim(change_id)"),
+                body[first_act..].starts_with(expected_claim),
                 "{surface} takes the claim before anything else"
             );
             assert!(
@@ -1699,7 +1779,7 @@ mod guard_tests {
             (
                 "engine/change_ops/apply.rs",
                 "apply_change_inner",
-                "return self.queue_in_landing_lane(",
+                ".queue_in_landing_lane(",
                 &[
                     "begin_in_place_merge(",
                     "hold_thread_for_worktree_reset(",
@@ -1709,7 +1789,7 @@ mod guard_tests {
             (
                 "engine/agent_session/apply_now.rs",
                 "apply_now_inner",
-                "self.apply_now_through_lane(",
+                ".apply_now_through_lane(",
                 &["merge_via_cc_session("],
             ),
         ];
@@ -1741,7 +1821,12 @@ mod guard_tests {
             "apply_pending_now"
         )
         .contains(".apply_change("));
-        assert!(production("engine/apply_all_driver.rs").contains(".apply_change("));
+        assert!(production("engine/apply_all_driver.rs").contains(".apply_change_for_batch("));
+        assert!(fn_body(
+            &production("engine/change_ops/apply.rs"),
+            "apply_change_for_batch"
+        )
+        .contains(".apply_change_with_attempt("));
 
         let files = |matches: &dyn Fn(&str) -> bool| -> Vec<String> {
             production_sources()
@@ -1880,7 +1965,7 @@ mod guard_tests {
             .expect("every member leaves with ChangeUnqueued");
         let gate = body.find("is_pending").expect("a pending gate");
         assert!(unqueued < gate, "the unqueue comes before the pending gate");
-        for later in ["notify_apply_all(", "spawn_settle_source("] {
+        for later in ["notify_apply_all_outcome(", "spawn_settle_source("] {
             let at = body.find(later).unwrap_or_else(|| panic!("no {later}"));
             assert!(gate < at, "{later} waits on a pending row");
         }
@@ -1905,7 +1990,10 @@ mod guard_tests {
             fn_body(&driver, "handle")
                 .split_once("LaneMsg::OriginAnswered =>")
                 .and_then(|(_, arm)| arm.split_once("LaneMsg::Remove"))
-                .is_some_and(|(arm, _)| arm.contains("self.retry_origin().await")),
+                .is_some_and(|(arm, _)| {
+                    arm.contains("self.retry_origin().await")
+                        || arm.contains("Box::pin(self.retry_origin()).await")
+                }),
             "the follow task's answer from origin retries a landing that waited for it"
         );
         let arm = fn_body(&driver, "arm_hold_cap");
@@ -1935,6 +2023,24 @@ mod guard_tests {
             gated.matches('{').count(),
             gated.matches('}').count(),
             "the re-decide sits outside the queue gate"
+        );
+    }
+
+    #[test]
+    fn restored_lane_verifies_exact_sha_hardening_before_running_waiting() {
+        let driver = production("engine/landing_lane/driver.rs");
+        let restore = fn_body(&driver, "restore");
+        let check = restore
+            .find("self.unqueue_uncertified_restored_waiting().await")
+            .or_else(|| restore.find("Box::pin(self.unqueue_uncertified_restored_waiting()).await"))
+            .expect("restore must verify restored waiting snapshots");
+        let run = restore
+            .find("self.run_waiting().await")
+            .or_else(|| restore.find("Box::pin(self.run_waiting()).await"))
+            .expect("restore runs waiting members");
+        assert!(
+            check < run,
+            "restored uncertified snapshots must leave before run_waiting publishes them"
         );
     }
 }

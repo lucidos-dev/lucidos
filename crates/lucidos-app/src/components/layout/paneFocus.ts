@@ -9,6 +9,40 @@ const PANE_SELECTOR: Record<FocusedPane, string> = {
   content: '.pane-content',
 };
 
+const DRAWER_OPEN = '[data-thread-drawer-open]';
+const CONTENT_COLLAPSED = '[data-content-collapsed]';
+const DRAWER_TOGGLE = '.app-header .thread-toggle-slot';
+const DASHBOARD_TOGGLE = '.dashboard-rail-toggle-slot';
+
+const PANE_BANDS: Record<FocusedPane, string[]> = {
+  drawer: ['.app-header .threads-header', `:root${DRAWER_OPEN} ${DRAWER_TOGGLE}`, PANE_SELECTOR.drawer],
+  thread: [
+    `:root:not(${DRAWER_OPEN}) ${DRAWER_TOGGLE}`,
+    '.app-header .pane-header-brand',
+    `:root${CONTENT_COLLAPSED} ${DASHBOARD_TOGGLE}`,
+    PANE_SELECTOR.thread,
+  ],
+  content: [
+    '.app-header .content-header-elements',
+    `:root:not(${CONTENT_COLLAPSED}) ${DASHBOARD_TOGGLE}`,
+    PANE_SELECTOR.content,
+  ],
+};
+
+function paneContainers(pane: FocusedPane): HTMLElement[] {
+  return PANE_BANDS[pane].flatMap((selector) => {
+    const el = document.querySelector<HTMLElement>(selector);
+    return el ? [el] : [];
+  });
+}
+
+export function firstPaneTabStop(pane: FocusedPane): HTMLElement | undefined {
+  for (const container of paneContainers(pane)) {
+    const first = visibleFocusables(container)[0];
+    if (first) return first;
+  }
+}
+
 const FOCUSABLE = [
   'a[href]', 'button:not([disabled])', 'input:not([disabled])', 'select:not([disabled])',
   'textarea:not([disabled])', 'iframe', 'summary', 'audio[controls]', 'video[controls]',
@@ -32,7 +66,7 @@ export function paneContainer(pane: FocusedPane): HTMLElement | null {
 
 export function paneHolding(el: Element): FocusedPane | null {
   const panes = Object.keys(PANE_SELECTOR) as FocusedPane[];
-  return panes.find((pane) => el.closest(PANE_SELECTOR[pane])) ?? null;
+  return panes.find((pane) => el.closest(PANE_BANDS[pane].join(', '))) ?? null;
 }
 
 export function focusIntoPane(el: HTMLElement | null): void {
@@ -68,6 +102,10 @@ export function shouldReconcilePaneFocus(opts: {
 const RECONCILE_MAX_FRAMES = 30;
 
 function paneScrollRegion(pane: FocusedPane, container: HTMLElement): HTMLElement | null {
+  if (pane === 'content') {
+    const terminalInput = container.querySelector<HTMLElement>('.terminal-view .xterm-helper-textarea:not([disabled])');
+    if (terminalInput && terminalInput.getClientRects().length > 0) return terminalInput;
+  }
   const region = container.querySelector<HTMLElement>(PANE_FOCUS_REGION[pane]);
   return region && region.getClientRects().length > 0 ? region : null;
 }
@@ -90,7 +128,7 @@ function focusPaneSurface(pane: FocusedPane, force: boolean): void {
     if (!container) return;
     const active = document.activeElement;
     if (!force) {
-      const focusInsidePane = active instanceof HTMLElement && container.contains(active);
+      const focusInsidePane = active !== null && paneHolding(active) === pane;
       if (!shouldReconcilePaneFocus({ mobile: false, overlayOpen: overlayIsOpen(), focusInsidePane })) return;
       if (isTextInput(active)) return;
     }
@@ -163,18 +201,18 @@ export function tabTargetWithin(
 ): number | null {
   const activeIndex = active ? focusables.indexOf(active as HTMLElement) : -1;
   const inside = !!active && container.contains(active);
-  if (inside && activeIndex < 0 && focusables.length > 0) return neighbourIndex(focusables, active!, shift);
+  if (active && inside && activeIndex < 0 && focusables.length > 0) {
+    const next = neighbourInOrder(focusables, active, shift);
+    return next >= 0 ? next : shift ? focusables.length - 1 : 0;
+  }
   return paneTabTarget(focusables.length, activeIndex, shift, inside);
 }
 
-function neighbourIndex(focusables: HTMLElement[], active: Element, shift: boolean): number {
+function neighbourInOrder(focusables: HTMLElement[], active: Element, shift: boolean): number {
   const follows = (a: Node, b: Node) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
-  if (shift) {
-    for (let i = focusables.length - 1; i >= 0; i--) if (follows(focusables[i], active)) return i;
-    return focusables.length - 1;
-  }
-  const next = focusables.findIndex((el) => follows(active, el));
-  return next >= 0 ? next : 0;
+  if (!shift) return focusables.findIndex((el) => follows(active, el));
+  for (let i = focusables.length - 1; i >= 0; i--) if (follows(focusables[i], active)) return i;
+  return -1;
 }
 
 export function isContentPaneIframeFocus(el: Element | null): boolean {
@@ -207,11 +245,27 @@ export function installPaneFocusTracking(): () => void {
 
 export function handlePaneTab(e: KeyboardEvent): boolean {
   if (isMobile()) return false;
-  const container = paneContainer(focusedPane.value);
-  if (!container) return false;
-  const focusables = visibleFocusables(container);
-  const target = tabTargetWithin(container, focusables, document.activeElement, e.shiftKey);
-  if (target === null) return false;
-  focusables[target].focus({ preventScroll: true });
-  return document.activeElement === focusables[target];
+  const active = document.activeElement;
+  const bands = paneContainers(focusedPane.value);
+  if (e.shiftKey) bands.reverse();
+  const index = bands.findIndex((band) => band.contains(active));
+  let target: HTMLElement | undefined;
+  if (active && index >= 0) {
+    const local = visibleFocusables(bands[index]);
+    const current = local.indexOf(active as HTMLElement);
+    const next = current < 0
+      ? neighbourInOrder(local, active, e.shiftKey)
+      : current + (e.shiftKey ? -1 : 1);
+    if (local[next]) {
+      if (current >= 0) return false;
+      target = local[next];
+    }
+  }
+  for (let offset = 1; !target && offset <= bands.length; offset++) {
+    const stops = visibleFocusables(bands[(index + offset) % bands.length]);
+    target = e.shiftKey ? stops[stops.length - 1] : stops[0];
+  }
+  if (!target) return false;
+  target.focus({ preventScroll: true });
+  return document.activeElement === target || document.activeElement !== active;
 }

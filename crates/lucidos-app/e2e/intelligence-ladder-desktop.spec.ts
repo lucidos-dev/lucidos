@@ -66,10 +66,12 @@ test('the default moves on tap and a refused save restores it', async ({ page })
   await expect(oldDefault.getByRole('checkbox')).toBeDisabled();
   const previousName = await oldDefault.locator('.title').textContent();
 
-  await section.getByRole('checkbox', { name: /Show rungs/ }).check();
+  await section.getByRole('button', { name: /^All \(/ }).click();
   const off = section.locator('.ladder-row').filter({ has: page.locator('input:not(:checked)') }).first();
-  const nextName = await off.locator('.title').textContent();
-  const pick = section.locator('.ladder-row').filter({ hasText: nextName! });
+  const nextName = (await off.getByRole('checkbox').getAttribute('aria-label'))!;
+  const pick = section.locator('.ladder-row').filter({
+    has: page.getByRole('checkbox', { name: nextName, exact: true }),
+  });
   let refuse = () => {};
   const reply = new Promise<void>((resolve) => { refuse = resolve; });
   await page.route('**/api/v1/intelligence-ladder/default', async (route) => {
@@ -85,6 +87,7 @@ test('the default moves on tap and a refused save restores it', async ({ page })
   } finally {
     refuse();
   }
-  await expect(oldDefault.locator('.title')).toHaveText(previousName!);
   await expect(pick.getByRole('checkbox')).not.toBeChecked();
+  await section.getByRole('button', { name: /^On \(/ }).click();
+  await expect(oldDefault.locator('.title')).toHaveText(previousName!);
 });

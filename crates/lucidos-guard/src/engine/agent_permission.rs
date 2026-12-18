@@ -2108,6 +2108,7 @@ mod tests {
                 coding_agent_folder: String::new(),
                 app_id: None,
                 integrated: false,
+                fork_sha: None,
                 review,
                 auto_compact_window: None,
                 auto_compact_arm: None,
@@ -2137,6 +2138,8 @@ mod tests {
             Some(crate::engine::thread_events::ReviewRange {
                 base_sha: "a".repeat(40),
                 head_sha: "b".repeat(40),
+                cycle: None,
+                round: None,
             }),
         )
         .await;
@@ -3703,6 +3706,7 @@ mod tests {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                prepared_card: None,
                 hook_input: None,
             },
             meta: EventMeta::NONE,
@@ -5353,6 +5357,7 @@ mod tests {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         })
         .await;

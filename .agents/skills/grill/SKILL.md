@@ -31,7 +31,9 @@ A one-way door loses data or work if the answer is wrong. When unsure, ask: a wr
 
 ### Walk the user journey
 
-When the design has a surface the user meets, write its journey as numbered steps before the last question. Start where the user is, not where the feature lives. Cover how they find it, first use, errors and empty states, and the way out, on desktop and phone. Read each step as the user. A step that makes them hunt, type a command, sign in again or guess is a design bug: ask how to remove it. The journey goes into the design plan, and the implementation plan carries it into its *User Journey* section.
+When the design has a surface the user meets, write its journey as numbered steps before the last question. Start where the user is, not where the feature lives. Cover how they find it, first use, errors and empty states, and the way out, on desktop and phone. Read each step as the user. A step that makes them hunt, type a command, sign in again or guess is a design bug: ask how to remove it.
+
+Trace each path the way [implementation-plan § User Journey and Visual Decisions](../implementation-plan/SKILL.md#user-journey-and-visual-decisions) defines. The journey goes into the design plan, and the implementation plan carries it into its *User Journey* section.
 
 *Decided without asking* lists every two-way decision with its one-line reason, so the user can strike any of them. Put it in the design plan, or in the grill's closing message when it writes no plan. A struck item becomes a question.
 
@@ -131,6 +133,9 @@ Use the same question tool for approval. Put the design summary and changed deci
 then a real design fork if one exists; otherwise offer `Approve design and plan here`.
 Typed questions and suggestions mean revise the design, commit it, mark it again,
 and ask again. A fork approves that variant after its file is revised and committed.
+
+In the Lucidos repository, follow the [option-bound approval recipe](../implementation-plan/SKILL.md#option-bound-approval-in-the-lucidos-repository).
+Pass `--kind design` to the card builder and use `plan-only` on every approving option.
 
 After approval, run `lucidos planned approve`. Design approval always records
 plan-only scope: it permits landing design plan files alone and never source edits.

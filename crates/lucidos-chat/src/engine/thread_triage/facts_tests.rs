@@ -59,6 +59,7 @@ async fn ask(bus: &EventBus, id: Uuid) {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta::NONE,

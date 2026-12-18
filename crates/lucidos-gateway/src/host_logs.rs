@@ -1,4 +1,4 @@
-use crate::registry::CreatedBy;
+use lucidos_gateway_base::registry::CreatedBy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-type Result<T> = std::result::Result<T, crate::BoxError>;
+type Result<T> = std::result::Result<T, lucidos_gateway_base::BoxError>;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_OPERATIONS: usize = 8;
 const MAX_DIRECTORY_ENTRIES: usize = 4096;
@@ -48,30 +48,34 @@ struct CallerBody {
     caller: CreatedBy,
 }
 
-fn safe_failure() -> crate::error::ApiError {
-    crate::error::ApiError::conflict("Host-log operation unavailable or refused. Check capture availability, source identity, limits and operation status; no automatic retry is safe.")
+fn safe_failure() -> lucidos_gateway_base::error::ApiError {
+    lucidos_gateway_base::error::ApiError::conflict("Host-log operation unavailable or refused. Check capture availability, source identity, limits and operation status; no automatic retry is safe.")
 }
 
-fn operation_failure(error: crate::BoxError) -> crate::error::ApiError {
+fn operation_failure(
+    error: lucidos_gateway_base::BoxError,
+) -> lucidos_gateway_base::error::ApiError {
     match error.to_string().as_str() {
-        NO_CAPTURE => crate::error::ApiError::conflict(NO_CAPTURE),
-        TOO_LARGE => crate::error::ApiError::conflict(TOO_LARGE),
-        UNKNOWN_ROTATION => crate::error::ApiError::conflict(UNKNOWN_ROTATION),
-        STORE_FULL => crate::error::ApiError::too_many_requests(STORE_FULL),
+        NO_CAPTURE => lucidos_gateway_base::error::ApiError::conflict(NO_CAPTURE),
+        TOO_LARGE => lucidos_gateway_base::error::ApiError::conflict(TOO_LARGE),
+        UNKNOWN_ROTATION => lucidos_gateway_base::error::ApiError::conflict(UNKNOWN_ROTATION),
+        STORE_FULL => lucidos_gateway_base::error::ApiError::too_many_requests(STORE_FULL),
         _ => safe_failure(),
     }
 }
 
 async fn prepare_request(
     axum::extract::State(state): axum::extract::State<crate::server::GatewayState>,
-    local: Option<axum::Extension<crate::auth::AuthenticatedLocalProcess>>,
+    local: Option<axum::Extension<lucidos_gateway_base::auth::AuthenticatedLocalProcess>>,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<PrepareBody>,
-) -> std::result::Result<axum::Json<Operation>, crate::error::ApiError> {
+) -> std::result::Result<axum::Json<Operation>, lucidos_gateway_base::error::ApiError> {
     crate::broker::local_engine(local, &headers)?;
     crate::broker::valid_caller(&body.caller)?;
     body.recipient.validate().map_err(|_| {
-        crate::error::ApiError::bad_request("Invalid SSH recipient or relative directory")
+        lucidos_gateway_base::error::ApiError::bad_request(
+            "Invalid SSH recipient or relative directory",
+        )
     })?;
     let root = state.app_data().clone();
     blocking(move || prepare(&installation_root(&root)?, body.caller, body.recipient))
@@ -83,10 +87,10 @@ async fn prepare_request(
 async fn status_request(
     axum::extract::State(state): axum::extract::State<crate::server::GatewayState>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    local: Option<axum::Extension<crate::auth::AuthenticatedLocalProcess>>,
+    local: Option<axum::Extension<lucidos_gateway_base::auth::AuthenticatedLocalProcess>>,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<CallerBody>,
-) -> std::result::Result<axum::Json<Operation>, crate::error::ApiError> {
+) -> std::result::Result<axum::Json<Operation>, lucidos_gateway_base::error::ApiError> {
     crate::broker::local_engine(local, &headers)?;
     crate::broker::valid_caller(&body.caller)?;
     let root = state.app_data().clone();
@@ -99,10 +103,10 @@ async fn status_request(
 async fn transfer_request(
     axum::extract::State(state): axum::extract::State<crate::server::GatewayState>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    local: Option<axum::Extension<crate::auth::AuthenticatedLocalProcess>>,
+    local: Option<axum::Extension<lucidos_gateway_base::auth::AuthenticatedLocalProcess>>,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<TransferBody>,
-) -> std::result::Result<axum::Json<Operation>, crate::error::ApiError> {
+) -> std::result::Result<axum::Json<Operation>, lucidos_gateway_base::error::ApiError> {
     crate::broker::local_engine(local, &headers)?;
     crate::broker::valid_caller(&body.caller)?;
     let root = state.app_data().clone();
@@ -378,7 +382,7 @@ fn operation_dir(root: &Path, id: &str) -> Result<PathBuf> {
 fn save(root: &Path, operation: &Operation) -> Result<()> {
     let path = operation_dir(root, &operation.id)?;
     directory(&path)?;
-    crate::atomic_file::write(
+    lucidos_gateway_base::atomic_file::write(
         &path.join("operation.json"),
         &serde_json::to_vec(operation)?,
     )?;

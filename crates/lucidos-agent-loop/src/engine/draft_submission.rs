@@ -5,15 +5,19 @@ use crate::core::draft_submission::{
 use crate::core::preference_catalog as prefs;
 use crate::core::{ModelDefaults, PreferenceStore};
 use crate::engine::event_bus::{EventBus, PreparedDraftSubmission};
-use crate::engine::thread_events::{ActorMode, MessageOrigin};
+use crate::engine::thread_events::{ActorMode, MessageOrigin, SpawnVerdict};
 use crate::engine::thread_queue::ThreadQueueRequest;
 use crate::llm::model_registry::ProviderKind;
+use crate::triggers::TriggerConfig;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::RwLock;
 use uuid::Uuid;
 
 pub struct DraftSubmissionService<'a> {
     pub bus: &'a EventBus,
     pub pool: &'a sqlx::PgPool,
+    pub trigger_configs: &'a RwLock<HashMap<String, TriggerConfig>>,
     pub workspace: &'a Path,
     pub defaults: ModelDefaults<'a>,
     pub configured: &'a [ProviderKind],
@@ -115,6 +119,24 @@ impl DraftSubmissionService<'_> {
                 _ => return Err("draft_channel_unspecified".into()),
             }
         };
+        if coding && !active {
+            let verdict = crate::engine::ports::agent_session::spawn_verdict(
+                self.pool,
+                self.trigger_configs,
+                actor.clone(),
+            )
+            .await;
+            let reason = match verdict {
+                SpawnVerdict::Allowed => None,
+                SpawnVerdict::Refused { reason } => Some(reason),
+                SpawnVerdict::Unattested => {
+                    Some(crate::api_shared::actor::NOT_ATTESTED_AS_OWNER.to_owned())
+                }
+            };
+            if let Some(reason) = reason {
+                return Err(format!("draft_coding_spawn_refused: {reason}").into());
+            }
+        }
         let (repo_id, app_id) = if coding {
             self.resolve_destination(&snapshot, &binding, active)
                 .await?
@@ -386,6 +408,13 @@ pub fn refusal_report(
     audience: RefusalAudience,
 ) -> RefusalReport {
     let text = error.to_string();
+    if let Some(message) = text.strip_prefix("draft_coding_spawn_refused: ") {
+        return RefusalReport {
+            status: 403,
+            reason: "draft_coding_spawn_refused",
+            message: message.to_owned(),
+        };
+    }
     let slug = text.split(':').next().unwrap_or_default().trim();
     let (status, reason, next) = match slug {
         "draft_snapshot_stale" => (
@@ -495,6 +524,7 @@ pub(crate) impl super::LucidosEngine {
         DraftSubmissionService {
             bus: &self.event_bus,
             pool: self.pool(),
+            trigger_configs: &self.trigger_configs,
             workspace: self.workspace_path(),
             defaults: ModelDefaults {
                 registry: self.model_registry(),

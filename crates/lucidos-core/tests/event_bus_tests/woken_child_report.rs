@@ -22,6 +22,7 @@ fn reply(text: &str) -> ThreadEvent {
 
 fn withheld(reason: UnproposedReason) -> ThreadEvent {
     ThreadEvent::ProposalWithheld {
+        hook_refusal: None,
         branch_name: "claude-code/test".into(),
         files: vec!["README.md".into()],
         reason,

@@ -8,6 +8,7 @@ edition.workspace = true
 test-support = [
     "lucidos-core/test-support",
     "lucidos-store/test-support",
+    "lucidos-agent-runtime/test-support",
     "lucidos-content/test-support",
     "lucidos-snapshot/test-support",
     "lucidos-llm/test-support",
@@ -28,6 +29,7 @@ real-embedder-tests = ["lucidos-core/real-embedder-tests"]
 # transport. See `system-knowhow/notifications/4-5-service-worker-wedge-mitigation-stac-3.md` §5 for the e2e harness
 # this feature backs.
 e2e-test-hooks = [
+    "lucidos-agent-runtime/e2e-test-hooks",
     "lucidos-core/e2e-test-hooks",
     "lucidos-content/e2e-test-hooks",
     "lucidos-snapshot/e2e-test-hooks",
@@ -36,6 +38,7 @@ e2e-test-hooks = [
 [dependencies]
 lucidos-events = { path = "../lucidos-events" }
 lucidos-store = { path = "../lucidos-store" }
+lucidos-agent-runtime = { path = "../lucidos-agent-runtime" }
 lucidos-content = { path = "../lucidos-content" }
 lucidos-snapshot = { path = "../lucidos-snapshot" }
 lucidos-llm = { path = "../lucidos-llm" }
@@ -48,7 +51,6 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
-serde_bytes = "0.11"
 serde_json = { version = "1", features = ["raw_value"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -154,13 +156,13 @@ async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 toml = "0.8"
 semver = { version = "1", features = ["serde"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-wasmtime = { version = "36", default-features = false, features = ["cranelift", "async", "cache"] }
 unicode-normalization = "0.1"
 pulldown-cmark = { version = "0.13", default-features = false }
 tree-sitter = "0.25"
 tree-sitter-bash = "0.25"
 
 [dev-dependencies]
+lucidos-agent-runtime = { path = "../lucidos-agent-runtime", features = ["test-support"] }
 lucidos-content = { path = "../lucidos-content", features = ["test-support"] }
 lucidos-llm = { path = "../lucidos-llm", features = ["test-support"] }
 lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
@@ -168,6 +170,3 @@ lucidos-store = { path = "../lucidos-store", features = ["test-support"] }
 lucidos-local-token = { path = "../lucidos-local-token", features = ["test-support"] }
 # Enables `#[tokio::test(start_paused = true)]` for time-mocked tests.
 tokio = { version = "1", features = ["test-util"] }
-# WAT (WebAssembly text format) compiler — used by proxy_wasm_signer tests
-# to build minimal WASM modules at test time without an external toolchain.
-wat = "1"

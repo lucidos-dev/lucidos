@@ -19,6 +19,7 @@ mod engine_version_facts_tests {
         let commit = "a".repeat(40);
         for with_frontend in [true, false] {
             let (engine, workspace) = boot_mock_engine(&db).await;
+            lucidos_engine_boot::register(&engine);
             if with_frontend {
                 let dir = workspace.path().to_path_buf();
                 std::fs::write(dir.join(SOURCE_COMMIT_FILE), &commit).unwrap();
@@ -59,6 +60,7 @@ mod engine_version_facts_tests {
         }
         let (pool, db) = setup_test_db().await;
         let (engine, workspace) = boot_mock_engine(&db).await;
+        lucidos_engine_boot::register(&engine);
         let initial = workspace.path().join("initial");
         std::fs::create_dir(&initial).unwrap();
         let first = "a".repeat(40);
@@ -77,7 +79,7 @@ mod engine_version_facts_tests {
             std::fs::create_dir(&source).unwrap();
             std::fs::write(source.join("index.html"), "<html></html>").unwrap();
             std::fs::write(source.join(SOURCE_COMMIT_FILE), commit).unwrap();
-            engine.advance_served_snapshot_for_test(&source).await;
+            lucidos_engine_boot::advance_served_snapshot_for_test(&engine, &source).await;
             assert_eq!(
                 std::fs::read_to_string(handle.read().unwrap().join(SOURCE_COMMIT_FILE)).unwrap(),
                 commit,

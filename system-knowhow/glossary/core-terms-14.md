@@ -19,11 +19,11 @@ Lucidos knocking on its own public webhook address from outside, every 15 minute
 The probe needs a running *hook socket* and at least one enabled webhook.
 It uses the configured *public webhook URL* or discovers a Tailscale Funnel serving the hook port.
 Ingress is unverified when there is no route, or the configured URL has no public address.
-The notice appears in the app bar and on enabled rows in **Settings > Webhooks**.
+The notice appears in the app bar and on enabled rows in **Settings → Webhooks**.
 
 Two failed probe rounds in a row declare an outage, and one good round ends it.
 An inconclusive DNS lookup preserves the standing status.
-An outage shows a bar across the app and a line on every enabled row in **Settings > Webhooks**.
+An outage shows a bar across the app and a line on every enabled row in **Settings → Webhooks**.
 The bar's **Discuss** button hands the agent the whole diagnosis, address by address.
 
 Lucidos only reports. It emits `WebhookIngressDegraded` and `WebhookIngressRecovered` once each per outage, not per round, and a *trigger* decides what to do. You control the tunnel or proxy configuration.
@@ -40,7 +40,9 @@ A webhook is reported after at least three refusals spanning at least half an ho
 
 The two cases always use different words. A switched-off webhook verified nothing, so its signature and secret are fine and the fix is the Enable button. Calling it a signature problem would send you looking where there is nothing to find.
 
-You see a bar across the app and a line on the webhook's row in **Settings > Webhooks**. The bar's **Discuss** button hands the agent the declaration: which webhook, which case, how many deliveries and for how long. Use it for the verification case, to check the secret still matches the sender's. It clears when a delivery verifies, the webhook is switched back on or deleted, or nothing arrives for a fortnight. It emits `WebhookDeliveriesRefused` and `WebhookDeliveriesRecovered` for a *trigger* to act on, and fixes nothing itself.
+You see a bar across the app and a line on the webhook's row in **Settings → Webhooks**. The bar's **Discuss** button tells the agent which webhook refused deliveries, why, how many and for how long. Use it to check whether the secret still matches the sender's if verification fails.
+
+The notice clears when a delivery verifies, you turn the webhook back on or delete it, or no delivery arrives for two weeks. Lucidos emits `WebhookDeliveriesRefused` and `WebhookDeliveriesRecovered` for a *trigger* to act on. It does not fix the cause.
 See also: *webhook*, *ingress probe*, *trigger*.
 
 ### Widget

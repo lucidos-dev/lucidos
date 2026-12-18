@@ -12,6 +12,7 @@
 #   ./scripts/harden-suites.sh start           # a normal run, when the verdict says RERUN
 #                   [--include-suite <name>]  # repeat to add canonical suites
 #   ./scripts/harden-suites.sh timings         # each suite's start, end and exit, as JSON
+#   ./scripts/harden-suites.sh certify         # Phase 5: emit exact-head domain evidence
 #
 # `start` selects suites from `git diff main...HEAD`, runs them, and records
 # the start commit. The Rust suites follow the crates the diff reaches in the
@@ -163,15 +164,21 @@ recorded_tier() {
     hs_normalize_tier "$(cat "$STATE/tier" 2>/dev/null)"
 }
 
-# Whether a main check covers this workspace, as the engine says. No engine,
-# an older one, or any other answer is `off`: the round then keeps every suite.
-resolve_main_check_setting() {
-    "${HS_LUCIDOS_CMD:-lucidos}" main-check setting 2>/dev/null | head -1
+# Record coverage once per round. An unavailable probe keeps the full selection.
+resolve_main_check_coverage() {
+    local answer
+    answer="$(cd "$ROOT" && "${HS_MAIN_CHECK_COVERAGE_CMD:-python3}" \
+        "$SCRIPT_DIR/main-check-factory/coverage.py" 2>/dev/null)" || answer=off
+    if hs_main_check_covers "$answer"; then
+        printf '%s\n' "$answer"
+    else
+        echo off
+    fi
 }
 
-# Exports HS_MAIN_CHECK_COVERED from the setting `start` recorded, so the
+# Exports HS_MAIN_CHECK_COVERED from the coverage `start` recorded, so the
 # verdict's re-selection agrees with the start's.
-use_main_check_setting() {
+use_recorded_main_check_coverage() {
     HS_MAIN_CHECK_COVERED=""
     if hs_main_check_covers "$(cat "$1/main-check-setting" 2>/dev/null)"; then
         HS_MAIN_CHECK_COVERED=1
@@ -474,9 +481,10 @@ cmd_start() {
     trap 'rm -rf -- "$startup_state"' EXIT
     printf '%s\n' "$includes" | sed '/^$/d' > "$startup_state/included-suites"
     tier="$(resolve_tier)"
-    resolve_main_check_setting > "$startup_state/main-check-setting"
-    use_main_check_setting "$startup_state"
+    resolve_main_check_coverage > "$startup_state/main-check-setting"
+    use_recorded_main_check_coverage "$startup_state"
     git -C "$ROOT" rev-parse HEAD > "$startup_state/start-sha"
+    git -C "$ROOT" symbolic-ref --quiet --short HEAD > "$startup_state/start-branch" || :
     hs_untracked_fingerprint "$ROOT" > "$startup_state/untracked-at-start"
     branch_paths | sort -u > "$startup_state/paths"
     { hs_compile_inputs "$ROOT"; hs_source_includes "$ROOT"; } | sort -u > "$startup_state/compile-inputs"
@@ -961,7 +969,7 @@ cmd_verdict() {
     # retry round runs a subset by design, and the full run after it selects.
     # A recorded failure skips it: drift discovery may compile.
     if ! retry_round && ! any_failed; then
-        use_main_check_setting "$STATE"
+        use_recorded_main_check_coverage "$STATE"
         local codegen=${HS_CODEGEN:-$SCRIPT_DIR/codegen.sh} fingerprint
         if fingerprint="$("$codegen" --fingerprint)" && [ -n "$fingerprint" ] &&
             [ "$fingerprint" = "$(cat "$STATE/codegen-fingerprint" 2>/dev/null)" ]; then
@@ -1051,6 +1059,54 @@ cmd_verdict() {
     return 0
 }
 
+# Whole-suite carry and carried browser specs count only from this exact HEAD.
+exact_carry() { # <suite> <sha>
+    local suite=$1 sha=$2
+    if [ -s "$STATE/$suite.carried" ]; then
+        awk -v s="$suite" -v sha="$sha" 'NR == FNR { owed[$0] = 1; next }
+            $1 == s && ($2 in owed) && $3 == sha { delete owed[$2] }
+            END { for (spec in owed) exit 1 }' "$STATE/$suite.carried" "$STATE/carried"
+    elif [ -f "$STATE/$suite.all-carried" ]; then
+        awk -v s="$suite" -v sha="$sha" '$1 == s && $2 == "__suite__" && $3 == sha { found = 1 }
+            END { exit !found }' "$STATE/carried"
+    fi
+}
+
+# The legacy marker tolerates safe-path reuse, retries and a busy e2e slot.
+# Domain evidence only covers the complete selection at the reviewed commit.
+cmd_certify() {
+    local sha branch reviewed tier suite result dirty
+    local -a passed=()
+    sha=$(git -C "$ROOT" rev-parse --verify HEAD) || return 1
+    branch=$(git -C "$ROOT" symbolic-ref --quiet --short HEAD) || return 1
+    dirty=$(git -C "$ROOT" status --porcelain) || return 1
+    reviewed=$(cat "$ROOT/.lucidos/harden-review-head" 2>/dev/null) || return 1
+    tier=$(cat "$STATE/tier" 2>/dev/null) || return 1
+    if [ "$reviewed" != "$sha" ] || [ "$sha" != "$(cat "$STATE/start-sha" 2>/dev/null)" ] ||
+        [ "$branch" != "$(cat "$STATE/start-branch" 2>/dev/null)" ] ||
+        [ "$tier" != "$(resolve_tier)" ] || retry_round || [ -n "$dirty" ] ||
+        [ -s "$STATE/untracked-at-start" ]; then
+        echo 'No domain certificate: the review or suite run does not cover the exact current commit.' >&2
+        return 1
+    fi
+    cmd_verdict || return 1
+    while IFS= read -r suite; do
+        [ -n "$suite" ] || continue
+        result=$(suite_state "$suite")
+        case "$result" in
+            PASS | 'PASS carried from '*) ;;
+            *) echo "No domain certificate: $suite did not pass." >&2; return 1 ;;
+        esac
+        exact_carry "$suite" "$sha" || return 1
+        passed+=("$suite")
+    done < "$STATE/suites"
+    dirty=$(git -C "$ROOT" status --porcelain) || return 1
+    [ -z "$dirty" ] || return 1
+    local -a evidence=(python3 "$SCRIPT_DIR/lib/factory_evidence.py")
+    [ -z "${HS_FACTORY_EVIDENCE_CMD:-}" ] || evidence=("$HS_FACTORY_EVIDENCE_CMD")
+    (cd "$ROOT" && "${evidence[@]}" hardening-pass "$branch" "$sha" "$tier" "$reviewed" "${passed[@]}")
+}
+
 # The specs a touched-spec suite ran.
 suite_specs() { # <suite>
     cat "$STATE/$1.specs"
@@ -1112,6 +1168,7 @@ case "${1:-}" in
     run-driver) date +%s > "$STATE/driver.queued"; run_suite driver ;;
     verdict) cmd_verdict ;;
     timings) cmd_timings ;;
+    certify) cmd_certify ;;
     -h | --help) usage ;;
     *) usage >&2; exit 1 ;;
 esac

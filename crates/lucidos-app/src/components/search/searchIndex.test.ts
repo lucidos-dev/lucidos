@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { AGENT_CATALOG } from '@lucidos/agent-catalog';
 import { EMPTY_LANDING_LANE, enginePackaged, landingLane, preferences, RETIRED_SETTINGS_ANCHOR_IDS, settingsLinkView } from '../../store/store';
 import { getSettingsSearchResults, findSettingsEntry, settingsLinkAnchor, settingsSearchEntryIds } from './searchIndex';
 import { SYSTEM_ONE_PROVIDERS } from '../settings/judgmentBackend';
@@ -43,15 +44,14 @@ describe('settings search: the lander rows', () => {
 
   const ids = (query: string) => getSettingsSearchResults(query, 50).map((r) => r.id);
 
-  it('finds Land changes and Main check where this workspace can land', () => {
+  it('finds Land changes, but not the retired Main check setting, where this workspace can land', () => {
     landingLane.value = { ...EMPTY_LANDING_LANE, lander_eligible: true };
     expect(ids('land changes')).toContain('coding-agents:landing');
-    expect(ids('main check')).toContain('coding-agents:main-check');
+    expect(findSettingsEntry('coding-agents:main-check')).toBeUndefined();
   });
 
-  it('hides both where the engine says this workspace never lands', () => {
+  it('hides Land changes where the engine says this workspace never lands', () => {
     expect(ids('land changes')).not.toContain('coding-agents:landing');
-    expect(ids('main check')).not.toContain('coding-agents:main-check');
   });
 });
 
@@ -99,6 +99,30 @@ describe('settings search — keyboard shortcuts', () => {
     preferences.value = { status: 'loaded', data: { keybindings: JSON.stringify({ searchEverywhere: 'mod+shift+p' }) } };
     expect(getSettingsSearchResults('ctrl shift p', 20).some((r) => r.id === 'shortcut:searchEverywhere')).toBe(true);
     expect(getSettingsSearchResults('ctrl k', 20).some((r) => r.id === 'shortcut:searchEverywhere')).toBe(false);
+  });
+});
+
+describe('settings search: coding-agent names', () => {
+  const coreEntries = [
+    'intelligence',
+    'permissions',
+    'coding-agents',
+    'coding-agents:intelligence',
+    'permissions:coding-agent',
+    'permissions:coding-agent-auto-answer',
+  ];
+
+  it.each(AGENT_CATALOG)('indexes $displayName explicitly in all six core entries', ({ displayName }) => {
+    const escapedName = displayName.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const token = new RegExp(`\\b${escapedName}\\b`);
+    for (const id of coreEntries) {
+      expect(findSettingsEntry(id)?.keywords?.toLowerCase() ?? '', id).toMatch(token);
+    }
+  });
+
+  it.each(AGENT_CATALOG)('returns all six core entries on the Settings tab for $displayName', ({ displayName }) => {
+    const hits = getSettingsSearchResults(displayName.toLowerCase(), 50);
+    expect(hits.map(hit => hit.id)).toEqual(expect.arrayContaining(coreEntries));
   });
 });
 

@@ -28,12 +28,15 @@ paths:
   - "scripts/lib/codegen*"
   - "scripts/harden-gates.sh"
   - "scripts/lib/harden_gates_test.sh"
+  - "scripts/review-{budget,roster,rounds}.sh"
+  - "scripts/lib/review_{budget,roster,rounds}_test.sh"
   - "scripts/{check-skills,rules-for}.sh"
   - "scripts/lib/{agent_frontmatter.mjs,check_skills*,rules_for*}"
   - "scripts/harden-suites.sh"
   - "scripts/lib/harden_suites*.sh"
   - "scripts/harden-scope.sh"
   - "scripts/lib/harden_scope_test.sh"
+  - "scripts/lib/factory_evidence*.py"
   - "scripts/lane-report.sh"
   - "scripts/scoreboard.sh"
   - "scripts/scoreboard/**"
@@ -97,6 +100,8 @@ paths:
   - "scripts/e2e*.sh"
   - "scripts/main-check.sh"
   - "scripts/main-check-shadow/**"
+  - "scripts/main-check-factory/**"
+  - "scripts/lib/main-check-read-run.sh"
   - "scripts/lib/main_check*.sh"
   - "scripts/lib/prune_old_entries*.sh"
   - "scripts/lib/workspace*.sh"
@@ -145,15 +150,15 @@ Register scripts in either rule’s `paths:`.
 
 ## Dev / runtime scripts
 
-**Run these from the real checkout, never from a coding-agent worktree** (ADR 0021). A worktree pins the gateway, engine and `dist/`, hiding later frontend changes.
+**Run these from the real checkout, never a worktree** (ADR 0021). A worktree pins gateway, engine and `dist/`, hiding later frontend changes.
 
-- `assert_stack_not_worktree_pinned` (`scripts/lib/workspace.sh`) prints the corrective command. The gateway refuses worktree-rooted binaries, self-reload and spawn-env passthrough.
+- `assert_stack_not_worktree_pinned` prints the corrective command.
 - `LUCIDOS_ALLOW_WORKTREE_STACK=1` (set by `scripts/lib/e2e.sh`) covers only a session-scoped direct engine. The gateway ignores it: `-b` relaunches that machine-global daemon from the invoking checkout.
-- **`./scripts/web-dev.sh -w e2e-test -b` from a worktree is refused.** Don't reach for `LUCIDOS_NO_GATEWAY=1`. The pre-start is redundant: **just run `./scripts/e2e.sh`**.
+- **Run `./scripts/e2e.sh` directly.** Its local mode starts its own engine.
 
-`main-check.sh <sha>` belongs to the engine (ADR 0464). Never run it by hand.
+Use the Software Factory trigger to run main checks (ADR 0464).
 
-### The two evals spend money and run by hand only
+### Evals spend money and run by hand only
 
 `scripts/eval-comments/eval-comments.sh` and `scripts/eval-context-mode.sh` (ADR 0110, about $120 per run) SPEND MONEY.
 
@@ -168,7 +173,7 @@ Register scripts in either rule’s `paths:`.
 - **Stop an engine with `scripts/stop.sh`, never a raw signal.** The engine ignores SIGTERM, and the gateway respawns one that gets a bare SIGUSR1.
 - **Read a workspace path from the process environment** (`ps -E`), never from an assumed layout. A survivor or a comeback fails the reclaim (ADR 0179).
 - **Never kill what you cannot name.** The memory watch measures footprint, never RSS, and records before it kills.
-- **The Docker probe is an exit status, never a matched error string.** `classify_docker_probe` mirrors `docker_daemon_state` in `crates/lucidos-gateway/src/postgres.rs`: **keep the two in step** (ADR 0037).
+- **The Docker probe is an exit status, never a matched error string.** `classify_docker_probe` mirrors `docker_daemon_state` in `crates/lucidos-gateway-storage/src/postgres.rs`: **keep both in step** (ADR 0037).
 - **Every `scripts/lib/*_test.sh` is hermetic by construction** (ADR 0025).
 
 ### Shell lint (`make lint-shell`) and Rust formatting (`make lint-fmt`, ADR 0030)
@@ -231,14 +236,14 @@ Cargo variants overwrite that path. `build_or_find_engine` publishes engine, gat
 
 `start_frontend_built` runs `vite build` through `dev-build-watch.mjs`. Frontend previews use private Vite sockets behind `/~preview/<key>/<slug>/`, with HMR. Relaying requires trusted pairing (ADR 0828).
 
-- **The running engine serves ONLY a client compatible with itself (INV-A).** At boot it pins a private snapshot of `dist/` (`api/frontend_snapshot.rs`). A *Switch to new version* respawns it, so client and engine advance together.
-- **Exception: a frontend-only Apply advances the served client in-process** (`engine/frontend_refresh.rs`), gated on `frontend_advance_is_safe`.
+- **The running engine serves ONLY a compatible client (INV-A).** At boot it pins a private `dist/` snapshot (`crates/lucidos-engine-boot/src/engine/frontend_snapshot.rs`); *Switch to new version* respawns it so client and engine advance together.
+- **Exception: frontend-only Apply advances it in-process** (`crates/lucidos-engine-boot/src/engine/frontend_refresh.rs`), gated on `frontend_advance_is_safe`.
 - **Peers catch up on their own**, guarded by `engine_source_matches_head`, which reuses Apply's `files_require_restart`.
 - **`dist/` publishes atomically**, so a failed build keeps the last good one and cannot 404 the app.
 - **Shared build-watch: one per checkout**, under three locks in `crates/lucidos-app/.build-watch/` (ADR 0438). A running watch is reused, so stop it to pick up an edit to `dev-build-watch.mjs`. Teardown is one non-blocking try on `consumers.lock`.
 - **`ensure_npm_deps` never installs under a live build-watch.** In engine-only modes it warns and returns 0. Use `npm ci` only: [Lockfile determinism](build-release.md#lockfile-determinism).
 - **`.build-watch/status.json` records the last build, and `watch.lock` says whether anything still builds.**
-- **The service worker caches `/assets/*` first and the shell network-first** (`networkFirstShell`), because a cache-first shell once blacked out the PWA.
+- **The service worker caches `/assets/*` first and the shell network-first** (`networkFirstShell`); cache-first once blacked out the PWA.
 - A missed update toast: `docs/dev-runtime.md` § Debugging a missed toast.
 
 ### Port allocation never signals an ancestor (ADR 0025)
@@ -246,15 +251,15 @@ Cargo variants overwrite that path. `build_or_find_engine` publishes engine, gat
 `allocate_ports` can reclaim a port from a stale engine with `kill -USR1`. In `is_protected_host_pid`, two arms the caller cannot defeat: never this process or an ancestor, and never pid 1 or below.
 
 - **The allocation is one critical section** (ADR 0438): an exclusive flock on `$LUCIDOS_PORT_REGISTRY.lock`.
-- **Sandboxing `HOME` does NOT disarm host protection.** A test needing a protected pid uses `start_lock_holder` (`scripts/lib/flock_test_support.sh`).
-- **A process-selection guard matches `argv[0]`, NEVER the whole command line.** A mention of a path is not a process running from it, and the difference is a SIGKILL. `webkit_reaper.sh` and `e2e_lock.sh` match `${command%% *}`. The e2e sweep also needs its run marker (ADR 0251).
+- **Sandboxing `HOME` never disarms host protection.** Use `start_lock_holder` (`scripts/lib/flock_test_support.sh`) for a protected pid.
+- **Process-selection guards match `argv[0]`, NEVER the full command line.** A path mention is not a running process. `webkit_reaper.sh` and `e2e_lock.sh` match `${command%% *}`. The e2e sweep also needs its run marker (ADR 0251).
 - **A `scripts/lib/*_test.sh` that sources `ports.sh` stubs `lsof` for the WHOLE file.** It also needs a kill shim refusing any lethal signal to a pid it did not spawn. Copy `ports_test.sh`.
 - **Sandboxed macOS `ps` is the `lucidos ps` shim, else `scripts/lib/bin/ps`** (`ps_tools_env`). A new option goes in both.
 - **An empty test feed means no candidates.** Never fall back to real `ps`.
 
 ## Engine tests need Postgres: use `test-engine.sh`
 
-Engine tests (`setup_test_db`, `crates/lucidos-store/src/test_support.rs`) create a throwaway `lucidos_test_*` database per test and read `TEST_DATABASE_URL`.
+Engine tests (`setup_test_db`, `crates/lucidos-store/src/test_support.rs`) create a `lucidos_test_*` DB per test via `TEST_DATABASE_URL`.
 
 `make test` runs the eval, gateway and library crates, then `test-engine.sh`. `make test-full` runs the whole crate. A filter goes after `--`: `./scripts/test-engine.sh -- -- migration_tests`. `--fresh` recreates the test container.
 

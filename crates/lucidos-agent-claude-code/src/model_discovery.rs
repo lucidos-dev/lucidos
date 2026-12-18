@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 
 use crate::llm::coding_agent_models::{AccountPin, CcMenuOption};
 use crate::log_legacy;
-use crate::models::{cc_model_base, offered_cc_model_options};
+use crate::models::{cc_model_base, is_cc_moving_alias};
 
 pub const CACHE_TTL: chrono::Duration = chrono::Duration::hours(24);
 
@@ -116,13 +116,6 @@ impl CcModelRefusals {
     }
 }
 
-/// INVARIANT: The offered list: the cache's rows, then the curated rest. A refusal never
-/// takes a row off: the owner decides whether a swapped model leaves the
-/// ladder, and an outage can be temporary.
-pub fn offered_list(cache: &CcModelCache) -> Arc<[CcMenuOption]> {
-    offered_cc_model_options(Some(&menu_options(&cache.models)))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Provenance {
     pub source: ModelsSource,
@@ -179,13 +172,13 @@ pub fn menu_options(models: &[DiscoveredModel]) -> Vec<CcMenuOption> {
         .map(|m| CcMenuOption {
             value: m.value.clone(),
             resolved_model: m.resolved_model.clone(),
+            moving_alias: is_cc_moving_alias(&m.value),
             label: m.display_name.clone(),
             description: m.description.clone(),
             supported_models: None,
             context_window: None,
             reasoning_efforts: m.reasoning_efforts(),
             default_effort: None,
-            offered: true,
         })
         .collect()
 }
@@ -267,7 +260,10 @@ impl Discovery {
     }
 
     fn rebuild_options(&mut self) {
-        self.options = self.cache.as_ref().map(offered_list);
+        self.options = self
+            .cache
+            .as_ref()
+            .map(|cache| menu_options(&cache.models).into());
     }
 
     fn clear_refusals(&mut self) -> bool {
@@ -324,7 +320,7 @@ fn write() -> std::sync::RwLockWriteGuard<'static, Discovery> {
     DISCOVERY.write().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn offered_options() -> Option<Arc<[CcMenuOption]>> {
+pub fn discovered_options() -> Option<Arc<[CcMenuOption]>> {
     read().options.clone()
 }
 

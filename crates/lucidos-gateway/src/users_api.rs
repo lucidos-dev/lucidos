@@ -5,10 +5,10 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{self, Authorization};
-use crate::error::ApiError;
-use crate::gateway_event_log::{Directory, GatewayEvent, Refusal};
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth::{self, Authorization};
+use lucidos_gateway_base::error::ApiError;
+use lucidos_gateway_base::gateway_event_log::{Directory, GatewayEvent, Refusal};
 
 /// The signal route both engine generations accept. See "User rename wire aliases"
 /// in docs/temporary-measures.md; switch to the canonical route before removing aliases.

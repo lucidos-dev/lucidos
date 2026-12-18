@@ -71,7 +71,7 @@ function ActiveDiagnosticDialog({ request }: { request: NonNullable<typeof diagn
         setUncertain(true);
         setFailure('Lucidos did not receive an answer. Check the recipient before sending again.');
       } else {
-        setFailure(errorDetail(err));
+        setFailure(err instanceof ApiError ? (err.reason || errorDetail(err)) : errorDetail(err));
       }
     } finally {
       inFlight.current = false;

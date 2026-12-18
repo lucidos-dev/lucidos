@@ -314,3 +314,37 @@ leaves the starter visible and records the refusal. See
 A refusal of a child's first message reports failure through the same
 parent delivery path as other child reports. A needs-input response
 to a caller that can retry does not report a child failure.
+
+
+## Amendment, 2026-12-13: observing mode
+
+Any hook definition can now be armed in `observing` (dry-run) mode or
+`enforcing` mode. `EventHookArmed` carries an optional `mode` field that
+defaults to `enforcing`, so older rows decode unchanged. Both modes require
+owner authority and bind the folder's content hash. An agent's `Allow once`
+grant binds `{slug}@{content_hash}:{mode}`, so an `observing` grant cannot arm
+a hook as `enforcing`. Switching between `observing` and `enforcing` takes one
+owner action and no file edits.
+
+`observing` hooks run off the critical path. Once `enforcing` hooks allow an
+event, Lucidos snapshots it and runs `observing` hooks under a 4-slot
+semaphore. Overload drops the run with `outcome: unavailable`, and runs past
+`timeout_secs` emit `outcome: timed-out`.
+
+An `observing` hook is a silent dry-run. It never delays or refuses the event,
+never commits returned domain events, and never parks a `needs-input` card.
+`observing` hooks also stay out of composer pickers and agent tool schemas.
+
+Every non-skipped `observing` run records `SystemEvent::EventHookObserved` on
+aggregate `event_hook` (`aggregate_id = slug`). Its payload carries `slug`,
+`content_hash`, `event_type`, `duration_ms`, `returned_event_count`, and
+`outcome`, plus optional `thread_id`, `argument`, and bounded secret-masked
+`reason`. Outcomes are `allowed`, `refused`, `needs-input`, `timed-out`,
+`crashed`, `invalid-answer`, `changed`, and `unavailable`. Condition-mismatched
+skips emit nothing. `armed_hooks` and cache invalidation filter to arming
+events (`EventHookArmed`, `EventHookDisarmed`, `EventHookRemoved`), so
+observations never disrupt arming state or clear the cache.
+
+Editing an `observing` hook's folder marks it `Changed`. Lucidos stops running
+the edited script without blocking the event and records `EventHookObserved`
+with `outcome: changed` until the owner re-arms or disarms it.

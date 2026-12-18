@@ -56,6 +56,7 @@ async fn boot_threads_engine(db: &str) -> (Arc<LucidosEngine>, tempfile::TempDir
     chat_wiring::register(&engine);
     agent_session_wiring::register(&engine);
     agent_loop_wiring::register(&engine);
+    lucidos_engine_boot::register(&engine);
     (engine, workspace)
 }
 

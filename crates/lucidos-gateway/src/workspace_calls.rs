@@ -11,13 +11,13 @@ use lucidos_gateway_stamp::{
     HEADER_GATEWAY_STAMP, REASON_WORKSPACE_NOT_ON_THIS_GATEWAY, WORKSPACE_CALLS_PATH,
 };
 
-use crate::auth::{self, AuthenticatedLocalProcess};
-use crate::error::ApiError;
 use crate::gateway_protocol::{
     AuthenticatedGateway, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL,
 };
 use crate::remote_gateways::RemoteGateway;
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth::{self, AuthenticatedLocalProcess};
+use lucidos_gateway_base::error::ApiError;
 
 pub(crate) const HEADER_RELAYED_CALL_SIGNATURE: &str = "x-lucidos-relayed-call-signature";
 
@@ -250,7 +250,7 @@ async fn relay_call(
     match upstream.send().await {
         Ok(response) => crate::relay::streamed_response(response),
         Err(e) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] workspace call to '{target}' on remote gateway '{}' failed: {}",
                 remote.name,
                 crate::external_address::error_chain(&e.without_url())
@@ -293,7 +293,7 @@ pub(crate) async fn receive(
         .unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
     let Some(call) = verified_relayed_call(&target, req.headers(), credential, now) else {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] refused a workspace call relayed by '{}': its signature does not verify",
             gateway.label
         );

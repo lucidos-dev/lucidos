@@ -27,6 +27,7 @@ pub mod engine {
                     branch_name: "feature/plan".into(),
                     files: vec!["src/main.rs".into()],
                     reason: UnproposedReason::PlanOnlyCode,
+                    hook_refusal: None,
                 },
                 meta: EventMeta::NONE,
             })
@@ -241,6 +242,7 @@ pub mod engine {
                     coding_agent_folder: String::new(),
                     app_id: None,
                     integrated: false,
+                    fork_sha: None,
                     review: None,
                     auto_compact_window: None,
                     auto_compact_arm: None,
@@ -425,6 +427,7 @@ pub mod engine {
                         branch_name: "feature/hold".into(),
                         files: vec!["src/main.rs".into()],
                         reason: UnproposedReason::HardeningMissing,
+                        hook_refusal: None,
                         agent_returns,
                     },
                     meta: EventMeta::NONE,
@@ -446,6 +449,48 @@ pub mod engine {
                         Some("hardening_missing")
                     }
                 );
+            }
+            teardown_test_db(&db).await;
+        }
+
+        #[tokio::test]
+        async fn a_proposal_hook_refusal_reaches_the_summary_and_does_not_outlive_its_hold() {
+            use crate::core::event_hooks::{HookAction, ProposalHookRefusal};
+            use crate::core::store::fetch_thread_aggregate;
+            use crate::engine::thread_events::UnproposedReason;
+
+            let (pool, db) = setup_test_db().await;
+            let (bus, _rx) = EventBus::new(pool.clone());
+            let thread_id = crate::test_support::seed_coding_thread(&bus, None).await;
+            let refusal = ProposalHookRefusal {
+                reason: "Evidence missing.".into(),
+                action: Some(HookAction {
+                    label: "Run checks".into(),
+                    prompt: "Run the checks.".into(),
+                }),
+            };
+            for (reason, hook_refusal) in [
+                (UnproposedReason::HookRefused, Some(refusal)),
+                (UnproposedReason::HardeningMissing, None),
+            ] {
+                bus.emit(BusEvent::Thread {
+                    thread_id,
+                    event: ThreadEvent::ProposalWithheld {
+                        branch_name: "feature/hold".into(),
+                        files: vec!["src/main.rs".into()],
+                        reason,
+                        hook_refusal: hook_refusal.clone(),
+                        agent_returns: false,
+                    },
+                    meta: EventMeta::NONE,
+                })
+                .await
+                .unwrap();
+                let summary = fetch_thread_aggregate(&pool, thread_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(summary.proposal_hook_refusal, hook_refusal);
             }
             teardown_test_db(&db).await;
         }
@@ -492,6 +537,8 @@ pub mod engine {
             let range = ReviewRange {
                 base_sha: "aaaa1111".to_string(),
                 head_sha: "bbbb2222".to_string(),
+                cycle: Some("anything".to_string()),
+                round: Some(3),
             };
 
             emit_thread_event(
@@ -507,6 +554,7 @@ pub mod engine {
                     coding_agent_folder: String::new(),
                     app_id: None,
                     integrated: false,
+                    fork_sha: None,
                     review: Some(range.clone()),
                     auto_compact_window: None,
                     auto_compact_arm: None,
@@ -568,6 +616,7 @@ pub mod engine {
                         branch_name: "feature/hold".into(),
                         files: vec!["src/main.rs".into()],
                         reason: UnproposedReason::HardeningMissing,
+                        hook_refusal: None,
                     },
                     meta: EventMeta::NONE,
                 })
@@ -717,6 +766,72 @@ pub mod engine {
             assert_eq!(read_reason(pool.clone()).await, None);
 
             pool.close().await;
+            teardown_test_db(&db).await;
+        }
+
+        #[tokio::test]
+        async fn replay_and_unrelated_streaming_do_not_write_open_cards() {
+            use crate::engine::event_bus::project_open_cards;
+            let (pool, db) = setup_test_db().await;
+            let mut tx = pool.begin().await.unwrap();
+            let thread = Uuid::new_v4();
+            let event_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO thread_summaries (thread_id) VALUES ($1)")
+                .bind(thread)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let stream = ThreadEvent::TextStreamed {
+                text: "token".into(),
+            };
+            project_open_cards(&mut tx, thread, Uuid::nil(), 0, &stream, &[])
+                .await
+                .unwrap();
+            let empty_version: i64 = sqlx::query_scalar(
+                "SELECT summary_version FROM thread_summaries WHERE thread_id = $1",
+            )
+            .bind(thread)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(empty_version, 0);
+
+            let prompt = ThreadEvent::McpPermissionRequested {
+                request_id: "prompt".into(),
+                tool_use_id: "tool".into(),
+                server_id: "files".into(),
+                server_name: "Files".into(),
+                tool_name: "read".into(),
+                arguments_summary: "{}".into(),
+            };
+            let sequence = sqlx::query_scalar(
+                "INSERT INTO events (id, aggregate, aggregate_id, thread_id, event_type, payload)
+                 VALUES ($1, 'thread', $2::uuid::text, $2, $3, $4) RETURNING sequence",
+            )
+            .bind(event_id)
+            .bind(thread)
+            .bind(prompt.event_type())
+            .bind(prompt.to_payload(&EventMeta::NONE))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            for _ in 0..2 {
+                project_open_cards(&mut tx, thread, event_id, sequence, &prompt, &[])
+                    .await
+                    .unwrap();
+            }
+            project_open_cards(&mut tx, thread, Uuid::nil(), sequence + 1, &stream, &[])
+                .await
+                .unwrap();
+            let state: (i64, i32) = sqlx::query_as(
+                "SELECT summary_version, jsonb_array_length(open_cards) FROM thread_summaries WHERE thread_id = $1",
+            )
+            .bind(thread)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(state, (1, 1));
+            tx.rollback().await.unwrap();
             teardown_test_db(&db).await;
         }
     }

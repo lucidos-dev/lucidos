@@ -46,6 +46,9 @@ pub struct Model {
     pub successor: Option<String>,
     pub sort_order: i32,
     pub source: String,
+    /// Legacy catalogue visibility. Chat ladder membership does not use this flag (ADR 0525).
+    #[serde(skip)]
+    pub enabled: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 

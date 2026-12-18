@@ -164,10 +164,10 @@ describe('submitTrigger: the trigger model and reasoning effort', () => {
 
   it('sends the pinned pair on create and omits it when Default', async () => {
     await submitTrigger({
-      ...base, run: intentRun, model: 'gemini-3.8-flash', reasoningEffort: 'low',
+      ...base, run: intentRun, model: 'gemini-4-carbon', reasoningEffort: 'low',
     });
     expect(mockCreateTrigger.mock.calls[0][0]).toMatchObject({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-carbon',
       reasoning_effort: 'low',
     });
 
@@ -208,7 +208,7 @@ describe('submitTrigger: the trigger model and reasoning effort', () => {
       run: { type: 'script', path: 'digest/run.py' },
       triggerId: 't1',
       goToReview: true,
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-carbon',
       reasoningEffort: 'low',
       provider: 'vertex',
     });

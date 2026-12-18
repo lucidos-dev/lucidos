@@ -21,6 +21,8 @@
 //! about an act Lucidos would refuse. No hook can name an arming event, so no
 //! hook stops these.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -36,8 +38,9 @@ use crate::api::permission_requests::{
 use crate::api::secret_reveal::{reveal_request_allowed, RefererRule};
 use crate::api::AppState;
 use crate::core::event_hooks::{
-    armed_hooks, effective_timeout, ArmState, ArmedHook, HookListing, FIRST_MESSAGE_EVENT_TYPE,
-    HOOKS_DIR,
+    armed_hooks, effective_timeout, is_observe_only_event_type, ArmState, ArmedHook, HookArmMode,
+    HookListing, ObservationOutcome, FIRST_MESSAGE_EVENT_TYPE, HOOKS_DIR, HOOK_AGGREGATE,
+    OBSERVED_EVENT_TYPE,
 };
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::permission::Action;
@@ -55,6 +58,36 @@ pub(super) fn router() -> Router<AppState> {
         .route("/hooks/:slug/disarm", post(disarm_hook))
 }
 
+/// 7-day `EventHookObserved` outcome counts for one hook.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+struct HookObservations7d {
+    total: u64,
+    allowed: u64,
+    refused: u64,
+    needs_input: u64,
+    timed_out: u64,
+    crashed: u64,
+    invalid_answer: u64,
+    changed: u64,
+    unavailable: u64,
+}
+
+impl HookObservations7d {
+    fn add(&mut self, outcome: ObservationOutcome, count: u64) {
+        self.total += count;
+        match outcome {
+            ObservationOutcome::Allowed => self.allowed += count,
+            ObservationOutcome::Refused => self.refused += count,
+            ObservationOutcome::NeedsInput => self.needs_input += count,
+            ObservationOutcome::TimedOut => self.timed_out += count,
+            ObservationOutcome::Crashed => self.crashed += count,
+            ObservationOutcome::InvalidAnswer => self.invalid_answer += count,
+            ObservationOutcome::Changed => self.changed += count,
+            ObservationOutcome::Unavailable => self.unavailable += count,
+        }
+    }
+}
+
 /// A hook as the list shows it: its folder, then its arming.
 #[derive(Debug, Serialize)]
 struct HookRow {
@@ -64,12 +97,16 @@ struct HookRow {
     armed: Option<ArmedHook>,
     /// Why the owner cannot arm it now. `None` when they can.
     arm_refusal: Option<String>,
+    /// Why the owner cannot observe it now. `None` when they can.
+    observe_refusal: Option<String>,
     /// Why the owner cannot remove it here. `None` when they can.
     remove_refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     choices_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observations_7d: Option<HookObservations7d>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,11 +150,14 @@ impl HookRow {
             arm_state,
             armed,
             arm_refusal: None,
+            observe_refusal: None,
             remove_refusal,
             plugin_id: None,
             choices_timeout_secs,
+            observations_7d: None,
         };
-        row.arm_refusal = row.armable(asked).err();
+        row.arm_refusal = row.armable(asked, HookArmMode::Enforcing).err();
+        row.observe_refusal = row.armable(asked, HookArmMode::Observing).err();
         row
     }
 
@@ -128,9 +168,16 @@ impl HookRow {
         }
     }
 
+    fn folder_content_hash(&self) -> Option<&str> {
+        match &self.folder {
+            Folder::Listed(listing) => listing.content_hash(),
+            Folder::Missing(_) => None,
+        }
+    }
+
     /// What arming this hook binds: its event type and content digest. `Err`
-    /// says why the owner cannot arm it now.
-    fn armable(&self, asked: &[&str]) -> Result<(&str, &str), String> {
+    /// says why the owner cannot arm it in `mode` now.
+    fn armable(&self, asked: &[&str], mode: HookArmMode) -> Result<(&str, &str), String> {
         let (definition, content_hash) = match &self.folder {
             Folder::Listed(listing) => match listing.as_ref() {
                 HookListing::Valid {
@@ -146,12 +193,24 @@ impl HookRow {
                 return Err(format!("Its folder is gone from data/{HOOKS_DIR}/."))
             }
         };
-        if self.arm_state == ArmState::Armed {
-            return Err("It is armed already.".to_string());
+        match (self.arm_state, mode) {
+            (ArmState::Armed, HookArmMode::Enforcing) => {
+                return Err("It is armed already.".to_string())
+            }
+            (ArmState::Observing, HookArmMode::Observing) => {
+                return Err("It is observing already.".to_string())
+            }
+            _ => {}
         }
         if !asked.contains(&definition.event_type.as_str()) {
             return Err(format!(
                 "Lucidos does not ask hooks about {} events yet, so this hook could never run.",
+                definition.event_type
+            ));
+        }
+        if mode == HookArmMode::Enforcing && is_observe_only_event_type(&definition.event_type) {
+            return Err(format!(
+                "{} is observation-only and can only be armed in observing mode.",
                 definition.event_type
             ));
         }
@@ -191,6 +250,42 @@ fn rows(
     rows
 }
 
+async fn observations_7d_by_slug_and_hash(
+    pool: &sqlx::PgPool,
+) -> Result<HashMap<(String, String), HookObservations7d>, sqlx::Error> {
+    let counts: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+        "SELECT aggregate_id, payload->'data'->>'content_hash', payload->'data'->>'outcome', COUNT(*) \
+         FROM events \
+         WHERE aggregate = $1 \
+           AND event_type = $2 \
+           AND created >= NOW() - INTERVAL '7 days' \
+         GROUP BY aggregate_id, payload->'data'->>'content_hash', payload->'data'->>'outcome'",
+    )
+    .bind(HOOK_AGGREGATE)
+    .bind(OBSERVED_EVENT_TYPE)
+    .fetch_all(pool)
+    .await?;
+    let mut by_key: HashMap<(String, String), HookObservations7d> = HashMap::new();
+    for (slug, content_hash, outcome, count) in counts {
+        let (Some(content_hash), Some(outcome)) = (content_hash, outcome) else {
+            continue;
+        };
+        let Ok(outcome) =
+            serde_json::from_value::<ObservationOutcome>(serde_json::Value::String(outcome))
+        else {
+            continue;
+        };
+        let count = u64::try_from(count).unwrap_or(0);
+        if count > 0 {
+            by_key
+                .entry((slug, content_hash))
+                .or_default()
+                .add(outcome, count);
+        }
+    }
+    Ok(by_key)
+}
+
 async fn read_rows(state: &AppState) -> Result<Vec<HookRow>, ApiError> {
     let event_hooks = state.event_hooks.clone();
     let workspace = state.workspace_path.clone();
@@ -217,11 +312,26 @@ async fn read_rows(state: &AppState) -> Result<Vec<HookRow>, ApiError> {
         let mut owners = crate::engine::tools::plugins::event_hook_plugin_ids(&state.engine)
             .await
             .map_err(|e| ApiError::internal(format!("The plugin hooks cannot be read: {e}")))?;
+        let mut observations = observations_7d_by_slug_and_hash(&state.pool)
+            .await
+            .map_err(|e| {
+                ApiError::internal(format!("The hook observations cannot be read: {e}"))
+            })?;
         for row in &mut rows {
             if let Some(plugin_id) = owners.remove(row.slug()) {
                 row.remove_refusal = Some(format!("Uninstall {plugin_id} to remove this hook."));
                 row.plugin_id = Some(plugin_id);
             }
+            let hash = row
+                .armed
+                .as_ref()
+                .map(|armed| armed.content_hash.as_str())
+                .or_else(|| row.folder_content_hash());
+            row.observations_7d = hash
+                .and_then(|hash| observations.remove(&(row.slug().to_owned(), hash.to_owned())))
+                .or_else(|| {
+                    (row.arm_state == ArmState::Observing).then(HookObservations7d::default)
+                });
         }
     }
     Ok(rows)
@@ -277,6 +387,9 @@ struct ArmBody {
     /// refused, so the owner never arms content they did not see.
     #[serde(default)]
     content_hash: Option<String>,
+    /// Whether the hook enforces or observes. Defaults to `enforcing`.
+    #[serde(default)]
+    mode: HookArmMode,
 }
 
 async fn arm_hook(
@@ -287,6 +400,7 @@ async fn arm_hook(
 ) -> Result<Response, ApiError> {
     let verb = Verb::Arm {
         seen: body.content_hash.as_deref(),
+        mode: body.mode,
     };
     act(&state, &headers, &slug, verb, &body.reason).await
 }
@@ -314,6 +428,7 @@ enum Verb<'a> {
     /// `seen` is the digest the caller was shown, when it names one.
     Arm {
         seen: Option<&'a str>,
+        mode: HookArmMode,
     },
     Disarm,
     Remove,
@@ -335,6 +450,7 @@ enum Plan {
     Arm {
         event_type: String,
         content_hash: String,
+        mode: HookArmMode,
     },
     Disarm {
         event_type: String,
@@ -355,9 +471,9 @@ impl Plan {
         let conflict = |message: String| ApiError::new(StatusCode::CONFLICT, message);
         let row = row.ok_or_else(|| ApiError::not_found(format!("No hook '{slug}' exists.")))?;
         match verb {
-            Verb::Arm { seen } => {
+            Verb::Arm { seen, mode } => {
                 let (event_type, content_hash) = row
-                    .armable(asked)
+                    .armable(asked, mode)
                     .map_err(|why| conflict(format!("The hook '{slug}' cannot be armed. {why}")))?;
                 if seen.is_some_and(|seen| seen != content_hash) {
                     return Err(conflict(format!(
@@ -367,6 +483,7 @@ impl Plan {
                 Ok(Self::Arm {
                     event_type: event_type.to_owned(),
                     content_hash: content_hash.to_owned(),
+                    mode,
                 })
             }
             Verb::Disarm => match &row.armed {
@@ -390,14 +507,23 @@ impl Plan {
             Self::Arm {
                 event_type,
                 content_hash,
-            } => (
-                format!("{slug}@{content_hash}"),
-                format!(
-                    "From then on, Lucidos asks its script before it records each `{event_type}` \
-                     event, and the script can stop that event. The arming binds this exact \
-                     content, so an edit asks again."
-                ),
-            ),
+                mode,
+            } => {
+                let breadth = format!("{slug}@{content_hash}:{}", mode.as_str());
+                let effect = match mode {
+                    HookArmMode::Enforcing => format!(
+                        "From then on, Lucidos asks its script before it records each `{event_type}` \
+                         event, and the script can stop that event. The arming binds this exact \
+                         content, so an edit asks again."
+                    ),
+                    HookArmMode::Observing => format!(
+                        "From then on, Lucidos runs its script in the background for each `{event_type}` \
+                         event and records the outcome without blocking work. The arming binds this \
+                         exact content, so an edit stops observing until you confirm again."
+                    ),
+                };
+                (breadth, effect)
+            }
             Self::Disarm { event_type } => (
                 slug.to_owned(),
                 format!("Lucidos stops asking it, so it no longer stops any `{event_type}` event."),
@@ -488,11 +614,13 @@ async fn act(
         Plan::Arm {
             event_type,
             content_hash,
+            mode,
         } => {
             let armed = SystemEvent::EventHookArmed {
                 slug: slug.clone(),
                 event_type,
                 content_hash,
+                mode,
                 actor,
             };
             record(state, &slug, armed).await?;

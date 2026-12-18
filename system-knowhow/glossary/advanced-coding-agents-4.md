@@ -15,13 +15,31 @@ Branch name shape: `lucidos-<coding-agent>-app-<app_id>-<slug>-<id>`, e.g. `luci
 ### Review sub-thread
 An engine-enforced read-only *coding-agent thread* spawned as a *sub-thread* to review a git commit range on Lucidos or an external registered *repository*. It checks out a detached snapshot at frozen `HEAD` with no branch and removes it on finish.
 
-Writes, edits, mutating commands, and `ask_user_question` are hard-refused, so it never raises a card or enters *Blocked* or *Review*. It runs across installed coding-agent families (Claude Code, Codex, Pi) during *hardening* or on demand, stays nested under its parent, and cascade-archives with it.
+It cannot edit, run mutating commands or ask questions. It runs on a servable
+Claude Code, Pi or Copilot backend. It stays nested under its parent and
+archives with it.
+
+### Review cycle
+
+A set of review rounds under one parent *coding-agent thread* that share a
+label. For example, `plan` and `harden` count rounds separately. A spawn with
+no label uses the unnamed cycle. The repository chooses what a label means.
+
+### Plan review
+
+A read-only check of a committed implementation plan before the approval card.
+*Review sub-threads* verify it against the repository. The parent can revise
+and re-review the plan before asking for approval. The card lists outcomes and
+open findings. If review cannot run, the card names the reason and still asks
+for approval.
 
 ### WIP app preview
 The in-progress rendering of an *app* served from an open *app coding-agent thread*'s *worktree* instead of the workspace's main copy. Add `?thread_id=<id>` to the app UI URL. The panel-overlay slot then swaps from the live app (`<workspace>/data/apps/<id>/`) to the WIP (`<worktree>/data/apps/<id>/`). The WIP iframe loads HTML/CSS/JS from the worktree, but its SDK calls (`lucidos.data.*`, `lucidos.events.*`) still hit the live workspace. So data-coupled UI edits show their full effect only after *Apply*. It reverts to live when the user leaves the thread or *Apply* removes the worktree.
 
 ### Hardening
-The quality gate every *coding-agent thread* must run via `/harden` before handing back to the user. It reviews the diff against project rules, runs the relevant test suites (Rust + TS + e2e, skipping irrelevant layers), and checks system-knowhow drift. A turn end whose work never ran it proposes nothing: the work waits as *unproposed work* with reason `hardening_missing`, and the *Not ready* strip offers **Harden**. A branch that carries only implementation plans skips hardening, since plans have no tests: it runs on the branch that implements the plan. If the marker is still missing when the user clicks *Apply* on an older change, Apply runs `/harden` synchronously and the user waits.
+The quality gate Lucidos-source *coding-agent threads* run via `/harden`. It certifies one commit by reviewing the diff, running the relevant tests, and checking system-knowhow drift. A branch that carries only implementation plans skips hardening.
+
+If the latest commit is not certified, the work stays *unproposed* at turn end with reason `hardening_missing`. The *Not ready* strip offers **Harden**. If *Apply* selects an uncertified commit that requires hardening, it starts `/harden` before landing it.
 
 An *integrated sub-thread* runs the **fast tier**: the review, the lint and the frontend checks, with no engine suite, since its integrating parent runs every suite once over the merged work. A fast-tier marker counts only for an integrated sub-thread. Any other branch still needs the full run before Lucidos proposes it or Apply takes it.
 See also: `.claude/commands/harden.md`, the playbook the agent runs. The engine system prompt owns the requirement to run it and states it to every session.

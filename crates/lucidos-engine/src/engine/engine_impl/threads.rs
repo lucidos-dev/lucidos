@@ -119,6 +119,30 @@ impl LucidosEngine {
         svc.retrieve_context(query, classification).await
     }
 
+    pub async fn repo_cache_ttl(
+        &self,
+        repo_id: Option<&str>,
+    ) -> crate::engine::cache_ttl::CacheTtl {
+        let Some(svc) = self.context_service() else {
+            return crate::engine::cache_ttl::CacheTtl::Unknown;
+        };
+        svc.repo_cache_ttl(repo_id).await
+    }
+
+    pub async fn thread_loaded_knowhow(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<
+        Vec<crate::engine::loaded_knowhow::LoadedKnowhow>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let events = self
+            .event_store
+            .get_thread_knowhow_events(thread_id)
+            .await?;
+        Ok(crate::engine::loaded_knowhow::loaded_knowhow(&events))
+    }
+
     pub async fn post_import_index(&self, dest_relative: &str, _commit_sha: &str) {
         log_legacy!(@import_bg, "Background processing complete for {}", dest_relative);
     }
@@ -556,7 +580,8 @@ impl LucidosEngine {
             .collect()
     }
 
-    pub(crate) fn drain_orphaned_injections(
+    #[doc(hidden)]
+    pub fn drain_orphaned_injections(
         injection_rx: &mut mpsc::UnboundedReceiver<InjectedPrompt>,
     ) -> Vec<InjectedPrompt> {
         let mut orphans = Vec::new();

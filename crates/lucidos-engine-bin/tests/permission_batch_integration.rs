@@ -58,6 +58,7 @@ async fn boot_mock_engine(db: &str) -> (Arc<LucidosEngine>, tempfile::TempDir) {
     )
     .await;
     let _event_wait = lucidos_event_wait::EventWaitServiceImpl::register(&engine).await;
+    lucidos_engine_boot::register(&engine);
     guard_wiring::register(&engine);
     tools_wiring::register(&engine);
     chat_wiring::register(&engine);
@@ -140,10 +141,23 @@ async fn ask_batch_on_coding_route(
     id: &str,
 ) -> serde_json::Value {
     use tower::ServiceExt;
-    let router = test_router(engine, workspace_path);
-    let mut request = axum::http::Request::builder()
-        .method("POST")
-        .uri("/api/v1/internal/ask-user-question")
+    let response = test_router(engine, workspace_path)
+        .oneshot(coding_question_request(thread, tool, id))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn coding_question_request(
+    thread: Uuid,
+    tool: &str,
+    id: &str,
+) -> axum::http::Request<axum::body::Body> {
+    let mut request = axum::http::Request::post("/api/v1/internal/ask-user-question")
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
             serde_json::json!({
@@ -156,12 +170,200 @@ async fn ask_batch_on_coding_route(
         ))
         .unwrap();
     request.headers_mut().extend(agent_headers(Some(thread)));
-    let response = router.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    request
+}
+
+async fn prepare_question_on_route(
+    router: &axum::Router,
+    origin: Option<Uuid>,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::post("/api/v1/question-cards")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    if let Some(thread) = origin {
+        request.headers_mut().extend(agent_headers(Some(thread)));
+    }
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        router.clone().oneshot(request),
+    )
+    .await
+    .expect("preparing never waits for the owner's answer")
+    .unwrap();
+    let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        }),
+    )
+}
+
+#[tokio::test]
+async fn prepared_question_records_an_event_only_when_the_owner_picks() {
+    use axum::http::StatusCode;
+    use lucidos_engine::api_shared::gateway_stamp::test_support::stamped_device_headers;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    if !in_engine_child("prepared_question_records_an_event_only_when_the_owner_picks").await {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let thread = seed_coding_thread(&engine.event_bus, None).await;
+    let other = seed_coding_thread(&engine.event_bus, None).await;
+    let question = "Approve the plan?";
+    let body = json!({
+            "thread_id": other,
+            "questions": [{ "question": question, "header": "Plan", "multiSelect": true,
+                "options": [
+                    {"label": "Approve", "description": "Build the plan.", "emits": {
+                        "event_type": "ExamplePlanAccepted", "payload": {"summary": "Plan accepted"}
+                    }},
+                    {"label": "Later", "description": "Leave it here.", "quiet": true,
+                     "quiet_reply": "Plan saved."}
+                ]
+            }]
+    });
+    let path = workspace.path().to_path_buf();
+    let router = test_router(engine.clone(), path.clone());
+    let (status, refusal) = prepare_question_on_route(&router, None, body.clone()).await;
+    assert!(
+        matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        "{status}: {refusal}"
+    );
+    let count_prepared = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE event_type = 'QuestionCardPrepared'",
+        )
+        .fetch_one(&pool)
+    };
+    for invalid in [
+        json!({"question": question, "options": []}),
+        json!({"question": question, "options": [{"label": "Only"}]}),
+        json!({"question": question, "options": vec![json!({"label": "Many"}); 5]}),
+        json!({"options": body["questions"][0]["options"]}),
+        json!({"question": " ", "options": body["questions"][0]["options"]}),
+        json!({"question": question, "options": [{"label": " "}, {"label": "Good"}]}),
+        json!({"question": question, "options": [{"label": "Bad", "emits": {"event_type": "UserQuestionAnswered", "payload": {}}}, {"label": "Good"}]}),
+    ] {
+        let (status, refusal) =
+            prepare_question_on_route(&router, Some(thread), json!({"questions": [invalid]})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {refusal}");
+    }
+    assert_eq!(count_prepared().await.unwrap(), 0);
+    let thread_status = || {
+        sqlx::query_scalar::<_, String>("SELECT status FROM thread_summaries WHERE thread_id = $1")
+            .bind(thread)
+            .fetch_one(&pool)
+    };
+    let before = thread_status().await.unwrap();
+    let (status, prepared) = prepare_question_on_route(&router, Some(thread), body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!(thread_status().await.unwrap(), before);
+    let id = prepared["card_id"].as_str().unwrap();
+    let raised =
+        || {
+            sqlx::query_scalar::<_, Value>(
+        "SELECT payload FROM events WHERE thread_id = $1 AND event_type = 'UserQuestionAsked'",
+    ).bind(thread).fetch_optional(&pool)
+        };
+    assert!(raised().await.unwrap().is_none());
+    let prepared_on: Option<Uuid> = sqlx::query_scalar(
+        "SELECT thread_id FROM events WHERE event_type = 'QuestionCardPrepared' AND payload->>'card_id' = $1",
+    ).bind(id).fetch_optional(&pool).await.unwrap();
+    assert_eq!(prepared_on, Some(thread));
+
+    let elsewhere =
+        ask_batch_on_coding_route(engine.clone(), path.clone(), other, "other-ask", id).await;
+    assert!(
+        elsewhere["refusal"]
+            .as_str()
+            .unwrap()
+            .contains("on this thread"),
+        "{elsewhere}"
+    );
+    let (status, another) = prepare_question_on_route(&router, Some(thread), body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let second_id = another["card_id"].as_str().unwrap();
+    let tool = "test-prepared-ask";
+    let ask = ask_batch_on_coding_route(engine.clone(), path.clone(), thread, tool, id);
+    let refused_claim = |tool_id: &str, card_id: &str, expected: &'static str| {
+        let response = router
+            .clone()
+            .oneshot(coding_question_request(thread, tool_id, card_id));
+        async move {
+            let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let error = String::from_utf8_lossy(&bytes);
+            assert!(error.contains(expected), "{error}");
+        }
+    };
+    let pick = async {
+        let posted = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(card) = raised().await.unwrap() {
+                    break card;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the native ask posts the stored card");
+        assert_eq!(posted["question"], question);
+        assert_eq!(posted["prepared_card"], id);
+        assert_eq!(posted["multi_select"], true);
+        assert_eq!(posted["options"][1]["quiet_reply"], "Plan saved.");
+        let recorded = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'ExamplePlanAccepted'",
+            )
+            .fetch_one(&pool)
+        };
+        assert_eq!(recorded().await.unwrap(), 0);
+        refused_claim("competing-ask", id, "already asked").await;
+        refused_claim(tool, second_id, "already names a different card").await;
+        assert_eq!(
+            answer_on_route(
+                &router,
+                stamped_device_headers("owner-phone"),
+                thread,
+                posted["tool_use_id"].as_str().unwrap(),
+                &AnswerKind::MultiSelected {
+                    option_ids: vec!["opt-0".to_owned()],
+                    text: None,
+                    image_hashes: vec![],
+                },
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(recorded().await.unwrap(), 1);
+    };
+    let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(ask, pick)
+    })
+    .await
+    .expect("the owner pick releases the native ask");
+    assert_eq!(reply["answers"][question], "Approve");
+    assert_eq!(reply["questions"], body["questions"]);
+    let replay = ask_batch_on_coding_route(engine, path, thread, tool, id).await;
+    assert_eq!(replay, reply);
+    refused_claim(tool, second_id, "already names a different card").await;
+    teardown_test_db(&db).await;
 }
 
 fn device() -> MessageOrigin {
@@ -184,9 +386,21 @@ async fn ask_with(
         .iter()
         .map(|label| serde_json::json!({ "label": label }))
         .collect();
+    post_question(bus, thread, options, multi_select)
+        .await
+        .unwrap()
+}
+
+async fn post_question(
+    bus: &EventBus,
+    thread: Uuid,
+    options: Vec<serde_json::Value>,
+    multi_select: bool,
+) -> Result<(String, Vec<QuestionOption>), Box<dyn std::error::Error + Send + Sync>> {
     let parsed = lucidos_engine::engine::question_parsing::parse_ask_user_question_inputs(
         &serde_json::json!({ "questions": [{ "question": "Which way?", "options": options }] }),
     )
+    .unwrap()
     .remove(0);
     let tool_use_id = format!("toolu-{}#q0", Uuid::new_v4());
     bus.emit(BusEvent::Thread {
@@ -201,6 +415,7 @@ async fn ask_with(
             multi_select,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta {
@@ -208,9 +423,8 @@ async fn ask_with(
             ..EventMeta::NONE
         },
     })
-    .await
-    .unwrap();
-    (tool_use_id, parsed.options)
+    .await?;
+    Ok((tool_use_id, parsed.options))
 }
 
 async fn ask_create(bus: &EventBus, thread: Uuid, slug: &str) -> AskedCard {
@@ -760,6 +974,7 @@ async fn an_item_whose_source_changed_is_named_as_drifted() {
             "questions": [{ "question": "Which way now?", "options": [{ "label": "Go" }] }]
         }),
     )
+    .unwrap()
     .remove(0);
     bus.emit(BusEvent::Thread {
         thread_id: reworded,
@@ -773,6 +988,7 @@ async fn an_item_whose_source_changed_is_named_as_drifted() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta::NONE,
@@ -838,6 +1054,344 @@ async fn receipts_once(
     }
     assert_eq!(ran.len(), count, "one receipt per item: {ran:?}");
     ran
+}
+
+fn emitting_option(label: &str, event_type: &str, digest: &str) -> serde_json::Value {
+    serde_json::json!({
+        "label": label,
+        "emits": {
+            "event_type": event_type,
+            "payload": {"label": label, "actor": "untrusted", "digest": "untrusted"},
+            "ref_event_id": Uuid::nil(),
+            "digest": digest,
+        }
+    })
+}
+
+async fn answer_on_route(
+    router: &axum::Router,
+    headers: axum::http::HeaderMap,
+    thread: Uuid,
+    card: &str,
+    answer: &AnswerKind,
+) -> axum::http::StatusCode {
+    use tower::ServiceExt;
+
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/threads/{thread}/answer-question"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({"tool_use_id": card, "answer": answer}).to_string(),
+        ))
+        .unwrap();
+    request.headers_mut().extend(headers);
+    router.clone().oneshot(request).await.unwrap().status()
+}
+
+async fn decision_events(pool: &sqlx::PgPool) -> Vec<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT payload FROM events WHERE aggregate = 'domain' AND event_type = $1 ORDER BY sequence",
+    )
+    .bind("RepositoryDecisionRecorded")
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn question_option_emits_only_selected_events_in_a_single_device_answer() {
+    const CASE: &str = "question_option_emits_only_selected_events_in_a_single_device_answer";
+    if !in_engine_child(CASE).await {
+        return;
+    }
+    use axum::http::StatusCode;
+    use lucidos_engine::api_shared::gateway_stamp::test_support::stamped_device_headers;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let bus = &engine.event_bus;
+    let thread = seed_coding_thread(bus, None).await;
+    for name in [
+        "",
+        " ",
+        "UserQuestionAnswered",
+        "PlanApproved",
+        "ChangeProposed",
+    ] {
+        let error = post_question(bus, thread, vec![emitting_option("Go", name, "r1")], false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("event_type"), "{error}");
+    }
+
+    let router = test_router(engine.clone(), workspace.path().to_path_buf());
+    let ask_options = vec![
+        emitting_option("Left", "RepositoryDecisionRecorded", "left"),
+        emitting_option("Right", "RepositoryDecisionRecorded", "right"),
+        emitting_option("Neither", "RepositoryDecisionRecorded", "neither"),
+        serde_json::json!({"label": "Just answer"}),
+    ];
+    let internal_ask = |tool: &str, options: Vec<serde_json::Value>| {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/internal/ask-user-question")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "thread_id": thread,
+                    "tool_use_id": tool,
+                    "session_id": "",
+                    "questions": [{
+                        "question": "Which way?",
+                        "options": options,
+                        "multiSelect": true,
+                    }],
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        request.headers_mut().extend(agent_headers(Some(thread)));
+        request
+    };
+    use tower::ServiceExt;
+    let malformed = internal_ask(
+        "bad-emits",
+        vec![serde_json::json!({
+            "label": "Go",
+            "emits": {"event_type": "RepositoryDecisionRecorded", "payload": "not an object"},
+        })],
+    );
+    let response = router.clone().oneshot(malformed).await.unwrap();
+    assert!(!response.status().is_success());
+    assert!(open_cards(&pool, thread).await.unwrap().is_empty());
+
+    let ask = tokio::spawn(
+        router
+            .clone()
+            .oneshot(internal_ask("emitting-question", ask_options)),
+    );
+    let card = "emitting-question#q0".to_string();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if !open_cards(&pool, thread).await.unwrap().is_empty() {
+                break;
+            }
+            assert!(!ask.is_finished(), "the ask ended before it opened a card");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pick = AnswerKind::MultiSelected {
+        option_ids: vec![
+            "opt-0".into(),
+            "opt-0".into(),
+            "opt-1".into(),
+            "opt-3".into(),
+        ],
+        text: Some("Thanks".into()),
+        image_hashes: vec![],
+    };
+    let mut agent = agent_headers(Some(thread));
+    agent.extend(stamped_device_headers("owner-phone"));
+    assert!(matches!(
+        answer_on_route(&router, agent, thread, &card, &pick).await,
+        StatusCode::FORBIDDEN | StatusCode::CONFLICT
+    ));
+    assert!(decision_events(&pool).await.is_empty());
+    let stamped = || stamped_device_headers("owner-phone");
+    assert_eq!(
+        answer_on_route(&router, stamped(), thread, &card, &pick).await,
+        StatusCode::OK,
+    );
+    assert_eq!(
+        answer_on_route(&router, stamped(), thread, &card, &pick).await,
+        StatusCode::CONFLICT,
+    );
+    assert!(ask.await.unwrap().unwrap().status().is_success());
+    let transactions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT xmin::text) FROM events WHERE \
+           (thread_id = $1 AND event_type = 'UserQuestionAnswered') \
+           OR (aggregate = 'domain' AND event_type = 'RepositoryDecisionRecorded')",
+    )
+    .bind(thread)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(transactions, 1, "the answer and its events commit together");
+    let events = decision_events(&pool).await;
+    assert_eq!(events.len(), 2);
+    for (event, digest) in events.iter().zip(["left", "right"]) {
+        assert_eq!(event["digest"], digest);
+        assert_eq!(event["ref_event_id"], Uuid::nil().to_string());
+        assert_eq!(event["actor"], serde_json::to_value(device()).unwrap());
+    }
+    for answer in [
+        AnswerKind::FreeText {
+            text: "Go".into(),
+            image_hashes: vec![],
+        },
+        AnswerKind::Canceled,
+    ] {
+        let thread = seed_coding_thread(bus, None).await;
+        let (card, _) = post_question(
+            bus,
+            thread,
+            vec![emitting_option("Go", "RepositoryDecisionRecorded", "r2")],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer_on_route(&router, stamped(), thread, &card, &answer).await,
+            StatusCode::OK,
+        );
+    }
+    assert_eq!(decision_events(&pool).await.len(), 2);
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn question_option_emits_through_the_voice_decision_resolver() {
+    const CASE: &str = "question_option_emits_through_the_voice_decision_resolver";
+    if !in_engine_child(CASE).await {
+        return;
+    }
+    use lucidos_voice::voice::decision::{DecisionResolver, Resolution, ThreadDecisions};
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_mock_engine(&db).await;
+    let thread = agent_thread(&engine.event_bus).await;
+    post_question(
+        &engine.event_bus,
+        thread,
+        vec![
+            emitting_option("Approve", "RepositoryDecisionRecorded", "voice"),
+            serde_json::json!({"label": "Request changes"}),
+        ],
+        false,
+    )
+    .await
+    .unwrap();
+    let resolver = ThreadDecisions::new(engine.clone());
+    let open = resolver.open(thread).await.unwrap();
+    let card = &open[0];
+    let choice = card
+        .choices
+        .iter()
+        .find(|choice| choice.label == "Approve")
+        .unwrap();
+    let sequence: i64 = sqlx::query_scalar(
+        "SELECT sequence FROM events WHERE thread_id = $1 AND event_type = 'UserQuestionAsked'",
+    )
+    .bind(thread)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        resolver
+            .resolve(thread, &choice.id, "Approve", None, Some(device()))
+            .await,
+        Resolution::Refused(_)
+    ));
+    assert!(decision_events(&pool).await.is_empty());
+    assert!(matches!(
+        resolver
+            .resolve(
+                thread,
+                &choice.id,
+                "Approve",
+                Some(sequence),
+                Some(device())
+            )
+            .await,
+        Resolution::Settled
+    ));
+    let events = decision_events(&pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["digest"], "voice");
+    assert_eq!(events[0]["actor"], serde_json::to_value(device()).unwrap());
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn question_option_emits_in_confirmed_batches_only_for_the_presented_digest() {
+    const CASE: &str = "question_option_emits_in_confirmed_batches_only_for_the_presented_digest";
+    if !in_engine_child(CASE).await {
+        return;
+    }
+    use lucidos_engine::engine::agent_question::{answer_pending_question, AnswerResult};
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_mock_engine(&db).await;
+    let bus = &engine.event_bus;
+    let raiser = seed_coding_thread(bus, None).await;
+    let matched = seed_coding_thread(bus, Some(raiser)).await;
+    let changed = seed_coding_thread(bus, Some(raiser)).await;
+    for (thread, digest) in [(matched, "matched"), (changed, "presented")] {
+        post_question(
+            bus,
+            thread,
+            vec![emitting_option("Go", "RepositoryDecisionRecorded", digest)],
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let confirmation = ask_batch(
+        bus,
+        &engine.trigger_configs,
+        raiser,
+        &[answer_on(matched, "Go"), answer_on(changed, "Go")],
+    )
+    .await
+    .unwrap();
+    let request = card_request(&pool, raiser, &confirmation)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = request
+        .choices
+        .iter()
+        .find(|(_, c)| matches!(c, PermissionChoice::Grant { .. }))
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    // Simulate a mismatched stored snapshot after the confirmation was presented.
+    sqlx::query(
+        "UPDATE events SET payload = jsonb_set(payload, '{options,0,emits,digest}', to_jsonb($2::text)) \
+         WHERE thread_id = $1 AND event_type = 'UserQuestionAsked'",
+    )
+    .bind(changed)
+    .bind("different")
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(decision_events(&pool).await.is_empty());
+    assert!(matches!(
+        answer_pending_question(
+            &engine,
+            raiser,
+            confirmation,
+            AnswerKind::Selected { option_id: run },
+            Some(device())
+        )
+        .await,
+        AnswerResult::Resumed
+    ));
+    let outcomes = receipts_once(&pool, raiser, 2).await;
+    assert_eq!(outcomes[0].1["kind"], "applied");
+    assert_eq!(outcomes[1].1["kind"], "skipped");
+    assert_eq!(
+        outcomes[1].1["reason"],
+        "the picked option's digest has changed"
+    );
+    let events = decision_events(&pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["digest"], "matched");
+    assert_eq!(events[0]["actor"], serde_json::to_value(device()).unwrap());
+    assert_eq!(open_cards(&pool, changed).await.unwrap().len(), 1);
+    teardown_test_db(&db).await;
 }
 
 #[tokio::test]
@@ -1262,6 +1816,7 @@ async fn ask_command(bus: &EventBus, thread: Uuid, request_id: &str) {
         thread_id: thread,
         event: ThreadEvent::CommandPermissionRequested {
             decision_trace: None,
+            judge_failure: None,
             request_id: request_id.into(),
             tool_use_id: format!("toolu-{request_id}"),
             tool_name: "run_bash".into(),
@@ -1834,6 +2389,7 @@ async fn a_device_session_batch_line_names_the_exact_scope() {
         lines: None,
         holds_a_turn: false,
         wakes_thread: false,
+        judge_failure: None,
     };
     let line = word_permission_request(&pool, &request).await.unwrap();
     for text in ["workspace `fixture`", "device `page`", "120 seconds"] {
@@ -1855,6 +2411,7 @@ async fn a_batch_offers_no_unstamped_scope_for_a_secret_read() {
         meta: EventMeta::NONE,
         event: ThreadEvent::CommandPermissionRequested {
             decision_trace: None,
+            judge_failure: None,
             request_id: "secret-read".into(),
             tool_use_id: "secret-tool".into(),
             tool_name: "run_bash".into(),

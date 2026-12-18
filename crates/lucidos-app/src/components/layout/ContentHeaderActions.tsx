@@ -24,6 +24,7 @@ import { currentArtifactPreviewCapability, withPreviewCapability } from '../../s
 import { pushOverlay, removeOverlay } from '../../store/overlayStack';
 import { CollapsingActions, type HeaderActionSpec } from './headerActions';
 import { useHeaderActionCollapse, type HeaderCollapseTargets } from '../../hooks/useHeaderActionCollapse';
+import type { ShortcutId } from '../../utils/shortcuts';
 
 const COLLAPSE_TARGETS: HeaderCollapseTargets = {
   container: '.content-header-elements',
@@ -31,16 +32,22 @@ const COLLAPSE_TARGETS: HeaderCollapseTargets = {
   anchor: '.notifications-bell',
 };
 
+type ContentShortcutAction = HeaderActionSpec & { onClick?: () => void };
+
+function shortcutAction(id: ShortcutId, spec: ContentShortcutAction): ContentShortcutAction {
+  return { ...spec, tooltip: tooltipWithShortcut(spec.label, id) };
+}
+
 function popoutSpec(
   extraClass: string,
   label: string,
   sink: { href: string | null } | { onClick: () => void },
-): HeaderActionSpec | null {
+): ContentShortcutAction | null {
   if (isIOSPwa()) return null;
-  return { key: 'open-in-tab', icon: () => <PopOutIcon />, extraClass, label, ...sink };
+  return shortcutAction('popOutContent', { key: 'open-in-tab', icon: () => <PopOutIcon />, extraClass, label, ...sink });
 }
 
-export function appPopoutAction(): HeaderActionSpec | null {
+export function appPopoutAction(): ContentShortcutAction | null {
   return isTauri()
     ? popoutSpec('app-open-in-tab', 'Open in browser', { onClick: () => popOutApp() })
     : popoutSpec('app-open-in-tab', 'Open in new tab', { href: appPopoutHref() });
@@ -58,7 +65,7 @@ function absoluteUrl(url: string): string {
 
 const OPENS_SANDBOXED = /\.(html?|svg|xhtml|xml)$/i;
 
-export function filePreviewPopoutAction(encoded: string): HeaderActionSpec | null {
+export function filePreviewPopoutAction(encoded: string): ContentShortcutAction | null {
   const url = parseRepoPath(encoded) ? null : lucidos.data.url(encoded);
   if (!isTauri()) {
     if (url === null) return null;
@@ -73,9 +80,9 @@ export function filePreviewPopoutAction(encoded: string): HeaderActionSpec | nul
   return null;
 }
 
-export function filePreviewCopyPathAction(encoded: string): HeaderActionSpec | null {
+export function filePreviewCopyPathAction(encoded: string): ContentShortcutAction | null {
   if (!clipboardAbilities().copy) return null;
-  return {
+  return shortcutAction('copyFilePath', {
     key: 'copy-path',
     label: 'Copy path',
     icon: () => <CopyIcon />,
@@ -83,7 +90,7 @@ export function filePreviewCopyPathAction(encoded: string): HeaderActionSpec | n
       const { path, absolute } = previewCopyPath(encoded, workspacePath.value, loadedOr(repositories.value, []));
       copyToClipboard(path, absolute ? 'Path copied' : 'Relative path copied (the full path is not known yet)');
     },
-  };
+  });
 }
 
 export function mobileRefreshActionShown(overlay: PanelOverlay, available: boolean): boolean {
@@ -121,6 +128,67 @@ function findSpec(): HeaderActionSpec {
   };
 }
 
+function diffSideBySideAction(): ContentShortcutAction | null {
+  if (!sideBySideDiffAvailable.value) return null;
+  const sideBySideOn = diffSideBySide.value;
+  return shortcutAction('toggleDiffSideBySide', {
+    key: 'diff-side-by-side',
+    label: sideBySideOn ? 'Show unified' : 'Show side by side',
+    icon: () => (sideBySideOn ? <DiffIcon /> : <SideBySideColumnsIcon />),
+    onClick: () => { diffSideBySide.value = !sideBySideOn; },
+    extraClass: 'diff-side-by-side-toggle',
+  });
+}
+
+function diffWholeFileAction(): ContentShortcutAction {
+  const wholeFile = diffWholeFileEffective.value;
+  return shortcutAction('toggleDiffWholeFile', {
+    key: 'diff-whole-file',
+    label: wholeFile ? 'Show diff' : 'Show full file',
+    icon: () => (wholeFile ? <DiffIcon /> : <FileIcon />),
+    onClick: () => { diffWholeFile.value = !wholeFile; },
+    extraClass: 'diff-whole-file-toggle',
+  });
+}
+
+function fileEditAction(): ContentShortcutAction {
+  return shortcutAction('editFilePreview', {
+    key: 'edit',
+    label: 'Edit file',
+    icon: () => <EditIcon />,
+    onClick: () => { filePreviewEditing.value = true; },
+    extraClass: 'file-edit-btn',
+  });
+}
+
+export type ContentShortcutId = 'popOutContent' | 'copyFilePath' | 'toggleDiffSideBySide' | 'toggleDiffWholeFile' | 'editFilePreview';
+
+function activeContentShortcut(id: ContentShortcutId): ContentShortcutAction | null {
+  const overlay = panelOverlay.value;
+  if (overlay?.type === 'app-ui') return id === 'popOutContent' ? appPopoutAction() : null;
+  if (overlay?.type !== 'file-preview') return null;
+  const { editing, editable, isDiff } = filePreviewOffers(overlay.path);
+  if (editing) return null;
+  switch (id) {
+    case 'popOutContent': return filePreviewPopoutAction(overlay.path);
+    case 'copyFilePath': return filePreviewCopyPathAction(overlay.path);
+    case 'toggleDiffSideBySide': return isDiff ? diffSideBySideAction() : null;
+    case 'toggleDiffWholeFile': return isDiff ? diffWholeFileAction() : null;
+    case 'editFilePreview': return editable ? fileEditAction() : null;
+  }
+}
+
+export function contentShortcutAvailable(id: ContentShortcutId): boolean {
+  const spec = activeContentShortcut(id);
+  return !!(spec?.href || spec?.onClick);
+}
+
+export function runContentShortcut(id: ContentShortcutId): void {
+  const spec = activeContentShortcut(id);
+  if (spec?.href) openUrlOutsideApp(absoluteUrl(spec.href));
+  else spec?.onClick?.();
+}
+
 export function filePreviewContentActions(path: string, mobile: boolean): HeaderActionSpec[] {
   const { isDiff, hasRendered, editable, editing } = filePreviewOffers(path);
   const actions: HeaderActionSpec[] = [];
@@ -132,16 +200,8 @@ export function filePreviewContentActions(path: string, mobile: boolean): Header
   const copyPath = filePreviewCopyPathAction(path);
   if (copyPath) actions.push(copyPath);
   if (findAvailable('content')) actions.push(findSpec());
-  if (sideBySideDiffAvailable.value) {
-    const sideBySideOn = diffSideBySide.value;
-    actions.push({
-      key: 'diff-side-by-side',
-      label: sideBySideOn ? 'Show unified' : 'Show side by side',
-      icon: () => (sideBySideOn ? <DiffIcon /> : <SideBySideColumnsIcon />),
-      onClick: () => { diffSideBySide.value = !sideBySideOn; },
-      extraClass: 'diff-side-by-side-toggle',
-    });
-  }
+  const sideBySide = isDiff ? diffSideBySideAction() : null;
+  if (sideBySide) actions.push(sideBySide);
   if (wrapToggleAvailable.value) {
     const wrapOn = filePreviewWrap.value;
     const label = wrapOn ? 'Stop wrapping long lines' : 'Wrap long lines';
@@ -155,16 +215,7 @@ export function filePreviewContentActions(path: string, mobile: boolean): Header
       extraClass: 'file-preview-wrap-toggle',
     });
   }
-  if (isDiff) {
-    const wholeFile = diffWholeFileEffective.value;
-    actions.push({
-      key: 'diff-whole-file',
-      label: wholeFile ? 'Show diff' : 'Show full file',
-      icon: () => (wholeFile ? <DiffIcon /> : <FileIcon />),
-      onClick: () => { diffWholeFile.value = !wholeFile; },
-      extraClass: 'diff-whole-file-toggle',
-    });
-  }
+  if (isDiff) actions.push(diffWholeFileAction());
   if (hasRendered) {
     const isSource = filePreviewSource.value;
     const label = isSource ? 'Show rendered' : 'Show source';
@@ -176,15 +227,7 @@ export function filePreviewContentActions(path: string, mobile: boolean): Header
       onClick: toggleSourceView,
     });
   }
-  if (editable) {
-    actions.push({
-      key: 'edit',
-      label: 'Edit file',
-      icon: () => <EditIcon />,
-      onClick: () => { filePreviewEditing.value = true; },
-      extraClass: 'file-edit-btn',
-    });
-  }
+  if (editable) actions.push(fileEditAction());
   return actions;
 }
 

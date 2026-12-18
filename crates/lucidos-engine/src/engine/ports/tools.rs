@@ -39,6 +39,7 @@ use crate::triggers::TriggerRun;
 #[must_use]
 pub enum ToolExecutionOutcome {
     Success(String),
+    External(ExternalContent),
     Empty {
         text: String,
         summary: String,
@@ -53,6 +54,82 @@ pub enum ToolExecutionOutcome {
         summary: Option<String>,
         refused_folder: Option<crate::triggers::folder_grant::TriggerFolderGrant>,
     },
+}
+
+/// INVARIANT: Content an outside server produced, such as an MCP tool result.
+/// Its text is literal: the agent loop never parses an internal marker out of
+/// it, so the server cannot forge an image with text. Images come only from
+/// image parts, already fitted for the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalContent {
+    pub parts: Vec<ExternalPart>,
+}
+
+/// One piece of outside content, in the order the server sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalPart {
+    /// The same literal line for the model and the stored event.
+    Line(String),
+    /// A fitted image. `label` is the model's line; `stub` is the stored one.
+    Image {
+        number: usize,
+        label: String,
+        stub: String,
+        image: ChatImage,
+    },
+}
+
+impl ExternalContent {
+    pub fn text(&self) -> String {
+        self.join(|label, _| label)
+    }
+
+    pub fn event_text(&self) -> String {
+        self.join(|_, stub| stub)
+    }
+
+    pub fn images(&self) -> impl Iterator<Item = &ChatImage> {
+        self.parts.iter().filter_map(|part| match part {
+            ExternalPart::Image { image, .. } => Some(image),
+            ExternalPart::Line(_) => None,
+        })
+    }
+
+    pub fn into_images(self) -> Vec<ChatImage> {
+        self.parts
+            .into_iter()
+            .filter_map(|part| match part {
+                ExternalPart::Image { image, .. } => Some(image),
+                ExternalPart::Line(_) => None,
+            })
+            .collect()
+    }
+
+    /// Keeps the first `room` images. Each later one becomes the line
+    /// `omitted` writes for its number, so both texts name it.
+    pub fn keep_images(&mut self, room: usize, omitted: impl Fn(usize) -> String) {
+        let mut kept = 0;
+        for part in &mut self.parts {
+            if let ExternalPart::Image { number, .. } = part {
+                if kept < room {
+                    kept += 1;
+                } else {
+                    *part = ExternalPart::Line(omitted(*number));
+                }
+            }
+        }
+    }
+
+    fn join<'a>(&'a self, pick: impl Fn(&'a str, &'a str) -> &'a str) -> String {
+        self.parts
+            .iter()
+            .map(|part| match part {
+                ExternalPart::Line(line) => line.as_str(),
+                ExternalPart::Image { label, stub, .. } => pick(label, stub),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 impl ToolExecutionOutcome {
@@ -120,9 +197,17 @@ impl ToolExecutionOutcome {
         }
     }
 
+    pub fn split_external(self) -> Result<ExternalContent, Self> {
+        match self {
+            Self::External(content) => Ok(content),
+            other => Err(other),
+        }
+    }
+
     pub fn into_parts(self) -> (ToolResultOutcome, String, Option<String>) {
         match self {
             Self::Success(text) => (ToolResultOutcome::Success, text, None),
+            Self::External(content) => (ToolResultOutcome::Success, content.text(), None),
             Self::Empty { text, summary } => (ToolResultOutcome::Empty, text, Some(summary)),
             Self::Partial { text, summary } => (ToolResultOutcome::Partial, text, Some(summary)),
             Self::Error { text, summary, .. } => (ToolResultOutcome::Error, text, summary),
@@ -177,7 +262,7 @@ pub const PLUGIN_UNINSTALL_REQUEST_PREFIX: &str = "[PLUGIN_UNINSTALL_REQUEST]";
 pub const PLUGIN_HOOKS_CONFIRMATION_REQUIRED: &str =
     "The workspace owner must confirm plugin event hooks in the install or uninstall panel.";
 
-pub const MAX_TODO_ITEMS: usize = 50;
+pub use crate::engine::context_curation::working_understanding::MAX_TODO_ITEMS;
 
 pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 

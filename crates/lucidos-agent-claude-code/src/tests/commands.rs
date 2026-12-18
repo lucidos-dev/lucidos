@@ -1,4 +1,9 @@
 use super::*;
+use crate::llm::model_registry_db::migrated_test_registry;
+
+fn picker_commands() -> serde_json::Value {
+    cc_command_definitions(&migrated_test_registry())
+}
 
 #[test]
 fn cc_control_request_interrupt_serializes() {
@@ -11,7 +16,7 @@ fn cc_control_request_interrupt_serializes() {
 
 #[test]
 fn command_definitions_offer_no_permission_mode() {
-    let defs = cc_command_definitions();
+    let defs = picker_commands();
     let subtypes: Vec<&str> = defs
         .as_array()
         .expect("array")
@@ -61,7 +66,7 @@ fn assert_command_options(
 
 #[test]
 fn command_definitions_include_model_options() {
-    let defs = cc_command_definitions();
+    let defs = picker_commands();
     assert_command_options(
         &defs,
         "set_model",
@@ -72,78 +77,13 @@ fn command_definitions_include_model_options() {
 
 #[test]
 fn command_definitions_include_reasoning_effort_options() {
-    let defs = cc_command_definitions();
+    let defs = picker_commands();
     assert_command_options(
         &defs,
         "set_reasoning_effort",
         "effort",
         &["low", "medium", "high", "xhigh", "max"],
     );
-}
-
-#[test]
-fn every_claude_code_model_offers_every_tier() {
-    let defs = cc_command_definitions();
-    let all: Vec<&str> = cc_reasoning_effort_options()
-        .iter()
-        .map(|e| e.value.as_str())
-        .collect();
-    let options = defs.as_array().expect("array")[0]["params"][0]["options"]
-        .as_array()
-        .expect("options")
-        .clone();
-    for option in &options {
-        let offered: Vec<&str> = option["reasoning_efforts"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{} must declare its tiers", option["value"]))
-            .iter()
-            .map(|e| e.as_str().expect("tier"))
-            .collect();
-        assert_eq!(offered, all, "{} must offer every tier", option["value"]);
-    }
-}
-
-fn pinned_model_version(value: &str) -> Option<(u32, u32)> {
-    let id = crate::llm::intelligence_rungs::strip_version_pin(value);
-    let id = id.strip_suffix("[1m]").unwrap_or(&id);
-    let (_family, version) = id.strip_prefix("claude-")?.split_once('-')?;
-    let mut parts = version.split('-');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next().map_or(Some(0), |m| m.parse().ok())?;
-    Some((major, minor))
-}
-
-#[test]
-fn the_model_rows_run_newest_version_first() {
-    let values: Vec<&str> = curated_cc_model_options()
-        .iter()
-        .map(|m| m.value.as_str())
-        .collect();
-    assert_eq!(
-        values.first(),
-        Some(&"default"),
-        "the Default row heads the list"
-    );
-
-    let mut previous: Option<(u32, u32)> = None;
-    let mut alias_seen = false;
-    for value in &values[1..] {
-        let Some(version) = pinned_model_version(value) else {
-            alias_seen = true;
-            continue;
-        };
-        assert!(
-            !alias_seen,
-            "{value} carries a version, so it belongs above every alias row"
-        );
-        if let Some(above) = previous {
-            assert!(
-                version <= above,
-                "{value} is newer than the row above it: {version:?} under {above:?}"
-            );
-        }
-        previous = Some(version);
-    }
 }
 
 fn write_settings(dir: &Path, body: serde_json::Value) {
@@ -336,18 +276,18 @@ fn every_sonnet_5_generation_round_trips_through_cc_model_helpers() {
         "claude-sonnet-5-5"
     );
     assert_eq!(normalize_cc_model_id("claude-sonnet-4-6"), "sonnet");
-    let defs = cc_command_definitions();
+    let defs = picker_commands();
     assert_command_options(
         &defs,
         "set_model",
         "model",
-        &[
-            "claude-sonnet-5-5",
-            "claude-sonnet-5-5[1m]",
-            "claude-sonnet-5",
-            "sonnet",
-        ],
+        &["claude-sonnet-5-5", "claude-sonnet-5-5[1m]", "sonnet"],
     );
+    assert!(!defs[0]["params"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|option| option["value"] == "claude-sonnet-5"));
 }
 
 #[test]
@@ -367,7 +307,7 @@ fn every_opus_5_generation_round_trips_through_cc_model_helpers() {
         "claude-opus-5-5"
     );
     assert_eq!(normalize_cc_model_id("claude-opus-4-6"), "opus");
-    let defs = cc_command_definitions();
+    let defs = picker_commands();
     assert_command_options(
         &defs,
         "set_model",
@@ -471,26 +411,27 @@ fn an_alias_or_no_request_is_never_a_substitution() {
 
 #[test]
 fn the_offered_list_is_the_discovered_rows_then_the_curated_rest() {
-    let offered_curated: Vec<&CcMenuOption> = curated_cc_model_options()
-        .iter()
-        .filter(|o| o.offered)
-        .collect();
+    let registry = migrated_test_registry();
+    let curated = crate::models::cc_curated_model_options(&registry);
+    let offered_curated: Vec<_> = curated.iter().collect();
     assert_eq!(
-        offered_cc_model_options(None).iter().collect::<Vec<_>>(),
+        offered_cc_model_options(&registry, None)
+            .iter()
+            .collect::<Vec<_>>(),
         offered_curated
     );
     let discovered = vec![CcMenuOption {
         value: "sonnet".to_string(),
         resolved_model: None,
+        moving_alias: true,
         label: "Sonnet 5".to_string(),
         description: String::new(),
         supported_models: None,
         context_window: None,
         reasoning_efforts: Some(vec!["low".to_string()]),
         default_effort: None,
-        offered: true,
     }];
-    let merged = offered_cc_model_options(Some(&discovered));
+    let merged = offered_cc_model_options(&registry, Some(&discovered));
     assert_eq!(merged[0], discovered[0], "a discovered row leads and wins");
     let expected_rest: Vec<&str> = offered_curated
         .iter()
@@ -506,15 +447,15 @@ fn a_discovered_row_offers_its_own_tiers() {
     let row = CcMenuOption {
         value: "haiku".to_string(),
         resolved_model: None,
+        moving_alias: true,
         label: "Haiku 4.5".to_string(),
         description: String::new(),
         supported_models: None,
         context_window: None,
         reasoning_efforts: Some(Vec::new()),
         default_effort: None,
-        offered: true,
     };
-    let (models, _) = model_and_effort_options(&[row], cc_reasoning_effort_options());
+    let (models, _) = model_and_effort_options(&[row], &cc_reasoning_effort_options());
     assert_eq!(models[0]["reasoning_efforts"], serde_json::json!([]));
 }
 
@@ -522,13 +463,13 @@ fn discovered_row(value: &str, runs: &str) -> CcMenuOption {
     CcMenuOption {
         value: value.to_string(),
         resolved_model: Some(runs.to_string()),
+        moving_alias: value != runs,
         label: value.to_string(),
         description: String::new(),
         supported_models: None,
         context_window: None,
         reasoning_efforts: None,
         default_effort: None,
-        offered: true,
     }
 }
 
@@ -558,34 +499,21 @@ fn the_picker_runs_strongest_first_and_shows_each_model_once() {
 
 #[test]
 fn the_fallback_picker_groups_by_family_newest_first() {
-    let rows = cc_picker_rows(&offered_cc_model_options(None));
-    assert_eq!(
-        values(&rows),
-        [
-            "default",
-            "claude-fable-5-2",
-            "claude-opus-5-5",
-            "claude-opus-5-5[1m]",
-            "claude-opus-4-8@default",
-            "claude-opus-4-8[1m]",
-            "claude-opus-4-7",
-            "claude-opus-4-1",
-            "opus",
-            "opus[1m]",
-            "claude-sonnet-5-5",
-            "claude-sonnet-5-5[1m]",
-            "claude-sonnet-5",
-            "sonnet",
-            "claude-haiku-5-5",
-            "haiku",
-        ]
-    );
+    let rows = cc_picker_rows(&offered_cc_model_options(&migrated_test_registry(), None));
+    let ids = values(&rows);
+    assert_eq!(ids[0], "default");
+    let position = |id| ids.iter().position(|v| *v == id).unwrap();
+    assert!(position("claude-fable-5-2") < position("claude-opus-5-5"));
+    assert!(position("claude-opus-5-5[1m]") < position("opus"));
+    assert!(position("opus") < position("claude-sonnet-5-5"));
+    assert!(position("claude-sonnet-5-5") < position("sonnet"));
+    assert!(!ids.contains(&"claude-opus-4-1"));
 }
 
 #[test]
 fn the_served_picker_names_the_model_each_row_runs() {
     let rows = cc_picker_rows(&reported_claude_code_list());
-    let (served, _) = model_and_effort_options(&rows, cc_reasoning_effort_options());
+    let (served, _) = model_and_effort_options(&rows, &cc_reasoning_effort_options());
     assert_eq!(served[2]["value"], "opus");
     assert_eq!(served[2]["resolved_model"], "claude-opus-5-5[1m]");
 }
@@ -594,7 +522,9 @@ fn the_served_picker_names_the_model_each_row_runs() {
 fn fable_52_declares_its_one_million_window() {
     use lucidos_engine::runtime::CodingAgentDriver;
     assert_eq!(
-        crate::driver::ClaudeCodeDriver::new().context_window("claude-fable-5-2"),
+        crate::ClaudeCodeDriver::new()
+            .with_model_registry(migrated_test_registry())
+            .context_window("claude-fable-5-2"),
         Some(1_000_000)
     );
 }

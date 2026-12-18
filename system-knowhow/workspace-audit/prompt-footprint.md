@@ -1,7 +1,7 @@
 ---
 name: Workspace audit: prompt footprint
 description: The prompt-footprint audit section. Sections over their ceilings, clipped descriptions, unused apps and widgets, knowhow not loaded by name, and triggers listing an MCP server they never call.
-sources: ["system-knowhow/preferences.md", "system-knowhow/preferences/*.md", "crates/lucidos-engine/src/engine/prompt_footprint.rs", "crates/lucidos-api/src/api/workspace_prompt_footprint.rs", "crates/lucidos-store/src/core/preference_catalog.rs"]
+sources: ["system-knowhow/preferences.md", "system-knowhow/preferences/*.md", "crates/lucidos-memory/src/engine/prompt_footprint.rs", "crates/lucidos-api/src/api/workspace_prompt_footprint.rs", "crates/lucidos-store/src/core/preference_catalog.rs"]
 ---
 
 # Workspace audit section: prompt-footprint
@@ -39,6 +39,10 @@ Engine-owned backfill markers track recovery progress independently of these
 ceiling preferences.
 
 ## Checks
+
+Voice language controls calls and main-check coverage controls hardening,
+not prompt size. Use the measured prompt report and footprint ceilings for
+this audit.
 
 Build-deferral settings control build admission, not footprint ceilings.
 Use the footprint ceilings above even when a workspace sets custom coding agent paths, a custom coding agent ladder or automatic updates.

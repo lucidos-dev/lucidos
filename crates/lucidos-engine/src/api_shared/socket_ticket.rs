@@ -37,16 +37,18 @@ pub enum SocketTarget {
     Terminal { thread_id: Uuid, terminal_id: Uuid },
 }
 
-struct SocketTicket {
+#[doc(hidden)]
+pub struct SocketTicket {
     device_id: String,
     target: SocketTarget,
-    expires_at: Instant,
+    pub expires_at: Instant,
     generation: Option<Uuid>,
 }
 
 #[derive(Clone, Default)]
 pub struct SocketTickets {
-    inner: Arc<Mutex<HashMap<String, SocketTicket>>>,
+    #[doc(hidden)]
+    pub inner: Arc<Mutex<HashMap<String, SocketTicket>>>,
 }
 
 impl SocketTickets {
@@ -115,31 +117,4 @@ pub fn header_agrees(headers: &axum::http::HeaderMap, device_id: &str) -> bool {
         .get(crate::core::subprocess_origin::HEADER_DEVICE_ID)
         .and_then(|v| v.to_str().ok())
         .is_none_or(|header| header == device_id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const PHONE: &str = "owners-phone";
-
-    fn call(thread_id: Uuid) -> SocketTarget {
-        SocketTarget::Call { thread_id }
-    }
-
-    #[test]
-    fn an_expired_ticket_is_refused() {
-        let tickets = SocketTickets::new();
-        let home = Uuid::new_v4();
-        let ticket = tickets.mint(PHONE, call(home), None).expect("a ticket");
-        tickets
-            .inner
-            .lock()
-            .expect("the store")
-            .get_mut(&ticket)
-            .expect("the entry")
-            .expires_at = Instant::now() - Duration::from_secs(1);
-        assert_eq!(tickets.peek_device(&ticket, None), None);
-        assert_eq!(tickets.redeem(&ticket, call(home), None), None);
-    }
 }

@@ -109,6 +109,7 @@ async fn boot_scheduler_engine(db: &str) -> (Arc<LucidosEngine>, SharedHost, tem
     chat_wiring::register(&engine);
     agent_session_wiring::register(&engine);
     agent_loop_wiring::register(&engine);
+    lucidos_engine_boot::register(&engine);
     let host = scheduler_wiring::register_scheduler(&engine);
     (engine, host, workspace)
 }
@@ -860,7 +861,7 @@ mod user_tasks_integration {
     };
     use lucidos_engine::engine::command_guard::{GuardDecision, TriggerCommandBlocked};
     use lucidos_engine::engine::command_permission::CommandGuardCtx;
-    use lucidos_engine::engine::event_bus::BusEvent;
+    use lucidos_engine::engine::event_bus::{BusEvent, SystemEvent};
     use lucidos_engine::engine::permission::menu::{
         ALLOW_ONCE_LABEL, ALWAYS_ALLOW_LABEL, ALWAYS_DENY_LABEL, DONT_ALLOW_LABEL,
     };
@@ -876,7 +877,8 @@ mod user_tasks_integration {
     use lucidos_engine::engine::thread_queue::{OverflowPolicy, ThreadQueueRequest};
     use lucidos_engine::engine::trigger_writes::TriggerWrite;
     use lucidos_engine::engine::types::SharedEngine;
-    use lucidos_engine::scheduler::notifications::default_tap;
+    use lucidos_engine::gateway_users::Reader;
+    use lucidos_engine::scheduler::notifications::{default_tap, NavigateTarget, NavigateUi, Tap};
     use lucidos_engine::scheduler::user_tasks::{
         answered_park, in_trigger_run, AnsweredPark, TriggerRunGrants,
     };
@@ -884,16 +886,49 @@ mod user_tasks_integration {
         in_engine_child, seed_coding_thread, seed_thread_event, teardown_test_db,
     };
     use lucidos_engine::triggers::config::TriggerProgramGrant;
-    use lucidos_engine::triggers::folder_grant::TriggerFolderGrant;
+    use lucidos_engine::triggers::folder_grant::{
+        script_refusal_thread_events, TriggerFolderGrant,
+    };
     use lucidos_engine::triggers::TriggerConfig;
     use lucidos_scheduler::scheduler::user_tasks::{
-        notify_blocked_trigger, raise_finished_script_refusal, BlockedRun,
+        execute_user_task, notify_blocked_trigger, notify_blocked_trigger_failure,
+        raise_finished_script_refusal, BlockedRun,
     };
     use lucidos_scheduler::SharedHost;
     use serde_json::json;
     use uuid::Uuid;
 
     use crate::{boot_scheduler_engine, setup_test_db};
+
+    async fn handle_delayed_script_failure(
+        engine: &SharedEngine,
+        thread_id: Uuid,
+        events: &mut tokio::sync::broadcast::Receiver<
+            lucidos_engine::engine::event_bus::EmittedEvent,
+        >,
+    ) {
+        let failure = loop {
+            let emitted = events
+                .try_recv()
+                .expect("the script failure was already emitted");
+            if matches!(&emitted.typed, BusEvent::Thread {
+                thread_id: id,
+                event: ThreadEvent::ResponseFailed { .. },
+                ..
+            } if *id == thread_id)
+            {
+                break emitted;
+            }
+        };
+        lucidos_engine::engine::card_queue::handle_event(engine, &failure).await;
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_one(engine.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "waiting_for_user_answer");
+    }
 
     #[tokio::test]
     async fn trigger_grant_card_retries_the_original_event_once() {
@@ -961,6 +996,7 @@ mod user_tasks_integration {
         engine.thread_queue.set_policy(policy, None).await.unwrap();
         let waiting = engine.thread_queue.submit(request.clone(), None).await;
         assert!(waiting.position > 0);
+        let mut delayed = bus.subscribe();
         seed_thread_event(
             bus,
             thread_id,
@@ -980,6 +1016,8 @@ mod user_tasks_integration {
                 finished: false,
             },
             &TriggerCommandBlocked {
+                judge_failure: None,
+                saved_deny_reason: None,
                 reason: "A command needs a program grant".into(),
                 pattern: (!use_folder).then(|| "Python".into()),
                 folder: folder.clone(),
@@ -997,6 +1035,7 @@ mod user_tasks_integration {
         .fetch_one(&pool)
         .await
         .unwrap();
+        handle_delayed_script_failure(&engine, thread_id, &mut delayed).await;
         let (linked_event, tap): (Option<Uuid>, serde_json::Value) =
             sqlx::query_as("SELECT event_id, tap FROM notifications WHERE task_id = $1::uuid")
                 .bind(&trigger_id)
@@ -1142,6 +1181,7 @@ mod user_tasks_integration {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                prepared_card: None,
                 hook_input: None,
             },
         )
@@ -1155,6 +1195,8 @@ mod user_tasks_integration {
                 finished: false,
             },
             &TriggerCommandBlocked {
+                judge_failure: None,
+                saved_deny_reason: None,
                 reason: "A command needs a program grant".into(),
                 pattern: Some("Python".into()),
                 folder: None,
@@ -1289,6 +1331,8 @@ mod user_tasks_integration {
     async fn park_a_run(db: &str) -> (IntentRun, tempfile::TempDir) {
         let (run, workspace) = start_a_run(db).await;
         let blocked = TriggerCommandBlocked {
+            judge_failure: None,
+            saved_deny_reason: None,
             reason: "A command needs a program grant".into(),
             pattern: Some("Python".into()),
             folder: None,
@@ -1340,9 +1384,30 @@ mod user_tasks_integration {
             return;
         }
         let (pool, db) = setup_test_db().await;
-        let (run, _workspace) = park_a_run(&db).await;
+        let (run, _workspace) = start_a_run(&db).await;
+        let judge_failure = lucidos_engine::engine::thread_events::permission::JudgeFailureInfo {
+            reason: "The selected model is no longer served by its provider.".into(),
+            permanent: true,
+        };
+        park_run(
+            &run,
+            &TriggerCommandBlocked {
+                judge_failure: Some(judge_failure.clone()),
+                saved_deny_reason: None,
+                reason: "The command guard could not classify this command.".into(),
+                pattern: Some("Python".into()),
+                folder: None,
+                thread_id: run.thread_id,
+            },
+        )
+        .await;
 
-        let (_, options) = parked_card(&run).await;
+        let (card_id, options) = parked_card(&run).await;
+        let request = card_request(&pool, run.thread_id, &card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.judge_failure, Some(judge_failure));
         let labels: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
         assert_eq!(
             labels,
@@ -1536,6 +1601,118 @@ mod user_tasks_integration {
     }
 
     #[tokio::test]
+    async fn allowing_a_parked_intent_run_marks_the_thread_running_not_failed() {
+        let test_path = format!(
+            "{}::allowing_a_parked_intent_run_marks_the_thread_running_not_failed",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = park_a_run(&db).await;
+        let (card_id, _) = parked_card(&run).await;
+        let request = card_request(&pool, run.thread_id, &card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (option_id, _) = request
+            .choices
+            .iter()
+            .find(|(_, choice)| matches!(choice, PermissionChoice::Grant { .. }))
+            .unwrap();
+
+        let answer = AnswerKind::Selected {
+            option_id: option_id.clone(),
+        };
+        assert!(matches!(
+            answer_pending_question(&run.engine, run.thread_id, card_id.clone(), answer, owner())
+                .await,
+            AnswerResult::Resumed,
+        ));
+        let quiet: bool = sqlx::query_scalar(
+            "SELECT COALESCE((payload->>'quiet')::bool, false) FROM events \
+             WHERE thread_id = $1 AND event_type = 'UserQuestionAnswered' \
+               AND payload->>'tool_use_id' = $2",
+        )
+        .bind(run.thread_id)
+        .bind(&card_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!quiet, "allowing a parked intent run resumes the thread");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(run.thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            status, "running",
+            "a resumed intent trigger must be running, not failed"
+        );
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn refusing_a_parked_intent_run_does_not_mark_the_thread_failed() {
+        let test_path = format!(
+            "{}::refusing_a_parked_intent_run_does_not_mark_the_thread_failed",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = park_a_run(&db).await;
+        let (card_id, _) = parked_card(&run).await;
+        let request = card_request(&pool, run.thread_id, &card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (option_id, _) = request
+            .choices
+            .iter()
+            .find(|(_, choice)| matches!(choice, PermissionChoice::Refuse))
+            .unwrap();
+
+        let answer = AnswerKind::Selected {
+            option_id: option_id.clone(),
+        };
+        assert!(matches!(
+            answer_pending_question(&run.engine, run.thread_id, card_id.clone(), answer, owner())
+                .await,
+            AnswerResult::Resumed,
+        ));
+        let quiet: bool = sqlx::query_scalar(
+            "SELECT COALESCE((payload->>'quiet')::bool, false) FROM events \
+             WHERE thread_id = $1 AND event_type = 'UserQuestionAnswered' \
+               AND payload->>'tool_use_id' = $2",
+        )
+        .bind(run.thread_id)
+        .bind(&card_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(quiet, "refusing a parked intent run starts no new work");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(run.thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            status, "idle",
+            "refusing a parked intent run must settle to idle, not failed"
+        );
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn an_allow_once_grant_holds_for_its_own_run_only() {
         let test_path = format!(
             "{}::an_allow_once_grant_holds_for_its_own_run_only",
@@ -1678,6 +1855,384 @@ mod user_tasks_integration {
     }
 
     #[tokio::test]
+    async fn a_non_parked_judge_failure_links_push_to_the_stored_settings_tap() {
+        if !in_engine_child("user_tasks_integration::a_non_parked_judge_failure_links_push_to_the_stored_settings_tap").await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = start_a_run(&db).await;
+        let _connection = run.engine.sse_connections.connect();
+        let mut events = run.engine.event_bus.subscribe();
+        let reason = "The selected model is no longer served by its provider.";
+        let private_diagnostic = "Provider diagnostic that must not appear in a notice";
+        let mut blocked = TriggerCommandBlocked {
+            saved_deny_reason: None,
+            reason: private_diagnostic.into(),
+            judge_failure: Some(
+                lucidos_engine::engine::thread_events::permission::JudgeFailureInfo {
+                    reason: reason.into(),
+                    permanent: true,
+                },
+            ),
+            pattern: None,
+            folder: None,
+            thread_id: run.thread_id,
+        };
+        assert!(!lucidos_scheduler::scheduler::user_tasks::park_blocked_run(
+            &run.host,
+            &mut blocked
+        )
+        .await
+        .unwrap());
+        notify_blocked_trigger_failure(&run.host, &run.config, &blocked).await;
+        let (notice, push_tap) = next_trigger_push_notice(&pool, &mut events).await;
+        assert!(
+            notice.message.contains("command judge failed"),
+            "{notice:?}"
+        );
+        assert!(notice.message.contains(reason), "{notice:?}");
+        assert!(!notice.message.contains(private_diagnostic), "{notice:?}");
+        assert_judge_settings_tap(&notice, push_tap);
+
+        for long in [false, true] {
+            let mut config = run.config.clone();
+            let pattern = if long {
+                config.name = "Regional report ".repeat(17).trim_end().into();
+                format!("Bash(report-{}:*)", "regional-".repeat(24) + "rollup")
+            } else {
+                "Bash(python:*)".into()
+            };
+            config.deny(std::slice::from_ref(&pattern), &[]);
+            run.engine
+                .trigger_configs
+                .write()
+                .unwrap()
+                .insert(config.id.clone(), config.clone());
+            blocked.pattern = Some(pattern.clone());
+            let parked = in_trigger_run(&config, TriggerRunGrants::default(), async {
+                lucidos_scheduler::scheduler::user_tasks::park_blocked_run(&run.host, &mut blocked)
+                    .await
+            })
+            .await
+            .unwrap();
+            assert!(!parked);
+            let deny = blocked.saved_deny_reason.as_ref().unwrap();
+            assert!(
+                deny.contains(ALWAYS_DENY_LABEL) && deny.contains(&pattern),
+                "{deny}"
+            );
+
+            // The Allow once resume exits through this service, not execute_user_task.
+            run.engine
+                .scheduler_service()
+                .unwrap()
+                .notify_resumed_trigger_failure(&config, &blocked)
+                .await;
+            let (notice, push_tap) = next_trigger_push_notice(&pool, &mut events).await;
+            assert!(notice.message.contains(reason), "{notice:?}");
+            assert!(
+                notice.message.contains("command judge failed"),
+                "{notice:?}"
+            );
+            assert!(
+                notice.message.contains("You chose Always deny"),
+                "{notice:?}"
+            );
+            assert!(notice.message.contains("trigger's details"), "{notice:?}");
+            if !long {
+                assert!(notice.message.contains(&pattern), "{notice:?}");
+            }
+            assert!(!notice.message.contains(private_diagnostic), "{notice:?}");
+            assert_judge_settings_tap(&notice, push_tap);
+        }
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    async fn next_trigger_push_notice(
+        pool: &sqlx::PgPool,
+        events: &mut tokio::sync::broadcast::Receiver<
+            lucidos_engine::engine::event_bus::EmittedEvent,
+        >,
+    ) -> (lucidos_scheduler::scheduler::Notification, Tap) {
+        let (notification_id, push_tap) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let BusEvent::System(SystemEvent::NativePushRequested {
+                        notification_id,
+                        tap,
+                        ..
+                    }) = events.recv().await.unwrap().typed
+                    {
+                        break (notification_id, tap);
+                    }
+                }
+            })
+            .await
+            .expect("push fan-out carries the notification ID and tap");
+        let notice = lucidos_scheduler::scheduler::NotificationStore::get_by_id(
+            pool,
+            &Reader::Team,
+            notification_id,
+        )
+        .await
+        .unwrap()
+        .expect("the push ID resolves to the stored notification");
+        (notice, push_tap)
+    }
+
+    fn assert_judge_settings_tap(
+        notice: &lucidos_scheduler::scheduler::Notification,
+        push_tap: Tap,
+    ) {
+        assert_eq!(
+            notice.tap,
+            Tap::Navigate {
+                to: Box::new(NavigateUi {
+                    target: NavigateTarget::Settings,
+                    settings_view: Some("models".into()),
+                    fragment: Some("models:command-judge".into()),
+                    ..Default::default()
+                })
+            }
+        );
+        assert_eq!(push_tap, notice.tap);
+        let wake = lucidos_scheduler::scheduler::push::build_wake_payload_with_plain_body(
+            None,
+            notice,
+            &notice.message,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            wake["notification"]["data"]["notification_id"],
+            notice.id.to_string()
+        );
+        assert_eq!(
+            wake["notification"]["data"]["tap"],
+            serde_json::to_value(&notice.tap).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn script_retries_report_outcomes_without_owning_the_foreground_turn() {
+        if !in_engine_child("user_tasks_integration::script_retries_report_outcomes_without_owning_the_foreground_turn").await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (engine, host, workspace) = boot_scheduler_engine(&db).await;
+        let scripts = workspace.path().join("data/scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let bus = &engine.event_bus;
+        for (body, success, expected) in [
+            ("echo finished", true, "finished"),
+            ("echo broken >&2; exit 1", false, "broken"),
+        ] {
+            for parked in [false, true] {
+                std::fs::write(scripts.join("report.sh"), format!("#!/bin/sh\n{body}\n")).unwrap();
+                let trigger_id = Uuid::new_v4().to_string();
+                let config = TriggerConfig::from_created_payload(&json!({
+                    "trigger_id": trigger_id,
+                    "name": "Report",
+                    "run": { "type": "script", "path": "scripts/report.sh" },
+                }))
+                .unwrap();
+                let thread_id = Uuid::new_v4();
+                let original_events = script_refusal_thread_events(
+                    "Run the report".into(),
+                    "Report failed".into(),
+                    "A write was refused",
+                );
+                bus.emit_atomically(thread_id, original_events)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let send = |event, request_event_id| async move {
+                    bus.emit(BusEvent::Thread {
+                        thread_id,
+                        event,
+                        meta: EventMeta {
+                            request_event_id,
+                            ..EventMeta::NONE
+                        },
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                };
+                let anchor = send(
+                    lucidos_engine::test_support::message_received("Explain the first run"),
+                    None,
+                )
+                .await
+                .event_id;
+                let mut last = send(
+                    ThreadEvent::TextStreamed {
+                        text: "Foreground work".into(),
+                    },
+                    Some(anchor),
+                )
+                .await;
+                if parked {
+                    last = send(serde_json::from_value(json!({
+                    "type": "UserQuestionAsked", "tool_use_id": "foreground-question",
+                    "cc_session_id": "", "question": "What should I explain?", "multi_select": false,
+                    "options": [{ "id": "first", "label": "The first run" }],
+                })).unwrap(), Some(anchor)).await;
+                }
+                let snapshot = || async {
+                    sqlx::query_as::<_, (String, serde_json::Value, i32)>(
+                        "SELECT summary.status, to_jsonb(turn), summary.message_count::int4 \
+                     FROM thread_summaries summary JOIN thread_turn_states turn USING (thread_id) \
+                     WHERE thread_id = $1",
+                    )
+                    .bind(thread_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                };
+                type Orphan = (
+                    Uuid,
+                    Option<String>,
+                    Option<Uuid>,
+                    Option<String>,
+                    Option<String>,
+                );
+                let recovery = || async {
+                    let rows: Vec<Orphan> =
+                        sqlx::query_as(&lucidos_chat::test_support::orphan_threads_sql())
+                            .bind(Vec::<Uuid>::new())
+                            .fetch_all(&pool)
+                            .await
+                            .unwrap();
+                    rows.into_iter()
+                        .find(|row| row.0 == thread_id)
+                        .and_then(|row| row.2)
+                };
+                let before = snapshot().await;
+                assert_eq!(
+                    before.0,
+                    if parked {
+                        "waiting_for_user_answer"
+                    } else {
+                        "running"
+                    }
+                );
+                assert_eq!(recovery().await, (!parked).then_some(anchor));
+
+                let queue_entry_id = Uuid::new_v4();
+                let mut live = bus.subscribe();
+                for retry_of in [
+                    None,
+                    Some(lucidos_engine::engine::thread_events::RetryOf {
+                        thread_id,
+                        deadline: chrono::Utc::now() + chrono::Duration::minutes(5),
+                    }),
+                ] {
+                    let id = if retry_of.is_some() {
+                        queue_entry_id
+                    } else {
+                        Uuid::new_v4()
+                    };
+                    let result = execute_user_task(
+                        host.clone(),
+                        &pool,
+                        &config,
+                        TriggerInvocation::Schedule,
+                        None,
+                        id,
+                        retry_of,
+                    )
+                    .await;
+                    assert_eq!(result.is_ok(), success, "{result:?}");
+                    assert_eq!(
+                        snapshot().await,
+                        before,
+                        "script outcomes must not move a foreground turn"
+                    );
+                    assert_eq!(recovery().await, (!parked).then_some(anchor));
+                }
+                let persisted: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+                    "SELECT id, event_type, payload FROM events \
+                     WHERE thread_id = $1 AND sequence > $2 ORDER BY sequence",
+                )
+                .bind(thread_id)
+                .bind(last.seq)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let [(id, event_type, report)] = persisted.as_slice() else {
+                    panic!(
+                        "expected only the retry report after foreground activity: {persisted:?}"
+                    );
+                };
+                assert_eq!(event_type, "ScriptTriggerRetryFinished");
+                assert!(matches!(
+                    ThreadEvent::from_stored(event_type, report.clone()),
+                    Ok(ThreadEvent::ScriptTriggerRetryFinished { .. })
+                ));
+                assert_eq!(report["queue_entry_id"], queue_entry_id.to_string());
+                assert_eq!(report["trigger_id"], trigger_id);
+                assert_eq!(
+                    report["outcome"]["kind"],
+                    if success { "success" } else { "failure" }
+                );
+                assert!(
+                    report["outcome"][if success { "summary" } else { "reason" }]
+                        .as_str()
+                        .unwrap()
+                        .contains(expected)
+                );
+                assert!(
+                    report.get("request_event_id").is_none(),
+                    "the report has no foreground anchor"
+                );
+                let live_report = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let event = live.recv().await.unwrap();
+                        if event.event_id == *id {
+                            break event;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                let wire: serde_json::Value =
+                    serde_json::from_str(&live_report.to_sse_json()).unwrap();
+                assert_eq!(wire["data"]["thread_id"], thread_id.to_string());
+                assert_eq!(wire["data"]["event"]["type"], event_type.as_str());
+                assert_eq!(wire["data"]["event"]["outcome"], report["outcome"]);
+                assert!(lucidos_scheduler::scheduler::trigger_dispatch(&live_report).is_none());
+                let completions: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM events WHERE thread_id IS NULL AND event_type = 'TriggerCompleted' \
+                 AND payload->'data'->>'trigger_id' = $1",
+            ).bind(&trigger_id).fetch_one(&pool).await.unwrap();
+                assert_eq!(completions, if success { 2 } else { 0 });
+
+                if parked {
+                    assert!(
+                        resolve_pending_question_as_canceled(&engine, thread_id, owner()).await
+                    );
+                }
+                let terminal = send(serde_json::from_value(json!({
+                "type": "ResponseGenerated", "text": "Finished the explanation", "images": [],
+            })).unwrap(), Some(anchor)).await.event_id;
+                let (status, turn, _) = snapshot().await;
+                assert_eq!(status, "idle");
+                assert_eq!(turn["lifecycle_running"], false);
+                assert_eq!(turn["terminal_id"], terminal.to_string());
+                assert_eq!(recovery().await, None);
+            }
+        }
+        drop(host);
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn a_finished_script_with_a_refused_write_asks_unless_the_folder_is_denied() {
         let (pool, db) = setup_test_db().await;
         let (engine, host, _workspace) = boot_scheduler_engine(&db).await;
@@ -1728,10 +2283,12 @@ mod user_tasks_integration {
         raise(denied).await;
         assert!(cards().await.is_empty(), "a trigger deny keeps it silent");
 
+        let mut delayed = engine.event_bus.subscribe();
         raise(config).await;
         let cards = cards().await;
         assert_eq!(cards.len(), 1);
         let (thread_id, question) = &cards[0];
+        handle_delayed_script_failure(&engine, *thread_id, &mut delayed).await;
         assert!(
             question.contains("finished without that write"),
             "{question}"
@@ -2396,6 +2953,9 @@ async fn an_unchanged_workspace_answers_not_modified() {
     lucidos_engine::test_support::teardown_test_db(&db).await;
 }
 
+#[path = "../../lucidos-engine/tests/kernel_engine/thread_users_scheduler_tests.rs"]
+mod thread_users_scheduler_cases;
+
 #[tokio::test]
 async fn durable_delivery_recovers_frozen_audiences_without_rewatching() {
     if !lucidos_engine::test_support::in_engine_child(
@@ -2407,7 +2967,7 @@ async fn durable_delivery_recovers_frozen_audiences_without_rewatching() {
     }
     let (pool, db) = setup_test_db().await;
     let (engine, _host, _workspace) = boot_scheduler_engine(&db).await;
-    lucidos_engine::engine::thread_users::scheduler_cases::durable_delivery_recovers_frozen_audiences_without_rewatching(
+    thread_users_scheduler_cases::durable_delivery_recovers_frozen_audiences_without_rewatching(
         engine.clone(),
     )
     .await;

@@ -245,31 +245,32 @@ pub struct ControlRequestBody {
     request: crate::engine::coding_agent::RungPick,
 }
 
-async fn refuse_unoffered_effort(
+async fn refuse_unoffered_pick(
     engine: &SharedEngine,
     thread_id: uuid::Uuid,
     pick: &crate::engine::coding_agent::RungPick,
 ) -> Result<(), String> {
     use crate::engine::coding_agent::RungPick;
-    let (model, effort) = match pick {
-        RungPick::SetModel {
-            model,
-            effort: Some(effort),
-        } => (Some(model.clone()), effort),
-        RungPick::SetModel { effort: None, .. } => return Ok(()),
-        RungPick::SetReasoningEffort { effort } => {
-            (engine.cc_thread_settings(thread_id).await.0, effort)
-        }
-    };
     let agent = engine
         .thread_coding_agent(thread_id)
         .await
-        .map_err(|error| error.to_string())?;
-    match engine.agent_registry().validate_effort(
-        &agent.agent_id(),
-        model.as_deref(),
-        Some(effort),
-    )? {
+        .map_err(|error| error.to_string())?
+        .agent_id();
+    let registry = engine.agent_registry();
+    let (model, effort) = match pick {
+        RungPick::SetModel { model, effort } => {
+            registry.validate_model_id(&agent, model)?;
+            (Some(model.clone()), effort.as_deref())
+        }
+        RungPick::SetReasoningEffort { effort } => (
+            engine.cc_thread_settings(thread_id).await.0,
+            Some(effort.as_str()),
+        ),
+    };
+    let Some(effort) = effort else {
+        return Ok(());
+    };
+    match registry.validate_effort(&agent, model.as_deref(), Some(effort))? {
         Some(_) => Ok(()),
         None => Err("reasoning_effort must name a level".to_string()),
     }
@@ -292,7 +293,7 @@ pub async fn coding_agent_control(
     )
     .await
     .map_err(|e| ApiError::new(e.status_code(), e.to_string()))?;
-    refuse_unoffered_effort(&state.engine, thread_id, &body.request)
+    refuse_unoffered_pick(&state.engine, thread_id, &body.request)
         .await
         .map_err(ApiError::bad_request)?;
     let actor = super::actor::user_actor(&headers, None);

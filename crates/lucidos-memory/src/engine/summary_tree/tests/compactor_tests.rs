@@ -1943,22 +1943,23 @@ async fn an_outgrown_merge_over_an_agent_prompt_is_rebuilt() {
     teardown_test_db(&db_name).await;
 }
 
-const PRICED_MODEL: &str = "gpt-6.1-sol";
+const PRICED_MODEL: &str = "gpt-6.2-sol";
+const FLEX_MODEL: &str = "gpt-6.1-sol";
 
-fn priced_call_usd(tier: Option<crate::llm::ServiceTier>) -> f64 {
+fn call_usd_on(model: &str, tier: Option<crate::llm::ServiceTier>) -> f64 {
     let answer = line_response(String::new()).usage.unwrap_or_default();
     let tokens = crate::engine::summary_tree::compactor_models::Tokens {
         input: f64::from(answer.input_tokens),
         output: f64::from(answer.output_tokens),
         ..Default::default()
     };
-    crate::engine::summary_tree::compactor_models::priced(PRICED_MODEL)
-        .expect("priced")
-        .usd(tokens, tier)
+    let price = crate::llm::model_prices::price_of(model).expect("priced");
+    crate::engine::summary_tree::compactor_models::call_usd(price, tokens, tier)
 }
 
 struct PricedDeps {
     provider: Arc<EchoProvider>,
+    model: &'static str,
     cap_usd: f64,
     flex: bool,
 }
@@ -1970,7 +1971,7 @@ impl CompactorDeps for PricedDeps {
     async fn model(&self) -> Result<CompactionModel, String> {
         Ok(CompactionModel {
             provider: self.provider.clone(),
-            model: PRICED_MODEL.to_string(),
+            model: self.model.to_string(),
             effort: Some(COMPACTOR_EFFORT.to_string()),
             deadline: Duration::from_secs(5),
             lane: TEST_LANE.to_string(),
@@ -1985,7 +1986,7 @@ impl CompactorDeps for PricedDeps {
     async fn backfill_estimate(&self) -> Result<StartEstimate, String> {
         use crate::engine::summary_tree::{Bounds, EffortCost};
         Ok(StartEstimate {
-            model: PRICED_MODEL.to_string(),
+            model: self.model.to_string(),
             effort: Some(COMPACTOR_EFFORT.to_string()),
             calls: Bounds { low: 1, high: 50 },
             cost: Some(EffortCost {
@@ -2010,6 +2011,7 @@ impl CompactorDeps for PricedDeps {
 fn priced(provider: &Arc<EchoProvider>, cap_usd: f64) -> Arc<PricedDeps> {
     Arc::new(PricedDeps {
         provider: provider.clone(),
+        model: PRICED_MODEL,
         cap_usd,
         flex: false,
     })
@@ -2018,6 +2020,7 @@ fn priced(provider: &Arc<EchoProvider>, cap_usd: f64) -> Arc<PricedDeps> {
 fn priced_on_flex(provider: &Arc<EchoProvider>, cap_usd: f64) -> Arc<PricedDeps> {
     Arc::new(PricedDeps {
         provider: provider.clone(),
+        model: FLEX_MODEL,
         cap_usd,
         flex: true,
     })
@@ -2064,7 +2067,7 @@ async fn a_backfill_opens_one_episode_and_closes_it_with_what_it_spent() {
         .as_f64()
         .unwrap();
     assert!(
-        (spent - calls * priced_call_usd(None)).abs() < 1e-9,
+        (spent - calls * call_usd_on(PRICED_MODEL, None)).abs() < 1e-9,
         "spent {spent} for {calls} calls"
     );
     teardown_test_db(&db_name).await;
@@ -2087,7 +2090,11 @@ async fn a_backfill_holds_at_its_cap_until_a_raise() {
     let (bus, _rx) = EventBus::new(pool.clone());
     let fixture = seed_workspace(&pool, &bus).await;
     let provider = Arc::new(EchoProvider::new());
-    let c = compactor(&pool, &bus, priced(&provider, priced_call_usd(None) / 2.0));
+    let c = compactor(
+        &pool,
+        &bus,
+        priced(&provider, call_usd_on(PRICED_MODEL, None) / 2.0),
+    );
 
     run_to_rest(&c).await;
     let progress = c
@@ -2125,13 +2132,17 @@ async fn a_restart_keeps_a_held_backfill_held() {
     run_to_rest(&compactor(
         &pool,
         &bus,
-        priced(&first, priced_call_usd(None) / 2.0),
+        priced(&first, call_usd_on(PRICED_MODEL, None) / 2.0),
     ))
     .await;
     assert_eq!(count_events(&pool, "TreeBackfillCapReached").await, 1);
 
     let second = Arc::new(EchoProvider::new());
-    let restarted = compactor(&pool, &bus, priced(&second, priced_call_usd(None) / 2.0));
+    let restarted = compactor(
+        &pool,
+        &bus,
+        priced(&second, call_usd_on(PRICED_MODEL, None) / 2.0),
+    );
     run_to_rest(&restarted).await;
     assert_eq!(second.calls.load(Ordering::SeqCst), 0);
     assert!(restarted.backfill_progress().unwrap().held);
@@ -2146,7 +2157,11 @@ async fn live_work_goes_on_while_the_backfill_is_held() {
     let (bus, _rx) = EventBus::new(pool.clone());
     seed_workspace(&pool, &bus).await;
     let provider = Arc::new(EchoProvider::new());
-    let c = compactor(&pool, &bus, priced(&provider, priced_call_usd(None) / 2.0));
+    let c = compactor(
+        &pool,
+        &bus,
+        priced(&provider, call_usd_on(PRICED_MODEL, None) / 2.0),
+    );
     run_to_rest(&c).await;
     assert!(c.backfill_progress().unwrap().held);
 
@@ -2196,8 +2211,13 @@ async fn backfill_calls_ask_for_flex_and_cost_the_flex_rate() {
     let spent = newest_data(&pool, "TreeBackfillEnded").await["spent_usd"]
         .as_f64()
         .unwrap();
+    let flex_call = call_usd_on(FLEX_MODEL, Some(crate::llm::ServiceTier::Flex));
     assert!(
-        (spent - calls * priced_call_usd(Some(crate::llm::ServiceTier::Flex))).abs() < 1e-9,
+        flex_call < call_usd_on(FLEX_MODEL, None),
+        "Flex is discounted"
+    );
+    assert!(
+        (spent - calls * flex_call).abs() < 1e-9,
         "{spent} for {calls} calls"
     );
     let flex_captures: i64 = sqlx::query_scalar(
@@ -2321,7 +2341,8 @@ async fn an_episode_that_failed_to_open_at_seed_opens_before_the_first_call() {
     let deps = Arc::new(LateEstimateDeps {
         priced: PricedDeps {
             provider: provider.clone(),
-            cap_usd: priced_call_usd(None) / 2.0,
+            model: PRICED_MODEL,
+            cap_usd: call_usd_on(PRICED_MODEL, None) / 2.0,
             flex: false,
         },
         failed_once: AtomicBool::new(false),
@@ -2378,6 +2399,7 @@ async fn a_seed_with_nothing_owed_closes_the_open_episode() {
 
     let stray = PricedDeps {
         provider: provider.clone(),
+        model: PRICED_MODEL,
         cap_usd: 100.0,
         flex: false,
     };

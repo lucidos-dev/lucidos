@@ -62,6 +62,7 @@ The `push_notifications` **preference** (the "on" switch in settings) only recor
 - Both rows go through one entry point, `setDevicePushEnabled` in `store/actions/push.ts`. So does the `PushNotificationRequested` prompt `preferences(action="set", key="push_notifications", value="enabled")` raises.
 - The browser handshake runs first. A refused permission leaves the flag off rather than recording an opt-in the OS will never honour.
 - Turning it on **from a phone** also offers to turn it off on the user's OTHER phones and tablets. One notification then stops buzzing several handsets. A desktop is never part of that offer, since a laptop and a phone are complementary surfaces. Cancelling leaves every device as it was.
+- After enabling push on this device, Lucidos offers the official **Notify When Needed** plugin. It runs after any phone-silencing offer. Lucidos skips the offer when the plugin is installed, a trigger listens for `UserQuestionAsked`, or `notify_when_needed_offer` is `declined`. **Settings → Appearance & Behavior → Notifications** also carries a **Notify When Needed** row to open the install panel anytime.
 
 ### Remote workspace web push
 

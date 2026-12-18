@@ -99,6 +99,27 @@ async fn a_machine_made_workspace_writes_inside_read_write_but_never_a_secret() 
         .execute(&mut conn)
         .await
         .unwrap();
+    let generation = crate::core::store::EventHistoryStamp::read(&pool)
+        .await
+        .unwrap()
+        .generation;
+    sqlx::raw_sql(
+        "BEGIN READ WRITE; \
+         INSERT INTO events (id, event_type, aggregate, aggregate_id, payload) \
+            VALUES (gen_random_uuid(), 'AgentHistoryFixture', 'test', 'test', '{}'); \
+         DELETE FROM events WHERE event_type = 'AgentHistoryFixture'; \
+         COMMIT;",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::core::store::EventHistoryStamp::read(&pool)
+            .await
+            .unwrap()
+            .generation,
+        generation + 2,
+    );
     let secret_write = sqlx::raw_sql(
         "BEGIN READ WRITE; \
          UPDATE credentials SET auth_value = 'x'; \
@@ -141,6 +162,8 @@ async fn a_machine_made_role_cannot_write_restore_authority_or_human_only_prefer
          VALUES (gen_random_uuid(), 'snap', now(), 0)"
             .into(),
         "DELETE FROM snapshot_restore_boundary".into(),
+        "UPDATE event_history_generation SET generation = 0".into(),
+        "DELETE FROM event_history_generation".into(),
     ] {
         let result =
             sqlx::raw_sql(&format!("BEGIN READ WRITE; {statement}; COMMIT;")).execute(&mut conn).await;

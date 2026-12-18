@@ -103,6 +103,8 @@ pub async fn doer_for(pool: &sqlx::PgPool, thread_id: Uuid) -> ThreadDoer {
     }
 }
 
+pub const AUDIBLE_FRAME_ENERGY: f64 = 0.001;
+
 /// Fixed 24 kHz mono PCM16 audio format shared across both voice directions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioFormat {
@@ -141,8 +143,21 @@ impl From<AudioFormat> for AudioSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientControl {
-    BargeIn,
-    CallerStartedSpeaking,
+    BargeIn {
+        reply: Option<u64>,
+    },
+    PlaybackStopped {
+        reply: u64,
+        played_ms: u64,
+    },
+    CutQuiet {
+        reply: u64,
+    },
+    /// `over_reply` names the reply whose audio the device was playing.
+    CallerStartedSpeaking {
+        #[serde(default)]
+        over_reply: Option<u64>,
+    },
     HangUp,
 }
 
@@ -150,14 +165,33 @@ pub enum ClientControl {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
-    SessionStarted { audio: AudioSpec },
-    UserTranscript { text: String },
-    UserTurnEnded { transcript: String },
-    TalkerTranscript { text: String },
-    TalkerTurnEnded,
+    SessionStarted {
+        audio: AudioSpec,
+    },
+    UserTranscript {
+        text: String,
+    },
+    UserTurnEnded {
+        transcript: String,
+    },
+    TalkerTranscript {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_event_id: Option<Uuid>,
+    },
+    TalkerTurnEnded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split_after_ms: Option<u64>,
+    },
     Interrupted,
-    SessionEnded { reason: VoiceSessionEndReason },
-    Error { message: String },
+    SessionEnded {
+        reason: VoiceSessionEndReason,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// Incoming caller frames delivered by a [`CallTransport`].
@@ -177,7 +211,29 @@ pub trait CallTransport: Send {
     async fn send_frame(&mut self, frame: ServerFrame) -> Result<(), BoxError>;
 }
 
-/// A voice call prepared before WebSocket upgrade, ready to drive a transport.
+/// The client buffers its microphone until SessionStarted. A caller that
+/// leaves during setup releases its slot without waiting for the provider.
+pub async fn setup_stage<T>(
+    transport: &mut dyn CallTransport,
+    stage: &str,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        result = tokio::time::timeout(std::time::Duration::from_secs(15), work) => match result {
+            Ok(value) => Some(value),
+            Err(_) => {
+                let _ = transport.send_frame(ServerFrame::Error {
+                    message: format!("Timed out waiting for {stage}. Try calling again."),
+                }).await;
+                None
+            }
+        },
+        _ = transport.recv() => None,
+    }
+}
+
+/// A voice call prepared after WebSocket upgrade, ready to drive a transport.
 #[async_trait]
 pub trait PreparedVoiceCall: Send {
     async fn run(
@@ -190,13 +246,34 @@ pub trait PreparedVoiceCall: Send {
     );
 }
 
+#[derive(Debug)]
+pub enum VoiceSetupError {
+    MissingModel,
+    ProviderConfiguration(String),
+    ReadLanguage,
+    Unavailable,
+}
+
+impl VoiceSetupError {
+    pub fn caller_message(&self) -> &'static str {
+        match self {
+            Self::MissingModel => "No voice model is configured. Set one in Settings.",
+            Self::ProviderConfiguration(_) => {
+                "The voice provider is not configured. Check Providers in Settings."
+            }
+            Self::ReadLanguage => "Could not read the voice language. Try calling again.",
+            Self::Unavailable => "The voice service is unavailable. Try calling again.",
+        }
+    }
+}
+
 /// Root-registered host driving `/api/v1/voice` sessions from `lucidos-voice`.
 #[async_trait]
 pub trait VoiceCallHost: Send + Sync {
     async fn prepare_call(
         &self,
         engine: &Arc<LucidosEngine>,
-    ) -> Result<Box<dyn PreparedVoiceCall>, String>;
+    ) -> Result<Box<dyn PreparedVoiceCall>, VoiceSetupError>;
 }
 
 impl LucidosEngine {
@@ -213,88 +290,4 @@ impl LucidosEngine {
 pub fn format_local_time(tz: &str, now: DateTime<Utc>, fmt: &str) -> Option<String> {
     let zone = tz.parse::<chrono_tz::Tz>().ok()?;
     Some(now.with_timezone(&zone).format(fmt).to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::{setup_test_db, teardown_test_db};
-
-    #[test]
-    fn a_thread_holds_one_session_at_a_time() {
-        let sessions = LiveVoiceSessions::new();
-        let thread = Uuid::new_v4();
-        let first = sessions.claim(thread, Uuid::new_v4());
-        assert!(first.is_some());
-        assert!(sessions.claim(thread, Uuid::new_v4()).is_none());
-    }
-
-    #[test]
-    fn dropping_the_slot_frees_the_thread() {
-        let sessions = LiveVoiceSessions::new();
-        let thread = Uuid::new_v4();
-        drop(sessions.claim(thread, Uuid::new_v4()));
-        assert!(sessions.claim(thread, Uuid::new_v4()).is_some());
-    }
-
-    #[test]
-    fn two_threads_can_each_hold_a_call() {
-        let sessions = LiveVoiceSessions::new();
-        let a = sessions.claim(Uuid::new_v4(), Uuid::new_v4());
-        let b = sessions.claim(Uuid::new_v4(), Uuid::new_v4());
-        assert!(a.is_some(), "the first thread takes its slot");
-        assert!(b.is_some(), "a second thread is not blocked by the first");
-    }
-
-    async fn a_thread(pool: &sqlx::PgPool, source: &str, state: &str) -> Uuid {
-        let thread_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO thread_summaries (thread_id, source, state) VALUES ($1, $2, $3)")
-            .bind(thread_id)
-            .bind(source)
-            .bind(state)
-            .execute(pool)
-            .await
-            .expect("create the thread");
-        thread_id
-    }
-
-    #[tokio::test]
-    async fn a_threads_source_names_who_holds_it() {
-        let (pool, db_name) = setup_test_db().await;
-
-        for state in ["composing", "active"] {
-            assert_eq!(
-                doer_for(&pool, a_thread(&pool, "chat", state).await).await,
-                ThreadDoer::LucidosAgent
-            );
-            assert_eq!(
-                doer_for(&pool, a_thread(&pool, "claude_code", state).await).await,
-                ThreadDoer::CodingAgent
-            );
-        }
-
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_trigger_thread_is_the_lucidos_agents() {
-        let (pool, db_name) = setup_test_db().await;
-        let thread_id = a_thread(&pool, "trigger", "active").await;
-
-        assert_eq!(doer_for(&pool, thread_id).await, ThreadDoer::LucidosAgent);
-
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_missing_thread_is_its_own_answer() {
-        let (pool, db_name) = setup_test_db().await;
-
-        assert_eq!(
-            doer_for(&pool, Uuid::new_v4()).await,
-            ThreadDoer::NoSuchThread
-        );
-
-        teardown_test_db(&db_name).await;
-    }
 }

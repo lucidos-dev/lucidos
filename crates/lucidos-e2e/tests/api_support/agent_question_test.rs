@@ -1,6 +1,6 @@
 use crate::support::{
     base_url, commit_on_new_branch, count_events_of_type, db_url, git, insert_session_started,
-    seed_cc_thread_summary, seed_chat_thread_summary, user_client,
+    seed_cc_thread_summary, seed_chat_thread_summary, seed_open_card, user_client,
 };
 use uuid::Uuid;
 
@@ -26,16 +26,7 @@ async fn insert_user_question_asked_on(
         ],
         "channel": "claude_code",
     });
-    sqlx::query(
-        "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created, thread_id) \
-         VALUES ($1, 'thread', $2::text, 'UserQuestionAsked', $3, NOW(), $2)"
-    )
-    .bind(Uuid::new_v4())
-    .bind(thread_id)
-    .bind(payload)
-    .execute(pool)
-    .await
-    .expect("failed to insert UserQuestionAsked");
+    seed_open_card(pool, thread_id, "UserQuestionAsked", payload).await;
 }
 
 async fn insert_chat_user_question_asked(pool: &sqlx::PgPool, thread_id: Uuid, tool_use_id: &str) {
@@ -51,16 +42,7 @@ async fn insert_chat_user_question_asked(pool: &sqlx::PgPool, thread_id: Uuid, t
         ],
         "channel": "chat",
     });
-    sqlx::query(
-        "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created, thread_id) \
-         VALUES ($1, 'thread', $2::text, 'UserQuestionAsked', $3, NOW(), $2)"
-    )
-    .bind(Uuid::new_v4())
-    .bind(thread_id)
-    .bind(payload)
-    .execute(pool)
-    .await
-    .expect("failed to insert chat UserQuestionAsked");
+    seed_open_card(pool, thread_id, "UserQuestionAsked", payload).await;
 }
 
 fn answer_question_url(thread_id: Uuid) -> String {

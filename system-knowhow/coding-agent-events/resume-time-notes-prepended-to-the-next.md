@@ -81,7 +81,7 @@ run:
   intent: "Notify me when the coding agent has a question waiting for me. The push should deep-link straight to the question: tapping it takes me to the originating thread and pulses the question card on land."
 ```
 
-The `tap` + `event_id` pair makes the push deep-link: the tap opens the originating thread *and* pulses the matching event card. Without them the push opens the inbox modal. See `triggers.md` for the full pattern.
+An explicit `navigate` tap with `to: { target: 'thread', id: '<thread_id>', event_id: '<event_id>' }` opens the thread and pulses the question card. Setting the top-level `event_id` alongside it also marks the notification read when you are already viewing that event. If you omit `tap`, supplying both the thread and `event_id` opens that event; otherwise it opens the notification detail. See `system-knowhow/triggers/actor.md` § "Notification routing" for the full pattern.
 
 To scope to a specific coding-agent session, add a per-entry `condition`:
 

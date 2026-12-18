@@ -188,6 +188,23 @@ describe('shouldTypeToFocusPrompt (bare-typing → prompt textarea)', () => {
   it('types Space to the prompt when the transcript is NOT focused (unchanged)', () => {
     expect(shouldTypeToFocusPrompt(ev({ key: ' ' }), { mobile: false, overlayOpen: false })).toBe(true);
   });
+
+  it('does NOT steal keys when another pane (content or drawer) is focused', () => {
+    expect(shouldTypeToFocusPrompt(ev(), { mobile: false, overlayOpen: false, focusedPane: 'content' })).toBe(false);
+    expect(shouldTypeToFocusPrompt(ev(), { mobile: false, overlayOpen: false, focusedPane: 'drawer' })).toBe(false);
+    expect(shouldTypeToFocusPrompt(ev(), { mobile: false, overlayOpen: false, focusedPane: 'thread' })).toBe(true);
+  });
+
+  it('does NOT steal keys whose target is inside the content pane or drawer even if focusedPane has not updated', () => {
+    const inside = (cls: string) =>
+      ({ closest: (sel: string) => (sel.split(',').some((s) => s.trim() === cls) ? {} : null) }) as unknown as EventTarget;
+    const inContent = inside('.pane-content');
+    const inDrawer = inside('.thread-drawer');
+    const inThread = inside('.pane-thread');
+    expect(shouldTypeToFocusPrompt({ ...ev(), target: inContent }, { mobile: false, overlayOpen: false, focusedPane: 'thread' })).toBe(false);
+    expect(shouldTypeToFocusPrompt({ ...ev(), target: inDrawer }, { mobile: false, overlayOpen: false, focusedPane: 'thread' })).toBe(false);
+    expect(shouldTypeToFocusPrompt({ ...ev(), target: inThread }, { mobile: false, overlayOpen: false, focusedPane: 'thread' })).toBe(true);
+  });
 });
 
 describe('classifyChord (host keydowns, app-frame forwards, the PDF preview)', () => {

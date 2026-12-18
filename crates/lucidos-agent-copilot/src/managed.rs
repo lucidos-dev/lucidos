@@ -63,7 +63,7 @@ pub fn resolve_for_turn(root: &Path, override_path: Option<&str>) -> Result<Bina
         )?
         .ok_or_else(|| {
             InstallError::InvalidInstall(
-                "Install Copilot in Settings → Coding agents before starting a Copilot thread"
+                "Install Copilot in Settings → Coding Agents before starting a Copilot thread"
                     .into(),
             )
         })

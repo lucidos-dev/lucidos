@@ -404,7 +404,6 @@ fn system_changes_updated_matches_server_event_shape() {
                 }),
             },
             landing_lane: Default::default(),
-            main_check: Default::default(),
         }),
         aggregate: None,
         depth: 0,
@@ -432,10 +431,13 @@ fn system_changes_updated_matches_server_event_shape() {
             "lander_eligible": false,
         })
     );
-    assert_eq!(
-        json["data"]["main_check"],
-        serde_json::json!({ "state": "idle" })
-    );
+    assert!(json["data"].get("main_check").is_none());
+    let mut legacy = json;
+    legacy["data"]["main_check"] = serde_json::json!({ "state": "idle" });
+    assert!(matches!(
+        serde_json::from_value::<SystemEvent>(legacy).unwrap(),
+        SystemEvent::ChangesUpdated { .. }
+    ));
 }
 
 #[test]
@@ -743,55 +745,6 @@ fn reserved_type_names_match_event_type() {
             restart_required: false,
             apply_estimates: Default::default(),
             landing_lane: Default::default(),
-            main_check: Default::default(),
-        },
-        MainCheckStarted {
-            check_id: Uuid::nil(),
-            from_sha: "a".into(),
-            to_sha: "b".into(),
-        },
-        MainCheckRunLinked {
-            check_id: Uuid::nil(),
-            run_url: "u".into(),
-            branch: "e2e/x".into(),
-        },
-        MainCheckPassed {
-            check_id: Uuid::nil(),
-            fix_thread_id: None,
-            run_url: None,
-            flaky: Vec::new(),
-            flaky_fix_thread_id: None,
-        },
-        MainCheckFailed {
-            check_id: Uuid::nil(),
-            summary: "s".into(),
-            tail: String::new(),
-            failures: Vec::new(),
-            run_url: None,
-            fix_thread_id: Uuid::nil(),
-            superseded_by_fix: None,
-        },
-        MainCheckRepairStarted {
-            check_id: Uuid::nil(),
-            fix_thread_id: Uuid::nil(),
-            started_by: crate::engine::thread_events::main_check::MainRepairStartedBy::Auto,
-            actor: None,
-        },
-        MainCheckAbandoned {
-            check_id: Uuid::nil(),
-            reason: "r".into(),
-            run_url: None,
-        },
-        MainCheckSuperseded {
-            check_id: Uuid::nil(),
-            to_sha: "c".into(),
-            run_url: None,
-        },
-        MainCheckRedClosed {
-            check_id: Uuid::nil(),
-            reason: crate::engine::thread_events::main_check::RedCloseReason::Closed,
-            fix_thread_id: None,
-            actor: None,
         },
         BackupProgress {
             phase: "p".into(),
@@ -1079,6 +1032,50 @@ fn a_live_generate_image_call_keeps_the_prompt_its_image_is_described_by() {
     });
     assert_eq!(event["args"]["prompt"], "a red bicycle");
     assert!(event.get("args_stripped").is_none());
+}
+
+#[test]
+fn all_historical_main_check_events_still_read() {
+    use serde_json::json;
+    let id = Uuid::nil();
+    let failure = json!({"suite": "engine", "name": "sample", "detail": "failed assertion"});
+    for (name, data) in [
+        (
+            "MainCheckStarted",
+            json!({"check_id": id, "from_sha": "a", "to_sha": "b"}),
+        ),
+        (
+            "MainCheckRunLinked",
+            json!({"check_id": id, "run_url": "u", "branch": "e2e/x"}),
+        ),
+        (
+            "MainCheckPassed",
+            json!({"check_id": id, "flaky": [failure.clone()]}),
+        ),
+        (
+            "MainCheckFailed",
+            json!({"check_id": id, "summary": "s", "tail": "t", "failures": [failure], "fix_thread_id": id}),
+        ),
+        (
+            "MainCheckRepairStarted",
+            json!({"check_id": id, "fix_thread_id": id, "started_by": "fix-now"}),
+        ),
+        ("MainCheckAbandoned", json!({"check_id": id, "reason": "r"})),
+        (
+            "MainCheckSuperseded",
+            json!({"check_id": id, "to_sha": "c", "factory_handoff": true}),
+        ),
+        (
+            "MainCheckRedClosed",
+            json!({"check_id": id, "reason": "closed"}),
+        ),
+    ] {
+        let record = json!({"type": name, "data": data});
+        let event: SystemEvent = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(event.event_type(), name);
+        assert!(SystemEvent::is_reserved_type_name(name));
+        assert_eq!(serde_json::to_value(&event).unwrap(), record);
+    }
 }
 
 #[test]

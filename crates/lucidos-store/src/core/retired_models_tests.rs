@@ -12,7 +12,7 @@ struct Retirement {
 }
 
 fn retire_call() -> regex::Regex {
-    regex::Regex::new(r"(?m)^SELECT retire_model\('([^']+)',\s*'([^']+)',\s*ARRAY\[([^\]]*)\]\);")
+    regex::Regex::new(r"(?m)^SELECT retire_model\('([^']+)',\s*'([^']+)',\s*ARRAY\[([^\]]*)\]\)")
         .unwrap()
 }
 
@@ -36,6 +36,10 @@ const LATER_ROUTE_MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/20261109174659_add_chatgpt_plan_routes_to_gpt_models.sql"),
     include_str!("../../migrations/20261128093000_add_github_copilot_routes.sql"),
 ];
+
+const RETIRE_DEPRECATED_GEMINI: &str = include_str!(
+    "../../migrations/20261217084010_retire_deprecated_gemini_and_strip_copilot_routes.sql"
+);
 
 const LAST_UNSELF_SEEDED_MIGRATION: &str = "20261018074151";
 
@@ -245,6 +249,10 @@ mod guard_tests {
         for later in LATER_ROUTE_MIGRATIONS {
             sqlx::raw_sql(later).execute(&pool).await.unwrap();
         }
+        sqlx::raw_sql(RETIRE_DEPRECATED_GEMINI)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         assert_eq!(snapshot(pool.clone(), successors.clone()).await, before);
         let fable = ModelStore::get(&pool, "claude-fable-5")
@@ -275,12 +283,27 @@ mod guard_tests {
             ("claude-opus-4-6[1m]", "claude-opus-5-5"),
             ("claude-sonnet-4-6[1m]", "claude-sonnet-5-5"),
             ("claude-haiku-4-5", "claude-haiku-5-5"),
-            ("gemini-3-flash-preview", "gemini-3.8-flash"),
+            ("gemini-3-flash-preview", "gemini-4-hydrogen"),
+            ("gemini-3.5-flash", "gemini-4-hydrogen"),
+            ("gemini-3.1-flash-lite", "gemini-4-hydrogen"),
+            ("gemini-3.8-flash", "gemini-4-hydrogen"),
+            ("gemini-4-argon", "gemini-4-carbon"),
             ("gpt-5.4-mini", "gpt-6-luna"),
             ("gpt-5.6-luna", "gpt-6-luna"),
-            ("gpt-5.6-sol", "gpt-6.1-sol"),
-            ("gpt-5.6-terra", "gpt-6.1-sol"),
-            ("gpt-5.5-pro", "gpt-6-astra"),
+            ("gemini-3.1-pro-preview", "gemini-4-neon"),
+            ("grok-4.20", "grok-4.6"),
+            ("gpt-5.6-sol", "gpt-6.2-sol"),
+            ("gpt-5.6-terra", "gpt-6.2-sol"),
+            ("gpt-5.5", "gpt-6.2-sol"),
+            ("gpt-5.4", "gpt-6.2-sol"),
+            ("gpt-6.1-sol", "gpt-6.2-sol"),
+            ("gpt-5.3-codex", "gpt-6.2-sol"),
+            ("gpt-5.3-codex-spark", "gpt-6.2-sol"),
+            ("gpt-5.2-codex", "gpt-6.2-sol"),
+            ("gpt-5.5-pro", "gpt-6.3-astra"),
+            ("gpt-6-astra", "gpt-6.3-astra"),
+            ("grok-4.5", "grok-4.6"),
+            ("grok-4.3", "grok-4.6"),
             ("claude-fable-5-1[1m]", "claude-fable-5-1"),
             ("claude-opus-5-5[1m]", "claude-opus-5-5"),
             ("claude-sonnet-5-5[1m]", "claude-sonnet-5-5"),
@@ -291,6 +314,183 @@ mod guard_tests {
                 .unwrap_or_else(|| panic!("no migration retires {old}"));
             assert_eq!(r.successor, successor, "{old}");
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_retirement_recovers_missing_successors_on_upgrade() {
+        let (pool, db_name) = setup_test_db().await;
+        for id in ["gemini-4-hydrogen", "gemini-4-carbon"] {
+            sqlx::query("DELETE FROM models WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO preferences (key, value) VALUES \
+             ('chat_model', 'gemini-4-argon'), ('trigger_model', 'gemini-3.8-flash'), \
+             ('model_copilot', 'gemini-4-argon')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(RETIRE_DEPRECATED_GEMINI)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (id, effort, providers) in [
+            (
+                "gemini-4-hydrogen",
+                "high",
+                &["github-copilot", "vertex", "openrouter"][..],
+            ),
+            (
+                "gemini-4-carbon",
+                "medium",
+                &["github-copilot", "vertex"][..],
+            ),
+        ] {
+            let model = ModelStore::get(&pool, id).await.unwrap().unwrap();
+            assert!(model.vision);
+            assert_eq!(model.default_effort.as_deref(), Some(effort));
+            assert_eq!(
+                model
+                    .routes
+                    .iter()
+                    .map(|r| r.provider.as_str())
+                    .collect::<Vec<_>>(),
+                providers
+            );
+        }
+        for (key, expected) in [
+            (prefs::CHAT_MODEL.key(), "gemini-4-carbon"),
+            (prefs::TRIGGER_MODEL.key(), "gemini-4-hydrogen"),
+            ("model_copilot", "gemini-4-argon"),
+        ] {
+            let value: String = sqlx::query_scalar("SELECT value FROM preferences WHERE key = $1")
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(value, expected, "{key}");
+        }
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn copilot_route_removal_never_reopens_a_route_the_workspace_deleted() {
+        let (pool, db_name) = setup_test_db().await;
+        sqlx::query(
+            "UPDATE models SET routes = $1, preferred_provider = 'github-copilot' WHERE id = 'grok-4.6'",
+        )
+        .bind(serde_json::json!([{"provider": "github-copilot", "context_window": 500000}]))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE models SET routes = $1, preferred_provider = 'github-copilot' WHERE id = 'gemini-4-argon'")
+            .bind(serde_json::json!([
+                {"provider": "github-copilot", "context_window": 1048576},
+                {"provider": "vertex", "context_window": 1048576}
+            ]))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(RETIRE_DEPRECATED_GEMINI)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let grok = ModelStore::get(&pool, "grok-4.6").await.unwrap().unwrap();
+        assert_eq!(grok.preferred_provider.as_deref(), Some("github-copilot"));
+        assert_eq!(grok.routes.len(), 1);
+        assert_eq!(grok.routes[0].provider, "github-copilot");
+        assert_eq!(grok.routes[0].context_window, Some(500_000));
+        let argon = ModelStore::get(&pool, "gemini-4-argon")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(argon.preferred_provider.is_none());
+        assert_eq!(argon.routes.len(), 1);
+        assert_eq!(argon.routes[0].provider, "vertex");
+        assert_eq!(argon.routes[0].context_window, Some(1_048_576));
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_retirement_never_moves_pins_to_a_user_owned_successor() {
+        let (pool, db_name) = setup_test_db().await;
+        sqlx::raw_sql(
+            "UPDATE models SET source = 'user', label = 'Custom' WHERE id = 'gemini-4-hydrogen'; \
+             UPDATE models SET successor = NULL WHERE id = 'gemini-3.8-flash'; \
+             INSERT INTO preferences (key, value) VALUES ('chat_model', 'gemini-3.8-flash');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(RETIRE_DEPRECATED_GEMINI)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let flash = ModelStore::get(&pool, "gemini-3.8-flash")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(flash.successor.is_none());
+        let custom = ModelStore::get(&pool, "gemini-4-hydrogen")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!custom.is_builtin());
+        assert_eq!(custom.label, "Custom");
+        let value: String =
+            sqlx::query_scalar("SELECT value FROM preferences WHERE key = 'chat_model'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(value, "gemini-3.8-flash");
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_retirement_leaves_a_user_owned_predecessor_and_its_pin_alone() {
+        let (pool, db_name) = setup_test_db().await;
+        sqlx::query(
+            "UPDATE models SET source = 'user', successor = NULL WHERE id = 'gemini-4-argon'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO preferences (key, value) VALUES ('chat_model', 'gemini-4-argon')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(RETIRE_DEPRECATED_GEMINI)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let custom = ModelStore::get(&pool, "gemini-4-argon")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!custom.is_builtin() && custom.successor.is_none());
+        let value: String =
+            sqlx::query_scalar("SELECT value FROM preferences WHERE key = 'chat_model'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(value, "gemini-4-argon");
+        pool.close().await;
+        teardown_test_db(&db_name).await;
     }
 
     #[tokio::test]
@@ -392,6 +592,12 @@ mod guard_tests {
             ("reasoning_claude_code", "max"),
             ("model_codex", "gpt-5.6-sol"),
             ("reasoning_codex", "max"),
+            ("model_pi", "gpt-6.1-sol"),
+            ("reasoning_pi", "xhigh"),
+            ("model_copilot", "gpt-6.1-sol"),
+            ("reasoning_copilot", "max"),
+            ("intelligence_ladder_pi", "gpt-6.1-sol=xhigh"),
+            ("intelligence_ladder_copilot", "gpt-6.1-sol=max"),
             (
                 "intelligence_ladder_claude_code",
                 "claude-sonnet-5=high, claude-opus-5=max",
@@ -444,6 +650,7 @@ mod guard_tests {
             "gpt-5.6-luna",
             "gpt-5.6-sol",
             "gpt-5.6-terra",
+            "gpt-6.1-sol",
         ] {
             sqlx::query(&retire(old)).execute(&pool).await.unwrap();
         }
@@ -463,7 +670,7 @@ mod guard_tests {
         }
         assert_eq!(
             text(pref(efforts)).await.as_deref(),
-            Some("gpt-6.1-sol=low")
+            Some("gpt-6.2-sol=low")
         );
         let draft = |thread: uuid::Uuid| {
             format!("SELECT compose_selection ->> 'model' FROM thread_summaries WHERE thread_id = '{thread}'")
@@ -726,6 +933,49 @@ mod guard_tests {
         assert!(
             prefs::parse_intelligence_ladder(&value, prefs::REASONING_EFFORTS).is_ok(),
             "{value}"
+        );
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn copilot_migration_canonicalizes_saved_wire_ids_without_duplicating_rungs() {
+        let (pool, db_name) = setup_test_db().await;
+        const MIGRATION: &str = include_str!(
+            "../../migrations/20261212221050_retire_superseded_chat_models_and_route_astra_to_copilot.sql"
+        );
+        sqlx::query(
+            "INSERT INTO preferences (key, value) VALUES \
+               ('model_copilot', E' \\tclaude-sonnet-5.5\\r\\n'), \
+               ('intelligence_ladder_copilot', \
+                E'\\tclaude-sonnet-5.5=high\\n, claude-sonnet-5-5=high, claude-opus-5.5=xhigh\\n, fusion=medium')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(MIGRATION).execute(&pool).await.unwrap();
+        sqlx::raw_sql(MIGRATION).execute(&pool).await.unwrap();
+
+        let model: String =
+            sqlx::query_scalar("SELECT value FROM preferences WHERE key = 'model_copilot'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let ladder: String = sqlx::query_scalar(
+            "SELECT value FROM preferences WHERE key = 'intelligence_ladder_copilot'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(model, "claude-sonnet-5-5");
+        assert_eq!(
+            ladder,
+            "claude-sonnet-5-5=high, claude-opus-5-5=xhigh, fusion=medium"
+        );
+        assert!(
+            prefs::parse_intelligence_ladder(&ladder, prefs::REASONING_EFFORTS).is_ok(),
+            "{ladder}"
         );
         pool.close().await;
         teardown_test_db(&db_name).await;

@@ -36,6 +36,7 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
 
 - **Review sub-threads writing workspace artifacts.** Review sub-threads are read-only and refuse file writes and approval cards.
   Flag review recipes that write reports under `data/artifacts/` instead of returning a JSON verdict (or calling `submit_review_verdict` on Pi) as **broken**.
+  Validated verdicts emit `ReviewVerdictRecorded` with finding `severity`; invalid verdicts produce no event.
 
 - **An artifact write timeout reported as delivered or refused.** Read the artifact and verify its contents before reporting delivery.
   Check `system-knowhow/lucidos-cli/subcommands.md` § `lucidos data write`.
@@ -49,7 +50,7 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
 - **Spawn diagnostics mistaken for verified attribution.** A CLI fallback note explains why a spawn arrived directly.
   Check exported attribution against `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`; the note does not verify its claimed source.
 
-- **A thread's backend taken from its spawn command.** `--coding-agent` asks for a backend, and a successor session can move the thread to Claude Code, Codex or Pi.
+- **A thread's backend taken from its spawn command.** `--coding-agent` asks for a backend. A successor session can switch it.
   Check a backend that an exported report names against the target thread's newest `SessionStarted.coding_agent`. Flag a mismatch as **stale**.
   See `system-knowhow/lucidos-cli/subcommands-12.md` § The backend may change.
 
@@ -60,7 +61,7 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
   Use the owner-approved transfer flow in `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-log prepare-host-transfer`; keep only metadata and integrity status.
   For local troubleshooting, run `lucidos diagnostic-log query` before asking for a transfer.
 
-- **Diagnostic bundles copied into artifact storage.** Flag recipes copying private inbox contents into tracked artifacts as **broken**.
+- **Diagnostic bundles copied into artifact storage.** Flag recipes copying Diagnostic inbox contents into tracked artifacts as **broken**.
   Inspect receipt metadata through `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-bundle`, without moving the bundle.
 
 - **Saved update status treated as live channel availability.** A gateway status export is a snapshot.
@@ -68,6 +69,7 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
   Flag a saved Local directory treated as proof of a usable feed as **stale**.
   A saved permission request id also proves neither approval nor a completed channel write.
   The same holds for a ladder edit's request id; see `system-knowhow/lucidos-cli/subcommands-4.md` § Editing a ladder.
+  A routed edit's request id names one workspace, and proves nothing about another.
 
 - **Ceiling handoff exports assumed to wait.** Check exported `SessionHandedOff.starts` against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos successor start`.
   Flag reports inferring next-input start from the ceiling cause alone as **stale**.
@@ -79,9 +81,11 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
   Check marker scope and lifecycle events before treating an applied plan artifact as implemented code.
   Reused approval grants permission to implement. Use a code landing as evidence of implementation.
   For an integrated sub-thread's plan, the original approval can be on its parent.
+  A prepared card id is not evidence of a pick. Check the option's bound event
+  before treating a proposal artifact as approved.
 
 - **A waking trigger grant card treated as a completed trigger run.** Setting `wake_on_grant_answer: true` only wakes the calling thread with the owner's choice.
-  Check `TriggerStarted` and artifact writes before reporting a trigger run.
+  For intent runs, check `TriggerStarted` and artifact writes. For a script retry, check `ScriptTriggerRetryFinished.outcome` for its queue entry and verify the artifact itself. The retry result does not settle a foreground turn.
 
 - For scripts generating artifacts from the workspace database, apply `system-knowhow/workspace-audit/scripts`' table-policy check without enumerating exported content.
 
@@ -93,9 +97,10 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
 - **Event exports mixed with live metadata.** Thread-scoped CLI event reads print current liveness on stderr; stdout remains historical JSON.
   Apply timing updates by wait ID when an export reconstructs active waits.
   Keep the streams separate when exporting event artifacts; see `system-knowhow/lucidos-cli/subcommands.md` § `lucidos events query`.
+  Keep sealed event projections in trigger runtime storage. Their engine key expires on restart.
 
 - **Saved main-check status treated as live repair authority.** A status export is a point-in-time report.
-  Check its conclusions against current `lucidos main-check status --json`, including the repair owner and current findings.
+  Check its repair owner and findings against the [live Factory status reader](../lucidos-cli/subcommands-10.md#reading-the-software-factory-main-check).
   Flag reports claiming a waiting repair already has a running thread as **stale**.
 
 - **Draft exports remain user content.** A single-draft CLI read includes its exact compose snapshot; list rows contain previews without that snapshot.
@@ -103,12 +108,15 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
   Flag reports claiming a list preview is the complete saved draft as **stale**. Reading or exporting a draft never authorizes submission or deletion.
   A draft whose `drafted_by` names a thread is still the owner's to send, edit or discard.
   An agent sends one only with the owner's authority (§ `lucidos threads submit-draft`).
+  Flag a report treating a refused image batch as a saved draft as **stale**; see `system-knowhow/lucidos-cli/subcommands-3.md` § `lucidos threads create-draft`.
 
 - **Filesystem removal used to delete a workspace.** Use the workspace picker to delete registered workspaces and restore from Trash.
   Flag filesystem removal as **broken** because it leaves the workspace registration and database behind.
 
 - **Snapshot archives treated as artifacts.** Check snapshot procedures against `system-knowhow/backups/workspace-snapshots.md`.
   Flag instructions to move archives into `data/artifacts/` as **broken**; the external snapshot store owns them.
+
+- **Hardening reports assuming `main` for integrated sub-threads.** Parent-forked integrated sub-threads record `fork_sha` on `SessionStarted` and resolve their diff base via `lucidos hardened base`. Flag exported diff summaries that hardcode `main` for those branches as **stale**.
 
 **Frontend preview links are live routes, not exported artifacts.** Check saved instructions against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.
 Flag second-port or preview-certificate instructions as **stale**.

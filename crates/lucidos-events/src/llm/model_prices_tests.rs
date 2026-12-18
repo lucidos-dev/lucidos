@@ -304,10 +304,14 @@ fn gemini_four_neon_uses_flat_standard_prices() {
 }
 
 #[test]
-fn gpt_6_2_launch_cards_cover_cache_and_long_context() {
+fn gpt_6_series_launch_cards_cover_cache_and_long_context() {
     let table = shipped_table();
-    for (model, input) in [("gpt-6.2-astra", 8.0), ("gpt-6.2-sol", 2.0)] {
-        let card = table.card_on(model, day("2026-11-17")).unwrap();
+    for (model, launch, input) in [
+        ("gpt-6.3-astra", "2026-12-11", 8.0),
+        ("gpt-6.2-astra", "2026-11-17", 8.0),
+        ("gpt-6.2-sol", "2026-11-17", 2.0),
+    ] {
+        let card = table.card_on(model, day(launch)).unwrap();
         assert_eq!(card.rates.uncached_in, input);
         assert_eq!(card.rates.out, input * 5.0);
         assert_eq!(card.rates.cache_read, input * 0.05);

@@ -66,9 +66,9 @@ impl RunningServer {
 
 pub use crate::ports::guard::{
     describe_dropped_mcp_tools as describe_dropped, dropped_notice, mcp_tool_char_ceiling,
-    mcp_tool_char_ceiling_for, McpBudget, McpCostTotals, McpDroppedTools, McpManagerHandle,
-    McpServerStatus, McpStartFailure, McpStartOutcome, McpStopOutcome, McpToolStatus,
-    McpToolSurface, McpToolsSource, CALLABLE_NOW,
+    mcp_tool_char_ceiling_for, McpBudget, McpContentPart, McpCostTotals, McpDroppedTools,
+    McpManagerHandle, McpServerStatus, McpStartFailure, McpStartOutcome, McpStopOutcome,
+    McpToolOutput, McpToolStatus, McpToolSurface, McpToolsSource, CALLABLE_NOW,
 };
 
 fn disabled_tool_refusal(server_id: &str, wire_name: &str) -> String {
@@ -749,7 +749,8 @@ impl McpManager {
         server_id: &str,
         tool_name: &str,
         arguments: serde_json::Value,
-    ) -> Result<(String, String, bool), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(crate::mcp::McpToolOutput, String, bool), Box<dyn std::error::Error + Send + Sync>>
+    {
         let wire_name = format!("mcp__{}__{}", server_id, tool_name);
         if let Some(refusal) = self
             .not_enabled_refusal(thread_id, server_id, &wire_name)
@@ -1173,7 +1174,8 @@ impl McpManagerHandle for McpManager {
         server_id: &str,
         tool_name: &str,
         arguments: serde_json::Value,
-    ) -> Result<(String, String, bool), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(crate::mcp::McpToolOutput, String, bool), Box<dyn std::error::Error + Send + Sync>>
+    {
         McpManager::call_tool(self, thread_id, server_id, tool_name, arguments).await
     }
 
@@ -2157,6 +2159,8 @@ while IFS= read -r line; do
       fi
       if [ -n "$STUB_CALL_FLOOD_BYTES" ]; then
         head -c "$STUB_CALL_FLOOD_BYTES" /dev/zero | tr '\000' 'x'
+      elif [ -n "$STUB_CALL_RESULT" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$STUB_CALL_RESULT"
       else
         printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"stub ran"}]}}\n' "$id"
       fi
@@ -2232,6 +2236,12 @@ done
                 .args(["-KILL", pid.as_str()])
                 .status();
             panic!("the server's grandchild {pid} outlived the stop");
+        }
+
+        fn answers_with(mut self, result: serde_json::Value) -> Self {
+            self.env
+                .insert("STUB_CALL_RESULT".to_string(), result.to_string());
+            self
         }
 
         fn slow_to_answer(mut self, seconds: u32) -> Self {
@@ -2675,7 +2685,7 @@ done
             .call_tool(thread, "stub", "alpha", serde_json::json!({}))
             .await
             .expect("an enabled tool still dispatches");
-        assert_eq!(result, "stub ran");
+        assert_eq!(result, McpToolOutput::text("stub ran"));
         assert_eq!(server_name, "Stub");
 
         crate::test_support::teardown_test_db(&db_name).await;
@@ -2748,6 +2758,68 @@ done
     }
 
     #[tokio::test]
+    async fn a_tool_result_keeps_its_images_and_their_order() {
+        let (pool, db_name) = crate::test_support::setup_test_db().await;
+        let stub = StubServer::new(&priced_tools(&["alpha"])).answers_with(serde_json::json!({
+            "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+                {"type": "resource", "resource": {"uri": "file:///x"}},
+                {"type": "image", "data": "BBBB", "mimeType": "image/jpeg"},
+            ]
+        }));
+        let (manager, _bus) = manager_with(&pool, "stub", &stub).await;
+        let thread = thread_enabling(&manager, &["stub"]).await;
+
+        let (result, _name, _auto_approve) = manager
+            .call_tool(thread, "stub", "alpha", serde_json::json!({}))
+            .await
+            .expect("the call answers");
+        assert_eq!(
+            result.parts,
+            vec![
+                McpContentPart::Text("before".into()),
+                McpContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: "AAAA".into()
+                },
+                McpContentPart::Other("[Resource content]".into()),
+                McpContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: "BBBB".into()
+                },
+            ]
+        );
+
+        crate::test_support::teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn an_error_result_with_an_image_keeps_its_text_error() {
+        let (pool, db_name) = crate::test_support::setup_test_db().await;
+        let stub = StubServer::new(&priced_tools(&["alpha"])).answers_with(serde_json::json!({
+            "isError": true,
+            "content": [
+                {"type": "text", "text": "quota exceeded"},
+                {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+            ]
+        }));
+        let (manager, _bus) = manager_with(&pool, "stub", &stub).await;
+        let thread = thread_enabling(&manager, &["stub"]).await;
+
+        let error = manager
+            .call_tool(thread, "stub", "alpha", serde_json::json!({}))
+            .await
+            .expect_err("an isError result is an error");
+        assert_eq!(
+            error.to_string(),
+            "MCP tool 'alpha' returned error: quota exceeded\n[Image: image/png (4 bytes)]"
+        );
+
+        crate::test_support::teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
     async fn a_server_whose_process_died_is_evicted_before_anything_trusts_it() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         let stub = StubServer::new(&priced_tools(&["alpha", "beta"]));
@@ -2769,7 +2841,7 @@ done
             .call_tool(thread, "stub", "alpha", serde_json::json!({}))
             .await
             .expect("a call on a dead server restarts it");
-        assert_eq!(result, "stub ran");
+        assert_eq!(result, McpToolOutput::text("stub ran"));
 
         stub.kill_and_await_stop().await;
         let status = manager.list_servers().await.unwrap().remove(0);
@@ -3263,11 +3335,11 @@ done
         };
         let (slow_result, (answered, surface)) = tokio::join!(busy, meanwhile);
 
-        assert_eq!(answered.0, "stub ran");
+        assert_eq!(answered.0, McpToolOutput::text("stub ran"));
         assert_eq!(surface.tools.len(), 2, "both servers are still offered");
         assert_eq!(
             slow_result.expect("the slow server answers in the end").0,
-            "stub ran"
+            McpToolOutput::text("stub ran")
         );
 
         crate::test_support::teardown_test_db(&db_name).await;
@@ -3288,8 +3360,14 @@ done
         );
         let elapsed = started.elapsed();
 
-        assert_eq!(first.expect("the first call answers").0, "stub ran");
-        assert_eq!(second.expect("the second call answers").0, "stub ran");
+        assert_eq!(
+            first.expect("the first call answers").0,
+            McpToolOutput::text("stub ran")
+        );
+        assert_eq!(
+            second.expect("the second call answers").0,
+            McpToolOutput::text("stub ran")
+        );
         assert!(
             elapsed >= std::time::Duration::from_millis(1800),
             "the two must queue rather than share the pipe: {elapsed:?}"
@@ -3325,7 +3403,7 @@ done
 
         assert_eq!(
             busy.expect("the call in flight still answers").0,
-            "stub ran"
+            McpToolOutput::text("stub ran")
         );
         let refused = queued.expect_err("a tool switched off mid-queue must not run");
         assert!(refused.to_string().contains("switched off"), "{refused}");
@@ -3355,7 +3433,7 @@ done
 
         assert_eq!(
             busy.expect("the call already in flight still answers").0,
-            "stub ran"
+            McpToolOutput::text("stub ran")
         );
         let refused = queued.expect_err("a call queued past a Stop must not run");
         assert!(

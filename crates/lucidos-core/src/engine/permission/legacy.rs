@@ -2,6 +2,7 @@ use uuid::Uuid;
 
 pub use super::tool_grants::AnsweredBy;
 use super::PermissionRequest;
+use crate::engine::question_park_sql::{self, OpenCard, OpenCardKind};
 use crate::engine::thread_events::{
     AllowScope, GrantOffer, OfferWithheld, QuestionOption, ThreadEvent,
     UNPROVEN_WORKSPACE_DESTRUCTION_NOTE,
@@ -172,6 +173,7 @@ impl LegacyCard {
                     widget: None,
                     quiet: false,
                     quiet_reply: None,
+                    emits: None,
                 };
                 (pick, option)
             })
@@ -188,6 +190,7 @@ impl LegacyCard {
     pub fn request(&self) -> PermissionRequest {
         PermissionRequest {
             action: self.lane.action(),
+            judge_failure: None,
             breadth: (!self.tool_name.is_empty()).then(|| self.tool_name.clone()),
             prepared: None,
             choices: self
@@ -212,6 +215,7 @@ impl LegacyCard {
     pub fn command(request_id: &str, tool_name: &str, command: &str, summary: &str) -> Self {
         Self::of(ThreadEvent::CommandPermissionRequested {
             decision_trace: None,
+            judge_failure: None,
             request_id: request_id.into(),
             tool_use_id: format!("toolu-{request_id}"),
             tool_name: tool_name.into(),
@@ -256,27 +260,24 @@ pub async fn open_cards(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
 ) -> Result<Vec<LegacyCard>, sqlx::Error> {
-    let mut cards = Vec::new();
-    for lane in LegacyLane::ALL {
-        let rows: Vec<(i64, serde_json::Value)> = sqlx::query_as(
-            "SELECT q.sequence, q.payload FROM events q \
-             WHERE q.thread_id = $1 AND q.event_type = $2 \
-               AND NOT EXISTS ( \
-                 SELECT 1 FROM events r \
-                 WHERE r.thread_id = $1 AND r.event_type = $3 \
-                   AND r.payload->>'request_id' = q.payload->>'request_id' )",
-        )
-        .bind(thread_id)
-        .bind(lane.requested_event())
-        .bind(lane.resolved_event())
-        .fetch_all(pool)
-        .await?;
-        cards.extend(rows.iter().filter_map(|(sequence, payload)| {
-            LegacyCard::from_payload(lane, thread_id, *sequence, payload)
-        }));
-    }
-    cards.sort_by_key(|card| std::cmp::Reverse(card.sequence));
-    Ok(cards)
+    Ok(cards_from_projection(
+        thread_id,
+        &question_park_sql::open_cards(pool, thread_id).await?,
+    ))
+}
+
+/// Decode permission prompts newest first.
+pub fn cards_from_projection(thread_id: Uuid, cards: &[OpenCard]) -> Vec<LegacyCard> {
+    cards
+        .iter()
+        .rev()
+        .filter_map(|card| {
+            let OpenCardKind::PermissionPrompt { lane } = card.kind else {
+                return None;
+            };
+            LegacyCard::from_payload(lane, thread_id, card.sequence, &card.payload)
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -42,7 +42,7 @@ async fn thread_held_event_wait(
     .await
 }
 
-pub(crate) const CHILD_UNPARK_EVENT_TYPES: [&str; 3] = [
+pub const CHILD_UNPARK_EVENT_TYPES: [&str; 3] = [
     "ChildReportFiled",
     "ChildThreadStopped",
     "ChildThreadDetached",

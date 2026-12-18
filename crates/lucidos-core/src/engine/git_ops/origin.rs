@@ -366,13 +366,13 @@ pub async fn follow_origin_main(locks: &MainLocks, repo_root: &Path) -> FollowOu
             return FollowOutcome::UpToDate;
         }
     }
-    let _merge = locks.lock_merge().await;
+    let _merge = locks.lock_merge_named("git_ops:follow_origin_main").await;
     let tip = match fetch_origin_main(repo_root).await {
         Ok(Some(tip)) => tip,
         Ok(None) => return FollowOutcome::UpToDate,
         Err(e) => return FollowOutcome::Unreachable(e),
     };
-    let held = locks.lock_repo().await;
+    let held = locks.lock_repo_named("git_ops:follow_origin_main").await;
     let Some(local) = super::branch_head_sha(repo_root, "main").await else {
         return FollowOutcome::Refused("could not read main".to_string());
     };

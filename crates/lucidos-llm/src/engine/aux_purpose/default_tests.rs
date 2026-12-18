@@ -15,6 +15,8 @@ const CHAT_MODEL_PURPOSES: &[ContextPurpose] = &[
     ContextPurpose::MemoryFind,
     ContextPurpose::CommandJudge,
     ContextPurpose::ReadDecision,
+    ContextPurpose::ProseHandoff,
+    ContextPurpose::VoiceAnswerCheck,
     ContextPurpose::WakeDecision,
 ];
 
@@ -45,15 +47,52 @@ fn resolved(
 }
 
 #[tokio::test]
+async fn measured_short_calls_run_hydrogen_at_low_with_the_widened_budget() {
+    let (pool, db_name) = setup_test_db().await;
+    let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
+    for provider in [
+        ProviderKind::Vertex,
+        ProviderKind::GitHubCopilot,
+        ProviderKind::OpenRouter,
+    ] {
+        for purpose in [
+            ContextPurpose::CommandJudge,
+            ContextPurpose::ReadDecision,
+            ContextPurpose::WakeDecision,
+        ] {
+            let (model, source, actual_provider) = resolved(&registry, purpose, &[provider]);
+            assert_eq!(model, "gemini-4-hydrogen");
+            assert_eq!(source, ModelSource::Default);
+            assert_eq!(actual_provider, Some(provider));
+            let route = resolve_route(&registry, &model, None, only(&[provider])).unwrap();
+            let effort = super::super::model_source(purpose)
+                .prefs()
+                .unwrap()
+                .reasoning
+                .unwrap()
+                .default_text();
+            assert_eq!(
+                crate::llm::reasoning::clamp_effort(effort, provider, &route.wire_id),
+                Some("low")
+            );
+            let budget = super::super::budget_for(purpose);
+            assert_eq!(budget.attempt_timeout.as_secs(), 30);
+            assert_eq!(budget.deadline.as_secs(), 45);
+        }
+    }
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
 async fn the_default_follows_the_configured_providers() {
     use ProviderKind::*;
     let (pool, db_name) = setup_test_db().await;
     let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
     let haiku = "claude-haiku-5-5";
-    let lite = "gemini-3.1-flash-lite";
     let luna = "gpt-6-luna";
-    let sol = "gpt-6.1-sol";
-    let flash38 = "gemini-3.8-flash";
+    let sol = "gpt-6.2-sol";
+    let hydrogen = "gemini-4-hydrogen";
     let sonnet = "claude-sonnet-5-5";
     type Row<'a> = (
         &'a [ProviderKind],
@@ -68,38 +107,38 @@ async fn the_default_follows_the_configured_providers() {
         (
             &[Vertex],
             (haiku, Vertex),
-            Some((lite, Vertex)),
+            Some((hydrogen, Vertex)),
             (haiku, Vertex),
-            (flash38, Vertex),
-            (flash38, Vertex),
-            Some((flash38, Vertex)),
+            (hydrogen, Vertex),
+            (hydrogen, Vertex),
+            Some((hydrogen, Vertex)),
         ),
         (
             &ProviderKind::ALL,
             (haiku, ClaudeGateway),
-            Some((lite, Vertex)),
+            Some((hydrogen, GitHubCopilot)),
             (luna, ChatGptPlan),
             (sol, ChatGptPlan),
-            (flash38, GitHubCopilot),
-            Some((flash38, GitHubCopilot)),
+            (hydrogen, GitHubCopilot),
+            Some((hydrogen, GitHubCopilot)),
         ),
         (
             &[Vertex, Anthropic],
             (haiku, Vertex),
-            Some((lite, Vertex)),
+            Some((hydrogen, Vertex)),
             (haiku, Vertex),
-            (flash38, Vertex),
-            (flash38, Vertex),
-            Some((flash38, Vertex)),
+            (hydrogen, Vertex),
+            (hydrogen, Vertex),
+            Some((hydrogen, Vertex)),
         ),
         (
             &[OpenRouter],
             (haiku, OpenRouter),
-            Some((lite, OpenRouter)),
+            Some((hydrogen, OpenRouter)),
             (luna, OpenRouter),
             (sol, OpenRouter),
-            (flash38, OpenRouter),
-            Some((flash38, OpenRouter)),
+            (hydrogen, OpenRouter),
+            Some((hydrogen, OpenRouter)),
         ),
         (
             &[OpenAi],
@@ -135,7 +174,9 @@ async fn the_default_follows_the_configured_providers() {
                 ContextPurpose::CommandJudge => judge.as_ref(),
                 ContextPurpose::Memory => Some(extraction),
                 ContextPurpose::ConversationSummary => Some(summary),
-                ContextPurpose::ReadDecision => Some(read),
+                ContextPurpose::ReadDecision
+                | ContextPurpose::ProseHandoff
+                | ContextPurpose::VoiceAnswerCheck => Some(read),
                 ContextPurpose::WakeDecision => wake.as_ref(),
                 _ => Some(most),
             };
@@ -223,7 +264,7 @@ async fn a_not_served_default_moves_to_the_next_reachable_model() {
     let (pool, db_name) = setup_test_db().await;
     let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
     let haiku = BACKGROUND_MODEL;
-    let lite = "gemini-3.1-flash-lite";
+    let next = "gemini-4-hydrogen";
     let purpose = ContextPurpose::Title;
     let list = keep_capable(purpose, recommended_with(purpose, None), &registry);
     let fresh = Reach::configured(&[ProviderKind::Vertex]);
@@ -231,10 +272,10 @@ async fn a_not_served_default_moves_to_the_next_reachable_model() {
     assert_eq!(list[0], haiku);
     assert_eq!(
         next_reachable(haiku, &list, &registry, &fresh).as_deref(),
-        Some(lite)
+        Some(next)
     );
     let (model, source) = select(None, &list, CHAT_MODEL, &registry, &refused);
-    assert_eq!((model.as_str(), source), (lite, ModelSource::Default));
+    assert_eq!((model.as_str(), source), (next, ModelSource::Default));
     assert_eq!(
         passed_over(&model, source, &list, &registry, &refused),
         [haiku]
@@ -283,7 +324,7 @@ async fn image_description_skips_a_candidate_that_cannot_read_images() {
     assert_eq!(
         resolved(&registry, ContextPurpose::ImageDescribe, &vertex),
         (
-            "gemini-3.1-flash-lite".to_string(),
+            "gemini-4-hydrogen".to_string(),
             ModelSource::Default,
             Some(ProviderKind::Vertex)
         )
@@ -337,15 +378,15 @@ async fn a_stored_text_only_pick_stays_the_pick() {
 
 #[test]
 fn the_extraction_override_leads_all_but_the_judge_and_the_wake_decision() {
-    let with_env = |purpose| recommended_with(purpose, Some("gemini-3.8-flash"));
-    assert_eq!(with_env(ContextPurpose::Memory)[0], "gemini-3.8-flash");
+    let with_env = |purpose| recommended_with(purpose, Some("gemini-4-hydrogen"));
+    assert_eq!(with_env(ContextPurpose::Memory)[0], "gemini-4-hydrogen");
     assert!(with_env(ContextPurpose::Memory)[1..].starts_with(
         &purpose_lead(ContextPurpose::Memory)
             .iter()
             .map(|m| m.to_string())
             .collect::<Vec<_>>()
     ));
-    assert_eq!(with_env(ContextPurpose::Title)[0], "gemini-3.8-flash");
+    assert_eq!(with_env(ContextPurpose::Title)[0], "gemini-4-hydrogen");
     assert_eq!(
         with_env(ContextPurpose::CommandJudge)[0],
         COMMAND_JUDGE_MODEL

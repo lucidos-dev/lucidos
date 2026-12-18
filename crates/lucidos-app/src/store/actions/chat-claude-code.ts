@@ -12,7 +12,7 @@ import { answerIsQuiet, askedQuestion, questionAnswerText } from '../quietAnswer
 import { inputRefusalOf, sendFailureOf, withQuietRetries } from './sendRetry';
 import { enterSendChain } from './sendChain';
 import { knownComposeEpoch, parseComposeReport, acceptComposeReport } from '../composeSync';
-import { isWakingEnginePermission, wakesNoAgent, type AnswerKind } from '../thread-events/thread-event-types';
+import { isParkedTriggerRunCard, isWakingEnginePermission, wakesNoAgent, type AnswerKind } from '../thread-events/thread-event-types';
 import { markThreadRerenderStart, clearThreadRerenderStart } from '../../utils/threadOpenMarks';
 import { currentPerfBaseline } from '../../utils/renderPhaseTimers';
 import { errorDetail } from '../../utils/errorDetail';
@@ -56,7 +56,10 @@ export async function answerThreadQuestion(
   const options = question?.options ?? [];
   const startsTurn = question && isWakingEnginePermission(question)
     ? answer.kind !== 'Canceled' && answer.kind !== 'Superseded'
-    : !(question && wakesNoAgent(question)) && !answerIsQuiet(answer, options);
+    : question && isParkedTriggerRunCard(question)
+      ? answer.kind === 'Selected'
+        && question.permission_request?.choices[answer.option_id]?.kind === 'grant'
+      : !(question && wakesNoAgent(question)) && !answerIsQuiet(answer, options);
   if (startsTurn) markThreadAnswering(threadId);
   unsentPicks.clear(toolUseId);
   const eventId = retryPlacement?.event_id ?? generateUuid();

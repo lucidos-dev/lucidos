@@ -1,6 +1,8 @@
 use super::*;
 use crate::core::changes::ChangeStatus;
 use crate::engine::event_bus::{Asked, EventBus, HookRefusal};
+use crate::engine::git_ops::{branch_head_sha, HardenCertificate, HardenTier};
+use crate::engine::ports::landing::{head_differs_from_last_idle, read_proposal_readiness};
 use crate::engine::thread_events::{EventMeta, ThreadEvent, UnproposedReason};
 
 enum Proposal {
@@ -24,9 +26,28 @@ pub(crate) enum OpenChangeAfterHold {
     None,
 }
 
+async fn moved_since_proposal(
+    pool: &sqlx::PgPool,
+    open: &crate::core::changes::Change,
+    head: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let recorded: Option<String> = sqlx::query_scalar(
+        "SELECT payload->>'commit_sha' FROM events \
+         WHERE thread_id = $1 AND event_type = 'ChangeProposed' AND payload->>'change_id' = $2 \
+         ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(open.thread_id)
+    .bind(open.id.to_string())
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(recorded.as_deref().is_some_and(|sha| Some(sha) != head))
+}
+
 async fn withhold_work(
     bus: &EventBus,
     input: &ProposeChangeInput<'_>,
+    head: Option<&str>,
     branch_moved: bool,
     reason: Option<UnproposedReason>,
     agent_returns: bool,
@@ -36,15 +57,18 @@ async fn withhold_work(
         .get_open_by_branch(input.branch_name)
         .await
     {
-        Ok(Some(open))
+        Ok(Some(open)) => {
             if branch_moved
                 || open.description != input.description
-                || open.files != input.files =>
-        {
-            emit_change_withdrawn(bus, input.thread_id, open.id, input.origin.clone()).await?;
-            OpenChangeAfterHold::Withdrawn
+                || open.files != input.files
+                || moved_since_proposal(bus.pool(), &open, head).await?
+            {
+                emit_change_withdrawn(bus, input.thread_id, open.id, input.origin.clone()).await?;
+                OpenChangeAfterHold::Withdrawn
+            } else {
+                OpenChangeAfterHold::StillCarries(open.id)
+            }
         }
-        Ok(Some(open)) => OpenChangeAfterHold::StillCarries(open.id),
         Ok(None) => OpenChangeAfterHold::None,
         Err(e) => {
             log_legacy!(
@@ -75,7 +99,7 @@ pub(crate) async fn withhold_unfinished_work(
     branch_moved: bool,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let reason = Some(UnproposedReason::TurnIncomplete);
-    let open = withhold_work(bus, input, branch_moved, reason, false).await?;
+    let open = withhold_work(bus, input, input.head_sha, branch_moved, reason, false).await?;
     Ok(open == OpenChangeAfterHold::Withdrawn)
 }
 
@@ -90,10 +114,7 @@ pub(crate) async fn withhold_for_landing(
     let Some(member) = queued.into_iter().next() else {
         return Ok(None);
     };
-    let head =
-        crate::engine::git_ops::branch_head_sha(Path::new(input.repo_root), input.branch_name)
-            .await;
-    if head.as_deref() != Some(member.snapshot_sha.as_str()) {
+    if proposal_head(input).await.as_deref() != Some(member.snapshot_sha.as_str()) {
         emit_proposal_withheld(
             bus,
             input.thread_id,
@@ -107,9 +128,19 @@ pub(crate) async fn withhold_for_landing(
     Ok(Some(member.change_id))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+async fn proposal_head(input: &ProposeChangeInput<'_>) -> Option<String> {
+    match input.head_sha {
+        Some(sha) => Some(sha.to_owned()),
+        None => branch_head_sha(Path::new(input.repo_root), input.branch_name).await,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HoldOutcome {
-    Clear,
+    Clear {
+        head: Option<String>,
+        hardened: bool,
+    },
     Held(ProposalHold, OpenChangeAfterHold),
 }
 
@@ -120,17 +151,20 @@ pub(crate) async fn withhold_unready(
     reentry: HoldReentry,
 ) -> Result<HoldOutcome, Box<dyn std::error::Error + Send + Sync>> {
     let repo_root = Path::new(input.repo_root);
-    let Some(hold) = read_proposal_hold(
+    let head = proposal_head(input).await;
+    let hold = match read_proposal_readiness(
         pool,
         bus,
         input.thread_id,
         repo_root,
         input.branch_name,
         input.files,
+        head.as_deref(),
     )
     .await
-    else {
-        return Ok(HoldOutcome::Clear);
+    {
+        Ok(hardened) => return Ok(HoldOutcome::Clear { head, hardened }),
+        Err(hold) => hold,
     };
     log_legacy!(
         "[Changes] Not proposing branch {} for thread {}: the proposal hold keeps it ({:?})",
@@ -138,9 +172,16 @@ pub(crate) async fn withhold_unready(
         input.thread_id,
         hold
     );
-    let moved =
-        branch_moved_since_last_idle(pool, input.thread_id, repo_root, input.branch_name).await;
-    let open = withhold_work(bus, input, moved, Some(hold.into()), reentry.contains(hold)).await?;
+    let moved = head_differs_from_last_idle(pool, input.thread_id, head.as_deref()).await;
+    let open = withhold_work(
+        bus,
+        input,
+        head.as_deref(),
+        moved,
+        Some(hold.into()),
+        reentry.contains(hold),
+    )
+    .await?;
     Ok(HoldOutcome::Held(hold, open))
 }
 
@@ -169,13 +210,12 @@ impl LandingServiceImpl {
         if let Some(queued) = withhold_for_landing(&self.pool, &self.event_bus, &input).await? {
             return Ok(ProposeOutcome::AwaitingLanding(queued));
         }
-        let moved = branch_moved_since_last_idle(
-            &self.pool,
-            input.thread_id,
-            Path::new(input.repo_root),
-            input.branch_name,
-        )
-        .await;
+        let head = proposal_head(&input).await;
+        let input = ProposeChangeInput {
+            head_sha: head.as_deref(),
+            ..input
+        };
+        let moved = head_differs_from_last_idle(&self.pool, input.thread_id, input.head_sha).await;
         if withhold_unfinished_work(&self.event_bus, &input, moved).await? {
             self.broadcast_changes_updated().await;
         }
@@ -191,25 +231,60 @@ impl LandingServiceImpl {
         if let Some(queued) = withhold_for_landing(&self.pool, &self.event_bus, &input).await? {
             return Ok(ProposeOutcome::AwaitingLanding(queued));
         }
-        match withhold_unready(&self.pool, &self.event_bus, &input, reentry).await? {
-            HoldOutcome::Clear => {}
-            HoldOutcome::Held(_, OpenChangeAfterHold::StillCarries(id)) => {
-                return Ok(ProposeOutcome::Proposed(id));
+        let exact;
+        let input = if input.head_sha.is_none()
+            && self.event_bus.any_hooks_armed_on("ChangeProposed").await?
+        {
+            let head = proposal_head(&input)
+                .await
+                .ok_or("Could not read the proposal snapshot")?;
+            let files = crate::engine::git_ops::branch_changed_files_checked(
+                Path::new(input.repo_root),
+                &head,
+            )
+            .await?;
+            exact = (head, files);
+            ProposeChangeInput {
+                head_sha: Some(&exact.0),
+                files: &exact.1,
+                requires_restart: crate::engine::git_ops::files_require_restart(&exact.1),
+                ..input
             }
-            HoldOutcome::Held(hold, open) => {
-                if open == OpenChangeAfterHold::Withdrawn {
-                    self.broadcast_changes_updated().await;
+        } else {
+            input
+        };
+        let (head, hardened) =
+            match withhold_unready(&self.pool, &self.event_bus, &input, reentry).await? {
+                HoldOutcome::Clear { head, hardened } => (head, hardened),
+                HoldOutcome::Held(_, OpenChangeAfterHold::StillCarries(id)) => {
+                    return Ok(ProposeOutcome::Proposed(id));
                 }
-                return Ok(ProposeOutcome::Held(hold));
-            }
-        }
+                HoldOutcome::Held(hold, open) => {
+                    if let Some(head_sha) = input.head_sha {
+                        self.observe_held_proposal(&input, head_sha, hold).await;
+                    }
+                    if open == OpenChangeAfterHold::Withdrawn {
+                        self.broadcast_changes_updated().await;
+                    }
+                    return Ok(ProposeOutcome::Held(hold));
+                }
+            };
 
-        let proposal = self.prepare_proposal(&input).await?;
+        let input = ProposeChangeInput {
+            head_sha: head.as_deref(),
+            ..input
+        };
+        let proposal = self.prepare_proposal(&input, hardened).await?;
         let asked = match &proposal {
             Proposal::Unchanged(_) => None,
             Proposal::Record(record) => match self
                 .event_bus
-                .ask_hooks(input.thread_id, &record.event, &record.meta)
+                .ask_hooks_with_built_in_refused(
+                    input.thread_id,
+                    &record.event,
+                    &record.meta,
+                    false,
+                )
                 .await
             {
                 Ok(asked) => Some(asked),
@@ -238,6 +313,59 @@ impl LandingServiceImpl {
         Ok(ProposeOutcome::Proposed(change_id))
     }
 
+    async fn observe_held_proposal(
+        &self,
+        input: &ProposeChangeInput<'_>,
+        head_sha: &str,
+        hold: ProposalHold,
+    ) {
+        if !matches!(hold, ProposalHold::Plan(_) | ProposalHold::HardeningMissing) {
+            return;
+        }
+        if !self
+            .event_bus
+            .observing_hooks_armed_on("ChangeProposed")
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let hardened = match hold {
+            ProposalHold::HardeningMissing => false,
+            ProposalHold::Plan(_) => {
+                HardenCertificate::load(&self.pool, Path::new(input.repo_root), input.branch_name)
+                    .await
+                    .is_some_and(|c| c.covers(head_sha, HardenTier::Full))
+            }
+            ProposalHold::IntegratedIntoParent | ProposalHold::CarriedBySuccessor => return,
+        };
+        let event = ThreadEvent::ChangeProposed {
+            content: crate::engine::thread_events::ChangeContent::from_files(input.files),
+            change_id: String::new(),
+            description: Some(input.description.to_string()),
+            files: input.files.to_vec(),
+            requires_restart: input.requires_restart,
+            origin: input.origin.clone(),
+            commit_sha: Some(head_sha.to_owned()),
+            branch_name: input.branch_name.to_string(),
+            repo_root: input.repo_root.to_string(),
+            hardened,
+            incomplete: false,
+            set_aside: false,
+            path: String::new(),
+            diff: String::new(),
+        };
+        let meta = EventMeta {
+            channel: Some(input.channel),
+            ..EventMeta::NONE
+        };
+        let pending =
+            crate::core::event_hooks::PendingEvent::of_thread(input.thread_id, &event, &meta);
+        self.event_bus
+            .observe_change_hooks(&pending, input.thread_id, true)
+            .await;
+    }
+
     async fn withhold_refused_proposal(
         &self,
         input: &ProposeChangeInput<'_>,
@@ -249,27 +377,28 @@ impl LandingServiceImpl {
             input.thread_id,
             refusal
         );
-        let moved = branch_moved_since_last_idle(
-            &self.pool,
-            input.thread_id,
-            Path::new(input.repo_root),
-            input.branch_name,
-        )
-        .await;
-        let reason = Some(UnproposedReason::HookRefused);
-        if withhold_work(&self.event_bus, input, moved, reason, false).await?
+        if withhold_work(&self.event_bus, input, input.head_sha, true, None, false).await?
             == OpenChangeAfterHold::Withdrawn
         {
             self.broadcast_changes_updated().await;
         }
+        crate::engine::ports::landing::emit_refused_proposal(
+            &self.event_bus,
+            input.thread_id,
+            input.branch_name,
+            input.files,
+            &refusal,
+        )
+        .await;
         Ok(ProposeOutcome::Refused(refusal))
     }
 
     async fn emit_change_correction(
         &self,
         input: ProposeChangeInput<'_>,
+        hardened: bool,
     ) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(match self.prepare_proposal(&input).await? {
+        Ok(match self.prepare_proposal(&input, hardened).await? {
             Proposal::Unchanged(change_id) => change_id,
             Proposal::Record(record) => self.record_proposal(input.thread_id, *record, None).await,
         })
@@ -278,6 +407,7 @@ impl LandingServiceImpl {
     async fn prepare_proposal(
         &self,
         input: &ProposeChangeInput<'_>,
+        hardened: bool,
     ) -> Result<Proposal, Box<dyn std::error::Error + Send + Sync>> {
         let ProposeChangeInput {
             thread_id: _,
@@ -287,7 +417,7 @@ impl LandingServiceImpl {
             files,
             requires_restart,
             channel,
-            hardened,
+            head_sha,
             ref origin,
         } = *input;
 
@@ -299,16 +429,18 @@ impl LandingServiceImpl {
                 format!("get_open_by_branch({}): {}", branch_name, e).into()
             })?;
         let change_id = existing.as_ref().map(|c| c.id).unwrap_or_else(Uuid::new_v4);
-        let new_work = existing
-            .as_ref()
-            .is_none_or(|e| e.description != description || e.files != files);
-        let needs_emit = existing.as_ref().is_none_or(|e| {
-            e.description != description
-                || e.files != files
-                || e.requires_restart != requires_restart
-                || e.hardened != hardened
-                || e.incomplete
-        });
+        let new_work = match &existing {
+            Some(e) => {
+                e.description != description
+                    || e.files != files
+                    || moved_since_proposal(&self.pool, e, head_sha).await?
+            }
+            None => true,
+        };
+        let needs_emit = new_work
+            || existing.as_ref().is_some_and(|e| {
+                e.requires_restart != requires_restart || e.hardened != hardened || e.incomplete
+            });
 
         let set_aside = existing
             .as_ref()
@@ -334,7 +466,7 @@ impl LandingServiceImpl {
                 files: files.to_vec(),
                 requires_restart,
                 origin: origin.clone(),
-                commit_sha: None,
+                commit_sha: head_sha.map(str::to_owned),
                 branch_name: branch_name.to_string(),
                 repo_root: repo_root.to_string(),
                 hardened,
@@ -430,8 +562,10 @@ impl LandingServiceImpl {
                 return;
             }
         };
-        let diff =
-            crate::engine::git_ops::branch_changed_files_checked(repo_root, branch_name).await;
+        let Some(head) = branch_head_sha(repo_root, branch_name).await else {
+            return;
+        };
+        let diff = crate::engine::git_ops::branch_changed_files_checked(repo_root, &head).await;
         if let (Some(row), Err(e)) = (existing.as_ref(), diff.as_ref()) {
             log_legacy!(
                 "[Changes] reconcile: {} — leaving change {} at {} file(s)",
@@ -447,10 +581,26 @@ impl LandingServiceImpl {
         ) {
             return;
         }
+        match self
+            .failed_landing_record(existing.id, Some(branch_name))
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                log_legacy!(
+                    "[Changes] reconcile: failed_landing_record({}): {} — leaving change {} alone",
+                    existing.id,
+                    e,
+                    existing.id
+                );
+                return;
+            }
+        }
 
-        let hardened =
-            crate::engine::git_ops::has_full_harden_marker(&self.pool, repo_root, branch_name)
-                .await;
+        let hardened = HardenCertificate::load(&self.pool, repo_root, branch_name)
+            .await
+            .is_some_and(|c| c.covers(&head, HardenTier::Full));
         let fallback = crate::engine::session_queries::change_description_fallback(
             &self.pool,
             thread_id,
@@ -470,17 +620,20 @@ impl LandingServiceImpl {
             existing.file_count
         );
         if let Err(e) = self
-            .emit_change_correction(ProposeChangeInput {
-                thread_id,
-                branch_name,
-                repo_root: &repo_root.to_string_lossy(),
-                description: &description,
-                files: &[],
-                requires_restart: false,
-                channel: crate::engine::thread_events::EventChannel::CODING_AGENT,
+            .emit_change_correction(
+                ProposeChangeInput {
+                    thread_id,
+                    branch_name,
+                    repo_root: &repo_root.to_string_lossy(),
+                    description: &description,
+                    files: &[],
+                    requires_restart: false,
+                    channel: crate::engine::thread_events::EventChannel::CODING_AGENT,
+                    head_sha: Some(&head),
+                    origin: None,
+                },
                 hardened,
-                origin: None,
-            })
+            )
             .await
         {
             log_legacy!(
@@ -643,7 +796,7 @@ mod tests {
             files: &[],
             requires_restart: false,
             channel: crate::engine::thread_events::EventChannel::CodingAgent,
-            hardened: true,
+            head_sha: None,
             origin: None,
         };
         let lane = crate::engine::git_ops::lane_branch(uuid::Uuid::new_v4());

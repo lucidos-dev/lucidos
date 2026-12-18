@@ -328,7 +328,7 @@ describe('stepViewedNotification', () => {
   });
 });
 
-describe('viewNotification loads the inbox list so detail chevrons work', () => {
+describe('viewNotification loads the Notifications panel list so detail chevrons work', () => {
   beforeEach(() => {
     resetViewDedup();
     panelOverlay.value = null;
@@ -547,7 +547,7 @@ describe('the bell badge is derived from the unread set', () => {
     expect(getNotifications).not.toHaveBeenCalled();
   });
 
-  it('loadNotifications (inbox browse) never touches the badge', async () => {
+  it('loadNotifications (browsing the Notifications panel) never touches the badge', async () => {
     seedUnread(makeUnread(2));
     (getNotifications as Mock).mockResolvedValueOnce({
       notifications: [makeNotification('a', true), makeNotification('b', true)],
@@ -1268,7 +1268,7 @@ describe('notification read source generation', () => {
     }
   });
 
-  it('marks a locally opened inbox detail read immediately during reconnect', async () => {
+  it('marks a locally opened notification detail read immediately during reconnect', async () => {
     const { installRestoreAdmission } = await import('../../utils/restoreAdmission');
     const row = makeNotification('local-detail', false);
     servedNotifications.value = { status: 'loaded', data: [row] };
@@ -1450,8 +1450,8 @@ describe('viewNotification dedup stamp', () => {
   });
 });
 
-describe('a deep-link open marks read after the inbox load', () => {
-  it('the unread-filtered inbox load still returns the row, because the read has not committed yet', async () => {
+describe('a deep-link open marks read after loading the Notifications panel', () => {
+  it('the unread Notifications panel still returns the row before the read commits', async () => {
     notificationsFilter.value = 'unread';
     servedNotifications.value = { status: 'not-loaded' };
     servedUnreadNotifications.value = { status: 'not-loaded' };

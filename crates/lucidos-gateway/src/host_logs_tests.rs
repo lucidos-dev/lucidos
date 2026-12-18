@@ -265,15 +265,15 @@ async fn raw_host_operation_rejects_devices_and_agent_origin_tokens() {
             if local {
                 request
                     .extensions_mut()
-                    .insert(crate::auth::AuthenticatedLocalProcess);
+                    .insert(lucidos_gateway_base::auth::AuthenticatedLocalProcess);
                 request.headers_mut().insert(
-                    crate::auth::HEADER_AGENT_ORIGIN_TOKEN,
+                    lucidos_gateway_base::auth::HEADER_AGENT_ORIGIN_TOKEN,
                     "agent".parse().unwrap(),
                 );
             } else {
                 request
                     .extensions_mut()
-                    .insert(crate::auth::AuthenticatedDevice {
+                    .insert(lucidos_gateway_base::auth::AuthenticatedDevice {
                         id: "device".into(),
                         label: "My phone".into(),
                     });
@@ -291,7 +291,7 @@ async fn raw_host_operation_rejects_devices_and_agent_origin_tokens() {
 #[tokio::test]
 async fn private_errors_never_echo_contents_but_unsupported_sources_are_explicit() {
     use axum::response::IntoResponse;
-    let error: crate::BoxError = "untrusted private error text".into();
+    let error: lucidos_gateway_base::BoxError = "untrusted private error text".into();
     let response = operation_failure(error).into_response();
     let bytes = axum::body::to_bytes(response.into_body(), 4096)
         .await

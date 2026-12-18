@@ -8,7 +8,8 @@ use crate::billing::{
     CodexProviderEndpoints, ACCOUNT_READ, BILLING_READ_TIMEOUT, MODEL_PROVIDER_LIST,
 };
 use crate::codex::{
-    answer_withdraw, lucidos_mcp_server_config_json, write_image_files, CodexConfig,
+    answer_withdraw, lucidos_mcp_server_config_json, prepare_images,
+    prepare_input_images_with_control, CodexConfig, ImagePrepOutcome,
 };
 use crate::codex_app_server_parse::{
     parse_app_server_line, parse_approval_request, AppServerLine, AppServerTracker,
@@ -240,6 +241,11 @@ pub(super) fn build_turn_start_params(
     effort: Option<&str>,
 ) -> serde_json::Value {
     let mut input: Vec<serde_json::Value> = Vec::new();
+    let text = if text.is_empty() && image_paths.is_empty() {
+        "[No message text or readable image attachments.]"
+    } else {
+        text
+    };
     if !text.is_empty() {
         input.push(serde_json::json!({ "type": "text", "text": text }));
     }
@@ -558,12 +564,58 @@ pub(super) async fn app_server_driver_task_with_timeout(
             }
         }
         if can_steer && turn_in_flight && !steer_blocked_for_turn && steer_input.is_none() {
-            if let (Some(turn_id), Some(input)) = (tracker.current_turn_id.clone(), queue.front()) {
-                let (paths, guards) = write_image_files(&input.images);
+            if let (Some(turn_id), Some(input_uuid), Some(raw_images)) = (
+                tracker.current_turn_id.clone(),
+                queue.front().map(|input| input.uuid),
+                queue.front().map(|input| input.images.clone()),
+            ) {
+                let images = match prepare_input_images_with_control(
+                    input_uuid,
+                    prepare_images(&raw_images),
+                    &mut input_rx,
+                    &mut control_rx,
+                    &mut withdraw_rx,
+                    &mut queue,
+                    true,
+                    &cancel,
+                )
+                .await
+                {
+                    ImagePrepOutcome::Prepared(images) => images,
+                    ImagePrepOutcome::Withdrawn => continue 'session,
+                    ImagePrepOutcome::Interrupted => {
+                        steer_blocked_for_turn = true;
+                        if let Some(thread_id) = tracker.session_id.clone() {
+                            log_legacy!("[CodexAppServer] interrupt during steer image preparation: sending turn/interrupt for turn {}", turn_id);
+                            let id = next_id;
+                            next_id += 1;
+                            pending.insert(id, PendingRequest::TurnInterrupt);
+                            tracker.note_interrupt_requested();
+                            let line = request_line(
+                                id,
+                                "turn/interrupt",
+                                serde_json::json!({
+                                    "threadId": thread_id,
+                                    "turnId": turn_id,
+                                }),
+                            );
+                            send_frame!(line);
+                        }
+                        continue 'session;
+                    }
+                    ImagePrepOutcome::Shutdown => {
+                        log_legacy!("[CodexAppServer] cancellation signalled during steer image preparation");
+                        shutdown = true;
+                        break 'session;
+                    }
+                };
+                let Some(input) = queue.pop_front() else {
+                    continue 'session;
+                };
                 let mut params = build_turn_start_params(
                     tracker.session_id.as_deref().unwrap_or_default(),
-                    &input.text,
-                    &paths,
+                    &images.text_with_omissions(&input.text),
+                    &images.paths,
                     None,
                     None,
                 );
@@ -572,18 +624,59 @@ pub(super) async fn app_server_driver_task_with_timeout(
                     .expect("turn params object")
                     .retain(|key, _| key == "threadId" || key == "input");
                 params["expectedTurnId"] = turn_id.into();
-                turn_image_guards.extend(guards);
+                turn_image_guards.extend(images.guards);
                 let id = next_id;
                 next_id += 1;
                 pending.insert(id, PendingRequest::TurnSteer);
-                steer_input = queue.pop_front();
+                steer_input = Some(input);
                 steer_deadline = Some(tokio::time::Instant::now() + STEER_ACK_TIMEOUT);
                 send_frame!(request_line(id, "turn/steer", params));
             }
         }
         // INVARIANT: A terminal arriving before its steer reply waits for the receipt.
         if thread_ready && probe_done && !turn_in_flight && steer_input.is_none() && billing.ready {
-            if let Some(input) = queue.pop_front() {
+            if let Some(front) = queue.front() {
+                let prepared_input = session_context.led(front.clone());
+                let input_uuid = prepared_input.uuid;
+                turn_start = std::time::Instant::now();
+                let images = match prepare_input_images_with_control(
+                    input_uuid,
+                    prepare_images(&prepared_input.images),
+                    &mut input_rx,
+                    &mut control_rx,
+                    &mut withdraw_rx,
+                    &mut queue,
+                    true,
+                    &cancel,
+                )
+                .await
+                {
+                    ImagePrepOutcome::Prepared(images) => images,
+                    ImagePrepOutcome::Withdrawn => continue 'session,
+                    ImagePrepOutcome::Interrupted => {
+                        log_legacy!("[CodexAppServer] interrupt during turn image preparation: skipping turn/start");
+                        let _ = queue.pop_front();
+                        let _ = events_tx.send(AgentEvent::InputRejected { input: input_uuid });
+                        let _ = events_tx.send(AgentEvent::Result {
+                            text: String::new(),
+                            duration_ms: turn_start.elapsed().as_millis() as u64,
+                            error: None,
+                            provider_error: None,
+                            turn_end: Some(TurnEndFacts::of_status(TurnEndStatus::Interrupted)),
+                        });
+                        continue 'session;
+                    }
+                    ImagePrepOutcome::Shutdown => {
+                        log_legacy!(
+                            "[CodexAppServer] cancellation signalled during turn image preparation"
+                        );
+                        shutdown = true;
+                        break 'session;
+                    }
+                };
+                let Some(input) = queue.pop_front() else {
+                    continue 'session;
+                };
                 billing.ready = false;
                 let input = session_context.led(input);
                 let thread_id = tracker.session_id.clone().unwrap_or_default();
@@ -594,16 +687,14 @@ pub(super) async fn app_server_driver_task_with_timeout(
                 .map(String::from);
                 tracker.begin_turn(turn_effort.clone());
                 steer_blocked_for_turn = false;
-                turn_start = std::time::Instant::now();
-                let (image_paths, guards) = write_image_files(&input.images);
-                turn_image_guards = guards;
                 let params = build_turn_start_params(
                     &thread_id,
-                    &input.text,
-                    &image_paths,
+                    &images.text_with_omissions(&input.text),
+                    &images.paths,
                     config.model.as_deref(),
                     turn_effort.as_deref(),
                 );
+                turn_image_guards = images.guards;
                 let id = next_id;
                 next_id += 1;
                 pending.insert(id, PendingRequest::TurnStart(input.uuid));

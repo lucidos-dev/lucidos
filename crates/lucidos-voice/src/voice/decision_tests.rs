@@ -3,14 +3,18 @@ use uuid::Uuid;
 
 use super::*;
 use crate::engine::event_bus::EventBus;
-use crate::engine::permission::legacy::{LegacyCard, LegacyLane, LegacyPick};
+use crate::engine::permission::legacy::LegacyCard;
 use crate::engine::permission::menu::{ALLOW_ONCE_LABEL, DONT_ALLOW_LABEL};
 use crate::engine::thread_events::GrantOffer;
 use crate::engine::thread_events::ThreadEvent;
 use crate::test_support::{seed_pre_gate_card, seed_thread_event, setup_test_db, teardown_test_db};
 
 async fn is_parked(pool: &PgPool, thread_id: Uuid) -> bool {
-    parked_on(pool, thread_id).await.is_some()
+    open_on(pool, thread_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|d| d.kind.parks_the_doer())
 }
 
 fn option(id: &str, label: &str, description: Option<&str>) -> QuestionOption {
@@ -22,6 +26,7 @@ fn option(id: &str, label: &str, description: Option<&str>) -> QuestionOption {
         widget: None,
         quiet: false,
         quiet_reply: None,
+        emits: None,
     }
 }
 
@@ -166,6 +171,97 @@ fn picking_more_than_one_is_routed_through_their_own_words() {
     );
     let detail = their_words.description.as_deref().unwrap_or_default();
     assert!(detail.contains("more than one"), "{}", detail);
+    assert!(decision.supports(&their_words.id, "Run the tail now and Leave it for tonight"));
+    assert!(!decision.supports(&their_words.id, "Run the tail now or Leave it for tonight"));
+}
+
+#[test]
+fn multi_select_supports_option_labels_containing_joiners() {
+    let options = vec![
+        option("opt-0", "Fish and chips", None),
+        option("opt-1", "Salad", None),
+    ];
+    let decision = OpenDecision::question("toolu_q1", "Lunch?", &options, true);
+    let their_words = decision.their_words_choice().unwrap();
+    assert!(decision.supports(their_words, "Fish and chips"));
+    assert!(decision.supports(&decision.choices[0].id, "Fish and chips"));
+    assert!(decision.supports(their_words, "Fish and chips og Salad"));
+    assert!(decision.supports(their_words, "Fish and chips and Salad"));
+    assert!(!decision.supports(their_words, "Fish and chips and Fish and chips"));
+    assert!(!decision.supports(their_words, "Fish and chips or Salad"));
+    assert!(!decision.supports(their_words, "Fish and Salad"));
+}
+
+#[test]
+fn multi_select_rejects_ambiguous_joiner_splits() {
+    let options = vec![
+        option("opt-0", "Salt and pepper", None),
+        option("opt-1", "Oil and vinegar", None),
+        option("opt-2", "Salt and pepper and oil", None),
+        option("opt-3", "Vinegar", None),
+    ];
+    let decision = OpenDecision::question("toolu_q2", "Seasoning?", &options, true);
+    let their_words = decision.their_words_choice().unwrap();
+    assert!(!decision.supports(their_words, "Salt and pepper and oil and vinegar"));
+    assert!(decision.supports(their_words, "Salt and pepper and Vinegar"));
+
+    let overlapping = OpenDecision::question(
+        "toolu_q3",
+        "Pick?",
+        &[
+            option("opt-0", "A", None),
+            option("opt-1", "AND B", None),
+            option("opt-2", "A AND", None),
+            option("opt-3", "B", None),
+        ],
+        true,
+    );
+    let overlapping_words = overlapping.their_words_choice().unwrap();
+    assert!(!overlapping.supports(overlapping_words, "A and and B"));
+    assert!(overlapping.supports(overlapping_words, "A and B"));
+}
+
+#[test]
+fn multi_select_refuses_an_exact_label_that_also_names_two_options() {
+    let options = vec![
+        option("opt-0", "Tea", None),
+        option("opt-1", "Coffee", None),
+        option("opt-2", "Tea and coffee", None),
+    ];
+    let decision = OpenDecision::question("toolu_q4", "Drinks?", &options, true);
+    let their_words = decision.their_words_choice().unwrap();
+    assert!(!decision.supports(&decision.choices[2].id, "Tea and coffee"));
+    assert!(!decision.supports(their_words, "Tea and coffee"));
+    assert!(decision.supports(&decision.choices[0].id, "Tea"));
+
+    let single = OpenDecision::question("toolu_q5", "Drink?", &options, false);
+    assert!(single.supports(&single.choices[2].id, "Tea and coffee"));
+}
+
+#[test]
+fn a_spoken_tag_no_option_names_still_picks() {
+    let yes_no = vec![option("opt-0", "Yes", None), option("opt-1", "No", None)];
+    let binary = OpenDecision::question("toolu_t0", "Go?", &yes_no, false);
+    assert!(binary.names_option("[sigh] Yes"));
+    assert!(binary.supports(&binary.choices[0].id, "[sigh] Yes"));
+    assert!(!binary.supports(&binary.choices[0].id, "[sigh Yes"));
+
+    let tagged = vec![
+        option("opt-0", "Yes (once)", None),
+        option("opt-1", "Yes (always)", None),
+        option("opt-2", "Postgres (recommended)", None),
+    ];
+    let decision = OpenDecision::question("toolu_t1", "Which?", &tagged, false);
+    let once = &decision.choices[0].id;
+    assert!(decision.supports(once, "Yes (once)"));
+    assert!(decision.supports(once, "[sigh] Yes (once)."));
+    assert!(!decision.supports(&decision.choices[1].id, "Yes (once)"));
+    assert!(decision.supports(&decision.choices[2].id, "Postgres (recommended)"));
+    assert!(decision.names_option("Postgres (recommended)"));
+    assert!(
+        !decision.supports(once, "[sigh] Yes"),
+        "bare yes on three options"
+    );
 }
 
 #[test]
@@ -212,24 +308,12 @@ fn a_permission_offers_every_button_its_card_draws() {
 }
 
 #[test]
-fn an_always_allow_is_heard_and_never_picked() {
+fn only_owner_words_can_pick_a_permission() {
     let decision = OpenDecision::tool_permission(&stamped_command("r1", "git push", "Pushes."));
-    let permit = |pick| Act::Permit {
-        lane: LegacyLane::Command,
-        request_id: "r1".to_string(),
-        pick,
-    };
-    let acts: Vec<&Act> = decision.choices.iter().map(|c| &c.act).collect();
-    assert_eq!(
-        acts,
-        vec![
-            &permit(LegacyPick::Once),
-            &permit(LegacyPick::Session),
-            &Act::Heard,
-            &Act::Heard,
-            &permit(LegacyPick::Deny),
-        ]
-    );
+    assert!(decision
+        .choices
+        .iter()
+        .all(|choice| choice.act == Act::Heard));
     assert_eq!(decision.choices[2].id, "command:r1#always-narrow");
     assert_eq!(decision.their_words_choice(), None);
 }
@@ -291,6 +375,7 @@ async fn a_coding_agent_thread(bus: &EventBus) -> Uuid {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
@@ -318,6 +403,7 @@ fn asks_the_caller(tool_use_id: &str) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     }
 }
@@ -325,6 +411,7 @@ fn asks_the_caller(tool_use_id: &str) -> ThreadEvent {
 fn asks_to_run(request_id: &str) -> ThreadEvent {
     ThreadEvent::CommandPermissionRequested {
         decision_trace: None,
+        judge_failure: None,
         request_id: request_id.to_string(),
         tool_use_id: "toolu_b0".to_string(),
         tool_name: "run_bash".to_string(),
@@ -418,7 +505,7 @@ async fn the_reader_covers_every_chat_lane_at_once() {
     seed_pre_gate_card(&pool, thread_id, asks_to_run("req-cmd")).await;
     seed_pre_gate_card(&pool, thread_id, asks_to_call_mcp("req-mcp")).await;
 
-    let open = open_on(&pool, thread_id).await;
+    let open = open_on(&pool, thread_id).await.unwrap();
     assert_eq!(
         open.iter().map(|d| d.kind).collect::<Vec<_>>(),
         vec![
@@ -443,7 +530,7 @@ async fn the_reader_covers_the_coding_agent_lane_too() {
 
     seed_thread_event(&bus, thread_id, asks_the_coding_agent("req-agent")).await;
 
-    let open = open_on(&pool, thread_id).await;
+    let open = open_on(&pool, thread_id).await.unwrap();
     assert_eq!(
         open.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
         vec!["agent:req-agent"]
@@ -462,10 +549,10 @@ async fn a_resolved_card_stops_being_open() {
     a_turn_starts(&bus, thread_id).await;
 
     seed_thread_event(&bus, thread_id, asks_to_run("req-cmd")).await;
-    assert_eq!(open_on(&pool, thread_id).await.len(), 1);
+    assert_eq!(open_on(&pool, thread_id).await.unwrap().len(), 1);
 
     seed_thread_event(&bus, thread_id, a_command_answer("req-cmd")).await;
-    assert!(open_on(&pool, thread_id).await.is_empty());
+    assert!(open_on(&pool, thread_id).await.unwrap().is_empty());
 
     teardown_test_db(&db_name).await;
 }
@@ -478,12 +565,12 @@ async fn no_id_is_ever_reused_across_a_settled_card() {
     a_turn_starts(&bus, thread_id).await;
 
     seed_thread_event(&bus, thread_id, asks_to_run("req-first")).await;
-    let first = ids(&open_on(&pool, thread_id).await);
+    let first = ids(&open_on(&pool, thread_id).await.unwrap());
     assert!(!first.is_empty());
 
     seed_thread_event(&bus, thread_id, a_command_answer("req-first")).await;
     seed_thread_event(&bus, thread_id, asks_to_run("req-second")).await;
-    let second = ids(&open_on(&pool, thread_id).await);
+    let second = ids(&open_on(&pool, thread_id).await.unwrap());
     assert!(!second.is_empty());
 
     for id in &second {
@@ -507,8 +594,8 @@ async fn reading_one_live_card_twice_issues_the_same_ids() {
 
     seed_thread_event(&bus, thread_id, asks_the_caller("toolu_q0")).await;
     assert_eq!(
-        ids(&open_on(&pool, thread_id).await),
-        ids(&open_on(&pool, thread_id).await)
+        ids(&open_on(&pool, thread_id).await.unwrap()),
+        ids(&open_on(&pool, thread_id).await.unwrap())
     );
 
     teardown_test_db(&db_name).await;
@@ -522,7 +609,7 @@ async fn an_id_the_engine_never_issued_and_a_spent_one_both_find_nothing() {
     a_turn_starts(&bus, thread_id).await;
 
     seed_thread_event(&bus, thread_id, asks_to_run("req-cmd")).await;
-    let open = open_on(&pool, thread_id).await;
+    let open = open_on(&pool, thread_id).await.unwrap();
     let issued = open[0].choices[0].id.clone();
     assert!(choice_in(&open, &issued).is_some());
 
@@ -530,7 +617,7 @@ async fn an_id_the_engine_never_issued_and_a_spent_one_both_find_nothing() {
     assert!(choice_in(&open, "allow").is_none());
 
     seed_thread_event(&bus, thread_id, a_command_answer("req-cmd")).await;
-    let after = open_on(&pool, thread_id).await;
+    let after = open_on(&pool, thread_id).await.unwrap();
     assert!(choice_in(&after, &issued).is_none());
 
     teardown_test_db(&db_name).await;
@@ -544,7 +631,7 @@ async fn a_question_nothing_could_answer_is_not_read() {
     a_turn_starts(&bus, thread_id).await;
 
     seed_thread_event(&bus, thread_id, asks_the_caller("")).await;
-    assert!(open_on(&pool, thread_id).await.is_empty());
+    assert!(open_on(&pool, thread_id).await.unwrap().is_empty());
 
     teardown_test_db(&db_name).await;
 }
@@ -602,9 +689,84 @@ async fn another_threads_card_is_not_this_threads_decision() {
 
     seed_thread_event(&bus, theirs, asks_to_run("req-cmd")).await;
 
-    assert!(open_on(&pool, mine).await.is_empty());
+    assert!(open_on(&pool, mine).await.unwrap().is_empty());
     assert!(!is_parked(&pool, mine).await);
-    assert_eq!(open_on(&pool, theirs).await.len(), 1);
+    assert_eq!(open_on(&pool, theirs).await.unwrap().len(), 1);
 
     teardown_test_db(&db_name).await;
+}
+
+#[test]
+fn voice_evidence_rejects_an_issued_id_without_matching_words() {
+    let card = OpenDecision::question("q", "Which?", &two_options(), false);
+    let id = &card.choices[0].id;
+    for words in [
+        "",
+        "yes",
+        "yes yes",
+        "ja",
+        "option two",
+        "one or two",
+        "Run the tail now?",
+    ] {
+        assert!(!card.supports(id, words), "{words}");
+    }
+    assert!(card.supports(id, "Run the tail now."));
+    assert!(card.supports(id, "option one"));
+    assert!(!card.supports(card.their_words_choice().unwrap(), "yes"));
+    let binary = OpenDecision::question(
+        "b",
+        "Continue?",
+        &[option("n", "No", None), option("y", "Yes", None)],
+        false,
+    );
+    assert!(binary.supports(&binary.choices[1].id, "Yes."));
+    assert!(!binary.supports(&binary.choices[0].id, "Yes."));
+}
+
+#[tokio::test]
+async fn voice_reads_current_cards_without_reading_history() {
+    let (pool, db_name) = setup_test_db().await;
+    let thread_id = a_chat_thread(&pool).await;
+    sqlx::query(
+        "UPDATE thread_summaries SET open_cards = jsonb_build_array(
+            open_card_summary('CommandPermissionRequested', 10, $2),
+            open_card_summary('UserQuestionAsked', 20, $3),
+            open_card_summary('CommandPermissionRequested', 30, $4),
+            open_card_summary('UserQuestionAsked', 40, $5)
+         ) WHERE thread_id = $1",
+    )
+    .bind(thread_id)
+    .bind(serde_json::to_value(asks_to_run("req-old")).unwrap())
+    .bind(serde_json::to_value(asks_the_caller("toolu_first")).unwrap())
+    .bind(serde_json::to_value(asks_to_run("req-new")).unwrap())
+    .bind(serde_json::to_value(asks_the_caller("toolu_second")).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let open = open_on(&pool, thread_id).await.unwrap();
+    assert_eq!(
+        open.iter().map(|card| card.sequence).collect::<Vec<_>>(),
+        [20, 30]
+    );
+
+    sqlx::query("UPDATE thread_summaries SET open_cards = '[{}]' WHERE thread_id = $1")
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(open_on(&pool, thread_id).await.is_err());
+    assert!(open_on(&pool, Uuid::new_v4()).await.unwrap().is_empty());
+
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn voice_evidence_cannot_assume_a_closed_pool_has_no_cards() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost")
+        .unwrap();
+    pool.close().await;
+    assert!(open_on(&pool, Uuid::new_v4()).await.is_err());
 }

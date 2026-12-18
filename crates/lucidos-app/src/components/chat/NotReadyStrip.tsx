@@ -1,6 +1,7 @@
 import { useRef } from 'preact/hooks';
 import { hardenThread } from '../../api/client';
-import type { UnproposedReason } from '../../generated/thread-event-wire';
+import type { ProposalHookRefusal, UnproposedReason } from '../../generated/thread-event-wire';
+import { sendMessage } from '../../store/actions/chatSend';
 import type { ThreadMeta } from '../../store/thread-events';
 import { focusedThreadId, notReadyReason, showToast, threadMap } from '../../store/store';
 import { errorDetail } from '../../utils/errorDetail';
@@ -70,7 +71,7 @@ export const NOT_READY_COPY: Record<StripReason, { label: string; hint: string; 
     label: 'Not ready: an event hook stopped it',
     hint: "Ask the agent for the hook's reason. The next turn end asks again.",
     detail:
-      'An event hook in this workspace refused to let Lucidos propose this work. This thread does not show its reason yet, but the agent can read the hook and its reason in the workspace events. Fix what the hook asks for, and the next turn end asks it again.',
+      'An event hook in this workspace refused to let Lucidos propose this work. The agent can read the refusal in the workspace events. Once the problem is fixed, the next turn end asks the hook again.',
   },
 };
 
@@ -85,7 +86,7 @@ export function notReadyLabel(reason: StripReason, meta: Pick<ThreadMeta, 'paren
   return NOT_READY_COPY[reason].label;
 }
 
-type Shown = { threadId: string; reason: StripReason; label: string };
+type Shown = { threadId: string; reason: StripReason; label: string; refusal?: ProposalHookRefusal };
 
 export function NotReadyStrip() {
   const threadId = focusedThreadId.value;
@@ -93,20 +94,28 @@ export function NotReadyStrip() {
   const reason = notReadyReason(thread);
   const open = isStripReason(reason);
   const shown = useRef<Shown | null>(null);
-  if (threadId && open) shown.current = { threadId, reason, label: notReadyLabel(reason, thread?.meta) };
+  if (threadId && open) {
+    shown.current = {
+      threadId,
+      reason,
+      label: notReadyLabel(reason, thread?.meta),
+      refusal: reason === 'hook_refused' ? thread?.meta.proposalHookRefusal : undefined,
+    };
+  }
   const last = shown.current;
+  const action = last?.refusal?.action;
   return (
     <Disclosure open={open}>
       {last && (
         <div class="not-ready-strip" data-reason={last.reason}>
           <button
             class="not-ready-strip-reason"
-            onClick={() => showToast(NOT_READY_COPY[last.reason].detail, 'info', { title: last.label })}
+            onClick={() => showToast(last.refusal?.reason ?? NOT_READY_COPY[last.reason].detail, 'info', { title: last.label })}
           >
             <WarningIcon />
             <span class="not-ready-strip-text">
               <span class="not-ready-strip-label">{last.label}</span>
-              <span class="not-ready-strip-hint">{` · ${NOT_READY_COPY[last.reason].hint}`}</span>
+              <span class="not-ready-strip-hint">{` · ${last.refusal?.reason ?? NOT_READY_COPY[last.reason].hint}`}</span>
             </span>
           </button>
           {last.reason === 'turn_incomplete' && (
@@ -119,10 +128,25 @@ export function NotReadyStrip() {
               Harden
             </button>
           )}
+          {action && (
+            <button class="action-btn protected-surface" onClick={() => {
+              if (open && focusedThreadId.value === last.threadId) void sendHookAction(last.threadId, action.prompt);
+            }}>
+              {action.label}
+            </button>
+          )}
         </div>
       )}
     </Disclosure>
   );
+}
+
+async function sendHookAction(threadId: string, prompt: string): Promise<void> {
+  try {
+    await sendMessage(prompt, undefined, { threadId, focus: false });
+  } catch (err) {
+    showToast(`Failed to send hook action: ${errorDetail(err)}`, 'error');
+  }
 }
 
 async function startHardening(threadId: string): Promise<void> {

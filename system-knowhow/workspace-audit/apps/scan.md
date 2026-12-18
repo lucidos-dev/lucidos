@@ -32,6 +32,8 @@ scan state-as-action "classList[[:space:]]*\.[[:space:]]*(toggle|remove|replace)
 
 ## Checks
 
+- **Voice cost inferred from call length.** Flag as **broken** when an app presents elapsed time as a provider charge. Check against `system-knowhow/js-sdk/lucidos-preferences-user-settings.md` § lucidos.priceTable: Model Prices.
+
 
 - **Raw OAuth tokens in an app.** Apply `cross-cutting`'s credentials check to `getAccessToken` calls.
   Check grants per app and provider against `system-knowhow/js-sdk/lucidos-apiurl.md` § `lucidos.oauth`; prefer the proxy.

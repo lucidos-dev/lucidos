@@ -88,6 +88,27 @@ export function createIndexedDbBackend(name: string): PendingUploadBackend {
         s.put(record);
       });
     },
+    replaceUpload: async (record) => {
+      await transact([PENDING_UPLOADS_STORE, UPLOAD_HISTORY, UPLOAD_BYTES], 'readwrite', (s) => {
+        const bytes = s.transaction.objectStore(UPLOAD_BYTES);
+        const historyStore = s.transaction.objectStore(UPLOAD_HISTORY);
+        const history = historyStore.openCursor();
+        history.onsuccess = () => {
+          const cursor = history.result;
+          if (!cursor) {
+            retainUpload(historyStore, record);
+            s.put(record);
+            return;
+          }
+          const source = cursor.value as StoredUploadSource;
+          if (source.localId === record.localId) {
+            cursor.delete();
+            bytes.delete(source.byteKey);
+          }
+          cursor.continue();
+        };
+      });
+    },
     patchUpload: async (localId, patch) => {
       await transact([PENDING_UPLOADS_STORE, UPLOAD_HISTORY, UPLOAD_BYTES], 'readwrite', (s) => {
         const get = s.get(localId);
@@ -178,6 +199,15 @@ export function createMemoryPendingUploadBackend(): PendingUploadBackend {
   const history = new Map<string, QueuedUploadSendRecord>();
   return {
     putUpload: async (record) => { retain(record); uploads.set(record.localId, structuredClone(record)); },
+    replaceUpload: async (record) => {
+      for (const [key, entry] of uploadHistory) {
+        if (entry.localId !== record.localId) continue;
+        uploadHistory.delete(key);
+        uploadBytes.delete(entry.byteKey[0]);
+      }
+      retain(record);
+      uploads.set(record.localId, structuredClone(record));
+    },
     patchUpload: async (localId, patch) => {
       const record = uploads.get(localId);
       if (record) { const next = { ...record, ...patch }; retain(next); uploads.set(localId, next); }

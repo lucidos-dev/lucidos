@@ -88,6 +88,7 @@ impl FakeCopilotEnv {
             agent_run: AgentRun::unrecorded(),
             sandbox: Sandbox::unsandboxed(),
             read_only_review: false,
+            approved_billing_provider: None,
         }
     }
 }
@@ -123,7 +124,7 @@ async fn fake_copilot_end_to_end_discovery_turn_permissions_question_and_side_qu
 
     // 2. Spawn live Fusion High session, send prompt with unregistered sub-model, tool call, and ask_user.
     let (bus, _rx) = EventBus::new(pool.clone());
-    let runtime = CopilotRuntime::new(bus);
+    let runtime = CopilotRuntime::new(bus, crate::llm::model_registry_db::migrated_test_registry());
     let cancel = CancellationToken::new();
     let mut agent = runtime
         .spawn_with_timeout(
@@ -287,6 +288,7 @@ async fn fake_copilot_end_to_end_discovery_turn_permissions_question_and_side_qu
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let side = ask_side_question_in_root(
         &pool,
+        &crate::llm::model_registry_db::migrated_test_registry(),
         env.spawn_args(Some("fusion"), Some("high"), Some(&session_id)),
         "Quick question?",
         &[],
@@ -348,7 +350,7 @@ async fn fake_copilot_startup_timeout_and_cancellation_fail_cleanly() {
     };
 
     let (bus, _rx) = EventBus::new(pool.clone());
-    let runtime = CopilotRuntime::new(bus);
+    let runtime = CopilotRuntime::new(bus, crate::llm::model_registry_db::migrated_test_registry());
 
     // 1. Slow session.create exceeding the step timeout fails with a startup error naming the budget.
     let err = match runtime

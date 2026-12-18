@@ -7,6 +7,9 @@ describe('onIframeTabExitFocus', () => {
 
   function pane(after = true): { frame: HTMLElement; stop: HTMLElement; first: HTMLElement; next: HTMLElement | null } {
     document.body.innerHTML = `
+      <header class="app-header"><div class="content-header-elements">
+        <button data-id="header">Content menu</button>
+      </div></header>
       <div class="pane-content">
         <button data-id="first">Back</button>
         <iframe></iframe><span tabindex="0" data-id="stop"></span>
@@ -27,9 +30,9 @@ describe('onIframeTabExitFocus', () => {
   });
 
   it('wraps to the pane\'s first control when the frame is last', () => {
-    const { stop, first } = pane(false);
+    const { stop } = pane(false);
     onIframeTabExitFocus({ currentTarget: stop, relatedTarget: null });
-    expect(document.activeElement).toBe(first);
+    expect(document.activeElement).toBe(document.querySelector('[data-id="header"]'));
   });
 
   it('sends a Shift+Tab from below back into the frame', () => {

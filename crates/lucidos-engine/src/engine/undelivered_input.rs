@@ -24,21 +24,176 @@ const SEARCHED_EVENT_TYPES: &[&str] = &[
 
 const SEARCH_WINDOW: i64 = 100;
 
-type Row = (Uuid, String, serde_json::Value);
+#[doc(hidden)]
+pub type Row = (Uuid, String, serde_json::Value);
 
 pub async fn resume_input(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     continue_reason: Option<&str>,
 ) -> Option<UndeliveredInput> {
+    resume_input_before(pool, thread_id, continue_reason, None).await
+}
+
+async fn resume_input_before(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    continue_reason: Option<&str>,
+    before: Option<i64>,
+) -> Option<UndeliveredInput> {
     if agent_never_engaged(pool, thread_id).await {
-        return unengaged_input(pool, thread_id).await;
+        return unengaged_input(pool, thread_id, before).await;
     }
-    match continue_reason {
-        Some(USER_CLICKED_CONTINUE_REASON) => undelivered_input(pool, thread_id).await,
-        Some(OWNER_ALLOWED_START_REASON) => owed_input(pool, thread_id, Owed::ParkedStart).await,
-        _ => None,
-    }
+    let owed = match continue_reason {
+        Some(USER_CLICKED_CONTINUE_REASON) => Owed::FailedStarts,
+        Some(OWNER_ALLOWED_START_REASON) => Owed::ParkedStart,
+        _ => return None,
+    };
+    owed_input(pool, thread_id, owed, before).await
+}
+
+pub struct ParkedStartSource {
+    pub reason: Option<String>,
+    pub input: Option<UndeliveredInput>,
+    /// The model a `ContinueOnMeteredBilling` card bound when it parked the attempt.
+    /// The owner approved billing for this model, so the replay runs on it.
+    pub model_override: Option<String>,
+    /// Explicit per-message `reasoning_effort` override captured when a
+    /// `ContinueOnMeteredBilling` card parked the attempt (never an effective default).
+    pub reasoning_effort_override: Option<String>,
+}
+
+pub async fn parked_start_source(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    attempt_id: Uuid,
+) -> Result<ParkedStartSource, sqlx::Error> {
+    // INVARIANT: Each trigger approval points back to the attempt it parked.
+    // Follow the chain to the original input after multiple approvals.
+    let (id, event_type, payload, sequence): (Uuid, String, serde_json::Value, i64) =
+        sqlx::query_as(
+            "WITH RECURSIVE attempts AS (
+             SELECT id, event_type, payload, sequence FROM events
+              WHERE thread_id = $1 AND id = $2
+             UNION ALL
+             SELECT e.id, e.event_type, e.payload, e.sequence FROM attempts a
+               JOIN events e ON e.id = (a.payload->>'request_event_id')::uuid
+              WHERE a.event_type = 'ContinuationRequested' AND a.payload->>'reason' = $3
+                AND e.thread_id = $1 AND e.sequence < a.sequence
+         )
+         SELECT id, event_type, payload, sequence FROM attempts ORDER BY sequence LIMIT 1",
+        )
+        .bind(thread_id)
+        .bind(attempt_id)
+        .bind(OWNER_ALLOWED_START_REASON)
+        .fetch_one(pool)
+        .await?;
+    let reason = payload["reason"].as_str();
+    let prior = if event_type == "ContinuationRequested" {
+        resume_input_before(pool, thread_id, reason, Some(sequence)).await
+    } else {
+        None
+    };
+    let prior_ids: Vec<String> = prior
+        .iter()
+        .flat_map(|input| input.event_ids.iter().map(Uuid::to_string))
+        .collect();
+    let pending: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+        "SELECT e.id, e.payload FROM events e
+          WHERE e.thread_id = $1 AND e.sequence >= $2
+            AND (e.event_type IN ('MessageReceived', 'PromptInjected')
+                OR (e.id = $3 AND e.event_type = 'CodingAgentPromptSent'))
+            AND NOT EXISTS (
+                SELECT 1 FROM events settled
+                 WHERE settled.thread_id = $1 AND settled.sequence > e.sequence
+                   AND ((settled.event_type = 'CodingAgentInputRead'
+                         AND settled.payload->>'input_event_id' = e.id::text)
+                     OR (settled.event_type = 'QueuedMessageRemoved'
+                         AND settled.payload->>'removed_message_id' = e.id::text)))
+            AND NOT (e.event_type = 'PromptInjected' AND (
+                COALESCE(e.payload->>'injected_message_id' = ANY($4::text[]), false)
+                OR EXISTS (
+                    SELECT 1 FROM events message
+                     WHERE message.thread_id = $1 AND message.sequence >= $2
+                       AND message.event_type = 'MessageReceived'
+                       AND message.id::text = e.payload->>'injected_message_id')))
+          ORDER BY e.sequence",
+    )
+    .bind(thread_id)
+    .bind(sequence)
+    .bind(id)
+    .bind(prior_ids)
+    .fetch_all(pool)
+    .await?;
+    let input = joined(
+        pending
+            .iter()
+            .map(|(id, payload)| (*id, text_of(payload), payload)),
+    );
+    let input = match (prior, input) {
+        (Some(mut prior), Some(pending)) => {
+            prior.text = [prior.text, pending.text]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            prior.image_hashes.extend(pending.image_hashes);
+            prior.event_ids.extend(pending.event_ids);
+            Some(prior)
+        }
+        (prior, pending) => prior.or(pending),
+    };
+    let billing_target = parked_metered_billing_target(pool, thread_id, attempt_id).await?;
+    let (model_override, reasoning_effort_override) = match billing_target {
+        Some(target) => (Some(target.model), target.reasoning_effort_override),
+        None => (None, None),
+    };
+    Ok(ParkedStartSource {
+        reason: reason.map(str::to_owned),
+        input,
+        model_override,
+        reasoning_effort_override,
+    })
+}
+
+async fn parked_metered_billing_target(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    attempt_id: Uuid,
+) -> Result<Option<crate::engine::permission::metered_billing::MeteredBillingTarget>, sqlx::Error> {
+    let action = crate::engine::permission::action_wire(
+        crate::engine::permission::Action::ContinueOnMeteredBilling,
+    )
+    .unwrap_or_else(|_| "continue-on-metered-billing".to_string());
+    let breadths: Vec<String> = sqlx::query_scalar(
+        "WITH RECURSIVE attempts AS (
+             SELECT id, event_type, payload, sequence FROM events
+              WHERE thread_id = $1 AND id = $2
+             UNION ALL
+             SELECT e.id, e.event_type, e.payload, e.sequence FROM attempts a
+               JOIN events e ON e.id = (a.payload->>'request_event_id')::uuid
+              WHERE a.event_type = 'ContinuationRequested' AND a.payload->>'reason' = $3
+                AND e.thread_id = $1 AND e.sequence < a.sequence
+         )
+         SELECT q.payload->'permission_request'->>'breadth'
+           FROM events q
+          WHERE q.thread_id = $1
+            AND q.event_type = 'UserQuestionAsked'
+            AND q.payload->'permission_request'->>'action' = $4
+            AND q.payload->>'request_event_id' IN (SELECT id::text FROM attempts)
+            AND q.payload->'permission_request'->>'breadth' IS NOT NULL
+          ORDER BY q.sequence DESC",
+    )
+    .bind(thread_id)
+    .bind(attempt_id)
+    .bind(OWNER_ALLOWED_START_REASON)
+    .bind(action)
+    .fetch_all(pool)
+    .await?;
+    Ok(breadths.into_iter().find_map(|breadth| {
+        crate::engine::permission::metered_billing::MeteredBillingTarget::from_breadth(&breadth)
+            .ok()
+    }))
 }
 
 /// INVARIANT: The events that prove the agent took an input in: it read one, or it
@@ -64,18 +219,21 @@ async fn agent_never_engaged(pool: &sqlx::PgPool, thread_id: Uuid) -> bool {
         .await
         .unwrap_or_else(|e| {
             crate::log_legacy!(
-                "[Recovery] Could not tell whether the agent of thread {} engaged: {}",
-                thread_id,
-                e
+                "[Recovery] Could not tell whether the agent of thread {thread_id} engaged: {e}"
             );
             false
         })
 }
 
-async fn unengaged_input(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<UndeliveredInput> {
+async fn unengaged_input(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    before: Option<i64>,
+) -> Option<UndeliveredInput> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT m.id, m.event_type, m.payload FROM events m \
           WHERE m.thread_id = $1 AND m.event_type = 'MessageReceived' \
+            AND ($3::bigint IS NULL OR m.sequence < $3) \
             AND NOT EXISTS ( \
                 SELECT 1 FROM events t \
                  WHERE t.thread_id = $1 \
@@ -93,27 +251,24 @@ async fn unengaged_input(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<Undeliv
     )
     .bind(thread_id)
     .bind(crate::engine::thread_events::CancelCause::Refused.as_str())
+    .bind(before)
     .fetch_all(pool)
     .await
     .unwrap_or_else(|e| {
         crate::log_legacy!(
-            "[Recovery] Could not read the messages of unengaged thread {}: {}",
-            thread_id,
-            e
+            "[Recovery] Could not read the messages of unengaged thread {thread_id}: {e}"
         );
         Vec::new()
     });
-    joined(rows.iter().map(|(id, _, payload)| {
-        (
-            *id,
-            payload.get("text").and_then(|t| t.as_str()).unwrap_or(""),
-            payload,
-        )
-    }))
+    joined(
+        rows.iter()
+            .map(|(id, _, payload)| (*id, text_of(payload), payload)),
+    )
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Owed {
+pub enum Owed {
     FailedStarts,
     ParkedStart,
 }
@@ -127,13 +282,19 @@ enum Owed {
 /// ends there. A follow-up a session forwarded is left out: the next session
 /// redelivers it (`stranded_follow_ups`).
 pub async fn undelivered_input(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<UndeliveredInput> {
-    owed_input(pool, thread_id, Owed::FailedStarts).await
+    owed_input(pool, thread_id, Owed::FailedStarts, None).await
 }
 
-async fn owed_input(pool: &sqlx::PgPool, thread_id: Uuid, owed: Owed) -> Option<UndeliveredInput> {
+async fn owed_input(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    owed: Owed,
+    before: Option<i64>,
+) -> Option<UndeliveredInput> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT e.id, e.event_type, e.payload FROM events e \
           WHERE e.thread_id = $1 AND e.event_type = ANY($2::text[]) \
+            AND ($4::bigint IS NULL OR e.sequence < $4) \
             AND NOT (e.event_type = 'MessageReceived' AND EXISTS ( \
                   SELECT 1 FROM events p \
                    WHERE p.thread_id = $1 \
@@ -144,28 +305,27 @@ async fn owed_input(pool: &sqlx::PgPool, thread_id: Uuid, owed: Owed) -> Option<
     .bind(thread_id)
     .bind(SEARCHED_EVENT_TYPES)
     .bind(SEARCH_WINDOW)
+    .bind(before)
     .fetch_all(pool)
     .await
     .unwrap_or_else(|e| {
         crate::log_legacy!(
-            "[Recovery] Could not read thread {} for an undelivered message: {}",
-            thread_id,
-            e
+            "[Recovery] Could not read thread {thread_id} for an undelivered message: {e}"
         );
         Vec::new()
     });
     owed_input_from(&rows, owed)
 }
 
-fn owed_input_from(newest_first: &[Row], owed: Owed) -> Option<UndeliveredInput> {
+#[doc(hidden)]
+pub fn owed_input_from(newest_first: &[Row], owed: Owed) -> Option<UndeliveredInput> {
     let parked = owed == Owed::ParkedStart;
     let mut messages = Vec::new();
     for (id, event_type, payload) in newest_first {
         match event_type.as_str() {
             "ResponseFailed" if parked || is_start_failure(payload) => {}
             "MessageReceived" if parked || is_human(payload) => {
-                let text = payload.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                messages.push((*id, text, payload));
+                messages.push((*id, text_of(payload), payload));
             }
             _ => break,
         }
@@ -209,160 +369,9 @@ fn is_start_failure(payload: &serde_json::Value) -> bool {
 }
 
 fn is_human(payload: &serde_json::Value) -> bool {
-    payload
-        .get("mode")
-        .and_then(|m| m.as_str())
-        .unwrap_or("human")
-        == "human"
+    payload["mode"].as_str().unwrap_or("human") == "human"
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn event(event_type: &str, payload: serde_json::Value) -> Row {
-        (Uuid::new_v4(), event_type.to_string(), payload)
-    }
-
-    fn start_failure() -> Row {
-        event(
-            "ResponseFailed",
-            json!({ "error": "no login", "agent_exit": { "stage": "startup", "code": 1 } }),
-        )
-    }
-
-    fn user_says(text: &str) -> Row {
-        event("MessageReceived", json!({ "text": text, "mode": "human" }))
-    }
-
-    #[test]
-    fn the_message_a_start_failure_never_delivered_comes_back() {
-        let message = user_says("add prompt caching");
-        let newest_first = vec![start_failure(), message.clone()];
-        assert_eq!(
-            owed_input_from(&newest_first, Owed::FailedStarts),
-            Some(UndeliveredInput {
-                text: "add prompt caching".into(),
-                image_hashes: vec![],
-                event_ids: vec![message.0],
-            })
-        );
-    }
-
-    #[test]
-    fn an_allowed_start_carries_the_message_the_gate_parked() {
-        let gate_refusal = event("ResponseFailed", json!({ "error": "waits for the owner" }));
-        let parked = event(
-            "MessageReceived",
-            json!({ "text": "run the suite", "mode": "agent" }),
-        );
-        let read = event("CodingAgentInputRead", json!({}));
-        let newest_first = vec![gate_refusal, parked, read, user_says("earlier")];
-        assert_eq!(
-            owed_input_from(&newest_first, Owed::ParkedStart).map(|u| u.text),
-            Some("run the suite".into())
-        );
-        assert_eq!(owed_input_from(&newest_first, Owed::FailedStarts), None);
-    }
-
-    #[test]
-    fn it_survives_a_second_start_failure_on_a_retry() {
-        let newest_first = vec![start_failure(), start_failure(), user_says("first request")];
-        assert_eq!(
-            owed_input_from(&newest_first, Owed::FailedStarts).map(|u| u.text),
-            Some("first request".into())
-        );
-    }
-
-    #[test]
-    fn several_messages_come_back_in_the_order_they_were_sent() {
-        let newest_first = vec![user_says("second"), start_failure(), user_says("first")];
-        assert_eq!(
-            owed_input_from(&newest_first, Owed::FailedStarts).map(|u| u.text),
-            Some("first\n\nsecond".into())
-        );
-    }
-
-    #[test]
-    fn images_ride_with_their_messages() {
-        let newest_first = vec![
-            start_failure(),
-            event(
-                "MessageReceived",
-                json!({ "text": "look", "mode": "human", "user_image_hashes": ["h1", "h2"] }),
-            ),
-        ];
-        assert_eq!(
-            owed_input_from(&newest_first, Owed::FailedStarts).map(|u| u.image_hashes),
-            Some(vec!["h1".to_string(), "h2".to_string()])
-        );
-    }
-
-    #[test]
-    fn a_user_stop_ends_the_search() {
-        let newest_first = vec![
-            event("ResponseCanceled", json!({ "cause": "user_stop" })),
-            user_says("stopped on purpose"),
-        ];
-        assert_eq!(owed_input_from(&newest_first, Owed::FailedStarts), None);
-    }
-
-    #[test]
-    fn a_message_the_agent_read_is_not_owed() {
-        let newest_first = vec![
-            start_failure(),
-            event("CodingAgentInputRead", json!({})),
-            user_says("already read"),
-        ];
-        assert_eq!(owed_input_from(&newest_first, Owed::FailedStarts), None);
-    }
-
-    #[test]
-    fn a_finished_turn_ends_the_search() {
-        let newest_first = vec![
-            start_failure(),
-            event("ResponseGenerated", json!({ "text": "done" })),
-            user_says("answered long ago"),
-        ];
-        assert_eq!(owed_input_from(&newest_first, Owed::FailedStarts), None);
-    }
-
-    #[test]
-    fn a_failure_that_is_not_a_start_failure_ends_the_search() {
-        let newest_first = vec![
-            event(
-                "ResponseFailed",
-                json!({ "error": "x", "agent_exit": { "stage": "mid_turn", "code": 1 } }),
-            ),
-            user_says("was read"),
-        ];
-        assert_eq!(owed_input_from(&newest_first, Owed::FailedStarts), None);
-    }
-
-    #[test]
-    fn an_old_failure_with_no_agent_exit_ends_the_search() {
-        let newest_first = vec![
-            event("ResponseFailed", json!({ "error": "old" })),
-            user_says("was read"),
-        ];
-        assert_eq!(owed_input_from(&newest_first, Owed::FailedStarts), None);
-    }
-
-    #[test]
-    fn an_engine_authored_message_is_not_the_users() {
-        let newest_first = vec![
-            start_failure(),
-            event(
-                "MessageReceived",
-                json!({ "text": "Your changes have not been hardened.", "mode": "engine" }),
-            ),
-        ];
-        assert_eq!(owed_input_from(&newest_first, Owed::FailedStarts), None);
-    }
-
-    #[test]
-    fn a_thread_with_no_failure_owes_nothing() {
-        assert_eq!(owed_input_from(&[], Owed::FailedStarts), None);
-    }
+fn text_of(payload: &serde_json::Value) -> &str {
+    payload["text"].as_str().unwrap_or("")
 }

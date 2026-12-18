@@ -4,7 +4,7 @@ import {
   apiRequest, assertHealthy, clickVisibleElement, ensureMobileView,
   countExchanges, navigateToApp, waitForVisibleElement,
 } from './helpers';
-import { clearNotifications, psql } from './db-helpers';
+import { clearNotifications, projectOpenCard, psql } from './db-helpers';
 
 test.use({ reducedMotion: 'no-preference' });
 
@@ -26,11 +26,11 @@ function seedLongQuestionThread(): { threadId: string; questionId: string } {
     );
   }
   const asked = at(2 * EXCHANGES);
-  stmts.push(row(questionId, 'UserQuestionAsked', {
+  stmts.push(projectOpenCard(row(questionId, 'UserQuestionAsked', {
     tool_use_id: `tu-${questionId.slice(0, 8)}`,
     question: 'Long thread question?',
     options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'No' }],
-  }, asked));
+  }, asked)));
   stmts.unshift(
     `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, state, is_coding_agent, active_children_count, total_children_count, coding_agent_change_state, coding_agent_is_external_repo) VALUES ('${threadId}', 'Long question thread', 'chat', '${asked}', ${EXCHANGES}, false, true, 'waiting_for_user_answer', 'inbox', 'active', false, 0, 0, 'none', false)`,
   );

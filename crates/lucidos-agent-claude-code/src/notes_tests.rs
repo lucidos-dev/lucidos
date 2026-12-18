@@ -106,3 +106,27 @@ fn a_withdraw_never_brings_back_a_superseded_reset() {
     assert!(led.contains("now reach the user"), "{led}");
     assert_eq!(due.lead(input("next")).text, "next");
 }
+
+/// Previewing with `led` before delivery keeps the reminder owed if the input
+/// is interrupted before it reaches the subprocess.
+#[test]
+fn led_without_delivered_keeps_reminder_and_skip_flag() {
+    let mut due = NotesReminderDue::for_spawn(Some("sid"), Some("claude-opus-5-5"));
+    due.skip_first_input();
+    assert_eq!(due.led(input("nudge")).text, "nudge");
+    // Rejected before delivery: skip_first_input is still active for the next input.
+    let kept_nudge = due.lead(input("nudge2"));
+    assert_eq!(kept_nudge.text, "nudge2");
+
+    // Next input previews the reminder without consuming it.
+    let preview = due.led(input("first"));
+    assert!(preview.text.contains("hidden again"), "{}", preview.text);
+    // Still owed on the next input after rejection.
+    let delivered = due.lead(input("second"));
+    assert!(
+        delivered.text.contains("hidden again"),
+        "{}",
+        delivered.text
+    );
+    assert_eq!(due.lead(input("third")).text, "third");
+}

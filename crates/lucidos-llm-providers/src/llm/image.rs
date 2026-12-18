@@ -114,6 +114,20 @@ fn usage_tokens(usage: &Option<OpenAiImageUsage>) -> (Option<u32>, Option<u32>) 
     }
 }
 
+fn openai_edit_image_type(bytes: &[u8], index: usize) -> Result<(&'static str, String), String> {
+    use crate::core::blobs::{ext_for_mime, sniff_image_mime};
+    let mime = sniff_image_mime(bytes)
+        .filter(|mime| matches!(*mime, "image/png" | "image/jpeg" | "image/webp"))
+        .ok_or_else(|| {
+            format!(
+                "OpenAI image edit input {} must be PNG, JPEG, or WebP",
+                index + 1
+            )
+        })?;
+    let ext = ext_for_mime(mime).ok_or_else(|| format!("No filename extension for {mime}"))?;
+    Ok((mime, format!("image_{index}.{ext}")))
+}
+
 #[async_trait]
 impl ImageProvider for OpenAiImageProvider {
     async fn generate(
@@ -154,9 +168,10 @@ impl ImageProvider for OpenAiImageProvider {
                 .text("size", size_str.to_string());
 
             for (i, img_bytes) in input_images.into_iter().enumerate() {
+                let (mime, filename) = openai_edit_image_type(&img_bytes, i)?;
                 let part = reqwest::multipart::Part::bytes(img_bytes)
-                    .file_name(format!("image_{}.png", i))
-                    .mime_str("image/png")?;
+                    .file_name(filename)
+                    .mime_str(mime)?;
                 form = form.part("image[]".to_string(), part);
             }
 
@@ -425,6 +440,22 @@ pub async fn build_image_provider(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn openai_edit_image_names_parts_by_their_bytes() {
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap();
+        assert_eq!(
+            super::openai_edit_image_type(&png, 0).unwrap(),
+            ("image/png", "image_0.png".to_string())
+        );
+        assert_eq!(
+            super::openai_edit_image_type(b"\xff\xd8\xff\xe0", 1).unwrap(),
+            ("image/jpeg", "image_1.jpg".to_string())
+        );
+        assert!(super::openai_edit_image_type(b"GIF89a", 2).is_err());
+        assert!(super::openai_edit_image_type(b"not an image", 3).is_err());
+    }
+
     #[tokio::test]
     async fn image_billing_refusals_name_openai() {
         let app = axum::Router::new()

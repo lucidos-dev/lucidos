@@ -15,6 +15,7 @@ import {
   pendingUploadDbName,
   pendingUploadStorageFailureMessage,
   persistPendingUpload,
+  replacePendingUpload,
   readPendingUploadHistory,
   readPendingUploadStore,
   livePendingUploadRecords,
@@ -70,6 +71,45 @@ describe('persistPendingUpload', () => {
     await readPendingUploadStore();
     markPendingUploadLanded('failed-write', 'confirmed-hash');
     expect(livePendingUploadRecords()[0]).toMatchObject({ localId: 'failed-write', landedHash: 'confirmed-hash', bytes: bytes(3) });
+  });
+
+  it('replaces an existing localId in place, purges superseded restore history, and records transcodedLandedHash without stamping landedHash onto an unreplaced original', async () => {
+    notePendingUploadsOwnedElsewhere([record('other', { size: PENDING_UPLOAD_MAX_BYTES - 10 })]);
+    expect(persistPendingUpload({ localId: 'u-1', threadId: 't-1', name: 'a.svg', mime: 'image/svg+xml', bytes: bytes(6) })).toBe(true);
+    expect(replacePendingUpload({ localId: 'u-1', threadId: 't-1', name: 'a.png', mime: 'image/png', bytes: bytes(6) })).toBe(true);
+    expect((await readPendingUploadStore()).uploads).toEqual([
+      expect.objectContaining({ localId: 'u-1', name: 'a.png', mime: 'image/png', size: 6 }),
+    ]);
+    expect((await readPendingUploadHistory()).uploads).toEqual([
+      expect.objectContaining({ localId: 'u-1', name: 'a.png', mime: 'image/png', size: 6 }),
+    ]);
+
+    expect(replacePendingUpload({ localId: 'u-1', threadId: 't-1', name: 'huge.png', mime: 'image/png', bytes: bytes(11) })).toBe(false);
+    markPendingUploadLanded('u-1', 'png-hash');
+    const stored = (await readPendingUploadStore()).uploads;
+    expect(stored).toEqual([
+      expect.objectContaining({ localId: 'u-1', name: 'a.png', mime: 'image/png', size: 6, transcodedLandedHash: 'png-hash' }),
+    ]);
+    expect(stored[0].landedHash).toBeUndefined();
+    expect(livePendingUploadRecords()[0]).toMatchObject({ localId: 'u-1', name: 'huge.png', landedHash: 'png-hash' });
+  });
+
+  it('records transcodedLandedHash instead of landedHash when replaceUpload fails with a quota error', async () => {
+    const memory = createMemoryPendingUploadBackend();
+    const failing: PendingUploadBackend = {
+      ...memory,
+      replaceUpload: async () => { throw new DOMException('quota', 'QuotaExceededError'); },
+    };
+    _resetPendingUploadRecordsForTesting(failing);
+    expect(persistPendingUpload({ localId: 'u-1', threadId: 't-1', name: 'a.avif', mime: 'image/avif', bytes: bytes(4) })).toBe(true);
+    expect(replacePendingUpload({ localId: 'u-1', threadId: 't-1', name: 'a.png', mime: 'image/png', bytes: bytes(8) })).toBe(true);
+    markPendingUploadLanded('u-1', 'png-hash');
+    const stored = (await readPendingUploadStore()).uploads;
+    expect(stored).toEqual([
+      expect.objectContaining({ localId: 'u-1', name: 'a.avif', mime: 'image/avif', size: 4, transcodedLandedHash: 'png-hash' }),
+    ]);
+    expect(stored[0].landedHash).toBeUndefined();
+    expect(livePendingUploadRecords()[0]).toMatchObject({ localId: 'u-1', name: 'a.png', landedHash: 'png-hash' });
   });
 
   it('stores the bytes and metadata, owned by this page', async () => {

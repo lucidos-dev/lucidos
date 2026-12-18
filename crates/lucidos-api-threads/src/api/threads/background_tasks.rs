@@ -118,10 +118,11 @@ fn start_response(started: BackgroundTaskStart) -> serde_json::Value {
             "timeout_secs": timeout_secs,
             "message": format!(
                 "Started background task {task_id} in this thread's worktree. It is killed \
-                 if still running after {timeout_secs}s. Keep your turn: run `lucidos \
-                 background-task wait {task_id}` in the foreground, and re-issue it until it \
-                 reports finished. If your turn ends first, the engine re-opens this thread \
-                 when it finishes."
+                 if still running after {timeout_secs}s. Keep your turn: run ONE `lucidos \
+                 background-task wait {task_id}` per assistant message in the foreground, \
+                 and re-issue it on the next turn until it reports finished (never batch \
+                 or chain multiple waits in one turn). If your turn ends first, the engine \
+                 re-opens this thread when it finishes."
             ),
         }),
         BackgroundTaskStart::Finished { task_id, output } => serde_json::json!({
@@ -184,6 +185,7 @@ pub(in crate::api) async fn wait_for_background_task(
         &task_id,
         output_json(&answer.output),
         &answer.child_reports,
+        answer.duplicate_in_turn,
     ))
     .into_response();
     response
@@ -196,22 +198,37 @@ fn wait_response(
     task_id: &str,
     mut output: serde_json::Value,
     child_reports: &[ChildReport],
+    duplicate_in_turn: bool,
 ) -> serde_json::Value {
     let running = output["finished"] == serde_json::Value::Bool(false);
-    let message = match (running, child_reports.is_empty()) {
-        (true, true) => format!(
-            "Still running. Re-issue `lucidos background-task wait {task_id}` in the \
-             foreground."
+    let message = match (running, child_reports.is_empty(), duplicate_in_turn) {
+        (true, true, false) => format!(
+            "Still running. Re-issue one `lucidos background-task wait {task_id}` in the \
+             foreground on your next turn (never batch multiple waits in one message)."
         ),
-        (true, false) => format!(
+        (true, true, true) => format!(
+            "Skipped waiting: a `lucidos background-task wait` already ran in this \
+             assistant turn. Emit only ONE wait per assistant message (never batch or \
+             chain waits in one turn) so control returns to you inside the prompt cache \
+             window. Issue a single `lucidos background-task wait {task_id}` on your next \
+             turn."
+        ),
+        (true, false, false) => format!(
             "A child thread's report arrived, so this wait returned early: read it under \
-             `child_reports`. The task is still running. Re-issue `lucidos background-task \
-             wait {task_id}` in the foreground."
+             `child_reports`. The task is still running. Re-issue one `lucidos \
+             background-task wait {task_id}` in the foreground on your next turn (never \
+             batch multiple waits in one message)."
         ),
-        (false, false) => {
+        (true, false, true) => format!(
+            "A child thread's report arrived: read it under `child_reports`. Skipped \
+             waiting because a `lucidos background-task wait` already ran in this \
+             assistant turn. Emit only ONE wait per assistant message and issue a single \
+             `lucidos background-task wait {task_id}` on your next turn."
+        ),
+        (false, false, _) => {
             "A child thread's report arrived: read it under `child_reports`.".to_string()
         }
-        (false, true) => return output,
+        (false, true, _) => return output,
     };
     output["message"] = serde_json::Value::String(message);
     if !child_reports.is_empty() {

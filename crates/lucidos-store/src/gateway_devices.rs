@@ -316,7 +316,3 @@ fn name_for_test(device_id: &str, name: Option<&str>) {
     let name = name.map(str::trim).filter(|n| !n.is_empty());
     seed_for_test(device_id, name, label.as_deref());
 }
-
-#[cfg(test)]
-#[path = "gateway_devices_tests.rs"]
-mod tests;

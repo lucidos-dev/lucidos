@@ -703,7 +703,7 @@ impl std::ops::DerefMut for SandboxedCommand {
     }
 }
 
-const SETTING: &str = "Settings → Permissions → Sandbox agents";
+const SETTING: &str = "Settings → Permissions → Agent sandbox → Sandbox agents";
 
 fn refusal(reason: &str) -> String {
     let key = prefs::AGENTS_UNSANDBOXED.spec.key;

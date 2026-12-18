@@ -10,6 +10,7 @@ pub mod data_prefixes;
 pub mod email;
 pub mod fonts;
 pub mod git_auth;
+mod image_decode;
 pub mod image_described_backfill;
 pub mod image_migration;
 pub mod intents;

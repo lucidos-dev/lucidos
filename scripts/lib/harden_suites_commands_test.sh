@@ -12,6 +12,19 @@ unset HS_STUB_CMD
 [ "$(hs_suite_command lint-static normal "$TMP")" = "make lint-static" ]
 echo "PASS: only static lint with completed knowhow checks omits them"
 
+(
+    hs_state_reach() { printf '%s\n' lucidos-api lucidos-landing; }
+    full=$(hs_suite_command agents normal "$TMP")
+    echo 'engine::landing::tests::recovers_a_lane' > "$TMP/agents.retry"
+    retry=$(hs_suite_command agents normal "$TMP")
+    expected="$full -- -- --exact engine::landing::tests::recovers_a_lane"
+    if [ "$retry" != "$expected" ]; then
+        printf 'Expected %s\nGot %s\n' "$expected" "$retry" >&2
+        exit 1
+    fi
+)
+echo "PASS: an agents retry retains every package selected for the full suite"
+
 for suite in release harden-suites codegen; do
     cmd=$(hs_suite_command "$suite" normal "$TMP")
     mkdir -p "$TMP/$suite"

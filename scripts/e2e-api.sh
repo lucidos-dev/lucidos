@@ -70,14 +70,35 @@ if [ "${E2E_SNAPSHOT_BROWSER:-}" = "chromium" ]; then
     export E2E_SNAPSHOT_BROWSER_EXECUTABLE
 fi
 
+# Ignored gateway tests this script runs by exact name. A focused filter may
+# name any of them. Do not send one to the API binary, where it runs zero tests.
+GATEWAY_EXACT_TESTS=(
+    chain_tests::an_app_frames_own_files_load_through_a_gateway
+    chain_tests::an_owning_agent_acts_only_in_the_machine_made_workspace_it_created
+    server::snapshot_roundtrip_tests::isolated_snapshot_cli_roundtrip
+    server::routing_topology_tests::isolated_directional_gateway_routing
+    relay::tests::isolation::remote_production_client_continuity
+)
+GATEWAY_EXACT=(cargo test --locked -p lucidos-gateway -- --ignored --exact)
+
+# A moved module would turn an exact name into a silent zero-test run.
+assert_gateway_exact_tests_exist() {
+    local name listing count
+    for name in "${GATEWAY_EXACT_TESTS[@]}"; do
+        listing="$("${GATEWAY_EXACT[@]}" "$name" --list 2>&1)" || true
+        count="$(printf '%s\n' "$listing" | grep -c ': test$')" || true
+        if [ "$count" != 1 ]; then
+            # A compile error also lists zero tests, so show what cargo said.
+            printf '%s\n' "$listing" | tail -40 >&2
+            echo "ERROR: gateway test $name lists $count tests, expected 1" >&2
+            return 1
+        fi
+    done
+}
+assert_gateway_exact_tests_exist
+
 CMD=(cargo test --locked -p lucidos-e2e --test api)
-# The bin-only gateway chain fixture is also selectable for focused iteration.
-# Do not send its name to the API binary, where it would silently run zero tests.
-if [ "$FILTER" = "chain_tests::an_app_frames_own_files_load_through_a_gateway" ] || \
-   [ "$FILTER" = "chain_tests::an_owning_agent_acts_only_in_the_machine_made_workspace_it_created" ] || \
-   [ "$FILTER" = "server::snapshot_roundtrip_tests::isolated_snapshot_cli_roundtrip" ] || \
-   [ "$FILTER" = "server::routing_topology_tests::isolated_directional_gateway_routing" ] || \
-   [ "$FILTER" = "relay::tests::isolation::remote_production_client_continuity" ]; then
+if [ -n "$FILTER" ] && printf '%s\n' "${GATEWAY_EXACT_TESTS[@]}" | grep -qxF -- "$FILTER"; then
     CMD=(cargo test --locked -p lucidos-gateway "$FILTER")
     CARGO_ARGS=(--ignored --exact "${CARGO_ARGS[@]}")
 else
@@ -115,15 +136,11 @@ if [ -z "$FILTER" ]; then
     echo "Running the gateway chain test (an app's own files behind a gateway)"
     [ "${LUCIDOS_E2E_GATEWAY:-none}" = own ] \
         || echo "  It skips the restore-origin proof: the engine has no gateway identity here."
-    cargo test --locked -p lucidos-gateway -- --ignored --exact \
-        chain_tests::an_app_frames_own_files_load_through_a_gateway
+    "${GATEWAY_EXACT[@]}" chain_tests::an_app_frames_own_files_load_through_a_gateway
     echo "Running the owning-agent chain test (an act through a gateway into a real engine)"
-    cargo test --locked -p lucidos-gateway -- --ignored --exact \
-        chain_tests::an_owning_agent_acts_only_in_the_machine_made_workspace_it_created
+    "${GATEWAY_EXACT[@]}" chain_tests::an_owning_agent_acts_only_in_the_machine_made_workspace_it_created
     echo "Running isolated snapshot CLI restore and Undo (private workspaces and database)"
-    cargo test --locked -p lucidos-gateway -- --ignored --exact \
-        server::snapshot_roundtrip_tests::isolated_snapshot_cli_roundtrip
+    "${GATEWAY_EXACT[@]}" server::snapshot_roundtrip_tests::isolated_snapshot_cli_roundtrip
     echo "Running directional routing through three gateways and real engines"
-    cargo test --locked -p lucidos-gateway -- --ignored --exact \
-        server::routing_topology_tests::isolated_directional_gateway_routing
+    "${GATEWAY_EXACT[@]}" server::routing_topology_tests::isolated_directional_gateway_routing
 fi

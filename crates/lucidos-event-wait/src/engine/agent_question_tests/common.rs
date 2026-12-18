@@ -14,6 +14,7 @@ pub fn opt(id: &str, label: &str) -> QuestionOption {
         widget: None,
         quiet: false,
         quiet_reply: None,
+        emits: None,
     }
 }
 
@@ -60,6 +61,7 @@ pub async fn seed_cc_thread(bus: &EventBus, thread_id: Uuid) {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
@@ -148,11 +150,20 @@ pub(crate) async fn count_coding_agent_prompt_sent(pool: &sqlx::PgPool, thread_i
 }
 
 pub async fn emit_user_question(bus: &EventBus, thread_id: Uuid, tool_use_id: &str) {
+    emit_user_question_with_batch(bus, thread_id, tool_use_id, None).await;
+}
+
+pub async fn emit_user_question_with_batch(
+    bus: &EventBus,
+    thread_id: Uuid,
+    tool_use_id: &str,
+    batch: Option<crate::engine::thread_events::QuestionBatch>,
+) {
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::UserQuestionAsked {
             tool_use_id: tool_use_id.into(),
-            batch: None,
+            batch,
             cc_session_id: "sid-test".into(),
             question: "Pick one".into(),
             options: vec![opt("opt-0", "A")],
@@ -160,6 +171,7 @@ pub async fn emit_user_question(bus: &EventBus, thread_id: Uuid, tool_use_id: &s
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: cc_meta(),
@@ -195,6 +207,7 @@ pub(crate) async fn emit_answered_question(
             multi_select: matches!(answer, AnswerKind::MultiSelected { .. }),
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: cc_meta(),

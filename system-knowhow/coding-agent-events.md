@@ -1,13 +1,13 @@
 ---
 name: Coding Agent Lifecycle Events
-description: Events, trigger subscriptions and spawns for Claude Code, Codex and Pi. Load to watch coding-agent completion, errors, questions or permissions. Also covers coding-agent folder selection and waiting for idle.
+description: Events, trigger subscriptions and spawns for Claude Code, Codex, Pi and Copilot. Load to watch coding-agent completion, errors, questions or permissions. Also covers coding-agent folder selection and waiting for idle.
 ---
 
 <!-- domain-event: CodingAgentFailureObserved: The worked failure-monitoring script emits this domain event. -->
 
 # Coding Agent Lifecycle Events
 
-`CodingAgent*` is the engine's umbrella name for events a coding-agent session emits, Claude Code, Codex or Pi. All three backends translate their CLI output into the same `ThreadEvent` enum. A `coding_agent: CodingAgent` field tells them apart. It defaults to `ClaudeCode` on legacy DB rows, and `#[serde(alias = "agent")]` decodes rows persisted before the rename.
+`CodingAgent*` names events from Claude Code, Codex, Pi and Copilot sessions. All four backends translate their output into the same `ThreadEvent` enum. A `coding_agent: CodingAgent` field tells them apart. It defaults to `ClaudeCode` on legacy DB rows, and `#[serde(alias = "agent")]` decodes rows persisted before the rename.
 
 The session's *worktree* wraps a git repo that depends on `coding_agent_kind`:
 
@@ -22,15 +22,15 @@ The session's *worktree* wraps a git repo that depends on `coding_agent_kind`:
 `run_coding_agent`'s `folder` argument selects the kind above, so pick it before
 you call. Ambiguous? Ask which folder first.
 
-The `coding_agent` argument picks Claude Code, Codex or Pi. Omit it to run the installed agent, Claude Code first. Naming an agent that is not installed is refused, and the refusal names the one that is. A spawn into another workspace (`workspace`) skips this check: this engine cannot see that host's agents, so an omitted `coding_agent` means Claude Code there.
+The `coding_agent` argument picks Claude Code, Codex, Pi or Copilot. Omit it to run the installed agent, Claude Code first. Naming an agent that is not installed is refused, and the refusal names the one that is. A spawn into another workspace (`workspace`) skips this check: this engine cannot see that host's agents, so an omitted `coding_agent` means Claude Code there.
 
-**Set up Pi on the destination workspace.** Configure a Vertex provider that can serve Gemini 4 and install pi under Settings → Coding Agents.
-This makes Pi available in the coding-agent picker, with Gemini 4 rungs under its Intelligence ladder.
-Managed installs support macOS and Linux on arm64 and x64.
-Other platforms show "Unavailable on this platform".
+**Codex persistent reasoning** requires a Codex CLI and account that support it. Enable `GPT-6.3 Astra · Persistent` on the Codex intelligence ladder first. Then pass `coding_agent: "codex"`, `model: "gpt-6.3-astra"`, and `reasoning_effort: "persistent"` to `run_coding_agent`. No other backend or model accepts this effort.
 
-When a Lucidos update changes the pin, Settings names the pending version and the next Pi turn fetches it.
-The same row accepts a path to your own pi binary.
+**Set up Pi or Copilot on the destination workspace.** Install either under **Settings → Coding Agents → Binaries**, or set a path to your own executable.
+For Pi, configure a provider that serves the chosen model.
+For Copilot, sign in to GitHub Copilot.
+Managed installs for Pi support macOS and Linux on arm64 and x64.
+See the *Verified version* glossary entry for how managed updates work.
 
 Pi has no permission system of its own. Lucidos checks each Pi tool call before pi runs it.
 Pi skips a repo's Claude Code hooks, and has no sub-agents and no cache keep-alive.
@@ -92,8 +92,9 @@ Only a *successor session* may switch it, through `lucidos successor start --cod
 Differences a workspace can observe:
 
 - Codex emits coarse tool events (`command_execution`, `file_change`, `mcp_tool_call`, `web_search`, `todo_list`) instead of CC's named tools (`Bash`, `Read`, `Edit`, …). Pi emits `command_execution` for a shell command, and `Read`, `Edit` and `Write` for files. Trigger conditions on `CodingAgentToolCalled.name` must match per backend.
-- `UserQuestionAsked` / `UserQuestionAnswered` fire for every backend. CC routes through its `AskUserQuestion` PreToolUse hook. Codex calls the `ask_user_question` tool on the `lucidos` MCP server, and Pi calls the `ask_user_question` tool Lucidos adds to pi. Both take one question per call and hit the same blocking engine endpoint as the hook. The answer returns inside the same turn, as the tool result. No backend emits a `CodingAgentToolCalled` for its question tool, so wire triggers to `UserQuestionAsked`, not to the tool name.
+- `UserQuestionAsked` / `UserQuestionAnswered` fire for every backend. CC routes through its `AskUserQuestion` PreToolUse hook. Codex calls `ask_user_question` on the `lucidos` MCP server. Pi calls the tool Lucidos adds to Pi, and Copilot uses its user-input callback. The answer returns inside the same turn, as the tool result. Wire triggers to `UserQuestionAsked`, not to a tool name.
 - `CodingAgentPermissionRequest` / `CodingAgentPermissionResolved` always fire for CC. They fire for Codex under the default `app-server` protocol. Inside the agent sandbox Codex runs with `approvalPolicy: untrusted`. Every command then raises the same PermissionCard as a CC `Bash` call, which `coding_agent_auto_answer` can settle, and so does every out-of-worktree file change. With the sandbox off, Codex keeps its own sandbox and `on-request`, so only sandbox-escaping commands ask, as `command_execution` / `file_change`. Under the `LUCIDOS_CODEX_PROTOCOL=exec` escape hatch, Codex runs with the OS sandbox (`--sandbox workspace-write`) as the only guard and emits **no** permission events.
+- Pi and Copilot route tool permission requests through Lucidos before execution.
 - `/harden`, Apply / Discard, worktrees, branches and every event in this file are backend-agnostic: same lifecycle, same payload shapes.
 
 Two recurring confusions: there is no `CodingAgentPermission*Event` separate from `UserQuestionAsked`, and there is no `CodingAgentErrored` event at all.

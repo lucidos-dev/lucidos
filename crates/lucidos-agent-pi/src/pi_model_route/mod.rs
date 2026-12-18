@@ -24,7 +24,7 @@ use axum::{
 };
 use futures::Stream;
 use lucidos_diagnostic_log::{line, private, Line, LogValue};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::engine::model_call::CallDetail;
 use crate::engine::thread_events::billing_provider::BillingProvider;
@@ -44,8 +44,7 @@ impl std::ops::Deref for RouteState {
         &self.context
     }
 }
-use crate::llm::api_usage::ApiUsage;
-use crate::llm::usage_wire;
+use crate::llm::usage_wire::{CallUsage, UsageRead, UsageReader};
 use crate::llm::vertex_defaults as llm_vertex;
 use crate::pi_session_keys::{
     AdmittedCall, PiSessionKeys, RouteCall, RouteCaptureTask, KEY_HEADER,
@@ -131,86 +130,6 @@ pub(super) fn authorize(
         })
 }
 
-/// An answer no larger than this is read for its usage when it is not a stream.
-const WHOLE_ANSWER_LIMIT: usize = 32 * 1024 * 1024;
-
-/// Reads what a call used out of the upstream provider's answer, as the answer passes.
-pub(super) struct UsageReader {
-    event_stream: bool,
-    /// The unfinished line of an event stream, or the whole of any other answer.
-    pending: Vec<u8>,
-    usage: Option<ApiUsage>,
-    bytes_relayed: usize,
-    last_byte_at: Option<Instant>,
-    finish_reason_error: bool,
-}
-
-impl UsageReader {
-    pub(super) fn new(event_stream: bool) -> Self {
-        Self {
-            event_stream,
-            pending: Vec::new(),
-            usage: None,
-            bytes_relayed: 0,
-            last_byte_at: None,
-            finish_reason_error: false,
-        }
-    }
-
-    fn read(&mut self, chunk: &[u8]) {
-        if chunk.is_empty() {
-            return;
-        }
-        self.bytes_relayed = self.bytes_relayed.saturating_add(chunk.len());
-        self.last_byte_at = Some(Instant::now());
-        if !self.event_stream {
-            if self.pending.len() + chunk.len() <= WHOLE_ANSWER_LIMIT {
-                self.pending.extend_from_slice(chunk);
-            }
-            return;
-        }
-        self.pending.extend_from_slice(chunk);
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=end).collect();
-            self.read_event_line(&line);
-        }
-    }
-
-    /// INVARIANT: Merging each SSE frame with `usage_wire::merge` yields total
-    /// usage across Vertex, Anthropic, OpenAI Responses, and OpenAI Completions.
-    /// This holds even when the caller cuts the stream short.
-    fn read_event_line(&mut self, line: &[u8]) {
-        let Some(data) = line.strip_prefix(b"data:") else {
-            return;
-        };
-        let Ok(frame) = serde_json::from_slice::<Value>(data) else {
-            return;
-        };
-        self.finish_reason_error |= frame
-            .pointer("/choices/0/finish_reason")
-            .and_then(Value::as_str)
-            == Some("error");
-        if let Some(frame_usage) = usage_wire::from_sse_frame(&frame) {
-            self.usage = Some(match self.usage {
-                Some(existing) => usage_wire::merge(existing, frame_usage),
-                None => frame_usage,
-            });
-        }
-    }
-
-    fn finish(&mut self) -> Option<ApiUsage> {
-        let rest = std::mem::take(&mut self.pending);
-        if self.event_stream {
-            self.read_event_line(&rest);
-            return self.usage.filter(|u| u.input_tokens > 0);
-        }
-        match serde_json::from_slice::<Value>(&rest).ok()? {
-            Value::Array(frames) => frames.iter().rev().find_map(usage_wire::from_json),
-            answer => usage_wire::from_json(&answer),
-        }
-    }
-}
-
 enum StreamEnd {
     UpstreamFinished,
     UpstreamError,
@@ -233,47 +152,72 @@ type RouteCapture = Box<dyn FnOnce(uuid::Uuid, RouteCaptureTask) + Send>;
 
 /// What reports one call once its answer ended.
 pub(super) struct Report {
-    pub(super) admitted: AdmittedCall,
-    pub(super) model: String,
+    admitted: AdmittedCall,
+    model: String,
     pub(super) provider: BillingProvider,
-    pub(super) started: Instant,
-    pub(super) reader: UsageReader,
-    pub(super) capture: RouteCapture,
+    started: Instant,
+    reader: UsageReader,
+    capture: RouteCapture,
+    status: StatusCode,
+    content_type: Option<HeaderValue>,
 }
 
 impl Report {
-    fn finish(&mut self, ending: StreamEnd, now: Instant) -> Result<ApiUsage, Line> {
-        self.reader.finish().ok_or_else(|| {
-            let last_byte = self.reader.last_byte_at.unwrap_or(self.started);
-            line!(
-                "WARNING: no model usage: model={model} provider={provider} ending={ending} \
-                 duration_ms={duration_ms} bytes_relayed={bytes} idle_ms={idle_ms} \
-                 finish_reason_error={finish_reason_error}",
-                model = private(&self.model),
-                provider = private(self.provider.id()),
-                ending = ending,
-                duration_ms = now.duration_since(self.started).as_millis(),
-                bytes = self.reader.bytes_relayed,
-                idle_ms = now.duration_since(last_byte).as_millis(),
-                finish_reason_error = self.reader.finish_reason_error,
-            )
-        })
+    pub(super) fn new(
+        admitted: AdmittedCall,
+        model: String,
+        provider: BillingProvider,
+        capture: RouteCapture,
+    ) -> Self {
+        Self {
+            admitted,
+            model,
+            provider,
+            capture,
+            started: Instant::now(),
+            reader: UsageReader::default(),
+            status: StatusCode::OK,
+            content_type: None,
+        }
+    }
+
+    fn no_usage_warning(&self, read: &UsageRead, ending: &StreamEnd, now: Instant) -> Line {
+        let last_byte = read.last_byte_at.unwrap_or(self.started);
+        let content_type = self
+            .content_type
+            .as_ref()
+            .map_or("missing", |header| header.to_str().unwrap_or("invalid"));
+        line!(
+            "WARNING: no model usage: model={model} provider={provider} ending={ending} \
+             status={status} content_type={content_type} duration_ms={duration_ms} \
+             bytes_relayed={bytes} idle_ms={idle_ms} finish_reason_error={finish_reason_error}",
+            model = private(&self.model),
+            provider = private(self.provider.id()),
+            ending = ending,
+            status = self.status.as_u16(),
+            content_type = private(content_type),
+            duration_ms = now.duration_since(self.started).as_millis(),
+            bytes = read.bytes_relayed,
+            idle_ms = now.duration_since(last_byte).as_millis(),
+            finish_reason_error = read.finish_reason_error,
+        )
     }
 
     fn send(mut self, ending: StreamEnd) {
         let now = Instant::now();
-        let usage = match self.finish(ending, now) {
-            Ok(usage) => usage,
-            Err(warning) => {
-                lucidos_core::typed_log_line("Pi", warning);
+        let read = std::mem::take(&mut self.reader).finish();
+        if read.usage == CallUsage::CostUnknown {
+            lucidos_core::typed_log_line("Pi", self.no_usage_warning(&read, &ending, now));
+            if !self.status.is_success() || !matches!(ending, StreamEnd::UpstreamFinished) {
                 return;
             }
-        };
+        }
         let thread_id = self.admitted.thread_id();
         let call = RouteCall {
             model: self.model,
             provider: self.provider,
-            usage,
+            usage: read.usage,
+            served_model: read.served_model,
             duration_ms: u64::try_from(now.duration_since(self.started).as_millis())
                 .unwrap_or(u64::MAX),
         };
@@ -336,11 +280,8 @@ impl<S> Drop for Metered<S> {
 pub(super) fn streamed(upstream: reqwest::Response, mut report: Report) -> Response {
     let status = upstream.status();
     let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
-    report.reader = UsageReader::new(content_type.as_ref().is_some_and(|value| {
-        value
-            .to_str()
-            .is_ok_and(|value| value.starts_with("text/event-stream"))
-    }));
+    report.status = status;
+    report.content_type = content_type.clone();
     let mut response = Response::new(Body::from_stream(Metered {
         upstream: upstream.bytes_stream(),
         report: Some(report),
@@ -361,9 +302,10 @@ pub(super) fn capture_on_route(bus: crate::engine::event_bus::EventBus) -> Route
                 .record_usage_detailed(
                     &task.call.model,
                     0,
-                    Some(task.call.usage),
+                    task.call.usage.api_usage(),
                     CallDetail {
                         provider: Some(task.call.provider.into()),
+                        served_model: task.call.served_model,
                         duration_ms: Some(task.call.duration_ms),
                         ..CallDetail::default()
                     },

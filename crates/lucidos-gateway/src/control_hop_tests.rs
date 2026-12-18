@@ -1,8 +1,8 @@
 use super::*;
-use crate::auth::{self, PairedDevice};
 use crate::gateway_protocol::{HopGrant, HopGrants, PairedGateway};
 use crate::relay::tests::{paired, Paired};
 use crate::relay::{sign, HEADER_RELAY_CLAIM, HEADER_RELAY_SIGNATURE};
+use lucidos_gateway_base::auth::{self, PairedDevice};
 use lucidos_local_token::test_support::serve_https;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
@@ -118,11 +118,13 @@ fn a_pairing_record_from_before_the_control_grant_reads_as_not_granted() {
 #[tokio::test]
 async fn the_control_hop_is_refused_until_b_grants_it() {
     let p = paired().await;
-    p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
-        "dev".to_string(),
-        "Dev".to_string(),
-        40_123,
-    ));
+    p.b.register_for_test(
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "dev".to_string(),
+            "Dev".to_string(),
+            40_123,
+        ),
+    );
     let refused = get(&p.a, "/workspaces").await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
     assert_eq!(refused.body["reason_kind"], CONTROL.not_granted_kind);
@@ -247,11 +249,13 @@ async fn a_restore_upload_runs_through_the_hop() {
 #[tokio::test]
 async fn the_control_hop_serves_exactly_the_allow_list() {
     let p = paired().await;
-    p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
-        "dev".to_string(),
-        "Dev".to_string(),
-        40_123,
-    ));
+    p.b.register_for_test(
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "dev".to_string(),
+            "Dev".to_string(),
+            40_123,
+        ),
+    );
     grant(&p, HopGrant::Control, true);
     grant(&p, HopGrant::Manage, true);
 

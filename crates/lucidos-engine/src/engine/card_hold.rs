@@ -24,7 +24,8 @@ const RESOLVED_PROMPT_SQL: &str = "SELECT p.sequence FROM events p, events r \
        AND p.payload ? 'request_id' \
      ORDER BY p.sequence LIMIT 1";
 
-async fn closed_card_posted_at(
+#[doc(hidden)]
+pub async fn closed_card_posted_at(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     event: &ThreadEvent,
@@ -345,7 +346,3 @@ async fn reports_filed_since(
     .fetch_one(engine.pool())
     .await
 }
-
-#[cfg(test)]
-#[path = "card_hold_tests.rs"]
-mod tests;

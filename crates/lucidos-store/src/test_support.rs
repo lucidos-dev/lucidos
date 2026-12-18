@@ -116,20 +116,29 @@ pub async fn seed_thread_event(
 }
 
 pub async fn seed_pre_gate_card(pool: &PgPool, thread_id: Uuid, event: ThreadEvent) {
-    let event_type = event.event_type();
-    let payload = event.to_payload(&EventMeta::NONE);
-    sqlx::query(
-        "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, thread_id) \
-         VALUES ($1, 'thread', $2, $3, $4, $5)",
+    seed_open_card(
+        pool,
+        thread_id,
+        event.event_type(),
+        event.to_payload(&EventMeta::NONE),
     )
-    .bind(Uuid::new_v4())
-    .bind(thread_id.to_string())
-    .bind(event_type)
-    .bind(payload)
-    .bind(thread_id)
-    .execute(pool)
-    .await
-    .unwrap_or_else(|e| panic!("insert pre-gate {event_type} on thread {thread_id}: {e}"));
+    .await;
+}
+
+pub async fn seed_open_card(
+    pool: &PgPool,
+    thread_id: Uuid,
+    event_type: &str,
+    payload: serde_json::Value,
+) {
+    let result = sqlx::query(include_str!("../tests/fixtures/seed_open_card.sql"))
+        .bind(thread_id)
+        .bind(event_type)
+        .bind(payload)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("seed open {event_type} on thread {thread_id}: {e}"));
+    assert_eq!(result.rows_affected(), 1, "missing summary for {thread_id}");
 }
 
 pub async fn wait_until_blocked_on_locks(pool: &PgPool, n: i64) {
@@ -463,6 +472,7 @@ pub mod source_scan {
             "lucidos-content",
             "lucidos-snapshot",
             "lucidos-llm",
+            "lucidos-agent-runtime",
             "lucidos-engine",
             "lucidos-api",
             "lucidos-api-diagnostics",

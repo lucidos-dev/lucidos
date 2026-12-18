@@ -119,13 +119,15 @@ The recovery system prompts (`recovery_system_prompt` and siblings in `engine/ag
 5. the command gate, which may let the command guard answer;
 6. a card that waits for a human, however long it takes.
 
-So a main check's fix thread, a landing thread and a trigger's run all use a grant the owner clicked. Answering a card never changes who is trusted: a click stores exactly the pattern it names.
+So a main check's fix thread, a landing thread and a trigger's run all use a grant the owner clicked. A command permission card stores the pattern the owner chose.
 
-**The trust decision sits at spawn.** Before any coding-agent run starts, resume and follow-up included, the engine traces it to its cause (`agent_session::spawn_gate::spawn_provenance`). The trace follows provenance through child spawns, top spawns and `lucidos spawn-thread`. A move to top level does not end it. A run whose cause is a trigger starts only when that trigger holds its *coding-agent grant* (see `system-knowhow/triggers/grouping-triggers.md` § "Coding-agent grant"). So does a run that another trigger's fire fed, through a continue key into a thread on the trace.
+**The trust decision sits at spawn.** The engine checks the caller's provenance before creating a coding-agent thread and checks again before starting or resuming a session. The trace follows child spawns, top spawns and `lucidos spawn-thread`. A move to top level does not end it. Every trigger that fed the trace needs its standing *coding-agent grant* or a live grant on a thread in the trace. See `system-knowhow/triggers/grouping-triggers.md` under "Coding-agent grant".
 
 A run whose cause is a webhook, a system event or an agent with no parent never starts. Neither does a run whose trace the engine could not read.
 
-A refused run ends with a `ResponseFailed`, and a refused trigger run also notifies "<trigger name> failed".
+An ungranted trigger can open a `UserQuestionAsked` with permission action `start-trigger-coding-agent` in the calling chat or on an existing coding-agent thread. A signed device tap supplies the chosen grant. A declined card ends the tool call or cancels the parked turn. A hard refusal at session start ends with `ResponseFailed`. HTTP and CLI spawn refusals return 403 before a new thread is created.
+
+A pinned Pi thread's unchanged model can move from a served `BillingMode::Plan` provider to a `BillingMode::TokenMetered` one. It then opens a `UserQuestionAsked` with permission action `continue-on-metered-billing` (ADR 0906). The card opens before admission writes settings or Pi spawns. Its `breadth` binds `(model, prior_provider, target_provider)` plus any explicit per-message `reasoning_effort` override. A signed owner device tap approves the transition for that parked attempt. Cancel, or a different model picked in the composer, retires the card and cancels the parked turn without metered calls.
 
 **An automatic denial emits the ordinary `CodingAgentPermissionRequest` and `CodingAgentPermissionResolved` together.** The request carries `auto_resolved: true` and redacts the command. The timeline shows an answered card and the engine's reason. The thread never waits for an answer.
 

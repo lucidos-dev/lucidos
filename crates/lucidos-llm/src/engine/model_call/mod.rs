@@ -254,6 +254,7 @@ impl Drop for TurnCapture {
             sections: Vec::new(),
             tools: Vec::new(),
             estimated_total_tokens: 0,
+            cost_unknown: report.usage.is_none(),
             usage: report.usage,
             trimmed: false,
             trim_passes: Vec::new(),

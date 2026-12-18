@@ -5,10 +5,7 @@
 //! [`OpenDecision`] and settles one by a choice id. It lives under `voice/`
 //! because the union exists for the talker, and nothing else consumes it.
 //!
-//! **The engine issues every id**, so nothing matches a spoken word to a label.
-//! That is why no fuzzy rule and no model call is needed here, and why the
-//! workspace's language cannot break it. [`OpenDecision::question`] carries the
-//! rest: an id names its DECISION rather than that decision's place in the set.
+//! An issued id identifies a choice. The caller must also name it.
 //!
 //! **A change in review is deliberately absent.** It is the union's fourth
 //! shape, and it waits on the Apply surface being rebuilt in
@@ -20,9 +17,13 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::{clip, READ_ALOUD_CHARS};
-use crate::engine::open_question::{open_question, OpenRequest};
+use crate::engine::open_question::{question_from_open_cards, OpenRequest};
 use crate::engine::permission::legacy::{self, LegacyCard, LegacyLane, LegacyPick};
-use crate::engine::permission::PickedBy;
+use crate::engine::permission::menu::{normalized_choice, normalized_spoken_choice};
+use crate::engine::question_park_sql::open_cards;
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub const UNKNOWN: &str =
+    "I could not check the open cards. Ask the caller to retry. Do not claim success.";
 use crate::engine::thread_events::{AnswerKind, MessageOrigin, QuestionOption};
 use crate::engine::LucidosEngine;
 
@@ -101,15 +102,7 @@ enum Act {
     },
     /// Answer it with the caller's own words, which only the call holds.
     TheirWords { tool_use_id: String },
-    /// Resolve the tool-permission card this choice came from.
-    Permit {
-        lane: LegacyLane,
-        request_id: String,
-        pick: LegacyPick,
-    },
-    /// Nothing: the option is read out, never picked. A permission request's
-    /// options and a card's Always allow are settled only by the caller's own
-    /// transcript, through `permission::words`.
+    /// Only the independent owner transcript can settle permissions.
     Heard,
 }
 
@@ -129,6 +122,7 @@ pub struct DecisionChoice {
 /// Something on a thread waiting on the user, with the ways it can be settled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenDecision {
+    pub(crate) sequence: i64,
     /// The decision's own id. Every choice id below starts with it.
     pub id: String,
     pub kind: DecisionKind,
@@ -145,10 +139,8 @@ pub struct OpenDecision {
 /// prompt textarea the user can type into instead.
 const THEIR_WORDS_LABEL: &str = "Something else they said";
 
-const THEIR_WORDS_DETAIL: &str = "Pick this for anything the choices above do \
-                                  not cover, including picking more than one. \
-                                  It sends what the caller actually said, word \
-                                  for word.";
+const THEIR_WORDS_DETAIL: &str = "Send the caller's exact words for a free-text question. \
+                                  On a multi-select card they can name more than one label joined by and.";
 
 impl OpenDecision {
     /// A question card, as the talker meets it.
@@ -217,6 +209,7 @@ impl OpenDecision {
             },
         });
         Self {
+            sequence: 0,
             id,
             kind: DecisionKind::Question,
             prompt: question.trim().to_string(),
@@ -253,6 +246,7 @@ impl OpenDecision {
             })
             .collect();
         Self {
+            sequence: 0,
             id,
             kind,
             prompt: question.trim().to_string(),
@@ -262,10 +256,6 @@ impl OpenDecision {
 
     /// A tool-permission card, with every button the card draws.
     ///
-    /// Allow once, Allow for this thread and Deny settle on the talker's pick.
-    /// An Always allow widens what every future session may do, and a caller
-    /// saying "always" on a phone often means "stop asking me right now". So
-    /// it is read back but never picked: only the caller's own words settle it.
     pub fn tool_permission(card: &LegacyCard) -> Self {
         let kind = DecisionKind::of_lane(card.lane);
         let id = format!("{}:{}", kind.tag(), card.request_id);
@@ -276,22 +266,105 @@ impl OpenDecision {
                 id: format!("{}#{}", id, choice_suffix(pick)),
                 label: option.label,
                 description: option.description,
-                act: match pick {
-                    LegacyPick::Narrow | LegacyPick::Broad => Act::Heard,
-                    LegacyPick::Once | LegacyPick::Session | LegacyPick::Deny => Act::Permit {
-                        lane: card.lane,
-                        request_id: card.request_id.clone(),
-                        pick,
-                    },
-                },
+                act: Act::Heard,
             })
             .collect();
         Self {
+            sequence: card.sequence,
             id,
             kind,
             prompt: read_aloud(&card.question),
             choices,
         }
+    }
+
+    pub(super) fn names_option(&self, spoken: &str) -> bool {
+        let said = self.said(spoken);
+        !said.is_empty()
+            && self
+                .choices
+                .iter()
+                .any(|choice| normalized_choice(&choice.label) == said)
+    }
+
+    /// The caller's words, normalized against this decision's labels.
+    fn said(&self, spoken: &str) -> String {
+        normalized_spoken_choice(spoken, self.choices.iter().map(|c| c.label.as_str()))
+    }
+
+    pub(super) fn supports(&self, id: &str, spoken: &str) -> bool {
+        let said = self.said(spoken);
+        if said.is_empty() || said.ends_with('?') || self.kind != DecisionKind::Question {
+            return false;
+        }
+        let options = &self.choices[..self.choices.len() - 1];
+        if options.is_empty() {
+            return self.their_words_choice() == Some(id);
+        }
+        if matches!(
+            options[0].act,
+            Act::Answer {
+                answer: AnswerKind::MultiSelected { .. },
+                ..
+            }
+        ) {
+            let unique = |part: &str| {
+                options
+                    .iter()
+                    .filter(|o| normalized_choice(&o.label) == part)
+                    .count()
+                    == 1
+            };
+            let mut valid_splits = 0usize;
+            for join in [" and ", " og "] {
+                let mut start = 0;
+                while let Some(rel) = said[start..].find(join) {
+                    let idx = start + rel;
+                    let first = &said[..idx];
+                    let second = &said[idx + join.len()..];
+                    if first != second && unique(first) && unique(second) {
+                        valid_splits += 1;
+                    }
+                    start = idx + 1;
+                }
+            }
+            // An exact label that also names two options has two readings.
+            let names_a_label = options.iter().any(|o| normalized_choice(&o.label) == said);
+            if valid_splits > 1 || (names_a_label && valid_splits > 0) {
+                return false;
+            }
+            if valid_splits == 1 {
+                return self.their_words_choice() == Some(id);
+            }
+        }
+        let binary = |a: &str, b: &str| {
+            options.len() == 2
+                && [a, b]
+                    .iter()
+                    .all(|word| options.iter().any(|o| normalized_choice(&o.label) == *word))
+        };
+        if matches!(said.as_str(), "yes" | "no" | "ja" | "nei")
+            && !binary("yes", "no")
+            && !binary("ja", "nei")
+        {
+            return false;
+        }
+        let ordinal = match said.as_str() {
+            "option one" | "the first one" | "alternativ én" | "alternativ en" => Some(1),
+            "option two" | "the second one" | "alternativ to" => Some(2),
+            "option three" | "the third one" | "alternativ tre" => Some(3),
+            _ => said
+                .strip_prefix("option ")
+                .or_else(|| said.strip_prefix("alternativ "))
+                .and_then(|n| n.parse::<usize>().ok()),
+        };
+        let mut matches = options.iter().enumerate().filter(|(index, option)| {
+            normalized_choice(&option.label) == said || ordinal == Some(index + 1)
+        });
+        let Some((_, choice)) = matches.next() else {
+            return false;
+        };
+        matches.next().is_none() && (choice.id == id || self.their_words_choice() == Some(id))
     }
 
     /// The id of the choice that sends the caller's own words, when there is
@@ -374,22 +447,17 @@ pub const SETTLED_MEANWHILE: &str = "That settled just before the answer \
 pub trait DecisionResolver: Send + Sync {
     /// Settle one decision, by a choice id this resolver issued.
     ///
-    /// `spoken` is the caller's held transcript, and exactly one choice uses
-    /// it: the question card's "something else". Empty when nothing is held.
+    /// Bind one complete transcript to the card open when it began.
     async fn resolve(
         &self,
         thread_id: Uuid,
         choice_id: &str,
         spoken: &str,
+        sequence: Option<i64>,
         actor: Option<MessageOrigin>,
     ) -> Resolution;
 
-    /// What this thread's doer is parked on, if anything.
-    ///
-    /// One read, and the whole of what a delegation needs. A parked doer cannot
-    /// start a turn, being blocked inside the call that asked. WHICH card it is
-    /// then decides whether the caller can settle it out loud.
-    async fn parked_on(&self, thread_id: Uuid) -> Option<OpenDecision>;
+    async fn open(&self, thread_id: Uuid) -> Result<Vec<OpenDecision>, BoxError>;
 }
 
 /// The shipping implementation: the engine's own in-process paths.
@@ -410,44 +478,35 @@ impl DecisionResolver for ThreadDecisions {
         thread_id: Uuid,
         choice_id: &str,
         spoken: &str,
+        sequence: Option<i64>,
         actor: Option<MessageOrigin>,
     ) -> Resolution {
-        resolve(&self.engine, thread_id, choice_id, spoken, actor).await
+        resolve(&self.engine, thread_id, choice_id, spoken, sequence, actor).await
     }
 
-    async fn parked_on(&self, thread_id: Uuid) -> Option<OpenDecision> {
-        parked_on(self.engine.pool(), thread_id).await
+    async fn open(&self, thread_id: Uuid) -> Result<Vec<OpenDecision>, BoxError> {
+        open_on(self.engine.pool(), thread_id).await
     }
 }
 
 /// Everything waiting on the user on this thread, in lane order: the question
 /// card, then the newest card in each tool-permission lane.
 ///
-/// Two reads, run together. The caller is waiting for the first word of a
-/// phone call.
-///
-/// A read that fails contributes nothing and logs. A call that opens knowing
-/// less beats one that does not open. On the answering side a lane it could
-/// not read refuses, rather than settling the wrong card.
-pub async fn open_on(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec<OpenDecision> {
-    let (question, cards) = tokio::join!(
-        open_question(pool, thread_id),
-        legacy::open_cards(pool, thread_id),
-    );
-
+/// Read every lane from one snapshot. A failed read leaves all lanes unknown.
+pub async fn open_on(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<Vec<OpenDecision>, BoxError> {
+    let cards = open_cards(pool, thread_id).await?;
     let mut open = Vec::new();
-    if let Some(q) = question {
-        open.push(match q.permission_request {
+    if let Some(q) = question_from_open_cards(&cards) {
+        let mut decision = match q.permission_request {
             Some(request) => {
                 OpenDecision::permission_request(&q.tool_use_id, &q.question, &q.options, request)
             }
             None => OpenDecision::question(&q.tool_use_id, &q.question, &q.options, q.multi_select),
-        });
+        };
+        decision.sequence = q.sequence;
+        open.push(decision);
     }
-    let cards = cards.unwrap_or_else(|e| {
-        log_legacy!("[Voice] Could not read the permission cards on {thread_id}: {e}");
-        Vec::new()
-    });
+    let cards = legacy::cards_from_projection(thread_id, &cards);
     for lane in [
         LegacyLane::Command,
         LegacyLane::Mcp,
@@ -458,29 +517,7 @@ pub async fn open_on(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec<OpenDecision> 
             open.push(OpenDecision::tool_permission(card));
         }
     }
-    open
-}
-
-/// What this thread's doer is parked on, if anything.
-///
-/// **The same read [`open_on`] makes, and deliberately not a cheaper one.** A
-/// yes/no `EXISTS` over the four lanes would be one query. It would also
-/// answer a DIFFERENT question, by counting a card this reader drops as
-/// unanswerable: a question carrying no `tool_use_id`, say. The thread would
-/// then refuse every delegation for the rest of the call, while the talker
-/// holds no card to put to the caller. That is the worst state a call can be
-/// in, and it is worth the extra reads to make it unreachable.
-///
-/// It lands on a path that is about to emit an event and start a turn.
-///
-/// The FIRST parking decision, in [`open_on`]'s lane order, which leads with the
-/// question card. A doer is blocked in one place at a time. Where two lanes
-/// somehow both read open, the settleable one is worth putting to the caller.
-pub async fn parked_on(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<OpenDecision> {
-    open_on(pool, thread_id)
-        .await
-        .into_iter()
-        .find(|decision| decision.kind.parks_the_doer())
+    Ok(open)
 }
 
 /// Settle one decision, by a choice id the engine issued.
@@ -493,13 +530,35 @@ pub async fn resolve(
     thread_id: Uuid,
     choice_id: &str,
     spoken: &str,
+    sequence: Option<i64>,
     actor: Option<MessageOrigin>,
 ) -> Resolution {
-    let open = open_on(engine.pool(), thread_id).await;
+    let Ok(open) = open_on(engine.pool(), thread_id).await else {
+        return Resolution::Refused(UNKNOWN.into());
+    };
     let Some((_, act)) = choice_in(&open, choice_id) else {
         return Resolution::Refused(NOT_WAITING.to_string());
     };
 
+    if matches!(act, Act::Heard) {
+        return Resolution::Refused(PERMISSION_REQUEST_HEARD.into());
+    }
+    let [card] = open.as_slice() else {
+        return Resolution::Refused(
+            "More than one card is open. Ask the caller to choose on screen.".into(),
+        );
+    };
+    if Some(card.sequence) != sequence {
+        return Resolution::Refused(
+            "No fresh answer for that card. Ask the caller to repeat.".into(),
+        );
+    }
+    if spoken.is_empty() {
+        return Resolution::NeedsTheirWords;
+    }
+    if !card.supports(choice_id, spoken) {
+        return Resolution::Refused("Nothing was settled. Ask the caller to name one option explicitly or answer on screen.".into());
+    }
     match act {
         Act::Answer {
             tool_use_id,
@@ -507,9 +566,6 @@ pub async fn resolve(
         } => answered(engine, thread_id, &tool_use_id, answer, actor).await,
         Act::TheirWords { tool_use_id } => {
             let text = spoken.trim();
-            if text.is_empty() {
-                return Resolution::NeedsTheirWords;
-            }
             // The caller's transcript, word for word. A paraphrase would be a
             // different answer, and the talker may state no fact it was not
             // given (ADR 0149).
@@ -522,17 +578,12 @@ pub async fn resolve(
                 other => other,
             }
         }
-        Act::Permit {
-            lane,
-            request_id,
-            pick,
-        } => permitted(engine, lane, request_id, pick, actor).await,
         Act::Heard => Resolution::Refused(PERMISSION_REQUEST_HEARD.to_string()),
     }
 }
 
 /// What the talker is told when it picks an option only the caller's own
-/// words settle: a permission request's, or a card's Always allow.
+/// words settle.
 pub const PERMISSION_REQUEST_HEARD: &str = "That did not answer it. Lucidos \
                                             settles this from what the caller \
                                             says themselves. Read them the \
@@ -568,36 +619,6 @@ async fn answered(
             log_legacy!("[Voice] A spoken answer did not land: {}", why);
             Resolution::Refused(SETTLED_MEANWHILE.to_string())
         }
-    }
-}
-
-/// Route a permission answer through its lane's one in-process resolver, which
-/// is the one the consent endpoint calls.
-async fn permitted(
-    engine: &Arc<LucidosEngine>,
-    lane: LegacyLane,
-    request_id: String,
-    pick: LegacyPick,
-    actor: Option<MessageOrigin>,
-) -> Resolution {
-    if legacy::resolve_pick(
-        engine,
-        lane,
-        request_id,
-        pick,
-        legacy::AnsweredBy {
-            actor,
-            picked_by: PickedBy::Spoken {
-                message_event_id: None,
-            },
-        },
-        "[Voice] tool permission resolved",
-    )
-    .await
-    {
-        Resolution::Settled
-    } else {
-        Resolution::Refused(SETTLED_MEANWHILE.to_string())
     }
 }
 

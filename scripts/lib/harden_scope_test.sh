@@ -308,6 +308,88 @@ g checkout -q parent && g merge -q --ff-only child
 expect_eq "nothing is the branch's own" "MERGE_ONLY
 fork-point $FORK" "$(HARDEN_REVIEWED_HEADS="$CH" scope "")"
 
+# Two children fork after P1. The second merges a side branch before review.
+parent_forked_children() { # <name> <disjoint|overlap>
+    mkdir -p "$TMP/$1" && cd "$TMP/$1" || exit 1
+    g init -q -b main
+    commit_file shared.txt $'first\nkeep1\nkeep2\nkeep3\nlast' "main: shared"
+    BASE=$(git rev-parse HEAD)
+    g checkout -q -b parent
+    commit_file parent.txt p "parent: unreviewed before the fork"
+    P1=$(git rev-parse HEAD)
+
+    g checkout -q -b child-one "$P1"
+    commit_file one.txt one "child one: work"
+    if [ "$2" = overlap ]; then
+        commit_file shared.txt $'one\nkeep1\nkeep2\nkeep3\nlast' "child one: shared"
+    fi
+    ONE=$(git rev-parse HEAD)
+
+    g checkout -q -b child-side "$P1"
+    commit_file side.txt side "child two: side work"
+    g checkout -q -b child-two "$P1"
+    commit_file two.txt two "child two: work"
+    if [ "$2" = overlap ]; then
+        commit_file shared.txt $'first\nkeep1\nkeep2\nkeep3\ntwo' "child two: shared"
+    fi
+    g merge -q --no-ff --no-edit child-side
+    TWO=$(git rev-parse HEAD)
+
+    g checkout -q parent && g merge -q --no-ff --no-edit child-one
+    M1=$(git rev-parse HEAD)
+    g merge -q --no-ff --no-edit child-two
+    M2=$(git rev-parse HEAD)
+    RANGES=$(printf '%s..%s\n%s..%s' "$P1" "$ONE" "$P1" "$TWO")
+}
+
+echo "two reviewed ranges forked from the same unreviewed parent commit"
+parent_forked_children ranged-disjoint disjoint
+expect_eq "only P1 and the parent merges need review" "INCREMENTAL
+commit $P1
+merge $M1
+merge $M2
+fork-point $BASE" "$(HARDEN_REVIEWED_HEADS="$RANGES" scope "")"
+expect_eq "both merges need review after P1 was hardened" "MERGE_ONLY
+merge $M1
+merge $M2" "$(HARDEN_REVIEWED_HEADS="$RANGES" scope "$P1")"
+expect_eq "a forked branch can use its fork as the review base" "MERGE_ONLY
+merge $M1
+merge $M2
+fork-point $P1" "$(HARDEN_REVIEWED_HEADS="$RANGES" scope "" "$P1")"
+expect_eq "an uncertified range still widens review" "FULL a merge brought in commits no hardening reviewed" \
+    "$(HARDEN_REVIEWED_HEADS="$P1..$TWO" scope "$BASE")"
+
+g checkout -q -b unmerged child-one && commit_file late.txt l "child one: unmerged follow-up"
+UNMERGED=$(git rev-parse HEAD)
+g checkout -q parent
+expect_eq "an unmerged head cannot certify its merged ancestors" "FULL a merge brought in commits no hardening reviewed" \
+    "$(HARDEN_REVIEWED_HEADS="$P1..$UNMERGED $P1..$TWO" scope "$BASE")"
+expect_eq "an unrelated fork cannot certify the other child's history" "FULL a merge brought in commits no hardening reviewed" \
+    "$(HARDEN_REVIEWED_HEADS="$TWO..$ONE $P1..$TWO" scope "$BASE")"
+
+echo "parallel children that edit the same file and merge cleanly"
+parent_forked_children ranged-overlap overlap
+expect_eq "the shared file still needs review" "INCREMENTAL
+commit $P1
+merge $M1
+merge $M2
+overlap shared.txt
+fork-point $BASE" "$(HARDEN_REVIEWED_HEADS="$RANGES" scope "")"
+expect_eq "suite paths keep the parent change and the overlap" "parent.txt
+shared.txt" "$(HARDEN_REVIEWED_HEADS="$RANGES" scope --suite-paths main)"
+
+g checkout -q -b main-based main && commit_file bare.txt b "main-based child: work"
+BARE=$(git rev-parse HEAD)
+g checkout -q parent && g merge -q --no-ff --no-edit main-based
+M3=$(git rev-parse HEAD)
+expect_eq "bare and ranged entries work together" "INCREMENTAL
+commit $P1
+merge $M1
+merge $M2
+merge $M3
+overlap shared.txt
+fork-point $BASE" "$(HARDEN_REVIEWED_HEADS="$RANGES $BARE" scope "")"
+
 echo "a lane batch whose members carry full markers at their snapshots"
 mkdir -p "$TMP/lanebatch" && cd "$TMP/lanebatch" || exit 1
 g init -q -b main

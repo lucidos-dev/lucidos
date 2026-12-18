@@ -37,6 +37,7 @@ fn propose_legacy_incomplete(change_id: Uuid, branch: &str) -> ThreadEvent {
 
 fn withheld(branch: &str, reason: UnproposedReason) -> ThreadEvent {
     ThreadEvent::ProposalWithheld {
+        hook_refusal: None,
         agent_returns: false,
         branch_name: branch.into(),
         files: vec!["a.rs".into()],

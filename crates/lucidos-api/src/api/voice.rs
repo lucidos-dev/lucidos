@@ -55,11 +55,6 @@ async fn voice(
     )
     .await?;
 
-    let prepared = match state.engine.voice_call_host() {
-        Some(host) => host.prepare_call(&state.engine).await,
-        None => Err("voice service is not registered".to_string()),
-    };
-
     Ok(upgrade
         .max_message_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
@@ -68,14 +63,28 @@ async fn voice(
             let _slot = slot;
             let mut transport = SocketTransport { socket };
 
+            let prepare = async {
+                match state.engine.voice_call_host() {
+                    Some(host) => host.prepare_call(&state.engine).await,
+                    None => Err(crate::engine::ports::voice::VoiceSetupError::Unavailable),
+                }
+            };
+            let Some(prepared) = crate::engine::ports::voice::setup_stage(
+                &mut transport,
+                "voice model settings",
+                prepare,
+            )
+            .await
+            else {
+                return;
+            };
             let call = match prepared {
                 Ok(call) => call,
-                Err(message) => {
-                    log_legacy!("[Voice] No talker to call: {}", message);
+                Err(error) => {
+                    log_legacy!("[Voice] Call preparation failed: {:?}", error);
                     let _ = transport
                         .send_frame(ServerFrame::Error {
-                            message: "No voice model is configured. Set one in Settings."
-                                .to_string(),
+                            message: error.caller_message().into(),
                         })
                         .await;
                     return;

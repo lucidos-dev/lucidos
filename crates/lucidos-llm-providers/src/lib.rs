@@ -9,7 +9,8 @@ pub use lucidos_engine::core;
 pub mod engine;
 pub mod llm;
 #[cfg(test)]
-#[path = "runtime/plan_ladder_tests.rs"]
-mod plan_ladder_tests;
+mod runtime {
+    mod plan_ladder_tests;
+}
 #[cfg(test)]
 mod test_support;

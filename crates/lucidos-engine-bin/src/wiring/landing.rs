@@ -17,7 +17,6 @@ pub fn start_early_drivers(landing: &Arc<LandingServiceImpl>) {
 }
 
 pub fn start_post_follow_main_drivers(landing: &Arc<LandingServiceImpl>) {
-    landing.start_main_check_driver();
     landing.start_standing_apply_resolver();
 }
 
@@ -29,8 +28,8 @@ pub async fn recover(
     boot_stages.sublap("apply all batches");
     landing.recover_landing_lane().await;
     boot_stages.sublap("landing lane");
-    landing.recover_main_check();
-    boot_stages.sublap("main check");
+    landing.recover_interrupted_applies().await;
+    boot_stages.sublap("interrupted applies");
     landing.recover_standing_applies().await;
     boot_stages.sublap("standing applies");
 }

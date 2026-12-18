@@ -1,6 +1,6 @@
-use super::{follow_round, wait_for_next_round, Follower};
+use super::{follow_round, wait_for_next_round, Follower, HANDED_OFF_POLL};
+use crate::engine::follow_main::{async_trait, FollowHost};
 use lucidos_core::engine::git_ops::{FollowOutcome, LandingOrder};
-use lucidos_engine::engine::follow_main::{async_trait, FollowHost};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,8 +33,40 @@ async fn a_nudge_during_a_round_buys_one_more_round() {
         .expect("the kept nudge ended the wait");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_change_waiting_on_another_lander_shortens_the_wait() {
+    let host = StubHost::default();
+    host.handed_off.store(true, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    wait_for_next_round(&host).await;
+    assert_eq!(started.elapsed(), HANDED_OFF_POLL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_handed_off_mid_wait_shortens_it() {
+    let host = Arc::new(StubHost::default());
+    let started = tokio::time::Instant::now();
+    let waiting = tokio::spawn({
+        let host = host.clone();
+        async move { wait_for_next_round(host.as_ref()).await }
+    });
+    tokio::time::sleep(HANDED_OFF_POLL * 3 / 2).await;
+    host.handed_off.store(true, Ordering::SeqCst);
+    waiting.await.unwrap();
+    assert_eq!(started.elapsed(), HANDED_OFF_POLL * 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_nothing_handed_off_the_wait_lasts_the_interval() {
+    let host = StubHost::default();
+    let started = tokio::time::Instant::now();
+    wait_for_next_round(&host).await;
+    assert_eq!(started.elapsed(), host.follow_interval().await);
+}
+
 #[derive(Default)]
 struct StubHost {
+    handed_off: std::sync::atomic::AtomicBool,
     order: Mutex<Option<LandingOrder>>,
     follows: AtomicUsize,
     answered: AtomicUsize,
@@ -67,6 +99,10 @@ impl FollowHost for StubHost {
 
     fn follow_nudge(&self) -> &Notify {
         &self.nudge
+    }
+
+    async fn changes_handed_off(&self) -> bool {
+        self.handed_off.load(Ordering::SeqCst)
     }
 
     fn origin_answered(&self) {

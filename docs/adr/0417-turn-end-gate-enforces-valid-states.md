@@ -89,6 +89,18 @@ session, after the ceiling and before the proposal hold. An automation pause
 asks the owner with the `build-approved-plan` step. Evidence and invariants:
 `docs/plans/2026-11-16-codex-early-turn-ends.md`.
 
+### Amendment: a proposal hook may ask for re-entry
+
+An enforcing `ChangeProposed` hook can refuse with a `reenter_prompt`. The
+turn-end gate sends it at most once per hook slug and exact commit in a live
+session. It sends only after a completed turn, never across a hold, an
+automation pause or a wait for sub-threads. An observing hook cannot re-enter
+a session. Refusals at other asking sites do not use this turn-end gate.
+
+The refusal reason and optional owner action stay on the withheld proposal.
+The owner's tap sends a new message to that thread rather than granting
+permission to propose the withheld work.
+
 ### Amendment: a sub-thread's later no supersedes
 
 A sub-thread spawned `wake` or `wake-when-all-done` reports to a parent agent

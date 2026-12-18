@@ -11,6 +11,7 @@ export interface LiveUtteranceDeps {
   draw(threadId: string, row: LiveUtterance, fresh: boolean): void;
   erase(threadId: string, count: number): void;
   drawReply(threadId: string, row: LiveReply, fresh: boolean): boolean;
+  isPersistedReply?(threadId: string, eventId: string): boolean;
   now(): string;
 }
 
@@ -20,6 +21,7 @@ export interface LiveUtteranceBridge {
 
 export function createLiveUtteranceBridge(deps: LiveUtteranceDeps): LiveUtteranceBridge {
   let drawn: { threadId: string; count: number; text?: string; partial?: string } | null = null;
+  let lastPersistedReply: string | null = null;
 
   let reply: {
     threadId: string;
@@ -53,7 +55,13 @@ export function createLiveUtteranceBridge(deps: LiveUtteranceDeps): LiveUtteranc
   };
 
   const paintReply = (threadId: string, call: CallState): void => {
+    const { replyEventId } = call;
+    if (replyEventId && replyEventId === lastPersistedReply) return;
     const standing = reply && reply.threadId === threadId ? reply : null;
+    if (!standing && replyEventId && deps.isPersistedReply?.(threadId, replyEventId)) {
+      lastPersistedReply = replyEventId;
+      return;
+    }
     const row = standing ?? {
       threadId,
       count: call.replyCount,
@@ -86,6 +94,7 @@ export function createLiveUtteranceBridge(deps: LiveUtteranceDeps): LiveUtteranc
     }
     if (threadId === null) {
       reply = null;
+      lastPersistedReply = null;
       return;
     }
     if (call.said !== '') paintReply(threadId, call);
@@ -158,6 +167,14 @@ export function installLiveUtteranceRow(): void {
     draw: (threadId, row, fresh) => writeRow(threadId, row.count, row, fresh),
     erase: (threadId, count) => writeRow(threadId, count, null),
     drawReply: writeReply,
+    isPersistedReply: (threadId, eventId) => {
+      const thread = threadMap.peek().get(threadId);
+      if (!thread) return false;
+      for (const event of thread.events.values()) {
+        if (event.type === 'SpokenReplyGenerated' && event._eventId === eventId) return true;
+      }
+      return false;
+    },
     now: () => new Date().toISOString(),
   });
 }

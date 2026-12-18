@@ -230,6 +230,317 @@ async fn query_events_returns_cursor_not_found_when_uuid_missing() {
     teardown_test_db(&db).await;
 }
 
+#[test]
+fn event_query_sql_uses_active_predicates_and_per_type_limits() {
+    fn sql(
+        filters: &EventQueryFilters<'_>,
+        before: Option<EventCursor>,
+        after: Option<EventCursor>,
+    ) -> Option<String> {
+        build_event_query(filters, before, after, 10, None).map(|query| query.sql().to_owned())
+    }
+    let cursor = (DateTime::UNIX_EPOCH, Uuid::nil());
+    let single = EventQueryFilters {
+        event_type: Some("A"),
+        ..Default::default()
+    };
+    assert_eq!(
+        sql(&single, Some(cursor), Some(cursor)).unwrap(),
+        "SELECT id, event_type, payload, created, thread_id, sequence FROM events \
+         WHERE event_type = $1 AND (created, id) < ($2, $3) AND (created, id) > ($4, $5) \
+         ORDER BY created DESC, id DESC LIMIT $6"
+    );
+    let multi = EventQueryFilters {
+        event_types: Some(&["A", "B"]),
+        ..Default::default()
+    };
+    assert_eq!(
+        sql(&multi, None, None).unwrap(),
+        "SELECT e.* FROM unnest($1::text[]) AS t(event_type) CROSS JOIN LATERAL \
+         (SELECT id, event_type, payload, created, thread_id, sequence FROM events \
+         WHERE event_type = t.event_type ORDER BY created DESC, id DESC LIMIT $2) e \
+         ORDER BY created DESC, id DESC LIMIT $3"
+    );
+    assert_eq!(
+        sql(
+            &EventQueryFilters {
+                after_sequence: Some(1),
+                ..multi
+            },
+            Some(cursor),
+            None
+        )
+        .unwrap(),
+        "SELECT e.* FROM unnest($1::text[]) AS t(event_type) CROSS JOIN LATERAL \
+         (SELECT id, event_type, payload, created, thread_id, sequence FROM events \
+         WHERE event_type = t.event_type AND (created, id) < ($2, $3) AND sequence > $4 \
+         ORDER BY created DESC, id DESC LIMIT $5) e ORDER BY created DESC, id DESC LIMIT $6"
+    );
+    assert_eq!(
+        sql(
+            &EventQueryFilters {
+                thread_ids: Some(&[Uuid::nil()]),
+                ..multi
+            },
+            Some(cursor),
+            None
+        )
+        .unwrap(),
+        "SELECT id, event_type, payload, created, thread_id, sequence FROM events \
+         WHERE event_type = ANY($1) AND (created, id) < ($2, $3) AND thread_id = ANY($4) \
+         ORDER BY created DESC, id DESC LIMIT $5"
+    );
+    assert_eq!(
+        sql(
+            &EventQueryFilters {
+                event_id: Some(Uuid::nil()),
+                ..multi
+            },
+            None,
+            None
+        )
+        .unwrap(),
+        "SELECT id, event_type, payload, created, thread_id, sequence FROM events \
+         WHERE event_type = ANY($1) AND id = $2 ORDER BY created DESC, id DESC LIMIT $3"
+    );
+    assert_eq!(
+        sql(&EventQueryFilters::default(), None, None).unwrap(),
+        "SELECT id, event_type, payload, created, thread_id, sequence FROM events \
+         WHERE event_type <> ALL($1) ORDER BY created DESC, id DESC LIMIT $2"
+    );
+    let excluded = EventQueryFilters {
+        event_types: Some(ThreadEvent::SIDE_QUESTION_EVENT_TYPES),
+        ..Default::default()
+    };
+    assert_eq!(sql(&excluded, None, None), None);
+}
+
+async fn page_ids(store: &EventStore, filters: EventQueryFilters<'_>, limit: i64) -> Vec<Uuid> {
+    let QueryEventsResult::Events(rows) = store.query_events_paged(filters, limit).await.unwrap()
+    else {
+        panic!("fixture cursor must exist");
+    };
+    rows.into_iter().map(|row| row.id).collect()
+}
+
+#[tokio::test]
+async fn query_events_filters_match_reference() {
+    let (pool, db) = setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+    let side = ThreadEvent::SIDE_QUESTION_EVENT_TYPES[0];
+    let ts = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    let (mine, other, third) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let types = ["FilterA", "FilterB", "FilterA", side, "FilterC", "FilterB"];
+    let mut rows = Vec::new();
+    for (i, event_type) in types.into_iter().enumerate() {
+        let id = Uuid::from_u128(i as u128 + 1);
+        let created = ts + chrono::Duration::seconds((i / 2) as i64);
+        match [
+            Some(mine),
+            Some(other),
+            None,
+            Some(mine),
+            Some(third),
+            Some(mine),
+        ][i]
+        {
+            Some(thread_id) => insert_thread_event(&pool, id, event_type, created, thread_id).await,
+            None => insert_event(&pool, id, event_type, created).await,
+        }
+        rows.push(store.get_event_by_id(id).await.unwrap().unwrap());
+    }
+    let both = ["FilterA", side, "FilterB", "FilterA"];
+    let threads = [mine, third];
+    let defaults = EventQueryFilters::default();
+    let cases = [
+        defaults,
+        EventQueryFilters {
+            event_type: Some("FilterA"),
+            ..defaults
+        },
+        EventQueryFilters {
+            event_type: Some(side),
+            ..defaults
+        },
+        EventQueryFilters {
+            event_types: Some(&[side, side]),
+            ..defaults
+        },
+        EventQueryFilters {
+            event_types: Some(&[]),
+            event_type: Some("FilterA"),
+            ..defaults
+        },
+        EventQueryFilters {
+            event_types: Some(&both),
+            event_type: Some("FilterC"),
+            ..defaults
+        },
+        EventQueryFilters {
+            event_types: Some(&["FilterA", "FilterA"]),
+            ..defaults
+        },
+        EventQueryFilters {
+            since: Some(ts),
+            until: Some(rows[4].created),
+            ..defaults
+        },
+        EventQueryFilters {
+            thread_id: Some(mine),
+            ..defaults
+        },
+        EventQueryFilters {
+            thread_ids: Some(&[]),
+            thread_id: Some(mine),
+            ..defaults
+        },
+        EventQueryFilters {
+            thread_ids: Some(&threads),
+            thread_id: Some(other),
+            ..defaults
+        },
+        EventQueryFilters {
+            event_id: Some(rows[2].id),
+            event_types: Some(&both),
+            ..defaults
+        },
+        EventQueryFilters {
+            event_id: Some(rows[4].id),
+            event_types: Some(&both),
+            ..defaults
+        },
+        EventQueryFilters {
+            after_sequence: rows[2].sequence,
+            ..defaults
+        },
+        EventQueryFilters {
+            event_types: Some(&both),
+            since: Some(ts),
+            until: Some(rows[5].created + chrono::Duration::seconds(1)),
+            before_event_id: Some(rows[5].id),
+            after_event_id: Some(rows[0].id),
+            after_sequence: rows[0].sequence,
+            ..defaults
+        },
+        EventQueryFilters {
+            event_types: Some(&both),
+            thread_ids: Some(&threads),
+            thread_id: Some(other),
+            before_event_id: Some(rows[4].id),
+            after_event_id: Some(rows[0].id),
+            ..defaults
+        },
+    ];
+    let cursor = |id| {
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        (row.created, row.id)
+    };
+    for filters in cases {
+        let mut expected: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                let key = (row.created, row.id);
+                let name = row.event_type.as_str();
+                !ThreadEvent::SIDE_QUESTION_EVENT_TYPES.contains(&name)
+                    && filters.event_types.map_or_else(
+                        || filters.event_type.is_none_or(|wanted| wanted == name),
+                        |wanted| wanted.contains(&name),
+                    )
+                    && filters.thread_ids.map_or_else(
+                        || {
+                            filters
+                                .thread_id
+                                .is_none_or(|wanted| row.thread_id == Some(wanted))
+                        },
+                        |wanted| row.thread_id.is_some_and(|id| wanted.contains(&id)),
+                    )
+                    && filters.event_id.is_none_or(|id| row.id == id)
+                    && filters.since.is_none_or(|since| row.created > since)
+                    && filters.until.is_none_or(|until| row.created < until)
+                    && filters.before_event_id.is_none_or(|id| key < cursor(id))
+                    && filters.after_event_id.is_none_or(|id| key > cursor(id))
+                    && filters
+                        .after_sequence
+                        .is_none_or(|floor| row.sequence.is_some_and(|seq| seq > floor))
+            })
+            .map(|row| (row.created, row.id))
+            .collect();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        for limit in [1, 20] {
+            let ids: Vec<_> = expected.iter().take(limit).map(|&(_, id)| id).collect();
+            assert_eq!(
+                page_ids(&store, filters, limit as i64).await,
+                ids,
+                "{filters:?}"
+            );
+        }
+    }
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn query_events_pages_timestamp_ties_with_both_cursors() {
+    let (pool, db) = setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+    let ts = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    let types = ["TieA", "TieB"];
+    let ids: Vec<_> = (1..=12).map(Uuid::from_u128).collect();
+    for (i, &id) in ids.iter().enumerate() {
+        insert_event(&pool, id, types[i % types.len()], ts).await;
+    }
+
+    for (wanted, base) in [
+        (
+            &types[..1],
+            (0..ids.len())
+                .step_by(2)
+                .map(|i| ids[i])
+                .collect::<Vec<_>>(),
+        ),
+        (&types[..], ids.clone()),
+    ] {
+        for limit in [1, 2] {
+            for floor in [None, Some(ids[3])] {
+                let expected: Vec<_> = base
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&id| floor.is_none_or(|f| id > f))
+                    .collect();
+                let mut before = None;
+                for chunk in expected.chunks(limit) {
+                    let page = page_ids(
+                        &store,
+                        EventQueryFilters {
+                            event_types: Some(wanted),
+                            before_event_id: before,
+                            after_event_id: floor,
+                            ..Default::default()
+                        },
+                        limit as i64,
+                    )
+                    .await;
+                    assert_eq!(page, chunk);
+                    before = page.last().copied();
+                }
+                assert!(page_ids(
+                    &store,
+                    EventQueryFilters {
+                        event_types: Some(wanted),
+                        before_event_id: before,
+                        after_event_id: floor,
+                        ..Default::default()
+                    },
+                    limit as i64
+                )
+                .await
+                .is_empty());
+            }
+        }
+    }
+    teardown_test_db(&db).await;
+}
+
 #[tokio::test]
 async fn count_events_with_type_filter_returns_matching_count_and_byte_total() {
     let (pool, db) = setup_test_db().await;
@@ -940,6 +1251,103 @@ async fn an_empty_drawable_page_still_reports_the_threads_max_sequence() {
     teardown_test_db(&db).await;
 }
 
+#[tokio::test]
+async fn thread_events_page_reports_the_latest_coding_agent_started_behind_the_page() {
+    let (pool, db) = setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+    let thread = Uuid::new_v4();
+    let base = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+
+    let insert = |seq: i64, event_type: &'static str, payload: serde_json::Value| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO events (id, event_type, payload, created, thread_id, sequence) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(event_type)
+            .bind(payload)
+            .bind(base + chrono::Duration::seconds(seq))
+            .bind(thread)
+            .bind(seq)
+            .execute(&pool)
+            .await
+            .expect("insert event");
+        }
+    };
+
+    insert(
+        1,
+        "SessionStarted",
+        json!({ "coding_agent": "claude-code" }),
+    )
+    .await;
+    insert(2, "MessageReceived", json!({ "text": "one" })).await;
+    insert(3, "SessionStarted", json!({ "coding_agent": "pi" })).await;
+    insert(4, "MessageReceived", json!({ "text": "two" })).await;
+    insert(5, "SessionStarted", json!({ "coding_agent": "codex" })).await;
+    insert(6, "MessageReceived", json!({ "text": "three" })).await;
+
+    let newest = store
+        .get_thread_events_page(thread, None, 3)
+        .await
+        .expect("newest page");
+    assert!(newest.has_more);
+    assert_eq!(newest.events[0].sequence, 4);
+    assert_eq!(newest.prior_coding_agent.as_deref(), Some("pi"));
+
+    let floor = (newest.events[0].created, newest.events[0].sequence);
+    let middle = store
+        .get_thread_events_page(thread, Some(floor), 2)
+        .await
+        .expect("middle page");
+    assert!(middle.has_more);
+    assert_eq!(middle.events[0].sequence, 2);
+    assert_eq!(middle.prior_coding_agent.as_deref(), Some("claude-code"));
+
+    let floor = (middle.events[0].created, middle.events[0].sequence);
+    let oldest = store
+        .get_thread_events_page(thread, Some(floor), 2)
+        .await
+        .expect("oldest page");
+    assert!(!oldest.has_more);
+    assert_eq!(oldest.prior_coding_agent, None);
+
+    let legacy_thread = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO events (id, event_type, payload, created, thread_id, sequence) \
+         VALUES ($1, 'SessionStarted', $2, $3, $4, 1)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(json!({ "session_id": "" }))
+    .bind(base)
+    .bind(legacy_thread)
+    .execute(&pool)
+    .await
+    .expect("insert legacy SessionStarted");
+    insert_thread_event_at_seq(
+        &pool,
+        Uuid::new_v4(),
+        base + chrono::Duration::seconds(1),
+        legacy_thread,
+        2,
+    )
+    .await;
+
+    let legacy_page = store
+        .get_thread_events_page(legacy_thread, None, 1)
+        .await
+        .expect("legacy page");
+    assert!(legacy_page.has_more);
+    assert_eq!(
+        legacy_page.prior_coding_agent.as_deref(),
+        Some("claude-code")
+    );
+
+    teardown_test_db(&db).await;
+}
+
 async fn a_thread_with_side_questions(pool: &PgPool) -> (Uuid, Uuid) {
     let thread_id = Uuid::new_v4();
     let ts = Utc.timestamp_opt(1_700_000_900, 0).unwrap();
@@ -1130,4 +1538,47 @@ async fn get_conversation_events_until_reads_one_thread_and_artifact_writes() {
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![early, artifact]);
     teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn sequence_pages_follow_sequence_and_detect_deleted_prefix() {
+    let (pool, db) = setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+    let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    let late = Utc::now();
+    let early = late - chrono::Duration::seconds(1);
+    insert_event(&pool, ids[0], "A", late).await;
+    insert_event(&pool, ids[1], "B", early).await;
+    insert_event(&pool, ids[2], "A", early).await;
+    let seq = store
+        .get_event_by_id(ids[1])
+        .await
+        .unwrap()
+        .unwrap()
+        .sequence
+        .unwrap();
+    let filters = || EventQueryFilters {
+        event_types: Some(&["A", "B"]),
+        ..Default::default()
+    };
+    let first = store.sequence_page(filters(), 0, seq, 1).await.unwrap();
+    assert_eq!(first.events[0].id, ids[0]);
+    let second = store
+        .sequence_page(filters(), first.events[0].sequence.unwrap(), seq, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        second.events.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [ids[1]]
+    );
+    assert_eq!(second.stamp, first.stamp);
+
+    sqlx::query("DELETE FROM events WHERE id = $1")
+        .bind(ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_ne!(EventHistoryStamp::read(&pool).await.unwrap(), first.stamp);
+    assert!(store.get_event_by_id(ids[1]).await.unwrap().is_some());
+    teardown_test_db(&db).await;
 }

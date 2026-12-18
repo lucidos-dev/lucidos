@@ -1,6 +1,6 @@
 import { test, expect, Page } from './fixtures';
 import {
-  assertHealthy, navigateToApp, ensureOnThreadPane, uniqueMessage, waitForVisibleInput, isMobileViewport,
+  assertHealthy, navigateToApp, waitForModelDiscovery, ensureOnThreadPane, uniqueMessage, waitForVisibleInput, isMobileViewport,
   hideDashboardRail, setDevicePreference,
 } from './helpers';
 import { createCCThreadWithChange, cleanupCCThread } from './db-helpers';
@@ -58,23 +58,28 @@ test.describe('The composer row keeps its widths', () => {
       'E2E Slot Held', suffix, { requiresRestart: true },
     );
     try {
+      await waitForModelDiscovery(page);
       await page.addInitScript((tid: string) => {
         localStorage.setItem('lucidos-focused-thread', tid);
         const skeletonUp = () => !!document.querySelector('.rung-label-fade .loading-fade-skeleton');
         const waiters: (() => void)[] = [];
         const realFetch = window.fetch.bind(window);
+        let codingAgentPickerMounted = false;
         window.fetch = async (input, init) => {
-          const response = await realFetch(input, init);
           const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-          if (!url.pathname.endsWith('/api/v1/claude-code/commands')) return response;
+          const isCommands = url.pathname.endsWith('/api/v1/claude-code/commands');
+          if (isCommands && url.searchParams.get('thread_id') === tid) codingAgentPickerMounted = true;
+          const response = await realFetch(input, init);
+          if (!isCommands) return response;
           const body = await response.clone().text();
           if (!skeletonUp()) await new Promise<void>((resolve) => { waiters.push(resolve); });
           return new Response(body, response);
         };
-        const samples: { width: number; pending: boolean; held: boolean }[] = [];
+        const samples: { width: number; pending: boolean; held: boolean; text: string }[] = [];
         (window as unknown as { __rungSamples: typeof samples }).__rungSamples = samples;
         const sample = () => {
           if (skeletonUp()) waiters.splice(0).forEach((resolve) => resolve());
+          if (!codingAgentPickerMounted) return;
           const picker = Array.from(document.querySelectorAll<HTMLElement>('.rung-control'))
             .find((el) => el.getBoundingClientRect().width > 0);
           if (!picker) return;
@@ -82,6 +87,7 @@ test.describe('The composer row keeps its widths', () => {
             width: picker.getBoundingClientRect().width,
             pending: picker.hasAttribute('data-pending'),
             held: !!picker.querySelector('.rung-label-fade.loading-fade-held'),
+            text: `${picker.textContent}|sizers=${picker.querySelectorAll('.rung-sizer').length}${document.querySelector('[data-composer-compact]') ? '|compact' : ''}`,
           });
         };
         new MutationObserver(sample).observe(document, { subtree: true, childList: true, attributes: true });
@@ -94,11 +100,11 @@ test.describe('The composer row keeps its widths', () => {
       await expect(page.locator('.rung-label-fade .loading-fade-skeleton')).toHaveCount(0, { timeout: 15_000 });
 
       const samples = await page.evaluate(() => (window as unknown as {
-        __rungSamples: { width: number; pending: boolean; held: boolean }[];
+        __rungSamples: { width: number; pending: boolean; held: boolean; text: string }[];
       }).__rungSamples);
       const describe = (list: typeof samples) => list
         .filter((s, i) => i === 0 || JSON.stringify(s) !== JSON.stringify(list[i - 1]))
-        .map((s) => `${s.width}${s.pending ? ' pending' : ''}${s.held ? ' held' : ''}`).join(' -> ');
+        .map((s) => `${s.width}${s.pending ? ' pending' : ''}${s.held ? ' held' : ''} [${s.text}]`).join(' -> ');
       const firstHeld = samples.findIndex((s) => !s.pending && s.held);
       expect(firstHeld, `the skeleton never waited out its minimum: ${describe(samples)}`).toBeGreaterThanOrEqual(0);
       const loaded = samples.slice(firstHeld).filter((s) => !s.pending);
@@ -118,6 +124,7 @@ test.describe('The composer row keeps its widths', () => {
         'E2E Slot Width', suffix, { requiresRestart: true },
       );
       try {
+        await waitForModelDiscovery(page);
         await page.addInitScript((tid: string) => {
           localStorage.setItem('lucidos-focused-thread', tid);
         }, threadId);

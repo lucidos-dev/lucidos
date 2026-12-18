@@ -432,6 +432,7 @@ export function engineRecordedMessage(
   for (const [seq, stored] of thread.events) {
     if (seq <= 0) continue;
     if (stored._eventId === eventId) return true;
+    if (stored.type === 'QueuedMessageRemoved' && stored.removed_message_id === eventId) return true;
     if (answer && stored.type === 'UserQuestionAnswered' && stored.tool_use_id === answer.toolUseId
       && stored.answer.kind === 'FreeText' && stored.answer.text === answer.text) return true;
   }

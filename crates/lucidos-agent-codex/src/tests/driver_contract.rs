@@ -147,16 +147,3 @@ fn codex_driver_registers_into_agent_registry() {
         .discover_repo_commands(&codex_id, repo.path())
         .is_some());
 }
-
-#[test]
-fn try_write_image_files_fails_on_invalid_base64() {
-    let invalid = lucidos_engine::engine::types::ChatImage {
-        base64: "!!!not-valid-base64!!!".to_string(),
-        mime_type: "image/png".to_string(),
-    };
-    let err = crate::codex::try_write_image_files(&[invalid]).unwrap_err();
-    assert!(
-        err.contains("undecodable"),
-        "expected decode error, got: {err}"
-    );
-}

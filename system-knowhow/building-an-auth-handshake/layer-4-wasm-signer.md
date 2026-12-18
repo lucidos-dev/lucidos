@@ -114,7 +114,7 @@ extern "C" {
 }
 ```
 
-Source: `crates/lucidos-engine/src/engine/proxy_wasm_host.rs`. All primitives are sync (CPU-bound, microseconds).
+Source: `crates/lucidos-api-proxy/src/engine/proxy_wasm_host.rs`. All primitives are sync (CPU-bound, microseconds).
 
 ### Prefer pure-Rust crypto/encoding inside the signer
 
@@ -343,7 +343,7 @@ After every forwarded request, the pipeline asks each layer two things: did your
 ## Testing locally
 
 - `./scripts/test-engine.sh -- -- proxy_` covers the pipeline runner, layer impls, config parsing, migration, and the WASM host imports. The script provisions the Postgres some of them need.
-- The signers live outside the workspace, so their `.wasm` must exist before a test can load it. `./scripts/e2e-wasm.sh` runs `./signers/build-all.sh`, then the real-artifact tests in `crates/lucidos-e2e/tests/wasm_signers.rs`. No running workspace needed.
+- The signers live outside the workspace, so their `.wasm` must exist before a test can load it. `./scripts/e2e-wasm.sh` runs `./signers/build-all.sh`, then the real-artifact tests in `crates/lucidos-api-proxy/tests/wasm_signers.rs`. No running workspace needed.
   ```bash
   ./scripts/e2e-wasm.sh                                                # every signer, both tests
   ./scripts/e2e-wasm.sh -- wasm_signer_layer_runs_binance_hmac_signer  # filter to one test

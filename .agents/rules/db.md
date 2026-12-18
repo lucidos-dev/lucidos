@@ -12,7 +12,7 @@ Lucidos uses **event sourcing**: the `events` table is the central source of tru
 
 - **Never edit or delete an applied migration.** sqlx refuses to run when a previously applied version is missing from the resolved set. Fix forward with a new migration.
 - **A migration cannot edit a secret's contents.** It sees only ciphertext, so that change runs in Rust after the key loads. A new secret column joins `SECRET_COLUMNS` (`core/secret_store/`) with its `<table>_<column>_sealed` CHECK in the same change, and the guard test fails otherwise (ADR 0509). The agent role gets no write on these tables.
-- **`summary_version` is trigger-owned.** Never set or bump it by hand (ADR 0329).
+- **`summary_version` is trigger-owned.** Never set or bump it by hand (ADR 0329). Guard projection updates so an unrelated event does not touch the row.
 - **Derive a count, never increment it.** A paired list and count come from one statement per projection arm (`jsonb_array_length`), and a roll-up is recounted from ground truth (`rebuild_children_counts`). Two writers of one fact disagree eventually.
 - **A projection arm converges on replay.** Filter before append, and upsert rather than insert, so the projection rebuild replays to the same rows.
 - **Every write announces.** The emit lives in the store's write path, never at the call site, so every surface announces by construction. A deliberately silent writer is an `ExemptWriter` with its reason in `core/announced_surfaces.rs`. "No variant fits" is a reason to add a variant.
@@ -45,14 +45,11 @@ The schema is in `migrations/`. Notes on who writes each table and which invaria
 
 ## Querying threads
 
-No `threads` table. Use:
-```sql
-SELECT DISTINCT aggregate_id FROM events WHERE event_type = 'CodingAgentIdled';
-SELECT payload->>'title' FROM events WHERE aggregate_id = '<id>' AND event_type = 'ThreadTitleGenerated' ORDER BY created DESC LIMIT 1;
-SELECT thread_id, branch_name, description, status FROM changes WHERE status = 'pending';
-```
+**Threads grow without bound.** A hot path must not scan unbounded `events` history. Read current per-thread state by primary key on `thread_summaries`, or read a bounded window when the caller needs recent events.
 
-The timestamp column is `created`, not `created_at`. `aggregate_id` is `text`, so cast when joining: `aggregate_id = c.thread_id::text`. The `thread_id` column is legacy, so prefer `aggregate_id`. `payload` is `jsonb`.
+Project current per-thread state onto `thread_summaries` by default. Use a separate table only for one-to-many state, high-frequency engine-only writes, or admission that precedes the summary row.
+
+Use `events.thread_id` (UUID) for thread history and joins. It has a `(thread_id, sequence)` index. `aggregate_id` is text and also identifies non-thread aggregates. The event timestamp is `created` and `payload` is `jsonb`.
 
 ## Key event types
 
@@ -73,6 +70,14 @@ The catalog is `SystemEvent`; its fields define each wire payload. `docs/system-
 ## Column notes
 
 Column-level notes (`parent_callback_pending`, `live_event_waits`, `compose_epoch`, the webhook *delivery outcome stamps* and *refusal run*, and the rest) are in `docs/database-schema-notes.md` § Thread projections and § Webhooks. Read them before you change a column, a projection arm, or a writer of one.
+
+## Inspecting the migrated catalog
+
+```bash
+./scripts/test-engine.sh --package lucidos-store --package-targets -- --test migration_tests -- catalog_probe_reports_migrated_columns --nocapture
+```
+
+This lists the migrated `public` columns and their PostgreSQL types. The test fixture creates and cleans up its own database. Do not create a sibling database in the live workspace cluster or add a shell cleanup trap.
 
 ## Main check compatibility
 

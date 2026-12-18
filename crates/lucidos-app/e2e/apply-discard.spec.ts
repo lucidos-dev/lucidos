@@ -15,11 +15,13 @@ function createTestChange(suffix: string): { id: string; branch: string; file: s
   writeFileSync(resolve(WORKSPACE, file), `test content ${suffix}`);
   git(['add', '.']);
   git(['commit', '-m', `e2e test change ${suffix}`]);
+  const head = git(['rev-parse', 'HEAD']).trim();
   git(['checkout', 'main']);
 
   psql([
     `INSERT INTO changes (id, request_id, branch_name, repo_root, description, file_count, files, requires_restart, hardened) VALUES ('${id}', '${randomUUID()}', '${branch}', '${WORKSPACE}', 'E2E test change ${suffix}', 1, ARRAY['${file}'], false, true)`,
-    `INSERT INTO planned_branches (repo_root, branch_name, state, head_sha) VALUES ('${WORKSPACE_CANONICAL}', '${branch}', 'acknowledged_simple', 'seeded') ON CONFLICT (repo_root, branch_name) DO NOTHING`,
+    `INSERT INTO planned_branches (repo_root, branch_name, state, head_sha) VALUES ('${WORKSPACE_CANONICAL}', '${branch}', 'acknowledged_simple', '${head}')`,
+    `INSERT INTO hardened_branches (repo_root, branch_name, head_sha, tier) VALUES ('${WORKSPACE_CANONICAL}', '${branch}', '${head}', 'full')`,
   ].join(';\n'));
 
   return { id, branch, file };
@@ -27,6 +29,7 @@ function createTestChange(suffix: string): { id: string; branch: string; file: s
 
 function cleanupTestChange(id: string, branch: string, file: string): void {
   cleanupCCThread('00000000-0000-0000-0000-000000000000', id, branch, file);
+  psql(`DELETE FROM hardened_branches WHERE repo_root = '${WORKSPACE_CANONICAL}' AND branch_name = '${branch}'`);
 }
 
 test.describe('Apply and discard changes', () => {

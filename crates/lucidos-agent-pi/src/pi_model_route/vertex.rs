@@ -1,7 +1,5 @@
 //! Vertex wire-family Pi model route (`/coding-agents/pi/vertex/publishers/google/models/:call`).
 
-use std::time::Instant;
-
 use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
@@ -11,14 +9,12 @@ use axum::{
 
 use super::dispatch::send_upstream;
 use super::RouteState;
-use super::{
-    authorize, capture_on_route, refusal, streamed, Refusal, Report, UsageReader, UPSTREAM,
-};
+use super::{authorize, capture_on_route, refusal, streamed, Refusal, Report, UPSTREAM};
 use crate::llm::model_registry::{route_on, ModelRegistry};
 use crate::llm::vertex_auth::{self, TokenCache};
 use crate::llm::vertex_defaults as vertex;
 use crate::llm::ProviderKind;
-use crate::models::pi_model_options;
+use crate::models::model_allowed;
 
 /// The methods pi calls on a Vertex model: its stream, and one whole answer.
 const METHODS: [&str; 2] = ["streamGenerateContent", vertex::GENERATE_CONTENT];
@@ -27,6 +23,7 @@ pub(super) struct VertexTarget<'a> {
     pub(super) registry: &'a ModelRegistry,
     pub(super) project: &'a str,
     pub(super) location: &'a str,
+    pub(super) pinned_model: Option<&'a str>,
 }
 
 /// The model `call` names, and the Vertex URL for it. `call` is
@@ -45,7 +42,7 @@ pub(super) fn upstream_url<'c>(
             format!("Pi may not call `{method}`"),
         ));
     }
-    if !pi_model_options().iter().any(|row| row.value == model) {
+    if !model_allowed(target.registry, model, target.pinned_model) {
         return Err(refusal(
             StatusCode::FORBIDDEN,
             format!("Pi does not offer model '{model}'"),
@@ -121,16 +118,20 @@ pub(super) async fn call_vertex(
         registry: engine.model_registry(),
         project: engine.vertex_project_id().trim(),
         location: &location,
+        pinned_model: admitted.pinned_model(),
     };
     let (model, url) = upstream_url(&target, &call, query.as_deref())?;
-    let report = Report {
+    if let Err(message) = admitted
+        .verify_approved_billing(model, crate::llm::billing_provider::BillingProvider::Vertex)
+    {
+        return Err(refusal(StatusCode::CONFLICT, message));
+    }
+    let report = Report::new(
         admitted,
-        model: model.to_string(),
-        provider: ProviderKind::Vertex.into(),
-        started: Instant::now(),
-        reader: UsageReader::new(false),
-        capture: capture_on_route(engine.event_bus.clone()),
-    };
+        model.to_string(),
+        ProviderKind::Vertex.into(),
+        capture_on_route(engine.event_bus.clone()),
+    );
     let cache = engine
         .vertex_token_cache()
         .unwrap_or_else(|| state.vertex_fallback_cache.clone());

@@ -101,6 +101,13 @@ pub enum RetrySkipReason {
     AlreadyQueued,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScriptTriggerRetryOutcome {
+    Success { summary: String },
+    Failure { reason: String },
+}
+
 #[cfg(test)]
 mod channel_tests {
     use super::*;

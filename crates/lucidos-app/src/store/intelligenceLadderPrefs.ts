@@ -6,6 +6,7 @@ import {
   PREF_LONG_PROMPT_SHARE,
 } from '@lucidos/preference-catalog';
 import type { CodingAgentLadderSurface } from '../api/types';
+import { gapRefreshedVersion } from './eventGap';
 
 type AssertExact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
 const _CATALOG_MATCHES_LADDER_SURFACES: AssertExact<
@@ -21,9 +22,15 @@ export const LADDER_PREFS = Object.fromEntries(
       ladder: agent.prefs.ladder,
       model: agent.prefs.defaultModel,
       effort: agent.prefs.defaultEffort,
+      version: gapRefreshedVersion(),
     },
   ]),
-) as Record<CodingAgentLadderSurface, { ladder: string; model: string; effort: string }>;
+) as Record<CodingAgentLadderSurface, {
+  ladder: string;
+  model: string;
+  effort: string;
+  version: ReturnType<typeof gapRefreshedVersion>;
+}>;
 
 export const CHAT_LADDER_PREF = PREF_INTELLIGENCE_LADDER_CHAT.key;
 

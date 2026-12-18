@@ -1,12 +1,5 @@
 use crate::{
-    auth::{self, AuthenticatedDevice, AuthenticatedLocalProcess},
-    diagnostic_bundle::{self, BuiltReport},
-    diagnostic_drop::{self, Ciphertext},
-    diagnostic_transport,
-    error::ApiError,
-    gateway_hop::HopCaller,
-    registry::Workspace,
-    remote_gateways::RemoteGateway,
+    diagnostic_transport, gateway_hop::HopCaller, remote_gateways::RemoteGateway,
     server::GatewayState,
 };
 use axum::{
@@ -24,6 +17,15 @@ use lucidos_diagnostic_log::{
     },
     sent::{SentReport, SentReports},
     snapshot::{SnapshotRequest, MAX_REPORT_REQUEST_BYTES},
+};
+use lucidos_gateway_base::{
+    auth::{self, AuthenticatedDevice, AuthenticatedLocalProcess},
+    error::ApiError,
+    registry::Workspace,
+};
+use lucidos_gateway_diagnostics::{
+    diagnostic_bundle::{self, BuiltReport},
+    diagnostic_drop::{self, Ciphertext},
 };
 use lucidos_gateway_stamp::{
     diagnostic_send,
@@ -239,19 +241,32 @@ impl Report {
 
     async fn collect(&mut self, state: &GatewayState) -> Result<BuiltReport, ApiError> {
         diagnostic_bundle::collect(
-            state,
-            &self.source,
+            bundle_inputs(state, &self.source),
             self.destination.rendering(),
             std::mem::take(&mut self.options),
         )
         .await
-        .map_err(|_| {
-            ApiError::with_status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Could not prepare the diagnostic bundle",
-            )
-            .unchanged()
+        .map_err(|failure| {
+            lucidos_gateway_base::log!(
+                "diagnostic bundle preparation failed: {}",
+                lucidos_diagnostic_log::private(failure.log_detail)
+            );
+            ApiError::with_status(StatusCode::SERVICE_UNAVAILABLE, failure.user_message).unchanged()
         })
+    }
+}
+
+fn bundle_inputs(state: &GatewayState, workspace: &Workspace) -> diagnostic_bundle::BundleInputs {
+    diagnostic_bundle::BundleInputs {
+        gateway_build: crate::server::GATEWAY_BUILD_ID,
+        app_data: state.app_data().clone(),
+        workspace_dir: workspace.resolve_dir(state.app_data()),
+        client_data: diagnostic_bundle::client_data_dir()
+            .filter(|_| state.has_desktop_client() && state.allows_client_diagnostics()),
+        boot_failure: state.boot_failure(&workspace.id),
+        engine: state
+            .engine_address(&workspace.id)
+            .map(|address| (address, state.local_token().to_string())),
     }
 }
 
@@ -574,7 +589,7 @@ async fn deliver(
     let (report_code, size_bytes) = match receiver {
         Receiver::Maintainer => {
             let ciphertext = encrypt(bytes).await?;
-            let size = ciphertext.len();
+            let size = ciphertext.size_bytes();
             (
                 Some(String::from(diagnostic_drop::upload(ciphertext).await?)),
                 size,
@@ -610,7 +625,9 @@ async fn record_sent(state: &GatewayState, workspace: &Workspace, report: SentRe
     let dir = workspace.resolve_dir(state.app_data());
     let saved = tokio::task::spawn_blocking(move || SentReports::new(&dir).record(&report)).await;
     if !matches!(saved, Ok(Ok(()))) {
-        crate::log!("diagnostic report delivery succeeded but receipt storage failed");
+        lucidos_gateway_base::log!(
+            "diagnostic report delivery succeeded but receipt storage failed"
+        );
         return Recording::Unavailable;
     }
     let Some(address) = state.engine_address(&workspace.id) else {
@@ -621,10 +638,10 @@ async fn record_sent(state: &GatewayState, workspace: &Workspace, report: SentRe
         .expect("static diagnostic receipt request");
     let result = tokio::time::timeout(
         Duration::from_secs(12),
-        crate::engine_hop::send(
+        lucidos_gateway_base::engine_hop::send(
             &address,
             request,
-            crate::engine_hop::Credential::Local(state.local_token()),
+            lucidos_gateway_base::engine_hop::Credential::Local(state.local_token()),
         ),
     )
     .await;

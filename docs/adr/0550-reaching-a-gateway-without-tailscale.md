@@ -22,7 +22,7 @@ servers. The Tailscale app itself is allowed.
 ADR 0094 already makes the gateway authenticate every network caller by
 pairing, with no Tailscale in the auth path. So a new route is a transport
 question, not an auth question. Wrong pairing guesses are rate limited
-(`Redemption::Throttled` in `crates/lucidos-gateway/src/auth.rs`).
+(`Redemption::Throttled` in `crates/lucidos-gateway-base/src/auth.rs`).
 
 ## Decision
 

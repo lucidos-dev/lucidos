@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error: same
 import { dirname, resolve } from 'node:path';
-import { readerHasReached, landingTarget, deepLinkAnchorForEvent, deepLinkTargetIndex, stampedEventIds } from '../exchange-anchors';
+import { readerHasReached, landingTarget, deepLinkAnchorForEvent, deepLinkTargetIndex, stampedEventIds, unreadReadRequestTurns } from '../exchange-anchors';
 import type { Exchange } from '../exchange';
 import type { StoredEvent } from '../thread-event-types';
 
@@ -160,6 +160,11 @@ describe('stampedEventIds', () => {
       .toEqual(['start-1', 'w-1', 'w-2']);
   });
 
+  it('lists the script retry result its own row stamps', () => {
+    const retry = { userEvent: evt('ScriptTriggerRetryFinished', 'retry-1'), userSeq: ++seq, steps: [] } as unknown as Exchange;
+    expect(stampedEventIds(retry)).toEqual(['retry-1']);
+  });
+
   it('omits an id the DOM would not carry', () => {
     const noId = exchange('unused');
     (noId.userEvent as { _eventId?: string })._eventId = undefined;
@@ -176,6 +181,7 @@ describe('stampedEventIds', () => {
     expect(stampsIn('../../../components/chat/ChatExchange.tsx')).toEqual([
       'starterId',
       'error.eventId || undefined',
+      'userEvent._eventId',
     ]);
   });
 
@@ -310,5 +316,200 @@ describe('readerHasReached', () => {
     { kind: 'anchor' as const, eventId: 'older', relTop: 0 },
     { kind: 'anchor' as const, eventId: 'unloaded', relTop: 0 }])('keeps landing for an unproven position %j', saved => {
     expect(readerHasReached(exchanges, target, saved)).toBe(false);
+  });
+
+  it('does not treat live-edge or a trailing turn as having reached an earlier unread turn', () => {
+    const unreadTarget = landingTarget(exchanges, 'idle', 'review', false, { firstTurnId: 'target' });
+    expect(unreadTarget).toEqual({ kind: 'unread-turn', eventId: 'target', lastEventId: 'target' });
+    expect(readerHasReached(exchanges, unreadTarget, { kind: 'live-edge' })).toBe(false);
+    expect(readerHasReached(exchanges, unreadTarget, { kind: 'anchor', eventId: 'later', relTop: 0 })).toBe(false);
+    expect(readerHasReached(exchanges, unreadTarget, { kind: 'row', rowEventId: 'later-reply', relTop: -20 })).toBe(false);
+    expect(readerHasReached(exchanges, unreadTarget, { kind: 'anchor', eventId: 'target', relTop: 0 })).toBe(true);
+    expect(readerHasReached(exchanges, unreadTarget, { kind: 'row', rowEventId: 'failure', relTop: -20 })).toBe(true);
+  });
+
+  it('preserves live-edge when the unread turn is the newest real turn', () => {
+    const newestUnread = landingTarget(exchanges, 'idle', 'review', false, {
+      firstTurnId: 'later',
+      lastTurnId: 'later',
+    });
+    expect(readerHasReached(exchanges, newestUnread, { kind: 'live-edge' })).toBe(true);
+  });
+
+  it('preserves live-edge and trailing rows for a changeReady proposal turn', () => {
+    const proposalTurn = {
+      ...exchange('earlier', [
+        ['ChangeProposed', 'prop-1', { change_id: 'chg-1' }],
+      ]),
+      userSeq: 1,
+    };
+    const followUp = { ...exchange('later'), userSeq: 10 };
+    const proposalTarget = landingTarget([proposalTurn, followUp], 'idle', 'review', true);
+    expect(proposalTarget).toEqual({ kind: 'turn', eventId: 'earlier' });
+    expect(readerHasReached([proposalTurn, followUp], proposalTarget, { kind: 'live-edge' })).toBe(true);
+    expect(readerHasReached([proposalTurn, followUp], proposalTarget, { kind: 'anchor', eventId: 'later', relTop: 0 })).toBe(true);
+  });
+
+  it('keeps a reader inside a multi-turn unread range instead of yanking them back', () => {
+    const three = [exchange('u-1'), exchange('u-2'), exchange('trailing')];
+    const unreadRange = landingTarget(three, 'idle', 'review', false, {
+      firstTurnId: 'u-1',
+      lastTurnId: 'u-2',
+    });
+    expect(unreadRange).toEqual({ kind: 'unread-turn', eventId: 'u-1', lastEventId: 'u-2' });
+    expect(readerHasReached(three, unreadRange, { kind: 'anchor', eventId: 'u-1', relTop: 0 })).toBe(true);
+    expect(readerHasReached(three, unreadRange, { kind: 'anchor', eventId: 'u-2', relTop: 0 })).toBe(true);
+    expect(readerHasReached(three, unreadRange, { kind: 'anchor', eventId: 'trailing', relTop: 0 })).toBe(false);
+    expect(readerHasReached(three, unreadRange, { kind: 'live-edge' })).toBe(false);
+  });
+
+  it('does not treat a saved live-edge as reached when a visible turnless user note follows the latest unread turn', () => {
+    const withNote = [
+      exchange('u-1'),
+      { ...exchange('note-1'), userSeq: 5, userEvent: { type: 'UserOnlyMessagePosted', _eventId: 'note-1' } as never },
+    ];
+    const unread = landingTarget(withNote, 'idle', 'review', false, {
+      firstTurnId: 'u-1',
+      lastTurnId: 'u-1',
+    });
+    expect(unread).toEqual({ kind: 'unread-turn', eventId: 'u-1', lastEventId: 'u-1' });
+    expect(readerHasReached(withNote, unread, { kind: 'live-edge' })).toBe(false);
+  });
+});
+
+describe('unreadReadRequestTurns', () => {
+  function ev(type: string, extra: Record<string, unknown> = {}) {
+    return { type, created: '2026-08-06T10:00:00Z', ...extra } as never;
+  }
+
+  function exAt(userSeq: number, starterId: string, userType = 'MessageReceived') {
+    return {
+      ...exchange(starterId),
+      userSeq,
+      userEvent: { type: userType, _eventId: starterId } as never,
+    };
+  }
+
+  it('returns the earliest and latest unread turns across trailing No-read-needed updates', () => {
+    const exchanges = [exAt(1, 't-1'), exAt(10, 't-2'), exAt(20, 't-3')];
+    const events = new Map<number, never>([
+      [1, ev('MessageReceived', { mode: 'human', _eventId: 't-1' })],
+      [2, ev('ThreadReadRequested')],
+      [10, ev('ChildThreadCompleted', { _eventId: 't-2' })],
+      [11, ev('ThreadReadRequested')],
+      [20, ev('ChildThreadCompleted', { _eventId: 't-3' })],
+      [21, ev('ThreadReadNotRequested', { supersedes_request: false })],
+    ]);
+    expect(unreadReadRequestTurns(events, exchanges)).toEqual({
+      firstTurnId: 't-1',
+      lastTurnId: 't-2',
+      clearedBeforeFirst: true,
+    });
+  });
+
+  it('resets on non-personal ThreadReplySeen, human MessageReceived, CodingAgentUserMessageSent, ThreadArchived, non-set-aside ChangeProposed, hardening_missing ProposalWithheld, and superseding ThreadReadNotRequested', () => {
+    const exchanges = [exAt(1, 't-1'), exAt(10, 't-2')];
+    for (const clearer of [
+      ev('ThreadReplySeen', { personal: false }),
+      ev('MessageReceived', { mode: 'human' }),
+      ev('CodingAgentUserMessageSent'),
+      ev('ThreadArchived'),
+      ev('ChangeProposed', { change_id: 'chg-1', set_aside: false }),
+      ev('ProposalWithheld', { reason: 'hardening_missing', agent_returns: false }),
+      ev('ThreadReadNotRequested', { supersedes_request: true }),
+    ]) {
+      const events = new Map<number, never>([
+        [1, ev('MessageReceived', { mode: 'human', _eventId: 't-1' })],
+        [2, ev('ThreadReadRequested')],
+        [5, clearer],
+        [10, ev('ChildThreadCompleted', { _eventId: 't-2' })],
+        [11, ev('ThreadReadRequested')],
+      ]);
+      expect(unreadReadRequestTurns(events, exchanges)).toEqual({
+        firstTurnId: 't-2',
+        lastTurnId: 't-2',
+        clearedBeforeFirst: true,
+      });
+    }
+  });
+
+  it('does not clear on set-aside ChangeProposed or integrated hardening_missing ProposalWithheld', () => {
+    const exchanges = [exAt(1, 't-1'), exAt(10, 't-2')];
+    const setAsideEvents = new Map<number, never>([
+      [1, ev('ChildThreadCompleted', { _eventId: 't-1' })],
+      [2, ev('ThreadReadRequested')],
+      [5, ev('ChangeProposed', { change_id: 'chg-1', set_aside: true })],
+      [10, ev('ChildThreadCompleted', { _eventId: 't-2' })],
+      [11, ev('ThreadReadNotRequested')],
+    ]);
+    expect(unreadReadRequestTurns(setAsideEvents, exchanges)).toEqual({
+      firstTurnId: 't-1',
+      lastTurnId: 't-1',
+      clearedBeforeFirst: false,
+    });
+
+    const integratedWithheld = new Map<number, never>([
+      [1, ev('ChildThreadCompleted', { _eventId: 't-1' })],
+      [2, ev('ThreadReadRequested')],
+      [5, ev('ProposalWithheld', { reason: 'hardening_missing', agent_returns: false })],
+    ]);
+    expect(unreadReadRequestTurns(integratedWithheld, exchanges, { integrated: true })).toEqual({
+      firstTurnId: 't-1',
+      lastTurnId: 't-1',
+      clearedBeforeFirst: false,
+    });
+  });
+
+  it('ignores parent_report ThreadReadRequested on integrated sub-threads', () => {
+    const exchanges = [exAt(1, 't-1'), exAt(10, 't-2')];
+    const events = new Map<number, never>([
+      [1, ev('MessageReceived', { mode: 'human', _eventId: 't-1' })],
+      [2, ev('ThreadReadRequested', { parent_report: false })],
+      [10, ev('PromptInjected', { mode: 'agent', _eventId: 't-2' })],
+      [11, ev('ThreadReadRequested', { parent_report: true })],
+    ]);
+    expect(unreadReadRequestTurns(events, exchanges, { integrated: true })).toEqual({
+      firstTurnId: 't-1',
+      lastTurnId: 't-1',
+      clearedBeforeFirst: true,
+    });
+  });
+
+  it('skips turnless UserOnlyMessagePosted boundaries when resolving the unread turn starter', () => {
+    const exchanges = [
+      exAt(1, 't-1', 'MessageReceived'),
+      exAt(3, 'note-1', 'UserOnlyMessagePosted'),
+    ];
+    const events = new Map<number, never>([
+      [1, ev('MessageReceived', { mode: 'human', _eventId: 't-1' })],
+      [3, ev('UserOnlyMessagePosted', { _eventId: 'note-1' })],
+      [4, ev('ThreadReadRequested')],
+    ]);
+    expect(unreadReadRequestTurns(events, exchanges)).toEqual({
+      firstTurnId: 't-1',
+      lastTurnId: 't-1',
+      clearedBeforeFirst: true,
+    });
+  });
+
+  it('honours personal ThreadReplySeen only for the current reader devices', () => {
+    const exchanges = [exAt(1, 't-1'), exAt(10, 't-2')];
+    const events = new Map<number, never>([
+      [1, ev('MessageReceived', { mode: 'human', _eventId: 't-1' })],
+      [2, ev('ThreadReadRequested')],
+      [5, ev('ThreadReplySeen', { personal: true, actor: { kind: 'device', device_id: 'other-dev' } })],
+      [10, ev('ChildThreadCompleted', { _eventId: 't-2' })],
+      [11, ev('ThreadReadNotRequested')],
+    ]);
+    expect(unreadReadRequestTurns(events, exchanges, { readerDeviceIds: ['my-dev'] })).toEqual({
+      firstTurnId: 't-1',
+      lastTurnId: 't-1',
+      clearedBeforeFirst: true,
+    });
+    expect(unreadReadRequestTurns(events, exchanges, { readerDeviceIds: ['other-dev'] })).toEqual({
+      firstTurnId: null,
+      lastTurnId: null,
+      clearedBeforeFirst: true,
+    });
   });
 });

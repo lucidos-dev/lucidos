@@ -1,4 +1,5 @@
 pub(crate) mod helpers;
+mod mcp_content;
 pub mod run;
 
 pub(crate) use helpers::*;
@@ -83,18 +84,47 @@ mod parallel_reads_unit_tests;
 mod turn_end_decisions_unit_tests;
 
 #[cfg(feature = "test-support")]
+pub async fn run_coding_agent_for_test(
+    engine: &crate::engine::LucidosEngine,
+    thread_id: uuid::Uuid,
+    args: serde_json::Value,
+) -> crate::engine::ports::tools::ToolExecutionOutcome {
+    engine
+        .handle_special_tool(
+            crate::llm::tool_names::RUN_CODING_AGENT,
+            &args,
+            thread_id,
+            None,
+            None,
+            None,
+            "run-coding-agent-test",
+            &crate::engine::thread_events::EventMeta::NONE,
+            &crate::tokio_util::sync::CancellationToken::new(),
+            &crate::core::ResolvedModelSelection::default(),
+        )
+        .await
+        .expect("run_coding_agent is handled by the special tool dispatcher")
+}
+
+#[cfg(feature = "test-support")]
 pub async fn ask_prepared_batch_for_test(
     engine: &crate::engine::LucidosEngine,
     thread: uuid::Uuid,
     tool: &str,
     id: &str,
 ) -> String {
+    let args = serde_json::json!({"questions": [{"question": id}]});
+    let prepared =
+        crate::engine::permission::prepare::prepared_ask(engine.pool(), thread, &args["questions"])
+            .await
+            .expect("prepared test card resolves");
     engine
         .handle_chat_ask_user_question(
             thread,
             tool,
-            &serde_json::json!({"questions": [{"question": id}]}),
+            &args,
             &crate::engine::thread_events::EventMeta::NONE,
+            prepared,
         )
         .await
         .result

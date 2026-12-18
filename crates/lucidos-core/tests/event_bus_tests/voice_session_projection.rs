@@ -28,6 +28,8 @@ async fn a_call_opens(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         event: ThreadEvent::VoiceSessionStarted {
             session_id: Uuid::new_v4(),
+            model: Some("test-talker".into()),
+            transport: Some("live".into()),
         },
         meta: EventMeta::NONE,
     })
@@ -42,6 +44,7 @@ async fn a_call_ends(bus: &EventBus, thread_id: Uuid) {
             session_id: Uuid::new_v4(),
             reason: crate::engine::thread_events::VoiceSessionEndReason::Hangup,
             duration_secs: 12,
+            spoken_result_ids: None,
         },
         meta: EventMeta::NONE,
     })
@@ -53,6 +56,7 @@ async fn the_caller_says(bus: &EventBus, thread_id: Uuid, text: &str) {
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::SpokenMessageReceived {
+            permission_sequence: None,
             session_id: Uuid::new_v4(),
             text: text.into(),
         },

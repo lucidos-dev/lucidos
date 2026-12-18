@@ -64,7 +64,6 @@ function MobileThreadsHeader() {
         <div class="pane-header-spacer" />
         <div class="header-nav-cluster header-mark-end-cluster">
           <BrandMenuButton placement="row" />
-          <CodingAgentUpdatesButton />
         </div>
         <button
           class="icon-btn header-icon"
@@ -113,7 +112,6 @@ function MobileContentHeader() {
           <ContentForwardButton />
         </div>
         <ContentHeaderActions layout="mobile" />
-        <CodingAgentUpdatesButton />
       </div>
     </div>
   );

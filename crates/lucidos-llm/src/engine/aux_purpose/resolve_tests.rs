@@ -167,7 +167,7 @@ async fn an_install_without_vertex_runs_and_records_the_model_it_ran() {
 async fn a_retired_default_moves_on_and_the_next_call_starts_there() {
     let (pool, db_name) = setup_test_db().await;
     let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
-    let (refused, next) = (prefs::BACKGROUND_MODEL, "gemini-3.1-flash-lite");
+    let (refused, next) = (prefs::BACKGROUND_MODEL, "gemini-4-hydrogen");
     let router = StubRouter::refusing(&[ProviderKind::Vertex], &[refused]);
     let purpose = ContextPurpose::Title;
     let bus = MockEventEmitter::with_pool(pool.clone());
@@ -463,7 +463,7 @@ async fn a_stored_memory_pair_binds_extraction_alone() {
     let (pool, db_name) = setup_test_db().await;
     let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
     for (key, value) in [
-        (prefs::MODEL_MEMORY.key(), "gemini-3.8-flash"),
+        (prefs::MODEL_MEMORY.key(), "gemini-4-hydrogen"),
         (prefs::REASONING_MEMORY.key(), "high"),
     ] {
         crate::core::PreferenceStore::set_row_for_test(&pool, key, value)
@@ -478,7 +478,7 @@ async fn a_stored_memory_pair_binds_extraction_alone() {
     };
 
     let extraction = resolve(ContextPurpose::Memory).await;
-    assert_eq!(extraction.model, "gemini-3.8-flash");
+    assert_eq!(extraction.model, "gemini-4-hydrogen");
     assert_eq!(extraction.source, ModelSource::Preference);
     assert_eq!(extraction.reasoning.as_deref(), Some("high"));
 
@@ -559,7 +559,7 @@ async fn a_guarded_turn_refuses_only_without_a_judge_model() {
         .await
         .expect("no judge model reaches xAI");
     assert!(
-        refusal.contains("Settings → Models → Command judge"),
+        refusal.contains("Settings → Models → Background tasks → Command judge"),
         "{refusal}"
     );
     assert!(!refusal.contains("grok-4.6"), "{refusal}");

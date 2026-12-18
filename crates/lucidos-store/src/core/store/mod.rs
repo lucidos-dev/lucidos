@@ -1,4 +1,6 @@
 mod conversation;
+mod sequence_page;
+pub use sequence_page::{EventHistoryStamp, SequencePage};
 pub mod integrated;
 pub mod messages;
 pub mod review;
@@ -15,7 +17,8 @@ use chrono::{DateTime, Utc};
 pub use messages::{
     format_child_report_filed_block, format_child_thread_completed_block, ChangeStatuses,
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, QueryBuilder};
+use std::sync::{Arc, Mutex};
 pub use threads::compose_report_cols;
 pub use threads::pin_legacy_compose_agents;
 pub use threads::restore_compose_slot;
@@ -136,6 +139,7 @@ pub struct EventQueryFilters<'a> {
     pub after_event_id: Option<Uuid>,
     pub thread_id: Option<Uuid>,
     pub event_id: Option<Uuid>,
+    pub after_sequence: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -144,10 +148,149 @@ pub enum QueryEventsResult {
     CursorNotFound,
 }
 
+type EventCursor = (DateTime<Utc>, Uuid);
+
 enum CursorResolution {
     None,
-    Found((DateTime<Utc>, Uuid)),
+    Found(EventCursor),
     Missing,
+}
+
+fn build_event_query<'a>(
+    filters: &'a EventQueryFilters<'a>,
+    before: Option<EventCursor>,
+    after: Option<EventCursor>,
+    limit: i64,
+    through_sequence: Option<i64>,
+) -> Option<QueryBuilder<'a, Postgres>> {
+    const COLUMNS: &str = "id, event_type, payload, created, thread_id, sequence";
+    let order_limit = if through_sequence.is_some() {
+        " ORDER BY sequence ASC LIMIT "
+    } else {
+        " ORDER BY created DESC, id DESC LIMIT "
+    };
+    let types = filters
+        .event_types
+        .or_else(|| filters.event_type.as_ref().map(std::slice::from_ref))
+        .map(|types| {
+            let mut types: Vec<_> = types
+                .iter()
+                .copied()
+                .filter(|name| !ThreadEvent::SIDE_QUESTION_EVENT_TYPES.contains(name))
+                .collect();
+            types.sort_unstable();
+            types.dedup();
+            types
+        });
+    if types.as_ref().is_some_and(Vec::is_empty) {
+        return None;
+    }
+    let threads = filters
+        .thread_ids
+        .or_else(|| filters.thread_id.as_ref().map(std::slice::from_ref));
+    let per_type = types.as_ref().is_some_and(|types| types.len() > 1)
+        && threads.is_none()
+        && filters.event_id.is_none();
+
+    if let (Some(types), Some(through)) = (types.as_ref().filter(|_| per_type), through_sequence) {
+        let mut query = QueryBuilder::new("");
+        // Each branch lets Postgres estimate selectivity for one event type.
+        for (index, event_type) in types.iter().enumerate() {
+            if index > 0 {
+                query.push(" UNION ALL ");
+            }
+            query
+                .push("(SELECT ")
+                .push(COLUMNS)
+                .push(" FROM events WHERE event_type = ")
+                .push_bind(*event_type);
+            push_event_query_ranges(&mut query, filters, before, after, Some(through));
+            query.push(order_limit).push_bind(limit).push(")");
+        }
+        query.push(order_limit).push_bind(limit);
+        return Some(query);
+    }
+
+    let mut query = QueryBuilder::new("SELECT ");
+    query.push(if per_type { "e.*" } else { COLUMNS });
+    match types {
+        // INVARIANT: A type can contribute at most `limit` rows to the global page.
+        Some(types) if per_type => {
+            query
+                .push(" FROM unnest(")
+                .push_bind(types)
+                .push("::text[]) AS t(event_type) CROSS JOIN LATERAL (SELECT ");
+            query
+                .push(COLUMNS)
+                .push(" FROM events WHERE event_type = t.event_type");
+        }
+        Some(types) if types.len() == 1 => {
+            query
+                .push(" FROM events WHERE event_type = ")
+                .push_bind(types[0]);
+        }
+        Some(types) => {
+            query
+                .push(" FROM events WHERE event_type = ANY(")
+                .push_bind(types)
+                .push(")");
+        }
+        None => {
+            query
+                .push(" FROM events WHERE event_type <> ALL(")
+                .push_bind(ThreadEvent::SIDE_QUESTION_EVENT_TYPES)
+                .push(")");
+        }
+    }
+    push_event_query_ranges(&mut query, filters, before, after, through_sequence);
+    if let Some(threads) = threads {
+        query
+            .push(" AND thread_id = ANY(")
+            .push_bind(threads)
+            .push(")");
+    }
+    if let Some(id) = filters.event_id {
+        query.push(" AND id = ").push_bind(id);
+    }
+    query.push(order_limit).push_bind(limit);
+    if per_type {
+        query.push(") e").push(order_limit).push_bind(limit);
+    }
+    Some(query)
+}
+
+fn push_event_query_ranges(
+    query: &mut QueryBuilder<'_, Postgres>,
+    filters: &EventQueryFilters<'_>,
+    before: Option<EventCursor>,
+    after: Option<EventCursor>,
+    through_sequence: Option<i64>,
+) {
+    if let Some(since) = filters.since {
+        query.push(" AND created > ").push_bind(since);
+    }
+    if let Some(until) = filters.until {
+        query.push(" AND created < ").push_bind(until);
+    }
+    for (cursor, predicate) in [
+        (before, " AND (created, id) < ("),
+        (after, " AND (created, id) > ("),
+    ] {
+        if let Some((created, id)) = cursor {
+            query
+                .push(predicate)
+                .push_bind(created)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+    }
+    if let Some(sequence) = filters.after_sequence {
+        query.push(" AND sequence > ").push_bind(sequence);
+    }
+    if let Some(sequence) = through_sequence {
+        query.push(" AND sequence <= ").push_bind(sequence);
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
@@ -174,11 +317,15 @@ impl crate::core::events::HasEventPayload for ThreadEventRow {
 #[derive(Clone)]
 pub struct EventStore {
     pool: PgPool,
+    committed_horizon: Arc<Mutex<Option<(EventHistoryStamp, i64)>>>,
 }
 
 impl EventStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            committed_horizon: Arc::default(),
+        }
     }
 
     /// INVARIANT: Query events with optional filters and a limit, no cursor paging.
@@ -251,43 +398,19 @@ impl EventStore {
     async fn fetch_events(
         &self,
         filters: EventQueryFilters<'_>,
-        before_cursor: Option<(DateTime<Utc>, Uuid)>,
-        after_cursor: Option<(DateTime<Utc>, Uuid)>,
+        before_cursor: Option<EventCursor>,
+        after_cursor: Option<EventCursor>,
         limit: i64,
     ) -> Result<Vec<EventRow>, sqlx::Error> {
-        sqlx::query_as::<_, EventRow>(
-            "SELECT id, event_type, payload, created, thread_id, sequence FROM events \
-             WHERE ($1::text[] IS NULL OR event_type = ANY($1)) \
-             AND ($2::timestamptz IS NULL OR created > $2) \
-             AND ($3::timestamptz IS NULL OR created < $3) \
-             AND ($5::timestamptz IS NULL OR created < $5 OR (created = $5 AND id < $6)) \
-             AND ($7::timestamptz IS NULL OR created > $7 OR (created = $7 AND id > $8)) \
-             AND ($9::uuid[] IS NULL OR thread_id = ANY($9)) \
-             AND ($10::uuid IS NULL OR id = $10) \
-             AND event_type <> ALL($11) \
-             ORDER BY created DESC, id DESC LIMIT $4",
-        )
-        .bind(
-            filters
-                .event_types
-                .or_else(|| filters.event_type.as_ref().map(std::slice::from_ref)),
-        )
-        .bind(filters.since)
-        .bind(filters.until)
-        .bind(limit)
-        .bind(before_cursor.map(|(c, _)| c))
-        .bind(before_cursor.map(|(_, i)| i))
-        .bind(after_cursor.map(|(c, _)| c))
-        .bind(after_cursor.map(|(_, i)| i))
-        .bind(
-            filters
-                .thread_ids
-                .or_else(|| filters.thread_id.as_ref().map(std::slice::from_ref)),
-        )
-        .bind(filters.event_id)
-        .bind(ThreadEvent::SIDE_QUESTION_EVENT_TYPES)
-        .fetch_all(&self.pool)
-        .await
+        let Some(mut query) = build_event_query(&filters, before_cursor, after_cursor, limit, None)
+        else {
+            return Ok(Vec::new());
+        };
+        query
+            .build_query_as()
+            .persistent(false)
+            .fetch_all(&self.pool)
+            .await
     }
 
     pub async fn count_events(
@@ -540,10 +663,33 @@ impl EventStore {
             // INVARIANT: The extra row is the OLDEST, because the page is ascending.
             events.remove(0);
         }
+        let prior_coding_agent = if has_more {
+            if let Some(first) = events.first() {
+                sqlx::query_scalar::<_, String>(
+                    r#"SELECT COALESCE(NULLIF(payload->>'coding_agent', ''), 'claude-code')
+                       FROM events
+                       WHERE thread_id = $1
+                         AND event_type = 'SessionStarted'
+                         AND (created, sequence) < ($2, $3)
+                       ORDER BY created DESC, sequence DESC
+                       LIMIT 1"#,
+                )
+                .bind(thread_id)
+                .bind(first.created)
+                .bind(first.sequence)
+                .fetch_optional(&self.pool)
+                .await?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(ThreadEventPage {
             events,
             has_more,
             max_sequence,
+            prior_coding_agent,
         })
     }
 }
@@ -576,6 +722,9 @@ pub struct ThreadEventPage {
     /// INVARIANT: The highest `sequence` the whole thread holds, or `None` when it holds
     /// nothing. NOT derivable from the page: see `get_thread_events_page`.
     pub max_sequence: Option<i64>,
+    /// INVARIANT: The coding agent of the latest `SessionStarted` strictly before
+    /// the page's oldest row, present only when `has_more` is true.
+    pub prior_coding_agent: Option<String>,
 }
 
 #[cfg(test)]

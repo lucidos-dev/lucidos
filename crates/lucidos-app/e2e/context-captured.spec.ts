@@ -36,10 +36,7 @@ test.describe('ContextCaptured modal', () => {
     const sectionRows = modal.locator('[data-role="section-row"]');
     expect(await sectionRows.count()).toBeGreaterThan(1);
 
-    const usageRow = modal.locator('[data-role="usage-row"]');
-    if ((await usageRow.count()) > 0) {
-      await expect(usageRow).toContainText(/input/i);
-    }
+    await expect(modal.locator('[data-role="usage-row"]')).toContainText(/cost unknown/i);
 
     await modal.locator('[data-role="surface-close"]').click();
     await expect(modal).toHaveCount(0);

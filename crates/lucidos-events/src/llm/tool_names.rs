@@ -138,6 +138,7 @@ pub const CANCEL_EVENT_WAIT: &str = "cancel_event_wait";
 pub const REQUEST_READ: &str = "request_read";
 pub const EXPECT_WAKE: &str = "expect_wake";
 pub const WAKE_PARENT: &str = "wake_parent";
+pub const TURN_END_DECISIONS: &[&str] = &[REQUEST_READ, WAKE_PARENT, EXPECT_WAKE];
 
 pub const JUDGE: &str = "judge";
 

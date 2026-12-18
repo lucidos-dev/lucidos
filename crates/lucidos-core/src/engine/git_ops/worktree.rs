@@ -183,6 +183,20 @@ pub async fn find_worktree_for_branch(repo_root: &Path, branch_name: &str) -> Wo
     }
 }
 
+pub fn is_same_checkout(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+pub fn primary_checkout_refusal_message(branch_name: &str, repo_root: &Path) -> String {
+    format!(
+        "Cannot merge: branch {branch_name} is checked out in the primary repository checkout ({}). Switch that checkout to main, then try Apply again.",
+        repo_root.display()
+    )
+}
+
 #[cfg(test)]
 mod list_retry_tests {
     use super::*;

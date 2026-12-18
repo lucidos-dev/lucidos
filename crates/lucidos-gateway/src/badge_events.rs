@@ -338,7 +338,7 @@ async fn run_peer_stream(
             }
         };
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            crate::log!(
+            lucidos_gateway_base::log!(
                 "[Gateway] peer '{}' does not support badge-events (404); stopping stream",
                 lucidos_diagnostic_log::private(gateway.name.clone())
             );

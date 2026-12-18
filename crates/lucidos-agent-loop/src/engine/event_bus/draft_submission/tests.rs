@@ -21,6 +21,7 @@ async fn submission_service_resolves_chat_and_both_app_backends_and_replays_cons
     let service = DraftSubmissionService {
         bus: &bus,
         pool: &pool,
+        trigger_configs: &Default::default(),
         workspace: workspace.path(),
         defaults: crate::core::ModelDefaults {
             registry: &registry,
@@ -90,6 +91,7 @@ async fn submission_service_refuses_ambiguous_channel_and_missing_destinations_w
     let service = DraftSubmissionService {
         bus: &bus,
         pool: &pool,
+        trigger_configs: &Default::default(),
         workspace: workspace.path(),
         defaults: crate::core::ModelDefaults {
             registry: &registry,
@@ -180,6 +182,7 @@ async fn submission_service_resolves_registered_destinations_and_strict_backend_
     let service = DraftSubmissionService {
         bus: &bus,
         pool: &pool,
+        trigger_configs: &Default::default(),
         workspace: workspace.path(),
         defaults: crate::core::ModelDefaults {
             registry: &registry,
@@ -1105,6 +1108,7 @@ async fn agent_card(pool: &sqlx::PgPool, prepared: &mut PreparedDraftSubmission,
             {"label":crate::engine::permission::menu::ALLOW_ONCE_LABEL}, {"label":"Don't allow"}
         ]}]
     }))
+    .unwrap()
     .remove(0);
     let option_id = parsed.options[0].id.clone();
     let tool_use_id = format!("toolu-{}#q0", Uuid::new_v4());
@@ -1126,6 +1130,7 @@ async fn agent_card(pool: &sqlx::PgPool, prepared: &mut PreparedDraftSubmission,
                 snapshot_handle: None,
             }),
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta::NONE,

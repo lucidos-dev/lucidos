@@ -29,8 +29,55 @@ const CONTRACT_MODEL = 'contract/contract-model';
 const VERTEX_LEVELS = {
   'gemini-4-argon': ['low', 'medium', 'high'],
   'gemini-4-carbon': ['low', 'medium', 'high'],
+  'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
   'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
 };
+
+function vertexProvider(baseUrl, apiKey = 'contract-key') {
+  return {
+    baseUrl,
+    api: 'google-vertex',
+    apiKey,
+    models: [
+      {
+        id: 'gemini-4-argon',
+        name: 'Gemini 4 Argon',
+        reasoning: true,
+        input: ['text', 'image'],
+        contextWindow: 1048576,
+        maxTokens: 32768,
+        thinkingLevelMap: { off: null, minimal: null },
+      },
+      {
+        id: 'gemini-4-carbon',
+        name: 'Gemini 4 Carbon',
+        reasoning: true,
+        input: ['text', 'image'],
+        contextWindow: 1048576,
+        maxTokens: 32768,
+        thinkingLevelMap: { off: null, minimal: null },
+      },
+      {
+        id: 'gemini-4-hydrogen',
+        name: 'Gemini 4 Hydrogen',
+        reasoning: true,
+        input: ['text', 'image'],
+        contextWindow: 1048576,
+        maxTokens: 65536,
+        thinkingLevelMap: { off: null, minimal: null, xhigh: 'xhigh' },
+      },
+      {
+        id: 'gemini-4-neon',
+        name: 'Gemini 4 Neon',
+        reasoning: true,
+        input: ['text', 'image'],
+        contextWindow: 1048576,
+        maxTokens: 65536,
+        thinkingLevelMap: { off: null, minimal: null, xhigh: 'xhigh' },
+      },
+    ],
+  };
+}
 
 const FOREIGN_HOST = 'pi-contract.invalid';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -83,7 +130,7 @@ async function fixture(t) {
     JSON.stringify({
       providers: {
         contract: contractProvider(server.baseUrl),
-        'google-vertex': { baseUrl: `http://127.0.0.1:${server.port}`, apiKey: 'contract-key' },
+        'google-vertex': vertexProvider(`http://127.0.0.1:${server.port}`),
       },
     }),
   );
@@ -446,16 +493,19 @@ test('the Gemini 4 ids resolve offline with the reasoning levels Lucidos lists',
 
 test('the Vertex route carries the model id, the level and the session key', async (t) => {
   const f = await fixture(t);
-  const pi = f.spawn({ model: 'google-vertex/gemini-4-neon', args: ['--thinking', 'low'] });
-  for (const level of VERTEX_LEVELS['gemini-4-neon']) {
-    const set = await pi.send({ type: 'set_thinking_level', level });
-    assert.equal(set.success, true);
-    f.server.script(text(`at ${level}`));
-    await turn(pi, `think ${level}`);
-    const request = f.server.state.requests.at(-1);
-    assert.equal(request.url, '/v1/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse');
-    assert.equal(request.headers['x-goog-api-key'], 'contract-key');
-    assert.equal(request.body.generationConfig.thinkingConfig.thinkingLevel, level.toUpperCase());
+  for (const modelId of ['gemini-4-neon', 'gemini-4-hydrogen']) {
+    const pi = f.spawn({ model: `google-vertex/${modelId}`, args: ['--thinking', 'low'] });
+    for (const level of VERTEX_LEVELS[modelId]) {
+      const set = await pi.send({ type: 'set_thinking_level', level });
+      assert.equal(set.success, true);
+      f.server.script(text(`at ${level}`));
+      await turn(pi, `think ${level}`);
+      const request = f.server.state.requests.at(-1);
+      assert.equal(request.url, `/v1/publishers/google/models/${modelId}:streamGenerateContent?alt=sse`);
+      assert.equal(request.headers['x-goog-api-key'], 'contract-key');
+      assert.equal(request.body.generationConfig.thinkingConfig.thinkingLevel, level.toUpperCase());
+    }
+    await pi.close();
   }
 });
 
@@ -653,7 +703,7 @@ test('a base URL under a versioned path keeps that path and adds no version of i
   writeFileSync(
     join(f.dirs.agent, 'models.json'),
     JSON.stringify({
-      providers: { 'google-vertex': { baseUrl: `http://127.0.0.1:${f.server.port}${prefix}`, apiKey: 'session-key' } },
+      providers: { 'google-vertex': vertexProvider(`http://127.0.0.1:${f.server.port}${prefix}`, 'session-key') },
     }),
   );
   const pi = f.spawn({ model: 'google-vertex/gemini-4-argon' });
@@ -1253,6 +1303,64 @@ test('custom anthropic-messages models honour adaptive thinking compat and think
   assert.equal(hiddenBody.thinking?.budget_tokens, undefined, JSON.stringify(hiddenBody));
 });
 
+test('custom anthropic-messages route omits xhigh from thinkingLevelMap to downshift xhigh to high on the wire', async (t) => {
+  const f = await fixture(t);
+  const requests = [];
+  const sseBody = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_cap","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].join('');
+  const anthropicServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sseBody);
+    });
+  });
+  await new Promise((resolve) => anthropicServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => anthropicServer.close(resolve)));
+  const { port } = anthropicServer.address();
+
+  writeFileSync(
+    join(f.dirs.agent, 'models.json'),
+    JSON.stringify({
+      providers: {
+        'contract-anthropic-capped': {
+          baseUrl: `http://127.0.0.1:${port}`,
+          api: 'anthropic-messages',
+          apiKey: 'contract-key',
+          models: [
+            {
+              id: 'claude-opus-5-5',
+              name: 'Opus 5.5',
+              reasoning: true,
+              input: ['text', 'image'],
+              contextWindow: 200000,
+              maxTokens: 128000,
+              thinkingLevelMap: { off: null, minimal: null },
+              compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+            },
+          ],
+        },
+      },
+    }),
+  );
+
+  const capped = f.spawn({ model: 'contract-anthropic-capped/claude-opus-5-5', args: ['--thinking', 'xhigh'] });
+  await turn(capped, 'hi');
+  await capped.close();
+
+  const cappedBody = requests.at(-1);
+  assert.equal(cappedBody.thinking?.type, 'adaptive', JSON.stringify(cappedBody));
+  assert.equal(cappedBody.output_config?.effort, 'high', JSON.stringify(cappedBody));
+});
+
 test('custom openai-completions and openai-responses models forward maxTokens and report length truncation', async (t) => {
   const f = await fixture(t);
   const requests = [];
@@ -1332,4 +1440,64 @@ test('custom openai-completions and openai-responses models forward maxTokens an
 
   const responsesBody = requests.at(-1).body;
   assert.equal(responsesBody.max_output_tokens, 65536, JSON.stringify(responsesBody));
+});
+
+test('openai-completions forwards xhigh only when thinkingLevelMap opts it in (Copilot vs OpenRouter)', async (t) => {
+  const f = await fixture(t);
+  const requests = [];
+  const sse = [
+    'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gemini-4-hydrogen","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}\n\n',
+    'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gemini-4-hydrogen","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n',
+    'data: [DONE]\n\n',
+  ].join('');
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sse);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+
+  const baseModel = {
+    id: 'gemini-4-hydrogen',
+    name: 'Gemini 4 Hydrogen',
+    reasoning: true,
+    input: ['text', 'image'],
+    contextWindow: 1048576,
+    maxTokens: 65536,
+  };
+  writeFileSync(
+    join(f.dirs.agent, 'models.json'),
+    JSON.stringify({
+      providers: {
+        'copilot-completions': {
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          api: 'openai-completions',
+          apiKey: 'contract-key',
+          models: [{ ...baseModel, thinkingLevelMap: { xhigh: 'xhigh' } }],
+        },
+        'openrouter-completions': {
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          api: 'openai-completions',
+          apiKey: 'contract-key',
+          models: [baseModel],
+        },
+      },
+    }),
+  );
+
+  const copilot = f.spawn({ model: 'copilot-completions/gemini-4-hydrogen', args: ['--thinking', 'xhigh'] });
+  await turn(copilot, 'hi');
+  await copilot.close();
+  assert.equal(requests.at(-1).reasoning_effort, 'xhigh', JSON.stringify(requests.at(-1)));
+
+  const openrouter = f.spawn({ model: 'openrouter-completions/gemini-4-hydrogen', args: ['--thinking', 'xhigh'] });
+  await turn(openrouter, 'hi');
+  await openrouter.close();
+  assert.equal(requests.at(-1).reasoning_effort, 'high', JSON.stringify(requests.at(-1)));
 });

@@ -236,6 +236,7 @@ async fn user_question_lifecycle_propagates_count() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta::NONE,
@@ -343,6 +344,7 @@ async fn a_held_waiting_child_raises_no_attention_on_its_parent() {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     })
     .await

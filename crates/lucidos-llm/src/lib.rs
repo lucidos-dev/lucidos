@@ -8,6 +8,7 @@ pub use lucidos_store::{log, log_legacy, log_line, log_stamp, module_label, type
 
 pub mod engine;
 pub mod llm;
+pub mod runtime;
 
 #[cfg(test)]
 pub(crate) use lucidos_events::capability_manifest;
@@ -30,12 +31,15 @@ pub(crate) mod core {
     pub(crate) use lucidos_store::core::{
         credentials::{credential_scope_covers, AuthType, Credential, CredentialStore},
         models::ModelStore,
-        pref_domain, preference_catalog as prefs,
-    };
-    #[cfg(test)]
-    pub(crate) use lucidos_store::core::{
-        models::{self, validate_routes, ModelFields, Route},
-        preference_catalog,
+        pref_domain, preference_catalog, preference_catalog as prefs, preferences,
         preferences::PreferenceStore,
+        store, sweep_schedule, EventRow,
     };
+    pub(crate) mod knowhow {
+        pub(crate) use lucidos_store::core::pref_domain::is_knowhow_not_found_body as is_not_found_body;
+        #[cfg(test)]
+        pub(crate) use lucidos_store::core::pref_domain::knowhow_not_found_body;
+    }
+    #[cfg(test)]
+    pub(crate) use lucidos_store::core::models::{self, validate_routes, ModelFields, Route};
 }

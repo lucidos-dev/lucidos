@@ -105,6 +105,7 @@ pub async fn refuse_off_ladder(
     surface: crate::runtime::intelligence_ladder::LadderSurface,
     model: Option<&str>,
     effort: Option<&str>,
+    provider: Option<&str>,
 ) -> Result<(), ApiError> {
     crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
         &state.pool,
@@ -113,6 +114,7 @@ pub async fn refuse_off_ladder(
         surface,
         model,
         effort,
+        provider,
     )
     .await
     .map_err(|e| {
@@ -122,7 +124,8 @@ pub async fn refuse_off_ladder(
 
 pub fn blob_refusal(e: crate::core::blobs::BlobError) -> ApiError {
     match e {
-        crate::core::blobs::BlobError::UnsupportedMime(_) => {
+        crate::core::blobs::BlobError::UnsupportedMime(_)
+        | crate::core::blobs::BlobError::UndecodableImage(_) => {
             ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, e.to_string())
         }
         crate::core::blobs::BlobError::BadEncoding(_) => ApiError::bad_request(e.to_string()),
@@ -134,18 +137,19 @@ pub async fn store_inline_images(
     workspace: &std::path::Path,
     images: Vec<crate::engine::types::ChatImage>,
 ) -> Result<Vec<String>, ApiError> {
-    let mut hashes = Vec::with_capacity(images.len());
-    for image in images {
-        let workspace = workspace.to_path_buf();
-        let stored = tokio::task::spawn_blocking(move || {
-            crate::core::blobs::write_blob_from_base64(&workspace, &image.base64)
-        })
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(blob_refusal)?;
-        hashes.push(stored.hash);
+    if images.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(hashes)
+    let workspace = workspace.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::core::blobs::write_uploaded_blobs_from_base64(
+            &workspace,
+            images.iter().map(|image| image.base64.as_str()),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(blob_refusal)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -30,17 +30,15 @@ struct AskUserQuestionRequestBody<'a> {
 }
 
 #[derive(Deserialize)]
-struct AskUserQuestionResponseBody {
-    questions: serde_json::Value,
-    answers: serde_json::Value,
+pub(crate) struct AskUserQuestionResponseBody {
     #[serde(default)]
-    refusal: Option<String>,
+    pub(crate) questions: serde_json::Value,
+    pub(crate) answers: serde_json::Value,
+    pub(crate) refusal: Option<String>,
     #[serde(default)]
     quiet: bool,
+    pub(crate) quiet_note: Option<String>,
 }
-
-pub(crate) const QUIET_ANSWER_NOTE: &str = "The user picked a quiet option: \
-    end your turn now. Write no reply and do no further work.";
 
 pub(crate) fn run() -> Result<(), BoxError> {
     println!("{}", output_for(ask()));
@@ -53,7 +51,12 @@ fn output_for(asked: Result<AskUserQuestionResponseBody, BoxError>) -> String {
             refusal: Some(reason),
             ..
         }) => build_refusal_output(&reason),
-        Ok(resp) => build_hook_output(&resp.questions, &resp.answers, resp.quiet),
+        Ok(resp) => build_hook_output(
+            &resp.questions,
+            &resp.answers,
+            resp.quiet,
+            resp.quiet_note.as_deref(),
+        ),
         Err(e) => build_refusal_output(&card_not_shown_reason("AskUserQuestion", e.as_ref())),
     }
 }
@@ -98,6 +101,12 @@ pub(crate) fn post_question<R: serde::de::DeserializeOwned>(
         .json(body)
         .send_with_connect_retry()
         .map_err(|e| format!("request to the engine failed: {e}"))?;
+    read_question_response(resp)
+}
+
+pub(crate) fn read_question_response<R: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+) -> Result<R, BoxError> {
     let status = resp.status();
     if !status.is_success() {
         let text = resp
@@ -146,11 +155,55 @@ fn build_refusal_output(reason: &str) -> String {
     .to_string()
 }
 
+pub(crate) fn native_header(header: &serde_json::Value) -> &str {
+    header
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Question")
+}
+
+pub(crate) fn native_description<'a>(option: &'a serde_json::Value, label: &'a str) -> &'a str {
+    option["description"].as_str().unwrap_or(label)
+}
+
+fn native_question_fields(question: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let options = question["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|option| {
+            let label = option["label"].as_str().unwrap_or_default();
+            let mut native = json!({
+                "label": label,
+                "description": native_description(option, label),
+            });
+            if let Some(preview) = option["preview"].as_str() {
+                native["preview"] = Value::from(preview);
+            }
+            native
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "question": question["question"].as_str().unwrap_or_default(),
+        "header": native_header(&question["header"]),
+        "multiSelect": question["multiSelect"].as_bool().unwrap_or(false),
+        "options": options,
+    })
+}
+
 fn build_hook_output(
     questions: &serde_json::Value,
     answers: &serde_json::Value,
     quiet: bool,
+    quiet_note: Option<&str>,
 ) -> String {
+    let questions = questions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(native_question_fields)
+        .collect::<Vec<_>>();
     let mut output = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -163,7 +216,9 @@ fn build_hook_output(
     });
     if quiet {
         output["continue"] = serde_json::Value::Bool(false);
-        output["stopReason"] = serde_json::Value::from(QUIET_ANSWER_NOTE);
+        if let Some(note) = quiet_note {
+            output["stopReason"] = serde_json::Value::from(note);
+        }
     }
     output.to_string()
 }
@@ -229,13 +284,13 @@ mod tests {
     #[test]
     fn build_hook_output_echoes_questions_and_includes_answers() {
         let questions = serde_json::json!([{
-            "question": "Q1?",
+            "question": "Q1?\n",
             "header": "h1",
             "multiSelect": false,
             "options": [{"label":"A","description":""}]
         }]);
-        let answers = serde_json::json!({"Q1?": "A"});
-        let output = build_hook_output(&questions, &answers, false);
+        let answers = serde_json::json!({"Q1?\n": "A"});
+        let output = build_hook_output(&questions, &answers, false, None);
         let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert!(parsed.get("continue").is_none(), "{parsed}");
         assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PreToolUse");
@@ -247,6 +302,30 @@ mod tests {
         assert_eq!(
             parsed["hookSpecificOutput"]["updatedInput"]["answers"],
             answers
+        );
+    }
+
+    #[test]
+    fn a_prepared_question_projects_only_native_fields_and_keeps_the_answer_key() {
+        use serde_json::{json, Value};
+        let questions = json!([{
+            "question": " Approve the plan? ",
+            "options": [
+                {"label": "Approve", "id": "opt-0", "emits": {"event_type": "ExampleDecisionRecorded"}},
+                {"label": "Later", "quiet": true, "quiet_reply": "Saved."},
+            ],
+        }]);
+        let answers = json!({" Approve the plan? ": "Approve"});
+        let output: Value =
+            serde_json::from_str(&build_hook_output(&questions, &answers, false, None)).unwrap();
+        let updated = &output["hookSpecificOutput"]["updatedInput"];
+        assert_eq!(
+            updated,
+            &json!({
+                "questions": [{"question": " Approve the plan? ", "header": "Question", "multiSelect": false,
+                    "options": [{"label": "Approve", "description": "Approve"}, {"label": "Later", "description": "Later"}]}],
+                "answers": answers,
+            })
         );
     }
 
@@ -297,6 +376,7 @@ mod tests {
             answers: serde_json::json!({"Q?": "A"}),
             refusal: None,
             quiet: false,
+            quiet_note: None,
         }));
         let parsed: serde_json::Value = serde_json::from_str(&answered).unwrap();
         assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "allow");
@@ -306,6 +386,7 @@ mod tests {
             answers: serde_json::json!({}),
             refusal: Some("Question card not shown.".into()),
             quiet: false,
+            quiet_note: None,
         }));
         let parsed: serde_json::Value = serde_json::from_str(&refused).unwrap();
         assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
@@ -318,15 +399,17 @@ mod tests {
     #[test]
     fn a_quiet_answer_allows_the_call_and_stops_the_turn() {
         let answers = serde_json::json!({"Q?": "Leave it"});
+        let note = "The engine's quiet note.";
         let quiet = output_for(Ok(AskUserQuestionResponseBody {
             questions: serde_json::json!([]),
             answers: answers.clone(),
             refusal: None,
             quiet: true,
+            quiet_note: Some(note.into()),
         }));
         let parsed: serde_json::Value = serde_json::from_str(&quiet).unwrap();
         assert_eq!(parsed["continue"], false);
-        assert_eq!(parsed["stopReason"], QUIET_ANSWER_NOTE);
+        assert_eq!(parsed["stopReason"], note);
         assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "allow");
         assert_eq!(
             parsed["hookSpecificOutput"]["updatedInput"]["answers"],

@@ -24,18 +24,17 @@ impl LegacyLane {
     }
 
     pub fn requested_event(self) -> &'static str {
-        match self {
-            Self::Command => "CommandPermissionRequested",
-            Self::CodingAgent => "CodingAgentPermissionRequest",
-            Self::Mcp => "McpPermissionRequested",
-        }
+        self.event_types().0
     }
 
-    pub fn resolved_event(self) -> &'static str {
+    pub(crate) const fn event_types(self) -> (&'static str, &'static str) {
         match self {
-            Self::Command => "CommandPermissionResolved",
-            Self::CodingAgent => "CodingAgentPermissionResolved",
-            Self::Mcp => "McpPermissionResolved",
+            Self::Command => ("CommandPermissionRequested", "CommandPermissionResolved"),
+            Self::CodingAgent => (
+                "CodingAgentPermissionRequest",
+                "CodingAgentPermissionResolved",
+            ),
+            Self::Mcp => ("McpPermissionRequested", "McpPermissionResolved"),
         }
     }
 }

@@ -281,7 +281,7 @@ pub(crate) async fn has_pending_fan_in(pool: &PgPool, thread_id: Uuid) -> bool {
     // persisted word (no resume emitted a later event). A sibling's
     // `ChildThreadStopped`, `ChildThreadDetached` or `ChildReportFiled` note
     // wakes nothing, so it cannot have processed the card, and it must not
-    // hide it. Nor can a side question, which no agent reads.
+    // hide it. Transcript-only events do not process the card either.
     match sqlx::query_scalar::<_, String>(
         "SELECT event_type FROM events \
          WHERE aggregate = 'thread' AND aggregate_id = $1::text \
@@ -291,7 +291,7 @@ pub(crate) async fn has_pending_fan_in(pool: &PgPool, thread_id: Uuid) -> bool {
     )
     .bind(thread_id)
     .bind(crate::engine::thread_events::ThreadEvent::PARENT_NOTE_EVENT_TYPES)
-    .bind(crate::engine::thread_events::ThreadEvent::SIDE_QUESTION_EVENT_TYPES)
+    .bind(crate::engine::thread_events::ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES)
     .fetch_optional(pool)
     .await
     {

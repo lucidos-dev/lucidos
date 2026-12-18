@@ -1,5 +1,8 @@
-import { computed } from '@preact/signals';
+import { computed, effect, untracked } from '@preact/signals';
 import type { AnswerKind } from './thread-events';
+import { gapRefreshedVersion } from './eventGap';
+import { toFailed, type Loadable } from './types';
+import { errorDetail } from '../utils/errorDetail';
 import { isTauri } from '../utils/platform';
 import { invoke } from '../utils/tauri';
 import { pairingSession, type PairingSession } from '../api/client/pairing';
@@ -32,6 +35,8 @@ const CLIENT_SIGNATURE_DOMAIN = 'lucidos/owner-approval/v1';
 const AUTH_APPROVAL_KEYS_BASE = '/~/api/v1/auth/approval-keys';
 const EXPIRY_MARGIN_SECS = 60;
 const OOB_POLL_INTERVAL_MS = 1500;
+const OOB_CANCELLED = 'Approval session confirmation was cancelled';
+const PENDING_OOB_SNAPSHOT_TIMEOUT_MS = 10_000;
 const GATEWAY_SESSION_TIMEOUT_MS = 5000;
 const WEBAUTHN_CEREMONY_TIMEOUT_MS = 120_000;
 const WEBAUTHN_CHALLENGE_REFRESH_MS = 150_000;
@@ -252,7 +257,7 @@ export async function signOwnerApprovalHeaders(
   };
 }
 
-async function authFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function authFetch(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(`${AUTH_APPROVAL_KEYS_BASE}${path}`, {
     credentials: 'same-origin',
     ...init,
@@ -268,7 +273,11 @@ async function authFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     err.status = res.status;
     throw err;
   }
-  return res.json() as Promise<T>;
+  return res;
+}
+
+async function authFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await authFetch(path, init)).json() as Promise<T>;
 }
 
 async function authFetchJsonWithTimeout<T>(
@@ -430,6 +439,7 @@ async function fetchPreparedWebAuthn(
   key: SessionApprovalKey,
   mode: WebAuthnMode,
   signal?: AbortSignal,
+  options?: { replace?: boolean },
 ): Promise<PreparedWebAuthn> {
   if (mode === 'assert') {
     const opts = await authFetchJsonWithTimeout<WebAuthnAssertOptionsResponse>(
@@ -466,7 +476,7 @@ async function fetchPreparedWebAuthn(
     '/webauthn/enroll/options',
     {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify(options?.replace ? { replace: true } : {}),
     },
     WEBAUTHN_REQUEST_TIMEOUT_MS,
     'Timed out preparing passkey verification',
@@ -485,6 +495,7 @@ async function fetchPreparedWebAuthn(
       },
       pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
       authenticatorSelection: {
+        residentKey: 'preferred',
         userVerification: 'required',
       },
       excludeCredentials: enrollOpts.exclude_credentials.map((id) => ({
@@ -554,6 +565,7 @@ async function finishPreparedWebAuthn(
         attestation_object: toBase64Url(attResp.attestationObject),
         approval_key_id: key.id,
         approval_public_key_spki: key.publicKeySpki,
+        defer_listing: true,
       }),
     },
     WEBAUTHN_REQUEST_TIMEOUT_MS,
@@ -580,6 +592,8 @@ function promptWebAuthnOrOob(
   return new Promise<SessionApprovalKey>((resolve, reject) => {
     let settled = false;
     let busy = false;
+    let activeMode: WebAuthnMode = mode;
+    let replaceEnrollment = false;
     let current: PreparedWebAuthn | null = initialPrepared;
     let errorMessage: string | null = initialError;
     let activeAbort: AbortController | null = null;
@@ -602,7 +616,12 @@ function promptWebAuthnOrOob(
       if (refreshPromise) return refreshPromise;
       const controller = new AbortController();
       refreshAbort = controller;
-      const pending = fetchPreparedWebAuthn(key, refreshMode, controller.signal)
+      const pending = fetchPreparedWebAuthn(
+        key,
+        refreshMode,
+        controller.signal,
+        refreshMode === 'enroll' && replaceEnrollment ? { replace: true } : undefined,
+      )
         .then((refreshed) => {
           if (!settled && refreshAbort === controller) {
             current = refreshed;
@@ -626,20 +645,55 @@ function promptWebAuthnOrOob(
       activeAbort = null;
       abortRefresh();
       clearIfOurs();
-      reject(new Error('Approval session confirmation was cancelled'));
+      reject(new Error(OOB_CANCELLED));
     };
 
     const publish = () => {
       if (settled) return;
       approvalPrompt.value = {
         kind: 'webauthn',
-        mode,
+        mode: activeMode,
         errorMessage,
         busy,
         retryWebAuthn,
         useOobCode,
+        reEnrollPasskey: activeMode === 'assert' ? reEnrollPasskey : undefined,
         cancel,
       };
+    };
+
+    const reEnrollPasskey = () => {
+      if (settled || busy || activeMode !== 'assert') return;
+      abortRefresh();
+      busy = true;
+      errorMessage = null;
+      publish();
+      const controller = new AbortController();
+      activeAbort = controller;
+      void (async () => {
+        try {
+          const prepared = await fetchPreparedWebAuthn(
+            key,
+            'enroll',
+            controller.signal,
+            { replace: true },
+          );
+          if (settled) return;
+          activeMode = 'enroll';
+          replaceEnrollment = true;
+          current = prepared;
+          busy = false;
+          errorMessage = null;
+          publish();
+        } catch (err) {
+          if (settled) return;
+          busy = false;
+          errorMessage = describeWebAuthnFailure(err, 'enroll');
+          publish();
+        } finally {
+          if (activeAbort === controller) activeAbort = null;
+        }
+      })();
     };
 
     const useOobCode = () => {
@@ -654,28 +708,32 @@ function promptWebAuthnOrOob(
         try {
           const req = await requestOobConfirmation(key, controller.signal);
           if (settled) return;
-          if (activeAbort === controller) activeAbort = null;
           settled = true;
-          awaitOobConfirmation(key, req).then(resolve, reject);
+          awaitOobConfirmation(key, req, 'session').then(resolve, reject);
         } catch (err) {
-          if (activeAbort === controller) activeAbort = null;
           if (settled) return;
           busy = false;
           errorMessage = err instanceof Error && err.message
             ? err.message
             : 'Could not request a confirmation code.';
           publish();
+        } finally {
+          if (activeAbort === controller) activeAbort = null;
         }
       })();
     };
 
     const retryWebAuthn = () => {
       if (settled || busy) return;
-      if (!current || Date.now() - current.fetchedAt >= WEBAUTHN_CHALLENGE_REFRESH_MS) {
+      if (
+        !current
+        || current.mode !== activeMode
+        || Date.now() - current.fetchedAt >= WEBAUTHN_CHALLENGE_REFRESH_MS
+      ) {
         busy = true;
         errorMessage = null;
         publish();
-        void startChallengeRefresh(mode).then(
+        void startChallengeRefresh(activeMode).then(
           () => {
             if (settled) return;
             busy = false;
@@ -685,7 +743,7 @@ function promptWebAuthnOrOob(
           (err) => {
             if (settled) return;
             busy = false;
-            errorMessage = describeWebAuthnFailure(err, mode);
+            errorMessage = describeWebAuthnFailure(err, activeMode);
             publish();
           },
         );
@@ -731,7 +789,7 @@ function promptWebAuthnOrOob(
           if (settled) return;
           if (outcome.kind === 'pending-oob') {
             settled = true;
-            awaitOobConfirmation(key, outcome.pendingOob).then(resolve, reject);
+            awaitOobConfirmation(key, outcome.pendingOob, 'passkey-enrollment').then(resolve, reject);
             return;
           }
           settled = true;
@@ -798,7 +856,7 @@ async function attestViaWebAuthn(key: SessionApprovalKey): Promise<SessionApprov
   }
 
   if (outcome.kind === 'pending-oob') {
-    return awaitOobConfirmation(key, outcome.pendingOob);
+    return awaitOobConfirmation(key, outcome.pendingOob, 'passkey-enrollment');
   }
   return outcome.key;
 }
@@ -807,21 +865,108 @@ interface OobRequestResponse {
   confirmation_id: string;
   code: string;
   expires_in_secs: number;
+  listing_deferred?: boolean;
 }
 
 interface OobStatusResponse {
   status: 'pending' | 'confirmed' | 'expired';
+  listed?: boolean;
   approval_key_id?: string;
   expires_at?: number;
+}
+
+export interface PendingOobRow {
+  device_id: string;
+  device_label: string;
+  expires_in_mins: number;
+}
+
+const pendingOobGapVersion = gapRefreshedVersion();
+
+export function subscribePendingOob(update: (value: Loadable<PendingOobRow[]>) => void) {
+  let close: ((replacement?: Promise<void>) => void) | undefined;
+  const refresh = (): Promise<void> => {
+    const previous = close;
+    close = undefined;
+    const snapshot = new Promise<void>((resolve, reject) => {
+      let source: EventSource;
+      try {
+        source = new EventSource(`${AUTH_APPROVAL_KEYS_BASE}/oob/pending/events`);
+      } catch (e) {
+        update(toFailed(e));
+        reject(e);
+        return;
+      }
+      const finish = () => clearTimeout(deadline);
+      const fail = (error: unknown) => {
+        update(toFailed(error));
+        finish();
+        reject(error);
+      };
+      const deadline = setTimeout(() => fail(new Error('Timed out waiting for this gateway')), PENDING_OOB_SNAPSHOT_TIMEOUT_MS);
+      close = (replacement) => {
+        source.onmessage = null;
+        source.onerror = null;
+        source.close();
+        finish();
+        if (replacement) resolve(replacement);
+        else reject(new Error('Stopped waiting for pending approval sessions'));
+      };
+      source.onmessage = (event: MessageEvent<string>) => {
+        try {
+          const rows = JSON.parse(event.data) as PendingOobRow[];
+          if (!Array.isArray(rows)) throw new Error('Invalid pending approval snapshot');
+          update({ status: 'loaded', data: rows });
+          finish();
+          resolve();
+        } catch (e) {
+          fail(e);
+        }
+      };
+      source.onerror = () => fail(new Error('Lost the connection to this gateway'));
+    });
+    previous?.(snapshot);
+    return snapshot;
+  };
+  const stop = effect(() => {
+    void pendingOobGapVersion.value;
+    untracked(() => { void refresh().catch(() => {}); });
+  });
+  return { refresh, dispose: () => { stop(); close?.(); } };
+}
+
+async function cancelOobRequest(path: string): Promise<'cancelled' | 'confirmed'> {
+  try {
+    await authFetch(path, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(WEBAUTHN_REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    const status = error instanceof Error && 'status' in error ? error.status : undefined;
+    if (status === 409) return 'confirmed';
+    if (status !== 404) throw new Error(`Couldn't cancel the pending approval session: ${errorDetail(error)}`);
+  }
+  return 'cancelled';
 }
 
 function awaitOobConfirmation(
   key: SessionApprovalKey,
   req: OobRequestResponse,
+  purpose: ApprovalOobPrompt['purpose'],
 ): Promise<SessionApprovalKey> {
   return new Promise<SessionApprovalKey>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const confirmationId = encodeURIComponent(req.confirmation_id);
+    const path = `/oob/request/${confirmationId}`;
+    const readStatus = () => authFetchJsonWithTimeout<OobStatusResponse>(
+      `/oob/status/${confirmationId}`,
+      { method: 'GET' },
+      WEBAUTHN_REQUEST_TIMEOUT_MS,
+      'Timed out checking the approval session',
+    );
+    let cancellation: ReturnType<typeof cancelOobRequest> | undefined;
+    const cancelPending = () => cancellation ??= cancelOobRequest(path);
 
     const cleanup = () => {
       if (timer !== null) {
@@ -854,44 +999,77 @@ function awaitOobConfirmation(
 
     approvalPrompt.value = {
       kind: 'oob',
+      purpose,
       confirmationId: req.confirmation_id,
       code: req.code,
       expiresInSecs: req.expires_in_secs,
-      cancel: () => fail(new Error('Approval session confirmation was cancelled')),
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        void cancelPending().then((outcome) => reject(new Error(outcome === 'confirmed'
+          ? 'The approval session was already confirmed. Your original action was not sent.'
+          : OOB_CANCELLED)), reject);
+      },
+    };
+
+    const applyStatus = (status: OobStatusResponse): boolean => {
+      if (status.status === 'confirmed') {
+        succeed(status.expires_at);
+        return true;
+      }
+      if (status.status === 'expired') {
+        fail(new Error('Approval confirmation code expired'));
+        return true;
+      }
+      return false;
+    };
+
+    const withdrawAfterFailure = async (message: string) => {
+      if (settled) return;
+      try {
+        if (await cancelPending() === 'confirmed' && !settled && applyStatus(await readStatus())) return;
+        fail(new Error(message));
+      } catch (error) {
+        fail(new Error(`${message}. ${errorDetail(error)}`));
+      }
     };
 
     const poll = async () => {
       if (settled) return;
       try {
-        const status = await authFetchJson<OobStatusResponse>(
-          `/oob/status/${encodeURIComponent(req.confirmation_id)}`,
-          { method: 'GET' },
-        );
-        if (status.status === 'confirmed') {
-          succeed(status.expires_at);
-          return;
-        }
-        if (status.status === 'expired') {
-          fail(new Error('Approval confirmation code expired'));
-          return;
-        }
-      } catch (err) {
-        fail(err instanceof Error ? err : new Error(String(err)));
+        if (applyStatus(await readStatus())) return;
+      } catch (error) {
+        await withdrawAfterFailure(`Couldn't check the approval session: ${errorDetail(error)}`);
         return;
       }
-      if (!settled) {
-        timer = setTimeout(() => { void poll(); }, OOB_POLL_INTERVAL_MS);
-      }
+      schedulePoll();
     };
 
-    timer = setTimeout(() => { void poll(); }, OOB_POLL_INTERVAL_MS);
+    const schedulePoll = () => {
+      if (!settled) timer = setTimeout(() => { void poll(); }, OOB_POLL_INTERVAL_MS);
+    };
+    if (!req.listing_deferred) {
+      schedulePoll();
+      return;
+    }
+    void authFetch(path, {
+      method: 'PUT',
+      signal: AbortSignal.timeout(WEBAUTHN_REQUEST_TIMEOUT_MS),
+    }).then(schedulePoll, async (error) => {
+      if (settled) return;
+      const observed = await readStatus().catch(() => undefined);
+      if (settled || (observed && applyStatus(observed))) return;
+      if (observed?.listed) {
+        schedulePoll();
+        return;
+      }
+      await withdrawAfterFailure(`Couldn't show the pending approval to other devices: ${errorDetail(error)}`);
+    });
   });
 }
 
-async function requestOobConfirmation(
-  key: SessionApprovalKey,
-  signal?: AbortSignal,
-): Promise<OobRequestResponse> {
+async function requestOobConfirmation(key: SessionApprovalKey, signal?: AbortSignal): Promise<OobRequestResponse> {
   return authFetchJsonWithTimeout<OobRequestResponse>(
     '/oob/request',
     {
@@ -899,6 +1077,7 @@ async function requestOobConfirmation(
       body: JSON.stringify({
         approval_key_id: key.id,
         public_key_spki: key.publicKeySpki,
+        defer_listing: true,
       }),
     },
     WEBAUTHN_REQUEST_TIMEOUT_MS,
@@ -909,7 +1088,7 @@ async function requestOobConfirmation(
 
 async function attestViaOob(key: SessionApprovalKey): Promise<SessionApprovalKey> {
   const req = await requestOobConfirmation(key);
-  return awaitOobConfirmation(key, req);
+  return awaitOobConfirmation(key, req, 'session');
 }
 
 async function performAttestation(forceRenew: boolean): Promise<SessionApprovalKey> {

@@ -96,16 +96,18 @@ async fn an_old_engine_reads_relayed_identity_under_its_wire_names() {
     let state = seeded();
     state
         .record(|d| {
-            Ok(d.relayed_seen(crate::gateway_event_log::RelayedDevice {
-                device_id: "pair:device".into(),
-                user_id: "pair:user".into(),
-                name: "Sam".into(),
-                via: "Laptop".into(),
-                emails: vec!["sam@example.com".into()],
-                label: "Phone".into(),
-            })
-            .into_iter()
-            .collect())
+            Ok(
+                d.relayed_seen(lucidos_gateway_base::gateway_event_log::RelayedDevice {
+                    device_id: "pair:device".into(),
+                    user_id: "pair:user".into(),
+                    name: "Sam".into(),
+                    via: "Laptop".into(),
+                    emails: vec!["sam@example.com".into()],
+                    label: "Phone".into(),
+                })
+                .into_iter()
+                .collect(),
+            )
         })
         .unwrap()
         .unwrap();

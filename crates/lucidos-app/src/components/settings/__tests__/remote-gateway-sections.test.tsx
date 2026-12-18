@@ -18,7 +18,9 @@ vi.mock('../../../store/store', async (importOriginal) => ({
 
 import { remoteGatewayDevices, remoteGatewayUsers } from '../../../store/actions/remoteGatewayManage';
 import { gatewayUsers } from '../../../store/actions/gatewayUsers';
-import { RemoteGatewayDevicesSection } from '../remoteGatewaySections';
+import { RemoteGatewayDevicesSection, ThisGatewayDevicesSection } from '../remoteGatewaySections';
+import { repairGapState } from '../../../store/eventGap';
+import { panelRefreshSucceeded, panelRefreshing, runPanelRefresh } from '../../../store/panelRefresh';
 import { pairedRemoteGateways, selectSettingsGateway } from '../../../store/actions/settingsGateway';
 import type { RemoteGateway } from '../../../api/client/control';
 import { GatewayAccessPage, GatewayUsersPage } from '../GatewayGroupPages';
@@ -45,6 +47,93 @@ afterEach(() => {
 });
 
 const titles = () => [...host.querySelectorAll('.settings-section-title')].map((t) => t.textContent);
+
+describe('pending approval sessions on this gateway', () => {
+  it('replaces the full list on reconnect and closes when the Devices tab unmounts', async () => {
+    const streams: TestEventSource[] = [];
+    class TestEventSource {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      close = vi.fn();
+      constructor(readonly url: string) { streams.push(this); }
+      snapshot(rows: unknown[]) {
+        act(() => this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(rows) })));
+      }
+    }
+    vi.stubGlobal('EventSource', TestEventSource);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/auth/session')) return Response.json({ paired: true, device_id: 'dev-self' });
+      return Response.json([]);
+    }));
+    await act(async () => { render(<ThisGatewayDevicesSection />, host); });
+    await vi.waitFor(() => expect(streams).toHaveLength(1));
+    expect(streams[0].url).toBe('/~/api/v1/auth/approval-keys/oob/pending/events');
+    expect(titles()).toEqual(['On this gateway']);
+
+    const laptop = { device_id: 'dev-laptop', device_label: 'Test laptop', expires_in_mins: 3 };
+    streams[0].snapshot([laptop]);
+    expect(titles()).toEqual(["Confirm another device's approval session", 'On this gateway']);
+    expect(host.textContent).toContain('Test laptop is waiting · expires in 3 min');
+    const codeField = () => host.querySelector<HTMLInputElement>('[aria-label="8-digit approval confirmation code"]')!;
+    act(() => {
+      codeField().value = '1234';
+      codeField().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    act(() => streams[0].onerror?.());
+    streams[0].snapshot([laptop]);
+    expect(codeField().value).toBe('1234');
+
+    act(() => streams[0].onerror?.());
+    expect(titles()).toEqual(['On this gateway']);
+    expect(host.querySelector('.error-text')?.textContent).toContain('pending approval sessions');
+    streams[0].snapshot([{ device_id: 'dev-phone', device_label: 'Test phone', expires_in_mins: 1 }]);
+    expect(host.textContent).not.toContain('Test laptop is waiting');
+    expect(host.textContent).toContain('Test phone is waiting · expires in 1 min');
+
+    act(() => repairGapState());
+    expect(streams[0].close).toHaveBeenCalledOnce();
+    expect(streams).toHaveLength(2);
+    streams[1].snapshot([]);
+    expect(titles()).toEqual(['On this gateway']);
+    act(() => { render(null, host); });
+    expect(streams[1].close).toHaveBeenCalledOnce();
+  });
+
+  it.each(['fresh', 'refused', 'silent'])('waits for a new snapshot when refresh is %s', async (result) => {
+    type Stream = { onmessage?: (event: MessageEvent) => void; onerror?: () => void };
+    const streams: Stream[] = [];
+    vi.stubGlobal('EventSource', class implements Stream {
+      onmessage?: (event: MessageEvent) => void;
+      onerror?: () => void;
+      close() {}
+      constructor() { streams.push(this); }
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/auth/session')) return Response.json({ paired: true, device_id: 'dev-self' });
+      return Response.json([]);
+    }));
+    vi.useFakeTimers();
+    try {
+      await act(async () => { render(<ThisGatewayDevicesSection />, host); });
+      await vi.waitFor(() => expect(streams).toHaveLength(1));
+      const succeeded = panelRefreshSucceeded.value;
+      void runPanelRefresh();
+      expect(streams).toHaveLength(2);
+      expect(streams[0].onmessage).toBeNull();
+      await act(async () => {
+        if (result === 'refused') streams[1].onerror?.();
+        if (result === 'fresh') streams[1].onmessage?.(new MessageEvent('message', { data: '[]' }));
+        await vi.advanceTimersByTimeAsync(result === 'silent' ? 30_000 : 0);
+      });
+      expect(panelRefreshing.value).toBe(false);
+      expect(panelRefreshSucceeded.value).toBe(succeeded + (result === 'fresh' ? 1 : 0));
+    } finally {
+      act(() => { render(null, host); });
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('remote gateway devices', () => {
   it("lists the remote gateway's devices under its name, each with Revoke", () => {

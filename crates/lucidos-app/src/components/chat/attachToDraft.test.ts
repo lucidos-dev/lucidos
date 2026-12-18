@@ -27,11 +27,17 @@ import { getDraft, _resetComposeDraftsForTesting } from '../../store/composeDraf
 import {
   pendingUploads,
   removePendingUpload,
+  uploadsGate,
   _resetPendingUploadsForTesting,
 } from '../../store/pendingUploads';
+import {
+  clearQueuedUploadSend,
+  queueUploadSend,
+  queuedUploadSends,
+} from './prompt-input-helpers';
 import { uploadThreadBlob } from '../../api/client';
 import { awaitThreadStarted } from '../../store/actions/compose';
-import { removeAttachedImage, _resetSessionBlobUrlsForTesting } from './pastedImages';
+import { getAttachedImages, removeAttachedImage, _resetSessionBlobUrlsForTesting } from './pastedImages';
 
 function makeFakeFile(name: string, type: string): File {
   return {
@@ -179,6 +185,16 @@ describe('attachDroppedFilesToDraft', () => {
     expect(attachImage).toHaveBeenNthCalledWith(2, b);
     expect(installPlugin).not.toHaveBeenCalled();
     expect(toasts.value).toEqual([]);
+  });
+
+  it('routes empty-MIME image drops by extension without offering a file import', async () => {
+    const files = ['heic', 'HEIF', 'tiff', 'tif', 'bmp', 'ico', 'avif', 'svg', 'jpg']
+      .map((ext) => makeFakeFile(`photo.${ext}`, ''));
+    const attachImage = vi.fn().mockResolvedValue(undefined);
+    const confirm = vi.fn().mockResolvedValue(false);
+    await attachDroppedFilesToDraft(makeFakeFileList(files), attachImage, vi.fn(), vi.fn(), confirm);
+    expect(attachImage.mock.calls).toEqual(files.map((file) => [file]));
+    expect(confirm).not.toHaveBeenCalled();
   });
 
   it('attaches images and offers to import skipped files in a mixed drop', async () => {
@@ -395,9 +411,9 @@ describe('attachImageToActiveDraft refuses bytes the server would refuse', () =>
     expectRefused('is empty (0 bytes)');
   });
 
-  it('names TIFF instead of reciting the allowlist', async () => {
-    await attachImageToActiveDraft(sourceOf('shot.tiff', 'image/tiff', 0x49, 0x49, 0x2a, 0x00, 0x08));
-    expectRefused(`that's a TIFF image`);
+  it('names PDF instead of reciting the allowlist', async () => {
+    await attachImageToActiveDraft(sourceOf('shot.pdf', 'application/pdf', 0x25, 0x50, 0x44, 0x46, 0x2d));
+    expectRefused(`that's a PDF document`);
   });
 
   it('refuses bytes it cannot place and reports what declared them', async () => {
@@ -408,6 +424,44 @@ describe('attachImageToActiveDraft refuses bytes the server would refuse', () =>
   it('never recites the allowlist the 415 used to', async () => {
     await attachImageToActiveDraft(sourceOf('image.png', 'image/png'));
     expect(toasts.value[0].message).not.toContain('allowed:');
+  });
+
+  it.each([
+    ['heic', 'image/heic', [0, 0, 0, 12, 102, 116, 121, 112, 104, 101, 105, 99]],
+    ['tiff', 'image/tiff', [0x49, 0x49, 0x2a, 0x00]],
+    ['avif', 'image/avif', [0, 0, 0, 12, 102, 116, 121, 112, 97, 118, 105, 102]],
+    ['bmp', 'image/bmp', [0x42, 0x4d]],
+  ] as const)('uses the server preview when the browser cannot decode dropped %s', async (ext, mime, signature) => {
+    const decode = vi.fn().mockRejectedValue(new Error('unsupported by browser'));
+    vi.stubGlobal('createImageBitmap', decode);
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    try {
+      const hash = `server-hash-${ext}`;
+      vi.mocked(uploadThreadBlob).mockResolvedValue({ hash, mime, byte_size: signature.length });
+      await attachDroppedFilesToDraft(makeFakeFileList([sourceOf(`photo.${ext}`, '', ...signature)]));
+      expect(decode).toHaveBeenCalledWith(expect.objectContaining({ type: mime }), { imageOrientation: 'from-image' });
+      const uploaded = vi.mocked(uploadThreadBlob).mock.calls[0][1];
+      expect(uploaded.type).toBe(mime);
+      expect(Array.from(new Uint8Array(await uploaded.arrayBuffer()))).toEqual(signature);
+      expect(revoke).toHaveBeenCalledWith('blob:fake');
+      expect(getAttachedImages('t-1')).toEqual([{ hash, previewUrl: `/api/v1/blobs/${hash}/preview` }]);
+    } finally {
+      revoke.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('refuses corrupt SVG with the file name and does not upload it', async () => {
+    const decode = vi.fn().mockRejectedValue(new Error('invalid XML'));
+    vi.stubGlobal('Image', class { decode = decode; });
+    try {
+      await attachImageToActiveDraft(sourceOf('corrupt.svg', '', ...new TextEncoder().encode('<svg')));
+      expect(uploadThreadBlob).not.toHaveBeenCalled();
+      expect(pendingUploads.value.get('t-1')).toBeUndefined();
+      expect(toasts.value[0].message).toMatch(/corrupt\.svg.*SVG/i);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('still attaches an allowlisted image, and uploads the sniffed mime', async () => {
@@ -505,6 +559,107 @@ describe('a draft holds each image once', () => {
     await attachImageToActiveDraft(pngSource('shot.png'));
 
     expect(getDraft('t-1').image_hashes).toEqual([HASH]);
+    expect(toasts.value).toEqual([]);
+  });
+});
+
+describe('attachImageToActiveDraft gates Send while reading source bytes', () => {
+  beforeEach(() => {
+    _resetPendingUploadsForTesting();
+    _resetComposeDraftsForTesting();
+    queuedUploadSends.value = new Map();
+    vi.mocked(uploadThreadBlob).mockReset();
+    vi.mocked(awaitThreadStarted).mockImplementation(async () => {});
+  });
+
+  afterEach(() => {
+    _resetPendingUploadsForTesting();
+    _resetComposeDraftsForTesting();
+    clearQueuedUploadSend('t-1');
+    queuedUploadSends.value = new Map();
+  });
+
+  it('registers the pending upload before source.arrayBuffer resolves so Send waits', async () => {
+    let resolveBytes!: (buf: ArrayBuffer) => void;
+    const source = {
+      name: 'cloud-photo.png',
+      type: 'image/png',
+      arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => { resolveBytes = resolve; }),
+    } as unknown as File;
+    vi.mocked(uploadThreadBlob).mockResolvedValue({
+      hash: 'sha-cloud',
+      mime: 'image/png',
+      byte_size: 8,
+    });
+
+    const attachPromise = attachImageToActiveDraft(source);
+
+    expect(uploadsGate('t-1')).toBe('in-flight');
+    expect(pendingUploads.value.get('t-1')).toHaveLength(1);
+    expect(pendingUploads.value.get('t-1')![0].previewUrl).toBe('');
+
+    resolveBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).buffer);
+    await attachPromise;
+
+    expect(uploadsGate('t-1')).toBe('clear');
+    expect(getDraft('t-1').image_hashes).toEqual(['sha-cloud']);
+  });
+
+  it('clears a queued Send when reading or sniffing the file fails', async () => {
+    let rejectBytes!: (err: Error) => void;
+    const unreadable = {
+      name: 'cloud-photo.tiff',
+      type: 'image/tiff',
+      arrayBuffer: () => new Promise<ArrayBuffer>((_resolve, reject) => { rejectBytes = reject; }),
+    } as unknown as File;
+
+    const readPromise = attachImageToActiveDraft(unreadable);
+    expect(uploadsGate('t-1')).toBe('in-flight');
+    queueUploadSend('t-1', { useCodingAgent: false, context: null });
+
+    rejectBytes(new Error('iCloud download failed'));
+    await readPromise;
+
+    expect(queuedUploadSends.value.has('t-1')).toBe(false);
+    expect(uploadsGate('t-1')).toBe('clear');
+    expect(uploadThreadBlob).not.toHaveBeenCalled();
+
+    let resolveBytes!: (buf: ArrayBuffer) => void;
+    const bogus = {
+      name: 'fake.png',
+      type: 'image/png',
+      arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => { resolveBytes = resolve; }),
+    } as unknown as File;
+
+    const sniffPromise = attachImageToActiveDraft(bogus);
+    expect(uploadsGate('t-1')).toBe('in-flight');
+    queueUploadSend('t-1', { useCodingAgent: false, context: null });
+
+    resolveBytes(new Uint8Array([0x13, 0x37, 0x42]).buffer);
+    await sniffPromise;
+
+    expect(queuedUploadSends.value.has('t-1')).toBe(false);
+    expect(uploadsGate('t-1')).toBe('clear');
+    expect(uploadThreadBlob).not.toHaveBeenCalled();
+  });
+
+  it('ignores resolution when cancelled while reading source bytes', async () => {
+    let resolveBytes!: (buf: ArrayBuffer) => void;
+    const source = {
+      name: 'slow.png',
+      type: 'image/png',
+      arrayBuffer: () => new Promise<ArrayBuffer>((resolve) => { resolveBytes = resolve; }),
+    } as unknown as File;
+
+    const attachPromise = attachImageToActiveDraft(source);
+    const localId = pendingUploads.value.get('t-1')![0].localId;
+    removePendingUpload('t-1', localId);
+
+    resolveBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).buffer);
+    await attachPromise;
+
+    expect(uploadThreadBlob).not.toHaveBeenCalled();
+    expect(getDraft('t-1').image_hashes).toEqual([]);
     expect(toasts.value).toEqual([]);
   });
 });

@@ -61,7 +61,7 @@ names_in() {
 # Plain paths whatever the user's git config, so every listed copy is read.
 plain_git() { git -C "$ROOT" -c color.ui=never -c color.grep=never -c core.quotePath=false "$@"; }
 
-defaults="$(plain_git ls-files -- "$FLOWS_DIR/*.md")" || exit 1
+defaults="$(plain_git ls-files -- ":(glob)$FLOWS_DIR/*.md")" || exit 1
 copies="$(plain_git grep -l -E -e "$OPEN_LINE" -- . ":(exclude)$FLOWS_DIR/")"
 [ "$?" -le 1 ] || { echo "ERROR: git grep failed" >&2; exit 1; }
 

@@ -1,5 +1,5 @@
 
-import { effect, untracked } from '@preact/signals';
+import { effect, signal, untracked } from '@preact/signals';
 import {
   activeMenuItem,
   focusedThreadId,
@@ -7,9 +7,12 @@ import {
   panelOverlay,
   settingsSubview,
   readRequestStanding,
+  readerDevices,
   threadMap,
   unreadNotifications,
 } from '../store';
+import { getThreadEventsBump } from '../threadActivity';
+import { computeExchanges, unreadReadRequestTurns } from '../thread-events';
 import type { MobileView, PanelOverlay, SettingsSubview } from '../store';
 import { drawnSplitRatio } from '../../components/layout/drawnLayout';
 import type { MenuItem } from '../types';
@@ -136,6 +139,7 @@ export function nextDwellDueIn(
 interface ReplyEndTarget {
   kind: 'reply-end';
   threadId: string;
+  eventId?: string;
 }
 
 interface WatchedTarget {
@@ -161,6 +165,26 @@ let renderWatchTimer: ReturnType<typeof setTimeout> | null = null;
 let dwellTimer: ReturnType<typeof setTimeout> | null = null;
 let cancelCoalesced: (() => void) | null = null;
 let installed = false;
+const landingHolds = new Map<string, number>();
+const landingHoldVersion = signal(0);
+
+export function holdReadSeenWhileLanding(threadId: string): () => void {
+  landingHolds.set(threadId, (landingHolds.get(threadId) ?? 0) + 1);
+  const prefix = `read-request:${threadId}`;
+  for (const id of [...waits.since.keys()]) {
+    if (id === prefix || id.startsWith(`${prefix}:`)) waits.since.delete(id);
+  }
+  landingHoldVersion.value++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (landingHolds.get(threadId) ?? 1) - 1;
+    if (next <= 0) landingHolds.delete(threadId);
+    else landingHolds.set(threadId, next);
+    landingHoldVersion.value++;
+  };
+}
 
 export function noteArrivalWhilePresent(notificationId: string): void {
   if (!isPageActive()) return;
@@ -212,14 +236,14 @@ function satisfiedIds(loc: VisitLocation, places: ReadonlySet<string>): string[]
     if (!onThreadPane || loc.focusedThreadId !== target.threadId) continue;
     const inBand = target.kind === 'event'
       ? isInViewport(target.eventId)
-      : isReplyEndInViewport(target.threadId);
+      : isReplyEndInViewport(target.threadId, target.eventId);
     if (inBand) ids.push(id);
   }
   return ids;
 }
 
-function readRequestWatchId(threadId: string): string {
-  return `read-request:${threadId}`;
+function readRequestWatchId(threadId: string, eventId?: string): string {
+  return eventId ? `read-request:${threadId}:${eventId}` : `read-request:${threadId}`;
 }
 
 function rearm(): void {
@@ -234,12 +258,27 @@ function rearm(): void {
       if (target) watched.push({ id: notification.id, target, onSeen: () => markReadOptimistic(notification.id) });
     }
   }
+  const reader = readerDevices.value;
+  const myDevices = reader.status === 'loaded' ? reader.data.devices : null;
   for (const thread of threadMap.value.values()) {
     if (!readRequestStanding(thread)) continue;
     const threadId = thread.meta.id;
-    const id = readRequestWatchId(threadId);
+    if (landingHolds.has(threadId)) continue;
+    let eventId: string | undefined;
+    if (thread.eventsLoaded && thread.events.size > 0) {
+      const { lastTurnId } = unreadReadRequestTurns(thread.events, computeExchanges(thread), {
+        readerDeviceIds: myDevices,
+        integrated: Boolean(thread.meta.codingAgentIntegrated),
+      });
+      if (lastTurnId) {
+        eventId = lastTurnId;
+      } else if (thread.hasOlderEvents) {
+        continue;
+      }
+    }
+    const id = readRequestWatchId(threadId, eventId);
     keep.add(id);
-    watched.push({ id, target: { kind: 'reply-end', threadId }, onSeen: () => reportReplySeen(threadId) });
+    watched.push({ id, target: { kind: 'reply-end', threadId, eventId }, onSeen: () => reportReplySeen(threadId, id) });
   }
   if (notificationsKnown) {
     pruneSeenWaits(waits, keep);
@@ -251,12 +290,12 @@ function endVisitsIfAway(): void {
   if (!isPageActive()) arrivals.clear();
 }
 
-function reportReplySeen(threadId: string): void {
+function reportReplySeen(threadId: string, watchId: string): void {
   const version = threadMap.value.get(threadId)?.meta.summaryVersion;
   if (version === undefined) return;
   markReplySeen(threadId, version).catch((e: unknown) => {
     postClientLog('seen-target', 'reporting a read reply failed', { threadId, error: String(e) });
-    waits.done.delete(readRequestWatchId(threadId));
+    waits.done.delete(watchId);
     scheduleResample();
   });
 }
@@ -307,7 +346,7 @@ function armViewportObserver(): void {
     if (target.kind === 'place') continue;
     if (focusedThreadId.value !== target.threadId) continue;
     if (target.kind === 'reply-end') {
-      const last = lastExchangeOf(target.threadId);
+      const last = lastExchangeOf(target.threadId, target.eventId);
       if (last) els.push(last);
       else missing = true;
       continue;
@@ -394,6 +433,10 @@ export function installSeenTargetWatch(): void {
   });
   effect(() => {
     threadMap.value;
+    readerDevices.value;
+    landingHoldVersion.value;
+    const id = focusedThreadId.value;
+    if (id) getThreadEventsBump(id);
     untracked(() => {
       rearm();
       scheduleResample();
@@ -419,6 +462,7 @@ export function _resetSeenTargetWatchForTesting(): void {
   waits.since.clear();
   waits.done.clear();
   arrivals.clear();
+  landingHolds.clear();
   watched = [];
 }
 

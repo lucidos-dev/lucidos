@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use crate::core::AppKind;
+use crate::engine::apply_all_driver::ApplyAllDriveMsg;
 use crate::engine::build_deferral::BuildRequest;
 use crate::engine::change_ops::AppliedMerge;
 use crate::engine::event_bus::{BusEvent, SystemEvent};
@@ -40,7 +41,6 @@ async fn changes_updated_payload(
     proj: &crate::core::changes_projection::ChangesProjection,
     apply_estimates: crate::engine::apply_estimate::ApplyEstimates,
     landing_lane: crate::engine::landing_lane::LaneSnapshot,
-    main_check: crate::engine::MainCheckSnapshot,
 ) -> Option<SystemEvent> {
     let (pending_r, set_aside_r, applied_r, restart_r) = tokio::join!(
         crate::core::changes::list_pending_for_readers(
@@ -99,8 +99,15 @@ async fn changes_updated_payload(
         restart_required,
         apply_estimates,
         landing_lane,
-        main_check,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedLandingFailure {
+    pub merge: AppliedMerge,
+    pub sequence: i64,
+    pub files: Option<Vec<String>>,
+    pub requires_restart: Option<bool>,
 }
 
 impl LandingServiceImpl {
@@ -120,7 +127,6 @@ impl LandingServiceImpl {
             self.changes(),
             estimates,
             self.landing_lane_snapshot(),
-            self.main_check_snapshot(),
         )
         .await
         else {
@@ -158,6 +164,7 @@ impl LandingServiceImpl {
         change_id: &str,
         actor: Option<MessageOrigin>,
         log_tag: &str,
+        batch_id: Option<Uuid>,
     ) {
         let error_msg =
             "Hardening did not complete (no marker recorded). Click Apply again to retry.";
@@ -181,10 +188,10 @@ impl LandingServiceImpl {
         // INVARIANT: Feed the Apply-All driver — without this an Apply All batch with
         // an unhardened member would stall when hardening fails.
         if let Ok(id) = Uuid::parse_str(change_id) {
-            self.notify_apply_all(crate::engine::apply_all_driver::ApplyAllDriveMsg::Failed(
-                id,
-                error_msg.to_string(),
-            ));
+            self.notify_apply_all_outcome(
+                batch_id,
+                ApplyAllDriveMsg::Failed(id, error_msg.to_string()),
+            );
         }
     }
 
@@ -216,6 +223,33 @@ impl LandingServiceImpl {
         actor: Option<MessageOrigin>,
         merge: Option<AppliedMerge>,
     ) -> Result<BuildRequest, String> {
+        self.emit_change_applied_with_asked(
+            claim,
+            thread_id,
+            requires_restart,
+            client_update,
+            commits,
+            thread_title,
+            actor,
+            merge,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn emit_change_applied_with_asked(
+        &self,
+        claim: &crate::engine::change_ops::apply_claim::ApplyClaim,
+        thread_id: Uuid,
+        requires_restart: bool,
+        client_update: bool,
+        commits: Vec<String>,
+        thread_title: Option<String>,
+        actor: Option<MessageOrigin>,
+        merge: Option<AppliedMerge>,
+        asked: Option<crate::engine::event_bus::AskedLaneLanding>,
+    ) -> Result<BuildRequest, String> {
         let change_id = claim.change_id();
         let merge = match merge {
             Some(merge) => Some(merge),
@@ -229,6 +263,7 @@ impl LandingServiceImpl {
                         &error,
                         actor.clone(),
                         None,
+                        claim.apply_all_batch_id(),
                     )
                     .await;
                     return Err(error);
@@ -262,6 +297,7 @@ impl LandingServiceImpl {
                                 post: post.clone(),
                                 landing: landing_merge_sha.clone(),
                             }),
+                            claim.apply_all_batch_id(),
                         )
                         .await;
                         return Err(error);
@@ -292,6 +328,7 @@ impl LandingServiceImpl {
                                 post: post.clone(),
                                 landing: landing_merge_sha.clone(),
                             }),
+                            claim.apply_all_batch_id(),
                         )
                         .await;
                         return Err(error);
@@ -312,27 +349,36 @@ impl LandingServiceImpl {
             .flatten()
             .flatten(),
         };
-        let accepted = match self
-            .event_bus
-            .emit(BusEvent::Thread {
-                thread_id,
-                event: ThreadEvent::ChangeApplied {
-                    content,
-                    change_id: change_id.to_string(),
-                    requires_restart,
-                    client_update,
-                    commits,
-                    thread_title,
-                    actor: actor.clone(),
-                    pre_merge_sha: pre_merge_sha.clone(),
-                    post_merge_sha: post_merge_sha.clone(),
-                    landing_merge_sha: landing_merge_sha.clone(),
-                    path: String::new(),
-                },
-                meta: EventMeta::NONE,
-            })
-            .await
-        {
+        let event = ThreadEvent::ChangeApplied {
+            content,
+            change_id: change_id.to_string(),
+            requires_restart,
+            client_update,
+            commits,
+            thread_title,
+            actor: actor.clone(),
+            pre_merge_sha: pre_merge_sha.clone(),
+            post_merge_sha: post_merge_sha.clone(),
+            landing_merge_sha: landing_merge_sha.clone(),
+            path: String::new(),
+        };
+        let emitted = match asked {
+            Some(asked) => {
+                self.event_bus
+                    .emit_asked_lane_thread_event(asked, thread_id, event, EventMeta::NONE)
+                    .await
+            }
+            None => {
+                self.event_bus
+                    .emit(BusEvent::Thread {
+                        thread_id,
+                        event,
+                        meta: EventMeta::NONE,
+                    })
+                    .await
+            }
+        };
+        let accepted = match emitted {
             Ok(Some(_)) => Ok(true),
             Ok(None) => Err("the event was refused".to_string()),
             Err(e) if e.to_string().contains(CHANGE_APPLIED_ONCE_INDEX) => {
@@ -358,8 +404,15 @@ impl LandingServiceImpl {
                         post,
                         landing: landing_merge_sha,
                     });
-                self.emit_apply_failed_with_merge(thread_id, change_id, &error, actor, merge)
-                    .await;
+                self.emit_apply_failed_with_merge(
+                    thread_id,
+                    change_id,
+                    &error,
+                    actor,
+                    merge,
+                    claim.apply_all_batch_id(),
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -367,9 +420,10 @@ impl LandingServiceImpl {
         // members advance the registry and (if more remain) trigger the
         // next apply. Non-blocking — the channel send hands off to the
         // driver task, never holds a lock.
-        self.notify_apply_all(crate::engine::apply_all_driver::ApplyAllDriveMsg::Applied(
-            change_id,
-        ));
+        self.notify_apply_all_outcome(
+            claim.apply_all_batch_id(),
+            ApplyAllDriveMsg::Applied(change_id),
+        );
         if accepted {
             self.clear_gate_markers_of_applied_change(change_id).await;
             return Ok(self
@@ -546,26 +600,94 @@ impl LandingServiceImpl {
         change_id: Uuid,
         error: &str,
         actor: Option<MessageOrigin>,
+        batch_id: Option<Uuid>,
     ) {
         self.record_apply_failure(thread_id, change_id, error, actor, None)
             .await;
-        self.notify_apply_all(crate::engine::apply_all_driver::ApplyAllDriveMsg::Failed(
-            change_id,
-            error.to_string(),
-        ));
+        self.notify_apply_all_outcome(
+            batch_id,
+            ApplyAllDriveMsg::Failed(change_id, error.to_string()),
+        );
     }
 
-    async fn failed_landing_merge(
+    pub(crate) async fn failed_landing_merge(
         &self,
         change_id: Uuid,
     ) -> Result<Option<AppliedMerge>, sqlx::Error> {
-        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT payload->>'pre_merge_sha', payload->>'post_merge_sha', payload->>'landing_merge_sha' \
-             FROM events WHERE event_type = 'ChangeApplyFailed' AND payload->>'change_id' = $1 \
-             AND payload->>'pre_merge_sha' IS NOT NULL AND payload->>'post_merge_sha' IS NOT NULL \
-             ORDER BY sequence DESC LIMIT 1",
-        ).bind(change_id.to_string()).fetch_optional(self.pool()).await?;
-        Ok(row.map(|(pre, post, landing)| AppliedMerge { pre, post, landing }))
+        Ok(self
+            .failed_landing_record(change_id, None)
+            .await?
+            .map(|record| record.merge))
+    }
+
+    pub(crate) async fn failed_landing_record(
+        &self,
+        change_id: Uuid,
+        branch_name: Option<&str>,
+    ) -> Result<Option<RecordedLandingFailure>, sqlx::Error> {
+        #[derive(sqlx::FromRow)]
+        struct FailedCandidateRow {
+            pre_merge_sha: String,
+            post_merge_sha: String,
+            landing_merge_sha: Option<String>,
+            sequence: i64,
+        }
+
+        #[derive(sqlx::FromRow)]
+        struct ProposedMetaRow {
+            files: Option<serde_json::Value>,
+            requires_restart: Option<bool>,
+        }
+
+        let change_id_str = change_id.to_string();
+
+        let candidates: Vec<FailedCandidateRow> = sqlx::query_as(FAILED_LANDING_CANDIDATES_SQL)
+            .bind(&change_id_str)
+            .fetch_all(self.pool())
+            .await?;
+
+        for candidate in candidates {
+            let superseded: bool = sqlx::query_scalar(FAILED_LANDING_SUPERSEDED_SQL)
+                .bind(&change_id_str)
+                .bind(branch_name)
+                .bind(candidate.sequence)
+                .fetch_one(self.pool())
+                .await?;
+
+            if superseded {
+                continue;
+            }
+
+            let proposed: Option<ProposedMetaRow> =
+                sqlx::query_as(FAILED_LANDING_PROPOSED_META_SQL)
+                    .bind(&change_id_str)
+                    .bind(branch_name)
+                    .bind(candidate.sequence)
+                    .fetch_optional(self.pool())
+                    .await?;
+
+            let (files, requires_restart) = match proposed {
+                Some(row) => (
+                    row.files
+                        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok()),
+                    row.requires_restart,
+                ),
+                None => (None, None),
+            };
+
+            return Ok(Some(RecordedLandingFailure {
+                merge: AppliedMerge {
+                    pre: candidate.pre_merge_sha,
+                    post: candidate.post_merge_sha,
+                    landing: candidate.landing_merge_sha,
+                },
+                sequence: candidate.sequence,
+                files,
+                requires_restart,
+            }));
+        }
+
+        Ok(None)
     }
 
     async fn record_apply_failure(
@@ -606,6 +728,7 @@ impl LandingServiceImpl {
         error: &str,
         actor: Option<MessageOrigin>,
         merge: Option<AppliedMerge>,
+        batch_id: Option<Uuid>,
     ) {
         self.record_apply_failure(thread_id, change_id, error, actor, merge)
             .await;
@@ -633,10 +756,10 @@ impl LandingServiceImpl {
         }
         // INVARIANT: Feed the Apply-All driver. Failed members do NOT halt the batch
         // — the driver records the failure and keeps applying the rest.
-        self.notify_apply_all(crate::engine::apply_all_driver::ApplyAllDriveMsg::Failed(
-            change_id,
-            error.to_string(),
-        ));
+        self.notify_apply_all_outcome(
+            batch_id,
+            ApplyAllDriveMsg::Failed(change_id, error.to_string()),
+        );
     }
 
     pub(crate) async fn emit_missing_hardening_detected(&self, thread_id: Uuid) {
@@ -662,6 +785,7 @@ impl LandingServiceImpl {
         thread_id: Uuid,
         change_id: Uuid,
         files: Vec<String>,
+        batch_id: Option<Uuid>,
     ) {
         self.event_bus
             .emit_or_log(
@@ -680,9 +804,7 @@ impl LandingServiceImpl {
                 "[Changes] MergeConflictDetected",
             )
             .await;
-        self.notify_apply_all(crate::engine::apply_all_driver::ApplyAllDriveMsg::Parked(
-            change_id,
-        ));
+        self.notify_apply_all_outcome(batch_id, ApplyAllDriveMsg::Parked(change_id));
         // INVARIANT: The event opens the pairing that `resolving_conflict` reads, so the
         // panel repaints the row as an apply in flight.
         self.broadcast_changes_updated().await;
@@ -701,6 +823,7 @@ impl LandingServiceImpl {
     /// Returns the prompt body the caller then ships to CC by whatever
     /// per-tier mechanism applies (live `msg_tx.send`, fresh
     /// `run_direct_agent`, resumed `run_direct_agent`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_merge_and_get_prompt(
         &self,
         thread_id: Uuid,
@@ -709,8 +832,9 @@ impl LandingServiceImpl {
         target_branch: &str,
         body_intro: Option<&str>,
         description: Option<&str>,
+        batch_id: Option<Uuid>,
     ) -> String {
-        self.emit_merge_conflict_detected(thread_id, change_id, files)
+        self.emit_merge_conflict_detected(thread_id, change_id, files, batch_id)
             .await;
         let is_app =
             crate::engine::change_ops::load_apply_kind_context(&self.pool, Some(thread_id))
@@ -931,6 +1055,107 @@ fn post_apply_refresh(
 
 pub(crate) const CHANGE_APPLIED_ONCE_INDEX: &str = "events_change_applied_once";
 
+// INVARIANT: omit `LIMIT 1` so PostgreSQL scans `idx_events_type_created`
+// (only `ChangeApplyFailed` rows) instead of scanning `idx_events_sequence`
+// backward across the entire `events` table when no matching failure exists.
+const FAILED_LANDING_CANDIDATES_SQL: &str = "SELECT payload->>'pre_merge_sha' AS pre_merge_sha, \
+     payload->>'post_merge_sha' AS post_merge_sha, \
+     payload->>'landing_merge_sha' AS landing_merge_sha, \
+     sequence \
+     FROM events \
+     WHERE event_type = 'ChangeApplyFailed' \
+       AND payload->>'change_id' = $1 \
+       AND payload->>'pre_merge_sha' IS NOT NULL \
+       AND payload->>'post_merge_sha' IS NOT NULL \
+     ORDER BY sequence DESC";
+
+// INVARIANT: materialize `prev_candidates` without `LIMIT 1` so PostgreSQL
+// uses `idx_events_type_created` / `events_change_id_idx` instead of a
+// backward scan on `idx_events_sequence`.
+const FAILED_LANDING_SUPERSEDED_SQL: &str = "WITH prev_candidates AS MATERIALIZED ( \
+         SELECT sequence, \
+                CASE \
+                    WHEN event_type = 'ChangeQueued' \
+                        THEN NULLIF(payload->>'snapshot_sha', '') \
+                    ELSE NULLIF(payload->>'commit_sha', '') \
+                END AS sha \
+         FROM events \
+         WHERE sequence < $3 \
+           AND ( \
+               (event_type = 'ChangeQueued' \
+                AND payload->>'change_id' = $1) \
+               OR (event_type = 'ChangeProposed' \
+                   AND payload->>'change_id' = $1) \
+               OR (event_type = 'ChangeProposed' \
+                   AND COALESCE(payload->>'change_id', '') = '' \
+                   AND $2::text IS NOT NULL \
+                   AND payload->>'branch_name' = $2) \
+           ) \
+         ORDER BY sequence DESC \
+     ), \
+     prev_sha AS ( \
+         SELECT sha FROM prev_candidates ORDER BY sequence DESC LIMIT 1 \
+     ) \
+     SELECT EXISTS ( \
+         SELECT 1 FROM events newer \
+         WHERE newer.sequence > $3 \
+           AND ( \
+               (newer.event_type = 'ChangeQueued' \
+                AND newer.payload->>'change_id' = $1) \
+               OR ( \
+                   ( \
+                       (newer.event_type = 'ChangeProposed' \
+                        AND newer.payload->>'change_id' = $1) \
+                       OR (newer.event_type = 'ChangeProposed' \
+                           AND COALESCE(newer.payload->>'change_id', '') = '' \
+                           AND $2::text IS NOT NULL \
+                           AND newer.payload->>'branch_name' = $2) \
+                   ) \
+                   AND ( \
+                       NULLIF(newer.payload->>'commit_sha', '') IS NULL \
+                       OR NULLIF(newer.payload->>'commit_sha', '') IS DISTINCT FROM (SELECT sha FROM prev_sha) \
+                   ) \
+               ) \
+           ) \
+     )";
+
+// INVARIANT: materialize `latest_proposed` without `LIMIT 1` so PostgreSQL
+// uses `events_change_id_idx` instead of backward-scanning `idx_events_sequence`.
+// Then select only the latest proposal before evaluating the restart subquery.
+const FAILED_LANDING_PROPOSED_META_SQL: &str = "WITH latest_proposed AS MATERIALIZED ( \
+         SELECT p.sequence, \
+                p.payload->'files' AS files, \
+                COALESCE(p.payload->'requires_restart' = 'true'::jsonb, false) AS requires_restart \
+         FROM events p \
+         WHERE p.sequence < $3 \
+           AND p.event_type = 'ChangeProposed' \
+           AND p.payload->>'change_id' = $1 \
+           AND jsonb_typeof(p.payload->'files') = 'array' \
+           AND jsonb_array_length(p.payload->'files') > 0 \
+         ORDER BY p.sequence DESC \
+     ), \
+     top_proposed AS ( \
+         SELECT sequence, files, requires_restart \
+         FROM latest_proposed \
+         ORDER BY sequence DESC \
+         LIMIT 1 \
+     ) \
+     SELECT tp.files, \
+            ( \
+                tp.requires_restart \
+                OR EXISTS ( \
+                    SELECT 1 FROM events pc \
+                    WHERE pc.sequence > tp.sequence \
+                      AND pc.sequence < $3 \
+                      AND pc.event_type = 'ChangeProposed' \
+                      AND COALESCE(pc.payload->>'change_id', '') = '' \
+                      AND $2::text IS NOT NULL \
+                      AND pc.payload->>'branch_name' = $2 \
+                      AND COALESCE(pc.payload->'requires_restart' = 'true'::jsonb, false) \
+                ) \
+            ) AS requires_restart \
+     FROM top_proposed tp";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,7 +1289,13 @@ mod tests {
             .await
             .unwrap();
         engine
-            .emit_apply_failed(thread, change, "Repository has uncommitted changes", None)
+            .emit_apply_failed(
+                thread,
+                change,
+                "Repository has uncommitted changes",
+                None,
+                None,
+            )
             .await;
         assert!(!crate::engine::landing_lane::queued_changes(&pool, thread)
             .await
@@ -1185,6 +1416,7 @@ mod tests {
                 coding_agent_folder: String::new(),
                 app_id: None,
                 integrated: false,
+                fork_sha: None,
                 review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
@@ -1228,15 +1460,9 @@ mod tests {
             .expect("put the thread mid-turn");
 
         let proj = ChangesProjection::new(pool.clone());
-        let event = changes_updated_payload(
-            &pool,
-            &proj,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        )
-        .await
-        .expect("every read answered");
+        let event = changes_updated_payload(&pool, &proj, Default::default(), Default::default())
+            .await
+            .expect("every read answered");
         match event {
             SystemEvent::ChangesUpdated { pending, .. } => {
                 assert_eq!(pending.len(), 1, "one pending change, got {:?}", pending);
@@ -1631,5 +1857,138 @@ mod tests {
         .await;
 
         assert!(events.is_empty(), "expected no events, got {:?}", events);
+    }
+
+    #[tokio::test]
+    async fn failed_landing_record_reads_unsuperseded_failure_and_avoids_backward_sequence_scan() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let service = crate::LandingServiceImpl::for_repo(&engine, workspace.path().to_path_buf());
+        let thread = crate::test_support::seed_coding_thread(&engine.event_bus, None).await;
+        let change_id = Uuid::new_v4();
+
+        assert!(
+            service
+                .failed_landing_record(change_id, Some("work"))
+                .await
+                .unwrap()
+                .is_none(),
+            "no failure recorded yet"
+        );
+
+        let proposed: ThreadEvent = serde_json::from_value(serde_json::json!({
+            "type": "ChangeProposed",
+            "change_id": change_id.to_string(),
+            "files": ["crates/lucidos-engine/src/lib.rs"],
+            "branch_name": "work",
+            "repo_root": workspace.path().to_string_lossy(),
+            "commit_sha": "aaa111",
+            "requires_restart": true,
+        }))
+        .unwrap();
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id: thread,
+                event: proposed,
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id: thread,
+                event: ThreadEvent::ChangeApplyFailed {
+                    change_id: change_id.to_string(),
+                    error: "record failed".to_string(),
+                    actor: None,
+                    pre_merge_sha: Some("pre000".to_string()),
+                    post_merge_sha: Some("post111".to_string()),
+                    landing_merge_sha: Some("merge111".to_string()),
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        let record = service
+            .failed_landing_record(change_id, Some("work"))
+            .await
+            .unwrap()
+            .expect("unsuperseded failure must be returned");
+        assert_eq!(record.merge.pre, "pre000");
+        assert_eq!(record.merge.post, "post111");
+        assert_eq!(record.merge.landing.as_deref(), Some("merge111"));
+        assert_eq!(
+            record.files.as_deref(),
+            Some(&["crates/lucidos-engine/src/lib.rs".to_string()][..])
+        );
+        assert_eq!(record.requires_restart, Some(true));
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let candidates_plan: Vec<String> =
+            sqlx::query_scalar(&format!("EXPLAIN {FAILED_LANDING_CANDIDATES_SQL}"))
+                .bind(change_id.to_string())
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        let superseded_plan: Vec<String> =
+            sqlx::query_scalar(&format!("EXPLAIN {FAILED_LANDING_SUPERSEDED_SQL}"))
+                .bind(change_id.to_string())
+                .bind(Some("work"))
+                .bind(record.sequence)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        let proposed_plan: Vec<String> =
+            sqlx::query_scalar(&format!("EXPLAIN {FAILED_LANDING_PROPOSED_META_SQL}"))
+                .bind(change_id.to_string())
+                .bind(Some("work"))
+                .bind(record.sequence)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        tx.rollback().await.unwrap();
+        for (name, plan) in [
+            ("candidates", candidates_plan),
+            ("superseded", superseded_plan),
+            ("proposed_meta", proposed_plan),
+        ] {
+            let plan_text = plan.join("\n");
+            assert!(
+                !plan_text.contains("Index Scan Backward using idx_events_sequence"),
+                "{name} query must not backward-scan idx_events_sequence:\n{plan_text}"
+            );
+        }
+
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id: thread,
+                event: ThreadEvent::ChangeQueued {
+                    change_id: change_id.to_string(),
+                    snapshot_sha: "bbb222".to_string(),
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            service
+                .failed_landing_record(change_id, Some("work"))
+                .await
+                .unwrap()
+                .is_none(),
+            "newer ChangeQueued must supersede earlier failed landing record"
+        );
+
+        crate::test_support::teardown_test_db(&db).await;
     }
 }

@@ -172,3 +172,88 @@ check whose run has started.
   running on its own and cleans up after itself, and the restart reattaches a
   second watcher to the same run. Both read one verdict, and the second
   branch delete finds nothing.
+
+## Amendment: Software Factory owns dispatch and repair
+
+The Software Factory main-check trigger is the on-demand caller. It reacts to
+source main moving through a landing or follow. A five-minute schedule catches
+up missed deliveries and settles linked runs. A signed completion webhook
+only wakes the trigger. The controller identifies and reads the tracked run
+through the explicitly named GitHub account.
+
+The workflow still runs the stripped source commit after the private-data
+scan (ADR 0382). Landings proceed independently of GitHub (ADR 0386).
+The existing branch-filtered workflow, named account and secret rules still
+apply. A checkout without verified coverage runs full hardening.
+
+The engine projects the combined event history. It neither dispatches the
+workflow nor opens a repair. The workspace must explicitly store the legacy
+preference as `off` before the engine advertises Factory readiness.
+
+Before advertising readiness, the engine durably seals open legacy work through
+`MainCheckSuperseded` with `factory_handoff: true`. Legacy recovery treats
+that row as terminal. Factory readers keep the original range, link and repair
+owner. An unlinked start is sealed too. A restored workspace projects archived
+findings, but the controller takes action only on facts after its restore
+boundary.
+
+Local Factory coverage requires a valid future fire for the registered
+trigger and the same owner authorization that lets it write check facts.
+It also checks the named GitHub account and dry-runs a push through the
+same mirror transport as dispatch. Hardening uses that probe. Landing
+reads only the local coverage setting. A source lane that catches up
+runs hardening on the updated head instead of calling GitHub for coverage.
+
+Landing events identify work to check. Dispatch takes its target from
+source main, so a lane's catch-up merge is included. When a repair settles
+an older failure, the Failed fact names the fix in `superseded_by_fix`.
+The controller refreshes ownership after polling GitHub. The event writer
+rejects a stale observation under the repair thread's append lock.
+
+Only the owner-authorized main-check trigger writes Factory check facts. A repair
+spawned by the trigger inherits its chain depth without inheriting the
+self-wake exclusion (ADRs 0137 and 0138). Existing repair waits accept the
+new facts using the same repair-owner filter. The owner can still Close
+through the existing command. The legacy Fix now command reports that
+Software Factory owns repair starts.
+
+The trigger replaces a deleted repair owner. An archived owner stays
+paused until it is unarchived or a newer main check fails.
+
+### Rollback order
+
+1. Keep the legacy setting `off`. Pause the Factory trigger and drain any
+   running fire. Settle or explicitly cancel its tracked GitHub run and
+   settle its open repair and Standing Apply before changing ownership.
+2. Start the legacy engine with the stored setting still `off`. The custody
+   seal prevents its recovery from reattaching the handed-off run.
+3. Check the legacy red snapshot against the last Factory verdict. If the
+   legacy snapshot still shows a Factory-settled episode, the owner closes
+   that stale red while the setting is off. Restore `here` only after those
+   checks and use the next landing to check the current source main.
+
+## Amendment (2026-12-15): retire the built-in engine producer
+
+This amendment supersedes Phase 3's preference, custody seal, manual controls,
+and rollback procedure above. Software Factory is the only live producer and
+owns dispatch, status, and repair. Landing and following `main` still emit
+ordinary events; neither depends on the check. The old setting, engine
+snapshot, API, CLI, and menu controls are removed. Red closes on a landed
+repair or newer pass. Continue a repair from its thread.
+
+Factory carries forward linked legacy runs without requiring a handoff seal.
+The old typed events, origins, and subscription matching remain for history,
+carried repair threads, and restore-only boot settlement. The generic event
+query can bound reads to after the last restore; it fails if the boundary
+cannot be read. The trigger listing exposes effective standing instruction
+for the coverage probe. The owner-authorized trigger is still the only
+writer of Factory check facts. Workspace-client version and minimum are 5;
+older paired peers must upgrade before using the changed relay contract.
+
+Local coverage comes from a matching, scheduled, unpaused, owner-authorized
+Factory trigger and passing preflight. A designated landing follower uses
+`another-host`; an uncovered workspace runs full hardening. Only machine-made
+workspaces carry lane coverage synchronously. Source-lane catch-up re-hardens.
+Pausing Factory removes local coverage; it does not turn on a legacy fallback.
+The older rollback procedure depended on a producer and controls this
+amendment removes and is no longer an on-host procedure.

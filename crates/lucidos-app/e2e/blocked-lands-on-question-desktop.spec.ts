@@ -1,7 +1,7 @@
 import { test, expect, type Page } from './fixtures';
 import { randomUUID } from 'crypto';
 import { assertHealthy, navigateToApp, openThreadDrawer } from './helpers';
-import { clearAllThreads, psql } from './db-helpers';
+import { clearAllThreads, projectOpenCard, psql } from './db-helpers';
 
 const EXCHANGES = 30;
 
@@ -21,11 +21,11 @@ function seedQuestionThread(threadId: string, title: string, lastAction: string)
       row(randomUUID(), 'ResponseGenerated', { text: 'Response.', images: [] }, at(2 * i + 1)),
     );
   }
-  stmts.push(row(questionId, 'UserQuestionAsked', {
+  stmts.push(projectOpenCard(row(questionId, 'UserQuestionAsked', {
     tool_use_id: `tu-${questionId.slice(0, 8)}`,
     question: `${title} question?`,
     options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'No' }],
-  }, at(2 * EXCHANGES)));
+  }, at(2 * EXCHANGES))));
   psql(stmts.join(';\n'));
   return questionId;
 }

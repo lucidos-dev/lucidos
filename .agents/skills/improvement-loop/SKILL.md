@@ -1,6 +1,6 @@
 ---
 name: improvement-loop
-description: Read the scoreboard and write a dated report. Within the allowance, propose delivery findings or fall back to one kept-list batch. Use for the improvement loop or to find the next delivery improvement from the numbers.
+description: Read the scoreboard and crate sizes, then write a dated report. Within the allowance, propose delivery findings, crate splits, or one kept-list batch. Use for the improvement loop or to find the next delivery improvement from the numbers.
 ---
 
 # Improvement loop
@@ -29,9 +29,11 @@ folder.
 
 ## Steps
 
-1. **Read the scoreboard.** Run `./scripts/scoreboard.sh --json` and
-   `./scripts/scoreboard.sh` (default 7 days). The number of changes behind
-   each cell is part of the evidence.
+1. **Read the scoreboard and crate sizes.** Run `./scripts/scoreboard.sh --json`
+   and `./scripts/scoreboard.sh` (default 7 days). The number of changes behind
+   each cell is part of the evidence. Also run `./scripts/check-crate-size.sh --json`.
+   When any crate has `over_soft: true`, also run `./scripts/check-crate-graph.sh --json`
+   to read 30-day `change_commits` churn.
 2. **Run the lab, when it exists.** If a lab script is in `scripts/`, run it
    in the background class and in an idle window. With no lab script, skip
    this step and say so in the report.
@@ -40,11 +42,14 @@ folder.
    many changes. A first run has no earlier report: say so.
 4. **Write the report.** Save the text and the JSON as
    `artifacts/improvement-loop/<YYYY-MM-DD-HHMM>.md` and `.json` with
-   `lucidos data write`. Never overwrite an earlier file: the name holds the
-   time.
-5. **Decide what to propose.** Apply the delivery evidence rules below.
-   Use the kept-list fallback only if no delivery finding qualifies and
-   the allowance is positive.
+   `lucidos data write`. Include an **Over-target crates** section listing every
+   crate with `over_soft: true`, its `peak_lines`, `soft_target`, `hard_ceiling`,
+   `over_soft_by`, and 30-day `change_commits`. Never overwrite an earlier file:
+   the name holds the time.
+5. **Decide what to propose.** Apply the delivery evidence rules first.
+   If allowance remains, select over-target crates using the crate-size rules below.
+   Use the kept-list fallback only if neither delivery findings nor crate-size
+   proposals qualify and the allowance is positive.
 6. **Propose.** Start one planning thread per selected proposal, up to the allowance.
    For a delivery finding, use `lucidos spawn-thread --to <this workspace> --coding-agent
    claude-code --relation top --title "Improvement proposal: <finding>"
@@ -52,6 +57,10 @@ folder.
    prefix, so keep it exact. The message names the measure, its value, its
    count, the earlier value, and the change you suggest. It asks for an
    implementation plan and nothing else.
+   For an over-target crate, use the same command with the title
+   `Improvement proposal: Split <crate>`. Ask only for an implementation plan.
+   Name the peak target, `peak_lines`, `soft_target`, `hard_ceiling`,
+   `over_soft_by`, 30-day `change_commits`, and [ADR 0738](../../../docs/adr/0738-engine-crates-stay-small-and-wide.md).
    For a kept-list batch, use the same command with the title
    `Improvement proposal: Kept-list batch for <group>`.
    Ask only for an implementation plan. Name the group, its eligible row count,
@@ -91,6 +100,16 @@ first live. Do not call the interval after the activated build a user wait.
 
 Numbers from this host describe this host. Never compare hosts.
 
+## Crate-size proposals
+
+- Consider every crate with `over_soft: true` from `./scripts/check-crate-size.sh --json`.
+- Prioritize `over_hard: true` first, then `is_kernel: true`, then largest
+  `over_soft_by` (breaking ties by higher 30-day `change_commits`).
+- Skip any crate that already has an existing proposal thread titled
+  `Improvement proposal: Split <crate>` in `lucidos threads list --limit 1000`.
+- Propose at most one thread per crate, up to the remaining allowance.
+- Never edit source directly; each thread writes an extraction plan only.
+
 ## Kept-list fallback
 
 - Read remaining `keep` rows in [the kept list](../../../scripts/comment-strip/kept-list.tsv)
@@ -105,6 +124,9 @@ Numbers from this host describe this host. Never compare hosts.
 ## Checklist before step 6
 
 - Every delivery proposal cites its numbers and counts and passes the duplicate check.
+- Every crate-size proposal cites `peak_lines`, `soft_target`, `hard_ceiling`,
+  and 30-day `change_commits`, and passes the `Improvement proposal: Split <crate>`
+  duplicate check.
 - A kept-list proposal is the only proposal in its run. Its title names the
   group and its request gives the eligible row count and the method.
 - The batch excludes files touched by open unit branches and crates due to move.

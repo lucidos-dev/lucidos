@@ -106,6 +106,31 @@ describe('a coding-agent call held by a permission card', () => {
     ).toEqual([[`Run ${CMD}`, 'pending']]);
   });
 
+  it('clears streamed Thinking above the card when the allowed call moves below it', () => {
+    const [before, after] = callExchanges(
+      ev(2, { type: 'CodingAgentThoughtStreamed', text: 'Checking the report' }),
+      ccBash(3, 'tu-a', CMD),
+      ccRequest(4, 'r1', 'tu-a', CMD),
+      ccResolved(5, 'r1', true),
+    );
+    expectOutcomes(before, []);
+    expectOutcomes(before, [], true);
+    expectOutcomes(after, ['pending']);
+  });
+
+  it('keeps trailing Thinking cleared above the card after an earlier step once idle', () => {
+    const [before] = callExchanges(
+      ccBash(2, 'tu-0', 'ls'),
+      ccResult(3, 'tu-0', 'ok'),
+      ev(4, { type: 'CodingAgentThoughtStreamed', text: 'Next step' }),
+      ccBash(5, 'tu-a', CMD),
+      ccRequest(6, 'r1', 'tu-a', CMD),
+      ccResolved(7, 'r1', true),
+    );
+    expectOutcomes(before, ['success']);
+    expectOutcomes(before, ['success'], true);
+  });
+
   it('and the result ticks it off after the card, then Thinking takes over while the agent continues', () => {
     const [before, after] = callExchanges(
       ...upToRequest,
@@ -167,6 +192,12 @@ describe('a gated call beside a running one', () => {
       ccResolved(6, 'r1', true),
     );
     expectOutcomes(before, ['success']);
+    expectOutcomes(after, ['pending']);
+  });
+
+  it('allowing the held one leaves an unfinished sibling pending', () => {
+    const [before, after] = callExchanges(...parallel, ccResolved(5, 'r1', true));
+    expectOutcomes(before, ['pending']);
     expectOutcomes(after, ['pending']);
   });
 

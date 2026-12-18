@@ -53,6 +53,10 @@ pub struct ThreadEventsSnapshot {
     /// pick that sized a widget instance's cards may sit behind the page.
     #[serde(rename = "cardSizes", skip_serializing_if = "Option::is_none")]
     pub card_sizes: Option<Vec<crate::engine::widgets::CardSize>>,
+    /// INVARIANT: The coding agent of the latest `SessionStarted` strictly before
+    /// the page's oldest row, sent only when older events remain behind the page.
+    #[serde(rename = "priorCodingAgent", skip_serializing_if = "Option::is_none")]
+    pub prior_coding_agent: Option<String>,
 }
 
 type BeforeCursor = (chrono::DateTime<chrono::Utc>, i64);
@@ -119,6 +123,7 @@ pub(in crate::api) async fn get_thread_events_snapshot(
         mut events,
         has_more,
         max_sequence,
+        prior_coding_agent,
     } = events_res.map_err(|e| {
         log_legacy!("[API] Failed to get thread events: {}", e);
         (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -163,6 +168,7 @@ pub(in crate::api) async fn get_thread_events_snapshot(
         max_sequence,
         pair_stamps,
         card_sizes,
+        prior_coding_agent,
     }))
 }
 
@@ -201,6 +207,7 @@ struct EventsRead {
     events: Vec<ThreadEventRow>,
     has_more: bool,
     max_sequence: Option<i64>,
+    prior_coding_agent: Option<String>,
 }
 
 async fn read_events(
@@ -218,6 +225,7 @@ async fn read_events(
             events,
             has_more: false,
             max_sequence: None,
+            prior_coding_agent: None,
         });
     };
     let limit = limit.clamp(1, MAX_EVENTS_PAGE);
@@ -229,6 +237,7 @@ async fn read_events(
         events: page.events,
         has_more: page.has_more,
         max_sequence: page.max_sequence,
+        prior_coding_agent: page.prior_coding_agent,
     })
 }
 

@@ -66,6 +66,28 @@ impl BillingProvider {
         }
     }
 
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeGateway => ProviderKind::ClaudeGateway.label(),
+            Self::Vertex => ProviderKind::Vertex.label(),
+            Self::Bedrock => "Amazon Bedrock",
+            Self::Foundry => "Azure AI Foundry",
+            Self::Anthropic => ProviderKind::Anthropic.label(),
+            Self::AnthropicSubscription => "Claude subscription",
+            Self::Openai => ProviderKind::OpenAi.label(),
+            Self::ChatgptPlan => ProviderKind::ChatGptPlan.label(),
+            Self::GithubCopilot => ProviderKind::GitHubCopilot.label(),
+            Self::OpenRouter => ProviderKind::OpenRouter.label(),
+            Self::XAi => ProviderKind::XAi.label(),
+            Self::OpencodeFree => ProviderKind::OpenCodeFree.label(),
+            Self::Local => ProviderKind::Local.label(),
+            Self::Typesafe => "TypeSafe",
+            Self::CloudflareWorkersAi => "Cloudflare Workers AI",
+            Self::SystemOneCustom => "Custom System One",
+            Self::GoogleAi => "Google AI",
+        }
+    }
+
     pub fn is_plan(self) -> bool {
         matches!(
             self,

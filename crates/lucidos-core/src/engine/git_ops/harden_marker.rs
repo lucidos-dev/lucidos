@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 use std::path::Path;
 
 pub(crate) async fn relocate_harden_marker_paths(
@@ -47,6 +48,72 @@ impl HardenTier {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardenCertificate {
+    head_sha: String,
+    tier: HardenTier,
+}
+
+impl HardenCertificate {
+    pub fn new(head_sha: String, tier: HardenTier) -> Self {
+        Self { head_sha, tier }
+    }
+
+    pub async fn load(pool: &sqlx::PgPool, repo_root: &Path, branch_name: &str) -> Option<Self> {
+        let stored: Result<Option<(String, String)>, _> = sqlx::query_as(
+            "SELECT head_sha, tier FROM hardened_branches WHERE repo_root = $1 AND branch_name = $2",
+        )
+        .bind(canonical_repo_root(repo_root))
+        .bind(branch_name)
+        .fetch_optional(pool)
+        .await;
+        match stored {
+            Ok(row) => row.map(|(sha, tier)| Self::from_stored(sha, &tier)),
+            Err(e) => {
+                log_legacy!("[Harden] Failed to read hardened_branches: {}", e);
+                None
+            }
+        }
+    }
+
+    fn from_stored(sha: String, tier: &str) -> Self {
+        Self::new(sha, HardenTier::parse(tier).unwrap_or(HardenTier::Fast))
+    }
+
+    pub async fn load_many(
+        pool: &sqlx::PgPool,
+        branches: &[(String, String)],
+    ) -> sqlx::Result<HashMap<(String, String), Self>> {
+        if branches.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (repos, names): (Vec<&str>, Vec<&str>) = branches
+            .iter()
+            .map(|(repo, name)| (repo.as_str(), name.as_str()))
+            .unzip();
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT repo_root, branch_name, head_sha, tier FROM hardened_branches \
+             WHERE (repo_root, branch_name) IN (SELECT * FROM unnest($1::text[], $2::text[]))",
+        )
+        .bind(repos)
+        .bind(names)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(repo, name, sha, tier)| ((repo, name), Self::from_stored(sha, &tier)))
+            .collect())
+    }
+
+    pub fn tier(&self) -> HardenTier {
+        self.tier
+    }
+
+    pub fn covers(&self, sha: &str, need: HardenTier) -> bool {
+        !sha.is_empty() && self.head_sha == sha && self.tier.covers(need)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HardenMarker {
     Missing,
     Recorded {
@@ -89,26 +156,11 @@ pub async fn harden_marker(
     repo_root: &Path,
     branch_name: &str,
 ) -> HardenMarker {
-    let stored: Option<(String, String)> = match sqlx::query_as(
-        "SELECT head_sha, tier FROM hardened_branches WHERE repo_root = $1 AND branch_name = $2",
-    )
-    .bind(canonical_repo_root(repo_root))
-    .bind(branch_name)
-    .fetch_optional(pool)
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            log_legacy!("[Harden] Failed to read hardened_branches: {}", e);
-            return HardenMarker::Missing;
-        }
-    };
-    let Some((head_sha, tier)) = stored else {
+    let Some(HardenCertificate { head_sha, tier }) =
+        HardenCertificate::load(pool, repo_root, branch_name).await
+    else {
         return HardenMarker::Missing;
     };
-    // INVARIANT: The CHECK admits only the two tiers. Anything else reads as the weaker
-    // one, which never stands in for a full run.
-    let tier = HardenTier::parse(&tier).unwrap_or(HardenTier::Fast);
     let fresh = branch_head_sha(repo_root, branch_name).await.as_deref() == Some(head_sha.as_str());
     if fresh {
         log_legacy!("[Harden] Harden marker is fresh (HEAD SHA matches)");
@@ -123,14 +175,6 @@ pub async fn harden_marker(
         fresh,
         tier,
     }
-}
-
-pub async fn has_full_harden_marker(
-    pool: &sqlx::PgPool,
-    repo_root: &Path,
-    branch_name: &str,
-) -> bool {
-    full_harden_marker_state(pool, repo_root, branch_name).await != HardenMarkerState::Missing
 }
 
 pub async fn record_hardened(
@@ -208,5 +252,22 @@ pub async fn consume_harden_marker(pool: &sqlx::PgPool, repo_root: &Path, branch
             branch_name,
             e
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_certificate_covers_only_its_commit_and_no_stronger_tier() {
+        let fast = HardenCertificate::new("older".into(), HardenTier::Fast);
+        let full = HardenCertificate::new("older".into(), HardenTier::Full);
+        assert!(fast.covers("older", HardenTier::Fast));
+        assert!(!fast.covers("older", HardenTier::Full));
+        for tier in HardenTier::ALL {
+            assert!(full.covers("older", tier));
+            assert!(!full.covers("newer", tier));
+        }
     }
 }

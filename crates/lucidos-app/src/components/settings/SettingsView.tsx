@@ -67,6 +67,7 @@ import { pairedRows, pairingIsKnown } from '../../store/actions/pairedDevices';
 import { SectionHeader } from '../shared/SectionHeader';
 import { DeviceUserPicker } from './UsersSection';
 import {
+  PendingApprovalSection,
   RemoteGatewayDevicesSection,
   SettingsGatewaySwitcher,
   ThisGatewayDevicesSection,
@@ -80,7 +81,6 @@ import { CodingAgentBinariesSection } from './CodingAgentBinariesSection';
 import { CodingAgentPermissionSection } from './CodingAgentPermissionSection';
 import { CodingAgentContextCeilingSection } from './CodingAgentContextCeilingSection';
 import { LandingSettingSection } from './LandingSettingSection';
-import { MainCheckSettingSection } from './MainCheckSettingSection';
 import { CacheKeepAlivePointer, CacheKeepAliveSection } from './CacheKeepAliveSection';
 import { IntelligenceLinkRow, IntelligencePage } from './IntelligencePage';
 import { SystemPage } from './SystemPage';
@@ -98,6 +98,7 @@ import { API, mutatingFetch, throwIfNotOk } from '../../api/client';
 import { DirectoryPicker } from './DirectoryPicker';
 import { LoadableError } from '../shared/LoadableError';
 import { LoadableToggle } from '../shared/LoadableToggle';
+import { NotifyWhenNeededRow } from './NotifyWhenNeededRow';
 import { ListSkeletonOf, useSkeleton, SkText, SkBlock } from '../shared/Skeleton';
 import { LoadingFade } from '../shared/LoadingFade';
 import { openCommandJudgeModelSettings, openIntelligenceLadder, openSettingsSubview } from '../../store/actions/menu';
@@ -760,12 +761,16 @@ export function SettingsView() {
   function devicesPage() {
     const gateway = settingsGateway.value;
     if (gateway === REMOTE_GATEWAY && gateway === null) {
-      if (!remoteGatewaysPaired.value) return devicesSection();
       return (
-        <div class="settings-section">
-          <div class="settings-section-title">On this gateway</div>
-          {devicesSection()}
-        </div>
+        <>
+          {paired.selfId !== null && <PendingApprovalSection key={paired.selfId} />}
+          {remoteGatewaysPaired.value ? (
+            <div class="settings-section">
+              <div class="settings-section-title">On this gateway</div>
+              {devicesSection()}
+            </div>
+          ) : devicesSection()}
+        </>
       );
     }
     if (gateway === null) return <ThisGatewayDevicesSection />;
@@ -822,7 +827,7 @@ export function SettingsView() {
         <div class="settings-section-title" data-search-anchor="coding-agents:repositories">
           Repositories
           <Explainer title="Repositories">
-            <p>Register local git repositories for Claude Code sessions.</p>
+            <p>Register local Git repositories for coding-agent sessions with Claude Code, Codex, Pi, or Copilot.</p>
           </Explainer>
         </div>
         <div class="list-rows">{rows}</div>
@@ -837,7 +842,6 @@ export function SettingsView() {
         <CodingAgentPermissionSection />
         <CodingAgentContextCeilingSection />
         {landerEligible() && <LandingSettingSection />}
-        {landerEligible() && <MainCheckSettingSection />}
         <CacheKeepAlivePointer />
         <div class="settings-section">
           <div class="settings-section-title" data-search-anchor="coding-agents:intelligence">Intelligence ladders</div>
@@ -866,11 +870,9 @@ export function SettingsView() {
               every command the agent runs goes straight through.
             </p>
             <p>
-              The guard does not answer a coding agent's cards. Claude Code asks through
-              its own permissions list below. Codex asks when a command has to escape its
-              sandbox. Auto-answer coding-agent cards, under Coding agent permissions,
-              hands those to Lucidos. Lucidos answers the plain reads for you, whatever
-              these toggles say.
+              The Command guard switch applies only to the Lucidos Agent. To let Lucidos
+              answer command cards from Claude Code, Codex, Pi, and Copilot, use
+              Auto-answer coding-agent cards under Coding agent permissions.
             </p>
             <p>
               The <strong>LLM judge</strong> places the commands the static check cannot.
@@ -923,30 +925,20 @@ export function SettingsView() {
           Auto-answer coding-agent cards
           <Explainer title="Auto-answer coding-agent cards">
             <p>
-              When <strong>Claude Code</strong> or <strong>Codex</strong> asks to run a
-              command, Lucidos can answer for you. It uses the command guard's checks and
-              its judge. A command placed as safe or reversible runs. An irreversible or
-              catastrophic one never runs unasked.
+              When Claude Code, Codex, Pi, or Copilot sends a command permission request,
+              Lucidos can answer for you. It uses static checks and the LLM judge to approve
+              safe or reversible commands. It does not create an undo checkpoint first.
             </p>
             <p>
-              It sees only what would otherwise ask you. The Claude Code permission mode
-              and the list below settle the rest first.
+              With auto-answer off, Lucidos still honors the allowlist below. It can also
+              approve requests from Codex, Pi, and Copilot that its static checks deem safe.
+              Other requests that need your decision reach you as cards. The Command guard
+              switch does not change this.
             </p>
             <p>
-              Nothing takes a checkpoint first, so a wrong reversible call has no undo.
-            </p>
-            <p>
-              Off, Lucidos runs no Claude Code command for you, so what Claude Code asks
-              reaches you. The command guard switch does not change this.
-            </p>
-            <p>
-              Whatever these switches say, Lucidos refuses a catastrophic command it
-              recognises, such as wiping a disk, without asking.
-            </p>
-            <p>
-              <strong>Codex is different.</strong> It asks only when its own sandbox
-              blocked a command, such as <code>ps</code> on macOS. You never chose that
-              block, so Lucidos lets a safe one run whatever these switches say.
+              Lucidos asks before allowing an irreversible request it has not already cleared.
+              It refuses recognized catastrophic requests, such as wiping a disk,
+              regardless of these switches.
             </p>
           </Explainer>
         </span>
@@ -1075,9 +1067,11 @@ export function SettingsView() {
           )}
           description={
             <>
-              Tools and commands coding agents may run without asking. Claude Code reads every line, Codex the command lines: <code>Bash(git:*)</code> covers <code>git</code> for both.
-              Use the <strong>Always allow</strong> buttons on permission prompts to add entries quickly. A line naming a shell such as <code>Bash(bash:*)</code> is ignored, since it would cover any command.
-              Claude Code reads changes in new sessions, Codex on its next prompt.
+              Lucidos checks this allowlist on each permission request from Claude Code, Codex, Pi, and Copilot.
+              For example, <code>Bash(git:*)</code> covers <code>git</code> commands. A line naming a shell,
+              such as <code>Bash(bash:*)</code>, is ignored because it would cover any command.
+              Use <strong>Always allow</strong> on permission cards to add entries.
+              Removing a non-command entry takes effect only in new Claude Code sessions, since running ones keep the entries loaded at launch.
             </>
           }
         />
@@ -1284,6 +1278,18 @@ export function SettingsView() {
             background={background}
           />
           <JudgmentModelRow
+            site="prose-handoff"
+            label="Prose handoff"
+            anchor="models:prose-handoff"
+            background={background}
+          />
+          <JudgmentModelRow
+            site="voice-answer-check"
+            label="Voice answer check"
+            anchor="models:voice-answer-check"
+            background={background}
+          />
+          <JudgmentModelRow
             site="wake-decision"
             label="Wake decision"
             anchor="models:wake-decision"
@@ -1366,9 +1372,8 @@ export function SettingsView() {
               Agent icon colors
               <Explainer title="Agent icon colors">
                 <p>
-                  How the Claude, Codex and Lucidos icons look in the thread
-                  drawer, the thread pane and navigation history on this
-                  device.
+                  Sets the icon colors for Claude Code, Codex, Pi, Copilot, and the Lucidos Agent.
+                  It applies to the thread drawer, thread pane, and navigation history on this device.
                 </p>
                 <p>
                   Brand draws each agent in its own colors. Theme draws them
@@ -1557,6 +1562,7 @@ export function SettingsView() {
             )}
           </>
         )}
+        <NotifyWhenNeededRow />
         <div class="settings-row" data-search-anchor="appearance:in-app-toasts">
           <span class="settings-row-label">
             In-app toasts

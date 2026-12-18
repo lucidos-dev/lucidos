@@ -9,6 +9,7 @@ export class ApprovalAttestationError extends Error {
 
 export interface ApprovalOobPrompt {
   kind: 'oob';
+  purpose: 'session' | 'passkey-enrollment';
   confirmationId: string;
   code: string;
   expiresInSecs: number;
@@ -22,6 +23,7 @@ export interface ApprovalWebAuthnPrompt {
   busy: boolean;
   retryWebAuthn: () => void;
   useOobCode: () => void;
+  reEnrollPasskey?: () => void;
   cancel: () => void;
 }
 

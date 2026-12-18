@@ -4,11 +4,15 @@ use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::post, Json, Router};
 use lucidos_gateway_stamp::workspace_operation::{
-    receive_route, ActBody, ActMethod, OperationEnvelope, OperationKind, RoutingRequest,
-    SignedOperation, WorkspaceOperation,
+    receive_route, ActBody, ActMethod, ActRequest, OperationEnvelope, OperationKind,
+    RoutingRequest, SignedOperation, WorkspaceOperation,
 };
 use tower::ServiceExt;
 
+use super::intelligence_ladder::{
+    restore_unsent_routed_ladder_edit, routed_ladder_edit_grant, settle_routed_ladder_edit,
+    RoutedLadderEdit,
+};
 use super::{actor, error::ApiError, AppState};
 use crate::engine::thread_events::{ActorMode, RemoteStartAsk};
 use lucidos_gateway_stamp::remote_start::{RemoteStart, RemoteStartSetting, HEADER_REMOTE_START};
@@ -32,7 +36,7 @@ fn awaited_pairing(start: Option<RemoteStart>) -> Option<Box<RemoteStartAsk>> {
 }
 
 pub(crate) use lucidos_engine::api_shared::workspace_operations::{
-    send_outbound_operation, ACK_REMOTE_START, REMOTE_START_STARTED,
+    send_outbound_operation, ACK_REMOTE_START, OPERATION_NOT_SENT, REMOTE_START_STARTED,
 };
 
 fn validate_spawn_body(body: &serde_json::Map<String, serde_json::Value>) -> Result<(), ApiError> {
@@ -129,15 +133,48 @@ async fn outbound(
             origin,
         )
         .await;
-        if let crate::engine::thread_events::SpawnVerdict::Refused { reason } = &verdict {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, reason));
-        }
+        super::owner_door::require_allowed_spawn(
+            &verdict,
+            super::workspace_calls::requests_coding_agent(body),
+        )?;
         body.insert("mode".into(), "agent".into());
         verdict.to_header()
     } else {
         String::new()
     };
-    let reply = send_outbound_operation(request, thread, verdict).await?;
+    let ladder_edit = match &request.operation {
+        WorkspaceOperation::Act {
+            request: ActRequest::IntelligenceLadderEdit { reason, .. },
+        } => {
+            let workspace = request
+                .to
+                .as_deref()
+                .filter(|to| request.via.is_none() && !to.contains('@'))
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "A ladder edit reaches only a machine-made workspace this one created, \
+                         on this gateway.",
+                    )
+                })?;
+            match routed_ladder_edit_grant(&state, thread, workspace, reason).await? {
+                RoutedLadderEdit::Forward(once) => Some(once),
+                RoutedLadderEdit::Asked(reply) => return Ok(reply),
+            }
+        }
+        _ => None,
+    };
+    let reply = match send_outbound_operation(request, thread, verdict).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            if let Some(once) = ladder_edit {
+                restore_unsent_routed_ladder_edit(&state, thread, once, &error).await?;
+            }
+            return Err(error);
+        }
+    };
+    if let Some(once) = ladder_edit {
+        settle_routed_ladder_edit(&state, thread, once, reply.status, &reply.bytes).await?;
+    }
     let mut response = (reply.status, reply.bytes).into_response();
     if let Some(content_type) = reply.content_type {
         response
@@ -240,10 +277,13 @@ async fn receive(
             )
         }
         WorkspaceOperation::Spawn { mut body } => {
-            if let Some(crate::engine::thread_events::SpawnVerdict::Refused { reason }) =
+            if let Some(verdict) =
                 crate::engine::thread_events::SpawnVerdict::from_header(&envelope.verdict)
             {
-                return Err(ApiError::new(StatusCode::FORBIDDEN, reason));
+                super::owner_door::require_allowed_spawn(
+                    &verdict,
+                    super::workspace_calls::requests_coding_agent(&body),
+                )?;
             }
             body.insert("new_thread".into(), true.into());
             body.insert("caller_workspace".into(), envelope.caller_workspace.into());
@@ -399,6 +439,7 @@ async fn act(state: AppState, envelope: OperationEnvelope) -> Result<Response, A
                 .merge(super::data_api::router())
                 .merge(super::settings::router())
                 .merge(super::permissions::router())
+                .merge(super::intelligence_ladder::router())
                 .merge(sql::router()),
         )
         .layer(axum::extract::DefaultBodyLimit::max(

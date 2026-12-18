@@ -1,15 +1,20 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { render } from 'preact';
+import { act } from 'preact/test-utils';
 
 vi.mock('../continueStoppedThread', () => ({ continueStoppedThread: vi.fn() }));
+vi.mock('../../../store/actions/chatSend', () => ({ sendMessage: vi.fn().mockResolvedValue('sent') }));
 vi.mock('../../../api/client', () => ({ hardenThread: vi.fn(() => Promise.resolve()) }));
+
+import { sendMessage } from '../../../store/actions/chatSend';
 
 import { NOT_READY_COPY, NotReadyStrip, notReadyLabel } from '../NotReadyStrip';
 import { continueStoppedThread } from '../continueStoppedThread';
 import { hardenThread } from '../../../api/client';
 import { focusedThreadId, notReadyReason, threadMap } from '../../../store/store';
-import { makeThreadState } from '../../../store/actions/threads-test-helpers';
+import { makeThreadAggregate, makeThreadState } from '../../../store/actions/threads-test-helpers';
+import { applyAggregateToThread } from '../../../store/thread-events';
 import type { CodingAgentChangeState } from '../../../api/threads';
 import type { UnproposedReason } from '../../../generated/thread-event-wire';
 import type { StoredEvent } from '../../../store/thread-events';
@@ -158,6 +163,32 @@ describe('NotReadyStrip', () => {
     const harden = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Harden');
     harden?.click();
     expect(hardenThread).toHaveBeenCalledWith('t1');
+  });
+
+  it('shows the hook reason and sends its action prompt to the owning thread', () => {
+    const host = mount({ kind: 'unproposed', reason: null });
+    const thread = threadMap.value.get('t1')!;
+    const aggregate = makeThreadAggregate('t1', {
+      channel: 'claude_code', summaryVersion: 1,
+      codingAgentChangeState: { kind: 'unproposed', reason: 'hook_refused' },
+      proposalHookRefusal: { reason: 'Evidence missing.', action: { label: 'Run checks', prompt: 'Run the repository checks.' } },
+    });
+    act(() => {
+      expect(applyAggregateToThread(thread, aggregate)).toBe(true);
+      threadMap.value = new Map(threadMap.value);
+    });
+    expect(host.querySelector('.not-ready-strip-hint')?.textContent).toContain('Evidence missing.');
+    const action = host.querySelector<HTMLButtonElement>('.action-btn.protected-surface');
+    expect(action?.textContent).toBe('Run checks');
+    action?.click();
+    expect(sendMessage).toHaveBeenCalledWith('Run the repository checks.', undefined, { threadId: 't1', focus: false });
+    act(() => {
+      applyAggregateToThread(thread, { ...aggregate, summaryVersion: 2, proposalHookRefusal: { reason: 'Still missing.' } });
+      threadMap.value = new Map(threadMap.value);
+    });
+    expect(host.querySelector('.not-ready-strip-hint')?.textContent).toContain('Still missing.');
+    expect(host.querySelector('.action-btn')).toBeNull();
+    render(null, host);
   });
 
   it('never draws a disabled control', () => {

@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use crate::core::store::{
-    EXACT_TITLE_BOOST, RECENCY_DECAY_DAYS, RECENCY_FLOOR, TEXT_MATCH_DAMPEN_THRESHOLD,
-};
-use crate::engine::title_match::{title_match, TitleMatch};
+#[doc(hidden)]
+pub use crate::core::store::TEXT_MATCH_DAMPEN_THRESHOLD;
+use crate::core::store::{EXACT_TITLE_BOOST, RECENCY_DECAY_DAYS, RECENCY_FLOOR};
+use crate::engine::title_match::title_match;
+#[doc(hidden)]
+pub use crate::engine::title_match::TitleMatch;
 use crate::engine::LucidosEngine;
 use crate::memory::{
     EmbeddingProvider, MemorySource, RETRIEVAL_MIN_IMPORTANCE, RETRIEVAL_MIN_SIMILARITY,
@@ -35,7 +37,8 @@ pub fn recency_boost(score: f64, last_activity: Option<chrono::DateTime<chrono::
     }
 }
 
-pub(super) fn text_hit_score(score: f64, message_count: i64, title: TitleMatch) -> f64 {
+#[doc(hidden)]
+pub fn text_hit_score(score: f64, message_count: i64, title: TitleMatch) -> f64 {
     match title {
         TitleMatch::None => dampen_text_score(score, message_count),
         TitleMatch::Phrase | TitleMatch::WordStart | TitleMatch::Exact => score,
@@ -45,14 +48,16 @@ pub(super) fn text_hit_score(score: f64, message_count: i64, title: TitleMatch) 
 /// INVARIANT: Declared weakest first. `Exact` and `WordStart` share the top tier
 /// so recency lifts a fresh word-start title over a stale exact title. Mid-word
 /// `Phrase` hits (e.g. "search" in "Research") and body hits stay in lower tiers.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum TitleTier {
+pub enum TitleTier {
     None,
     Phrase,
     WordAligned,
 }
 
-pub(super) fn title_tier(title: TitleMatch) -> TitleTier {
+#[doc(hidden)]
+pub fn title_tier(title: TitleMatch) -> TitleTier {
     match title {
         TitleMatch::None => TitleTier::None,
         TitleMatch::Phrase => TitleTier::Phrase,
@@ -60,23 +65,26 @@ pub(super) fn title_tier(title: TitleMatch) -> TitleTier {
     }
 }
 
-pub(super) fn title_boost(score: f64, title: TitleMatch) -> f64 {
+#[doc(hidden)]
+pub fn title_boost(score: f64, title: TitleMatch) -> f64 {
     match title {
         TitleMatch::Exact => score * EXACT_TITLE_BOOST,
         TitleMatch::None | TitleMatch::Phrase | TitleMatch::WordStart => score,
     }
 }
 
-pub(super) struct RankKey {
-    pub(super) title: TitleTier,
+#[doc(hidden)]
+pub struct RankKey {
+    pub title: TitleTier,
     /// INVARIANT: The text arm found it. Recency must never lift a meaning-only hit over
     /// a real word match, the promise `SEMANTIC_WEIGHT` exists to keep.
-    pub(super) text_hit: bool,
-    pub(super) score: f64,
-    pub(super) last_activity: chrono::DateTime<chrono::Utc>,
+    pub text_hit: bool,
+    pub score: f64,
+    pub last_activity: chrono::DateTime<chrono::Utc>,
 }
 
-pub(super) fn rank_order(a: &RankKey, b: &RankKey) -> std::cmp::Ordering {
+#[doc(hidden)]
+pub fn rank_order(a: &RankKey, b: &RankKey) -> std::cmp::Ordering {
     b.title
         .cmp(&a.title)
         .then_with(|| b.text_hit.cmp(&a.text_hit))
@@ -84,7 +92,8 @@ pub(super) fn rank_order(a: &RankKey, b: &RankKey) -> std::cmp::Ordering {
         .then_with(|| b.last_activity.cmp(&a.last_activity))
 }
 
-pub(super) fn dampen_text_score(score: f64, message_count: i64) -> f64 {
+#[doc(hidden)]
+pub fn dampen_text_score(score: f64, message_count: i64) -> f64 {
     let count = message_count.max(1) as f64;
     let threshold = TEXT_MATCH_DAMPEN_THRESHOLD as f64;
     if count <= threshold {
@@ -99,7 +108,8 @@ pub(super) fn dampen_text_score(score: f64, message_count: i64) -> f64 {
 /// Text matches always outrank pure semantic noise: multilingual-e5-small
 /// produces a ~0.85+ similarity floor for any query, so a raw MAX would let
 /// unrelated threads outscore legitimate keyword hits.
-pub(super) fn combined_score(text: Option<f64>, semantic: Option<f64>) -> f64 {
+#[doc(hidden)]
+pub fn combined_score(text: Option<f64>, semantic: Option<f64>) -> f64 {
     match (text, semantic) {
         (Some(t), Some(s)) => t + SEMANTIC_WEIGHT * s,
         (Some(t), None) => t,
@@ -217,7 +227,3 @@ pub async fn combined_thread_search(
     // place the promise exists.
     Ok(ranked.into_iter().map(|(_, r)| r).collect())
 }
-
-#[cfg(test)]
-#[path = "thread_search_tests.rs"]
-mod tests;

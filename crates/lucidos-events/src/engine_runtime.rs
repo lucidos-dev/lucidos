@@ -34,6 +34,19 @@ mod tests {
         deeper.wrapping_add(buf[idx] as u64)
     }
 
+    mod guard_tests {
+        use super::WORKER_THREAD_STACK_SIZE;
+
+        #[test]
+        fn the_engine_test_script_gives_test_threads_the_worker_stack() {
+            let script = include_str!("../../../scripts/test-engine.sh");
+            assert!(
+                script.contains(&format!("RUST_MIN_STACK:-{WORKER_THREAD_STACK_SIZE}")),
+                "test-engine.sh must default RUST_MIN_STACK to WORKER_THREAD_STACK_SIZE"
+            );
+        }
+    }
+
     #[test]
     fn worker_stack_holds_deep_nested_async_chain() {
         const {

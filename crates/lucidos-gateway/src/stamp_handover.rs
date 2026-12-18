@@ -18,7 +18,7 @@ fn decode(text: &str) -> StampKeys {
         .filter_map(|line| {
             let (id, hex) = line.rsplit_once(' ')?;
             let key = StampKey::read_handover(hex.as_bytes())?;
-            crate::diagnostic_log::secret(key.handover_line().trim().to_owned());
+            lucidos_gateway_base::diagnostic_log::secret(key.handover_line().trim().to_owned());
             (!id.is_empty()).then(|| (id.to_string(), Arc::new(key)))
         })
         .collect()
@@ -53,7 +53,7 @@ pub fn take_inherited() -> StampKeys {
     // nothing in this image has opened it yet.
     let pipe = unsafe { std::fs::File::from_raw_fd(fd) };
     let keys = decode(&read_written(pipe));
-    crate::log_legacy!(
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] took {} engine stamp key(s) over from the previous image",
         keys.len()
     );
@@ -75,7 +75,7 @@ fn read_written(mut pipe: std::fs::File) -> String {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(e) => {
-                crate::log_legacy!(
+                lucidos_gateway_base::log_legacy!(
                     "[Gateway] could not read the stamp keys the reload handed over: {e}"
                 );
                 break;

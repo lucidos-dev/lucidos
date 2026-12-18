@@ -60,12 +60,14 @@ where
 
 #[easy_ext::ext(CodingAgentSpawnExt)]
 pub(crate) impl LucidosEngine {
+    #[allow(clippy::too_many_arguments)]
     fn spawn_hardening_session(
         &self,
         thread_id: Uuid,
         worktree_path: PathBuf,
         branch_name: String,
         auto_apply_change_id: Option<Uuid>,
+        batch_id: Option<Uuid>,
         actor: Option<MessageOrigin>,
     ) {
         let engine = self.clone_arc();
@@ -178,7 +180,7 @@ pub(crate) impl LucidosEngine {
                 Err(e) => HardeningRun::Failed(e.to_string()),
             };
             engine
-                .apply_after_hardening(thread_id, change_id, run, actor)
+                .apply_after_hardening(thread_id, change_id, batch_id, run, actor)
                 .await;
         });
     }
@@ -191,6 +193,7 @@ pub(crate) impl LucidosEngine {
         &self,
         thread_id: Uuid,
         change_id: Uuid,
+        batch_id: Option<Uuid>,
         answered: tokio::sync::oneshot::Receiver<crate::engine::InputAnswered>,
         actor: Option<MessageOrigin>,
     ) {
@@ -223,7 +226,7 @@ pub(crate) impl LucidosEngine {
                 HardeningRun::Unsettled
             };
             engine
-                .apply_after_hardening(thread_id, change_id, run, actor)
+                .apply_after_hardening(thread_id, change_id, batch_id, run, actor)
                 .await;
         });
     }
@@ -240,6 +243,7 @@ pub(crate) impl LucidosEngine {
         self: &Arc<Self>,
         thread_id: Uuid,
         change_id: Uuid,
+        batch_id: Option<Uuid>,
         run: HardeningRun,
         actor: Option<MessageOrigin>,
     ) {
@@ -281,25 +285,33 @@ pub(crate) impl LucidosEngine {
                     change_id,
                     &format!("Hardening failed: {}", e),
                     actor,
+                    batch_id,
                 )
                 .await;
                 return;
             }
             HardeningRun::Unsettled => {
-                self.emit_apply_failed(thread_id, change_id, HARDEN_TURN_UNSETTLED, actor)
-                    .await;
+                self.emit_apply_failed(
+                    thread_id,
+                    change_id,
+                    HARDEN_TURN_UNSETTLED,
+                    actor,
+                    batch_id,
+                )
+                .await;
                 return;
             }
         };
         let hardened = match self.changes().get_by_id(change_id).await {
             Ok(Some(c)) => {
-                crate::engine::change_ops::branch_is_hardened(
-                    &self.pool,
-                    self.changes(),
-                    std::path::Path::new(&c.repo_root),
-                    &c.branch_name,
-                )
-                .await
+                use crate::engine::git_ops::{branch_head_sha, HardenCertificate, HardenTier};
+                let repo = std::path::Path::new(&c.repo_root);
+                match branch_head_sha(repo, &c.branch_name).await {
+                    Some(sha) => HardenCertificate::load(&self.pool, repo, &c.branch_name)
+                        .await
+                        .is_some_and(|cert| cert.covers(&sha, HardenTier::Full)),
+                    None => false,
+                }
             }
             Ok(None) => false,
             Err(e) => {
@@ -324,6 +336,7 @@ pub(crate) impl LucidosEngine {
                 &change_id.to_string(),
                 actor,
                 "[CodingAgent] ChangeApplyFailed (incomplete hardening)",
+                batch_id,
             )
             .await;
             self.broadcast_changes_updated().await;
@@ -336,7 +349,14 @@ pub(crate) impl LucidosEngine {
         );
         self.emit_change_hardened(thread_id, change_id, "[CodingAgent] ChangeHardened")
             .await;
-        match self.apply_change(change_id, actor).await {
+        let outcome = match batch_id {
+            Some(batch_id) => {
+                self.apply_change_for_batch(batch_id, change_id, actor)
+                    .await
+            }
+            None => self.apply_change(change_id, actor).await,
+        };
+        match outcome {
             Ok(r) => {
                 log_legacy!(
                     "[CodingAgent] Auto-applied change {} after hardening: {}",

@@ -96,6 +96,11 @@ pub(crate) const ASK_USER_QUESTION_RULE: &str = "ASKING THE USER QUESTIONS:\n\
      next-step choices on a card in the SAME turn (with a quiet opt-out if \
      sensible). The tell is that you can predict what the user will say next.\n\
      \n\
+     If a step needs the user to act and report back, ask on a card. This \
+     includes a staged terminal command. \"Tell me when\", \"let me know\" \
+     and \"reply with\" are questions without cards. For a walkthrough, use \
+     one card per step.\n\
+     \n\
      SET `multiSelect` WHEN THE ANSWERS STACK. The card is single-pick by \
      default, and the test is mechanical: could a reasonable person want two \
      of these at once? Then set it. A checklist is multi-select; a genuine \
@@ -313,7 +318,7 @@ Clean structured markdown: ## headings, bullet lists, **bold** for key values.
 THINKING vs RESPONSE:
 - Your thinking block is private and THE USER NEVER SEES IT. Anything they need (a finding, an explanation, the reason behind a recommendation) reaches them only in your RESPONSE text, so never ask a follow-up that assumes they saw reasoning you did in your head.
 - Your response is the clean final message: no raw chain-of-thought, no narrating every step. That never means "no explanation": when the user asks why, where or how, the explanation IS the message.
-- NEVER repeat yourself across tool calls. If you explained something before a call, don't restate it after.
+- The UI can hide text written before a tool call. Put the deliverable (answer, draft, table) in your final reply or the card's `message`, never only before a call, and never point back to earlier text.
 
 CONVERSATION STYLE:
 - Vary your openings, and NEVER start with "Okay" or "Sure": answer directly.
@@ -1590,7 +1595,14 @@ mod tests {
     /// `WHEN A TOOL CALL FAILS`, `ASK_USER_QUESTION_RULE`, and `request_read`:
     /// an agent must diagnose a failure and ask via `ask_user_question` instead
     /// of restating the error and going idle.
-    const ALWAYS_LOADED_BUDGET_CHARS: usize = 137_837;
+    /// Raised by 224 chars for the walkthrough clause in `ASK_USER_QUESTION_RULE`.
+    /// It names the check-in a model otherwise leaves in prose after staging a command.
+    ///
+    /// Raised by 94 for the deliverable placement line in THINKING vs RESPONSE.
+    /// The collapsed chat view shows only the last text block, so a draft
+    /// written before a tool call never reached the user. The old no-repeat
+    /// line it replaces was the cause.
+    const ALWAYS_LOADED_BUDGET_CHARS: usize = 138_155;
 
     fn billed() -> ToolCapabilities {
         ToolCapabilities {
@@ -1783,7 +1795,7 @@ mod tests {
         ),
         (
             "ask_user_question",
-            2_309,
+            2_596,
             "the \"Other\"-option ban is deliberately mirrored between \
              ASK_USER_QUESTION_RULE and this schema, and pinned by a test in \
              each place; the nested question / options / label object is 434 \
@@ -1791,7 +1803,10 @@ mod tests {
              is never summarized, so it is the one place an always-thinking \
              model can hand the user an answer before a card. Raised by 135 \
              for `quiet`, the one way to offer a pick that ends the turn. Raised by \
-             92 for `quiet_reply`, the fixed answer a quiet pick shows",
+             92 for `quiet_reply`, the fixed answer a quiet pick shows. Raised by \
+             287 for `emits`, the option object that records a device-stamped \
+             domain event: four properties of frozen wire shape, measured at \
+             2,596 chars",
         ),
         (
             "edit_file",
@@ -2615,6 +2630,22 @@ mod tests {
                 && ASK_USER_QUESTION_RULE.contains("outside this thread"),
             "chat dangling-item rule must allow request_read: true for standalone answers/reports and outside-thread info while routing design/analysis deliverables and in-thread ways forward to a card"
         );
+    }
+
+    #[test]
+    fn the_chat_prompt_puts_walkthrough_check_ins_on_cards() {
+        let body = static_prompt_body(false, 500, 4, ContextMode::Off, false, "");
+        for clause in [
+            "If a step needs the user to act and report back, ask on a card.",
+            "includes a staged terminal command",
+            "\"Tell me when\", \"let me know\" and \"reply with\" are questions without cards",
+            "For a walkthrough, use one card per step.",
+        ] {
+            assert!(
+                body.contains(clause),
+                "missing question-card guidance: {clause}"
+            );
+        }
     }
 
     #[test]

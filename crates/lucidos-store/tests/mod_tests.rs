@@ -1492,13 +1492,13 @@ fn describe_cc_tool_labels_copilot_tools_like_other_coding_agents() {
         ),
         "Edit c.rs"
     );
-    assert_eq!(
-        describe_cc_tool(
-            "apply_patch",
-            &serde_json::json!({"patch": "*** Begin Patch\n*** Update File: src/lib.rs\n*** End Patch"})
-        ),
-        "Edit lib.rs"
-    );
+    let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n+updated\n*** End Patch";
+    for args in [
+        serde_json::json!(patch),
+        serde_json::json!({"patch": patch}),
+    ] {
+        assert_eq!(describe_cc_tool("apply_patch", &args), "Edit lib.rs");
+    }
     assert_eq!(
         describe_cc_tool(
             "apply_patch",

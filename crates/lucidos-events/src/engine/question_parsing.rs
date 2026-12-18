@@ -1,14 +1,20 @@
+use serde::Deserialize;
+
+use crate::engine::thread_events::{OptionDomainEvent, QuestionOption};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedQuestion {
     pub question: String,
     pub header: Option<String>,
-    pub options: Vec<crate::engine::thread_events::QuestionOption>,
+    pub options: Vec<QuestionOption>,
     pub multi_select: bool,
 }
 
-pub fn parse_ask_user_question_inputs(input: &serde_json::Value) -> Vec<ParsedQuestion> {
+pub fn parse_ask_user_question_inputs(
+    input: &serde_json::Value,
+) -> Result<Vec<ParsedQuestion>, String> {
     let Some(arr) = input.get("questions").and_then(|q| q.as_array()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     arr.iter().map(parse_one_question).collect()
 }
@@ -32,49 +38,53 @@ fn non_blank_field(q: &serde_json::Value, field: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_one_question(q: &serde_json::Value) -> ParsedQuestion {
+fn parse_one_question(q: &serde_json::Value) -> Result<ParsedQuestion, String> {
     let question = question_text(q).unwrap_or_default();
-    let options: Vec<crate::engine::thread_events::QuestionOption> = q
+    let options = q
         .get("options")
-        .and_then(|o| o.as_array())
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .map(|(i, opt)| {
-                    let prefixed = strip_quiet_label_prefix(
-                        opt.get("label").and_then(|v| v.as_str()).unwrap_or("?"),
-                    );
-                    let quiet = prefixed.quiet
-                        || opt.get("quiet").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let non_empty = |field: &str| {
-                        opt.get(field)
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|s| s.to_string())
-                    };
-                    lift_widget_embed(crate::engine::thread_events::QuestionOption {
-                        id: format!("opt-{}", i),
-                        label: prefixed.label,
-                        description: non_empty("description"),
-                        preview: non_empty("preview"),
-                        widget: None,
-                        quiet,
-                        quiet_reply: prefixed.reply.or_else(|| non_empty("quiet_reply")),
-                    })
-                })
-                .collect()
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, opt)| {
+            let prefixed =
+                strip_quiet_label_prefix(opt.get("label").and_then(|v| v.as_str()).unwrap_or("?"));
+            let quiet =
+                prefixed.quiet || opt.get("quiet").and_then(|v| v.as_bool()).unwrap_or(false);
+            let non_empty = |field: &str| {
+                opt.get(field)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+            };
+            let emits = opt
+                .get("emits")
+                .filter(|value| !value.is_null())
+                .map(OptionDomainEvent::deserialize)
+                .transpose()
+                .map_err(|error| format!("Invalid emits on option {}: {error}", i + 1))?;
+            Ok(lift_widget_embed(QuestionOption {
+                id: format!("opt-{}", i),
+                label: prefixed.label,
+                description: non_empty("description"),
+                preview: non_empty("preview"),
+                widget: None,
+                quiet,
+                quiet_reply: prefixed.reply.or_else(|| non_empty("quiet_reply")),
+                emits,
+            }))
         })
-        .unwrap_or_default();
+        .collect::<Result<Vec<_>, String>>()?;
     let multi_select = q
         .get("multiSelect")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    ParsedQuestion {
+    Ok(ParsedQuestion {
         question,
         header: non_blank_field(q, "header"),
         options,
         multi_select,
-    }
+    })
 }
 
 /// INVARIANT: The label prefix that marks a *quiet option* when a native
@@ -170,6 +180,27 @@ mod tests {
     }
 
     #[test]
+    fn question_option_emits_round_trips_through_the_parser() {
+        let emits = serde_json::json!({
+            "event_type": "RepositoryDecisionRecorded",
+            "payload": {"decision": "approve"},
+            "ref_event_id": uuid::Uuid::nil(),
+            "digest": "presented-revision",
+        });
+        let input = serde_json::json!({
+            "questions": [{
+                "question": "Approve this revision?",
+                "options": [{"label": "Approve", "emits": emits}],
+            }],
+        });
+        let parsed = parse_ask_user_question_inputs(&input).unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed[0].options[0]).unwrap()["emits"],
+            emits
+        );
+    }
+
+    #[test]
     fn quiet_comes_from_the_field_or_the_label_prefix_which_is_stripped() {
         let input = serde_json::json!({
             "questions": [{
@@ -181,7 +212,7 @@ mod tests {
                 ],
             }],
         });
-        let options = &parse_ask_user_question_inputs(&input)[0].options;
+        let options = &parse_ask_user_question_inputs(&input).unwrap()[0].options;
         let shape: Vec<(&str, bool)> = options
             .iter()
             .map(|o| (o.label.as_str(), o.quiet))
@@ -207,7 +238,7 @@ mod tests {
                 ],
             }],
         });
-        let options = &parse_ask_user_question_inputs(&input)[0].options;
+        let options = &parse_ask_user_question_inputs(&input).unwrap()[0].options;
         let shape: Vec<(&str, bool, Option<&str>)> = options
             .iter()
             .map(|o| (o.label.as_str(), o.quiet, o.quiet_reply.as_deref()))
@@ -236,7 +267,7 @@ mod tests {
                 ],
             }],
         });
-        let parsed = parse_ask_user_question_inputs(&input);
+        let parsed = parse_ask_user_question_inputs(&input).unwrap();
         assert_eq!(parsed.len(), 1);
         let q = &parsed[0];
         assert_eq!(q.question, "Should I use Postgres or SQLite?");
@@ -268,7 +299,7 @@ mod tests {
                 ],
             }],
         });
-        let options = &parse_ask_user_question_inputs(&input)[0].options;
+        let options = &parse_ask_user_question_inputs(&input).unwrap()[0].options;
         assert_eq!(
             options[0].preview.as_deref(),
             Some("![D](artifacts/variant-d.png)")
@@ -282,7 +313,7 @@ mod tests {
 
     #[test]
     fn parse_returns_empty_for_missing_questions_array() {
-        let parsed = parse_ask_user_question_inputs(&serde_json::json!({}));
+        let parsed = parse_ask_user_question_inputs(&serde_json::json!({})).unwrap();
         assert!(
             parsed.is_empty(),
             "missing questions array yields no parsed questions"
@@ -298,7 +329,7 @@ mod tests {
                 "options": [{"label": "A"}, {"label": "B"}],
             }],
         });
-        let parsed = parse_ask_user_question_inputs(&input);
+        let parsed = parse_ask_user_question_inputs(&input).unwrap();
         assert_eq!(parsed[0].question, "Which approach?");
         assert_eq!(parsed[0].header.as_deref(), Some("Approach"));
     }
@@ -311,7 +342,7 @@ mod tests {
                 "options": [{"label": "A"}, {"label": "B"}],
             }],
         });
-        let parsed = parse_ask_user_question_inputs(&input);
+        let parsed = parse_ask_user_question_inputs(&input).unwrap();
         assert_eq!(parsed.len(), 1);
         assert!(
             parsed[0].question.is_empty(),
@@ -328,7 +359,7 @@ mod tests {
                 "options": [{"label": "A"}, {"label": "B"}],
             }],
         });
-        let parsed = parse_ask_user_question_inputs(&input);
+        let parsed = parse_ask_user_question_inputs(&input).unwrap();
         assert!(
             parsed[0].question.is_empty(),
             "whitespace-only question is treated as absent (not salvaged from header)"
@@ -338,7 +369,7 @@ mod tests {
     #[test]
     fn parse_yields_empty_question_when_question_absent() {
         let input = serde_json::json!({"questions": [{"options": []}]});
-        let parsed = parse_ask_user_question_inputs(&input);
+        let parsed = parse_ask_user_question_inputs(&input).unwrap();
         assert_eq!(parsed, vec![placeholder()]);
         assert!(parsed[0].question.is_empty());
     }
@@ -351,7 +382,7 @@ mod tests {
                 "options": [{ "label": "A", "description": "" }],
             }],
         });
-        let parsed = parse_ask_user_question_inputs(&input);
+        let parsed = parse_ask_user_question_inputs(&input).unwrap();
         assert!(
             parsed[0].options[0].description.is_none(),
             "empty description string must be normalized to None"
@@ -368,20 +399,20 @@ mod tests {
             }],
         });
         assert!(
-            parse_ask_user_question_inputs(&input_true)[0].multi_select,
+            parse_ask_user_question_inputs(&input_true).unwrap()[0].multi_select,
             "multiSelect:true should round-trip"
         );
 
         let input_false = serde_json::json!({
             "questions": [{"question": "?", "multiSelect": false, "options": []}],
         });
-        assert!(!parse_ask_user_question_inputs(&input_false)[0].multi_select);
+        assert!(!parse_ask_user_question_inputs(&input_false).unwrap()[0].multi_select);
 
         let input_missing = serde_json::json!({
             "questions": [{"question": "?", "options": []}],
         });
         assert!(
-            !parse_ask_user_question_inputs(&input_missing)[0].multi_select,
+            !parse_ask_user_question_inputs(&input_missing).unwrap()[0].multi_select,
             "missing multiSelect defaults to false"
         );
     }
@@ -412,7 +443,7 @@ mod tests {
                 },
             ],
         });
-        let parsed = parse_ask_user_question_inputs(&input);
+        let parsed = parse_ask_user_question_inputs(&input).unwrap();
         assert_eq!(parsed.len(), 3, "all three questions must parse");
         assert_eq!(parsed[0].question, "Where should it live?");
         assert!(!parsed[0].multi_select);

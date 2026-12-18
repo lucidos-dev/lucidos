@@ -87,11 +87,8 @@ pub enum PrefValue {
     ModelBytes,
     /// Comma-separated `model=tier` pairs, each a model id and a reasoning tier.
     ModelEfforts,
-    /// A model id validated by a coding-agent driver's model catalog.
-    AgentModel {
-        validate: fn(&str) -> Result<(), String>,
-        allowed_hint: &'static str,
-    },
+    /// A model id validated against the live driver when written.
+    AgentModel { allowed_hint: &'static str },
     /// An *intelligence ladder*: comma-separated `model=effort` rungs, least to
     /// most intelligent, each effort one the surface takes, no rung twice.
     IntelligenceLadder(fn() -> &'static [&'static str]),
@@ -371,10 +368,9 @@ const COMPOSER_ENTER_KEYS: &[&str] = &["send", "newline"];
 /// `lucidos-eval` pins the memory tasks to it, so its runs stay comparable.
 pub const BACKGROUND_MODEL: &str = "claude-haiku-5-5";
 
-/// The command judge's default, the first of the models
-/// `lucidos-eval command-judge` measured with no irreversible command classed
-/// safe (ADR 0406).
-pub const COMMAND_JUDGE_MODEL: &str = "gemini-3.1-flash-lite";
+/// The command judge's default. On the Vertex eval at low, Hydrogen made
+/// no false-safe calls and over-flagged one of 28 safe cases (ADR 0903).
+pub const COMMAND_JUDGE_MODEL: &str = "gemini-4-hydrogen";
 
 /// The wake decision's default, the last of the models
 /// `lucidos-eval wake-decision` measured with no missed must-wake (ADR 0448).
@@ -385,7 +381,7 @@ pub const WAKE_DECISION_MODEL: &str = "gpt-6-luna";
 /// `the_description_names_the_lead_and_every_fallback` pins the two together.
 macro_rules! aux_fallback_note {
     () => {
-        " While unset and its default unreachable, the engine runs the first of gpt-6-luna and gemini-3.1-flash-lite that a configured provider serves, else the chat model. GET /api/v1/models/background says which model runs."
+        " While unset and its default unreachable, the engine runs the first of gpt-6-luna and gemini-4-hydrogen that a configured provider serves, else the chat model. GET /api/v1/models/background says which model runs."
     };
 }
 
@@ -419,7 +415,7 @@ pub const LANGUAGE: Pref<Optional> = Pref::optional(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Text,
     default: PrefDefault::Unset("detected from the conversation"),
-    description: "Preferred language for the Lucidos Agent's responses and session summaries (e.g. 'English', 'Norwegian', 'Spanish'). A voice call speaks it too, and pins its transcriber to the matching ISO-639-1 code.",
+    description: "Preferred language for the Lucidos Agent's responses and session summaries (e.g. 'English', 'Norwegian', 'Spanish'). Voice calls use voice_language.",
     side_effect: PrefSideEffect::Language,
 });
 
@@ -639,8 +635,8 @@ pub const MODEL_SUMMARY_COMPACTION: Pref<Optional> = Pref::optional(PrefSpec {
     access: PrefAccess::Agent,
     scope: PrefScope::Global,
     value: PrefValue::Text,
-    default: PrefDefault::Unset("the first of GPT-6.1 Sol, Gemini 3.8 Flash and Sonnet 5.5 a configured provider serves, else the chat model"),
-    description: "Background model the compactor writes summary tree lines with: one line per message too long to keep verbatim, then one line per pair of lines. While unset, the engine picks the first of gpt-6.1-sol, gemini-3.8-flash and claude-sonnet-5-5 that a configured provider serves, and falls back to the chat model. GET /api/v1/models/background says which model that resolves to.",
+    default: PrefDefault::Unset("the first of GPT-6.2 Sol, Gemini 4 Hydrogen and Sonnet 5.5 a configured provider serves, else the chat model"),
+    description: "Background model the compactor writes summary tree lines with: one line per message too long to keep verbatim, then one line per pair of lines. While unset, the engine picks the first of gpt-6.2-sol, gemini-4-hydrogen and claude-sonnet-5-5 that a configured provider serves, and falls back to the chat model. GET /api/v1/models/background says which model that resolves to.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -691,7 +687,7 @@ pub const MODEL_READ_DECISION: Pref<Text> = Pref::text(PrefSpec {
     value: PrefValue::Text,
     default: PrefDefault::Value(BACKGROUND_MODEL),
     description: concat!(
-        "Background model that decides whether a reply is worth reading, when a turn ended without deciding. It sees the turn's message, a question the user answered inside the turn, and its reply, and must answer one forced yes/no question. While unset, the engine runs the first of gemini-3.8-flash and gpt-6-luna that a configured provider serves, else this default. A Claude model that always thinks cannot be forced, so the reply then waits under Review. Settings offers the System One models in the same control, which write judgment_read_decision instead. It follows no other key.",
+        "Background model that decides whether a reply is worth reading, when a turn ended without deciding. It sees the turn's message, a question the user answered inside the turn, and its reply, and must answer one forced yes/no question. While unset, the engine runs the first of gemini-4-hydrogen and gpt-6-luna that a configured provider serves, else this default. A Claude model that always thinks cannot be forced, so the reply then waits under Review. Settings offers the System One models in the same control, which write judgment_read_decision instead. It follows no other key.",
         aux_fallback_note!()
     ),
     side_effect: PrefSideEffect::None,
@@ -711,6 +707,66 @@ pub const REASONING_READ_DECISION: Pref<Text> = Pref::text(PrefSpec {
     side_effect: PrefSideEffect::None,
 });
 
+pub const MODEL_PROSE_HANDOFF: Pref<Text> = Pref::text(PrefSpec {
+    key: "model_prose_handoff",
+    label: "Prose-handoff model",
+    access: PrefAccess::Human {
+        hint: "this model receives chat replies to check whether they need a question card, so only the user chooses its provider in Settings → Models (Background tasks)",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Value(BACKGROUND_MODEL),
+    description: concat!(
+        "Checks whether an interactive chat reply needs a question card. It reads the reply and answers one forced yes/no question. A failed check leaves the reply as it was. While unset, the engine runs the first of gemini-4-hydrogen and gpt-6-luna that a configured provider serves, else this default. Settings can pick a System One model instead, which writes judgment_prose_handoff.",
+        aux_fallback_note!()
+    ),
+    side_effect: PrefSideEffect::None,
+});
+
+pub const REASONING_PROSE_HANDOFF: Pref<Text> = Pref::text(PrefSpec {
+    key: "reasoning_prose_handoff",
+    label: "Prose-handoff reasoning",
+    access: PrefAccess::Agent,
+    scope: PrefScope::Global,
+    value: PrefValue::Enum(REASONING_EFFORTS),
+    default: PrefDefault::Value("none"),
+    description: concat!(
+        "Thinking budget for the prose handoff check, one yes or no. A forced call on Claude runs without thinking whatever this says.",
+        task_tier_note!()
+    ),
+    side_effect: PrefSideEffect::None,
+});
+
+pub const MODEL_VOICE_ANSWER_CHECK: Pref<Text> = Pref::text(PrefSpec {
+    key: "model_voice_answer_check",
+    label: "Voice answer check model",
+    access: PrefAccess::Human {
+        hint: "this model receives what a voice caller said, to check whether it needs an answer, so only the user chooses its provider in Settings → Models (Background tasks)",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Value(BACKGROUND_MODEL),
+    description: concat!(
+        "Checks whether a voice caller's words need an answer, once the voice has left them unanswered for six seconds. It reads the words and answers one forced question. A failed or slow check hands the words to Lucidos. While unset, the engine runs the first of gemini-4-hydrogen and gpt-6-luna that a configured provider serves, else this default. Settings can pick a System One model instead, which writes judgment_voice_answer_check.",
+        aux_fallback_note!()
+    ),
+    side_effect: PrefSideEffect::None,
+});
+
+pub const REASONING_VOICE_ANSWER_CHECK: Pref<Text> = Pref::text(PrefSpec {
+    key: "reasoning_voice_answer_check",
+    label: "Voice answer check reasoning",
+    access: PrefAccess::Agent,
+    scope: PrefScope::Global,
+    value: PrefValue::Enum(REASONING_EFFORTS),
+    default: PrefDefault::Value("none"),
+    description: concat!(
+        "Thinking budget for the voice answer check, one yes or no. A forced call on Claude runs without thinking whatever this says.",
+        task_tier_note!()
+    ),
+    side_effect: PrefSideEffect::None,
+});
+
 pub const MODEL_WAKE_DECISION: Pref<Text> = Pref::text(PrefSpec {
     key: "model_wake_decision",
     label: "Wake-decision model",
@@ -718,7 +774,7 @@ pub const MODEL_WAKE_DECISION: Pref<Text> = Pref::text(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Text,
     default: PrefDefault::Value(WAKE_DECISION_MODEL),
-    description: "Background model that decides whether a child thread's report wakes its parent, when the child's turn ended without deciding and judgment_wake_decision leaves it on chat. It sees the message that opened the child's turn, the parent's latest reply, the child's reply and how many siblings still run, and must answer one forced yes/no question. While unset, the engine runs the first of gemini-3.8-flash, gpt-6.1-sol and this default that a configured provider serves: the models lucidos-eval wake-decision measured. With none of them served, no chat model is asked and the parent wakes. A Claude model that always thinks cannot be forced, so its calls fail and the parent wakes. Setting it keeps the wake decision on chat even while OpenAI is configured, on the model it names. A failed call wakes the parent. It follows no other key. GET /api/v1/models/background says which model runs.",
+    description: "Background model that decides whether a child thread's report wakes its parent, when the child's turn ended without deciding and judgment_wake_decision leaves it on chat. It sees the message that opened the child's turn, the parent's latest reply, the child's reply and how many siblings still run, and must answer one forced yes/no question. While unset, the engine runs the first of gemini-4-hydrogen, gpt-6.2-sol and this default that a configured provider serves. lucidos-eval wake-decision measured the lead at low, with earlier evals for the fallbacks (gpt-6.1-sol before its successor gpt-6.2-sol). With none of them served, no chat model is asked and the parent wakes. A Claude model that always thinks cannot be forced, so its calls fail and the parent wakes. Setting it keeps the wake decision on chat even while OpenAI is configured, on the model it names. A failed call wakes the parent. It follows no other key. GET /api/v1/models/background says which model runs.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -860,7 +916,7 @@ pub const MODEL_CONVERSATION_SUMMARY: Pref<Text> = Pref::text(PrefSpec {
     value: PrefValue::Text,
     default: PrefDefault::Value(BACKGROUND_MODEL),
     description: concat!(
-        "Background model that writes a thread's conversation summary: the one paragraph standing in for its older assistant turns. The input can be 80k tokens, far larger than any other background call. While unset, the engine runs the first of gpt-6.1-sol, gemini-3.8-flash and claude-sonnet-5-5 that a configured provider serves, the compactor's list, else this default. It follows no other key.",
+        "Background model that writes a thread's conversation summary: the one paragraph standing in for its older assistant turns. The input can be 80k tokens, far larger than any other background call. While unset, the engine runs the first of gpt-6.2-sol, gemini-4-hydrogen and claude-sonnet-5-5 that a configured provider serves, the compactor's list, else this default. It follows no other key.",
         aux_fallback_note!()
     ),
     side_effect: PrefSideEffect::None,
@@ -884,7 +940,7 @@ pub const MODEL_VOICE_TALKER: Pref<Text> = Pref::text(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Text,
     default: PrefDefault::Value("gpt-realtime-2.1"),
-    description: "Speech-to-speech model a voice session speaks through. It holds the conversation and nothing else: it can change nothing, so every action still goes through the ordinary agent. Two families, and this id picks which protocol the call opens on. A 'gpt-realtime-*' model bills by the token, and the caller can settle a card or ring off out loud. 'gpt-live-1' listens while it speaks, so it takes an interruption better, but it holds no tools: a card is settled by tapping it and a call is ended on the button. It bills by the minute, which the usage rollup does not show. Not a chat-model registry row, because neither family can serve an ordinary turn. OpenAI retired gpt-realtime, gpt-realtime-mini and the gpt-4o realtime models, so they are refused.",
+    description: "Speech-to-speech model a voice session speaks through. It holds the conversation and nothing else: it can change nothing, so every action still goes through the ordinary agent. Two families, and this id picks which protocol the call opens on. A 'gpt-realtime-*' model bills by the token, and the caller can settle a card or ring off out loud. 'gpt-live-1' listens while it speaks, so it takes an interruption better, but it holds no tools: use the button to hang up. It bills by reported session duration. Not a chat-model registry row, because neither family can serve an ordinary turn. OpenAI retired gpt-realtime, gpt-realtime-mini and the gpt-4o realtime models, so they are refused.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -895,7 +951,18 @@ pub const MODEL_VOICE_TRANSCRIBER: Pref<Text> = Pref::text(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Text,
     default: PrefDefault::Value("gpt-transcribe"),
-    description: "Model turning the caller's speech into text inside a voice session, and only on a realtime one. A 'gpt-live-1' talker transcribes the caller itself and reads no id here, so this key does nothing for it. The second and last model in the voice loop: nothing translates and nothing summarises. Which language it is pinned to comes from 'language', not from here. OpenAI retired whisper-1 and the gpt-4o transcribers, so they are refused.",
+    description: "Model turning the caller's speech into text inside a voice session, and only on a realtime one. A 'gpt-live-1' talker transcribes the caller itself and reads no id here, so this key does nothing for it. The second and last model in the voice loop: nothing translates and nothing summarises. An explicit voice_language can pin transcription. OpenAI retired whisper-1 and the gpt-4o transcribers, so they are refused.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const VOICE_LANGUAGE: Pref<Text> = Pref::text(PrefSpec {
+    key: "voice_language",
+    label: "Voice language",
+    access: PrefAccess::Agent,
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Value("Automatic"),
+    description: "Spoken language for the next call. Automatic follows the caller across turns. A language name such as Norwegian fixes replies and pins transcription where supported.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -906,7 +973,7 @@ pub const VOICE_TALKER_VOICE: Pref<Text> = Pref::text(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Text,
     default: PrefDefault::Value("marin"),
-    description: "The voice a call is spoken in, as the provider's own name for one. Not a model, and not the language: 'language' decides what is spoken, and this decides who speaks it. A name the provider does not know refuses the call.",
+    description: "The voice a call is spoken in, as the provider's own name for one. Choose the language separately with voice_language. A name the provider does not know refuses the call.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -980,7 +1047,7 @@ pub const FOLLOW_MAIN_INTERVAL_MINUTES: Pref<Number> = Pref::number(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Number { min: 1.0, max: 60.0 },
     default: PrefDefault::Value("3"),
-    description: "How often a paired source checkout asks its origin remote for a newer main, in minutes. A newer main fast-forwards local main. The follow_main_build preference controls whether it builds automatically. Switching still waits for a tap. Lower it to pick up another gateway's landings sooner. Applies from the next round.",
+    description: "How often a paired source checkout asks its origin remote for a newer main, in minutes. A newer main fast-forwards local main. The follow_main_build preference controls whether it builds automatically. Switching still waits for a tap. While a change here waits for another host to land it, the check runs every 30 seconds instead. Lower it to pick up another gateway's landings sooner. Applies from the next round.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -1295,21 +1362,6 @@ pub const LANDING_SETTING: Pref<Text> = Pref::text(PrefSpec {
     side_effect: PrefSideEffect::None,
 });
 
-pub const MAIN_CHECK: Pref<Optional> = Pref::optional(PrefSpec {
-    key: "main_check_setting",
-    label: "Main check",
-    access: PrefAccess::Human {
-        hint: "the main-check setting decides which suites /harden leaves to the main check, so only a person sets it, in Settings → Coding Agents",
-    },
-    scope: PrefScope::Global,
-    value: PrefValue::Enum(&crate::engine::thread_events::main_check::SETTING_VALUES),
-    default: PrefDefault::Unset(
-        "'here' where this checkout can run the main check, else 'off'",
-    ),
-    description: "Which workspace runs the main check after main moves (ADR 0694). 'here' checks every new main, from a landing or a followed origin, and repairs a red one. 'another-host' starts nothing here, because another workspace checks main. 'off' means no main check covers this workspace. Under 'here' and 'another-host', /harden leaves the slow suites to the main check. Under 'off' it runs them all. Two workspaces set to 'here' both check and both repair. A machine-made workspace always acts as 'another-host' (ADR 0868).",
-    side_effect: PrefSideEffect::None,
-});
-
 pub const INTELLIGENCE_LADDER_CHAT: Pref<Optional> = Pref::optional(PrefSpec {
     key: "intelligence_ladder_chat",
     label: "Lucidos Agent intelligence ladder",
@@ -1327,7 +1379,7 @@ pub const LONG_PROMPT_SHARE: Pref<Optional> = Pref::optional(PrefSpec {
     key: "long_prompt_share",
     label: "Share of calls over 100k tokens",
     access: PrefAccess::Human {
-        hint: "the long-prompt share is the owner's estimate: only the owner sets it, with the slider in Settings → Coding agents",
+        hint: "the long-prompt share is the owner's estimate: only the owner sets it, with the slider in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::Number { min: 0.0, max: 100.0 },
@@ -1436,6 +1488,17 @@ pub const PUSH_NOTIFICATIONS: Pref<Optional> = Pref::optional(PrefSpec {
     default: PrefDefault::Unset("ask the user"),
     description: "Push notifications for THIS device. Setting 'enabled' triggers the browser/OS permission prompt; 'declined' suppresses it so the user isn't asked again. Device-scoped.",
     side_effect: PrefSideEffect::Push,
+});
+
+pub const NOTIFY_WHEN_NEEDED_OFFER: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "notify_when_needed_offer",
+    label: "Notify When Needed offer",
+    access: PrefAccess::Agent,
+    scope: PrefScope::Global,
+    value: PrefValue::Enum(&["declined"]),
+    default: PrefDefault::Unset("offer setup when enabling push"),
+    description: "Whether the user declined the Notify When Needed setup offer in this workspace. An explicit setup request still works.",
+    side_effect: PrefSideEffect::None,
 });
 
 // ---- Backup (global) ----
@@ -1553,7 +1616,7 @@ pub const TERMINAL_ENABLED: Pref<Flag> = Pref::flag(PrefSpec {
     key: "terminal_enabled",
     label: "Terminal",
     access: PrefAccess::Human {
-        hint: "the thread terminal hands every paired device a shell on this computer, so only the user turns it on, in Settings → Developer",
+        hint: "the thread terminal hands every paired device a shell on this computer, so only the user turns it on, in Settings → System → Developer",
     },
     scope: PrefScope::Global,
     value: PrefValue::Bool,
@@ -1579,7 +1642,7 @@ pub const CODING_AGENT_AUTO_UPDATE: Pref<Flag> = Pref::flag(PrefSpec {
     key: "coding_agent_auto_update",
     label: "Auto-update managed coding agents",
     access: PrefAccess::Human {
-        hint: "the owner controls automatic downloads in Settings → Coding agents",
+        hint: "the owner controls automatic downloads in Settings → Coding Agents",
     },
     scope: PrefScope::Global,
     value: PrefValue::Bool,
@@ -1618,7 +1681,7 @@ pub const MODEL_COMMAND_JUDGE: Pref<Text> = Pref::text(PrefSpec {
     key: "model_command_judge",
     label: "Command-judge model",
     access: PrefAccess::Human {
-        hint: "managed in Settings → Models (Command judge)",
+        hint: "managed in Settings → Models → Background tasks → Command judge",
     },
     scope: PrefScope::Global,
     value: PrefValue::Text,
@@ -1631,13 +1694,13 @@ pub const REASONING_COMMAND_JUDGE: Pref<Text> = Pref::text(PrefSpec {
     key: "reasoning_command_judge",
     label: "Command-judge reasoning",
     access: PrefAccess::Human {
-        hint: "the judge's thinking budget is part of the command guard, so it is managed in Settings → Models (Command judge), not via set_preference",
+        hint: "the judge's thinking budget is part of the command guard, so it is managed in Settings → Models → Background tasks → Command judge, not via set_preference",
     },
     scope: PrefScope::Global,
     value: PrefValue::Enum(REASONING_EFFORTS),
     default: PrefDefault::Value("none"),
     description: concat!(
-        "The effort the command-guard judge runs at. It answers with a short JSON verdict in front of every ambiguous command, so the default spends nothing.",
+        "The effort the command-guard judge runs at. It answers with a short JSON verdict in front of every ambiguous command. The default uses the lowest effort the route supports.",
         task_tier_note!()
     ),
     side_effect: PrefSideEffect::None,
@@ -1647,7 +1710,7 @@ pub const JUDGMENT_COMMAND_GUARD: Pref<Optional> = Pref::optional(PrefSpec {
     key: "judgment_command_guard",
     label: "Command-guard backend",
     access: PrefAccess::Human {
-        hint: "which backend classifies the agent's own commands (chat, or a System One model such as jev or clef) is part of the command guard, so it is managed in Settings → Models (Command judge), not via set_preference",
+        hint: "which backend classifies the agent's own commands (chat, or a System One model such as jev or clef) is part of the command guard, so it is managed in Settings → Models → Background tasks → Command judge, not via set_preference",
     },
     scope: PrefScope::Global,
     value: PrefValue::Text,
@@ -1698,6 +1761,32 @@ pub const JUDGMENT_READ_DECISION: Pref<Optional> = Pref::optional(PrefSpec {
     value: PrefValue::Text,
     default: PrefDefault::Unset("the read decision runs on its chat model"),
     description: "The System One model that makes a turn's read decision, by id, or chat for model_read_decision. Unset runs on model_read_decision.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const JUDGMENT_PROSE_HANDOFF: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "judgment_prose_handoff",
+    label: "Prose-handoff backend",
+    access: PrefAccess::Human {
+        hint: "picking a System One model sends chat replies to that vendor, so only the user chooses it in Settings → Models (Background tasks)",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Unset("the prose handoff check runs on its chat model"),
+    description: "The System One model that checks whether a chat reply needs a question card, by id, or chat for model_prose_handoff. Unset runs on model_prose_handoff.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const JUDGMENT_VOICE_ANSWER_CHECK: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "judgment_voice_answer_check",
+    label: "Voice answer check backend",
+    access: PrefAccess::Human {
+        hint: "picking a System One model sends what a voice caller said to that vendor, so only the user chooses it in Settings → Models (Background tasks)",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Unset("the voice answer check runs on its chat model"),
+    description: "The System One model that checks whether a voice caller's words need an answer, by id, or chat for model_voice_answer_check. Unset runs on model_voice_answer_check.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -2255,6 +2344,10 @@ pub const CATALOG: &[&PrefSpec] = &[
     &REASONING_MEMORY_FIND.spec,
     &MODEL_READ_DECISION.spec,
     &REASONING_READ_DECISION.spec,
+    &MODEL_PROSE_HANDOFF.spec,
+    &REASONING_PROSE_HANDOFF.spec,
+    &MODEL_VOICE_ANSWER_CHECK.spec,
+    &REASONING_VOICE_ANSWER_CHECK.spec,
     &MODEL_WAKE_DECISION.spec,
     &REASONING_WAKE_DECISION.spec,
     &MODEL_EXPECTED_WAKE_DECISION.spec,
@@ -2269,6 +2362,7 @@ pub const CATALOG: &[&PrefSpec] = &[
     &VOICE_ENABLED.spec,
     &MODEL_VOICE_TALKER.spec,
     &MODEL_VOICE_TRANSCRIBER.spec,
+    &VOICE_LANGUAGE.spec,
     &VOICE_TALKER_VOICE.spec,
     &VOICE_RESIDENT_SECTIONS.spec,
     &REASONING_CONVERSATION_SUMMARY.spec,
@@ -2303,7 +2397,6 @@ pub const CATALOG: &[&PrefSpec] = &[
     &CACHE_KEEP_ALIVE_MODE.spec,
     &CODING_AGENT_CONTEXT_CEILING.spec,
     &LANDING_SETTING.spec,
-    &MAIN_CHECK.spec,
     &INTELLIGENCE_LADDER_CHAT.spec,
     &LONG_PROMPT_SHARE.spec,
     &AGENT_ICON_COLORS.spec,
@@ -2315,6 +2408,7 @@ pub const CATALOG: &[&PrefSpec] = &[
     &THEME.spec,
     &AUTOCORRECT.spec,
     &PUSH_NOTIFICATIONS.spec,
+    &NOTIFY_WHEN_NEEDED_OFFER.spec,
     &BACKUP_SCHEDULE.spec,
     &BACKUP_PROVIDER.spec,
     &BACKUP_RETENTION.spec,
@@ -2335,6 +2429,8 @@ pub const CATALOG: &[&PrefSpec] = &[
     &JUDGMENT_QUERY_CLASSIFICATION.spec,
     &JUDGMENT_MEMORY_FIND.spec,
     &JUDGMENT_READ_DECISION.spec,
+    &JUDGMENT_PROSE_HANDOFF.spec,
+    &JUDGMENT_VOICE_ANSWER_CHECK.spec,
     &JUDGMENT_WAKE_DECISION.spec,
     &JUDGMENT_EXPECTED_WAKE_DECISION.spec,
     &JUDGMENT_PERMISSION_ANSWER.spec,
@@ -2413,16 +2509,7 @@ impl PrefValue {
                     standard: b2,
                 },
             ) => a1 == b1 && a2 == b2,
-            (
-                Self::AgentModel {
-                    validate: va,
-                    allowed_hint: ha,
-                },
-                Self::AgentModel {
-                    validate: vb,
-                    allowed_hint: hb,
-                },
-            ) => std::ptr::fn_addr_eq(*va, *vb) && ha == hb,
+            (Self::AgentModel { allowed_hint: a }, Self::AgentModel { allowed_hint: b }) => a == b,
             (Self::IntelligenceLadder(a), Self::IntelligenceLadder(b)) => {
                 std::ptr::fn_addr_eq(*a, *b)
             }
@@ -2507,6 +2594,10 @@ pub const RETIRED_KEYS: &[(&str, &str)] = &[
     (
         NETWORK_BIND_RETIRED,
         "network_bind was removed: every engine binds loopback, and the gateway bind in the workspace picker's Network access control is the only network setting (ADR 0826).",
+    ),
+    (
+        "main_check_setting", // retired key
+        "main_check_setting is retired: Software Factory owns the main check (ADR 0464).",
     ),
 ];
 
@@ -2779,9 +2870,7 @@ pub fn validate_with_registered_agents(
         PrefValue::IntelligenceLadder(efforts_fn) => parse_intelligence_ladder(value, efforts_fn())
             .map(|_| ())
             .map_err(|e| format!("'{}': {}", spec.key, e)),
-        PrefValue::AgentModel { validate, .. } => {
-            validate(value).map_err(|e| format!("'{}': {}", spec.key, e))
-        }
+        PrefValue::AgentModel { .. } => Ok(()),
         PrefValue::FontFamily => {
             if crate::core::pref_domain::FONT_PREFERENCE_VALUES.contains(&value)
                 || crate::core::pref_domain::is_workspace_font_id(value)
@@ -2873,6 +2962,15 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn notify_when_needed_offer_remembers_only_a_workspace_decline() {
+        let spec = lookup("notify_when_needed_offer").expect("offer preference is registered");
+        assert_eq!(spec.scope, PrefScope::Global);
+        assert!(matches!(spec.default, PrefDefault::Unset(_)));
+        assert!(validate(spec, "declined").is_ok());
+        assert!(validate(spec, "accepted").is_err());
     }
 
     #[test]
@@ -3039,7 +3137,7 @@ mod tests {
     fn the_terminal_switch_is_off_by_default_and_only_the_user_sets_it() {
         assert!(lookup(TERMINAL_ENABLED.key()).is_none());
         let hint = internal_hint(TERMINAL_ENABLED.key()).expect("internal");
-        assert!(hint.contains("Settings → Developer"), "{hint}");
+        assert!(hint.contains("Settings → System → Developer"), "{hint}");
         assert!(matches!(
             TERMINAL_ENABLED.spec.default,
             PrefDefault::Value("false")

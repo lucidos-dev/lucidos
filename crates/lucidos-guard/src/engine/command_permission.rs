@@ -10,11 +10,12 @@ use crate::engine::command_guard::{
     self, Catastrophe, CommandSite, GuardDecision, JudgeInput, JudgedClassification, RiskLane,
     SideEffectCategory, StaticVerdict, TrustedHeads,
 };
-use crate::engine::command_judge::{JudgeVerdict, JUDGE_FAILED_REASON};
+use crate::engine::command_judge::JudgeVerdict;
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::git_ops::CheckpointEffects;
 use crate::engine::permission::standing_deny::{self, CommandKind};
 use crate::engine::permission::tool_grants::{self, AnsweredBy};
+use crate::engine::thread_events::permission::JudgeFailureInfo;
 use crate::engine::thread_events::{AllowScope, GrantOffer, OfferWithheld};
 use crate::engine::thread_events::{EventChannel, EventMeta, MessageOrigin, ThreadEvent};
 use crate::llm::tool_names as tn;
@@ -636,6 +637,7 @@ fn judged(
         summary: Some(verdict.summary),
         category: verdict.category,
         judge_reason: Some(verdict.reason),
+        judge_failure: verdict.judge_failure,
     }
 }
 
@@ -649,12 +651,8 @@ fn decision_trace(layer: &str, input: Option<&JudgeInput>, reason: Option<&str>)
             )
         },
     );
-    // INVARIANT: A provider error can echo the command, so a failure keeps its label only.
-    let reason = match reason {
-        Some(failed) if failed.starts_with(JUDGE_FAILED_REASON) => JUDGE_FAILED_REASON.to_string(),
-        other => crate::core::redact_postgres_secrets(other.unwrap_or("not-called"))
-            .replace(['\n', '\r'], " "),
-    };
+    let reason = crate::core::redact_postgres_secrets(reason.unwrap_or("not-called"))
+        .replace(['\n', '\r'], " ");
     format!("layer={layer} {evidence} judge={reason}")
 }
 
@@ -751,6 +749,7 @@ pub async fn command_guard_decision(
         lane,
         summary,
         category,
+        judge_failure,
         ..
     } = classification;
     let lane = match mcp_launch {
@@ -816,6 +815,7 @@ pub async fn command_guard_decision(
                 meta,
                 cancel_token,
                 gated_summary.as_deref(),
+                judge_failure,
                 &trace,
                 grant_site,
                 paths,
@@ -825,6 +825,8 @@ pub async fn command_guard_decision(
         }
         GuardAction::FailTrigger(cat) => {
             GuardDecision::FailTrigger(command_guard::TriggerCommandBlocked {
+                judge_failure,
+                saved_deny_reason: None,
                 reason: format!(
                     "{}\nDecision trace: {trace}",
                     trigger_block_refusal(
@@ -1056,6 +1058,7 @@ async fn resolve_command_lane(
                 summary: None,
                 category: None,
                 judge_reason: None,
+                judge_failure: None,
             },
             decision_trace("static", None, None),
         )),
@@ -1065,6 +1068,7 @@ async fn resolve_command_lane(
                 summary: Some(format!("May perform {}.", category.reason())),
                 category: Some(category),
                 judge_reason: None,
+                judge_failure: None,
             },
             decision_trace(
                 if command_guard::command_text(tool_name, input)
@@ -1131,6 +1135,7 @@ async fn ask_command_permission(
     meta: &EventMeta,
     cancel_token: &CancellationToken,
     summary_override: Option<&str>,
+    judge_failure: Option<JudgeFailureInfo>,
     trace: &str,
     site: CommandSite<'_>,
     paths: &command_guard::SecretPaths,
@@ -1175,6 +1180,7 @@ async fn ask_command_permission(
             .unwrap_or_else(|| command_guard::permission_summary(tool_name, input));
         let command_for_event = crate::core::redact_postgres_secrets(&command);
         let request = ThreadEvent::CommandPermissionRequested {
+            judge_failure,
             request_id: request_id.clone(),
             tool_use_id: tool_use_id.to_string(),
             tool_name: tool_name.to_string(),
@@ -1287,6 +1293,7 @@ mod tests {
                     command,
                     &EventMeta::NONE,
                     &CancellationToken::new(),
+                    None,
                     None,
                     "test",
                     CommandSite::Workspace(host.workspace_path()),
@@ -2111,7 +2118,10 @@ mod tests {
         let verdict = JudgeVerdict::judge_failed(err.as_ref());
         let trace = decision_trace("judge", None, Some(&verdict.reason));
         assert!(
-            trace.ends_with(&format!("judge={JUDGE_FAILED_REASON}")),
+            trace.ends_with(&format!(
+                "judge={}",
+                crate::engine::command_judge::JUDGE_FAILED_REASON
+            )),
             "{trace}"
         );
         assert!(!trace.contains("private-token"), "{trace}");
@@ -2131,6 +2141,7 @@ mod tests {
             category: None,
             summary: "Safe".to_string(),
             reason: "safe 0.90, reversible 0.05, irreversible 0.05".to_string(),
+            judge_failure: None,
         }));
         let trace = decision_trace(
             "judge",
@@ -2161,7 +2172,9 @@ mod tests {
         let event: ThreadEvent = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(serde_json::to_value(event).unwrap(), old);
         let mut traced = old;
-        traced["decision_trace"] = decision_trace("static", None, None).into();
+        traced["decision_trace"] = decision_trace("judge", None, Some("the judge failed")).into();
+        traced["judge_failure"] =
+            serde_json::json!({"reason": "The model is not served.", "permanent": true});
         let event: ThreadEvent = serde_json::from_value(traced.clone()).unwrap();
         assert_eq!(serde_json::to_value(event).unwrap(), traced);
     }
@@ -2171,16 +2184,11 @@ mod tests {
         let c = judged(Err("network down".into()));
         assert_eq!(c.lane, RiskLane::IrreversibleDanger);
         assert_eq!(c.category, Some(SideEffectCategory::Other));
-        assert!(c
-            .judge_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("network down")));
-        assert!(
-            c.summary
-                .as_deref()
-                .is_some_and(|s| s.contains("network down")),
-            "{c:?}"
-        );
+        let failure = c
+            .judge_failure
+            .expect("a failed call must explain why it asks");
+        assert!(!failure.permanent);
+        assert!(!failure.reason.contains("network down"));
     }
 
     #[test]

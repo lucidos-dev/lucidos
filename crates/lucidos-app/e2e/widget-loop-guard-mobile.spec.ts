@@ -1,7 +1,7 @@
 import { test, expect, Page } from './fixtures';
 import { randomUUID } from 'crypto';
 import { apiRequest, assertHealthy, gotoWithRetry, hideDashboardRail, navigateToApp } from './helpers';
-import { ensureHomeThread, psql } from './db-helpers';
+import { ensureHomeThread, projectOpenCard, psql } from './db-helpers';
 
 
 const OPTION_WIDGET_HEIGHT_PX = 48;
@@ -38,12 +38,12 @@ function seedThread(threadId: string, appId?: string): void {
     `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) `
       + `VALUES ('${randomUUID()}', 'MessageReceived', '{"text":"${MESSAGE_TEXT}","mode":"human","channel":"chat"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
     ...(appId ? [
-      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) `
+      projectOpenCard(`INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) `
         + `VALUES ('${randomUUID()}', 'UserQuestionAsked', '${JSON.stringify({
           tool_use_id: `tu-${threadId.slice(0, 8)}`,
           question: 'Which fare?',
           options: [{ id: 'a', label: 'This one', widget: { app_id: appId } }, { id: 'b', label: 'Neither' }],
-        })}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
+        })}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`),
     ] : []),
   ].join(';\n'));
 }

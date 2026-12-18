@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
 
-use crate::registry::Workspace;
 use crate::server::{gateway_router, GatewayState};
+use lucidos_gateway_base::registry::Workspace;
 
 const APP_ID: &str = "capability-probe";
 const STYLE: &str = ".probe{color:rebeccapurple}\n";
@@ -141,7 +141,10 @@ async fn serve_gateway(engine: &LiveEngine, slug: &str, token: &str) -> String {
         .expect("the e2e workspace has an engine socket");
     assert_eq!(
         state.engine_address(slug),
-        Some(crate::engine_hop::EngineAddress::at(socket, engine.port)),
+        Some(lucidos_gateway_base::engine_hop::EngineAddress::at(
+            socket,
+            engine.port
+        )),
         "the real adoption probe must install the registered engine socket",
     );
 
@@ -204,7 +207,7 @@ async fn an_app_frames_own_files_load_through_a_gateway() {
 
     let document = client
         .get(format!("{gateway}/{slug}/app/{APP_ID}/"))
-        .header(crate::auth::HEADER_LOCAL_TOKEN, &token)
+        .header(lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN, &token)
         .header("sec-fetch-dest", "iframe")
         .send()
         .await
@@ -298,7 +301,7 @@ async fn an_app_frames_own_files_load_through_a_gateway() {
         let removed = client
             .delete(format!("{gateway}/{slug}/api/v1/data/{path}"))
             .header("x-lucidos-device-id", "gateway-origin-chain")
-            .header(crate::auth::HEADER_LOCAL_TOKEN, &token)
+            .header(lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN, &token)
             .send()
             .await
             .expect("remove the disposable chain fixture");
@@ -351,7 +354,7 @@ async fn gateway_restore_origin_from_spawned_child(
     assert!(registered.status().is_success());
     let prefs = client
         .get(format!("{base}/api/v1/preferences"))
-        .header(crate::auth::HEADER_LOCAL_TOKEN, token)
+        .header(lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN, token)
         .send()
         .await
         .expect("read preferences")
@@ -388,7 +391,7 @@ async fn gateway_restore_origin_from_spawned_child(
         if !submitted.status().is_success() { return Err("child submission refused"); }
         for _ in 0..120 {
             let snapshot = client.get(format!("{base}/api/v1/threads/{thread}/events"))
-                .header(crate::auth::HEADER_LOCAL_TOKEN, token)
+                .header(lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN, token)
                 .send().await.map_err(|_| "read child events")?
                 .text().await.map_err(|_| "child events body")?;
             let snapshot: serde_json::Value = serde_json::from_str(&snapshot).map_err(|_| "child events JSON")?;
@@ -400,7 +403,7 @@ async fn gateway_restore_origin_from_spawned_child(
                         return if proof == serde_json::json!({ "verified": true, "workspace_id": "e2e-test", "source_thread_id": thread }) {
                             Ok(())
                         } else {
-                            crate::diagnostic_log::probe(format_args!("child proof: {proof}"));
+                            lucidos_gateway_base::diagnostic_log::probe(format_args!("child proof: {proof}"));
                             Err("gateway did not verify the engine-spawned child")
                         };
                     }
@@ -443,7 +446,7 @@ fn harness_stamp_key(workspace: &Path) -> (lucidos_gateway_stamp::StampKey, Stri
 /// registered with `origin`, through a real gateway router.
 async fn act_through_gateway(
     engine: &LiveEngine,
-    origin: crate::registry::WorkspaceOrigin,
+    origin: lucidos_gateway_base::registry::WorkspaceOrigin,
     request: lucidos_gateway_stamp::workspace_operation::ActRequest,
 ) -> (StatusCode, serde_json::Value) {
     use lucidos_gateway_stamp::workspace_operation::{
@@ -460,9 +463,9 @@ async fn act_through_gateway(
         dir: engine.workspace.to_str().expect("workspace path").into(),
         port: engine.port,
         database_url: None,
-        cleanup: crate::registry::WorkspaceCleanup {
+        cleanup: lucidos_gateway_base::registry::WorkspaceCleanup {
             origin,
-            created_by: Some(crate::registry::CreatedBy {
+            created_by: Some(lucidos_gateway_base::registry::CreatedBy {
                 workspace_id: "source".into(),
                 thread_id: "00000000-0000-0000-0000-000000000001".into(),
             }),
@@ -485,7 +488,7 @@ async fn act_through_gateway(
         caller_workspace: "source".into(),
         caller_thread_id: "00000000-0000-0000-0000-000000000001".into(),
         verdict: String::new(),
-        nonce: crate::auth::mint_credential().expect("a nonce"),
+        nonce: lucidos_gateway_base::auth::mint_credential().expect("a nonce"),
     };
     let digest = envelope.digest().expect("a digest");
     let stamp = signer.sign_now(Claim::WorkspaceOperation(envelope.claim(&digest)));
@@ -493,7 +496,10 @@ async fn act_through_gateway(
         .oneshot(
             axum::http::Request::post("/~/api/v1/workspace-operations")
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .header(crate::auth::HEADER_LOCAL_TOKEN, state.local_token())
+                .header(
+                    lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+                    state.local_token(),
+                )
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&SignedOperation { envelope, stamp }).expect("JSON"),
                 ))
@@ -515,7 +521,7 @@ async fn act_through_gateway(
 #[tokio::test]
 #[ignore = "needs a live engine; run through ./scripts/e2e-api.sh"]
 async fn an_owning_agent_acts_only_in_the_machine_made_workspace_it_created() {
-    use crate::registry::WorkspaceOrigin;
+    use lucidos_gateway_base::registry::WorkspaceOrigin;
     use lucidos_gateway_stamp::workspace_operation::{ActRequest, NOT_OWNING_AGENT};
     let engine = LiveEngine::from_env();
     let path = "artifacts/owning-agent-chain/probe.txt";

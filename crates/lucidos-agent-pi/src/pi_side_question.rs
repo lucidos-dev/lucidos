@@ -6,9 +6,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 
 use super::agent_runtime::{SessionCopyCost, SessionCopyReply, SpawnArgs};
-use super::pi::{launch, Launch, Launched};
+use super::pi::{fit_prompt_images, launch, Launch, Launched};
 use super::pi_gate::PROOF_KEY;
-use super::pi_parse::{content_text, side_question_message_error, str_of, NO_GATE_ERROR};
+use super::pi_parse::{
+    content_text, prompt_command, side_question_message_error, str_of, NO_GATE_ERROR,
+};
 use super::pi_profile::{session_file, PiProfile, SessionArgs};
 use super::pi_session_keys::{resolve_pi_wire_family, PiSessionKeys, PiWireFamily};
 use super::spawn_env::StderrTail;
@@ -17,7 +19,7 @@ use crate::engine::side_question_policy::{
     kept_reaching_for_tools, side_question_timeout_message, SIDE_QUESTION_INSTRUCTIONS,
     SIDE_QUESTION_MAX_TURNS,
 };
-use crate::engine::types::{ChatImage, ChatImageExt as _};
+use crate::engine::types::ChatImage;
 use crate::llm::model_registry::ModelRegistry;
 use crate::llm::ProviderKind;
 use crate::managed;
@@ -154,20 +156,10 @@ async fn ask_child(
                     if !proof_seen {
                         return Ok(Err(NO_GATE_ERROR.to_string()));
                     }
-                    let mut prompt = json!({
-                        "id": ASK_ID,
-                        "type": "prompt",
-                        "message": format!("{SIDE_QUESTION_INSTRUCTIONS}\n\n{question}"),
-                    });
-                    if !images.is_empty() {
-                        prompt["images"] = images
-                            .iter()
-                            .map(|image| {
-                                let fitted = image.clone().fit_for_llm();
-                                json!({ "type": "image", "data": fitted.base64, "mimeType": fitted.mime_type })
-                            })
-                            .collect();
-                    }
+                    let mut text = format!("{SIDE_QUESTION_INSTRUCTIONS}\n\n{question}");
+                    let images = fit_prompt_images(&mut text, images.to_vec()).await;
+                    let mut prompt = prompt_command(&text, &images);
+                    prompt["id"] = ASK_ID.into();
                     send(prompt).await?;
                 }
                 "tool_execution_start" => {

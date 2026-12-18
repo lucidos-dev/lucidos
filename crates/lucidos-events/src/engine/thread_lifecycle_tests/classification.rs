@@ -484,11 +484,11 @@ fn a_delegation_starts_a_turn_exactly_as_the_message_it_replaced() {
 }
 
 #[test]
-fn a_side_question_moves_nothing() {
+fn transcript_only_events_move_nothing() {
     use crate::engine::thread_events::ThreadEvent;
     let status_rules: std::collections::BTreeMap<&str, StatusTransition> =
         status_transitions().into_iter().collect();
-    for &event_type in ThreadEvent::SIDE_QUESTION_EVENT_TYPES {
+    for &event_type in ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES {
         assert_eq!(
             classify_event(event_type),
             Some(EventClass::Metadata),
@@ -496,7 +496,7 @@ fn a_side_question_moves_nothing() {
         );
         assert!(
             all_persisted_event_types().contains(&event_type),
-            "'{event_type}' must be persisted so the card survives reload"
+            "'{event_type}' must be persisted so the content survives reload"
         );
         assert!(
             !status_rules.contains_key(event_type),

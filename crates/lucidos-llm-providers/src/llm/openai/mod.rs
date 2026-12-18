@@ -17,7 +17,7 @@ use crate::llm::model_registry::gpt_version;
 use crate::llm::provider::{
     LlmProvider, LlmResponse, Message, ModelSelection, TokenCallback, ToolCall, ToolDefinition,
 };
-use crate::llm::usage_wire;
+use crate::llm::{not_served, usage_wire, ProviderError, ProviderKind};
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,6 +82,20 @@ pub struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    fn http_failure(
+        &self,
+        status: u16,
+        body: &str,
+        attempt: u32,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        let label = self.provider_kind.label();
+        // INVARIANT: Copilot refusals must not trigger metered fallback (ADR 0836).
+        if self.provider_kind == ProviderKind::GitHubCopilot {
+            return Box::new(ProviderError::from_http(label, status, body).with_attempts(attempt));
+        }
+        not_served::failure(label, status, body, attempt)
+    }
+
     /// Build the direct-OpenAI provider (`api.openai.com`); returns `Err` if the
     /// reqwest builder rejects the configuration so the engine can fail at
     /// startup with a logged reason. Thin wrapper over [`new_with_base_url`] that

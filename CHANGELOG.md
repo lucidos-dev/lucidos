@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.69.0 — 2026-12-18
+
+### Added
+
+- **GPT-6.3 Astra and Persistent reasoning.** Select GPT-6.3 Astra for chat or opt into it in Codex, including Codex Persistent reasoning effort.
+- **Gemini 4 Hydrogen.** Use Gemini 4 Hydrogen in chat and Pi on Vertex; deprecated Gemini models are retired automatically.
+- **Observing mode for event hooks.** Arm event hooks in observing mode (`--observe` or in the UI) to run them asynchronously with a 7-day observation summary without blocking actions.
+- **Route-aware Pi efforts and metered-billing gate.** Pi effort options and defaults match the serving route, and switching a plan-routed Pi thread to metered billing requires owner confirmation.
+- **Live pending approval confirmations.** Paired devices show pending approval confirmations live above the paired-devices list, with copy buttons for approval codes and commands.
+- **In-modal passkey re-enrollment.** Re-enroll a passkey directly inside the approval modal, with WebAuthn passkeys scoped by relying-party ID.
+- **Filtered and grouped intelligence ladders.** Settings > Intelligence groups ladder rows by model, lets you filter the list, and displays supported catalogue efforts as off-ladder rows you can enable directly.
+- **Keyboard shortcuts and header Tab navigation.** New shortcuts cover drawer grouping, shell controls, and file and app preview actions, and desktop header controls participate in pane Tab rings.
+- **Trigger coding-agent start permissions.** Triggers that launch a coding agent request authorization through a permission card before creating the thread.
+- **Notify When Needed prompt on push setup.** Enabling push notifications offers to install the Notify When Needed plugin, with a per-workspace decline option.
+- **Self-contained installer with signed checksums.** `install.sh` and `uninstall.sh` inline their helper libraries with no extra script fetches, and `install.sh` verifies each release's signed `SHA256SUMS` manifest.
+
+### Fixed
+
+- **Command-judge failure surfacing and permission cards.** Unavailable command-judge models surface clearly in permission cards, transcripts, and notifications without falling back to metered Copilot routes, permission cards keep their Grant and run again and Dismiss labels, and script retries report outcomes cleanly.
+- **MCP images in chat.** Image content returned by MCP tools is passed to the Lucidos Agent, with per-round image limits enforced and unsent images named.
+- **Pasted and attached images.** All pasteable image formats are accepted, oversized images are resized before reaching chat, tools, or coding agents, and transparent images keep their transparency.
+- **Coding-agent questions and turn attribution.** Coding-agent questions arrive as prepared question cards without blocking the shell, and chat turn headers preserve backend attribution across handoffs and paged history.
+- **Desktop update tracking across restarts.** Desktop update progress stays alive across gateway restarts and heartbeat gaps without false update-failure toasts.
+- **Voice calls.** Voice calls avoid false "not answering" notices, ignore brief background sounds, time live captions to audio playback, flush trailing audio on hang-up, and handle spoken multi-select and delegation retries cleanly.
+- **Interrupted Apply recovery.** An Apply interrupted by a restart recovers automatically on boot, and Apply All outcomes stay scoped to their submitting batch.
+- **Review unread landing and resumed triggers.** Opening a thread from Review lands on the first unread read-request turn, and triggers resumed after a permission card stay running.
+- **Copilot patch gating and stray thinking.** Copilot `apply_patch` steps verify target paths and name affected files before worktree approval, and thinking indicators settle when an allowed tool moves past its card.
+- **Model metering and provider validation.** Model usage is metered across direct HTTP paths with unknown cost shown in the context viewer, chat and trigger picks validate against the pinned provider, and CLI ladder edits honour `--to` for remote workspaces.
+- **Gemini narration and coding-agent idle deadlock.** Suppressed stray Gemini tool-call narration on OpenAI Chat Completions and fixed a session lock deadlock when a coding-agent thread transitions to idle.
+- **Approval confirmations and diagnostics dialogs.** Pending approval confirmations survive refreshes and cancellations with current device names, and diagnostic requests stay bound to their dialog lifecycle.
+- **Settings search and UI labels.** Coding-agent Settings search terms, hints, and refusal messages match the current Settings labels and `>` paths.
+- **Collapsed chat replies.** Chat answers, drafts, and tables appear in the final reply or question card message so they stay visible when the full-response view is off.
 ## v0.68.1 — 2026-12-11
 
 ### Fixed

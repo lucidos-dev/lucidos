@@ -8,14 +8,17 @@
 #   scripts/measure-engine-build.sh [--cold] [--packages "<pkg> ..."]
 #                                   [--out <dir>] [--compare <results.tsv> --match-jobs]
 #                                   [--only "<step> ..."] [--fix-commit <rev>]
-#                                   [--probe-set agents|core|stack] [--sample-host-rss]
+#                                   [--probe-set agents|core|stack|kernel|gateway] [--sample-host-rss]
+#                                   [--probe-side before|after] [--check-probes]
 #                                   [--per-crate] [--jobs-share N] [--record-lab]
+#                                   [--gate <limits.tsv>]
 #
 #   --cold       Also time cold builds in a fresh temporary target dir.
 #   --packages   The engine packages to build and test. Default: lucidos-engine.
 #                A split phase lists every tier crate here.
 #   --out        Where results.tsv and the cargo timing reports go.
 #   --compare    A results.tsv from an earlier run. Compares wall time and peak RSS.
+#                A gateway comparison needs both runs in the same probe order.
 #   --match-jobs Use the recorded job count per step. Use on the same host.
 #   --only       Space- or comma-separated step names. Use local_release_warm,
 #                local_release_comment and local_release_landing for gateway builds.
@@ -26,6 +29,16 @@
 #   --probe-set agents  Measure the agent crate split's upper and lower modules.
 #   --probe-set core    Measure the core split's mid-tier, core, and control modules.
 #   --probe-set stack   Follow the Phase 8 probes and build the engine binary.
+#   --probe-set kernel  Measure the kernel extraction and its controls.
+#   --probe-side        Select the before or after paths for kernel probes.
+#   --check-probes      Insert all probes and restore them without building.
+#   --probe-set gateway Measure the gateway crates from GATEWAY_PROBES. Needs
+#                       --cold and --per-crate, and runs three samples. Each
+#                       step records the median wall time and the median of
+#                       each sample's largest single rustc RSS.
+#   --gate       With --compare: fail on a missing row, a missing sample,
+#                another probe order, a job count mismatch or a missed limit. Each limits row is
+#                `<step> <max wall ratio> <max rustc RSS ratio or ->`.
 #   --per-crate         Write per-workspace-target wall time and RSS TSVs.
 #   --jobs-share        Run with N Cargo jobs, within the build slot.
 #   --sample-host-rss   Sample total rustc and clippy-driver RSS twice a second.
@@ -63,10 +76,14 @@ MATCH_JOBS=0
 ONLY=""
 FIX_COMMIT=""
 PROBE_SET=""
+PROBE_SIDE=""
+CHECK_PROBES=0
 SAMPLE_HOST_RSS=0
 PER_CRATE=0
 JOBS_SHARE=""
 RECORD_LAB=0
+GATE=""
+GATEWAY_SAMPLES=3
 BENCHMARK_ARGS=("$@")
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -79,9 +96,12 @@ while [ $# -gt 0 ]; do
         --only) ONLY="${2:?--only needs step names}"; ONLY="${ONLY//,/ }"; shift 2 ;;
         --fix-commit) FIX_COMMIT="${2:?--fix-commit needs a value}"; shift 2 ;;
         --probe-set) PROBE_SET="${2:?--probe-set needs a value}"; shift 2 ;;
+        --probe-side) PROBE_SIDE="${2:?--probe-side needs a value}"; shift 2 ;;
+        --check-probes) CHECK_PROBES=1; shift ;;
         --sample-host-rss) SAMPLE_HOST_RSS=1; shift ;;
         --per-crate) PER_CRATE=1; shift ;;
         --jobs-share) JOBS_SHARE="${2:?--jobs-share needs a value}"; shift 2 ;;
+        --gate) GATE="${2:?--gate needs a limits file}"; shift 2 ;;
         -h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
         *) echo "measure-engine-build.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -117,8 +137,51 @@ case "$PROBE_SET" in
             "src/engine/chat/mod.rs"
             "src/api/threads/mod.rs"
         ) ;;
+    kernel)
+        PROBE_TAILS=(
+            "src/engine/types.rs"
+            "src/engine/thread_users.rs"
+            change_summary_consumer spawn_consumer agent_drafts todo_consumer
+        ) ;;
+    gateway)
+        # One row per probe and revision: <id> <package> <path> <test module or ->.
+        # Exactly one row per id must name a tracked file of its package.
+        GATEWAY_PROBES=(
+            "server lucidos-gateway crates/lucidos-gateway/src/server.rs tests"
+            "relay lucidos-gateway crates/lucidos-gateway/src/relay.rs -"
+            "trash lucidos-gateway crates/lucidos-gateway/src/trash.rs -"
+            "trash lucidos-gateway-storage crates/lucidos-gateway-storage/src/trash.rs -"
+            "release_check lucidos-gateway crates/lucidos-gateway/src/release_check.rs -"
+            "release_check lucidos-gateway-releases crates/lucidos-gateway-releases/src/release_check.rs -"
+            "slowness lucidos-gateway crates/lucidos-gateway/src/slowness/mod.rs -"
+            "slowness lucidos-gateway-diagnostics crates/lucidos-gateway-diagnostics/src/slowness/mod.rs -"
+            "auth lucidos-gateway crates/lucidos-gateway/src/auth.rs -"
+            "auth lucidos-gateway-base crates/lucidos-gateway-base/src/auth.rs -"
+        )
+        PROBE_TAILS=()
+        if [ "$CHECK_PROBES" -eq 0 ] && { [ "$COLD" -ne 1 ] || [ "$PER_CRATE" -ne 1 ] || [ "$MATCH_JOBS" -eq 1 ] || [ "$RECORD_LAB" -eq 1 ]; }; then
+            echo "--probe-set gateway needs --cold and --per-crate, without --match-jobs or --record-lab" >&2
+            exit 2
+        fi ;;
     *) echo "unknown probe set: $PROBE_SET" >&2; exit 2 ;;
 esac
+case "$PROBE_SET:$PROBE_SIDE" in
+    kernel:before | kernel:after | stack:before | stack:after) ;;
+    kernel:* | stack:?*) echo "--probe-side must be before or after" >&2; exit 2 ;;
+    *:?*) echo "--probe-side is only supported with --probe-set kernel or stack" >&2; exit 2 ;;
+    *) ;;
+esac
+if [ "$PROBE_SET" = kernel ]; then
+    if [ -n "$PACKAGES" ]; then
+        echo "--probe-set kernel uses a fixed package list" >&2
+        exit 2
+    fi
+    PACKAGES="lucidos-engine lucidos-engine-boot lucidos-api-threads lucidos-agent-loop lucidos-engine-bin"
+fi
+if [ -n "$GATE" ] && { [ -z "$COMPARE" ] || [ ! -s "$GATE" ]; }; then
+    echo "--gate needs --compare and a nonempty limits file" >&2
+    exit 2
+fi
 
 if [ -n "$JOBS_SHARE" ]; then
     if [[ ! "$JOBS_SHARE" =~ ^[1-9][0-9]*$ ]] || [ "$MATCH_JOBS" -eq 1 ]; then
@@ -144,12 +207,22 @@ if [ -n "$COMPARE" ] && { [ ! -s "$COMPARE" ] || [ "$COMPARE" = "$RESULTS" ]; };
     echo "--compare needs a separate, nonempty results file" >&2
     exit 2
 fi
+# Refuse an old baseline before the hour of cold builds, not after.
+if [ "$PROBE_SET" = gateway ] && [ -n "$COMPARE" ] && ! measure_probe_order_check "$COMPARE"; then
+    exit 2
+fi
 if [ "$MATCH_JOBS" -eq 1 ] && [ -z "$COMPARE" ]; then
     echo "--match-jobs requires --compare" >&2
     exit 2
 fi
 if [ -z "$PACKAGES" ]; then
-    if [ "$PROBE_SET" = stack ]; then
+    if [ "$PROBE_SET" = gateway ]; then
+        PACKAGES="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c '
+import json, sys
+names = (p["name"] for p in json.load(sys.stdin)["packages"])
+print(" ".join(sorted(n for n in names if n == "lucidos-gateway" or n.startswith("lucidos-gateway-"))))
+')" || exit 1
+    elif [ "$PROBE_SET" = stack ]; then
         # The tier map is introduced with the stack guardrails.
         if [ -f crates/crate-tiers.tsv ]; then
             PACKAGES="$(awk '$3 == "engine" || $3 == "leaf" {print $1}' crates/crate-tiers.tsv)" || exit 1
@@ -183,17 +256,99 @@ if [ "$RECORD_LAB" -eq 1 ]; then
     fi
 fi
 
-: > "$RESULTS" || exit 1
+compare_results() {
+    echo
+    if [ "$PROBE_SET" = gateway ]; then
+        measure_probe_order_check "$COMPARE" "$RESULTS" || return 1
+    fi
+    echo "change against $COMPARE:"
+    awk -F'\t' '
+        function delta(label, old, new) {
+            return old + 0 > 0 && new + 0 > 0 ? sprintf("  %s %+6.1f%%", label, 100 * (new - old) / old) : ""
+        }
+        NR == FNR { before[$1] = $2; cores[$1] = $3; rss[$1] = $4; host[$1] = $5; rustc[$1] = $6; next }
+        $1 in before {
+            if (cores[$1] != $3) {
+                printf "%s: cores %s -> %s, not comparable\n", $1, cores[$1], $3 > "/dev/stderr"
+                mismatch = 1
+                next
+            }
+            if (before[$1] > 0) {
+                note = delta("RSS", rss[$1], $4) delta("host RSS", host[$1], $5) delta("rustc RSS", rustc[$1], $6)
+                printf "%-34s %8.1fs -> %8.1fs  %+6.1f%%%s\n", $1, before[$1], $2, 100 * ($2 - before[$1]) / before[$1], note
+            }
+        }
+        END { if (mismatch) exit 2 }
+    ' "$COMPARE" "$RESULTS" || return
+    [ -z "$GATE" ] || measure_gate "$COMPARE" "$RESULTS" "$GATE" "$GATEWAY_SAMPLES"
+}
+
+# Run each gateway sample as its own invocation, then record the medians.
+if [ "$PROBE_SET" = gateway ] && [ "$CHECK_PROBES" -eq 0 ] && [ -z "${MEASURE_GATEWAY_SAMPLE:-}" ]; then
+    sample_args=(--cold --per-crate --probe-set gateway --packages "$PACKAGES")
+    [ -z "$ONLY" ] || sample_args+=(--only "$ONLY")
+    [ -z "$JOBS_SHARE" ] || sample_args+=(--jobs-share "$JOBS_SHARE")
+    printf 'sample\tstep\tpackage\ttarget_name\ttarget_type\twall_seconds\tpeak_rss_kib\n' > "$OUT_DIR/crates.tsv"
+    : > "$OUT_DIR/samples.tsv"
+    for ((sample = 1; sample <= GATEWAY_SAMPLES; sample++)); do
+        pass="$OUT_DIR/sample-$sample"
+        MEASURE_GATEWAY_SAMPLE="$sample" "$SCRIPT_DIR/measure-engine-build.sh" "${sample_args[@]}" --out "$pass" || exit $?
+        cut -f 1-4,6 "$pass/results.tsv" >> "$OUT_DIR/samples.tsv"
+        while IFS=$'\t' read -r name _; do
+            awk -F '\t' -v s="$sample" -v n="$name" 'NR > 1 { print s "\t" n "\t" $0 }' "$pass/$name.crates.tsv" >> "$OUT_DIR/crates.tsv"
+        done < "$pass/results.tsv"
+    done
+    # A step's row carries its sample count and probe order, so a short step or
+    # an old baseline cannot pass the gate. One sample with no rustc RSS makes
+    # the step's rustc RSS zero, which the gate reads as missing.
+    python3 - "$OUT_DIR/samples.tsv" "$MEASURE_PROBE_ORDER" > "$RESULTS" <<'PY' || exit 1
+import statistics, sys
+def median_or(values, missing):
+    return int(statistics.median(values)) if all(values) else missing
+def kib(value):
+    return int(value) if value.isdigit() else 0
+rows = {}
+for line in open(sys.argv[1]):
+    name, secs, cores, rss, rustc = line.rstrip("\n").split("\t")
+    rows.setdefault(name, []).append((float(secs), cores, kib(rss), kib(rustc)))
+for name, samples in rows.items():
+    cores = {c for _, c, _, _ in samples}
+    print(name, f"{statistics.median(s for s, _, _, _ in samples):.2f}",
+          cores.pop() if len(cores) == 1 else "?",
+          median_or([r for _, _, r, _ in samples], "?"), "?",
+          median_or([r for _, _, _, r in samples], 0), len(samples),
+          sys.argv[2], sep="\t")
+PY
+    cat "$RESULTS"
+    [ -z "$COMPARE" ] || compare_results
+    exit $?
+fi
+
 BUILD_ARGS=("${PKG_ARGS[@]}")
 TEST_ARGS=(--lib)
-if [ "$PROBE_SET" = stack ]; then
-    BUILD_ARGS=(-p lucidos-engine-bin)
-    TEST_ARGS=()
-fi
+case "$PROBE_SET" in
+    stack) BUILD_ARGS=(-p lucidos-engine-bin); TEST_ARGS=() ;;
+    kernel) BUILD_ARGS=(-p lucidos-engine-bin); TEST_ARGS=(--lib --tests) ;;
+    gateway) TEST_ARGS=(--lib --bins) ;;
+esac
+
+rooted_probe() { # <before path under engine/src/engine> <after path under crates>
+    local path="crates/lucidos-engine/src/engine/$1"
+    if [ "$PROBE_SIDE" = after ]; then path="crates/$2"; fi
+    if [ -f "$path" ]; then git ls-files -- "$path"; fi
+}
 
 probe_file() {
     local tail="$1"
     local paths preferred=""
+    if [ "$PROBE_SET" = kernel ]; then
+        case "$tail" in
+            change_summary_consumer) rooted_probe "$tail.rs" "lucidos-engine-boot/src/engine/$tail.rs"; return ;;
+            spawn_consumer) rooted_probe engine_impl/construction.rs lucidos-engine-boot/src/engine/spawn_request_consumer.rs; return ;;
+            agent_drafts) rooted_probe "$tail.rs" "lucidos-api-threads/src/engine/$tail.rs"; return ;;
+            todo_consumer) rooted_probe "$tail.rs" "lucidos-agent-loop/src/engine/$tail.rs"; return ;;
+        esac
+    fi
     paths="$(git ls-files "crates/lucidos-*/$tail")" || return
     case "$tail" in
         src/engine/thread_events/mod.rs) preferred="crates/lucidos-events/$tail" ;;
@@ -217,15 +372,52 @@ probe_file() {
     fi
 }
 
+probe_name() {
+    case "$1" in
+        */mod.rs) basename "$(dirname "$1")" ;;
+        *) basename "$1" .rs ;;
+    esac
+}
+
 PROBE_FILES=()
-for tail in "${PROBE_TAILS[@]}"; do
+PROBE_NAMES=()
+PROBE_MODULES=()
+for tail in ${PROBE_TAILS[@]+"${PROBE_TAILS[@]}"}; do
     match="$(probe_file "$tail")" || exit 1
-    if [ -z "$match" ] || [[ "$match" == *$'\n'* ]]; then
-        echo "measure-engine-build.sh: expected exactly one tracked file for $tail" >&2
+    if [ -z "$match" ] || [[ "$match" == *$'\n'* ]] || [ ! -f "$match" ]; then
+        echo "measure-engine-build.sh: expected exactly one tracked file for $tail ${PROBE_SIDE:+($PROBE_SIDE)}" >&2
         exit 2
     fi
     PROBE_FILES+=("$match")
+    PROBE_NAMES+=("$(probe_name "$tail")")
+    module=""
+    if [ "$tail" = src/runtime/mod.rs ] && [ "$match" != crates/lucidos-runtime/src/runtime/mod.rs ]; then
+        module=tests
+    fi
+    PROBE_MODULES+=("$module")
 done
+if [ "$PROBE_SET" = gateway ]; then
+    for id in $(printf '%s\n' "${GATEWAY_PROBES[@]}" | awk '{print $1}' | awk '!seen[$0]++'); do
+        match=""
+        for row in "${GATEWAY_PROBES[@]}"; do
+            read -r row_id package path module <<< "$row"
+            [ "$row_id" = "$id" ] && [ -n "$(git ls-files -- "$path")" ] || continue
+            if [[ "$path" != "crates/$package/"* ]] || [ -n "$match" ]; then
+                echo "measure-engine-build.sh: probe $id needs exactly one tracked file of its package" >&2
+                exit 2
+            fi
+            match="$path"
+            PROBE_FILES+=("$path")
+            PROBE_NAMES+=("$id")
+            [ "$module" != - ] || module=""
+            PROBE_MODULES+=("$module")
+        done
+        if [ -z "$match" ]; then
+            echo "measure-engine-build.sh: no tracked file for gateway probe $id" >&2
+            exit 2
+        fi
+    done
+fi
 
 if ! git diff --quiet HEAD -- "${PROBE_FILES[@]}"; then
     echo "measure-engine-build.sh: a probe file has uncommitted changes:" >&2
@@ -253,13 +445,19 @@ trap clean_up EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-probe() { # <file>
+probe() { # <file> [test module]
     PROBE_SEQ=$((PROBE_SEQ + 1))
-    case "$1" in
-        */src/runtime/mod.rs) measure_probe "$1" "$PROBE_SEQ" tests ;;
-        *) measure_probe "$1" "$PROBE_SEQ" ;;
-    esac
+    measure_probe "$1" "$PROBE_SEQ" ${2:+"$2"}
 }
+
+if [ "$CHECK_PROBES" -eq 1 ]; then
+    for file in "${PROBE_FILES[@]}"; do probe "$file" || exit 1; done
+    git restore -- "${PROBE_FILES[@]}" || exit 1
+    PROBE_SEQ=0
+    exit 0
+fi
+
+: > "$RESULTS" || exit 1
 
 # Run inside the slot so queue time is excluded from the samples.
 sample_host_rss() {
@@ -277,12 +475,14 @@ step() { # <name> <command...>
     local log="$OUT_DIR/$name.log"
     local report="${CARGO_TARGET_DIR:-target}/cargo-timings/cargo-timing.html"
     local time_flag=-v jobs
-    if [ "$MATCH_JOBS" -eq 1 ]; then
+    if [ "$MATCH_JOBS" -eq 1 ] && [[ "$name" != prepare_* ]]; then
         jobs="$(awk -F '\t' -v name="$name" '$1 == name && $3 ~ /^[1-9][0-9]*$/ { print $3; exit }' "$COMPARE")"
-        if [ -n "$jobs" ]; then
-            local CARGO_BUILD_JOBS="$jobs"
-            export CARGO_BUILD_JOBS
+        if [ -z "$jobs" ]; then
+            echo "--match-jobs: no numeric job count for $name in $COMPARE" >&2
+            exit 2
         fi
+        local CARGO_BUILD_JOBS="$jobs"
+        export CARGO_BUILD_JOBS
     fi
     [ "$(uname -s)" != Darwin ] || time_flag=-l
     local wrapper_out=""
@@ -317,11 +517,13 @@ step() { # <name> <command...>
             time "$@"
         ' _ "$SAMPLE_HOST_RSS" "$OUT_DIR/$name.rss" "${rss_timer[@]}" "$@" > "$log" 2>&1
     local rc=$?
+    local rustc_rss="?"
     if [ -n "$wrapper_out" ]; then
         {
             printf 'package\ttarget_name\ttarget_type\twall_seconds\tpeak_rss_kib\n'
             find "$MEASURE_RUSTC_DIR" -name '*.tsv' -exec cat {} + | LC_ALL=C sort
         } > "$wrapper_out"
+        rustc_rss="$(awk -F '\t' '$5 + 0 > peak { peak = $5 } END { print peak ? peak : "?" }' "$wrapper_out")"
         rm -rf "$MEASURE_RUSTC_DIR"
     fi
     local secs
@@ -348,7 +550,7 @@ step() { # <name> <command...>
         host_rss="$(awk '$1 > peak { peak = $1 } END { print peak + 0 }' "$OUT_DIR/$name.rss")"
     fi
     if [[ "$name" != prepare_* ]]; then
-        printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$secs" "${cores:-?}" "${rss:-?}" "$host_rss" >> "$RESULTS"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$secs" "${cores:-?}" "${rss:-?}" "$host_rss" "$rustc_rss" >> "$RESULTS"
     fi
     printf '%-34s %8ss  %3s cores  %s KiB peak RSS  %s KiB host RSS\n' \
         "$name" "$secs" "${cores:-?}" "${rss:-?}" "$host_rss"
@@ -370,7 +572,7 @@ echo "results:  $RESULTS"
 if [ "$COLD" -eq 1 ]; then
     COLD_TARGET="$(mktemp -d "$PROJECT_DIR/target/measure-engine-build-target.XXXXXX")"
     if selected cold_build; then CARGO_TARGET_DIR="$COLD_TARGET" run_build cold_build; fi
-    if selected cold_clippy; then CARGO_TARGET_DIR="$COLD_TARGET" run_clippy cold_clippy; fi
+    if [ "$PROBE_SET" != gateway ] && selected cold_clippy; then CARGO_TARGET_DIR="$COLD_TARGET" run_clippy cold_clippy; fi
     rm -rf "$COLD_TARGET"
     COLD_TARGET="$(mktemp -d "$PROJECT_DIR/target/measure-engine-build-target.XXXXXX")"
     if selected cold_test; then CARGO_TARGET_DIR="$COLD_TARGET" run_test cold_test; fi
@@ -378,15 +580,8 @@ if [ "$COLD" -eq 1 ]; then
     COLD_TARGET=""
 fi
 
-probe_name() {
-    case "$1" in
-        */mod.rs) basename "$(dirname "$1")" ;;
-        *) basename "$1" .rs ;;
-    esac
-}
-
 run_stack_probes() {
-    local mode="$1" file name
+    local mode="$1" i name
     local warmed=0
     if selected "warm_$mode"; then
         run_"$mode" "warm_$mode"
@@ -397,14 +592,14 @@ run_stack_probes() {
         run_build noop_build
         warmed=1
     fi
-    for file in "${PROBE_FILES[@]}"; do
-        name="edit_$(probe_name "$file")_$mode"
+    for i in "${!PROBE_FILES[@]}"; do
+        name="edit_${PROBE_NAMES[$i]}_$mode"
         if selected "$name"; then
             if [ "$warmed" -eq 0 ]; then
                 prepare_warm "$mode"
                 warmed=1
             fi
-            probe "$file" || exit 1
+            probe "${PROBE_FILES[$i]}" "${PROBE_MODULES[$i]}" || exit 1
             run_"$mode" "$name"
         fi
     done
@@ -414,10 +609,13 @@ run_stack_probes() {
     fi
 }
 
-if [ "$PROBE_SET" = stack ]; then
+if [ "$PROBE_SET" = stack ] || [ "$PROBE_SET" = kernel ] || [ "$PROBE_SET" = gateway ]; then
     # Keep consecutive builds in the same Cargo mode. Interleaving modes
-    # can carry a second file edit into the timed build.
-    for mode in build test clippy; do run_stack_probes "$mode"; done
+    # can carry a second file edit into the timed build. Clippy covers the
+    # whole workspace, so it says nothing about the gateway.
+    MODES="build test clippy"
+    [ "$PROBE_SET" != gateway ] || MODES="build test"
+    for mode in $MODES; do run_stack_probes "$mode"; done
 else
     if selected warm_build; then run_build warm_build; fi
     if selected warm_test; then run_test warm_test; fi
@@ -426,12 +624,11 @@ else
         if [ "$RECORD_LAB" -eq 1 ] && ! selected warm_build; then prepare_warm build; fi
         run_build noop_build
     fi
-    for file in "${PROBE_FILES[@]}"; do
-        module="$(probe_name "$file")"
+    for i in "${!PROBE_FILES[@]}"; do
         for mode in build test clippy; do
-            if selected "edit_${module}_$mode"; then
-                probe "$file" || exit 1
-                run_"$mode" "edit_${module}_$mode"
+            if selected "edit_${PROBE_NAMES[$i]}_$mode"; then
+                probe "${PROBE_FILES[$i]}" "${PROBE_MODULES[$i]}" || exit 1
+                run_"$mode" "edit_${PROBE_NAMES[$i]}_$mode"
             fi
         done
     done
@@ -439,10 +636,9 @@ fi
 
 RELEASE_PROBES=()
 if [ "$PROBE_SET" = stack ] && [ -n "$ONLY" ]; then
-    for file in "${PROBE_FILES[@]}"; do
-        module="$(probe_name "$file")"
-        if selected "local_release_$module"; then
-            RELEASE_PROBES+=("$file")
+    for i in "${!PROBE_FILES[@]}"; do
+        if selected "local_release_${PROBE_NAMES[$i]}"; then
+            RELEASE_PROBES+=("${PROBE_FILES[$i]}")
         fi
     done
 fi
@@ -551,15 +747,5 @@ if [ ! -s "$RESULTS" ]; then
 fi
 
 if [ -n "$COMPARE" ]; then
-    echo
-    echo "change against $COMPARE:"
-    awk -F'\t' 'NR == FNR { before[$1] = $2; cores[$1] = $3; rss[$1] = $4; host[$1] = $5; next }
-        ($1 in before) && before[$1] > 0 {
-            note = (cores[$1] == $3) ? "" : sprintf("  (cores %s -> %s, not comparable)", cores[$1], $3)
-            if (rss[$1] > 0 && rss[$1] != "?" && $4 > 0 && $4 != "?")
-                note = note sprintf("  RSS %+6.1f%%", 100 * ($4 - rss[$1]) / rss[$1])
-            if (host[$1] + 0 > 0 && $5 + 0 > 0)
-                note = note sprintf("  host RSS %+6.1f%%", 100 * ($5 - host[$1]) / host[$1])
-            printf "%-34s %8.1fs -> %8.1fs  %+6.1f%%%s\n", $1, before[$1], $2, 100 * ($2 - before[$1]) / before[$1], note
-        }' "$COMPARE" "$RESULTS"
+    compare_results || exit $?
 fi

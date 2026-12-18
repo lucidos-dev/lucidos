@@ -420,8 +420,11 @@ impl ChatPort for ChatServiceImpl {
         thread_id: Uuid,
         pick: ResolvedModelSelection,
         actor: Option<MessageOrigin>,
+        require_ladder_pick: bool,
     ) -> Result<ChatSettingsOutcome, BoxError> {
-        engine.record_chat_settings(thread_id, pick, actor).await
+        engine
+            .record_chat_settings(thread_id, pick, actor, require_ladder_pick)
+            .await
     }
 
     async fn mid_turn_override_differs(
@@ -494,6 +497,15 @@ impl ChatPort for ChatServiceImpl {
             .await
     }
 
+    async fn judge_prose_handoff(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        reply: &str,
+    ) -> bool {
+        crate::engine::turn_end::prose_handoff::judge_prose_handoff(engine, thread_id, reply).await
+    }
+
     async fn gate_chat_turn_end(
         &self,
         engine: &LucidosEngine,
@@ -544,7 +556,7 @@ impl ChatPort for ChatServiceImpl {
         pool: &PgPool,
         thread_id: Uuid,
         tool_use_id: &str,
-        questions: &serde_json::Value,
+        card: crate::engine::permission::prepare::ResolvedCard<'_>,
         message: Option<&str>,
         round: Option<ChatRound<'_>>,
     ) -> Option<QuestionCardRefusal> {
@@ -552,7 +564,7 @@ impl ChatPort for ChatServiceImpl {
             pool,
             thread_id,
             tool_use_id,
-            questions,
+            card,
             message,
             round,
         )

@@ -5,18 +5,25 @@ import { AWAIT_EVENT_TOOL, waitReentryReason } from './event-waits';
 import { displayModelName, exchangeHasCCContent, exchangeQuietReply, isAgentReplyText, isChangeLifecycleEvent, exchangeResponseText, apiCallIdOf, parentToolUseIdOf } from './exchange';
 import { describeCCTool, describeEngineTool, fullCommandForCCTool, fullCommandForEngineTool } from './tool-descriptions';
 import { TERMINAL_EVENT_TYPES, VOICE_ONLY_STEP_TYPES, cardReleasesHeldMessages, exchangeHoldsNoTurn, isCallBoundary, isLiveCallRow, isLiveReplyRow, isLiveUtteranceRow, isSettledLiveUtterance, isUningestedMessage, opensAwaitingAnswer, toolUseIdOf } from './exchange-grouping';
-import { IDLE_ENGINE_RESTART_INTERRUPT_REASON, isChildNote, isEngineDownAbort, isRedirectCancel, isSwitchTeardownAbort, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
+import { CONTINUATION_AUTO_RECOVERY_REASON, IDLE_ENGINE_RESTART_INTERRUPT_REASON, isChildNote, isEngineDownAbort, isRedirectCancel, isSwitchTeardownAbort, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
 import { exchangeError } from './exchange-anchors';
 import type { ExchangeStatus } from '../exchange-status';
 import type { ContextAssembledData, ContextCapture, ContextSection, RecalledMemory, ResponseEvent, Step, StepOutcome } from '../types';
 import type { Exchange } from './exchange';
-import type { FireRetry, RetrySkipReason, SessionContinuity } from '../../generated/thread-event-wire';
+import type { FireRetry, RetrySkipReason, ScriptTriggerRetryOutcome, SessionContinuity } from '../../generated/thread-event-wire';
 import type { ActorMode, EventSubscription, EventWaitCancelCause, MessageOrigin, SequencedEvent, StoredEvent, ThreadEvent } from './thread-event-types';
 
 export function triggerRunInterruption(exchange: Exchange): Extract<StoredEvent, { type: 'TriggerRunInterrupted' }> | undefined {
   if (exchange.userEvent.type === 'TriggerRunInterrupted') return exchange.userEvent;
   const step = exchange.steps.find(step => step.event.type === 'TriggerRunInterrupted');
   return step?.event.type === 'TriggerRunInterrupted' ? step.event : undefined;
+}
+
+export function scriptRetryCopy(outcome: ScriptTriggerRetryOutcome): string {
+  switch (outcome.kind) {
+    case 'success': return `**Retry completed (exit 0)**\n\n${outcome.summary}`;
+    case 'failure': return `Retry failed: ${outcome.reason}`;
+  }
 }
 
 const RETRY_SKIP_SENTENCE: Record<RetrySkipReason, string> = {
@@ -236,6 +243,7 @@ export function capturedEventToData(
     tools: snap.tools ?? [],
     estimated_total_tokens: snap.estimated_total_tokens,
     usage: snap.usage,
+    cost_unknown: snap.cost_unknown,
     trimmed: snap.trimmed ?? false,
     sections_stripped: snap.sections_stripped,
     event_id: eventId,
@@ -417,6 +425,11 @@ export function exchangeSteps(exchange: Exchange, isLast = true, threadIdle = fa
       case 'ResponseCanceled': case 'ResponseAborted': case 'ResponseFailed':
         terminal = 'unclean';
         break;
+      case 'ContinuationRequested':
+        if (event.reason === CONTINUATION_AUTO_RECOVERY_REASON && terminal === null) {
+          terminal = 'unclean';
+        }
+        break;
       case 'CodingAgentThoughtStreamed': {
         const text = (event as { text?: string }).text ?? '';
         let target: Step | undefined;
@@ -443,9 +456,16 @@ export function exchangeSteps(exchange: Exchange, isLast = true, threadIdle = fa
     }
   }
   bindCapturesByApiCall(steps, callCaptures, s => s.api_call_id, (s, snap) => { s.contextCapture = snap; });
-  if (terminal !== null || threadIdle) resolvePendingSteps(steps, pendingOutcomeFor(terminal));
-  else if (exchange.continuationMoved) resolvePendingSteps(steps, 'success', isThinking);
-  else if (needsLiveThinkingRow({
+  if (terminal === null && exchange.supersededByContinuation) terminal = 'unclean';
+  if (terminal !== null || threadIdle) {
+    if (exchange.continuationMoved) {
+      while (steps.length && isThinking(steps[steps.length - 1])) steps.pop();
+    }
+    resolvePendingSteps(steps, pendingOutcomeFor(terminal));
+  } else if (exchange.continuationMoved) {
+    while (steps.length && isThinking(steps[steps.length - 1])) steps.pop();
+    resolvePendingSteps(steps, 'success', isThinking);
+  } else if (needsLiveThinkingRow({
     exchange,
     isLast,
     hasCCContent: exchangeHasCCContent(exchange),
@@ -915,7 +935,7 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
       }
       case 'ResponseGenerated':
         terminal = 'clean';
-        emptyCompletion = !(event as { text?: string }).text?.trim();
+        emptyCompletion = !hasVisibleText(event.text);
         if (endedByQuietAnswer && quietReply !== null) {
           events.push({ type: 'text', md: quietReply });
           quietReply = null;
@@ -929,6 +949,11 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
         break;
       case 'ResponseCanceled': case 'ResponseAborted': case 'ResponseFailed':
         terminal = 'unclean';
+        break;
+      case 'ContinuationRequested':
+        if (event.reason === CONTINUATION_AUTO_RECOVERY_REASON && terminal === null) {
+          terminal = 'unclean';
+        }
         break;
       case 'SessionEnded':
         break;
@@ -945,12 +970,13 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
     const final = e.type === 'step' && e.tool_use_id ? agentCaptures.get(e.tool_use_id) : undefined;
     if (final && e.type === 'step') e.finalContextCapture = final;
   }
+  if (terminal === null && exchange.supersededByContinuation) terminal = 'unclean';
   const finalizeAll = terminal !== null || threadIdle;
   if (finalizeAll || exchange.continuationMoved) {
     const stepEvents = events.filter(e => e.type === 'step') as StepLike[];
     if (finalizeAll) resolvePendingSteps(stepEvents, pendingOutcomeFor(terminal));
     else resolvePendingSteps(stepEvents, 'success', isThinking);
-    while (events.length > 1) {
+    while (events.length > (exchange.continuationMoved ? 0 : 1)) {
       const last = events[events.length - 1];
       if (last.type === 'step' && isThinking(last)) {
         events.pop();
@@ -1212,6 +1238,10 @@ function verdict(status: Exclude<ExchangeStatus, 'aborted'>): ExchangeVerdict {
 
 function aborted(evidence: AbortEvidence): ExchangeVerdict {
   return { status: 'aborted', evidence };
+}
+
+export function exchangeIsWorking(exchange: Exchange, steps: readonly Step[], events: readonly ResponseEvent[]): boolean {
+  return exchange.turnWorking === true || steps.length > 0 || events.some(e => e.type === 'step');
 }
 
 export function exchangeAwaitsHeldReleasingCard(exchange: Exchange, status: ExchangeStatus): boolean {

@@ -460,6 +460,8 @@ impl OpenAiProvider {
         &self,
         response: reqwest::Response,
         on_token: &Option<TokenCallback>,
+        model: &str,
+        has_tools: bool,
     ) -> Result<LlmResponse, Box<dyn std::error::Error + Send + Sync>> {
         let mut stream = response.bytes_stream();
         let mut buffer = String::new();
@@ -468,6 +470,15 @@ impl OpenAiProvider {
         let mut tool_call_map: Vec<AccumulatedToolCall> = Vec::new();
         let mut meta = StreamMeta::default();
         let chunk_timeout = Duration::from_secs(CHUNK_TIMEOUT_SECS);
+        // INVARIANT: Gemini models (Copilot `gemini-*`, OpenRouter
+        // `google/gemini-*`) emit internal reasoning / plan narration in
+        // `delta.content` alongside tool calls, just as they do on Vertex
+        // (`vertex::gemini::build_gemini_llm_response`). Hold text until the
+        // stream finishes when tools are offered so tool-call narration never
+        // renders on screen and never short-circuits `final_answer_beside_decision`.
+        let mut hold_text = is_gemini_model(model) && has_tools;
+        let mut emitted_bytes: usize = 0;
+        let mut saw_done = false;
 
         'outer: loop {
             let chunk = match tokio::time::timeout(chunk_timeout, stream.next()).await {
@@ -475,7 +486,7 @@ impl OpenAiProvider {
                 Ok(Some(Err(e))) => {
                     return Err(crate::llm::stream_failure(
                         format!("Stream read error: {}", e),
-                        on_token.is_some() && !content.is_empty(),
+                        emitted_bytes > 0,
                         STREAM_LOG_TAG,
                     ))
                 }
@@ -486,7 +497,7 @@ impl OpenAiProvider {
                             "OpenAI stream timed out (no data for {}s)",
                             CHUNK_TIMEOUT_SECS
                         ),
-                        on_token.is_some() && !content.is_empty(),
+                        emitted_bytes > 0,
                         STREAM_LOG_TAG,
                     ))
                 }
@@ -504,6 +515,7 @@ impl OpenAiProvider {
 
                 if let Some(data_str) = line.strip_prefix("data: ") {
                     if data_str.trim() == "[DONE]" {
+                        saw_done = true;
                         break 'outer;
                     }
 
@@ -516,25 +528,62 @@ impl OpenAiProvider {
                         &mut meta,
                     )
                     .map_err(|e| {
-                        crate::llm::stream_failure(
-                            e,
-                            on_token.is_some() && prev_len > 0,
-                            STREAM_LOG_TAG,
-                        )
+                        crate::llm::stream_failure(e, emitted_bytes > 0, STREAM_LOG_TAG)
                     })?;
-                    if content.len() > prev_len {
+                    if !hold_text
+                        && has_tools
+                        && meta.served_model.as_deref().is_some_and(is_gemini_model)
+                    {
+                        hold_text = true;
+                    }
+                    if !hold_text && content.len() > prev_len {
                         if let Some(cb) = on_token {
                             // INVARIANT: Floor defensively — `prev_len` is a byte length
                             // captured before the chunk appended, so a future
                             // accumulator change could leave it mid-codepoint.
                             cb(&content[content.floor_char_boundary(prev_len)..]);
+                            emitted_bytes = content.len();
                         }
                     }
                 }
             }
         }
 
-        Self::build_llm_response(content, tool_call_map, meta)
+        if hold_text
+            && emitted_bytes == 0
+            && tool_call_map.is_empty()
+            && !saw_done
+            && meta.stop_reason.is_none()
+            && meta.usage.is_none()
+        {
+            return Err(crate::llm::stream_failure(
+                "OpenAI stream truncated: ended before finish_reason, usage, or [DONE] while holding Gemini text",
+                false,
+                STREAM_LOG_TAG,
+            ));
+        }
+
+        let suppress_tool_call_text =
+            is_gemini_model(model) || meta.served_model.as_deref().is_some_and(is_gemini_model);
+        let mut built = Self::build_llm_response(content, tool_call_map, meta)?;
+        if suppress_tool_call_text && !built.tool_calls.is_empty() {
+            if let Some(narration) = built.content.take() {
+                let chars = narration.chars().count();
+                built.thinking_chars =
+                    Some(built.thinking_chars.unwrap_or(0).saturating_add(chars));
+                built.thinking_blocks = Some(built.thinking_blocks.unwrap_or(1));
+                built.model_only_text = Some(narration);
+            }
+        }
+        if hold_text {
+            if let (Some(cb), Some(text)) = (on_token, built.content.as_deref()) {
+                let rest = &text[text.floor_char_boundary(emitted_bytes)..];
+                if !rest.is_empty() {
+                    cb(rest);
+                }
+            }
+        }
+        Ok(built)
     }
 
     fn process_chat_chunk(
@@ -727,26 +776,13 @@ impl OpenAiProvider {
                     continue;
                 }
 
-                if self.provider_kind == crate::llm::ProviderKind::GitHubCopilot {
-                    return Err(Box::new(
-                        ProviderError::from_http(
-                            self.provider_kind.label(),
-                            status.as_u16(),
-                            &error_body,
-                        )
-                        .with_attempts(attempt),
-                    ));
-                }
-
-                return Err(crate::llm::not_served::failure(
-                    self.provider_kind.label(),
-                    status.as_u16(),
-                    &error_body,
-                    attempt,
-                ));
+                return Err(self.http_failure(status.as_u16(), &error_body, attempt));
             }
 
-            match self.parse_chat_stream(resp, &on_token).await {
+            match self
+                .parse_chat_stream(resp, &on_token, model, !tools.is_empty())
+                .await
+            {
                 Ok(response) => {
                     let usage = response.usage.map(|usage| ApiUsage {
                         cache_creation_requested_ttl: requested_ttl,
@@ -772,6 +808,12 @@ impl OpenAiProvider {
 const PROVIDER_DETAIL_MAX: usize = 300;
 
 const MAX_STREAMED_TOOL_CALLS: usize = 1024;
+
+fn is_gemini_model(model: &str) -> bool {
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    bare.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gemini-"))
+}
 
 fn stream_error(provider: &str, error: &serde_json::Value) -> ProviderError {
     // INVARIANT: A local OpenAI-compatible server often sends `{"error": "..."}` with no
@@ -1128,7 +1170,12 @@ mod tests {
     async fn a_finish_error_is_a_retryable_provider_error() {
         let provider = OpenAiProvider::new("k".into(), "custom-model".into()).unwrap();
         let err = provider
-            .parse_chat_stream(sse_response(REASONING_THEN_FINISH_ERROR), &None)
+            .parse_chat_stream(
+                sse_response(REASONING_THEN_FINISH_ERROR),
+                &None,
+                "custom-model",
+                false,
+            )
             .await
             .expect_err("a finish reason of error must fail even with usage");
         let err = err.downcast_ref::<ProviderError>().expect("typed error");
@@ -1216,9 +1263,12 @@ mod tests {
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":30}}\n\n",
         );
         let on_token: Option<TokenCallback> = Some(Box::new(|text| panic!("rendered {text}")));
-        let (resp, trace) = crate::llm::call_trace::scoped(
-            provider.parse_chat_stream(sse_response(body), &on_token),
-        )
+        let (resp, trace) = crate::llm::call_trace::scoped(provider.parse_chat_stream(
+            sse_response(body),
+            &on_token,
+            "custom-model",
+            false,
+        ))
         .await;
         let resp = resp.unwrap();
         assert!(resp.content.is_none());
@@ -1236,7 +1286,7 @@ mod tests {
             "\"completion_tokens_details\":{\"reasoning_tokens\":40}}}\n\n",
         );
         let resp = provider
-            .parse_chat_stream(sse_response(body), &None)
+            .parse_chat_stream(sse_response(body), &None, "custom-model", false)
             .await
             .unwrap();
         assert!(resp.content.is_none());
@@ -1255,7 +1305,12 @@ mod tests {
         }));
 
         let err = provider
-            .parse_chat_stream(sse_response(TEXT_THEN_SERVER_ERROR), &on_token)
+            .parse_chat_stream(
+                sse_response(TEXT_THEN_SERVER_ERROR),
+                &on_token,
+                "gpt-5.5",
+                false,
+            )
             .await
             .expect_err("an error frame fails the parse");
 
@@ -1271,7 +1326,12 @@ mod tests {
     async fn an_error_frame_with_nothing_rendered_still_retries() {
         let provider = OpenAiProvider::new("k".to_string(), "gpt-5.5".to_string()).unwrap();
         let err = provider
-            .parse_chat_stream(sse_response(TEXT_THEN_SERVER_ERROR), &None)
+            .parse_chat_stream(
+                sse_response(TEXT_THEN_SERVER_ERROR),
+                &None,
+                "gpt-5.5",
+                false,
+            )
             .await
             .expect_err("an error frame fails the parse");
         let msg = err.to_string();
@@ -2107,5 +2167,161 @@ mod tests {
         );
         assert!(!feed(r#"{"choices":[{"delta":{"role":"assistant"}}]}"#).await);
         assert!(!feed(r#"{"choices":[{"delta":{"content":""}}]}"#).await);
+    }
+
+    const GEMINI_NARRATION_WITH_TOOL_CALL: &str = concat!(
+        "data: {\"model\":\"gemini-4-neon\",\"choices\":[{\"delta\":{\"content\":\"Here is the answer.\"}}]}\n\n",
+        "data: {\"model\":\"gemini-4-neon\",\"choices\":[{\"delta\":{\"content\":\" Better to call request_read first.\"}}]}\n\n",
+        "data: {\"model\":\"gemini-4-neon\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"request_read\",\"arguments\":\"{\\\"read\\\":true}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"model\":\"gemini-4-neon\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":40}}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[tokio::test]
+    async fn gemini_tool_call_text_is_suppressed_and_never_streamed() {
+        for model in ["gemini-4-neon", "google/gemini-3.8-flash"] {
+            let provider = OpenAiProvider::new("k".into(), model.into()).unwrap();
+            let on_token: Option<TokenCallback> = Some(Box::new(|text| {
+                panic!("Gemini tool-call narration must not render, saw: {text}")
+            }));
+            let resp = provider
+                .parse_chat_stream(
+                    sse_response(GEMINI_NARRATION_WITH_TOOL_CALL),
+                    &on_token,
+                    model,
+                    true,
+                )
+                .await
+                .unwrap();
+
+            assert!(
+                resp.content.is_none(),
+                "{model}: narration beside tool_calls must not become printable content"
+            );
+            let expected = "Here is the answer. Better to call request_read first.";
+            assert_eq!(resp.model_only_text.as_deref(), Some(expected), "{model}");
+            assert_eq!(resp.history_text(), Some(expected), "{model}");
+            assert_eq!(
+                resp.thinking_chars,
+                Some(expected.chars().count()),
+                "{model}"
+            );
+            assert_eq!(resp.thinking_blocks, Some(1), "{model}");
+            assert_eq!(resp.tool_calls.len(), 1, "{model}");
+            assert_eq!(resp.tool_calls[0].name, "request_read", "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_final_answer_with_tools_offered_still_renders() {
+        let provider = OpenAiProvider::new("k".into(), "gemini-4-neon".into()).unwrap();
+        let body = concat!(
+            "data: {\"model\":\"gemini-4-neon\",\"choices\":[{\"delta\":{\"content\":\"Clean \"}}]}\n\n",
+            "data: {\"model\":\"gemini-4-neon\",\"choices\":[{\"delta\":{\"content\":\"answer.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"model\":\"gemini-4-neon\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let rendered = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = rendered.clone();
+        let on_token: Option<TokenCallback> = Some(Box::new(move |t: &str| {
+            sink.lock().unwrap().push_str(t);
+        }));
+
+        let resp = provider
+            .parse_chat_stream(sse_response(body), &on_token, "gemini-4-neon", true)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content.as_deref(), Some("Clean answer."));
+        assert!(resp.model_only_text.is_none());
+        assert_eq!(rendered.lock().unwrap().as_str(), "Clean answer.");
+    }
+
+    #[tokio::test]
+    async fn non_gemini_tool_call_text_still_streams_and_keeps_content() {
+        let provider = OpenAiProvider::new("k".into(), "gpt-5.5".into()).unwrap();
+        let body = concat!(
+            "data: {\"model\":\"gpt-5.5\",\"choices\":[{\"delta\":{\"content\":\"Final reply.\"}}]}\n\n",
+            "data: {\"model\":\"gpt-5.5\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"request_read\",\"arguments\":\"{\\\"read\\\":true}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"model\":\"gpt-5.5\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let rendered = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = rendered.clone();
+        let on_token: Option<TokenCallback> = Some(Box::new(move |t: &str| {
+            sink.lock().unwrap().push_str(t);
+        }));
+
+        let resp = provider
+            .parse_chat_stream(sse_response(body), &on_token, "gpt-5.5", true)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content.as_deref(), Some("Final reply."));
+        assert!(resp.model_only_text.is_none());
+        assert_eq!(rendered.lock().unwrap().as_str(), "Final reply.");
+    }
+
+    #[tokio::test]
+    async fn gemini_held_text_error_still_retries_because_nothing_rendered() {
+        let provider = OpenAiProvider::new("k".into(), "gemini-4-neon".into()).unwrap();
+        let on_token: Option<TokenCallback> = Some(Box::new(|text| {
+            panic!("held text must not render before stream ends, saw: {text}")
+        }));
+        let err = provider
+            .parse_chat_stream(
+                sse_response(TEXT_THEN_SERVER_ERROR),
+                &on_token,
+                "gemini-4-neon",
+                true,
+            )
+            .await
+            .expect_err("error frame must fail");
+        assert!(
+            crate::llm::is_retryable_error(&err.to_string()),
+            "nothing reached the user while text was held, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_served_model_suppresses_tool_call_text_for_aliases() {
+        let provider = OpenAiProvider::new("k".into(), "custom-alias".into()).unwrap();
+        let on_token: Option<TokenCallback> = Some(Box::new(|text| {
+            panic!("Gemini alias tool-call narration must not render, saw: {text}")
+        }));
+        let resp = provider
+            .parse_chat_stream(
+                sse_response(GEMINI_NARRATION_WITH_TOOL_CALL),
+                &on_token,
+                "custom-alias",
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert!(resp.content.is_none());
+        assert_eq!(
+            resp.model_only_text.as_deref(),
+            Some("Here is the answer. Better to call request_read first.")
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_truncated_stream_with_held_text_fails_as_retryable() {
+        let provider = OpenAiProvider::new("k".into(), "gemini-4-neon".into()).unwrap();
+        let body = "data: {\"model\":\"gemini-4-neon\",\"choices\":[{\"delta\":{\"content\":\"Let me check the file first.\"}}]}\n\n";
+        let on_token: Option<TokenCallback> = Some(Box::new(|text| {
+            panic!("truncated held narration must not render, saw: {text}")
+        }));
+        let err = provider
+            .parse_chat_stream(sse_response(body), &on_token, "gemini-4-neon", true)
+            .await
+            .expect_err("truncated stream while holding text must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("stream truncated"), "wording: {msg}");
+        assert!(
+            crate::llm::is_retryable_error(&msg),
+            "nothing reached the user, so truncated stream must retry: {msg}"
+        );
     }
 }

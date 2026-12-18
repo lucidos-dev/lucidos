@@ -17,6 +17,8 @@ vi.mock('../../../store/actions/chat-claude-code', async (importOriginal) => ({
 
 import {
   CANCEL_LABEL,
+  DISMISS_LABEL,
+  DONT_ALLOW_LABEL,
   EnginePermissionBody,
   McpPermissionBody,
   enginePermissionButtons,
@@ -28,6 +30,7 @@ import type { QuestionOption } from '../../../store/thread-events';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const MENU_RS = readFileSync(resolve(here, '../../../../../lucidos-core/src/engine/permission/menu.rs'), 'utf8');
+const USER_TASKS_RS = readFileSync(resolve(here, '../../../../../lucidos-scheduler/src/scheduler/user_tasks.rs'), 'utf8');
 
 interface MenuRow { action: Action; thisThread: boolean; always: boolean }
 
@@ -177,18 +180,18 @@ describe('EnginePermissionBody', () => {
     expect(buttonsByText().every(button => button.disabled)).toBe(true);
   });
 
-  it.each<[Action, PermissionChoice, string, string]>([
+  it.each<[Action, PermissionChoice, string, string | undefined]>([
     ['grant-trigger-folders', { kind: 'grant', lifetime: 'standing', holder: { kind: 'workspace' } }, 'Always allow', 'Access saved for future runs of this trigger.'],
     ['grant-trigger-programs', { kind: 'refuse_standing' }, 'Always deny', 'Denial saved for future runs of this trigger.'],
     ['grant-trigger-folders', { kind: 'refuse' }, 'Cancel', 'Canceled. Trigger grants did not change.'],
-    ['apply', { kind: 'grant', lifetime: 'once', holder: asker }, 'Allow once', 'Choice recorded: Allow once.'],
-    ['apply', { kind: 'grant', lifetime: 'this_thread', holder: asker }, 'Allow for this thread', 'Choice recorded: Allow for this thread.'],
-    ['apply', { kind: 'grant', lifetime: 'standing', holder: { kind: 'workspace' } }, 'Always allow', 'Choice recorded: Always allow.'],
-    ['apply', { kind: 'refuse' }, 'Deny', 'Choice recorded: Deny.'],
-    ['apply', { kind: 'revoke' }, 'Revoke', 'Choice recorded: Revoke.'],
-    ['apply', { kind: 'unpause' }, 'Unpause', 'Choice recorded: Unpause.'],
-    ['use-raw-credential', { kind: 'grant_app_token', provider: 'example', app_id: 'example' }, 'Allow app', 'Choice recorded: Allow app.'],
-  ])('confirms a persisted %s choice but not a pending pick', (action, choice, label, expected) => {
+    ['apply', { kind: 'grant', lifetime: 'once', holder: asker }, 'Allow once', undefined],
+    ['apply', { kind: 'grant', lifetime: 'this_thread', holder: asker }, 'Allow for this thread', undefined],
+    ['apply', { kind: 'grant', lifetime: 'standing', holder: { kind: 'workspace' } }, 'Always allow', undefined],
+    ['apply', { kind: 'refuse' }, 'Deny', undefined],
+    ['apply', { kind: 'revoke' }, 'Revoke', undefined],
+    ['apply', { kind: 'unpause' }, 'Unpause', undefined],
+    ['use-raw-credential', { kind: 'grant_app_token', provider: 'example', app_id: 'example' }, 'Allow app', undefined],
+  ])('shows a note only for a persisted trigger grant decision (%s)', (action, choice, label, expected) => {
     const props = { options: [{ id: 'pick', label }], request: { action, choices: { pick: choice } } };
     const pick = { kind: 'Selected', option_id: 'pick' } as const;
     mount(props);
@@ -225,8 +228,36 @@ describe('EnginePermissionBody', () => {
     expect(answerThreadQuestion).toHaveBeenCalledWith('t', 'tu-1', { kind: 'Selected', option_id: 'cancel' });
   });
 
-  it('labels Cancel as the engine does', () => {
+  it('labels Cancel, Don’t allow, and Dismiss as the engine does', () => {
     expect(MENU_RS).toContain(`pub const CANCEL_LABEL: &str = ${JSON.stringify(CANCEL_LABEL)};`);
+    expect(MENU_RS).toContain(`pub const DONT_ALLOW_LABEL: &str = ${JSON.stringify(DONT_ALLOW_LABEL)};`);
+    expect(USER_TASKS_RS).toContain(`refuse(${JSON.stringify(DISMISS_LABEL)},`);
+  });
+
+  it('keeps Grant and run again and Dismiss on a blocked script trigger card', () => {
+    const entries: [QuestionOption, PermissionChoice][] = [
+      [{ id: 'opt-0', label: 'Grant and run again' }, { kind: 'grant', lifetime: 'once', holder: asker }],
+      [{ id: 'opt-1', label: 'Always deny' }, { kind: 'refuse_standing' }],
+      [{ id: 'opt-2', label: 'Dismiss' }, { kind: 'refuse' }],
+    ];
+    const props = {
+      options: entries.map(([option]) => option),
+      request: { action: 'run-batch' as Action, choices: Object.fromEntries(entries.map(([o, c]) => [o.id, c])) },
+    };
+    mount(props);
+    expect(buttonsByText().map(button => button.textContent?.trim())).toEqual([
+      'Always deny',
+      'Dismiss',
+      'Grant and run again',
+    ]);
+    const dismiss = buttonsByText().find(button => button.textContent?.trim() === 'Dismiss');
+    expect(dismiss?.classList.contains('action-btn-secondary')).toBe(true);
+    expect(dismiss?.classList.contains('action-btn-danger')).toBe(false);
+    const grant = buttonsByText().find(button => button.textContent?.trim() === 'Grant and run again');
+    expect(grant?.classList.contains('action-btn-confirm')).toBe(true);
+    mount({ ...props, resolved: { kind: 'Selected', option_id: 'opt-0' } });
+    expect(host.querySelector('.permission-resolution-note')).toBeNull();
+    expect(host.querySelector('button[aria-pressed="true"]')?.textContent).toBe('✓ Grant and run again');
   });
 
   it('keeps a lone lasting choice drawn, disabled, on a card answered otherwise', () => {
@@ -248,9 +279,12 @@ describe('EnginePermissionBody', () => {
     expect(buttonsByText().every(button => button.disabled)).toBe(true);
   });
 
-  it('says so when a closing message replaced the card', () => {
-    mount({ resolved: { kind: 'Superseded' } });
-    expect(host.querySelector('.permission-resolution-note')?.textContent).toBe('Replaced by your next message');
+  it.each([
+    ['Superseded', 'No longer active'],
+    ['Canceled', 'Canceled'],
+  ] as const)('keeps the note for a %s answer', (kind, message) => {
+    mount({ resolved: { kind } });
+    expect(host.querySelector('.permission-resolution-note')?.textContent).toBe(message);
   });
 
   it('names the question it answers, so a typed reply lands on it', () => {

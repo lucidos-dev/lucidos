@@ -1,5 +1,5 @@
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use axum::extract::State;
@@ -9,12 +9,12 @@ use axum::routing::{any, delete, get};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::auth;
-use crate::error::ApiError;
 use crate::pairing::{self, PairingKind};
 use crate::peer_connection::{PairReply, PeerConnection};
 use crate::peers::GATEWAY_ROLE;
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth;
+use lucidos_gateway_base::error::ApiError;
 use lucidos_gateway_constants::REMOTE_GATEWAY_NAME_MAX_LEN;
 
 #[derive(Clone, Default, Serialize, PartialEq, Eq, Hash)]
@@ -165,10 +165,6 @@ struct StoredRemoteGateways {
     data: RemoteGateways,
 }
 
-pub fn remote_gateways_path(app_data: &Path) -> PathBuf {
-    app_data.join("remote-gateways.json")
-}
-
 pub struct RemoteGatewayStore {
     path: PathBuf,
     key_store: Box<dyn lucidos_secret_store::key_store::KeyStore>,
@@ -183,7 +179,7 @@ pub struct RemoteGatewayStore {
 }
 
 impl RemoteGatewayStore {
-    pub fn load(path: PathBuf) -> Result<Self, crate::BoxError> {
+    pub fn load(path: PathBuf) -> Result<Self, lucidos_gateway_base::BoxError> {
         #[cfg(not(test))]
         let keys = lucidos_secret_store::key_store::resolve()?;
         #[cfg(test)]
@@ -198,7 +194,7 @@ impl RemoteGatewayStore {
     fn load_with_key_store(
         path: PathBuf,
         key_store: Box<dyn lucidos_secret_store::key_store::KeyStore>,
-    ) -> Result<Self, crate::BoxError> {
+    ) -> Result<Self, lucidos_gateway_base::BoxError> {
         use lucidos_secret_store::SEALED_PREFIX;
         use sha2::{Digest, Sha256};
         let stored: StoredRemoteGateways = auth::load_store(&path)?;
@@ -264,7 +260,7 @@ impl RemoteGatewayStore {
         Ok(store)
     }
 
-    fn save_sealed(&self, data: &RemoteGateways) -> Result<(), crate::BoxError> {
+    fn save_sealed(&self, data: &RemoteGateways) -> Result<(), lucidos_gateway_base::BoxError> {
         use lucidos_secret_store::SecretKey;
         let key = match self.key_store.get(&self.key_name)? {
             Some(key) => key,
@@ -559,7 +555,7 @@ impl RemoteGatewayStore {
                 .unwrap_or(true);
             if due || remote.rotation.pending.is_some() {
                 if let Err(error) = self.rotate(client, &remote.name).await {
-                    crate::log_legacy!(
+                    lucidos_gateway_base::log_legacy!(
                         "[Gateway] remote credential rotation for '{}': {error}",
                         remote.name
                     );
@@ -642,7 +638,9 @@ impl IntoResponse for AddError {
 
 pub fn valid_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
-    if name.len() <= REMOTE_GATEWAY_NAME_MAX_LEN && crate::registry::is_valid_id(name) {
+    if name.len() <= REMOTE_GATEWAY_NAME_MAX_LEN
+        && lucidos_gateway_base::registry::is_valid_id(name)
+    {
         return Ok(name.to_string());
     }
     Err(format!(
@@ -834,7 +832,7 @@ pub async fn add(
     if let Err(error) = unique.and_then(|()| store.add(gateway.clone())) {
         return Err(give_back(client, &gateway, error).await);
     }
-    crate::log_legacy!(
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] paired with remote gateway '{}' at {}",
         gateway.name,
         gateway.address
@@ -902,7 +900,7 @@ pub async fn repair(
     if let Err(error) = unique.and_then(|()| store.replace(&existing, renewed.clone())) {
         return Err(give_back(client, &renewed, error).await);
     }
-    crate::log_legacy!(
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] paired again with remote gateway '{}' at {}",
         renewed.name,
         renewed.address

@@ -1,63 +1,33 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
-#[macro_export]
-macro_rules! log {
-    ($($arg:tt)*) => {
-        $crate::diagnostic_log::typed(::lucidos_diagnostic_log::line!($($arg)*))
-    };
-}
-
-#[macro_export]
-macro_rules! log_legacy {
-    ($($arg:tt)*) => {
-        $crate::diagnostic_log::legacy(format!($($arg)*))
-    };
-}
+use lucidos_gateway_base::{diagnostic_log, disposable, BoxError, LUCIDOS_RELEASE};
 
 mod device_names_api;
 mod device_splices;
-mod diagnostic_bundle;
-mod diagnostic_drop;
-mod diagnostic_log;
 mod diagnostic_once;
 mod diagnostic_report;
 mod diagnostic_transport;
 
 mod approval_keys;
-mod atomic_file;
-mod auth;
 mod auth_api;
 mod badge_events;
 mod badge_return;
-mod boot_failure;
-mod boot_phase;
 mod broker;
-mod build_id;
 #[cfg(test)]
 mod chain_tests;
-mod cleanup;
-mod cleanup_audit;
-mod cleanup_process;
+mod cleanup_flow;
 mod control;
 mod control_jobs;
-mod disposable;
 mod engine_builds;
-mod engine_hop;
 mod engine_signal;
-mod error;
 mod external_address;
-mod file_backup;
 mod frontend_preview;
-mod gateway_event_log;
 mod gateway_hop;
-mod gateway_identity;
 mod gateway_protocol;
 mod hook_socket;
 mod host_logs;
-mod installs;
 mod local_updates;
 mod net_config;
-mod next_boot;
 #[cfg(test)]
 mod notification_count_tests;
 mod nudge;
@@ -67,52 +37,37 @@ mod pairing_qr;
 mod pairing_requests;
 mod peer_connection;
 mod peers;
-mod postgres;
 #[cfg(test)]
 mod preference_test_keys;
+#[cfg(test)]
+mod private_child;
 mod proxy;
-mod registry;
 mod relay;
 mod relay_navigation;
 mod relay_probe_cache;
 mod relay_timing;
-mod release_check;
+mod relocation_flow;
 mod remote_browser;
 mod remote_gateways;
 mod remote_workspaces;
 mod restore_upload;
 mod return_access;
+#[cfg(test)]
+mod route_list_tests;
 mod row_subscription;
 #[cfg(test)]
 mod row_subscription_tests;
 mod server;
-mod slowness;
 mod stack;
 mod stamp_handover;
 mod tailnet_status;
-mod trash;
-mod update_channels;
-mod update_relay;
+mod trash_flow;
 mod users_api;
 #[cfg(test)]
 mod value_pins_tests;
 mod workspace_calls;
-mod workspace_git_links;
 mod workspace_operations;
 mod workspace_order;
-mod workspace_storage;
-
-pub const LUCIDOS_RELEASE: &str = {
-    let raw = include_str!("../../../RELEASE").as_bytes();
-    let trimmed = raw.trim_ascii_end();
-    // SAFETY: input is ASCII (digits + '.' + whitespace); trim keeps valid UTF-8.
-    match std::str::from_utf8(trimmed) {
-        Ok(s) => s,
-        Err(_) => panic!("RELEASE file must be valid UTF-8"),
-    }
-};
-
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const WORKER_THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
 
@@ -157,9 +112,10 @@ fn boot() -> Result<server::RunOutcome, BoxError> {
             let [data] = rest else {
                 return Err("expected a single gateway data directory".into());
             };
-            workspace_storage::install_maintenance(
+            lucidos_gateway_storage::workspace_storage::install_maintenance(
                 std::path::Path::new(data),
                 command == "--purge-install-data",
+                &stack::ProcessEngines,
             )?;
             return Ok(server::RunOutcome::Stopped);
         }
@@ -246,5 +202,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod diagnostic_log_wiring_tests;
 #[cfg(test)]
 mod diagnostic_logging_tests;

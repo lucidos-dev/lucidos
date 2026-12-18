@@ -9,6 +9,8 @@ async function focusPlace(page: Page): Promise<string> {
     if (!a || a === document.body) return 'body';
     if (a.matches('.thread-drawer-tree')) return 'drawer';
     if (a.closest('.scale-modal')) return 'scale-modal';
+    if (a.closest('.app-header .threads-header, .app-header .thread-toggle-slot')) return 'drawer-header';
+    if (a.closest('.app-header .content-header-elements')) return 'content-header';
     if (a.closest('.thread-drawer')) return `drawer:${a.textContent?.trim()}`;
     if (a.closest('.pane-content')) return 'content';
     if (a.closest('.pane-thread')) return 'thread';
@@ -21,7 +23,7 @@ test.describe('Keyboard Tab', () => {
     await assertHealthy(page);
   });
 
-  test('the thread list is the drawer pane\'s one tab stop, and Tab keeps it there', async ({ page }) => {
+  test('Tab in the drawer pane cycles between its header buttons and the thread list', async ({ page }) => {
     clearAllThreads();
     psql(seedThreadRow({
       id: randomUUID(), title: `attention-${Date.now()}`, now: new Date().toISOString(),
@@ -35,9 +37,20 @@ test.describe('Keyboard Tab', () => {
     await page.locator('.thread-drawer:not(.thread-drawer-collapsed) .thread-drawer-list > .thread-drawer-tree').focus();
     await expect.poll(() => focusPlace(page)).toBe('drawer');
     await page.keyboard.press('Tab');
-    expect(await focusPlace(page)).toBe('drawer');
+    expect(await focusPlace(page)).toBe('drawer-header');
+    let returnedToTree = false;
+    for (let i = 0; i < 8; i++) {
+      await page.keyboard.press('Tab');
+      const place = await focusPlace(page);
+      expect(['drawer-header', 'drawer']).toContain(place);
+      if (place === 'drawer') {
+        returnedToTree = true;
+        break;
+      }
+    }
+    expect(returnedToTree).toBe(true);
     await page.keyboard.press('Shift+Tab');
-    expect(await focusPlace(page)).toBe('drawer');
+    expect(await focusPlace(page)).toBe('drawer-header');
   });
 
   test('a dialog keeps Tab inside it and hands focus back on close', async ({ page }) => {

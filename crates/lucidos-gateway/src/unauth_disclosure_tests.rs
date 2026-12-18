@@ -125,7 +125,7 @@ async fn public_health_holds_no_release_count_or_pending_address() {
     let (_, _, body) =
         observed(call(&state, crate::peers::GATEWAY_HEALTH_PATH, &[LOCAL]).await).await;
     let local: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(local["release"], crate::LUCIDOS_RELEASE);
+    assert_eq!(local["release"], lucidos_gateway_base::LUCIDOS_RELEASE);
     assert_eq!(local["workspaces"], 0, "no engine is routed");
     assert_eq!(
         local["pending_binds"],

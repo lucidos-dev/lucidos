@@ -287,7 +287,7 @@ function patchDevicePush(deviceId: string, enabled: boolean): boolean | undefine
   return prev;
 }
 
-export async function toggleDevicePush(deviceId: string, enabled: boolean): Promise<void> {
+export async function toggleDevicePush(deviceId: string, enabled: boolean): Promise<boolean> {
   const prev = patchDevicePush(deviceId, enabled);
   try {
     await Promise.all([
@@ -295,9 +295,11 @@ export async function toggleDevicePush(deviceId: string, enabled: boolean): Prom
       setPreference('push_notifications', enabled ? 'enabled' : 'declined', deviceId),
     ]);
     await loadDevices();
+    return true;
   } catch (e) {
     if (prev !== undefined) patchDevicePush(deviceId, prev);
     showToast('Failed to update push setting: ' + errorDetail(e), 'error');
+    return false;
   }
 }
 

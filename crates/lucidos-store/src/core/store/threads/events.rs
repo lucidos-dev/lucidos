@@ -207,7 +207,7 @@ impl EventStore {
         )
         .bind(thread_id)
         .bind(limit)
-        .bind(crate::engine::thread_events::ThreadEvent::SIDE_QUESTION_EVENT_TYPES)
+        .bind(crate::engine::thread_events::ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES)
         .fetch_all(&self.pool)
         .await?;
 

@@ -39,7 +39,7 @@ impl NameRejection {
             ),
             NameRejection::CodeInjecting => format!(
                 "'{name}' changes what code every later subprocess loads, so an agent can't \
-                 set it. Ask the user to set it in Settings → System → Environment variables."
+                 set it. Ask the user to set it in Settings → System → Environment Variables."
             ),
         }
     }

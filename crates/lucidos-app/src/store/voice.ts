@@ -10,7 +10,7 @@ import { createCallRunner } from '../voice/call';
 import { CALL_IDLE, type CallState } from '../voice/callState';
 import { voiceCall } from './voiceCall';
 import { type CallPorts, browserPorts } from '../voice/ports';
-import { isSettingsProblem } from '../voice/refusals';
+import { callSettingsSubview } from '../voice/refusals';
 import { errorDetail } from '../utils/errorDetail';
 
 export const NO_THREAD_TO_CALL_ON = 'The call needs a thread, and one could not be started.';
@@ -123,11 +123,12 @@ export const callReachesTheFocusedThread = computed(() => {
 });
 
 export function reportCallProblem(message: string): void {
+  const subview = callSettingsSubview(message);
   showToast(
     message,
     'error',
-    isSettingsProblem(message)
-      ? { action: { label: 'Open settings', onClick: () => openSettingsSubview('models') } }
+    subview
+      ? { action: { label: 'Open settings', onClick: () => openSettingsSubview(subview) } }
       : undefined,
   );
 }

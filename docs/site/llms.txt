@@ -16,7 +16,7 @@
 - A trigger can run a script directly, or start an assistant thread that does the job with every tool the assistant has. That thread can start more threads, including a coding agent.
 - After you create a trigger, it runs unattended. Lucidos ships no triggers of its own: every trigger exists because you asked for it.
 - The assistant can split work across parallel sub-threads and collect the results.
-- Code work goes to a coding agent (Claude Code, Codex or Pi) in a separate git worktree. You review the diff and click Apply. From a source checkout, this is how Lucidos changes its own code.
+- Code work goes to Claude Code, Codex, Pi or Copilot in a separate Git worktree. Review the diff, then merge and push changes to your repository using your normal Git workflow. Apply is available for Lucidos's own source when you run from a source checkout.
 
 ## Memory and learning
 
@@ -46,6 +46,8 @@
 
 - [Home](https://docs.lucidos.dev/): what Lucidos is, in one page.
 - [Quickstart](https://docs.lucidos.dev/quickstart/): install Lucidos and pick an LLM provider.
+- [Run a coding agent](https://docs.lucidos.dev/run-a-coding-agent/): work on your own repository and review the diff.
+- [Use Lucidos from your phone](https://docs.lucidos.dev/use-it-from-your-phone/): pair your phone, set up push notifications and answer agents.
 - [Concepts](https://docs.lucidos.dev/concepts/): events, artifacts, intents, knowhow, apps, triggers, threads, proxies and plugins.
 - [Threads](https://docs.lucidos.dev/concepts/#threads): chat, trigger and coding-agent runs, and sub-threads.
 - [Apps and triggers](https://docs.lucidos.dev/concepts/#apps-and-triggers): what starts a run, and what it can do.

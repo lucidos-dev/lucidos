@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import { BrandMenuButton } from './HeaderMark';
+import { BrandMenuButton, openBrandMenu } from './HeaderMark';
 import { engineBuilding, engineBuildDetail, servedUnreadNotifications } from '../../store/store';
 
 let host: HTMLDivElement | undefined;
@@ -41,4 +41,18 @@ it('speaks the unread count on the button even though the badge is hidden from a
   expect(button?.getAttribute('aria-label')).toContain('1 unread notification');
   expect(badge?.textContent).toBe('1');
   expect(badge?.getAttribute('aria-hidden')).toBe('true');
+});
+
+it('focuses the first menu item when opened by the keyboard shortcut', async () => {
+  Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true, writable: true });
+  host = document.createElement('div');
+  host.className = 'pane-header-brand';
+  document.body.append(host);
+  await act(async () => { render(<BrandMenuButton placement="brand" />, host!); });
+  openBrandMenu();
+  await vi.waitFor(() => {
+    const firstItem = document.querySelector<HTMLElement>('.brand-menu [role="menuitem"]');
+    expect(firstItem).not.toBeNull();
+    expect(document.activeElement).toBe(firstItem);
+  });
 });

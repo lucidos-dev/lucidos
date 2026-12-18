@@ -75,6 +75,11 @@ async fn outbound_call(
     let verdict =
         crate::engine::agent_session::spawn_gate::spawn_verdict(pool, trigger_configs, origin)
             .await;
+    if requests_coding_agent(body.as_object().expect("validated JSON object")) {
+        if let Err(error) = super::owner_door::require_allowed_spawn(&verdict, true) {
+            return error.into_response();
+        }
+    }
     let ctx = WorkspaceCallCtx {
         self_workspace: String::new(),
         source_thread_id,
@@ -110,6 +115,15 @@ async fn outbound_call(
         .into_response(),
         Err(e) => ApiError::new(StatusCode::BAD_GATEWAY, e).into_response(),
     }
+}
+
+pub(super) fn requests_coding_agent(body: &serde_json::Map<String, serde_json::Value>) -> bool {
+    body.get("use_coding_agent")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        || body
+            .get("coding_agent")
+            .is_some_and(|agent| !agent.is_null())
 }
 
 fn subprocess_mode(body: &serde_json::Value) -> ActorMode {

@@ -1,4 +1,4 @@
-use lucidos_engine::engine::engine_version::{
+use crate::engine::engine_version::{
     classify_build_failure, published_engine_exe, published_launch_dir, unrecognized_build_failure,
     BuildFailure, BuildFailureKind, EngineBuildOutcome, EngineBuildRun, EngineBuildRunner,
     ENGINE_BUILD_LOG_PATH,

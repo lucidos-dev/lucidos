@@ -270,4 +270,43 @@ mod tests {
         }
         crate::test_support::teardown_test_db(&db).await;
     }
+
+    #[tokio::test]
+    async fn diagnostic_bundle_sent_watermark_uses_partial_index_not_sequence_scan() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, aggregate)
+             SELECT gen_random_uuid(), 'Heartbeat', '{}'::jsonb, 'system'
+             FROM generate_series(1, 500)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE events").execute(&pool).await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan_rows: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN SELECT COALESCE(MAX(sequence), 0) FROM events
+             WHERE event_type = 'DiagnosticBundleSent'",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+
+        let plan = plan_rows.join("\n");
+        assert!(
+            plan.contains("idx_events_diagnostic_bundle_sent_seq"),
+            "expected partial index idx_events_diagnostic_bundle_sent_seq in plan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("idx_events_sequence"),
+            "must not scan idx_events_sequence across all events:\n{plan}"
+        );
+        crate::test_support::teardown_test_db(&db).await;
+    }
 }

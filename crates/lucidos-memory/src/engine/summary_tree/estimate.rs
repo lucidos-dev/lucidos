@@ -967,8 +967,8 @@ mod tests {
             ..Counts::default()
         });
         let usd = |model: &str| cost_at(&e, model, "low").backfill_usd.high;
-        assert!(usd("gemini-3.8-flash") < usd("gpt-6.1-sol"));
-        assert!(usd("gemini-3.8-flash") < usd("claude-sonnet-5-5"));
+        assert!(usd("gemini-4-hydrogen") < usd("gpt-6.2-sol"));
+        assert!(usd("gemini-4-hydrogen") < usd("claude-sonnet-5-5"));
     }
 
     #[test]
@@ -978,18 +978,18 @@ mod tests {
             (price.input, price.output)
         };
         assert_eq!(
-            list_price("gpt-6.1-sol"),
+            list_price("gpt-6.2-sol"),
             list_price("claude-sonnet-5-5"),
             "the premise: one list price"
         );
-        assert_ne!(seed_of("gpt-6.1-sol"), seed_of("claude-sonnet-5-5"));
+        assert_ne!(seed_of("gpt-6.2-sol"), seed_of("claude-sonnet-5-5"));
 
         let e = estimate_with(&Counts {
             threads: vec![tree(leaves(100, 50, 80), leaves(30, 15, 24))],
             ..Counts::default()
         });
         for effort in EFFORT_LADDER {
-            let sol = cost_at(&e, "gpt-6.1-sol", effort);
+            let sol = cost_at(&e, "gpt-6.2-sol", effort);
             let sonnet = cost_at(&e, "claude-sonnet-5-5", effort);
             assert!(
                 sol.backfill_usd_central < sonnet.backfill_usd_central,
@@ -1024,16 +1024,13 @@ mod tests {
         use crate::llm::model_registry::ModelRouting;
         std::sync::Arc::new(std::sync::RwLock::new(
             [(
-                "gpt-6.1-sol".to_string(),
+                "gpt-6.2-sol".to_string(),
                 ModelRouting {
                     routes: vec![
-                        RouteEntry::new(ProviderKind::OpenAi, "gpt-6.1-sol"),
-                        RouteEntry::new(ProviderKind::OpenRouter, "openai/gpt-6.1-sol"),
+                        RouteEntry::new(ProviderKind::OpenAi, "gpt-6.2-sol"),
+                        RouteEntry::new(ProviderKind::OpenRouter, "openai/gpt-6.2-sol"),
                     ],
-                    preferred: None,
-                    vision: false,
-                    default_effort: None,
-                    successor: None,
+                    ..ModelRouting::default()
                 },
             )]
             .into_iter()
@@ -1049,7 +1046,7 @@ mod tests {
             ..Counts::default()
         };
         let measured = measured_usage(&[(
-            "gpt-6.1-sol",
+            "gpt-6.2-sol",
             "low",
             MeasuredUsage {
                 avg_input: 3_000,
@@ -1059,7 +1056,7 @@ mod tests {
         )]);
         let cost = |configured: &[ProviderKind], effort: &str| {
             let e = estimate(&counts, &measured, &registry, configured);
-            cost_at(&e, "gpt-6.1-sol", effort).backfill_usd.high
+            cost_at(&e, "gpt-6.2-sol", effort).backfill_usd.high
         };
         let openrouter = [ProviderKind::OpenRouter];
         assert_eq!(cost(&openrouter, "xhigh"), cost(&openrouter, "high"));
@@ -1102,9 +1099,9 @@ mod tests {
             threads: vec![old(leaves(100, 50, 80))],
             ..Counts::default()
         };
-        let seed = seed_of("gemini-3.8-flash");
+        let seed = seed_of("gemini-4-hydrogen");
         let measured = measured_usage(&[(
-            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
             "low",
             MeasuredUsage {
                 avg_input: seed.avg_input * 10,
@@ -1113,9 +1110,9 @@ mod tests {
             },
         )]);
         let e = estimate_measured(&counts, &measured);
-        let measured_cost = cost_at(&e, "gemini-3.8-flash", "low").backfill_usd_central;
+        let measured_cost = cost_at(&e, "gemini-4-hydrogen", "low").backfill_usd_central;
         let e_seeded = estimate_with(&counts);
-        let seeded_cost = cost_at(&e_seeded, "gemini-3.8-flash", "low").backfill_usd_central;
+        let seeded_cost = cost_at(&e_seeded, "gemini-4-hydrogen", "low").backfill_usd_central;
         assert!(measured_cost > seeded_cost);
     }
 
@@ -1127,7 +1124,7 @@ mod tests {
         };
         for avg in [0, 1_000, 100_000_000] {
             let measured = measured_usage(&[(
-                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
                 "low",
                 MeasuredUsage {
                     avg_input: avg,
@@ -1137,7 +1134,7 @@ mod tests {
             )]);
             let e = estimate_measured(&counts, &measured);
             for effort in EFFORT_LADDER {
-                let c = cost_at(&e, "gemini-3.8-flash", effort);
+                let c = cost_at(&e, "gemini-4-hydrogen", effort);
                 let range = c.backfill_usd;
                 assert!(range.low <= c.backfill_usd_central, "{c:?}");
                 assert!(c.backfill_usd_central <= range.high, "{c:?}");
@@ -1165,7 +1162,7 @@ mod tests {
     }
 
     #[test]
-    fn a_backfill_on_a_flex_route_is_priced_at_the_flex_rate() {
+    fn a_backfill_on_a_route_without_a_flex_rate_is_priced_standard() {
         let counts = Counts {
             threads: vec![tree(leaves(1_000, 500, 900), leaves(300, 150, 270))],
             ..Counts::default()
@@ -1173,22 +1170,10 @@ mod tests {
         let registry = sol_on_openai_and_openrouter();
         let on = |configured: &[ProviderKind]| {
             let e = estimate(&counts, &one_round(), &registry, configured);
-            cost_at(&e, "gpt-6.1-sol", "low").clone()
+            cost_at(&e, "gpt-6.2-sol", "low").clone()
         };
-        let flex = on(&[ProviderKind::OpenAi]);
-        let standard = on(&[ProviderKind::OpenRouter]);
-        let share = model("gpt-6.1-sol")
-            .price()
-            .flex
-            .expect("Sol has a Flex rate");
-        let expected = standard.backfill_usd_central * share;
-        assert!(
-            (flex.backfill_usd_central - expected).abs() < 1e-9,
-            "{flex:?}"
-        );
-        assert_eq!(flex.daily_usd_central, standard.daily_usd_central);
-        assert_eq!(flex.turn_usd, standard.turn_usd);
-        assert_eq!(flex.turn_usd_central, standard.turn_usd_central);
+        assert_eq!(model("gpt-6.2-sol").price().flex, None);
+        assert_eq!(on(&[ProviderKind::OpenAi]), on(&[ProviderKind::OpenRouter]));
     }
 
     fn recent_thread(all: Leaves) -> Tree {
@@ -1255,7 +1240,7 @@ mod tests {
         let measured = Measured {
             rounds_per_node: Some(1.0),
             tiers: HashMap::from([(
-                ("gemini-3.8-flash".to_string(), "low".to_string()),
+                ("gemini-4-hydrogen".to_string(), "low".to_string()),
                 TierMeasure {
                     secs_per_call: Some(2.5),
                     ..TierMeasure::default()
@@ -1273,18 +1258,18 @@ mod tests {
             }
         };
         assert_eq!(
-            cost_at(&e, "gemini-3.8-flash", "low").complete_secs,
+            cost_at(&e, "gemini-4-hydrogen", "low").complete_secs,
             at(2.5)
         );
-        let sol_seed = seed(model("gpt-6.1-sol"), "low").unwrap().secs_per_call;
+        let sol_seed = seed(model("gpt-6.2-sol"), "low").unwrap().secs_per_call;
         assert_eq!(
-            cost_at(&e, "gpt-6.1-sol", "low").complete_secs,
+            cost_at(&e, "gpt-6.2-sol", "low").complete_secs,
             at(sol_seed.unwrap())
         );
-        let flash_medium = seed(model("gemini-3.8-flash"), "medium").unwrap();
+        let hydrogen_medium = seed(model("gemini-4-hydrogen"), "medium").unwrap();
         assert_eq!(
-            cost_at(&e, "gemini-3.8-flash", "medium").complete_secs,
-            at(flash_medium.secs_per_call.unwrap()),
+            cost_at(&e, "gemini-4-hydrogen", "medium").complete_secs,
+            at(hydrogen_medium.secs_per_call.unwrap()),
             "low's history leaves medium on its own seed"
         );
     }
@@ -1299,7 +1284,7 @@ mod tests {
         for m in COMPACTOR_MODELS {
             assert!(central(m.id, "low") < central(m.id, "medium"), "{}", m.id);
         }
-        for id in ["gpt-6.1-sol", "gemini-3.8-flash"] {
+        for id in ["gpt-6.2-sol", "gemini-4-hydrogen"] {
             assert!(central(id, "medium") < central(id, "high"), "{id}");
         }
     }
@@ -1311,10 +1296,10 @@ mod tests {
             workspace: old(leaves(100, 50, 90)),
             built: 0,
         });
-        let flash = |effort: &str| cost_at(&e, "gemini-3.8-flash", effort);
-        assert!(flash("medium").usable_secs.low > flash("low").usable_secs.low);
-        assert!(flash("medium").complete_secs.low > flash("low").complete_secs.low);
-        let sol = |effort: &str| cost_at(&e, "gpt-6.1-sol", effort);
+        let hydrogen = |effort: &str| cost_at(&e, "gemini-4-hydrogen", effort);
+        assert!(hydrogen("medium").usable_secs.low > hydrogen("low").usable_secs.low);
+        assert!(hydrogen("medium").complete_secs.low > hydrogen("low").complete_secs.low);
+        let sol = |effort: &str| cost_at(&e, "gpt-6.2-sol", effort);
         assert_eq!(
             sol("medium").complete_secs.low,
             sol("low").complete_secs.low
@@ -1324,7 +1309,7 @@ mod tests {
 
     #[test]
     fn an_unmeasured_tier_spans_from_the_tier_below_to_the_stretched_guess() {
-        let sol = model("gpt-6.1-sol");
+        let sol = model("gpt-6.2-sol");
         let low = seed(sol, "low").unwrap();
         let price = tier_price(sol, &Measured::default(), "high");
         let ratio = tier_weight("high") / tier_weight("low");
@@ -1362,10 +1347,10 @@ mod tests {
         let seeded = estimate_with(&counts);
         let measured = estimate_measured(
             &counts,
-            &measured_usage(&[("gemini-3.8-flash", "medium", medium)]),
+            &measured_usage(&[("gemini-4-hydrogen", "medium", medium)]),
         );
         let at = |e: &TreeBackfillEstimate, effort: &str| {
-            cost_at(e, "gemini-3.8-flash", effort).backfill_usd_central
+            cost_at(e, "gemini-4-hydrogen", effort).backfill_usd_central
         };
         assert_eq!(at(&measured, "low"), at(&seeded, "low"));
         assert!(at(&measured, "medium") > at(&seeded, "medium"));
@@ -1394,7 +1379,7 @@ mod tests {
         assert_eq!(e.calls.low, e.calls.high, "the premise: one call count");
         let calls = e.calls.low as f64;
         for effort in EFFORT_LADDER {
-            let row = cost_at(&e, "gemini-3.8-flash", effort);
+            let row = cost_at(&e, "gemini-4-hydrogen", effort);
             let per_call = |usd: f64, calls: f64| usd / calls;
             let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
             assert!(
@@ -1475,7 +1460,7 @@ mod tests {
     async fn measured_usage_splits_out_cache_reads_and_writes() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         for i in 0..MIN_MEASURED_CALLS {
-            let mut payload = capture_payload("gpt-6.1-sol", 6_000, 100);
+            let mut payload = capture_payload("gpt-6.2-sol", 6_000, 100);
             payload["usage"]["cache_read_tokens"] = 5_000.into();
             payload["usage"]["cache_creation_tokens"] = 600.into();
             if i == 0 {
@@ -1487,7 +1472,7 @@ mod tests {
             insert_capture(&pool, payload).await;
         }
         let measured = measured_for_catalog(&pool).await.expect("query decodes");
-        let sol = measured.at("gpt-6.1-sol", "low").usage.expect("measured");
+        let sol = measured.at("gpt-6.2-sol", "low").usage.expect("measured");
         let calls = MIN_MEASURED_CALLS as u64;
         assert_eq!(sol.avg_input, 6_000);
         assert_eq!(
@@ -1506,14 +1491,14 @@ mod tests {
         for start in 0..MIN_MEASURED_CALLS {
             sqlx::query(
                 "INSERT INTO summary_tree_nodes (scope, start, span, text, model) \
-                 VALUES ('workspace', $1, 2, 'a merged line', 'gpt-6.1-sol')",
+                 VALUES ('workspace', $1, 2, 'a merged line', 'gpt-6.2-sol')",
             )
             .bind(start * 2)
             .execute(&pool)
             .await
             .expect("insert node");
             for _ in 0..3 {
-                insert_compaction_capture(&pool, "gpt-6.1-sol", None, 3000, 100).await;
+                insert_compaction_capture(&pool, "gpt-6.2-sol", None, 3000, 100).await;
             }
         }
         let measured = measured_for_catalog(&pool).await.expect("read");
@@ -1534,7 +1519,7 @@ mod tests {
 
     #[test]
     fn the_central_figure_prices_cached_input_at_the_models_rates() {
-        let sol = model("gpt-6.1-sol");
+        let sol = model("gpt-6.2-sol");
         let work = Work {
             calls: Bounds {
                 low: 1_000,
@@ -1573,18 +1558,18 @@ mod tests {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         for i in 0..MIN_MEASURED_CALLS {
             let effort = (i % 2 == 0).then_some("low");
-            insert_compaction_capture(&pool, "gemini-3.8-flash", effort, 3000, 400).await;
+            insert_compaction_capture(&pool, "gemini-4-hydrogen", effort, 3000, 400).await;
             insert_compaction_capture(&pool, "claude-sonnet-5-5", None, 2000, 300).await;
         }
-        insert_compaction_capture(&pool, "gemini-3.8-flash", Some("high"), 90_000, 9_000).await;
+        insert_compaction_capture(&pool, "gemini-4-hydrogen", Some("high"), 90_000, 9_000).await;
         for _ in 1..MIN_MEASURED_CALLS {
-            insert_compaction_capture(&pool, "gpt-6.1-sol", None, 5000, 500).await;
+            insert_compaction_capture(&pool, "gpt-6.2-sol", None, 5000, 500).await;
         }
 
         let measured = measured_for_catalog(&pool).await.expect("query decodes");
 
         let usage = |model: &str| measured.at(model, "low").usage;
-        let flash = MeasuredUsage {
+        let hydrogen = MeasuredUsage {
             avg_input: 3000,
             avg_output: 400,
             ..MeasuredUsage::default()
@@ -1594,11 +1579,11 @@ mod tests {
             avg_output: 300,
             ..MeasuredUsage::default()
         };
-        assert_eq!(usage("gemini-3.8-flash"), Some(flash));
+        assert_eq!(usage("gemini-4-hydrogen"), Some(hydrogen));
         assert_eq!(usage("claude-sonnet-5-5"), Some(sonnet));
-        assert_eq!(usage("gpt-6.1-sol"), None, "too thin to trust");
+        assert_eq!(usage("gpt-6.2-sol"), None, "too thin to trust");
         assert_eq!(
-            measured.at("gemini-3.8-flash", "high"),
+            measured.at("gemini-4-hydrogen", "high"),
             TierMeasure::default(),
             "one high call is too thin as well"
         );
@@ -1611,7 +1596,7 @@ mod tests {
         for _ in 0..MIN_MEASURED_CALLS {
             insert_timed_capture(
                 &pool,
-                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
                 Some("medium"),
                 3000,
                 900,
@@ -1620,11 +1605,11 @@ mod tests {
             .await;
         }
         let measured = measured_for_catalog(&pool).await.expect("read");
-        let medium = measured.at("gemini-3.8-flash", "medium");
+        let medium = measured.at("gemini-4-hydrogen", "medium");
         assert_eq!(medium.usage.map(|u| u.avg_output), Some(900));
         assert_eq!(medium.secs_per_call, Some(7.0));
         assert_eq!(
-            measured.at("gemini-3.8-flash", "low"),
+            measured.at("gemini-4-hydrogen", "low"),
             TierMeasure::default()
         );
         crate::test_support::teardown_test_db(&db_name).await;
@@ -1635,17 +1620,17 @@ mod tests {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         for i in 0..MIN_MEASURED_CALLS {
             let ms = if i % 2 == 0 { 2_000 } else { 3_000 };
-            insert_timed_capture(&pool, "gemini-3.8-flash", None, 3000, 400, Some(ms)).await;
-            insert_timed_capture(&pool, "gpt-6.1-sol", None, 3000, 400, None).await;
+            insert_timed_capture(&pool, "gemini-4-hydrogen", None, 3000, 400, Some(ms)).await;
+            insert_timed_capture(&pool, "gpt-6.2-sol", None, 3000, 400, None).await;
         }
         insert_timed_capture(&pool, "claude-sonnet-5-5", None, 3000, 400, Some(9_000)).await;
 
         let measured = measured_for_catalog(&pool).await.expect("read");
         let secs = |model: &str| measured.at(model, "low").secs_per_call;
-        assert_eq!(secs("gemini-3.8-flash"), Some(2.5));
-        assert_eq!(secs("gpt-6.1-sol"), None, "untimed");
+        assert_eq!(secs("gemini-4-hydrogen"), Some(2.5));
+        assert_eq!(secs("gpt-6.2-sol"), None, "untimed");
         assert_eq!(secs("claude-sonnet-5-5"), None, "thin");
-        assert!(measured.at("gpt-6.1-sol", "low").usage.is_some());
+        assert!(measured.at("gpt-6.2-sol", "low").usage.is_some());
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
@@ -1658,7 +1643,7 @@ mod tests {
                     CASE WHEN n % 2 = 0 THEN 'ContextCaptured' ELSE 'CodingAgentToolResult' END, \
                     jsonb_build_object( \
                       'producer', 'claude_code', \
-                      'model', 'gemini-3.8-flash', \
+                      'model', 'gemini-4-hydrogen', \
                       'usage', jsonb_build_object('input_tokens', n, 'output_tokens', n), \
                       'content', repeat('x', 200)), \
                     now() \
@@ -1668,7 +1653,7 @@ mod tests {
         .await
         .expect("filler history");
         for _ in 0..MIN_MEASURED_CALLS {
-            insert_compaction_capture(&pool, "gemini-3.8-flash", None, 3000, 400).await;
+            insert_compaction_capture(&pool, "gemini-4-hydrogen", None, 3000, 400).await;
         }
         sqlx::query("ANALYZE events")
             .execute(&pool)
@@ -1690,7 +1675,7 @@ mod tests {
         let measured = measured_for_catalog(&pool).await.expect("read");
         assert_eq!(
             measured
-                .at("gemini-3.8-flash", "low")
+                .at("gemini-4-hydrogen", "low")
                 .usage
                 .map(|u| u.avg_input),
             Some(3000),

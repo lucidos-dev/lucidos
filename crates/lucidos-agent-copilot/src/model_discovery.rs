@@ -20,9 +20,10 @@ use uuid::Uuid;
 use crate::auth::{load_copilot_auth, normalized_enterprise_host, CopilotAuth};
 use crate::core::preference_catalog::CODING_AGENT_EFFORTS;
 use crate::llm::coding_agent_models::{AccountPin, CcMenuOption};
+use crate::llm::model_registry::ModelRegistry;
 use crate::log_legacy;
 use crate::managed;
-use crate::models::{curated_copilot_model_options, FUSION_MODEL_ID};
+use crate::models::{sdk_id, FUSION_EFFORTS, FUSION_MODEL_ID};
 use crate::profile::{build_spawn_command, CopilotProfile};
 use crate::runtime::agent_runtime::SpawnArgs;
 use crate::runtime::spawn_env::{
@@ -32,9 +33,6 @@ use crate::runtime::spawn_env::{
 pub const CACHE_TTL: chrono::Duration = chrono::Duration::hours(24);
 pub const RETRY_AFTER_FAILURE: chrono::Duration = chrono::Duration::hours(1);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Canonical effort ordering for Fusion tiers (`medium` = Standard, `high` = High, `max` = Max).
-const FUSION_TIER_ORDER: [&str; 3] = ["medium", "high", "max"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -226,7 +224,7 @@ pub fn parse_model_list(
 
     // Preserve canonical tier order: Standard (medium), High (high), Max (max).
     entitled_tiers.sort_by_key(|t| {
-        FUSION_TIER_ORDER
+        FUSION_EFFORTS
             .iter()
             .position(|k| *k == t.as_str())
             .unwrap_or(usize::MAX)
@@ -239,7 +237,13 @@ pub fn parse_model_list(
         .map(discovered_model_from_rpc)
         .collect();
 
-    if entitled_tiers.is_empty() && models.is_empty() {
+    let has_explicit_denials = !disabled_tiers.is_empty()
+        || list.models.iter().any(|m| {
+            m.policy
+                .as_ref()
+                .is_some_and(|p| p.state == ModelPolicyState::Disabled)
+        });
+    if entitled_tiers.is_empty() && models.is_empty() && !has_explicit_denials {
         return Err("Copilot models.list returned no servable models or Fusion tiers".to_string());
     }
 
@@ -311,81 +315,52 @@ fn discovered_model_from_rpc(m: &Model) -> DiscoveredCopilotModel {
     }
 }
 
-/// Build the offered picker list strictly from discovered entitlements (never
-/// re-adding models omitted or disabled by CAPI/org policy).
-pub fn offered_list(cache: &CopilotModelCache) -> Arc<[CcMenuOption]> {
-    let curated = curated_copilot_model_options();
-    let mut rows: Vec<CcMenuOption> = Vec::new();
-
-    if !cache.fusion_tiers.is_empty() {
-        let curated_fusion = curated.iter().find(|r| r.value == FUSION_MODEL_ID);
-        let default_effort = if cache.fusion_tiers.iter().any(|t| t == "medium") {
-            Some("medium".to_string())
-        } else {
-            cache.fusion_tiers.first().cloned()
-        };
-        rows.push(CcMenuOption {
-            value: FUSION_MODEL_ID.to_string(),
-            label: curated_fusion
-                .map(|r| r.label.clone())
-                .unwrap_or_else(|| "Copilot Fusion".to_string()),
-            description: curated_fusion
-                .map(|r| r.description.clone())
-                .unwrap_or_else(|| {
-                    "Multi-step Cascade and Critique orchestration across Copilot models"
-                        .to_string()
-                }),
-            supported_models: None,
-            resolved_model: None,
-            context_window: curated_fusion.and_then(|r| r.context_window),
-            reasoning_efforts: Some(cache.fusion_tiers.clone()),
-            default_effort,
-            offered: true,
-        });
-    }
-
-    for model in &cache.models {
-        let overlay = curated.iter().find(|r| r.value == model.id);
-        let reasoning_efforts = match (
-            model.supports_reasoning_effort,
-            model.supported_reasoning_efforts.as_ref(),
-        ) {
-            (Some(false), _) => Some(Vec::new()),
-            (_, Some(efforts)) => Some(efforts.clone()),
-            _ => overlay.and_then(|o| o.reasoning_efforts.clone()),
-        };
-        rows.push(CcMenuOption {
-            value: model.id.clone(),
-            label: overlay
-                .map(|o| o.label.clone())
-                .unwrap_or_else(|| model.name.clone()),
-            description: overlay.map(|o| o.description.clone()).unwrap_or_default(),
-            supported_models: None,
-            resolved_model: None,
-            context_window: model
-                .context_window
-                .or_else(|| overlay.and_then(|o| o.context_window)),
-            reasoning_efforts,
-            default_effort: model
-                .default_reasoning_effort
-                .clone()
-                .or_else(|| overlay.and_then(|o| o.default_effort.clone())),
-            offered: true,
-        });
-    }
-
-    rows.into()
+/// INVARIANT: Discovery can narrow the live registry but cannot add withdrawn models.
+pub(crate) fn offered_list(
+    cache: &CopilotModelCache,
+    registry: &ModelRegistry,
+    curated: Vec<CcMenuOption>,
+) -> Arc<[CcMenuOption]> {
+    curated
+        .into_iter()
+        .filter_map(|mut row| {
+            if row.value == FUSION_MODEL_ID {
+                row.default_effort = cache.fusion_tiers.first().cloned();
+                row.reasoning_efforts = Some(cache.fusion_tiers.clone());
+                return row.default_effort.is_some().then_some(row);
+            }
+            let wire = sdk_id(registry, &row.value);
+            let discovered = cache
+                .models
+                .iter()
+                .find(|d| d.id == row.value || Some(d.id.as_str()) == wire.as_deref())?;
+            Some(overlay(row, discovered))
+        })
+        .collect()
 }
 
-/// Returns an explicit refusal when a discovered entitlement snapshot is active
-/// and `requested_effort` is unentitled. Names the gap and available tiers;
-/// never silently downgrades.
-pub fn fusion_tier_entitlement_error(requested_effort: &str) -> Option<String> {
-    let guard = read();
-    let cache = guard.cache.as_ref()?;
-    fusion_tier_entitlement_error_for_cache(cache, requested_effort)
+pub(crate) fn overlay(mut row: CcMenuOption, model: &DiscoveredCopilotModel) -> CcMenuOption {
+    row.context_window = model.context_window.or(row.context_window);
+    row.reasoning_efforts = match model.supports_reasoning_effort {
+        Some(false) => Some(Vec::new()),
+        _ => model
+            .supported_reasoning_efforts
+            .clone()
+            .or(row.reasoning_efforts),
+    };
+    row.default_effort = model
+        .default_reasoning_effort
+        .clone()
+        .or(row.default_effort)
+        .filter(|effort| {
+            row.reasoning_efforts
+                .as_ref()
+                .is_none_or(|tiers| tiers.contains(effort))
+        });
+    row
 }
 
+/// INVARIANT: A known entitlement gap is a refusal, never a quiet downgrade.
 pub fn fusion_tier_entitlement_error_for_cache(
     cache: &CopilotModelCache,
     requested_effort: &str,
@@ -515,9 +490,8 @@ fn save_refusals(workspace_path: &Path, refusals: &CopilotModelRefusals) {
 }
 
 struct Discovery {
-    cache: Option<CopilotModelCache>,
+    cache: Option<Arc<CopilotModelCache>>,
     refusals: CopilotModelRefusals,
-    options: Option<Arc<[CcMenuOption]>>,
     error: Option<String>,
     last_failure: Option<DateTime<Utc>>,
     probing: bool,
@@ -533,15 +507,10 @@ impl Discovery {
                 models: Vec::new(),
                 told: Vec::new(),
             },
-            options: None,
             error: None,
             last_failure: None,
             probing: false,
         }
-    }
-
-    fn rebuild_options(&mut self) {
-        self.options = self.cache.as_ref().map(offered_list);
     }
 
     fn clear_refusals(&mut self) -> bool {
@@ -554,12 +523,10 @@ impl Discovery {
 
     fn install(&mut self, cache: CopilotModelCache) -> bool {
         let stale = !self.refusals.hold_for(cache.copilot_version.as_deref());
-        self.cache = Some(cache);
+        self.cache = Some(Arc::new(cache));
         self.error = None;
         self.last_failure = None;
-        let cleared = stale && self.clear_refusals();
-        self.rebuild_options();
-        cleared
+        stale && self.clear_refusals()
     }
 
     fn refuse(
@@ -596,8 +563,8 @@ fn write() -> std::sync::RwLockWriteGuard<'static, Discovery> {
     DISCOVERY.write().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn offered_options() -> Option<Arc<[CcMenuOption]>> {
-    read().options.clone()
+pub(crate) fn snapshot() -> Option<Arc<CopilotModelCache>> {
+    read().cache.clone()
 }
 
 pub fn is_refused(model: &str) -> bool {
@@ -623,9 +590,8 @@ pub fn load(workspace_path: &Path) {
     let cache = load_cache(workspace_path);
     let refusals = load_refusals(workspace_path);
     let mut state = write();
-    state.cache = cache;
+    state.cache = cache.map(Arc::new);
     state.refusals = refusals;
-    state.rebuild_options();
 }
 
 pub fn install(workspace_path: &Path, cache: CopilotModelCache) {
@@ -722,7 +688,7 @@ pub fn claim_refresh(
         return None;
     }
     if !needs_refresh(
-        state.cache.as_ref(),
+        state.cache.as_deref(),
         state.last_failure,
         Utc::now(),
         reported_version,
@@ -965,7 +931,9 @@ mod tests {
         assert_eq!(model_ids, vec!["claude-opus-5-5"]);
 
         // Offered list exposes ONLY entitled Fusion tiers and discovered single models.
-        let offered = offered_list(&cache);
+        let registry = crate::llm::model_registry_db::migrated_test_registry();
+        let curated = crate::models::copilot_curated_model_options(&registry);
+        let offered = offered_list(&cache, &registry, curated);
         let offered_ids: Vec<&str> = offered.iter().map(|m| m.value.as_str()).collect();
         assert_eq!(offered_ids, vec!["fusion", "claude-opus-5-5"]);
         assert_eq!(
@@ -1004,18 +972,54 @@ mod tests {
                     None,
                 )],
             }),
-            models: vec![make_model("claude-sonnet-5-5", "Sonnet 5.5", false, false)],
+            models: vec![make_model("claude-sonnet-5.5", "Sonnet 5.5", false, false)],
             ..Default::default()
         };
 
         let cache = parse_model_list(&list, None, None, Utc::now()).unwrap();
         assert!(cache.fusion_tiers.is_empty());
-        let offered = offered_list(&cache);
+        let registry = crate::llm::model_registry_db::migrated_test_registry();
+        let curated = crate::models::copilot_curated_model_options(&registry);
+        let offered = offered_list(&cache, &registry, curated);
         assert_eq!(offered.len(), 1);
         assert_eq!(offered[0].value, "claude-sonnet-5-5");
 
         let err = fusion_tier_entitlement_error_for_cache(&cache, "medium").unwrap();
         assert!(err.contains("No Copilot Fusion tiers are enabled"), "{err}");
+    }
+
+    #[test]
+    fn parse_model_list_rejects_empty_response() {
+        let empty = ModelList::default();
+        let err = parse_model_list(&empty, None, None, Utc::now())
+            .expect_err("empty models.list must fail so stale good caches survive");
+        assert!(err.contains("no servable models or Fusion tiers"), "{err}");
+    }
+
+    #[test]
+    fn parse_model_list_keeps_explicit_all_disabled_entitlement_denials() {
+        let denied = ModelList {
+            auto: Some(AutoTierMetadata {
+                default_tier: "standard".into(),
+                provider_id: None,
+                tiers: vec![make_tier(
+                    "standard",
+                    "standard",
+                    false,
+                    Some(true),
+                    Some("policy"),
+                    Some("Disabled by org"),
+                )],
+            }),
+            models: vec![make_model("claude-sonnet-5.5", "Sonnet 5.5", true, false)],
+            ..Default::default()
+        };
+        let cache = parse_model_list(&denied, None, None, Utc::now())
+            .expect("explicit entitlement denials must not be dropped as an empty response");
+        assert!(cache.fusion_tiers.is_empty());
+        assert!(cache.models.is_empty());
+        assert_eq!(cache.disabled_fusion_tiers.len(), 1);
+        assert_eq!(cache.disabled_fusion_tiers[0].effort, "medium");
     }
 
     #[test]

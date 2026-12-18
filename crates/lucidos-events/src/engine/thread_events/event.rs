@@ -3,17 +3,18 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use crate::core::event_subscription::EventSubscription;
-use crate::engine::thread_events::permission::Action;
+use crate::engine::thread_events::permission::{Action, JudgeFailureInfo};
 use crate::engine::thread_events::CodingAgent;
 
 use super::billing_provider::RecordedProvider;
 use super::{
-    AbortCause, ActorMode, AnswerKind, ApplyNowOutcome, CacheKeepAliveStatus, CancelCause,
-    CaptureFormat, ChildCompletionStatus, CodingAgentExit, Dashboard, EventWaitCancelCause,
-    FireRetry, FormRequestOutcome, HandoffConsent, LegacyArrangedTile, McpEnablementSource,
-    MessageOrigin, OwnerApproval, ProviderError, QuestionBatch, QuestionOption, RecalledMemory,
-    RetryOf, SessionEndReason, TodoItem, TriggerInvocation, UnproposedReason, UnqueueReason,
-    VoiceSessionEndReason, WakeBucket, WakeMode, WakeSource,
+    AbortCause, ActorMode, AnswerKind, ApplyAnswerStatus, ApplyNowOutcome, CacheKeepAliveStatus,
+    CancelCause, CaptureFormat, ChildCompletionStatus, CodingAgentExit, Dashboard,
+    EventWaitCancelCause, FireRetry, FormRequestOutcome, HandoffConsent, LegacyArrangedTile,
+    McpEnablementSource, MessageOrigin, OwnerApproval, ProviderError, QuestionBatch,
+    QuestionOption, RecalledMemory, RetryOf, ScriptTriggerRetryOutcome, SessionEndReason, TodoItem,
+    TriggerInvocation, UnproposedReason, UnqueueReason, VoiceSessionEndReason, WakeBucket,
+    WakeMode, WakeSource,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +252,9 @@ pub enum ThreadEvent {
         estimated_total_tokens: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<crate::llm::api_usage::ApiUsage>,
+        /// The live call supplied no measured usage. Omitted on known or historical captures.
+        #[serde(default, skip_serializing_if = "is_false")]
+        cost_unknown: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         trimmed: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -303,6 +307,8 @@ pub enum ThreadEvent {
         attribution: crate::engine::thread_events::billing_provider::BillingAttribution,
         #[serde(default)]
         billing_mode: crate::engine::thread_events::billing_provider::BillingMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// INVARIANT: A metered chat call that failed. It is **never a `ContextCaptured`**: a
     /// capture binds to a transcript step and every usage rollup sums it, while
@@ -484,6 +490,12 @@ pub enum ThreadEvent {
         coding_agent: CodingAgent,
         #[serde(default, skip_serializing_if = "is_false")]
         integrated: bool,
+        /// INVARIANT: Commit SHA this branch forked from when created from a
+        /// parent branch (rather than `main`). Projected monotonically onto
+        /// `thread_summaries.coding_agent_fork_sha` so resumes and handoffs
+        /// keep the original fork point.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_sha: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         review: Option<super::ReviewRange>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -897,6 +909,10 @@ pub enum ThreadEvent {
         request: crate::engine::thread_events::permission::PermissionRequest,
         card: crate::engine::thread_events::permission::PreparedCard,
     },
+    QuestionCardPrepared {
+        card_id: String,
+        questions: serde_json::Value,
+    },
     BatchItemRan {
         permission_id: uuid::Uuid,
         index: u32,
@@ -971,6 +987,12 @@ pub enum ThreadEvent {
         fire_event_id: uuid::Uuid,
         retry: FireRetry,
     },
+    /// A script retry's result in its refusal thread, independent of any turn.
+    ScriptTriggerRetryFinished {
+        trigger_id: String,
+        queue_entry_id: uuid::Uuid,
+        outcome: ScriptTriggerRetryOutcome,
+    },
     TriggerCompleted {
         #[serde(alias = "task_id")]
         trigger_id: String,
@@ -1013,6 +1035,29 @@ pub enum ThreadEvent {
         change_id: String,
         branch_name: String,
         repo_root: String,
+        /// Zero means written before outcome tracking. One is a fresh Apply,
+        /// and two is a boot-recovered retry.
+        #[serde(default)]
+        attempt: u32,
+        /// Branch head SHA observed when Apply began, when readable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_sha: Option<String>,
+        /// Immutable source selected for this attempt. Older requests have only commit_sha.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<Vec<String>>,
+        /// Owning Apply All batch when Apply All started this request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_id: Option<uuid::Uuid>,
+    },
+    /// Records the return status of a tracked Apply call.
+    ChangeApplyAnswered {
+        change_id: String,
+        status: ApplyAnswerStatus,
+        /// Sequence of the `ChangeApplyRequested` event this answer closes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_sequence: Option<i64>,
     },
     ChangeProposed {
         #[serde(default)]
@@ -1027,16 +1072,15 @@ pub enum ThreadEvent {
         requires_restart: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<MessageOrigin>,
+        /// The proposed commit. Legacy per-commit events have no change_id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit_sha: Option<String>,
         #[serde(default, skip_serializing_if = "is_empty_str")]
         branch_name: String,
         #[serde(default, skip_serializing_if = "is_empty_str")]
         repo_root: String,
-        /// INVARIANT: `true` if the originating commit landed on a hardened HEAD; surfaced
-        /// in the projection so the apply UI can short-circuit re-hardening.
-        /// Stamped from `has_full_harden_marker` at end-of-turn aggregate
-        /// emit; engine-internal recovery emits resolve it the same way.
+        /// INVARIANT: `true` if a full certificate covered the proposed commit.
+        /// Apply checks its own snapshot, not this historical flag.
         #[serde(default, skip_serializing_if = "is_false")]
         hardened: bool,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -1098,6 +1142,8 @@ pub enum ThreadEvent {
         branch_name: String,
         files: Vec<String>,
         reason: UnproposedReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_refusal: Option<crate::core::event_hooks::ProposalHookRefusal>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         agent_returns: bool,
     },
@@ -1391,6 +1437,8 @@ pub enum ThreadEvent {
         permission_request: Option<crate::engine::thread_events::permission::PermissionRequest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook_input: Option<Box<crate::core::event_hooks::HookInputCard>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared_card: Option<String>,
     },
     /// INVARIANT: A *queued card*: a `UserQuestionAsked` that arrived while the thread
     /// already had an open card. The EventBus records it under this type, so
@@ -1415,6 +1463,8 @@ pub enum ThreadEvent {
         permission_request: Option<crate::engine::thread_events::permission::PermissionRequest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook_input: Option<Box<crate::core::event_hooks::HookInputCard>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared_card: Option<String>,
     },
     UserQuestionAnswered {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1476,6 +1526,8 @@ pub enum ThreadEvent {
     },
 
     CommandPermissionRequested {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judge_failure: Option<JudgeFailureInfo>,
         /// INVARIANT: Deciding layer, static evidence and judge distribution. No command text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision_trace: Option<String>,
@@ -1722,6 +1774,10 @@ pub enum ThreadEvent {
 
     VoiceSessionStarted {
         session_id: uuid::Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<String>,
     },
 
     /// INVARIANT: The voice session closed, and why.
@@ -1736,6 +1792,8 @@ pub enum ThreadEvent {
         session_id: uuid::Uuid,
         reason: VoiceSessionEndReason,
         duration_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spoken_result_ids: Option<Vec<uuid::Uuid>>,
     },
 
     SpokenReplyGenerated {
@@ -1747,6 +1805,8 @@ pub enum ThreadEvent {
     },
 
     SpokenMessageReceived {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_sequence: Option<i64>,
         session_id: uuid::Uuid,
         text: String,
     },

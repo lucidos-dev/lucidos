@@ -1,32 +1,29 @@
 pub mod agent_backend;
-pub mod agent_commands;
+pub use lucidos_agent_runtime::runtime::agent_commands;
 pub mod agent_driver;
-pub mod agent_notes;
+pub use lucidos_agent_runtime::runtime::agent_notes;
 pub mod agent_registry;
-pub mod agent_run_marker;
-pub mod agent_runtime;
-pub mod agent_sign_in;
+pub use lucidos_agent_runtime::runtime::agent_run_marker;
+pub use lucidos_agent_runtime::runtime::agent_runtime;
+pub use lucidos_agent_runtime::runtime::agent_sign_in;
 pub mod binary_probe;
 pub use crate::core::agent_sandbox;
 pub use crate::engine::thread_events::billing_provider;
-pub mod browser_state;
-pub mod chat_ladder;
-mod chat_ladder_policy;
-pub(crate) mod compile_mode;
-pub mod intelligence_ladder;
-mod intelligence_ladder_policy;
+pub use lucidos_agent_runtime::runtime::browser_state;
+pub use lucidos_llm::runtime::chat_ladder;
+pub use lucidos_llm::runtime::intelligence_ladder;
 pub mod lucidos_cli;
-pub mod pty;
-pub mod review_roster;
-pub mod spawn_env;
+pub use lucidos_agent_runtime::runtime::pty;
+pub use lucidos_agent_runtime::runtime::spawn_env;
 #[cfg(any(test, feature = "test-support"))]
 pub use lucidos_core::runtime::stub_executable;
+pub use lucidos_llm::runtime::review_roster;
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use agent_backend::StubAgentBackend;
 pub use agent_backend::{AgentBackend, BrowserBackend, CodingAgentContext, PythonBackend};
 pub use agent_driver::CodingAgentDriver;
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use agent_driver::StubAgentDriver;
 pub use agent_registry::AgentRegistry;
 pub use agent_runtime::{
@@ -85,6 +82,3 @@ pub const USER_QUESTION_TOOLS: [&str; 5] = [
 pub fn is_packaged() -> bool {
     std::env::var_os("LUCIDOS_PACKAGED").is_some_and(|v| v == "1")
 }
-
-#[cfg(all(test, unix))]
-mod agent_sandbox_boundary_tests;

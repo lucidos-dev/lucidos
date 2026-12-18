@@ -40,10 +40,10 @@ export function isEventInViewport(eventId: string): boolean {
   return scrollState?.isEventInViewport(eventId) ?? false;
 }
 
-export function isReplyEndInViewport(threadId: string): boolean {
-  return scrollState?.isReplyEndInViewport(threadId) ?? false;
+export function isReplyEndInViewport(threadId: string, eventId?: string): boolean {
+  return scrollState?.isReplyEndInViewport(threadId, eventId) ?? false;
 }
 
-export function lastExchangeOf(threadId: string): HTMLElement | null {
-  return scrollState?.lastExchangeOf(threadId) ?? null;
+export function lastExchangeOf(threadId: string, eventId?: string): HTMLElement | null {
+  return scrollState?.lastExchangeOf(threadId, eventId) ?? null;
 }

@@ -170,14 +170,14 @@ test.describe('the memory module setting', () => {
     await expect(page.locator(COMPACTION_ROW)).toBeInViewport({ timeout: 10_000 });
   });
 
-  test('picking GPT-6.1 Sol in the confirm modal prices it', async ({ page }) => {
+  test('picking GPT-6.2 Sol in the confirm modal prices it', async ({ page }) => {
     await readAsNeverStarted(page);
     await openMemoryPage(page);
     await moduleButton(page, 'Tree').click();
     await expect(page.locator(ESTIMATE)).toHaveAttribute('data-state', 'loaded', { timeout: 30_000 });
 
     await page.locator(CONFIRM).locator('.dropdown-trigger').click();
-    await pickModelPair(page, 'gpt-6.1-sol');
+    await pickModelPair(page, 'gpt-6.2-sol');
 
     await expect(page.locator(ESTIMATE)).not.toContainText('No estimate for this model');
     await expect(page.locator(ESTIMATE)).toContainText('$');

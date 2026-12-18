@@ -73,9 +73,9 @@ A safety gate over the *Lucidos Agent*'s shell/Python tools, under **Settings �
 
 Three lanes. A clearly catastrophic command (`rm -rf /`, a fork bomb, formatting a disk) is refused. An irreversible real-world side-effect, or destruction outside the workspace, pauses on a *command permission card*. An in-workspace deletion or overwrite runs after a *command checkpoint*, leaving a one-click Undo.
 
-Two sub-settings apply while the guard is on. Turning off the **LLM judge** uses the static dangerous-command classifier and destruction scan, and a command it cannot see through asks. If an enabled judge fails, the permission card asks the user and explains why. The **judge model** lives in Settings → Models and defaults to `gemini-3.1-flash-lite`, then `gpt-6-luna`, then `claude-haiku-5-5`, whichever a provider serves. It never runs on the chat model: with no judge model served, a turn under the guard and its judge refuses to start and says how to fix it.
+Turning off the **LLM judge** leaves the static classifier and destruction scan to decide. If they cannot classify a command, Lucidos asks. If an enabled judge fails, the permission card explains why. Set its model under **Settings → Models → Background tasks → Command judge**. The default is the first model a provider serves: `gemini-4-hydrogen`, `gpt-6-luna`, then `claude-haiku-5-5`. If no judge model is available, a guarded turn with the judge on refuses to start rather than using the chat model.
 
-A third sub-setting, **Answer coding-agent questions** (on by default), lets the guard also answer the permission cards of coding-agent commands (Codex, Claude Code `Bash`). It sees only what would otherwise card: the Claude Code permission mode and the Coding agent permissions list settle the rest first. On, a command the guard places as safe or reversible runs without a card, and a wrong reversible verdict has no undo. Off, the guard runs no Claude Code command unasked. Whatever the switches say, it refuses a catastrophic command it recognises. A Codex card means Codex's own sandbox blocked the command, so one the guard places as safe runs whatever the switches say.
+**Auto-answer coding-agent cards** is off by default and independent of Command guard. Find it under **Settings → Permissions → Coding agent permissions**. It applies to commands Claude Code, Codex, Pi or Copilot would otherwise ask you to approve. When enabled, it can approve commands it judges safe or reversible, but it takes no checkpoint. Lucidos still refuses commands it recognises as catastrophic. Even with auto-answer off, Lucidos can allow a Codex, Pi or Copilot request that static checks deem safe.
 
 "Always allow" commands live in an editable list under **Settings → Permissions → Lucidos Agent permissions**. The list is **per workspace**, so another workspace asks again. Lucidos imports the legacy `agent-allowed-commands` file at boot and deletes it after saving the grants.
 
@@ -141,11 +141,11 @@ The left-hand side of the side-by-side desktop layout, where you talk with the *
 See also: *Canvas*, *thread drawer*, *thread pane*, *Live co-creation*.
 
 ### Current section
-The *thread drawer* section holding the live working set: every *thread* not pinned, on hold or archived. That covers running threads (shown by the *Active* row indicator), threads awaiting the user, and recently idle ones. A thread never jumps sections as turns pass. Current is ordered by creation time, newest first, and never reshuffles as agents work.
+The *thread drawer* section for the working set: running threads, threads awaiting the user, idle threads and drafts. **Current** is a display section, not another name for all unarchived threads. It can also show an archived thread with active sub-threads or work that needs attention. Current lists the newest threads first by creation time.
 
 Threads that need you are NOT bubbled up. The *Ongoing grouping* lists them instead: *Blocked* for an awaited answer or permission or a failure, *Review* for a ready *change* or a *read request*. The Blocked count rides the drawer header's grouping button and the thread-drawer toggle badge.
 
-The drawer's other sections are Pinned, *On hold* and Archive. "Pinned" is the user-facing word; the section key `is_saved` and the `ThreadSaved`/`ThreadUnsaved` events still say "saved".
+The other sections in the *Folders grouping* are **Pinned**, **On hold**, custom folders and **Archive**. **Pinned** is the user-facing label; `is_saved` and the `ThreadSaved` and `ThreadUnsaved` events keep their names.
 
 ### Context window
 How many tokens a *model* can hold in one request, prompt plus reply. The engine
@@ -190,7 +190,7 @@ A secret is never a *preference*.
 **The `secret` type names no transport.** Every other type says how the value is
 sent (a key, a bearer token, basic auth, an app registration). A `secret` is a
 shared secret something signs with, so it takes no base URL and no header. A
-*webhook* signing secret is one; generating it in **Settings > Webhooks** saves
+*webhook* signing secret is one; generating it in **Settings → Webhooks** saves
 it here.
 See also: *connected account*, *environment variable*, *config*, *webhook*,
 *secret mention*, *secret reference*, *raw credential grant*, *mail broker*.

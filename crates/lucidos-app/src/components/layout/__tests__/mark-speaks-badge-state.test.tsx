@@ -21,6 +21,7 @@ describe('the mark speaks the state badge', () => {
     expect(mark.getAttribute('aria-label')).toContain('Building new version');
     expect(mark.getAttribute('data-tooltip-title')).toBe(MENU_NAME);
     expect(mark.getAttribute('data-tooltip-rows')).toContain('Building new version');
+    expect(mark.getAttribute('data-tooltip-rows')).toContain('Ctrl+Shift+Space');
     expect(host.querySelector('.brand-badge')?.getAttribute('data-tooltip')).toBeNull();
   });
 

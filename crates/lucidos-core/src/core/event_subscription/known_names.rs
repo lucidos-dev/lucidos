@@ -16,7 +16,8 @@ pub fn subscribable_event_type_names(surface: SubscriptionSurface) -> Vec<&'stat
     names.extend_from_slice(crate::engine::event_bus::SystemEvent::PERSISTED_TYPE_NAMES);
     names.retain(|name| {
         !PER_TOKEN_STREAMING_EVENT_TYPES.contains(name)
-            && !crate::engine::thread_events::ThreadEvent::SIDE_QUESTION_EVENT_TYPES.contains(name)
+            && !crate::engine::thread_events::ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES
+                .contains(name)
             && match surface {
                 SubscriptionSurface::Wait => !EVENT_WAIT_EVENT_TYPES.contains(name),
                 SubscriptionSurface::Trigger => !super::is_wait_only_event_type(name),

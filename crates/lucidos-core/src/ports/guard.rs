@@ -15,6 +15,7 @@ use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::permission::tool_grants::AnsweredBy;
 use crate::engine::permission::{PermissionRequest, PickedBy, Resolution};
 use crate::engine::thread_events::permission::batch::{BatchItemOutcome, ClassifiedOrigin};
+use crate::engine::thread_events::permission::JudgeFailureInfo;
 use crate::engine::thread_events::{
     AllowScope, AnswerKind, EventChannel, EventMeta, GrantOffer, McpEnablementSource,
     MessageOrigin, ThreadEvent,
@@ -202,6 +203,7 @@ pub struct JudgedClassification {
     pub summary: Option<String>,
     pub category: Option<SideEffectCategory>,
     pub judge_reason: Option<String>,
+    pub judge_failure: Option<JudgeFailureInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,6 +563,32 @@ impl McpToolSurface {
     }
 }
 
+/// One content block of an MCP `tools/call` result, in the server's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpContentPart {
+    Text(String),
+    /// Base64 `data` exactly as the server sent it, not yet fitted for a model.
+    Image {
+        mime_type: String,
+        data: String,
+    },
+    /// A block Lucidos does not pass on, as the placeholder the model reads.
+    Other(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpToolOutput {
+    pub parts: Vec<McpContentPart>,
+}
+
+impl McpToolOutput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            parts: vec![McpContentPart::Text(text.into())],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct McpDroppedTools {
     pub server_id: String,
@@ -860,7 +888,7 @@ pub trait McpManagerHandle: Send + Sync {
         server_id: &str,
         tool_name: &str,
         arguments: Value,
-    ) -> Result<(String, String, bool), BoxError>;
+    ) -> Result<(McpToolOutput, String, bool), BoxError>;
 
     async fn tool_surface(&self, thread_id: Uuid, char_ceiling: usize) -> McpToolSurface;
 
@@ -1014,7 +1042,7 @@ impl McpManagerHandle for NoopMcpManager {
         _server_id: &str,
         _tool_name: &str,
         _arguments: Value,
-    ) -> Result<(String, String, bool), BoxError> {
+    ) -> Result<(McpToolOutput, String, bool), BoxError> {
         Err("MCP manager is not registered".into())
     }
 

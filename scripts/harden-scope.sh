@@ -4,13 +4,13 @@
 # what the last hardening already covered (ADR 0295, ADR 0315), and what
 # other runs covered: integrated sub-threads' (ADR 0465) and lane members'.
 #
-#   HARDEN_REVIEWED_HEADS="$(lucidos hardened reviewed-heads 2>/dev/null)" \
+#   HARDEN_REVIEWED_HEADS="$(./scripts/harden-scope.sh --reviewed-heads)" \
 #       ./scripts/harden-scope.sh "$(lucidos hardened sha 2>/dev/null)" [<base>]
 #
-# HARDEN_REVIEWED_HEADS lists commits other `/harden` runs certified, one per
-# line or space. Every commit reachable from one counts as reviewed, exactly as
-# a commit on <base> does. A head git cannot resolve is ignored, which only
-# widens the review.
+# HARDEN_REVIEWED_HEADS lists what other `/harden` runs certified, separated
+# by spaces or newlines. A bare <head> covers all commits reachable from it.
+# A merged <fork>..<head> covers only commits in that range. Ignore invalid
+# entries.
 #
 # The first line is the answer, and the lines after it name what to review:
 #
@@ -29,6 +29,7 @@
 # Otherwise it prints one line, FULL <reason>. Anything git cannot answer is
 # FULL too: a narrow answer skips unreviewed code, a wrong FULL only costs time.
 #
+# --reviewed-heads reads scoped certificates. On failure, use no exclusions.
 # Exit status: 0 for every review answer. --lane-suite-paths <hardened SHA>
 # prints overlap paths on success and fails when full selection is needed.
 # --suite-paths [<base>] answers for a branch with no marker of its own and
@@ -93,6 +94,9 @@ suite_paths() { # <base>
     printf '%s\n' "$paths"
 }
 
+if [ "${1:-}" = --reviewed-heads ]; then
+    exec python3 "$(dirname "${BASH_SOURCE[0]}")/lib/factory_evidence.py" reviewed-heads
+fi
 if [ "${1:-}" = --lane-suite-paths ]; then
     lane_suite_paths "${2:-}"
     exit $?
@@ -110,15 +114,40 @@ full() {
     exit 0
 }
 
+# Filter exact commits only after the walk. Pruning a ranged head would also
+# drop parent commits that the child never reviewed.
+rev_list_unreviewed() {
+    local candidates
+    if [ -z "$reviewed_commits" ]; then
+        git rev-list "$@" "${exclude[@]}"
+        return
+    fi
+    candidates=$(git rev-list "$@" "${exclude[@]}") || return 1
+    grep -Fvx -f <(printf '%s' "$reviewed_commits") <<< "$candidates" || [ "$?" -eq 1 ]
+}
+
 git rev-parse --verify --quiet "$base^{commit}" >/dev/null || full "base not found: $base"
 exclude=("^$base")
-for head in ${HARDEN_REVIEWED_HEADS:-}; do
-    resolved=$(git rev-parse --verify --quiet "$head^{commit}") && exclude+=("^$resolved")
+reviewed_commits=""
+for entry in ${HARDEN_REVIEWED_HEADS:-}; do
+    case "$entry" in
+        *..*)
+            range_fork=$(git rev-parse --verify --quiet --end-of-options "${entry%%..*}^{commit}") || continue
+            range_head=$(git rev-parse --verify --quiet --end-of-options "${entry#*..}^{commit}") || continue
+            git merge-base --is-ancestor "$range_fork" "$range_head" || continue
+            git merge-base --is-ancestor "$range_head" HEAD || continue
+            commits=$(git rev-list "$range_fork..$range_head") || full "git rev-list failed for $entry"
+            [ -z "$commits" ] || reviewed_commits+="$commits"$'\n'
+            ;;
+        *)
+            resolved=$(git rev-parse --verify --quiet "$entry^{commit}") && exclude+=("^$resolved")
+            ;;
+    esac
 done
 
 fork=""
 if [ -z "$sha" ]; then
-    [ "${#exclude[@]}" -gt 1 ] || full "no harden marker"
+    [ "${#exclude[@]}" -gt 1 ] || [ -n "$reviewed_commits" ] || full "no harden marker"
     sha=$(git merge-base "$base" HEAD) || full "no fork point with $base"
     fork=$sha
 fi
@@ -126,15 +155,15 @@ git rev-parse --verify --quiet "$sha^{commit}" >/dev/null || full "hardened comm
 git merge-base --is-ancestor "$sha" HEAD || full "hardened commit is not in HEAD's history"
 git show --remerge-diff --format= -s HEAD >/dev/null 2>&1 || full "this git has no --remerge-diff"
 
-merges=$(git rev-list --merges --reverse "$sha..HEAD" "${exclude[@]}") || full "git rev-list failed"
+merges=$(rev_list_unreviewed --merges --reverse "$sha..HEAD") || full "git rev-list failed"
 for m in $merges; do
     # Every parent after the first must bring only reviewed history, or the
     # merge brought in commits nobody reviewed that this script cannot list.
-    side=$(git rev-parse "$m^@" | tail -n +2 | git rev-list --stdin "^$m^1" "${exclude[@]}") ||
+    side=$(git rev-parse "$m^@" | tail -n +2 | rev_list_unreviewed --stdin "^$m^1") ||
         full "git rev-list failed for $m"
     [ -z "$side" ] || full "a merge brought in commits no hardening reviewed"
 done
-own=$(git rev-list --no-merges --reverse "$sha..HEAD" "${exclude[@]}") || full "git rev-list failed"
+own=$(rev_list_unreviewed --no-merges --reverse "$sha..HEAD") || full "git rev-list failed"
 [ -n "$fork$own$merges" ] || full "no commit since the last hardening"
 
 # A file both sides of a merge changed since they parted. A semantic conflict
@@ -159,7 +188,7 @@ for m in $merges; do
     echo "merge $m"
 done
 printf '%s' "$overlap" | sort -u | sed -n 's/^\(..*\)$/overlap \1/p'
-# With a merge in range, <sha>...HEAD holds all of main's new code as well.
+# With a merge in range, <sha>...HEAD can include already reviewed commits.
 [ -n "$own" ] && [ -z "$merges" ] && echo "other-model-base $sha"
 [ -n "$fork" ] && echo "fork-point $fork"
 exit 0

@@ -1,4 +1,4 @@
-use crate::postgres::{
+use lucidos_gateway_storage::postgres::{
     PG_IMAGE, PG_MAX_CONNECTIONS, PG_SHM_SIZE, PG_USER, SHARED_DOCKER_CONTAINER,
     SHARED_DOCKER_VOLUME,
 };

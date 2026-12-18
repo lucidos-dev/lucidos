@@ -1,4 +1,6 @@
-use lucidos_core::core::event_hooks::{HookChoice, Refusal, RefusalCause, ReturnedEvent};
+use lucidos_core::core::event_hooks::{
+    HookAction, HookChoice, Refusal, RefusalCause, ReturnedEvent,
+};
 use lucidos_core::core::event_subscription::validate_emittable_event_type;
 use lucidos_core::core::{redact_subprocess_output_in_json, sanitize_for_jsonb};
 use serde::Deserialize;
@@ -52,6 +54,8 @@ enum WireAnswer {
     },
     Refuse {
         reason: String,
+        reenter_prompt: Option<String>,
+        action: Option<HookAction>,
     },
 }
 
@@ -91,11 +95,25 @@ pub(crate) fn parse(stdout: &str) -> Result<HookAnswer, String> {
             argument: non_blank("argument", &argument)?,
             choices,
         }),
-        WireAnswer::Refuse { reason } => Ok(HookAnswer::Refuse(Refusal {
-            cause: RefusalCause::Refused,
-            reason: non_blank("reason", &reason)?,
-            detail: None,
-        })),
+        WireAnswer::Refuse {
+            reason,
+            reenter_prompt,
+            action,
+        } => {
+            let mut refusal =
+                Refusal::new(RefusalCause::Refused, non_blank("reason", &reason)?, None);
+            refusal.reenter_prompt = reenter_prompt
+                .as_deref()
+                .map(|text| non_blank("reenter_prompt", text))
+                .transpose()?;
+            if let Some(action) = action {
+                refusal.action = Some(Box::new(HookAction {
+                    label: non_blank("action.label", &action.label)?,
+                    prompt: non_blank("action.prompt", &action.prompt)?,
+                }));
+            }
+            Ok(HookAnswer::Refuse(refusal))
+        }
     }
 }
 
@@ -118,6 +136,7 @@ mod tests {
                 cause: RefusalCause::Refused,
                 reason,
                 detail: None,
+                ..
             }) => reason,
             other => panic!("expected a refusal, got {other:?}"),
         }

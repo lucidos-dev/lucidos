@@ -8,9 +8,9 @@ One part of `system-knowhow/glossary`, which lists every part.
 ## Core terms (continued)
 
 ### Thread drawer
-The pane listing your *threads*, in one of two groupings: the *Folders grouping* (Pinned, *Current*, Archive) or the *Ongoing grouping*. Its header's title names the one on screen, or reads **Filters** while the thread filter is open. It hides when the header is too narrow to show it whole.
+The pane listing your *threads*. Its *Folders grouping* shows any custom folders, then **Pinned**, **On hold**, **Current** and **Archive**. Its *Ongoing grouping* shows threads by what needs attention or is still in progress. The header names the grouping or reads **Filters** while the thread filter is open. The title hides when the header is too narrow to show it whole.
 
-The **grouping button** in that header swaps between them. It shows where a tap goes: a folder while you are in Ongoing, an inbox while you are in Folders. Under Folders it carries the *Blocked* count; under Ongoing the Blocked tile shows it. While the list is hidden, the same count rides the **thread-drawer toggle**, so a thread waiting on you stays visible. Hidden means the drawer is closed on desktop, or another pane shows on mobile.
+The header's *grouping button* swaps between these groupings. In Folders the button shows the *Blocked* count. In Ongoing the Blocked tile shows it. When you close the thread drawer on desktop or switch panes on mobile, the **thread-drawer toggle** shows the count instead.
 
 On mobile the toggle leads the *thread pane* header and opens the threads pane. The hamburger **menu drawer** sits at that header's trailing edge and slides out from the right. The thread drawer is the first of the three panes, and with the *thread pane* makes up the *Conversation* side. CSS container `.thread-drawer` (`FocusedPane = 'drawer'`; on mobile the leftmost swipe pane, `MobileView = 'threads'`). Always say *thread drawer*, never a bare "drawer". The hamburger **menu drawer** (Files / Apps / Plugins / Triggers plus pinned *apps*, `Drawer.tsx` / `drawerOpen`) is a different surface.
 
@@ -49,7 +49,7 @@ See also: `system-knowhow/thread-queue.md`, ADR 0008.
 One short instruction that shapes how the title model words automatic *thread* titles, for example "lower-kebab-case, at most 4 words". It is the `title_style` *preference*, stored per workspace, and it overrides the standard length and wording. Set it in **Settings → Models → Background tasks → Title generation**, or tell the agent. **Reset** deletes it and restores the standard titles. It shapes only titles written from then on, never existing names. See ADR 0586.
 
 ### Thread triage
-The Lucidos Agent sorting the user's inbox threads into proposed actions, each with a reason drawn from facts, never from a title. It is the `threads` tool's `triage` and `apply_triage` actions. A *triage action* is one of `archive`, `pin`, `delete`, `follow_up` (needs the user), `dismiss_question` or `keep`. Trigger runs group per trigger: the newest is kept, older ones are proposed for archive, and an older run's lone question for dismissal.
+The Lucidos Agent sorts the user's unarchived threads into proposed actions. Each proposal gives a reason based on thread facts, not the title. The `threads` tool handles this with `triage` and `apply_triage`. A *triage action* is one of `archive`, `pin`, `delete`, `follow_up` (needs the user), `dismiss_question` or `keep`. The agent groups runs by trigger. It proposes keeping the newest run, archiving older runs and dismissing an older run's lone question.
 
 `triage` records a `ThreadTriageProposed` event, and `apply_triage` runs only after the user replied to it in the same thread, re-checking every thread first. It never archives a thread that needs the user, and never deletes: a delete is the user's own, from the drawer (ADR 0192). See ADR 0349.
 

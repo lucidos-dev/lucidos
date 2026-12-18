@@ -19,6 +19,10 @@ const props = (ex: Exchange) => ({ exchange: ex, revision: 0 } as never);
 const equal = (a: Exchange, b: Exchange) => chatExchangePropsEqual(props(a), props(b));
 
 describe('the memo sees edits that do not append a step', () => {
+  it('redraws a claimed turn after a rebuild with the same revision', () => {
+    expect(equal(exchange({ steps: [] }), exchange({ steps: [], turnWorking: true }))).toBe(false);
+  });
+
   it('redraws a revised exchange even when both props hold the same object', () => {
     const shared = exchange();
     const before = { exchange: shared, revision: 1 } as Parameters<typeof chatExchangePropsEqual>[0];

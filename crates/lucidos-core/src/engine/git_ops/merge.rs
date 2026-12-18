@@ -38,13 +38,35 @@ pub async fn resolution_merged_main(
 async fn catchup_with_main(
     worktree_path: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let result = git_cmd(&["merge", "main", "--no-edit"], worktree_path).await;
+    // INVARIANT: Disable rerere during throwaway catch-up so cached resolutions
+    // never stage away unmerged entries before `ls-files --unmerged` classifies
+    // a real conflict.
+    let result = git_cmd(
+        &["-c", "rerere.enabled=false", "merge", "main", "--no-edit"],
+        worktree_path,
+    )
+    .await;
     match result {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => {
+            let has_conflicts = git_cmd(&["ls-files", "--unmerged"], worktree_path)
+                .await
+                .ok()
+                .filter(|u| u.status.success())
+                .is_some_and(|u| !String::from_utf8_lossy(&u.stdout).trim().is_empty());
             let _ = git_cmd(&["merge", "--abort"], worktree_path).await;
             let stderr = String::from_utf8_lossy(&o.stderr);
-            Err(format!("{CONCURRENT_MAIN_CONFLICT}: {}", stderr.trim()).into())
+            let detail = stderr.trim();
+            let detail = if detail.is_empty() {
+                String::from_utf8_lossy(&o.stdout).trim().to_string()
+            } else {
+                detail.to_string()
+            };
+            if has_conflicts {
+                Err(format!("{CONCURRENT_MAIN_CONFLICT}: {detail}").into())
+            } else {
+                Err(format!("git merge main failed: {detail}").into())
+            }
         }
         Err(e) => Err(e.into()),
     }
@@ -156,14 +178,88 @@ pub async fn catchup_and_ff_to_main(
     catchup_and_ff_to_main_under(&MAIN_LOCKS, repo_root, worktree_path, branch_name).await
 }
 
+/// INVARIANT: When `expected_commit_sha` is set, check the worktree and branch
+/// under the repo lock first. Fast-forward `main` to the exact merged SHA,
+/// never by re-resolving `branch_name`.
+pub async fn catchup_and_ff_to_main_pinned(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch_name: &str,
+    expected_commit_sha: Option<&str>,
+) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+    let Some(expected) = expected_commit_sha else {
+        return catchup_and_ff_to_main(repo_root, worktree_path, branch_name).await;
+    };
+    let _merge_guard = MAIN_LOCKS.lock_merge_named("git_ops:catchup_and_ff").await;
+    let held = MAIN_LOCKS.lock_repo_named("git_ops:catchup_and_ff").await;
+    let main_sha = branch_head_sha(repo_root, "main").await.unwrap_or_default();
+    if main_sha.is_empty()
+        || worktree_current_branch(worktree_path).await.as_deref() != Some(branch_name)
+        || branch_head_sha(worktree_path, "HEAD").await.as_deref() != Some(expected)
+        || branch_head_sha(repo_root, branch_name).await.as_deref() != Some(expected)
+        || !matches!(worktree_dirtiness(worktree_path).await, GitAnswer::No)
+    {
+        return Err("Branch changed before merge".into());
+    }
+    catchup_with_main(worktree_path).await?;
+    let landed_sha = branch_head_sha(worktree_path, "HEAD")
+        .await
+        .unwrap_or_default();
+    let parents = commit_parents(worktree_path, &landed_sha).await;
+    if worktree_current_branch(worktree_path).await.as_deref() != Some(branch_name)
+        || branch_head_sha(repo_root, branch_name).await.as_deref() != Some(landed_sha.as_str())
+        || !pinned_merge_matches_expected(expected, &main_sha, &landed_sha, &parents)
+    {
+        return Err("Branch changed during merge".into());
+    }
+    let shas = ff_main_to_locked(&held, repo_root, &landed_sha, &main_sha).await?;
+    if branch_head_sha(repo_root, branch_name).await.as_deref() == Some(landed_sha.as_str()) {
+        // INVARIANT: `-d`, not `-D`: refuses when checked out in a worktree
+        // and refuses if the branch moved to a newer commit not merged into `main`.
+        let _ = git_cmd(&["branch", "-d", branch_name], repo_root).await;
+    }
+    drop(held);
+    Ok(shas)
+}
+
+async fn commit_parents(repo: &Path, rev: &str) -> Vec<String> {
+    if rev.is_empty() {
+        return Vec::new();
+    }
+    git_cmd(&["rev-list", "--parents", "-n", "1", rev], repo)
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .skip(1)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn pinned_merge_matches_expected(
+    expected: &str,
+    main_sha: &str,
+    landed_sha: &str,
+    parents: &[String],
+) -> bool {
+    !landed_sha.is_empty()
+        && (landed_sha == expected
+            || landed_sha == main_sha
+            || (parents.len() == 2 && parents[0] == expected && parents[1] == main_sha))
+}
+
 pub async fn catchup_and_ff_to_main_under(
     locks: &MainLocks,
     repo_root: &Path,
     worktree_path: &Path,
     branch_name: &str,
 ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
-    let _merge_guard = locks.lock_merge().await;
-    let held = locks.lock_repo().await;
+    let _merge_guard = locks.lock_merge_named("git_ops:catchup_and_ff").await;
+    let held = locks.lock_repo_named("git_ops:catchup_and_ff").await;
     catchup_with_main(worktree_path).await?;
     let shas = ff_main_to_branch(&held, repo_root, branch_name).await?;
     drop(held);
@@ -177,10 +273,30 @@ pub async fn ff_merge_to_main(
     temp_branch: &str,
     feature_branch: &str,
 ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+    ff_merge_to_main_pinned(repo_root, wt_path, temp_branch, feature_branch, None).await
+}
+
+pub async fn ff_merge_to_main_pinned(
+    repo_root: &Path,
+    wt_path: &str,
+    temp_branch: &str,
+    feature_branch: &str,
+    expected_commit_sha: Option<&str>,
+) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
     let merged = {
-        let _merge_guard = MAIN_LOCKS.lock_merge().await;
-        let held = MAIN_LOCKS.lock_repo().await;
-        catch_up_and_publish(&held, repo_root, wt_path, temp_branch, feature_branch).await
+        let _merge_guard = MAIN_LOCKS
+            .lock_merge_named("git_ops:ff_merge_to_main")
+            .await;
+        let held = MAIN_LOCKS.lock_repo_named("git_ops:ff_merge_to_main").await;
+        catch_up_and_publish(
+            &held,
+            repo_root,
+            wt_path,
+            temp_branch,
+            feature_branch,
+            expected_commit_sha,
+        )
+        .await
     };
     let err = match merged {
         Ok(shas) => {
@@ -226,17 +342,48 @@ async fn catch_up_and_publish(
     wt_path: &str,
     temp_branch: &str,
     feature_branch: &str,
+    expected_commit_sha: Option<&str>,
 ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
-    catchup_with_main(Path::new(wt_path)).await?;
+    let wt = Path::new(wt_path);
+    let Some(expected) = expected_commit_sha else {
+        catchup_with_main(wt).await?;
+        if temp_branch != feature_branch
+            && !temp_branch_contains_change(repo_root, temp_branch, feature_branch).await
+        {
+            return Err(format!(
+                "The conflict resolution did not merge {feature_branch}, so nothing was applied"
+            )
+            .into());
+        }
+        return ff_main_to_branch(held, repo_root, temp_branch).await;
+    };
+    let main_sha = branch_head_sha(repo_root, "main").await.unwrap_or_default();
+    if main_sha.is_empty()
+        || worktree_current_branch(wt).await.as_deref() != Some(temp_branch)
+        || branch_head_sha(wt, "HEAD").await.as_deref() != Some(expected)
+        || branch_head_sha(repo_root, temp_branch).await.as_deref() != Some(expected)
+        || !matches!(worktree_dirtiness(wt).await, GitAnswer::No)
+    {
+        return Err("Branch changed before merge".into());
+    }
+    catchup_with_main(wt).await?;
+    let landed_sha = branch_head_sha(wt, "HEAD").await.unwrap_or_default();
+    let parents = commit_parents(wt, &landed_sha).await;
+    if worktree_current_branch(wt).await.as_deref() != Some(temp_branch)
+        || branch_head_sha(repo_root, temp_branch).await.as_deref() != Some(landed_sha.as_str())
+        || !pinned_merge_matches_expected(expected, &main_sha, &landed_sha, &parents)
+    {
+        return Err("Branch changed during merge".into());
+    }
     if temp_branch != feature_branch
-        && !temp_branch_contains_change(repo_root, temp_branch, feature_branch).await
+        && !temp_branch_contains_change(repo_root, &landed_sha, feature_branch).await
     {
         return Err(format!(
             "The conflict resolution did not merge {feature_branch}, so nothing was applied"
         )
         .into());
     }
-    ff_main_to_branch(held, repo_root, temp_branch).await
+    ff_main_to_locked(held, repo_root, &landed_sha, &main_sha).await
 }
 
 /// INVARIANT: Whether a Tier-3 temp branch holds every commit of the change branch.

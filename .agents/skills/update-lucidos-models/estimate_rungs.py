@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Write the rung estimates file, crates/lucidos-events/src/llm/rung_estimates.json.
 
-Usage: estimate_rungs.py <inputs-dir> [--print]
+Usage: estimate_rungs.py <inputs-dir> --catalog <migrated-catalog.json>
+       estimate_rungs.py <inputs-dir> --print
 
 The inputs directory is docs/plans/rung-estimate-inputs, which the release
 drops, because Artificial Analysis (AA) forbids republishing its figures.
@@ -58,6 +59,7 @@ routes without raw scores. --print shows the estimates
 instead of writing.
 """
 
+import argparse
 import csv
 import json
 import math
@@ -70,9 +72,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 TARGET = ROOT / "crates/lucidos-events/src/llm/rung_estimates.json"
 PRICE_TABLE = TARGET.with_name("model_prices.json")
-PI_MENU = ROOT / "crates/lucidos-agent-pi/src/pi_menu_options.json"
 PREFERENCES = ROOT / "crates/lucidos-agent-pi/src/prefs.rs"
-COPILOT_MENU = ROOT / "crates/lucidos-agent-copilot/src/copilot_menu_options.json"
 COPILOT_PREFERENCES = ROOT / "crates/lucidos-agent-copilot/src/prefs.rs"
 
 
@@ -118,56 +118,37 @@ COST_STEPS_PER_DOUBLING = 6
 TIME_STEPS_PER_DOUBLING = 3
 SCORE_POINTS_PER_STEP = 2
 
-# Every estimated model by its Lucidos id: its display name as AA's records
-# give it, and the
-# efforts each surface offers it at. Chat lists every builtin registry model
-# that is not retired, at the tiers `llm::reasoning::supported_efforts` gives
-# it on any route.
+# Evidence import names and recorded tier vocabulary, including retired models.
+# Only the migrated catalogue decides which of these pairs go on a surface.
+THROUGH_HIGH = ["low", "medium", "high"]
+WITH_NONE_THROUGH_HIGH = ["none", *THROUGH_HIGH]
+FULL_EFFORTS = ["none", *CODING_EFFORTS]
 MODELS = {
-    "claude-fable-5-2": ("Claude Fable 5.2", {
-        "chat": CODING_EFFORTS, "claude_code": CODING_EFFORTS}),
-    "gemini-4-argon": ("Gemini 4 Argon", {"chat": ["low", "medium", "high"]}),
-    "gemini-4-carbon": ("Gemini 4 Carbon", {"chat": ["low", "medium", "high"]}),
-    "gemini-4-neon": ("Gemini 4 Neon", {"chat": ["low", "medium", "high", "xhigh"]}),
-    "claude-haiku-5-5": ("Claude Haiku 5.5", {
-        "chat": CODING_EFFORTS, "claude_code": CODING_EFFORTS}),
-    "claude-sonnet-5-5": ("Claude Sonnet 5.5", {
-        "chat": CODING_EFFORTS, "claude_code": CODING_EFFORTS}),
-    "claude-opus-5-5": ("Claude Opus 5.5", {
-        "chat": CODING_EFFORTS, "claude_code": CODING_EFFORTS}),
-    "gpt-6.2-astra": ("GPT-6.2 Astra", {"chat": CODING_EFFORTS, "codex": CODING_EFFORTS}),
-    "gpt-6.2-sol": ("GPT-6.2 Sol", {"chat": CODING_EFFORTS, "codex": CODING_EFFORTS}),
-    "gpt-6.1-sol": ("GPT-6.1 Sol", {"chat": CODING_EFFORTS, "codex": CODING_EFFORTS}),
-    "gpt-6-astra": ("GPT-6 Astra", {
-        "chat": ["none"] + CODING_EFFORTS, "codex": CODING_EFFORTS}),
-    "gpt-6-sol": ("GPT-6 Sol", {"codex": CODING_EFFORTS}),
-    "gpt-6-luna": ("GPT-6 Luna", {
-        "chat": ["none", "low", "medium", "high", "xhigh"], "codex": CODING_EFFORTS}),
-    "gpt-5.6-sol": ("GPT-5.6 Sol", {"codex": CODING_EFFORTS}),
-    "gpt-5.6-terra": ("GPT-5.6 Terra", {"codex": CODING_EFFORTS}),
-    "gpt-5.6-luna": ("GPT-5.6 Luna", {"codex": CODING_EFFORTS}),
-    "gemini-3.1-pro-preview": ("Gemini 3.1 Pro", {"chat": ["none", "low", "medium", "high"]}),
-    "gemini-3.8-flash": ("Gemini 3.8 Flash", {"chat": ["low", "medium", "high"]}),
-    "gemini-3.1-flash-lite": ("Gemini 3.1 Flash-Lite", {"chat": ["none", "low", "medium", "high"]}),
-    "z-ai/glm-5.2": ("GLM-5.2", {"chat": ["none", "low", "medium", "high"]}),
-    "grok-4.6": ("Grok 4.6", {"chat": ["none", "low", "medium", "high"]}),
-    "grok-4.20": ("Grok 4.20", {"chat": ["none", "low", "medium", "high"]}),
+    "claude-fable-5-2": ("Claude Fable 5.2", CODING_EFFORTS),
+    "gemini-4-argon": ("Gemini 4 Argon", THROUGH_HIGH),
+    "gemini-4-carbon": ("Gemini 4 Carbon", THROUGH_HIGH),
+    "gemini-4-neon": ("Gemini 4 Neon", [*THROUGH_HIGH, "xhigh"]),
+    "gemini-4-hydrogen": ("Gemini 4 Hydrogen", [*THROUGH_HIGH, "xhigh"]),
+    "claude-haiku-5-5": ("Claude Haiku 5.5", CODING_EFFORTS),
+    "claude-sonnet-5-5": ("Claude Sonnet 5.5", CODING_EFFORTS),
+    "claude-opus-5-5": ("Claude Opus 5.5", CODING_EFFORTS),
+    "gpt-6.3-astra": ("GPT-6.3 Astra", CODING_EFFORTS),
+    "gpt-6.2-astra": ("GPT-6.2 Astra", CODING_EFFORTS),
+    "gpt-6.2-sol": ("GPT-6.2 Sol", CODING_EFFORTS),
+    "gpt-6.1-sol": ("GPT-6.1 Sol", CODING_EFFORTS),
+    "gpt-6-astra": ("GPT-6 Astra", FULL_EFFORTS),
+    "gpt-6-sol": ("GPT-6 Sol", CODING_EFFORTS),
+    "gpt-6-luna": ("GPT-6 Luna", FULL_EFFORTS),
+    "gpt-5.6-sol": ("GPT-5.6 Sol", CODING_EFFORTS),
+    "gpt-5.6-terra": ("GPT-5.6 Terra", CODING_EFFORTS),
+    "gpt-5.6-luna": ("GPT-5.6 Luna", CODING_EFFORTS),
+    "gemini-3.1-pro-preview": ("Gemini 3.1 Pro", WITH_NONE_THROUGH_HIGH),
+    "gemini-3.8-flash": ("Gemini 3.8 Flash", THROUGH_HIGH),
+    "gemini-3.1-flash-lite": ("Gemini 3.1 Flash-Lite", WITH_NONE_THROUGH_HIGH),
+    "z-ai/glm-5.2": ("GLM-5.2", WITH_NONE_THROUGH_HIGH),
+    "grok-4.6": ("Grok 4.6", WITH_NONE_THROUGH_HIGH),
+    "grok-4.20": ("Grok 4.20", WITH_NONE_THROUGH_HIGH),
 }
-
-# Curated Pi rows with rung estimates inherit their chat efforts. The engine
-# checks each estimated pair against the provider's supported_efforts.
-for row in json.loads(PI_MENU.read_text()):
-    entry = MODELS.get(row["value"])
-    if entry is not None and "chat" in entry[1]:
-        entry[1]["pi"] = entry[1]["chat"]
-
-# Curated Copilot single-model rows with rung estimates inherit their chat
-# coding efforts (excluding `none`, which coding agents do not take). Copilot
-# Fusion has no AA benchmark observation or list price card and stays unbanded.
-for row in json.loads(COPILOT_MENU.read_text()):
-    entry = MODELS.get(row["value"])
-    if entry is not None and "chat" in entry[1]:
-        entry[1]["copilot"] = [e for e in entry[1]["chat"] if e in CODING_EFFORTS]
 
 SURFACES = {
     "chat": "general",
@@ -210,7 +191,7 @@ def two_figures(value):
 
 def observation_key(row, seen, source, efforts_only=False):
     model, effort = row["model"], row["effort"]
-    if model not in MODELS or effort not in {e for es in MODELS[model][1].values() for e in es}:
+    if model not in MODELS or effort not in MODELS[model][1]:
         raise ValueError(f"{source}: unknown model/effort {model}={effort}")
     key = (model, effort)
     if (effort if efforts_only else key) in seen:
@@ -238,9 +219,8 @@ def coding_pair(record):
         return None
     if not isinstance(effort.get("slug"), str):
         return None
-    for identifier, (name, surfaces) in MODELS.items():
-        if release.get("shortName") == name and effort.get("slug") in {
-                e for efforts in surfaces.values() for e in efforts}:
+    for identifier, (name, efforts) in MODELS.items():
+        if release.get("shortName") == name and effort.get("slug") in efforts:
             return identifier, effort["slug"]
     return None
 
@@ -334,7 +314,7 @@ def normalize_efforts(found):
 
 
 class Inputs:
-    def __init__(self, folder):
+    def __init__(self, folder, as_of):
         folder = Path(folder)
         self.aa = {}
         for row in read_csv(folder / "aa_rungs.csv"):
@@ -349,7 +329,7 @@ class Inputs:
         if not provenance.exists():
             raise ValueError("missing coding-provenance.json; import a coherent coding snapshot before calibration")
         self.coding = validated_coding(read_csv(folder / "aa_coding.csv"), json.loads(provenance.read_text()))
-        self.price_out = output_prices_today()
+        self.price_out = output_prices_on(as_of)
         unpriced = sorted({m for m, e in self.pairs() if self.estimable(m, e)}
                           - set(self.price_out))
         if unpriced:
@@ -377,13 +357,12 @@ class Inputs:
         return all(row[k] is not None for k in ("score", "cost_usd", "output_tokens_m"))
 
 
-def output_prices_today():
-    """Each model's output rate on its newest card from today or before,
-    the rule `PriceTable::card_on` applies."""
-    today = date.today().isoformat()
+def output_prices_on(as_of):
+    """Apply the same dated price selection as `PriceTable::card_on`."""
+    day = as_of.isoformat()
     prices = {}
     for model, cards in json.loads(PRICE_TABLE.read_text())["models"].items():
-        in_force = [c for c in cards if c.get("from", "") <= today]
+        in_force = [c for c in cards if c.get("from", "") <= day]
         if in_force:
             prices[model] = in_force[-1]["out"]
     return prices
@@ -523,10 +502,9 @@ def bands(row, reference, price_out):
     }
 
 
-def surface(found, name):
+def surface(found, name, eligible):
     profile = SURFACES[name]
-    rows = [row for (model, effort), row in found.items()
-            if effort in MODELS[model][1].get(name, [])]
+    rows = [row for key, row in found.items() if key in eligible]
     return [{"model": r["model"], "effort": r["effort"],
              "on": (r["model"], r["effort"]) == SHIPPED_DEFAULTS[name]
              or not any(beats(other, r, profile) for other in rows),
@@ -541,7 +519,7 @@ def one_per_line(items, indent):
     return ",\n".join(f"{pad}{{ {json.dumps(i, separators=(', ', ': '))[1:-1]} }}" for i in items)
 
 
-def render(pairs, surfaces):
+def render(pairs, surfaces, as_of):
     """The file in its own layout: one pair per line."""
     blocks = ",\n".join(
         f'    "{name}": [\n{one_per_line(entries, 6)}\n    ]' for name, entries in surfaces.items())
@@ -557,7 +535,7 @@ def render(pairs, surfaces):
         "{\n"
         f'  "_note": {json.dumps(note)},\n'
         f'  "source": {json.dumps(SOURCE + " Capability estimates use a nondecreasing effort envelope; covered coding scores may be smoothed.")},\n'
-        f'  "estimated": "{date.today().isoformat()}",\n'
+        f'  "estimated": "{as_of.isoformat()}",\n'
         '  "pairs": [\n'
         f"{one_per_line(pairs, 4)}\n"
         "  ],\n"
@@ -569,20 +547,27 @@ def render(pairs, surfaces):
 
 
 def main():
-    args = sys.argv[1:]
-    if not args or len(args) > 2 or args[1:] not in ([], ["--print"]):
-        sys.exit(__doc__)
-    inputs = Inputs(args[0])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("inputs_dir", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--catalog", type=Path, help="catalogue from export_rung_catalog")
+    mode.add_argument("--print", action="store_true")
+    parser.add_argument("--as-of", type=date.fromisoformat, default=date.today(),
+                        help="estimate and price date (defaults to today)")
+    args = parser.parse_args()
+    inputs = Inputs(args.inputs_dir, args.as_of)
     found = estimates(inputs)
-    if args[1:] == ["--print"]:
+    if args.print:
         for row in ranked(found.values(), "general"):
             print(f"{row['model']:24} {row['effort']:6} {row['general']:3} {row['coding']:3}"
                   f"{'*' if row['coding_estimated'] else ' '} {row['cost']:8g} {row['time']:6g}")
         return
     reference = found[REFERENCE]
     pairs = [bands(r, reference, inputs.price_out) for r in ranked(found.values(), "general")]
-    surfaces = {name: surface(found, name) for name in SURFACES}
-    TARGET.write_text(render(pairs, surfaces))
+    catalog = json.loads(args.catalog.read_text())
+    surfaces = {name: surface(found, name, {tuple(pair) for pair in catalog[name]})
+                for name in SURFACES}
+    TARGET.write_text(render(pairs, surfaces, args.as_of))
     json.loads(TARGET.read_text())
 
 

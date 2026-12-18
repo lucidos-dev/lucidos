@@ -1,15 +1,18 @@
 //! Owner-approval ephemeral key registry, attestation verifiers, and HTTP routes
 //! (ADR 0883).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -18,6 +21,7 @@ use p256::ecdsa::{Signature, VerifyingKey};
 use p256::pkcs8::DecodePublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use lucidos_gateway_stamp::owner_approval::{
     is_valid_approval_key_id, is_valid_approval_nonce, OwnerApprovalBinding,
@@ -26,13 +30,14 @@ use lucidos_gateway_stamp::owner_approval::{
     REASON_APPROVAL_SIGNATURE_INVALID,
 };
 
-use crate::auth::{self, Authorization};
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth::{self, Authorization};
 use lucidos_gateway_tls as tls;
 
 pub const APPROVAL_KEY_TTL_SECS: i64 = 12 * 60 * 60;
 const CHALLENGE_TTL_SECS: i64 = 300;
 const OOB_TTL_SECS: i64 = 300;
+const SECONDS_PER_MINUTE: i64 = 60;
 const MAX_KEYS_PER_DEVICE: usize = 16;
 const WEBAUTHN_ASSERT_DOMAIN: &[u8] = b"lucidos/webauthn-assert/v1";
 
@@ -64,7 +69,9 @@ struct StoredWebAuthnCredential {
 
 #[derive(Debug, Clone)]
 enum WebAuthnChallengeKind {
-    Enrollment,
+    Enrollment {
+        replace: bool,
+    },
     Assertion {
         approval_key_id: String,
         verifying_key: VerifyingKey,
@@ -82,11 +89,28 @@ struct PendingWebAuthnChallenge {
 }
 
 #[derive(Debug, Clone)]
+struct PendingWebAuthnCredential {
+    credential: StoredWebAuthnCredential,
+    replace: bool,
+}
+
+struct VerifiedWebAuthnAssertion<'a> {
+    device_id: &'a str,
+    credential_id_b64: &'a str,
+    rp_id: &'a str,
+    public_key_sec1_b64: &'a str,
+    sign_count: u32,
+    approval_key_id: &'a str,
+    ephemeral_vk: VerifyingKey,
+}
+
+#[derive(Debug, Clone)]
 struct PendingOobConfirmation {
     device_id: String,
     approval_key: Option<(String, VerifyingKey)>,
-    pending_webauthn_credential: Option<StoredWebAuthnCredential>,
+    pending_webauthn_credential: Option<PendingWebAuthnCredential>,
     expires_at: i64,
+    listed: bool,
     confirmed: bool,
     key_expires_at: Option<i64>,
 }
@@ -101,9 +125,30 @@ struct RegistryInner {
     oob_by_id: HashMap<String, String>,
 }
 
+impl RegistryInner {
+    fn live_oob_mut(
+        &mut self,
+        device_id: &str,
+        confirmation_id: &str,
+        now: i64,
+    ) -> Result<(&str, &mut PendingOobConfirmation), RegistryError> {
+        let not_found =
+            || RegistryError::NotFound("no pending confirmation for this device".into());
+        let code = self.oob_by_id.get(confirmation_id).ok_or_else(not_found)?;
+        let pending = self
+            .oob_by_code
+            .get_mut(code)
+            .filter(|pending| pending.device_id == device_id && pending.expires_at > now)
+            .ok_or_else(not_found)?;
+        Ok((code, pending))
+    }
+}
+
 pub struct ApprovalKeyRegistry {
     inner: Mutex<RegistryInner>,
+    persist_lock: Mutex<()>,
     storage_path: Option<PathBuf>,
+    pending_oob_changed: watch::Sender<()>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +215,12 @@ pub struct ApprovalKeyStatus {
     pub active_key_count: usize,
 }
 
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct WebAuthnEnrollOptionsRequest {
+    #[serde(default)]
+    pub replace: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WebAuthnEnrollOptions {
     pub challenge_id: String,
@@ -190,6 +241,8 @@ pub struct WebAuthnEnrollFinishRequest {
     pub approval_key_id: Option<String>,
     #[serde(default)]
     pub approval_public_key_spki: Option<String>,
+    #[serde(default)]
+    pub defer_listing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -236,6 +289,8 @@ pub struct RegisterLocalRequest {
 pub struct OobRequestBody {
     pub approval_key_id: String,
     pub public_key_spki: String,
+    #[serde(default)]
+    pub defer_listing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -243,11 +298,14 @@ pub struct OobRequestResult {
     pub confirmation_id: String,
     pub code: String,
     pub expires_in_secs: i64,
+    pub listing_deferred: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OobStatusResult {
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_key_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -257,6 +315,13 @@ pub struct OobStatusResult {
 #[derive(Debug, Clone, Deserialize)]
 pub struct OobConfirmBody {
     pub code: String,
+}
+
+#[derive(Serialize)]
+struct PendingOobRow {
+    device_id: String,
+    device_label: String,
+    expires_in_mins: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -307,7 +372,9 @@ impl ApprovalKeyRegistry {
     pub fn new_ephemeral() -> Self {
         Self {
             inner: Mutex::new(RegistryInner::default()),
+            persist_lock: Mutex::new(()),
             storage_path: None,
+            pending_oob_changed: watch::Sender::new(()),
         }
     }
 
@@ -322,28 +389,44 @@ impl ApprovalKeyRegistry {
         }
         Self {
             inner: Mutex::new(inner),
+            persist_lock: Mutex::new(()),
             storage_path: Some(path),
+            pending_oob_changed: watch::Sender::new(()),
         }
     }
 
-    fn persist_credentials(&self, creds: &HashMap<String, Vec<StoredWebAuthnCredential>>) {
+    fn persist_current_credentials(&self) {
         let Some(path) = &self.storage_path else {
             return;
         };
-        if let Ok(json) = serde_json::to_string_pretty(creds) {
-            if let Err(e) = crate::atomic_file::write_owner_only(path, json.as_bytes()) {
-                crate::log_legacy!("[Gateway] could not persist WebAuthn credentials: {e}");
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        let snapshot = {
+            let guard = self.inner.lock().unwrap();
+            guard.webauthn_credentials.clone()
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+            if let Err(e) =
+                lucidos_gateway_base::atomic_file::write_owner_only(path, json.as_bytes())
+            {
+                lucidos_gateway_base::log_legacy!(
+                    "[Gateway] could not persist WebAuthn credentials: {e}"
+                );
             }
         }
     }
 
-    pub fn status(&self, device_id: &str, now: i64) -> ApprovalKeyStatus {
+    pub fn status(&self, device_id: &str, rp_id: Option<&str>, now: i64) -> ApprovalKeyStatus {
         let mut guard = self.inner.lock().unwrap();
         prune_expired(&mut guard, now);
-        let creds = guard
+        let creds: Vec<StoredWebAuthnCredential> = guard
             .webauthn_credentials
             .get(device_id)
-            .cloned()
+            .map(|list| {
+                list.iter()
+                    .filter(|c| rp_id.is_none_or(|rp| c.rp_id.eq_ignore_ascii_case(rp)))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         let active_key_count = guard
             .keys
@@ -384,26 +467,40 @@ impl ApprovalKeyRegistry {
         user_name: &str,
         rp_id: &str,
         expected_origin: &str,
+        replace: bool,
         now: i64,
     ) -> Result<WebAuthnEnrollOptions, RegistryError> {
         let challenge = random_bytes::<32>()
             .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
         let challenge_id = random_id("we_")
             .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
+        // Distinct random user handle per enrollment prevents discoverable-key
+        // authenticators from overwriting an existing passkey before OOB confirms.
+        let user_id = random_bytes::<16>()
+            .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
 
         let mut guard = self.inner.lock().unwrap();
         prune_expired(&mut guard, now);
-        let exclude_credentials = guard
-            .webauthn_credentials
-            .get(device_id)
-            .map(|list| list.iter().map(|c| c.credential_id_b64.clone()).collect())
-            .unwrap_or_default();
+        let exclude_credentials = if replace {
+            Vec::new()
+        } else {
+            guard
+                .webauthn_credentials
+                .get(device_id)
+                .map(|list| {
+                    list.iter()
+                        .filter(|c| c.rp_id.eq_ignore_ascii_case(rp_id))
+                        .map(|c| c.credential_id_b64.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         guard.challenges.insert(
             challenge_id.clone(),
             PendingWebAuthnChallenge {
                 device_id: device_id.to_string(),
                 challenge: challenge.to_vec(),
-                kind: WebAuthnChallengeKind::Enrollment,
+                kind: WebAuthnChallengeKind::Enrollment { replace },
                 rp_id: rp_id.to_string(),
                 expected_origin: expected_origin.to_string(),
                 expires_at: now + CHALLENGE_TTL_SECS,
@@ -414,7 +511,7 @@ impl ApprovalKeyRegistry {
             challenge_id,
             challenge: URL_SAFE_NO_PAD.encode(challenge),
             rp_id: rp_id.to_string(),
-            user_id: URL_SAFE_NO_PAD.encode(device_id.as_bytes()),
+            user_id: URL_SAFE_NO_PAD.encode(user_id),
             user_name: user_name.to_string(),
             exclude_credentials,
         })
@@ -435,13 +532,16 @@ impl ApprovalKeyRegistry {
             RegistryError::Forbidden("WebAuthn enrollment challenge missing or expired".into())
         })?;
 
-        if pending.device_id != device_id
-            || !matches!(pending.kind, WebAuthnChallengeKind::Enrollment)
-        {
-            return Err(RegistryError::Forbidden(
-                "WebAuthn enrollment challenge does not match this device".into(),
-            ));
-        }
+        let replace = match pending.kind {
+            WebAuthnChallengeKind::Enrollment { replace } if pending.device_id == device_id => {
+                replace
+            }
+            _ => {
+                return Err(RegistryError::Forbidden(
+                    "WebAuthn enrollment challenge does not match this device".into(),
+                ));
+            }
+        };
 
         let client_data_bytes = decode_b64(&req.client_data_json)
             .ok_or_else(|| RegistryError::Forbidden("invalid clientDataJSON encoding".into()))?;
@@ -487,41 +587,21 @@ impl ApprovalKeyRegistry {
         };
 
         // Never commit a WebAuthn credential or session key on cookie alone.
-        // Stage both behind an out-of-band confirmation code.
-        let confirmation_id = random_id("oob_")
-            .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
-        let code = random_8_digits()
-            .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
-        let display_code = format!("{}-{}", &code[..4], &code[4..]);
-
-        {
-            let mut guard = self.inner.lock().unwrap();
-            prune_expired(&mut guard, now);
-            guard
-                .oob_by_id
-                .insert(confirmation_id.clone(), code.clone());
-            guard.oob_by_code.insert(
-                code,
-                PendingOobConfirmation {
-                    device_id: device_id.to_string(),
-                    approval_key: initial_key,
-                    pending_webauthn_credential: Some(stored),
-                    expires_at: now + OOB_TTL_SECS,
-                    confirmed: false,
-                    key_expires_at: None,
-                },
-            );
-        }
-
+        let pending_oob = self.stage_oob(
+            device_id,
+            initial_key,
+            Some(PendingWebAuthnCredential {
+                credential: stored,
+                replace,
+            }),
+            req.defer_listing,
+            now,
+        )?;
         Ok(WebAuthnEnrollResult {
             enrolled: false,
             credential_id: credential_id_b64,
             approval_key: None,
-            pending_oob: Some(OobRequestResult {
-                confirmation_id,
-                code: display_code,
-                expires_in_secs: OOB_TTL_SECS,
-            }),
+            pending_oob: Some(pending_oob),
         })
     }
 
@@ -552,11 +632,16 @@ impl ApprovalKeyRegistry {
         let allow_credentials: Vec<String> = guard
             .webauthn_credentials
             .get(device_id)
-            .map(|list| list.iter().map(|c| c.credential_id_b64.clone()).collect())
+            .map(|list| {
+                list.iter()
+                    .filter(|c| c.rp_id.eq_ignore_ascii_case(rp_id))
+                    .map(|c| c.credential_id_b64.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         if allow_credentials.is_empty() {
             return Err(RegistryError::Conflict(
-                "no WebAuthn credential enrolled for this device".into(),
+                "no WebAuthn credential enrolled for this device on this origin".into(),
             ));
         }
         guard.challenges.insert(
@@ -631,12 +716,17 @@ impl ApprovalKeyRegistry {
             .ok_or_else(|| RegistryError::Forbidden("invalid credential_id encoding".into()))?;
         let req_cred_b64 = URL_SAFE_NO_PAD.encode(&req_cred_id);
 
-        let (cred_vk, prev_count) = {
+        let (cred_vk, verified_public_key_sec1_b64, prev_count) = {
             let guard = self.inner.lock().unwrap();
             let cred = guard
                 .webauthn_credentials
                 .get(device_id)
-                .and_then(|list| list.iter().find(|c| c.credential_id_b64 == req_cred_b64))
+                .and_then(|list| {
+                    list.iter().find(|c| {
+                        c.credential_id_b64 == req_cred_b64
+                            && c.rp_id.eq_ignore_ascii_case(&pending.rp_id)
+                    })
+                })
                 .ok_or_else(|| {
                     RegistryError::Forbidden("unknown WebAuthn credential for this device".into())
                 })?;
@@ -644,7 +734,7 @@ impl ApprovalKeyRegistry {
                 .ok_or_else(|| RegistryError::Forbidden("stored credential key invalid".into()))?;
             let vk = VerifyingKey::from_sec1_bytes(&sec1)
                 .map_err(|_| RegistryError::Forbidden("stored credential key invalid".into()))?;
-            (vk, cred.sign_count)
+            (vk, cred.public_key_sec1_b64.clone(), cred.sign_count)
         };
 
         if prev_count > 0 && sign_count > 0 && sign_count <= prev_count {
@@ -662,29 +752,61 @@ impl ApprovalKeyRegistry {
             .verify(&signed_payload, &signature)
             .map_err(|_| RegistryError::Forbidden("WebAuthn assertion signature invalid".into()))?;
 
-        let (summary, creds_snapshot) = {
-            let mut guard = self.inner.lock().unwrap();
-            if let Some(list) = guard.webauthn_credentials.get_mut(device_id) {
-                if let Some(cred) = list
-                    .iter_mut()
-                    .find(|c| c.credential_id_b64 == req_cred_b64)
-                {
-                    if sign_count > cred.sign_count {
-                        cred.sign_count = sign_count;
-                    }
-                }
-            }
-            let summary = insert_key(
-                &mut guard,
+        self.commit_verified_webauthn_assertion(
+            VerifiedWebAuthnAssertion {
                 device_id,
-                &approval_key_id,
+                credential_id_b64: &req_cred_b64,
+                rp_id: &pending.rp_id,
+                public_key_sec1_b64: &verified_public_key_sec1_b64,
+                sign_count,
+                approval_key_id: &approval_key_id,
                 ephemeral_vk,
+            },
+            now,
+        )
+    }
+
+    fn commit_verified_webauthn_assertion(
+        &self,
+        assertion: VerifiedWebAuthnAssertion<'_>,
+        now: i64,
+    ) -> Result<RegisteredKeySummary, RegistryError> {
+        let summary = {
+            let mut guard = self.inner.lock().unwrap();
+            let cred = guard
+                .webauthn_credentials
+                .get_mut(assertion.device_id)
+                .and_then(|list| {
+                    list.iter_mut().find(|c| {
+                        c.credential_id_b64 == assertion.credential_id_b64
+                            && c.rp_id.eq_ignore_ascii_case(assertion.rp_id)
+                            && c.public_key_sec1_b64 == assertion.public_key_sec1_b64
+                    })
+                })
+                .ok_or_else(|| {
+                    RegistryError::Forbidden("unknown WebAuthn credential for this device".into())
+                })?;
+            if cred.sign_count > 0
+                && assertion.sign_count > 0
+                && assertion.sign_count <= cred.sign_count
+            {
+                return Err(RegistryError::Forbidden(
+                    "WebAuthn authenticator sign count did not advance".into(),
+                ));
+            }
+            if assertion.sign_count > cred.sign_count {
+                cred.sign_count = assertion.sign_count;
+            }
+            insert_key(
+                &mut guard,
+                assertion.device_id,
+                assertion.approval_key_id,
+                assertion.ephemeral_vk,
                 AttestationKind::WebAuthn,
                 now,
-            );
-            (summary, guard.webauthn_credentials.clone())
+            )
         };
-        self.persist_credentials(&creds_snapshot);
+        self.persist_current_credentials();
 
         Ok(summary)
     }
@@ -696,14 +818,35 @@ impl ApprovalKeyRegistry {
         now: i64,
     ) -> Result<OobRequestResult, RegistryError> {
         let verifying_key = parse_approval_key_input(&req.approval_key_id, &req.public_key_spki)?;
+        self.stage_oob(
+            device_id,
+            Some((req.approval_key_id.clone(), verifying_key)),
+            None,
+            req.defer_listing,
+            now,
+        )
+    }
+
+    fn stage_oob(
+        &self,
+        device_id: &str,
+        approval_key: Option<(String, VerifyingKey)>,
+        pending_webauthn_credential: Option<PendingWebAuthnCredential>,
+        defer_listing: bool,
+        now: i64,
+    ) -> Result<OobRequestResult, RegistryError> {
         let confirmation_id = random_id("oob_")
             .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
-        let code = random_8_digits()
-            .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
-        let display_code = format!("{}-{}", &code[..4], &code[4..]);
-
         let mut guard = self.inner.lock().unwrap();
         prune_expired(&mut guard, now);
+        let code = loop {
+            let code = random_8_digits()
+                .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
+            if !guard.oob_by_code.contains_key(&code) {
+                break code;
+            }
+        };
+        let display_code = format!("{}-{}", &code[..4], &code[4..]);
         guard
             .oob_by_id
             .insert(confirmation_id.clone(), code.clone());
@@ -711,57 +854,111 @@ impl ApprovalKeyRegistry {
             code,
             PendingOobConfirmation {
                 device_id: device_id.to_string(),
-                approval_key: Some((req.approval_key_id.clone(), verifying_key)),
-                pending_webauthn_credential: None,
+                approval_key,
+                pending_webauthn_credential,
                 expires_at: now + OOB_TTL_SECS,
+                // A browser announces only after it has the code. A lost response leaves no row.
+                listed: !defer_listing,
                 confirmed: false,
                 key_expires_at: None,
             },
         );
+        if !defer_listing {
+            self.notify_pending_oob_changed();
+        }
 
         Ok(OobRequestResult {
             confirmation_id,
             code: display_code,
             expires_in_secs: OOB_TTL_SECS,
+            listing_deferred: defer_listing,
         })
+    }
+
+    pub(crate) fn notify_pending_oob_changed(&self) {
+        self.pending_oob_changed.send_replace(());
+    }
+
+    fn pending_oob(&self, viewer: &str, now: i64) -> BTreeMap<String, i64> {
+        let guard = self.inner.lock().unwrap();
+        let mut devices: BTreeMap<String, i64> = BTreeMap::new();
+        for pending in guard.oob_by_code.values().filter(|pending| {
+            pending.listed
+                && pending.device_id != viewer
+                && !pending.confirmed
+                && pending.expires_at > now
+        }) {
+            let expires_at = devices.entry(pending.device_id.clone()).or_default();
+            *expires_at = (*expires_at).max(pending.expires_at);
+        }
+        devices
+    }
+
+    fn announce_oob(
+        &self,
+        device_id: &str,
+        confirmation_id: &str,
+        now: i64,
+    ) -> Result<(), RegistryError> {
+        let mut guard = self.inner.lock().unwrap();
+        let (_, pending) = guard.live_oob_mut(device_id, confirmation_id, now)?;
+        if !pending.listed && !pending.confirmed {
+            pending.listed = true;
+            self.notify_pending_oob_changed();
+        }
+        Ok(())
+    }
+
+    fn cancel_oob(
+        &self,
+        device_id: &str,
+        confirmation_id: &str,
+        now: i64,
+    ) -> Result<(), RegistryError> {
+        let mut guard = self.inner.lock().unwrap();
+        let (code, pending) = guard.live_oob_mut(device_id, confirmation_id, now)?;
+        if pending.confirmed {
+            return Err(RegistryError::Conflict(
+                "This approval session was already confirmed".into(),
+            ));
+        }
+        let listed = pending.listed;
+        let code = code.to_owned();
+        guard.oob_by_id.remove(confirmation_id);
+        guard.oob_by_code.remove(&code);
+        if listed {
+            self.notify_pending_oob_changed();
+        }
+        Ok(())
     }
 
     pub fn oob_status(&self, device_id: &str, confirmation_id: &str, now: i64) -> OobStatusResult {
         let mut guard = self.inner.lock().unwrap();
         prune_expired(&mut guard, now);
-        let Some(code) = guard.oob_by_id.get(confirmation_id).cloned() else {
-            return OobStatusResult {
+        let pending = guard
+            .oob_by_id
+            .get(confirmation_id)
+            .and_then(|code| guard.oob_by_code.get(code))
+            .filter(|pending| pending.device_id == device_id);
+        match pending {
+            None => OobStatusResult {
                 status: "expired".into(),
+                listed: None,
                 approval_key_id: None,
                 expires_at: None,
-            };
-        };
-        let Some(pending) = guard.oob_by_code.get(&code) else {
-            return OobStatusResult {
-                status: "expired".into(),
-                approval_key_id: None,
-                expires_at: None,
-            };
-        };
-        if pending.device_id != device_id {
-            return OobStatusResult {
-                status: "expired".into(),
-                approval_key_id: None,
-                expires_at: None,
-            };
-        }
-        if pending.confirmed {
-            OobStatusResult {
+            },
+            Some(pending) if pending.confirmed => OobStatusResult {
                 status: "confirmed".into(),
+                listed: None,
                 approval_key_id: pending.approval_key.as_ref().map(|(id, _)| id.clone()),
                 expires_at: pending.key_expires_at,
-            }
-        } else {
-            OobStatusResult {
+            },
+            Some(pending) => OobStatusResult {
                 status: "pending".into(),
+                listed: Some(pending.listed),
                 approval_key_id: None,
                 expires_at: None,
-            }
+            },
         }
     }
 
@@ -778,7 +975,7 @@ impl ApprovalKeyRegistry {
             ));
         }
 
-        let (result, creds_snapshot) = {
+        let (result, persisted_change) = {
             let mut guard = self.inner.lock().unwrap();
             prune_expired(&mut guard, now);
             let pending = guard.oob_by_code.get(&normalized).cloned().ok_or_else(|| {
@@ -860,21 +1057,24 @@ impl ApprovalKeyRegistry {
                 });
             }
 
-            let mut creds_snapshot = None;
-            if let Some(stored) = pending.pending_webauthn_credential {
+            let mut persisted_change = false;
+            if let Some(pending_cred) = pending.pending_webauthn_credential {
                 let list = guard
                     .webauthn_credentials
                     .entry(pending.device_id.clone())
                     .or_default();
-                if let Some(existing) = list
-                    .iter_mut()
-                    .find(|c| c.credential_id_b64 == stored.credential_id_b64)
-                {
-                    *existing = stored;
+                if pending_cred.replace {
+                    list.retain(|c| !c.rp_id.eq_ignore_ascii_case(&pending_cred.credential.rp_id));
+                    list.push(pending_cred.credential);
+                } else if let Some(existing) = list.iter_mut().find(|c| {
+                    c.credential_id_b64 == pending_cred.credential.credential_id_b64
+                        && c.rp_id.eq_ignore_ascii_case(&pending_cred.credential.rp_id)
+                }) {
+                    *existing = pending_cred.credential;
                 } else {
-                    list.push(stored);
+                    list.push(pending_cred.credential);
                 }
-                creds_snapshot = Some(guard.webauthn_credentials.clone());
+                persisted_change = true;
             }
 
             let (approval_key_id, expires_at) =
@@ -896,6 +1096,7 @@ impl ApprovalKeyRegistry {
                 entry.confirmed = true;
                 entry.key_expires_at = Some(expires_at);
             }
+            self.pending_oob_changed.send_replace(());
 
             (
                 OobConfirmResult {
@@ -904,12 +1105,12 @@ impl ApprovalKeyRegistry {
                     approval_key_id,
                     expires_at,
                 },
-                creds_snapshot,
+                persisted_change,
             )
         };
 
-        if let Some(snapshot) = creds_snapshot {
-            self.persist_credentials(&snapshot);
+        if persisted_change {
+            self.persist_current_credentials();
         }
 
         Ok(result)
@@ -1032,7 +1233,7 @@ impl ApprovalKeyRegistry {
     }
 
     pub fn revoke_device(&self, device_id: &str) {
-        let creds_snapshot = {
+        let removed = {
             let mut guard = self.inner.lock().unwrap();
             guard.keys.retain(|(dev, _), _| dev != device_id);
             guard.spent_nonces.retain(|(dev, _), _| dev != device_id);
@@ -1043,11 +1244,11 @@ impl ApprovalKeyRegistry {
             guard
                 .oob_by_id
                 .retain(|_, code| surviving_codes.contains(code));
-            let removed = guard.webauthn_credentials.remove(device_id).is_some();
-            removed.then(|| guard.webauthn_credentials.clone())
+            self.pending_oob_changed.send_replace(());
+            guard.webauthn_credentials.remove(device_id).is_some()
         };
-        if let Some(snapshot) = creds_snapshot {
-            self.persist_credentials(&snapshot);
+        if removed {
+            self.persist_current_credentials();
         }
     }
 }
@@ -1502,6 +1703,15 @@ pub fn routes() -> Router<GatewayState> {
         )
         .route("/approval-keys/oob/request", post(http_oob_request))
         .route(
+            "/approval-keys/oob/request/:confirmation_id",
+            delete(http_oob_cancel).put(http_oob_announce),
+        )
+        .route("/approval-keys/oob/pending", get(http_oob_pending))
+        .route(
+            "/approval-keys/oob/pending/events",
+            get(http_oob_pending_events),
+        )
+        .route(
             "/approval-keys/oob/status/:confirmation_id",
             get(http_oob_status),
         )
@@ -1573,16 +1783,43 @@ fn strip_port(host_port: &str) -> &str {
     }
 }
 
+fn extract_request_rp_id(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    if let Ok((_, rp_id)) = extract_webauthn_origin_and_rp_id(headers) {
+        return Some(rp_id);
+    }
+    if let Some(host_port) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let host = strip_port(host_port);
+        if !host.is_empty() {
+            return Some(host.to_ascii_lowercase());
+        }
+    }
+    let authority = uri.authority()?.as_str().trim();
+    let host = strip_port(authority);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 async fn http_status(
     State(state): State<GatewayState>,
     connection: tls::Connection,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
     let (device_id, _) = match require_paired_device(&state, &connection, &headers) {
         Ok(d) => d,
         Err(resp) => return *resp,
     };
-    Json(state.approval_keys().status(&device_id, now_secs())).into_response()
+    let rp_id = extract_request_rp_id(&headers, &uri);
+    Json(
+        state
+            .approval_keys()
+            .status(&device_id, rp_id.as_deref(), now_secs()),
+    )
+    .into_response()
 }
 
 async fn http_register_local(
@@ -1616,6 +1853,7 @@ async fn http_webauthn_enroll_options(
     State(state): State<GatewayState>,
     connection: tls::Connection,
     headers: HeaderMap,
+    body: Option<Json<WebAuthnEnrollOptionsRequest>>,
 ) -> Response {
     let (device_id, label) = match require_paired_device(&state, &connection, &headers) {
         Ok(d) => d,
@@ -1630,11 +1868,13 @@ async fn http_webauthn_enroll_options(
     } else {
         label
     };
+    let replace = body.is_some_and(|Json(req)| req.replace);
     match state.approval_keys().begin_webauthn_enrollment(
         &device_id,
         &user_name,
         &rp_id,
         &origin,
+        replace,
         now_secs(),
     ) {
         Ok(opts) => Json(opts).into_response(),
@@ -1723,6 +1963,140 @@ async fn http_oob_request(
         Ok(res) => Json(res).into_response(),
         Err(err) => err.into_response(),
     }
+}
+
+async fn http_oob_announce(
+    State(state): State<GatewayState>,
+    connection: tls::Connection,
+    headers: HeaderMap,
+    Path(confirmation_id): Path<String>,
+) -> Response {
+    let (device_id, _) = match require_paired_device(&state, &connection, &headers) {
+        Ok(d) => d,
+        Err(resp) => return *resp,
+    };
+    match state
+        .approval_keys()
+        .announce_oob(&device_id, &confirmation_id, now_secs())
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn http_oob_cancel(
+    State(state): State<GatewayState>,
+    connection: tls::Connection,
+    headers: HeaderMap,
+    Path(confirmation_id): Path<String>,
+) -> Response {
+    let (device_id, _) = match require_paired_device(&state, &connection, &headers) {
+        Ok(d) => d,
+        Err(resp) => return *resp,
+    };
+    match state
+        .approval_keys()
+        .cancel_oob(&device_id, &confirmation_id, now_secs())
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+fn pending_oob_snapshot(
+    state: &GatewayState,
+    viewer: &str,
+) -> Option<(Vec<PendingOobRow>, Option<tokio::time::Instant>)> {
+    let now = chrono::Utc::now();
+    let now_secs = now.timestamp();
+    let pending = state.approval_keys().pending_oob(viewer, now_secs);
+    let directory = state.directory();
+    let devices = directory.devices.devices;
+    if !devices.iter().any(|device| device.id == viewer) {
+        return None;
+    }
+    let mut next = None;
+    let rows = devices
+        .into_iter()
+        .filter_map(|device| {
+            let expires_at = *pending.get(&device.id)?;
+            let expires_in_mins =
+                (expires_at - now_secs + SECONDS_PER_MINUTE - 1) / SECONDS_PER_MINUTE;
+            let next_change = expires_at - (expires_in_mins - 1) * SECONDS_PER_MINUTE;
+            next = Some(next.map_or(next_change, |other: i64| other.min(next_change)));
+            let device_label = directory
+                .device_names
+                .get(&device.id)
+                .cloned()
+                .unwrap_or(device.label);
+            Some(PendingOobRow {
+                device_id: device.id,
+                device_label,
+                expires_in_mins,
+            })
+        })
+        .collect();
+    let deadline = next.map(|next| {
+        let millis = next * 1000 - chrono::Utc::now().timestamp_millis();
+        tokio::time::Instant::now() + Duration::from_millis(millis.max(0) as u64)
+    });
+    Some((rows, deadline))
+}
+
+async fn http_oob_pending(
+    State(state): State<GatewayState>,
+    connection: tls::Connection,
+    headers: HeaderMap,
+) -> Response {
+    let (viewer, _) = match require_paired_device(&state, &connection, &headers) {
+        Ok(d) => d,
+        Err(resp) => return *resp,
+    };
+    let Some((rows, _)) = pending_oob_snapshot(&state, &viewer) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(rows)).into_response()
+}
+
+async fn http_oob_pending_events(
+    State(state): State<GatewayState>,
+    connection: tls::Connection,
+    headers: HeaderMap,
+) -> Response {
+    let (viewer, _) = match require_paired_device(&state, &connection, &headers) {
+        Ok(d) => d,
+        Err(resp) => return *resp,
+    };
+    let rx = state.approval_keys().pending_oob_changed.subscribe();
+    let stream = futures::stream::unfold(
+        (state, viewer, rx, None),
+        |(state, viewer, mut rx, previous)| async move {
+            if let Some(deadline) = previous {
+                tokio::select! {
+                    result = rx.changed() => result.ok()?,
+                    () = async {
+                        if let Some(at) = deadline {
+                            tokio::time::sleep_until(at).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {},
+                }
+            }
+            rx.borrow_and_update();
+            let (rows, deadline) = pending_oob_snapshot(&state, &viewer)?;
+            let data = serde_json::to_string(&rows).expect("pending approval rows serialize");
+            Some((
+                Ok::<_, Infallible>(Event::default().data(data)),
+                (state, viewer, rx, Some(deadline)),
+            ))
+        },
+    );
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Sse::new(stream).keep_alive(KeepAlive::default()),
+    )
+        .into_response()
 }
 
 async fn http_oob_status(
@@ -1940,7 +2314,14 @@ mod tests {
 
         // Enrollment without UV (flags = UP | AT = 0x41) is refused.
         let opts = reg
-            .begin_webauthn_enrollment("dev-1", "Mac", "localhost", "http://localhost:3000", now)
+            .begin_webauthn_enrollment(
+                "dev-1",
+                "Mac",
+                "localhost",
+                "http://localhost:3000",
+                false,
+                now,
+            )
             .unwrap();
         let (_, cd_b64) =
             build_client_data("webauthn.create", &opts.challenge, "http://localhost:3000");
@@ -1956,6 +2337,7 @@ mod tests {
                     attestation_object: no_uv_att,
                     approval_key_id: None,
                     approval_public_key_spki: None,
+                    defer_listing: false,
                 },
                 now,
             )
@@ -1965,7 +2347,14 @@ mod tests {
         // Enrollment with UV stages an OOB confirmation code and grants no
         // authority until confirmed out-of-band.
         let opts = reg
-            .begin_webauthn_enrollment("dev-1", "Mac", "localhost", "http://localhost:3000", now)
+            .begin_webauthn_enrollment(
+                "dev-1",
+                "Mac",
+                "localhost",
+                "http://localhost:3000",
+                false,
+                now,
+            )
             .unwrap();
         let (_, cd_b64) =
             build_client_data("webauthn.create", &opts.challenge, "http://localhost:3000");
@@ -1981,6 +2370,7 @@ mod tests {
                     attestation_object: uv_att,
                     approval_key_id: Some("ak_initial_1".into()),
                     approval_public_key_spki: Some(ephemeral_spki.clone()),
+                    defer_listing: true,
                 },
                 now,
             )
@@ -1990,9 +2380,29 @@ mod tests {
         let pending_oob = staged
             .pending_oob
             .expect("enrollment should stage an OOB confirmation code");
+        assert!(pending_oob.listing_deferred);
+        assert!(reg.pending_oob("dev-other", now).is_empty());
+        assert_eq!(
+            reg.oob_status("dev-1", &pending_oob.confirmation_id, now)
+                .listed,
+            Some(false)
+        );
+        reg.announce_oob("dev-1", &pending_oob.confirmation_id, now)
+            .unwrap();
+        assert_eq!(
+            reg.oob_status("dev-1", &pending_oob.confirmation_id, now)
+                .listed,
+            Some(true)
+        );
+        assert_eq!(
+            reg.oob_status("dev-other", &pending_oob.confirmation_id, now)
+                .listed,
+            None
+        );
+        assert!(reg.pending_oob("dev-other", now).contains_key("dev-1"));
 
         // Before OOB confirmation, neither the credential nor the key is active.
-        let status_before = reg.status("dev-1", now);
+        let status_before = reg.status("dev-1", Some("localhost"), now);
         assert!(!status_before.enrolled);
         assert_eq!(status_before.active_key_count, 0);
         assert!(matches!(
@@ -2012,7 +2422,7 @@ mod tests {
         // Out-of-band confirmation commits the credential and activates the initial key.
         reg.confirm_oob(&pending_oob.code, OobConfirmer::LocalProcess, now)
             .unwrap();
-        let status_after = reg.status("dev-1", now);
+        let status_after = reg.status("dev-1", Some("localhost"), now);
         assert!(status_after.enrolled);
         assert_eq!(status_after.active_key_count, 1);
 
@@ -2229,6 +2639,7 @@ mod tests {
                 &OobRequestBody {
                     approval_key_id: "ak_lan_1".into(),
                     public_key_spki: spki,
+                    defer_listing: false,
                 },
                 now,
             )
@@ -2308,6 +2719,7 @@ mod tests {
                 &OobRequestBody {
                     approval_key_id: "ak_http_lan_1".into(),
                     public_key_spki: spki2,
+                    defer_listing: false,
                 },
                 now,
             )
@@ -2442,6 +2854,239 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_oob_routes_follow_the_live_set_without_exposing_codes() {
+        use futures::{Stream, StreamExt as _};
+        use tower::ServiceExt as _;
+
+        async fn frame(
+            stream: &mut (impl Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
+        ) -> serde_json::Value {
+            let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .expect("snapshot timed out")
+                .expect("stream closed")
+                .unwrap();
+            let payload = std::str::from_utf8(&bytes).unwrap();
+            serde_json::from_str(payload.strip_prefix("data: ").unwrap().trim_end()).unwrap()
+        }
+
+        let state = GatewayState::for_tests();
+        let pair = |label: &str| {
+            let secret = state
+                .mint_pairing(crate::pairing::PairingIntent {
+                    minter: crate::pairing::Minter::PairedDevice,
+                    ..crate::pairing::PairingIntent::labelled(label)
+                })
+                .unwrap()
+                .secret;
+            let crate::server::PairingOutcome::Paired(cred) = state
+                .redeem_pairing(&secret, crate::pairing::PairingChannel::Public, None)
+                .unwrap()
+            else {
+                panic!("expected a paired device");
+            };
+            let id = state
+                .paired_devices()
+                .devices
+                .into_iter()
+                .find(|dev| dev.label == label)
+                .unwrap()
+                .id;
+            (id, format!("{}={cred}", state.device_cookie_name()))
+        };
+        let (viewer, viewer_cookie) = pair("Test tablet");
+        let (waiting, waiting_cookie) = pair("Test laptop");
+        let route_with_body =
+            |cookie: Option<&str>, method: &str, suffix: &str, body: Option<serde_json::Value>| {
+                let mut request = axum::extract::Request::builder()
+                    .method(method)
+                    .uri(format!("/~/api/v1/auth/approval-keys/oob/{suffix}"));
+                request = match cookie {
+                    Some(cookie) => request.header(header::COOKIE, cookie),
+                    None => request.header(auth::HEADER_LOCAL_TOKEN, state.local_token()),
+                };
+                let body = body.map_or_else(axum::body::Body::empty, |json| {
+                    axum::body::Body::from(json.to_string())
+                });
+                crate::server::gateway_router(state.clone()).oneshot(
+                    request
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+            };
+        let route = |cookie, method, suffix| route_with_body(cookie, method, suffix, None);
+        for path in ["pending", "pending/events"] {
+            assert_eq!(
+                route(Some("invalid"), "GET", path).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        let (_, public_key_spki) = test_signing_key(23);
+        let request = |device: &str, now| {
+            state
+                .approval_keys()
+                .request_oob_confirmation(
+                    device,
+                    &OobRequestBody {
+                        approval_key_id: "ak_pending".into(),
+                        public_key_spki: public_key_spki.clone(),
+                        defer_listing: false,
+                    },
+                    now,
+                )
+                .unwrap()
+        };
+        let snapshot = |cookie| route(Some(cookie), "GET", "pending");
+        let subscribe = |cookie| route(Some(cookie), "GET", "pending/events");
+        let now = now_secs();
+        request(&viewer, now);
+        let first = request(&waiting, now);
+        let expected = serde_json::json!([{
+            "device_id": waiting, "device_label": "Test laptop", "expires_in_mins": OOB_TTL_SECS / SECONDS_PER_MINUTE,
+        }]);
+        for _ in 0..2 {
+            let response = snapshot(&viewer_cookie).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                expected
+            );
+        }
+        for path in ["pending", "pending/events"] {
+            assert_eq!(
+                route(None, "GET", path).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let response = subscribe(&viewer_cookie).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        assert_eq!(frame(&mut stream).await, expected);
+
+        state
+            .record(|directory| directory.name_device(&waiting, Some("Test travel laptop")))
+            .unwrap()
+            .unwrap();
+        let mut renamed = expected;
+        renamed[0]["device_label"] = serde_json::json!("Test travel laptop");
+        assert_eq!(frame(&mut stream).await, renamed);
+
+        state
+            .approval_keys()
+            .confirm_oob(&first.code, OobConfirmer::LocalProcess, now_secs())
+            .unwrap();
+        let empty = serde_json::json!([]);
+        assert_eq!(frame(&mut stream).await, empty);
+        let confirmed_path = format!("request/{}", first.confirmation_id);
+        assert_eq!(
+            route(Some(&waiting_cookie), "DELETE", &confirmed_path)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            route(Some(&viewer_cookie), "DELETE", &confirmed_path)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let mut reconnected = subscribe(&viewer_cookie)
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        assert_eq!(frame(&mut reconnected).await, empty);
+        drop(reconnected);
+
+        let response = route_with_body(Some(&waiting_cookie), "POST", "request", Some(serde_json::json!({
+            "approval_key_id": "ak_pending", "public_key_spki": public_key_spki, "defer_listing": true,
+        }))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let staged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(staged["listing_deferred"], true);
+        let cancel_path = format!("request/{}", staged["confirmation_id"].as_str().unwrap());
+        assert_eq!(
+            route(Some(&viewer_cookie), "PUT", &cancel_path)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let mut late = subscribe(&viewer_cookie)
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        assert_eq!(frame(&mut late).await, empty);
+        drop(late);
+        assert_eq!(
+            route(Some(&waiting_cookie), "PUT", &cancel_path)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(frame(&mut stream).await[0]["device_id"], waiting);
+        assert_eq!(
+            route(Some(&viewer_cookie), "DELETE", &cancel_path)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            route(Some(&waiting_cookie), "DELETE", &cancel_path)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(frame(&mut stream).await, empty);
+        assert_eq!(
+            route(Some(&waiting_cookie), "PUT", &cancel_path)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(state
+            .approval_keys()
+            .confirm_oob(
+                staged["code"].as_str().unwrap(),
+                OobConfirmer::LocalProcess,
+                now_secs()
+            )
+            .is_err());
+
+        let expires_at = now_secs() + 2;
+        request(&waiting, expires_at - OOB_TTL_SECS);
+        assert_eq!(frame(&mut stream).await[0]["expires_in_mins"], 1);
+        assert_eq!(frame(&mut stream).await, empty);
+
+        request(&waiting, now_secs());
+        assert_eq!(frame(&mut stream).await[0]["device_id"], waiting);
+        assert!(state.revoke_device(&waiting).unwrap());
+        assert_eq!(frame(&mut stream).await, empty);
+        assert!(state.revoke_device(&viewer).unwrap());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn http_register_local_refuses_cookie_only_and_clears_on_gateway_revoke() {
         use tower::ServiceExt as _;
 
@@ -2523,5 +3168,435 @@ mod tests {
             .unwrap();
         let att_json: serde_json::Value = serde_json::from_slice(&att_bytes).unwrap();
         assert_eq!(att_json["reason"], REASON_APPROVAL_ATTESTATION_REQUIRED);
+    }
+
+    #[test]
+    fn webauthn_credentials_are_scoped_by_rp_id_and_replaced_only_after_oob() {
+        let reg = ApprovalKeyRegistry::new_ephemeral();
+        let now = 1_700_000_000;
+        let (sk_a1, _) = test_signing_key(21);
+        let (sk_b1, _) = test_signing_key(22);
+        let (sk_a2, _) = test_signing_key(23);
+        let (_, ephemeral_spki) = test_signing_key(24);
+        let cred_a1 = b"cred-host-a-1";
+        let cred_b1 = b"cred-host-b-1";
+        let cred_a2 = b"cred-host-a-2";
+
+        let enroll = |rp_id: &str,
+                      origin: &str,
+                      cred_id: &[u8],
+                      sk: &p256::ecdsa::SigningKey,
+                      replace: bool| {
+            let opts = reg
+                .begin_webauthn_enrollment("dev-1", "iPhone", rp_id, origin, replace, now)
+                .unwrap();
+            let (_, cd_b64) = build_client_data("webauthn.create", &opts.challenge, origin);
+            let att = build_attestation_object(rp_id, 0x45, cred_id, sk.verifying_key());
+            let staged = reg
+                .finish_webauthn_enrollment(
+                    "dev-1",
+                    &WebAuthnEnrollFinishRequest {
+                        challenge_id: opts.challenge_id,
+                        credential_id: URL_SAFE_NO_PAD.encode(cred_id),
+                        client_data_json: cd_b64,
+                        attestation_object: att,
+                        approval_key_id: None,
+                        approval_public_key_spki: None,
+                        defer_listing: false,
+                    },
+                    now,
+                )
+                .unwrap();
+            (opts.exclude_credentials, staged.pending_oob.unwrap())
+        };
+
+        let (_, oob_a1) = enroll("lan.local", "https://lan.local", cred_a1, &sk_a1, false);
+        reg.confirm_oob(&oob_a1.code, OobConfirmer::LocalProcess, now)
+            .unwrap();
+
+        let status_a = reg.status("dev-1", Some("lan.local"), now);
+        assert!(status_a.enrolled);
+        assert_eq!(
+            status_a.credential_ids,
+            vec![URL_SAFE_NO_PAD.encode(cred_a1)]
+        );
+
+        let status_b = reg.status("dev-1", Some("tail.ts.net"), now);
+        assert!(!status_b.enrolled);
+        assert!(status_b.credential_ids.is_empty());
+
+        assert!(matches!(
+            reg.begin_webauthn_assertion(
+                "dev-1",
+                &WebAuthnAssertOptionsRequest {
+                    approval_key_id: "ak_b_1".into(),
+                    public_key_spki: ephemeral_spki.clone(),
+                },
+                "tail.ts.net",
+                "https://tail.ts.net",
+                now,
+            ),
+            Err(RegistryError::Conflict(_))
+        ));
+
+        let (exclude_b, oob_b1) =
+            enroll("tail.ts.net", "https://tail.ts.net", cred_b1, &sk_b1, false);
+        assert!(exclude_b.is_empty());
+        reg.confirm_oob(&oob_b1.code, OobConfirmer::LocalProcess, now)
+            .unwrap();
+
+        let assert_a = reg
+            .begin_webauthn_assertion(
+                "dev-1",
+                &WebAuthnAssertOptionsRequest {
+                    approval_key_id: "ak_a_1".into(),
+                    public_key_spki: ephemeral_spki.clone(),
+                },
+                "lan.local",
+                "https://lan.local",
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            assert_a.allow_credentials,
+            vec![URL_SAFE_NO_PAD.encode(cred_a1)]
+        );
+
+        // Cross-rp_id credential cannot satisfy an assertion challenge for lan.local.
+        let (cd_bytes, cd_b64) =
+            build_client_data("webauthn.get", &assert_a.challenge, "https://lan.local");
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&Sha256::digest(b"lan.local"));
+        auth_data.push(0x05);
+        auth_data.extend_from_slice(&1u32.to_be_bytes());
+        let cd_hash = Sha256::digest(&cd_bytes);
+        let mut to_sign = auth_data.clone();
+        to_sign.extend_from_slice(&cd_hash);
+        let sig_b: Signature = sk_b1.sign(&to_sign);
+        let cross_err = reg
+            .finish_webauthn_assertion(
+                "dev-1",
+                &WebAuthnAssertFinishRequest {
+                    challenge_id: assert_a.challenge_id,
+                    credential_id: URL_SAFE_NO_PAD.encode(cred_b1),
+                    client_data_json: cd_b64,
+                    authenticator_data: URL_SAFE_NO_PAD.encode(&auth_data),
+                    signature: URL_SAFE_NO_PAD.encode(sig_b.to_der().as_bytes()),
+                },
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(cross_err, RegistryError::Forbidden(_)));
+
+        // Re-enrolling on lan.local with replace=true clears exclude_credentials,
+        // mints a distinct user_id, and leaves stored credentials untouched until OOB.
+        let opts_a2_preview = reg
+            .begin_webauthn_enrollment(
+                "dev-1",
+                "iPhone",
+                "lan.local",
+                "https://lan.local",
+                true,
+                now,
+            )
+            .unwrap();
+        let opts_a2_other = reg
+            .begin_webauthn_enrollment(
+                "dev-1",
+                "iPhone",
+                "lan.local",
+                "https://lan.local",
+                true,
+                now,
+            )
+            .unwrap();
+        assert_ne!(opts_a2_preview.user_id, opts_a2_other.user_id);
+
+        let (exclude_replace, oob_a2) =
+            enroll("lan.local", "https://lan.local", cred_a2, &sk_a2, true);
+        assert!(exclude_replace.is_empty());
+        assert_eq!(
+            reg.status("dev-1", Some("lan.local"), now).credential_ids,
+            vec![URL_SAFE_NO_PAD.encode(cred_a1)]
+        );
+
+        reg.confirm_oob(&oob_a2.code, OobConfirmer::LocalProcess, now)
+            .unwrap();
+        assert_eq!(
+            reg.status("dev-1", Some("lan.local"), now).credential_ids,
+            vec![URL_SAFE_NO_PAD.encode(cred_a2)]
+        );
+        assert_eq!(
+            reg.status("dev-1", Some("tail.ts.net"), now).credential_ids,
+            vec![URL_SAFE_NO_PAD.encode(cred_b1)]
+        );
+
+        // Concurrent ordinary enrollments (replace=false) preserve both credentials
+        // instead of silently dropping the first one.
+        let (sk_b2, _) = test_signing_key(25);
+        let cred_b2 = b"cred-host-b-2";
+        let (_, oob_b2) = enroll("tail.ts.net", "https://tail.ts.net", cred_b2, &sk_b2, false);
+        reg.confirm_oob(&oob_b2.code, OobConfirmer::LocalProcess, now)
+            .unwrap();
+        assert_eq!(
+            reg.status("dev-1", Some("tail.ts.net"), now).credential_ids,
+            vec![
+                URL_SAFE_NO_PAD.encode(cred_b1),
+                URL_SAFE_NO_PAD.encode(cred_b2),
+            ]
+        );
+    }
+
+    #[test]
+    fn assertion_finish_rejects_credential_replaced_before_commit_and_scopes_sign_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage_path = dir.path().join("approval-webauthn.json");
+        let reg = ApprovalKeyRegistry::with_storage(storage_path.clone());
+        let now = 1_700_000_000;
+        let (sk_old, _) = test_signing_key(31);
+        let (sk_other_rp, _) = test_signing_key(32);
+        let (sk_new, _) = test_signing_key(33);
+        let (_, ephemeral_spki) = test_signing_key(34);
+        let shared_cred_id = b"shared-cred-id";
+        let new_cred_id = b"replaced-cred-id";
+
+        let enroll_and_confirm = |rp_id: &str,
+                                  origin: &str,
+                                  cred_id: &[u8],
+                                  sk: &p256::ecdsa::SigningKey,
+                                  replace: bool| {
+            let opts = reg
+                .begin_webauthn_enrollment("dev-1", "iPhone", rp_id, origin, replace, now)
+                .unwrap();
+            let (_, cd_b64) = build_client_data("webauthn.create", &opts.challenge, origin);
+            let att = build_attestation_object(rp_id, 0x45, cred_id, sk.verifying_key());
+            let staged = reg
+                .finish_webauthn_enrollment(
+                    "dev-1",
+                    &WebAuthnEnrollFinishRequest {
+                        challenge_id: opts.challenge_id,
+                        credential_id: URL_SAFE_NO_PAD.encode(cred_id),
+                        client_data_json: cd_b64,
+                        attestation_object: att,
+                        approval_key_id: None,
+                        approval_public_key_spki: None,
+                        defer_listing: false,
+                    },
+                    now,
+                )
+                .unwrap();
+            reg.confirm_oob(
+                &staged.pending_oob.unwrap().code,
+                OobConfirmer::LocalProcess,
+                now,
+            )
+            .unwrap();
+        };
+
+        enroll_and_confirm(
+            "host-a.test",
+            "https://host-a.test",
+            shared_cred_id,
+            &sk_old,
+            false,
+        );
+        enroll_and_confirm(
+            "host-b.test",
+            "https://host-b.test",
+            shared_cred_id,
+            &sk_other_rp,
+            false,
+        );
+
+        // Asserting on host-b.test updates only host-b.test's sign_count.
+        let assert_b = reg
+            .begin_webauthn_assertion(
+                "dev-1",
+                &WebAuthnAssertOptionsRequest {
+                    approval_key_id: "ak_host_b".into(),
+                    public_key_spki: ephemeral_spki.clone(),
+                },
+                "host-b.test",
+                "https://host-b.test",
+                now,
+            )
+            .unwrap();
+        let (cd_b_bytes, cd_b_b64) =
+            build_client_data("webauthn.get", &assert_b.challenge, "https://host-b.test");
+        let mut auth_b = Vec::new();
+        auth_b.extend_from_slice(&Sha256::digest(b"host-b.test"));
+        auth_b.push(0x05);
+        auth_b.extend_from_slice(&7u32.to_be_bytes());
+        let mut to_sign_b = auth_b.clone();
+        to_sign_b.extend_from_slice(&Sha256::digest(&cd_b_bytes));
+        let sig_b: Signature = sk_other_rp.sign(&to_sign_b);
+        reg.finish_webauthn_assertion(
+            "dev-1",
+            &WebAuthnAssertFinishRequest {
+                challenge_id: assert_b.challenge_id,
+                credential_id: URL_SAFE_NO_PAD.encode(shared_cred_id),
+                client_data_json: cd_b_b64,
+                authenticator_data: URL_SAFE_NO_PAD.encode(&auth_b),
+                signature: URL_SAFE_NO_PAD.encode(sig_b.to_der().as_bytes()),
+            },
+            now,
+        )
+        .unwrap();
+
+        {
+            let guard = reg.inner.lock().unwrap();
+            let creds = guard.webauthn_credentials.get("dev-1").unwrap();
+            let a = creds.iter().find(|c| c.rp_id == "host-a.test").unwrap();
+            let b = creds.iter().find(|c| c.rp_id == "host-b.test").unwrap();
+            assert_eq!(a.sign_count, 1);
+            assert_eq!(b.sign_count, 7);
+        }
+
+        // Start an assertion for host-a.test, then replace host-a.test before finish.
+        let assert_a = reg
+            .begin_webauthn_assertion(
+                "dev-1",
+                &WebAuthnAssertOptionsRequest {
+                    approval_key_id: "ak_host_a_stale".into(),
+                    public_key_spki: ephemeral_spki.clone(),
+                },
+                "host-a.test",
+                "https://host-a.test",
+                now,
+            )
+            .unwrap();
+        enroll_and_confirm(
+            "host-a.test",
+            "https://host-a.test",
+            new_cred_id,
+            &sk_new,
+            true,
+        );
+
+        let (cd_a_bytes, cd_a_b64) =
+            build_client_data("webauthn.get", &assert_a.challenge, "https://host-a.test");
+        let mut auth_a = Vec::new();
+        auth_a.extend_from_slice(&Sha256::digest(b"host-a.test"));
+        auth_a.push(0x05);
+        auth_a.extend_from_slice(&2u32.to_be_bytes());
+        let mut to_sign_a = auth_a.clone();
+        to_sign_a.extend_from_slice(&Sha256::digest(&cd_a_bytes));
+        let sig_a: Signature = sk_old.sign(&to_sign_a);
+        let err = reg
+            .finish_webauthn_assertion(
+                "dev-1",
+                &WebAuthnAssertFinishRequest {
+                    challenge_id: assert_a.challenge_id,
+                    credential_id: URL_SAFE_NO_PAD.encode(shared_cred_id),
+                    client_data_json: cd_a_b64,
+                    authenticator_data: URL_SAFE_NO_PAD.encode(&auth_a),
+                    signature: URL_SAFE_NO_PAD.encode(sig_a.to_der().as_bytes()),
+                },
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(err, RegistryError::Forbidden(_)));
+
+        // Rotating the public key for the same credential_id before commit
+        // must fail closed without advancing sign_count or issuing a key.
+        let (sk_rotated, _) = test_signing_key(35);
+        let (ephemeral_sk, _) = test_signing_key(36);
+        let retired_pk_b64 =
+            URL_SAFE_NO_PAD.encode(sk_new.verifying_key().to_encoded_point(false).as_bytes());
+        enroll_and_confirm(
+            "host-a.test",
+            "https://host-a.test",
+            new_cred_id,
+            &sk_rotated,
+            false,
+        );
+        let rotated_err = reg
+            .commit_verified_webauthn_assertion(
+                VerifiedWebAuthnAssertion {
+                    device_id: "dev-1",
+                    credential_id_b64: &URL_SAFE_NO_PAD.encode(new_cred_id),
+                    rp_id: "host-a.test",
+                    public_key_sec1_b64: &retired_pk_b64,
+                    sign_count: 9,
+                    approval_key_id: "ak_rotated_stale",
+                    ephemeral_vk: *ephemeral_sk.verifying_key(),
+                },
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(rotated_err, RegistryError::Forbidden(_)));
+        {
+            let guard = reg.inner.lock().unwrap();
+            assert!(!guard
+                .keys
+                .contains_key(&("dev-1".to_string(), "ak_rotated_stale".to_string())));
+            let a = guard
+                .webauthn_credentials
+                .get("dev-1")
+                .unwrap()
+                .iter()
+                .find(|c| c.rp_id == "host-a.test")
+                .unwrap();
+            assert_eq!(a.sign_count, 1);
+        }
+
+        // Reload from disk and confirm the replacement persisted cleanly.
+        let reloaded = ApprovalKeyRegistry::with_storage(storage_path);
+        assert_eq!(
+            reloaded
+                .status("dev-1", Some("host-a.test"), now)
+                .credential_ids,
+            vec![URL_SAFE_NO_PAD.encode(new_cred_id)]
+        );
+        assert_eq!(
+            reloaded
+                .status("dev-1", Some("host-b.test"), now)
+                .credential_ids,
+            vec![URL_SAFE_NO_PAD.encode(shared_cred_id)]
+        );
+    }
+
+    #[test]
+    fn extract_request_rp_id_checks_origin_host_and_http2_uri_authority() {
+        let relative_uri: Uri = "/~/api/v1/auth/approval-keys/status".parse().unwrap();
+        let h2_uri: Uri = "https://Phone-Host.TS.Net:3443/~/api/v1/auth/approval-keys/status"
+            .parse()
+            .unwrap();
+        let ipv6_uri: Uri = "https://[::1]:8443/~/api/v1/auth/approval-keys/status"
+            .parse()
+            .unwrap();
+
+        // HTTP/2 same-origin GET carries :authority in the URI and no Origin or Host header.
+        assert_eq!(
+            extract_request_rp_id(&HeaderMap::new(), &h2_uri).as_deref(),
+            Some("phone-host.ts.net")
+        );
+        assert_eq!(
+            extract_request_rp_id(&HeaderMap::new(), &ipv6_uri).as_deref(),
+            Some("::1")
+        );
+
+        // Host header takes precedence over URI authority when both are present.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "My-Mac.TS.Net:3443".parse().unwrap());
+        assert_eq!(
+            extract_request_rp_id(&headers, &h2_uri).as_deref(),
+            Some("my-mac.ts.net")
+        );
+
+        // Origin header takes precedence over Host and URI authority.
+        headers.insert(
+            header::ORIGIN,
+            "https://Other.Example.Com:8443".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_request_rp_id(&headers, &h2_uri).as_deref(),
+            Some("other.example.com")
+        );
+
+        assert_eq!(
+            extract_request_rp_id(&HeaderMap::new(), &relative_uri),
+            None
+        );
     }
 }

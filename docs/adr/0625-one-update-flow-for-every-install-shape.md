@@ -6,6 +6,8 @@
   never install" and the rejected "gateway runs `install.sh`"),
   [0142](0142-no-newer-release-without-a-route.md) (a headless install's route
   becomes `install`)
+- **Amended by**: [0889](0889-self-contained-installer-signed-checksums.md): the
+  piped `install.sh` verifies a signed `SHA256SUMS` with `openssl`
 - **Relates to**: 0045 and 0478 (switch and resume), 0139 (check on notice),
   0153 and 0520 (backups), 0509 (sealed secrets), 0543 (update address), 0612
   (snapshots), 0622 (OAuth callback)
@@ -159,7 +161,8 @@ and Lucidos makes that safe at boot.
   the previous artifact plus the snapshot, and the boot-failure card says so.
 - Release publishing gains a signing step and a public key to protect.
   `install.sh` piped from the web still checks only the checksum, because a
-  POSIX shell cannot verify the signature.
+  POSIX shell cannot verify the signature. ADR 0889 supersedes this: it
+  verifies a signed `SHA256SUMS` with the `openssl` a bare box already has.
 - The persistent-data contract becomes a documented promise. Paths outside it
   need a migration note when they move.
 

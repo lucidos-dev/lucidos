@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import type { Change, LandingLane, MainCheck } from '../../api/client';
-import { EMPTY_LANDING_LANE, IDLE_MAIN_CHECK, threadMap } from '../store';
+import type { Change, LandingLane } from '../../api/client';
+import { EMPTY_LANDING_LANE, threadMap } from '../store';
 import { makeOptimisticThreadState } from '../thread-events';
 import { landingLaneView, type LaneViewInput } from './landingLaneRow';
 
@@ -44,17 +44,6 @@ const IDLE: LaneViewInput = {
   lane: EMPTY_LANDING_LANE,
   laneCanceling: null,
   pending: PENDING,
-  mainCheck: IDLE_MAIN_CHECK,
-  mainCheckClosing: null,
-};
-const RED: MainCheck = {
-  state: 'red',
-  check_id: 'k-1',
-  from_sha: 'aaa',
-  to_sha: 'bbb',
-  run_url: 'https://example.invalid/runs/1',
-  fix_thread_id: 'fix-t',
-  summary: 'Failed: engine.',
 };
 
 beforeEach(() => {
@@ -76,7 +65,6 @@ describe('landingLaneView', () => {
       waiting: [{ changeId: 'c-3', threadId: 't-3', title: 'Fix the parser' }],
       gathering: false,
       canceling: false,
-      mainCheck: null,
     });
   });
 
@@ -108,40 +96,5 @@ describe('landingLaneView', () => {
     const canceling = (laneCanceling: string) => landingLaneView({ ...IDLE, lane: LANE, laneCanceling }).canceling;
     expect(canceling('b-1')).toBe(true);
     expect(canceling('b-other')).toBe(false);
-  });
-
-  describe('the main check line', () => {
-    it('says passing', () => {
-      const passed: MainCheck = { state: 'passed', check_id: 'k-1', to_sha: 'bbb' };
-      expect(landingLaneView({ ...IDLE, lane: LANE, mainCheck: passed }).mainCheck).toEqual({ kind: 'passing' });
-    });
-
-    it('links a running check to its run', () => {
-      const running: MainCheck = { state: 'running', check_id: 'k-1', run_url: 'https://example.invalid/runs/1' };
-      expect(landingLaneView({ ...IDLE, mainCheck: running })).toEqual({
-        batch: null,
-        waiting: [],
-        gathering: false,
-        canceling: false,
-        mainCheck: { kind: 'running', runUrl: 'https://example.invalid/runs/1' },
-      });
-    });
-
-    it('names a red check, its fix thread and its Close', () => {
-      expect(landingLaneView({ ...IDLE, mainCheck: RED }).mainCheck).toEqual({
-        kind: 'red',
-        checkId: 'k-1',
-        summary: 'Failed: engine.',
-        fixThread: { threadId: 'fix-t', title: 'Fix thread' },
-        closing: false,
-      });
-      expect(landingLaneView({ ...IDLE, mainCheck: RED, mainCheckClosing: 'k-1' }).mainCheck)
-        .toMatchObject({ closing: true });
-    });
-
-    it('draws nothing for an idle or unavailable check', () => {
-      expect(landingLaneView({ ...IDLE, lane: LANE }).mainCheck).toBeNull();
-      expect(landingLaneView({ ...IDLE, lane: LANE, mainCheck: { state: 'unavailable' } }).mainCheck).toBeNull();
-    });
   });
 });

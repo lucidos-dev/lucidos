@@ -166,27 +166,45 @@ A branch hardened once needs only its new lines reviewed, not its whole diff
 again. The earlier run already reviewed every line the branch wrote
 (ADR 0295, ADR 0315).
 
+Resolve the branch's review base. For an integrated child forked from its
+parent, this is the fork SHA. Older engines fall back to `main`.
+Resolve `REVIEW_BASE` again in each fresh shell that needs it, including after
+an iteration handoff.
+
 ```bash
-HARDEN_REVIEWED_HEADS="$(lucidos hardened reviewed-heads 2>/dev/null)" \
-  ./scripts/harden-scope.sh "$(lucidos hardened sha 2>/dev/null)"
+REVIEW_BASE=$(lucidos hardened base 2>/dev/null) || REVIEW_BASE=main
+REVIEW_BASE=${REVIEW_BASE:-main}
+```
+
+```bash
+HARDEN_REVIEWED_HEADS="$(./scripts/harden-scope.sh --reviewed-heads)" \
+  ./scripts/harden-scope.sh "$(lucidos hardened sha 2>/dev/null)" "$REVIEW_BASE"
 ```
 
 `HARDEN_REVIEWED_HEADS` names the heads other runs certified: this branch's
 integrated children's, and on a lane branch each member's full marker at the
-snapshot the lane merged (ADR 0829). Every commit under one counts as
-reviewed, as a commit on `main` does. So a merge of such a head adds only its
-resolution to the review. A member without that marker forces FULL.
+snapshot the lane merged (ADR 0829). A bare head covers every commit reachable
+from it, as a commit on `main` does. A forked child yields `fork..head`, which
+covers only the child's commits since it forked. The fork and earlier parent
+commits still need review unless another run covered them. So a merge of such
+a head adds only its resolution and overlap to the review.
 
-When the main-check setting is `here` or `another-host`, check for a
-clean lane catch-up on a full marker with `--lane-suite-paths <hardened SHA>`.
+A member without that certificate forces FULL. The lookup uses the latest
+trusted domain certificate for each scoped branch. It reads a legacy marker only if that
+branch has no trusted domain certificate. A failed lookup excludes no extra
+heads.
+
+When `python3 scripts/main-check-factory/coverage.py` returns `here` or
+`another-host`, check for a clean lane catch-up on a full marker with
+`--lane-suite-paths <hardened SHA>`.
 If that succeeds, pass `HEAD^2` as the base to the review command above.
 The second parent is the `main` tip the lane actually caught up to, which
 can be newer than local `main`.
 
 The first line is the answer:
 
-- `MERGE_ONLY`: every commit since the hardened SHA that is not on `main` is
-  a merge whose other parents bring only reviewed commits.
+- `MERGE_ONLY`: every unreviewed commit since the hardened SHA is a merge
+  whose other parents bring only reviewed commits.
 - `INCREMENTAL`: the branch also has commits of its own since then, such as a
   fix made during a merge session.
 - `FULL <reason>`: go on to Phase 0.5 as usual.
@@ -213,10 +231,8 @@ The phases then run as follows:
 
 - Phases 0.5 and 0.6 are skipped.
 - Phase 1 kickoff starts the early suite run unchanged. On `INCREMENTAL`,
-  review sub-threads use the `other-model-base` sha when printed, else `main`
-  (which after Phase 0.3 is the branch's own change). A hardened SHA as the
-  base would pull in all of main's new code. `MERGE_ONLY` skips review
-  sub-threads and runs `code-review` **inline**.
+  review sub-threads use `other-model-base` when printed, else `REVIEW_BASE`.
+  `MERGE_ONLY` skips review sub-threads and runs `code-review` **inline**.
 - On `MERGE_ONLY`, or when `.lucidos/review-target.diff` has 60 lines or
   fewer, Phase 1 runs `code-review` **inline** on `.lucidos/review-target.diff`
   and reads each overlap path. An empty file means a clean merge with nothing
@@ -241,7 +257,8 @@ iterations review only the fix).
 
 ## Phase 0.5: Detect Docs-Only Diff
 
-Run `git diff main...HEAD --name-only`. If every changed file ends in `.md` or `.txt`, the diff is **docs-only**. In docs-only mode:
+Run `git diff "$REVIEW_BASE...HEAD" --name-only`. If every changed file ends
+in `.md` or `.txt`, the diff is **docs-only**. In docs-only mode:
 
 - Phase 1 skips the early suite run and skips review sub-threads. It runs
   `code-review` **inline**, with only the compliance, prose, private-data and
@@ -261,8 +278,8 @@ itself. The check ignores `.md` and `.txt` files, so a plan or glossary edit
 alongside a small fix does not push it over.
 
 ```bash
-files=$(git diff main...HEAD --name-only -- . ':(exclude)*.md' ':(exclude)*.txt')
-lines=$(git diff main...HEAD --numstat -- . ':(exclude)*.md' ':(exclude)*.txt' \
+files=$(git diff "$REVIEW_BASE...HEAD" --name-only -- . ':(exclude)*.md' ':(exclude)*.txt')
+lines=$(git diff "$REVIEW_BASE...HEAD" --numstat -- . ':(exclude)*.md' ':(exclude)*.txt' \
   | awk '{ s += ($1 == "-" ? 0 : $1) + ($2 == "-" ? 0 : $2) } END { print s + 0 }')
 n=$(printf '%s\n' "$files" | grep -c .)
 if [ "$n" -le 3 ] && [ "$lines" -le 60 ] \
@@ -310,11 +327,10 @@ lucidos events emit HardenRunCompleted --summary "harden iteration <n>: <pass|fa
   findings from the parent's own family or inline review. `other_model` counts
   findings from other review sub-thread families (0 on inline runs). `fixed`
   is how many findings led to a fix.
-- `reviewers` lists one entry per review family returned by the roster
-  (`claude_code`, `pi`, `copilot`) with its `status` (`verdict`, `no-verdict`,
-  `unavailable`, or `skipped`) and `findings` count. Do not call or list
-  `codex`: Codex reviews are disabled (ADR 0858). Use an OpenAI model with Pi
-  instead.
+- `reviewers` lists one entry per roster slot, even if several use Pi.
+  Record its harness as `family` (`claude_code`, `pi`, `copilot`), its `status`
+  (`verdict`, `no-verdict`, `unavailable` or `skipped`) and `findings` count.
+  Codex reviews stay disabled (ADR 0858).
 - A domain event carries no thread of its own, so `thread_id` is what ties the
   run to its thread. The auto-compact trial counts these
   (`docs/plans/2026-10-13-auto-compact-trial-and-successor-threads.md`).
@@ -336,15 +352,16 @@ Join or stop the early suite background task too, so it cannot start another
 runner after `./scripts/harden-suites.sh stop`. Then join or stop the suites,
 and put their real statuses in the narrative. Preserve
 `.lucidos/harden-review-head`, `.lucidos/harden-suites/`,
-`.lucidos/harden-retry` and `.lucidos/harden-carried`; do not manufacture exit
-files or delete a retry record to turn incomplete work into PASS.
+`.lucidos/harden-retry`, `.lucidos/harden-carried` and the entire
+`.lucidos/harden-rounds/` directory. Keep the next review mode and rework
+region in the narrative. Never manufacture exit files or delete a retry record.
 
 **Resume at scope selection**, not Phase 0: restore the narrative's next
 iteration number, tier, scope flags and outstanding gates. Skip the iteration
 checkpoint once on this entry. Run the scope command below against the
-retained review head. If narrative and disk disagree, or the head is missing
-or unusable, widen to a full review without deleting the evidence. Recompute
-scope flags conservatively if they cannot be restored.
+retained review head. If it is missing or unusable during rework, recover the
+pre-rewrite head from the saved report. For other iterations, widen to a
+full review if scope evidence is missing or disagrees. Retain the evidence.
 
 Phase 4.5 validates retained suite evidence after the resumed review, using its normal wait and verdict handling.
 Do not route a historical FAIL through the retry boundary again.
@@ -362,34 +379,34 @@ Every "return to Phase 1" in this file starts a later iteration. The iteration b
 reviewed every line up to the review head, so a later iteration reviews only what
 came after it (ADR 0476). Phases 0 to 0.6 do not run again.
 
-1. Find the new lines. Phase 4 writes the review head at the end of every
-   iteration:
+1. Find the new lines. Phase 4 records the head the iteration actually reviewed,
+   not the commit that fixed its findings:
 
    ```bash
-   ./scripts/harden-scope.sh "$(cat .lucidos/harden-review-head 2>/dev/null)"
+   ./scripts/harden-scope.sh "$(cat .lucidos/harden-review-head 2>/dev/null)" "$REVIEW_BASE"
    ```
 
-   A `FULL` answer means the head is missing or unusable: run the iteration as
-   the first iteration does. Otherwise build `.lucidos/review-target.diff` from
-   the `commit` and `merge` lines exactly as Phase 0.4 does, and read each
-   `overlap` path.
+   On `FULL`, recover the recorded base for rework or widen other reviews.
+   Otherwise build `.lucidos/review-target.diff` from the `commit` and `merge`
+   lines as Phase 0.4 does. Read each `overlap` path.
 2. Size the target:
 
    ```bash
    grep -E '^[+-]' .lucidos/review-target.diff | grep -cvE '^(\+\+\+|---)( |$)'
    ```
 
-3. Choose the review mode from the target size. **60 lines or fewer:** skip
-   review sub-threads and run `code-review` **inline** at `medium` effort on
-   the target (Delta review mode), unless prior Round 1 verdicts had dense
-   findings or `NO VERDICT`. **Over 60 lines:** when `other-model-base` is
-   printed, call `lucidos review spawn --base <other-model-base> --head HEAD
-   --scope delta`. The engine reassesses prior Round 1 verdicts and delta diff
-   facts, staying light, escalating, or returning `skipped: true` on clean
-   mechanical edits. When `other-model-base` is absent (for example after a
-   merge), run `code-review` **inline** at `medium` effort on
-   `.lucidos/review-target.diff` instead.
-4. Phases 2.5 to 5 then run as usual.
+3. For whole-region rework, use the recorded pre-rewrite head as `base` and
+   the rewritten commit as `head`. Request one delta reviewer at any size.
+   Pass the region as prompt context, not as a file filter. If the base is
+   unusable, recover it from the saved report before spawning. Do not use
+   the original full range or panel for rework.
+4. For other fixes from a structured verdict, use `--scope delta` with
+   `other-model-base` whenever the scope command can supply it. Use one
+   reviewer through 150 lines and two above 150 lines. For other changes,
+   keep the inline path through 60 lines and apply the same delta sizing above it.
+5. If the range has merges and cannot be represented by one delta, review
+   the selected patches and overlaps inline at medium effort. Never certify
+   a delta from an unusable base.
 
 ## Phase 1: Run /code-review
 
@@ -406,10 +423,12 @@ failure and commit before burning a review round:
 `make lint-rust` scoped to reached crates, checking `--all-targets` (including
 tests) and warnings while warming Phase 4.5's cache.
 
-At the start of each review iteration, run `round-start` with the current
-iteration (starting at 1) and resolved tier:
+At the start of each review iteration, save the current HEAD as the review
+target. Run `round-start` with the iteration number and resolved tier:
 
 ```bash
+mkdir -p .lucidos/harden-rounds
+git rev-parse HEAD > .lucidos/harden-rounds/target-head
 ./scripts/harden-gates.sh round-start <iteration> <full|fast>
 ```
 
@@ -421,20 +440,21 @@ and Phase 4.5 fixes a deterministic lint, test, or static-gate failure, run
 ./scripts/harden-gates.sh suite-retry <attempt> <full|fast>
 ```
 
-**Escalation gate (exit `2`):** `round-start` enforces the 6-round review cap
-(ADR 0846, ADR 0857). `suite-retry` enforces a separate 3-attempt budget when
-review is clean (ADR 0854). On exit `2` (`ESCALATE reason=...`), stop the loop
-immediately without spawning reviewers or suites.
+**Escalation:** The review cap counts only spawned panels in this run.
+`round-start` records iteration telemetry, not a review decision. Phase 4
+uses the persisted review budget and the structured verdicts to decide when
+that cap is hit. `suite-retry` keeps a separate 3-attempt budget (ADR 0854).
+On exit `2` (`ESCALATE reason=...`) from `suite-retry`, use the same
+escalation path and start no new work.
 
-- **Interactive session:** ask the user with the question tool, naming the
-  reason, remaining findings, and options to extend the budget, accept as-is,
-  or stop. If approved for review rounds, run
-  `./scripts/harden-gates.sh extend-budget <n>` and pass `--max-rounds <n>` to
-  `lucidos review spawn`. If approved for suite retries, run
-  `./scripts/harden-gates.sh extend-suite-retries <n>`.
+- **Interactive session:** ask the user with the question tool. Name the
+  reason and all unresolved findings. Offer to extend the budget or stop
+  without a marker. When approved, run `./scripts/harden-gates.sh extend-budget <n>`
+  for review or `./scripts/harden-gates.sh extend-suite-retries <n>` for suites.
+  Re-read the review cap before the next spawn.
 - **Unattended run** (such as a trigger or lane): stop immediately, emit
   `HardenRunCompleted` with `verdict: "fail"` and `failed_phase: "escalation"`,
-  and report the escalation reason.
+  and report the reason and unresolved findings.
 
 **Docs-only:** if Phase 0.5 flagged this diff as docs-only, skip the early
 suite run and skip review sub-threads. Run `code-review` inline, with the
@@ -489,62 +509,77 @@ lucidos background-task run --poll --description "the early test suites" -- \
   briefly rewrites the two `VERSION` files and restores them. An `-a` commit
   during the run can capture that temporary content.
 
-### Phase 1 review: spawn review sub-threads (full diffs and >60-line fixes)
+### Phase 1 review: spawn review sub-threads
 
-On Round 1 (full diff), spawn **review sub-threads** with `--scope full`. The
-engine classifies the diff into a **review tier** (`light`, `standard`, or
-`deep`) and targets a shared `coding_band` across families (ADR 0854). On
-Round 2+ (fix delta), call `--scope delta`; the engine reassesses prior Round
-1 verdicts and fix-delta diff facts.
+Check `lucidos review spawn --help` for `--cycle` and `--reviewers` first.
+If either is unavailable, report the limitation and use inline review.
+Never use legacy prose as a clean structured verdict.
+
+Freeze `head` before any fix. For rework, use the pre-rewrite base above.
+Otherwise use `other-model-base` when scope selection prints it, or
+`REVIEW_BASE` in the first iteration. For a later delta without a printed
+base, use the recorded review head.
+
+On the first panel, run `./scripts/harden-gates.sh review-budget "$base" "$head"`.
+Read its JSON `panel` and `cap`. Later panels read the saved budget with
+`./scripts/harden-gates.sh review-budget`, without recomputing it.
+Use `scope=full` and the budget panel for the initial discovery review.
+Use `scope=delta` and the size rule above for a fix. Rework uses `panel=1`.
+
+Save a UTC timestamp before the first spawn. Keep it and the raw replies
+until hardening finishes. Freeze the repository prompt from the current tree.
+Set `rework_region` only for a whole-region rewrite.
 
 ```bash
-# Round 1 (full branch; optional upward-only --tier standard|deep):
-lucidos review spawn --base <base> --head HEAD --scope full
-# Round 2+ (fix delta reassessment):
-lucidos review spawn --base <base> --head HEAD --scope delta
+(
+  set -e
+  rounds=.lucidos/harden-rounds
+  mkdir -p "$rounds/spawns"
+  test -s "$rounds/since" || date -u +%Y-%m-%dT%H:%M:%SZ > "$rounds/since"
+  prompt="$rounds/prompt-$iteration.md"
+  cp ".claude/review-prompts/harden-$scope.md" "$prompt"
+  if [ -n "${rework_region:-}" ]; then
+    printf '\nRewritten region: `%s`.\n' "$rework_region" >> "$prompt"
+  fi
+  set --
+  if [ -s "$rounds/first-report.json" ]; then
+    set -- --round-one-report "$rounds/first-report.json"
+  fi
+  ./scripts/review-roster.sh --cycle harden --scope "$scope" --panel "$panel" "$@" \
+    > "$rounds/roster-$iteration.args"
+  set --
+  while IFS= read -r arg; do set -- "$@" "$arg"; done < "$rounds/roster-$iteration.args"
+  lucidos review spawn --base "$base" --head "$head" --scope "$scope" \
+    --cycle harden --prompt-file "$prompt" --max-rounds "$cap" "$@" \
+    > "$rounds/spawn-$iteration.json"
+)
 ```
 
-- `<base>` is `main` on a first full iteration, or the `other-model-base` sha
-  from Phase 0.4 / later-iteration scope when printed.
-- **Tier sizing (ADR 0854):** `light` uses 1 cross-family reviewer (~band 24).
-  `standard` uses 2 cross-family reviewers (~band 25 to 27, excluding the
-  author). `deep` uses all 3 families (~band 26 to 27). Pass `--tier standard`
-  or `--tier deep` if subtle semantic risk warrants a deeper panel; the engine
-  enforces its floor and only escalates upward.
-- **Round 2+ reassessment:** `--scope delta` stays `light` (preferring the
-  hardest-finding Round 1 family) on small clean deltas. It escalates when
-  Round 1 had dense correctness findings, heavy rework, or `NO VERDICT`. It
-  returns `skipped: true` with zero threads when Round 1 was clean and the
-  delta is a small mechanical edit.
-- If the engine returns HTTP `409 Conflict` (6-round cap reached), treat it as
-  an escalation (see the Escalation gate above). Do not retry without explicit
-  user approval (`--max-rounds <n>`).
-- Each review sub-thread checks out a detached snapshot at frozen `HEAD` with
-  no branch and no `node_modules`. Writes, edits, mutating commands and
-  `ask_user_question` are hard-refused (zero cards).
-- Each family returns structured JSON with ADR 0681 proof of read (`status:
-  "reviewed"` and exact `changed_files`). Pi uses its `submit_review_verdict`
-  tool when available.
-- The command prints JSON naming `tier`, `tier_reason`, `skipped`, each
-  `spawned` sub-thread, and any `unavailable` families.
+- The helper probes `lucidos review capabilities`. Only an absent subcommand
+  or HTTP 404/405 selects the legacy `--reviewers`. Report other probe errors
+  or an unreadable prompt and use inline review on the same target.
+- Keep the reply unchanged as `spawns/<round>.json` when it reports the
+  cycle, frozen range and a nonempty `spawned` list. Use its returned round,
+  not the iteration number. Otherwise record the reason and review inline.
+  If a batch did start, let it settle before starting inline review.
+- A `409 Conflict` from older panels in the engine's cycle is not a decision
+  on this run's evidence. Do not override it or open a card for it. Record
+  the refusal and review the target inline.
+- A reviewer checks out a detached snapshot at the frozen head. The engine
+  validates its proof of read and records the verdict before it settles.
 
-If `skipped` is `true`, no review sub-thread is needed: note `skip_reason` and
-proceed directly to Phase 2.5 and Phase 4.5.
-
-If `spawned` is non-empty, the engine arms a `wake-when-all-done` wait for the
-batch. **End your turn now.** The engine wakes this thread once every review
-sub-thread settles, and you resume directly at Phase 2.5 and Phase 3.
-
-If `spawned` is empty and `skipped` is not `true` (no review family is
-available), fall back immediately to the inline `code-review` path below.
+Once the roster is saved, end the turn with a short status note and links to
+running reviews. The engine wakes the parent once the panel settles. Resume
+at Phases 2.5 and 3; do not respawn or reset the round directory.
 
 ### Phase 1 inline review (docs-only, small diffs, merge-only, <=60-line fixes, or fallback)
 
 Run the **repo-owned** `code-review` skill (`.agents/skills/code-review/SKILL.md`)
 **inline** when review sub-threads were skipped or returned zero valid verdicts.
 Use **high** effort on Round 1, or **medium** effort (Delta review mode) on
-Round 2+ fix deltas. Its target is `git diff main...HEAD`, or
-`.lucidos/review-target.diff` when Phase 0.4 or a later iteration built one.
+Round 2+ fix deltas. Pass `git diff "$REVIEW_BASE...HEAD"` as the target,
+or `.lucidos/review-target.diff` when Phase 0.4 or a later iteration built one.
+Use that target instead of the skill's default range.
 
 Treat [population check](../rules/build-for-users.md) violations as correctness
 findings of at least medium severity.
@@ -585,7 +620,9 @@ sits at the source (the repo-owned skill), not in a frontend filter. See
 
 ## Phase 2.5: Packaged-Runtime Dependency & Fail-Fast Check
 
-**Gate:** run this phase only when `git diff main...HEAD` touches a packaged-runtime surface; otherwise note "Phase 2.5: not applicable" and skip. The trigger surfaces are any diff that:
+**Gate:** Run this phase only when the review target touches a packaged-runtime
+surface. Otherwise note "Phase 2.5: not applicable" and skip. The trigger
+surfaces are any diff that:
 
 - adds or changes a subprocess spawn (`Command::new(...)`, `tokio::process::Command::new(...)`), an MCP server `command:` entry, a `--permission-prompt-tool` / hook `command`, or any other place that shells out by name;
 - reads a file/asset from disk at runtime, or flips an asset between `include_str!`/`include_bytes!` (baked) and disk-read (staged);
@@ -605,30 +642,30 @@ If the diff edits the resource set or a staging/service/spawn-env path, run `./s
 
 ### Triage review sub-thread verdicts (if spawned in Phase 1)
 
-When `wake-when-all-done` re-opens this thread, inspect each review
-sub-thread's verified outcome from the wake payload:
+After the panel settles, read the cap from `harden-gates.sh review-budget`.
+Run this only for the current iteration's saved panel:
 
-- **Verified verdict (`status: "reviewed"` with exact `changed_files`):**
-  fold its findings into the validation set below. Deduplicate overlapping
-  findings across families.
-- **`NO VERDICT`:** the reviewer started and failed proof of read or errored.
-  That is a lost review angle, never a pass and never "unavailable". Quote its
-  rejection cause verbatim in the Phase 4 report.
-- **`unavailable`:** the family could not start. This includes a host sandbox
-  refusal reported as “review unavailable on this host” in the wake payload.
-  Quote the reason verbatim in the Phase 4 report and count zero valid verdicts
-  for that family.
+```bash
+rounds=.lucidos/harden-rounds
+./scripts/review-rounds.sh decide --spawns "$rounds/spawns" --cap "$cap" \
+  --since "$(cat "$rounds/since")" --report "$rounds/report-$iteration.json"
+```
 
-Apply the verdict threshold:
+Read `unresolved`, `nonblocking`, `downgraded`, `verdicts` and `missing`.
+Copy the first panel's matched report to `"$rounds/first-report.json"` for
+future delta selection. The decision uses only verdicts matching the roster
+and range. Use the wake payload only to explain a missing verdict.
 
-- **At least 1 valid verdict:** proceed to validation below. Extra families
-  are advisory and never block the hardened marker.
-- **0 valid verdicts:** fall back immediately to the **Phase 1 inline review**
-  so no diff lands unreviewed.
+- **`NO VERDICT`:** a reviewer started without a valid recorded verdict.
+  Quote its rejection cause, if available. Never count it as a clean result.
+- **`unavailable`:** the family could not start. Quote the roster or host
+  refusal and count zero verdicts for that family.
+- **No valid verdict or decision read failure:** run Phase 1 inline on the
+  same target. Keep earlier findings until they have a disposition. Never
+  treat an empty report or failed command as `done`.
 
-**A reviewer that returns nothing is configuration, not weather.** Record the
-cause verbatim (`docs/harden-notes.md` § A silent other-model review is
-configuration).
+At least one matching verdict is enough to proceed with validation, but name
+all missing and unavailable reviewers in the report.
 
 ### Validate findings
 
@@ -652,33 +689,58 @@ don't need an entry; recurring-shaped ones do.
 
 ## Phase 4: Report and Fix
 
-- If **no validated issues**: report "No bugs or compliance issues found."
-- If **validated issues found**: list each issue grouped by severity (🔴 Bug,
-  🟡 Nit) with file, line, and description. Fix 🔴 bugs and rule violations
-  directly. List 🟡 nits and Phase 1 `cleanup` findings without fixing them,
-  and do not ask the user about them. A fix can void the early suite run and
-  start another iteration (ADR 0476).
-- **Either way, report every review family returned by the roster and its
-  outcome.** List each returned family (`Claude Code`, `Pi`, `Copilot`) with
-  its result (`verdict`, `NO VERDICT` with its cause verbatim, `unavailable`
-  with its reason verbatim, or `inline fallback`). Do not call or report Codex
-  as a reviewer (disabled by ADR 0858; OpenAI-model reviews run through Pi).
+- Fix validated blocking correctness findings and rule violations. Include
+  edge and cleanup findings in the report without starting a round for them.
+  Raise any unfixed user-reaching issue as `AGENTS.md` requires.
+- Keep `.lucidos/harden-rounds/spawns/resolutions.json` across iterations.
+  Record `status` (`fixed`, `rejected` or `edge`), the evidence `round` and a
+  non-empty `reason` for each blocking finding ID you resolve. Reject false
+  positives with evidence. Use `edge` for a real finding below the prompt's
+  blocking bar. Render each `downgraded` reason in the report. Mark fixes only
+  after committing them. Record each ID even if multiple reviewers agree.
+- **Report every roster slot and its outcome.** Identify each by harness and
+  model when the model is available. Quote reasons for `NO VERDICT` and
+  `unavailable` verbatim. Name any inline fallback. Codex stays disabled
+  (ADR 0858).
 - **Keep fixes convergent (ADR 0846).** Prefer fail-closed refusal over adding
   new parser state machines. Defer pre-existing issues outside the branch diff
   to follow-up threads instead of expanding scope mid-harden.
 
-**A failure that also fails on `main` is main's bug, and another thread may be fixing it.** Run `lucidos main-check status` first. When main is red with a failure that matches, its fix thread owns it (ADR 0464). Do not fix it in this branch: note it in the report and carry on. Otherwise run `git merge main --no-edit`, since main moves every few minutes. Fix it here only if it still fails after that merge.
+**A failure that also fails on `main` is main's bug, and another thread may be fixing it.** Run `python3 scripts/main-check-factory/status.py` first. When main is red with a failure that matches, its fix thread owns it (ADR 0464). Do not fix it in this branch: note it in the report and carry on. Otherwise run `git merge main --no-edit`, since main moves every few minutes. Fix it here only if it still fails after that merge.
 
 On the fast tier, merge no `main`. Note the failure for the parent, whose run merges it.
 
-Commit any fixes from this phase before proceeding to Phase 4.5, naming the files. Every fix stops the early suite run first (`./scripts/harden-suites.sh stop`), including docs. Start a new round after committing, so the gates check the fix.
+Resolve the round's decision after validating its findings:
 
-Then record the review head. Every line up to it has had this iteration's
-review, so a later iteration starts from it (§ Later iterations review only the fix):
+| Decision | Action |
+|---|---|
+| `done` | Proceed to Phase 4.5 if HEAD still matches the reviewed head. Review any compliance or other fixes before marking. |
+| `continue` | Fix the real blockers with the smallest change and review the fix. No card. |
+| `rework <region>` | Rewrite the region as a unit. Review the delta with one reviewer. No card. |
+| `escalate` | If blockers remain after triage, use the escalation path above before starting new work. Rerun `decide` with the new cap after approval. |
+
+Rerun `decide` on the unchanged head after rejections or downgrades, even if
+those are the only changes or the initial decision was `escalate`. Follow the
+updated decision. Never clear a round by recording a fix and rerunning
+`decide` on the pre-fix verdict.
+
+Stop the early suite run before every edit, including docs, and commit with
+explicit paths. Before moving on, record **the reviewed head**, not the head
+with the fixes. This keeps each fix in the next review's range:
 
 ```bash
-mkdir -p .lucidos && git rev-parse HEAD > .lucidos/harden-review-head
+cp .lucidos/harden-rounds/target-head .lucidos/harden-review-head
 ```
+
+After committing a whole-region rewrite, record the triggering `round` from
+its report in `spawns/reworks.json` before the next iteration:
+
+```bash
+./scripts/review-rounds.sh record-rework --spawns .lucidos/harden-rounds/spawns --round "$round"
+```
+
+If a fix changed HEAD, record the iteration failure and return through the
+iteration boundary. Only a clean review of the current target goes to Phase 4.5.
 
 ## Phase 4.5: Verify Tests Pass
 
@@ -734,9 +796,9 @@ Each script header holds the mechanism.
 | Command | Fails on | Fix |
 |---|---|---|
 | `python3 scripts/recover-billing_test.py` (when the recovery utility changes) | Exact capture binding, conflict handling or immutable overlay parity regresses. | Fix the recovery utility; never broaden historical proof. |
-| `python3 -m unittest discover -s scripts/main-check-shadow` (when the reader changes) | Paging, verdict comparison or artifact handling regresses. | Fix the shadow reader and preserve the engine's ownership. |
+| `python3 -m unittest discover -s scripts/main-check-shadow` (when the reader changes) | Paging, verdict comparison or artifact handling regresses. | Fix the historical reader without making it a live check producer. |
 | `./scripts/check-crate-tiers.sh` and `./scripts/lib/check_crate_tiers_test.sh` | A workspace crate is missing a tier, adds an upward, sibling or forbidden leaf edge, or breaches the gateway and CLI boundary. | Place the crate in its approved tier and move or invert the edge. |
-| `./scripts/check-crate-size.sh` and `./scripts/lib/check_crate_size_test.sh` | A compilation target exceeds its cap or ceiling, or a ceiling rises past 10% over the crate's largest target. | Split the target, or run `--reset <crate>` to give it 10% headroom (ADR 0738). |
+| `./scripts/check-crate-size.sh` and `./scripts/lib/check_crate_size_test.sh` | A target exceeds its hard ceiling (55k, +5% kernel burst, or legacy ceiling) and grows over `main`, or a ceiling row is invalid. | Split the target, or run `--reset <crate>` for legacy or kernel ceilings. Run `--json` to inspect soft-target overruns (ADR 0738). |
 | `./scripts/check-crate-graph.sh` and `./scripts/lib/check_crate_graph_test.sh` | A crate gains a transitive dependent that exists on `main`, the graph depth increases, or a new crate exceeds the blast radius cap. | Remove the new dependency edge or move code. Run `./scripts/check-crate-graph.sh --baseline` to report the new measurements. |
 | `./scripts/check-codegen-inputs.sh` | A workspace crate the codegen renderers depend on is missing from `CODEGEN_INPUT_ROOTS`. A cache hit never compiles the renderer, so only this check sees a new crate before main's build misses. | Add the crate to `CODEGEN_INPUT_ROOTS` in `scripts/lib/codegen.sh`. |
 | `./scripts/check-adrs.sh` | A duplicate ADR number, an ADR with no index line or the reverse, an index out of order, a missing required section (ADR 0460). | `--fix` repairs order only. Never auto-renumber a duplicate. Create ADRs with `./scripts/adr-new.sh`. |
@@ -753,6 +815,8 @@ Each script header holds the mechanism.
 | `./scripts/lib/check_audit_scans_test.sh` | An audit-scan regression fixture fails. | Fix the checker, preserving hit, miss and missing-input fixtures. |
 | `./scripts/lib/check_knowhow_refs_test.sh` and `./scripts/lib/check_knowhow_generated_test.sh` | A forward-reference or freshness regression fixture fails. | Fix the checker. Keep hit, miss and missing-input fixtures. |
 | `./scripts/check-default-flows.sh` | A copy of a default coding-agent flow that differs from its knowhow block (ADR 0505). | Copy the block back, or change the default and every copy together. Lucidos's own steps stay outside the markers. |
+| `./scripts/lib/harden_gates_test.sh` | Gate failures do not aggregate, or the saved budget drifts across iterations. | Preserve independent gate results and read the run's saved review budget. |
+| `./scripts/lib/review_budget_test.sh`, `./scripts/lib/review_roster_test.sh` and `./scripts/lib/review_rounds_test.sh` | Budget calibration, slot selection, verdict matching or round decisions regress. | Fix the repository review policy and keep the evidence checks. |
 | `./scripts/check-non-rust-guards.sh` and `./scripts/lib/check_non_rust_guards_test.sh` | A non-Rust file carries a hardcoded rate literal, retired model, forbidden prompt-audit wording, or missing setup-interview anchor (ADR 0854). | Fix the source file or pricing table; never weaken the guard. |
 | `./scripts/check-workspace-client-contract.sh` and `./scripts/lib/check_workspace_client_contract_test.sh` | The engine `/api/v1` routes, event names or generated wire files differ from `workspace-client-surface.txt`. A peer gateway's client depends on them (trusted pairing). | Breaking for an older client: bump `VERSION` first. Then run the check with `--accept` and commit the record. |
 | `./scripts/lib/check_retired_terms_test.sh` | A retired-term regression fixture fails. | Fix the checker without loosening its tracked-tree contract. |
@@ -863,8 +927,8 @@ The early run skips both driver modules, and `wait` starts them by themselves.
 Never treat a driver-test failure as a finding until that module has run alone
 on a quiet host (`docs/harden-notes.md` § Timeouts under load).
 
-**A main check covers most rounds** (ADR 0694). `start` asks the engine for the
-main-check setting and records it. Under `here` or `another-host`, the slow
+**A main check can cover a round** (ADR 0694). `start` records the result of
+`python3 scripts/main-check-factory/coverage.py`. Under `here` or `another-host`, the slow
 suites leave the round, and the main check runs them after landing:
 
 - `engine-touched` replaces the engine suite. It runs guard tests and module
@@ -876,7 +940,7 @@ suites leave the round, and the main check runs them after landing:
 - `script-libs` runs each changed script library's own test.
 - The release suite stays: the main check tests the mirror tree, which lacks it.
 
-Under `off`, or when no engine answers, the round keeps every suite. A test that
+Under `off`, or when the probe is unavailable, the round keeps every suite. A test that
 reads the source tree at run time belongs in a `mod guard_tests`. A meta-test,
 itself a guard test, fails the round otherwise.
 
@@ -995,8 +1059,23 @@ The engine refuses a fast marker on any branch but an integrated sub-thread's,
 since it would not count there. A fast marker hands the child's branch up to
 its parent, and Lucidos proposes nothing for it.
 
-All the git inspection and the HTTP call live in that subcommand, so this stays
-a stable one-liner even when the storage scheme changes.
+After the legacy mark succeeds, run the Stage 2 writers from the worktree:
+
+```bash
+python3 scripts/lib/factory_evidence.py acknowledgment
+./scripts/harden-suites.sh certify
+```
+
+The first command reads the legacy simple or bounded security-fix marker, if
+present, and reports it at the current commit. It does not approve a plan.
+The second command emits `HardeningPassed` only if the current HEAD, review
+head, tier and every selected suite match a verified pass.
+
+It rejects skipped suites, retry subsets and suite results from another commit.
+Run a normal round on the reviewed commit to collect evidence when those
+results differ. Do not write `HardeningCarried`; only the landing hook returns
+it. Report an unavailable domain certificate as such. Keep the legacy mark
+authoritative.
 
 State lives in the `hardened_branches` DB table (keyed by repo root + branch),
 not on disk — do not look for or manage any marker files.

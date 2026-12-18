@@ -11,7 +11,7 @@ import {
 
 describe('resolveDeepLink', () => {
   describe('modal kind — view-notification', () => {
-    it('opens the inbox modal for tap.kind=modal with a notification id', () => {
+    it('opens notification detail for tap.kind=modal with a notification id', () => {
       expect(
         resolveDeepLink({ notification: 'n-1', tap: { kind: 'modal' } }),
       ).toEqual({ type: 'view-notification', id: 'n-1' });
@@ -432,7 +432,7 @@ describe('parseDeepLinkFromInboxRow', () => {
 
 describe('restore notification taps', () => {
   const tap = { kind: 'restore-snapshot' as const, workspace_id: 'demo', handle: 'snap_00000000000000000000000000' };
-  it('preserves Undo through URL, push and inbox routes as confirmation intent', () => {
+  it('preserves restore confirmation intent from a URL, push, or the Notifications panel', () => {
     const targets = [
       parseDeepLinkFromUrl(new URL('https://example.com/?notification=n&tap=' + encodeURIComponent(JSON.stringify(tap)))),
       parseDeepLinkFromSwMessage({ notification_id: 'n', tap })!,
@@ -449,7 +449,7 @@ describe('restore notification taps', () => {
 
 describe('config undo notification taps', () => {
   const tap = { kind: 'undo-config-change' as const, event_id: '0b3f2c1e-8d4a-4c6e-9f10-2a3b4c5d6e7f' };
-  it('preserves Undo through URL, push and inbox routes as confirmation intent', () => {
+  it('preserves Undo confirmation intent from a URL, push, or the Notifications panel', () => {
     const targets = [
       parseDeepLinkFromUrl(new URL('https://example.com/?notification=n&tap=' + encodeURIComponent(JSON.stringify(tap)))),
       parseDeepLinkFromSwMessage({ notification_id: 'n', tap })!,

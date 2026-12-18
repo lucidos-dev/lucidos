@@ -24,6 +24,8 @@ import {
   focusedThreadId, successorCardPick, successorCardThreadId, successorOffer, threadMap, toasts,
 } from '../../../store/store';
 import { clearDraft, patchDraft } from '../../../store/composeDrafts';
+import type { CodingAgent } from '../../../api/types';
+import { LADDER_PREFS } from '../../../store/intelligenceLadderPrefs';
 import { makeThreadState } from '../../../store/actions/threads-test-helpers';
 import type { StoredEvent } from '../../../store/thread-events';
 
@@ -139,6 +141,9 @@ describe('SuccessorCard', () => {
   });
 
   const type = (threadId: string, text: string) => patchDraft(threadId, { text });
+  const pickFor = (agent: CodingAgent, model: string, effort: string) => ({
+    threadId: 't1', agent, model, effort, ladderVersion: LADDER_PREFS[agent].version.peek(),
+  });
 
   const onSend = vi.fn();
 
@@ -187,15 +192,27 @@ describe('SuccessorCard', () => {
   });
 
   it('continues on the picked model and effort, and names the pick', async () => {
-    successorCardPick.value = { threadId: 't1', model: 'claude-opus-5-6', effort: 'high' };
+    successorCardPick.value = pickFor('claude-code', 'claude-opus-5-6', 'high');
     const host = await mount();
     expect(option(host, 'Continue with context').textContent).toContain('It runs on');
     await act(async () => { option(host, 'Continue with context').click(); });
     expect(continueInSuccessor).toHaveBeenCalledWith('t1', { coding_agent_model: 'claude-opus-5-6', reasoning_effort: 'high' });
   });
 
+  it('discards an expired pick and continues only after a retry', async () => {
+    successorCardPick.value = pickFor('claude-code', 'claude-opus-5-6', 'high');
+    const host = await mount();
+    LADDER_PREFS['claude-code'].version.value++;
+    await act(async () => { option(host, 'Continue with context').click(); });
+    expect(continueInSuccessor).not.toHaveBeenCalled();
+    expect(successorCardPick.value).toBeNull();
+    expect(toasts.value.some(toast => toast.message.includes('ladder changed'))).toBe(true);
+    await act(async () => { option(host, 'Continue with context').click(); });
+    expect(continueInSuccessor).toHaveBeenCalledExactlyOnceWith('t1', undefined);
+  });
+
   it('names the Copilot Fusion tier and sends its wire value', async () => {
-    successorCardPick.value = { threadId: 't1', model: 'fusion', effort: 'medium' };
+    successorCardPick.value = pickFor('copilot', 'fusion', 'medium');
     const host = await mount({ codingAgent: 'copilot' });
     const button = option(host, 'Continue with context');
     expect(button.textContent).toContain('Copilot Fusion · Standard');
@@ -253,7 +270,7 @@ describe('SuccessorCard', () => {
     vi.mocked(fetchThreadContext).mockResolvedValue(
       reading({ warm: true, cold: true, cold_at: new Date(Date.now() + 120).toISOString() }),
     );
-    const pick = { threadId: 't1', model: 'claude-opus-5-6', effort: 'high' };
+    const pick = pickFor('claude-code', 'claude-opus-5-6', 'high');
     successorCardPick.value = pick;
     const host = await mount();
     expect(host.querySelector('.successor-card')?.getAttribute('data-offer')).toBe('warm');

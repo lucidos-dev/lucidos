@@ -1101,6 +1101,7 @@ fn capture(
         sections: Vec::new(),
         tools: Vec::new(),
         estimated_total_tokens: 0,
+        cost_unknown: usage.is_none(),
         usage,
         trimmed: false,
         trim_passes: Vec::new(),
@@ -2000,6 +2001,7 @@ fn ping_capture(read: u32, api_call_id: &str) -> ThreadEvent {
         sections,
         tools,
         estimated_total_tokens,
+        cost_unknown: false,
         usage: Some(crate::engine::ApiUsage {
             input_tokens: read,
             output_tokens: 1,
@@ -3237,6 +3239,7 @@ fn question_asked() -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     }
 }
@@ -4413,6 +4416,7 @@ async fn a_new_session_never_turns_a_re_armed_switch_off_again() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,

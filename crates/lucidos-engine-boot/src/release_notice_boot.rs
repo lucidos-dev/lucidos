@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use lucidos_engine::engine::release_notices::{
+use crate::engine::release_notices::{
     all, has_legacy_trigger_grants, place_workspace, running_release,
 };
 use lucidos_engine::triggers::TriggerConfig;
@@ -24,9 +24,9 @@ pub async fn seed_cursor_at_startup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::release_notices::stored_cursor;
     use lucidos_core::test_support::{setup_test_db, teardown_test_db};
     use lucidos_engine::engine::command_guard::SideEffectCategory;
-    use lucidos_engine::engine::release_notices::stored_cursor;
 
     #[tokio::test]
     async fn retired_trigger_grants_are_visible_before_review() {

@@ -23,7 +23,7 @@ import { useSkeleton, SkText } from '../shared/Skeleton';
 import { resolveLinkedApp } from './resolveLinkedApp';
 import { appById } from '../../store/appsById';
 import { notificationPosition } from './notificationPosition';
-import { navigateTapLabel } from './notificationTapLabel';
+import { isCommandJudgeSettingsTap, navigateTapLabel } from './notificationTapLabel';
 import { notificationActions, notificationTriggerId } from './notificationActions';
 
 export function NotificationDetailInline() {
@@ -44,6 +44,7 @@ export function NotificationDetailInline() {
   const dateStr = formatNotificationDate(new Date(detail.created_at));
 
   const actions = notificationActions(detail, linked.kind === 'linked');
+  const contextActionClass = isCommandJudgeSettingsTap(actions.navTap) ? 'action-btn action-btn-secondary' : 'action-btn';
   const triggerId = notificationTriggerId(detail);
 
   function handleOpenApp() {
@@ -108,22 +109,22 @@ export function NotificationDetailInline() {
       />
       <div class="notification-detail-actions">
         {linked.kind === 'linked' && (
-          <button class="action-btn" onClick={handleOpenApp}>
+          <button class={contextActionClass} onClick={handleOpenApp}>
             Open {linked.app.name}
           </button>
         )}
         {actions.openThread && (
-          <button class="action-btn" onClick={handleOpenThread}>
+          <button class={contextActionClass} onClick={handleOpenThread}>
             Open thread
           </button>
         )}
         {actions.discuss && (
-          <button class="action-btn" {...discussHandlers}>
+          <button class={contextActionClass} {...discussHandlers}>
             Discuss
           </button>
         )}
         {actions.openTrigger && (
-          <button class="action-btn" onClick={handleOpenTrigger}>
+          <button class={contextActionClass} onClick={handleOpenTrigger}>
             Open trigger
           </button>
         )}

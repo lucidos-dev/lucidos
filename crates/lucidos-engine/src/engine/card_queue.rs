@@ -82,6 +82,9 @@ pub async fn release(engine: &Arc<LucidosEngine>, thread_id: Uuid) -> Result<(),
 }
 
 pub async fn sweep(engine: &Arc<LucidosEngine>) {
+    if let Err(e) = super::card_retirement::retire_overtaken_trigger_starts(engine, None).await {
+        log_legacy!("[CardQueue] Could not retire overtaken trigger start cards: {e}");
+    }
     let threads = sqlx::query_scalar::<_, String>(&format!(
         "SELECT DISTINCT q.aggregate_id FROM events q WHERE {}",
         waiting_queued_card_sql("q")
@@ -215,29 +218,30 @@ async fn watch(engine: &Arc<LucidosEngine>, rx: broadcast::Receiver<EmittedEvent
                 continue;
             }
         };
-        let BusEvent::Thread {
-            thread_id, event, ..
-        } = &emitted.typed
-        else {
-            continue;
-        };
-        let Some(seq) = emitted.seq else { continue };
-        if let Err(e) =
-            super::card_retirement::retire_unwanted_cards(engine, *thread_id, event).await
-        {
+        handle_event(engine, &emitted).await;
+    }
+}
+
+#[doc(hidden)]
+pub async fn handle_event(engine: &Arc<LucidosEngine>, emitted: &EmittedEvent) {
+    let BusEvent::Thread {
+        thread_id, event, ..
+    } = &emitted.typed
+    else {
+        return;
+    };
+    let Some(seq) = emitted.seq else { return };
+    if let Err(e) =
+        super::card_retirement::retire_unwanted_cards(engine, *thread_id, event, seq).await
+    {
+        log_legacy!("[CardQueue] Could not retire the cards nobody waits for on {thread_id}: {e}");
+    }
+    if may_close_a_card(event) {
+        release_or_log(engine, *thread_id).await;
+        if let Err(e) = super::card_hold::release_held_wakes(engine, *thread_id, event, seq).await {
             log_legacy!(
-                "[CardQueue] Could not retire the cards nobody waits for on {thread_id}: {e}"
+                "[CardQueue] Could not hand over the wakes a card held on {thread_id}: {e}"
             );
-        }
-        if may_close_a_card(event) {
-            release_or_log(engine, *thread_id).await;
-            if let Err(e) =
-                super::card_hold::release_held_wakes(engine, *thread_id, event, seq).await
-            {
-                log_legacy!(
-                    "[CardQueue] Could not hand over the wakes a card held on {thread_id}: {e}"
-                );
-            }
         }
     }
 }

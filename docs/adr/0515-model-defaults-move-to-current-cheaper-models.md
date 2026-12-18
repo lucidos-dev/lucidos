@@ -5,6 +5,7 @@
 - **Supersedes**: the default clauses of [0406](0406-command-judge-defaults-to-gemini-3-flash.md)
 - **Amended by**: [0533](0533-trigger-model-default-separate-from-chat.md), which returns the chat default to Opus 5.5 and gives unpinned triggers Sonnet 5.5
 - **Amends**: [0377](0377-memory-tasks-lead-with-their-measured-models.md), [0426](0426-read-decision-leads-with-gemini-3-8-flash.md), [0448](0448-wake-decision-forced-with-a-measured-lead.md)
+- **Amended by**: [0903](0903-promote-gemini-4-hydrogen.md), which promotes Gemini 4 Hydrogen at low and widens the short-call budget
 
 Record: `docs/plans/2026-10-18-model-defaults-audit.md`.
 
@@ -160,3 +161,22 @@ maintainer chose cost for the default. Opus stays one pick away.
 
 **Pin existing workspaces to Opus with a migration.** Rejected: a setting
 nobody changed should follow the shipped default. The notice is enough.
+
+## Amendment, 2026-12-14: a retired id is renamed, never kept
+
+Migration 20261212221050 retired `gemini-3.1-flash-lite` for `gemini-3.8-flash`
+and `gpt-6.1-sol` for `gpt-6.2-sol`. The defaults kept naming the old ids, and
+`every_default_names_a_current_model` failed the main check. Each default now
+names its successor: the command judge, the aux fallbacks, grounded search,
+the wake decision lead and the compactor list. A retired default already
+resolved to its successor at runtime, so the rename changes no behaviour there.
+
+Grounded search is the exception. It sends `GROUNDING_MODEL` to Vertex as is,
+with no successor routing. So a Vertex web search now runs on
+`gemini-3.8-flash`, at that model's default thinking level. Its cost, latency
+and answers can differ from `gemini-3.1-flash-lite`.
+
+The command judge now names `gemini-3.8-flash`, the model this ADR rejected
+for false alarms. `lucidos-eval command-judge` has not been rerun on it. The
+compactor seeds for `gpt-6.2-sol` are the `gpt-6.1-sol` measurements, tracked
+in `docs/temporary-measures.md`.

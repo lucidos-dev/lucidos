@@ -79,17 +79,19 @@ impl CompactorModel {
     }
 
     pub(crate) fn usd(&self, tokens: Tokens, tier: Option<ServiceTier>) -> f64 {
-        let price = self.price();
-        let plain = (tokens.input - tokens.cache_read - tokens.cache_write).max(0.0);
-        let input = plain
-            + tokens.cache_read * price.cache.read
-            + tokens.cache_write * price.cache.write_5m;
-        let share = match tier {
-            Some(ServiceTier::Flex) => price.flex.unwrap_or(1.0),
-            None => 1.0,
-        };
-        share * (input * price.input + tokens.output * price.output) / 1_000_000.0
+        call_usd(self.price(), tokens, tier)
     }
+}
+
+pub(crate) fn call_usd(price: ModelPrice, tokens: Tokens, tier: Option<ServiceTier>) -> f64 {
+    let plain = (tokens.input - tokens.cache_read - tokens.cache_write).max(0.0);
+    let input =
+        plain + tokens.cache_read * price.cache.read + tokens.cache_write * price.cache.write_5m;
+    let share = match tier {
+        Some(ServiceTier::Flex) => price.flex.unwrap_or(1.0),
+        None => 1.0,
+    };
+    share * (input * price.input + tokens.output * price.output) / 1_000_000.0
 }
 
 pub(crate) fn priced(model: &str) -> Option<&'static CompactorModel> {
@@ -102,11 +104,13 @@ pub(crate) fn serves_flex(provider: ProviderKind, model: &str) -> bool {
 
 pub(crate) const COMPACTOR_MODELS: &[CompactorModel] = &[
     CompactorModel {
-        id: "gpt-6.1-sol",
+        // INVARIANT: temporary measure, docs/temporary-measures.md. These seeds were measured on gpt-6.1-sol.
+        id: "gpt-6.2-sol",
         seeds: &[cached("low", 7_315, 4_905, 2_407, 116, 3.7)],
     },
     CompactorModel {
-        id: "gemini-3.8-flash",
+        // INVARIANT: temporary measure, docs/temporary-measures.md. These seeds were measured on gemini-3.8-flash.
+        id: "gemini-4-hydrogen",
         seeds: &[
             uncached("low", 3_229, 93, Some(2.6)),
             uncached("medium", 3_229, 495, Some(8.0)),
@@ -194,7 +198,7 @@ mod tests {
     fn the_compactor_catalog_holds_one_model_per_provider_family() {
         assert_eq!(
             compactor_ids(),
-            ["gpt-6.1-sol", "gemini-3.8-flash", "claude-sonnet-5-5"]
+            ["gpt-6.2-sol", "gemini-4-hydrogen", "claude-sonnet-5-5"]
         );
     }
 
@@ -253,8 +257,8 @@ mod tests {
 
     #[test]
     fn a_stored_model_and_tier_win_over_the_default() {
-        let s = selected(Some("gemini-3.8-flash"), Some("high"), &ProviderKind::ALL);
-        assert_eq!(s.model, "gemini-3.8-flash");
+        let s = selected(Some("gemini-4-hydrogen"), Some("high"), &ProviderKind::ALL);
+        assert_eq!(s.model, "gemini-4-hydrogen");
         assert_eq!(s.effort.as_deref(), Some("high"));
         assert_eq!(s.source, ModelSource::Preference);
     }
@@ -264,11 +268,11 @@ mod tests {
         let registry = crate::llm::model_registry::empty();
         let mut opus = ModelRouting::single(ProviderKind::Vertex, "claude-opus-5-5");
         opus.default_effort = Some("medium");
-        let mut sol = ModelRouting::single(ProviderKind::OpenAi, "gpt-6.1-sol");
+        let mut sol = ModelRouting::single(ProviderKind::OpenAi, "gpt-6.2-sol");
         sol.default_effort = Some("medium");
         registry.write().unwrap().extend([
             ("claude-opus-5-5".to_string(), opus),
-            ("gpt-6.1-sol".to_string(), sol),
+            ("gpt-6.2-sol".to_string(), sol),
         ]);
         let effort = |model: &str| {
             select(
@@ -280,7 +284,7 @@ mod tests {
             )
             .effort
         };
-        assert_eq!(effort("gpt-6.1-sol").as_deref(), Some("low"), "measured");
+        assert_eq!(effort("gpt-6.2-sol").as_deref(), Some("low"), "measured");
         assert_eq!(effort("claude-opus-5-5").as_deref(), Some("medium"));
         assert_eq!(effort("my-local-model"), None);
     }
@@ -290,7 +294,7 @@ mod tests {
         let s = selected(None, Some("medium"), &[ProviderKind::OpenAi]);
         assert_eq!(
             (s.model.as_str(), s.effort.as_deref()),
-            ("gpt-6.1-sol", Some("medium"))
+            ("gpt-6.2-sol", Some("medium"))
         );
         assert_eq!(s.source, ModelSource::Default);
     }
@@ -306,16 +310,16 @@ mod tests {
     #[test]
     fn an_unreachable_model_names_what_to_configure() {
         let registry = crate::llm::model_registry::empty();
-        let reason = compactor_route("gpt-6.1-sol", None, &registry, &[ProviderKind::Vertex])
+        let reason = compactor_route("gpt-6.2-sol", None, &registry, &[ProviderKind::Vertex])
             .expect_err("OpenAI is not configured");
         assert!(
-            reason.contains("gpt-6.1-sol") && reason.contains("openai"),
+            reason.contains("gpt-6.2-sol") && reason.contains("openai"),
             "{reason}"
         );
         assert_eq!(
-            compactor_route("gpt-6.1-sol", None, &registry, &[ProviderKind::OpenAi])
+            compactor_route("gpt-6.2-sol", None, &registry, &[ProviderKind::OpenAi])
                 .map(|r| r.lane),
-            Ok("openai/gpt-6.1-sol".to_string())
+            Ok("openai/gpt-6.2-sol".to_string())
         );
     }
 
@@ -328,23 +332,23 @@ mod tests {
                 .effort
         };
         assert_eq!(
-            effort("gpt-6.1-sol", "none", ProviderKind::OpenAi).as_deref(),
-            clamp_effort("none", ProviderKind::OpenAi, "gpt-6.1-sol")
+            effort("gpt-6.2-sol", "none", ProviderKind::OpenAi).as_deref(),
+            clamp_effort("none", ProviderKind::OpenAi, "gpt-6.2-sol")
         );
         assert_eq!(
-            effort("gpt-6.1-sol", "medium", ProviderKind::OpenAi).as_deref(),
+            effort("gpt-6.2-sol", "medium", ProviderKind::OpenAi).as_deref(),
             Some("medium")
         );
         assert_ne!(
-            effort("gpt-6.1-sol", "none", ProviderKind::OpenAi).as_deref(),
+            effort("gpt-6.2-sol", "none", ProviderKind::OpenAi).as_deref(),
             Some("none"),
             "Sol has no none tier"
         );
     }
 
     const PROSE_LABELS: &[(&str, &str)] = &[
-        ("gpt-6.1-sol", "GPT-6.1 Sol"),
-        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
         ("claude-sonnet-5-5", "Sonnet 5.5"),
     ];
 
@@ -354,7 +358,7 @@ mod tests {
         let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
         let vertex = Reach::configured(&[ProviderKind::Vertex]);
         let unset = compactor_selection(&pool, &registry, &vertex, "my-chat-model").await;
-        assert_eq!(unset.model, "gemini-3.8-flash");
+        assert_eq!(unset.model, "gemini-4-hydrogen");
         assert_eq!(unset.source, ModelSource::Default);
 
         crate::core::PreferenceStore::set_row_for_test(
@@ -365,7 +369,7 @@ mod tests {
         .await
         .unwrap();
         let memory_only = compactor_selection(&pool, &registry, &vertex, "my-chat-model").await;
-        assert_eq!(memory_only.model, "gemini-3.8-flash", "no inheritance");
+        assert_eq!(memory_only.model, "gemini-4-hydrogen", "no inheritance");
 
         for (key, value) in [
             (prefs::MODEL_SUMMARY_COMPACTION.key(), "claude-sonnet-5-5"),
@@ -414,7 +418,7 @@ mod tests {
         let all = ProviderKind::ALL;
         assert_eq!(
             resolved(&registry, &all),
-            Some(("gpt-6.1-sol", "low", ChatGptPlan)),
+            Some(("gpt-6.2-sol", "low", ChatGptPlan)),
             "every provider configured: a signed-in plan leads the GPT row"
         );
         assert_eq!(
@@ -424,23 +428,23 @@ mod tests {
         );
         assert_eq!(
             resolved(&registry, &[OpenAi]),
-            Some(("gpt-6.1-sol", "low", OpenAi)),
+            Some(("gpt-6.2-sol", "low", OpenAi)),
             "only OpenAI"
         );
         assert_eq!(
             resolved(&registry, &[OpenRouter]),
-            Some(("gpt-6.1-sol", "low", OpenRouter)),
+            Some(("gpt-6.2-sol", "low", OpenRouter)),
             "only OpenRouter"
         );
         assert_eq!(resolved(&registry, &[]), None, "none");
         assert_eq!(
             resolved(&registry, &[Vertex]),
-            Some(("gemini-3.8-flash", "low", Vertex)),
+            Some(("gemini-4-hydrogen", "low", Vertex)),
             "only Vertex"
         );
         assert_eq!(
             resolved(&registry, &[Vertex, Anthropic]),
-            Some(("gemini-3.8-flash", "low", Vertex)),
+            Some(("gemini-4-hydrogen", "low", Vertex)),
             "Vertex and Anthropic"
         );
         assert_eq!(resolved(&registry, &[Local]), None, "only local");

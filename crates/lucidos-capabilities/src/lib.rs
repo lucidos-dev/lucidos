@@ -163,7 +163,7 @@ const FILTER_ARG: Arg = Arg {
     enum_values: &["unread", "all"],
     required: false,
     loc: ArgIn::Query,
-    description: "'unread' (default) or 'all'.",
+    description: "'unread' or 'all' (LLM tool defaults to 'unread'; HTTP/CLI default to 'all').",
 };
 const LIMIT_ARG: Arg = Arg {
     name: "limit",
@@ -171,7 +171,7 @@ const LIMIT_ARG: Arg = Arg {
     enum_values: &[],
     required: false,
     loc: ArgIn::Query,
-    description: "1-50, default 20.",
+    description: "Maximum notifications to return. LLM tool: 1–50, default 20. HTTP and CLI: use 0 to read only the unread count.",
 };
 const NOTIFICATION_ID_ARG: Arg = Arg {
     name: "id",
@@ -185,7 +185,7 @@ const NOTIFICATION_ID_ARG: Arg = Arg {
 const NOTIFICATIONS_OPS: &[Operation] = &[
     Operation {
         action: "list",
-        summary: "Inbox notifications, unread by default: id, title, message, read, created_at.",
+        summary: "Notifications panel entries: id, title, message, read, created_at.",
         method: Method::Get,
         path: "/notifications",
         args: &[FILTER_ARG, LIMIT_ARG],
@@ -215,7 +215,7 @@ const NOTIFICATIONS_OPS: &[Operation] = &[
     },
     Operation {
         action: "mark_all_read",
-        summary: "Mark every unread one read, clearing the inbox badge.",
+        summary: "Mark all notifications as read and clear the unread badge.",
         method: Method::Post,
         path: "/notifications/read-all",
         args: &[],
@@ -2016,8 +2016,8 @@ const THREADS_OPS: &[Operation] = &[
     },
     Operation {
         action: "triage",
-        summary: "Propose an action per inbox thread, each with a reason. Show the user; \
-                  apply only after they reply.",
+        summary: "Propose triage actions for eligible unarchived threads, each with a reason. \
+                  Show the user; apply only after they reply.",
         method: Method::Post,
         path: "/threads/triage",
         args: &[],
@@ -3116,10 +3116,19 @@ const HOOK_REASON_ARG: Arg = Arg {
     description: "Why you ask. An agent must give one: the owner reads it on the card.",
 };
 
+const HOOK_OBSERVE_ARG: Arg = Arg {
+    name: "observe",
+    ty: ArgType::Bool,
+    enum_values: &[],
+    required: true,
+    loc: ArgIn::Body,
+    description: "Arm in observing (dry-run) mode: run asynchronously and record EventHookObserved without blocking.",
+};
+
 const HOOKS_OPS: &[Operation] = &[
     Operation {
         action: "list",
-        summary: "Every hook under data/hooks/, valid or not, with its arming: disarmed, armed, or changed since it was armed. A row also says why it cannot be armed now.",
+        summary: "Every hook under data/hooks/, valid or not, with its arming: disarmed, observing, armed, or changed since it was armed. A row also says why it cannot be armed now.",
         method: Method::Get,
         path: "/hooks",
         args: &[],
@@ -3167,10 +3176,10 @@ const HOOKS_OPS: &[Operation] = &[
     },
     Operation {
         action: "arm",
-        summary: "Arm a valid hook at its current content, so Lucidos asks it before it records its event. Owner only: an agent needs the owner's Allow once, and an edit asks again.",
+        summary: "Arm a valid hook at its current content, enforcing or observing (--observe). Owner only: an agent needs the owner's Allow once, and an edit asks again.",
         method: Method::Post,
         path: "/hooks/:slug/arm",
-        args: &[HOOK_SLUG_ARG, HOOK_REASON_ARG],
+        args: &[HOOK_SLUG_ARG, HOOK_REASON_ARG, HOOK_OBSERVE_ARG],
         cli_name: "arm",
         sdk_name: "arm",
         mutating: true,
@@ -3549,7 +3558,7 @@ const DOMAINS: &[Domain] = &[
         name: "notifications",
         tool_name: "notifications",
         tool_summary:
-            "Read and clear the notification inbox. SENDING is the separate send_notification tool.",
+            "List entries in the Notifications panel and mark them read. Use send_notification to send one.",
         llm: true,
         cli: true,
         sdk: true,

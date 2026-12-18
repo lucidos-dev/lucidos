@@ -166,7 +166,7 @@ describe('AnsweredBody — Canceled state', () => {
       resolved: { kind: 'Superseded' },
     }));
     expect(text).toContain('question-superseded-note');
-    expect(text).toContain('Replaced by your next message');
+    expect(text).toContain('No longer active');
     expect(text).not.toContain('question-cancel-picked');
     expect(text).not.toContain('Cancel');
   });

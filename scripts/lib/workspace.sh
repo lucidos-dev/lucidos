@@ -660,7 +660,7 @@ _ensure_shared_postgres_container() {
 # before the secret existed still holds the old public password, and the image
 # applies POSTGRES_PASSWORD only on first init. The statement goes in on stdin
 # from the printf builtin, so the secret never reaches argv. The gateway does
-# the same in `set_password_docker` (crates/lucidos-gateway/src/postgres.rs).
+# the same in `set_password_docker` (crates/lucidos-gateway-storage/src/postgres.rs).
 _set_shared_pg_password() {
     local container="$1" password
     password="$(shared_pg_password)" || return 1
@@ -1694,7 +1694,7 @@ publish_launch_binaries() {
         fi
     done
     # The `lucidos` CLI must sit NEXT TO the engine: find_lucidos_cli_dir
-    # (crates/lucidos-engine/src/runtime/lucidos_cli.rs) walks up from the
+    # (crates/lucidos-agent-runtime/src/runtime/lucidos_cli.rs) walks up from the
     # engine's exe dir looking for it, and the engine prepends that dir to PATH
     # for spawned coding-agent sessions. Non-fatal — the engine degrades to
     # skipping the lucidos-cli skill rather than failing to boot.

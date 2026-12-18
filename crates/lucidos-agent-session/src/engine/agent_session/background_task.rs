@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::engine::bash_background::{BackgroundBashRegistry, CompletionDelivery, TaskSpec};
 use crate::engine::event_bus::{BusEvent, EmittedEvent, LagReplay, ReplayScope};
 use crate::engine::event_wait::{OwnerTurn, StoppedTask};
+use crate::engine::permission::standing_deny::CommandKind;
 pub use crate::engine::ports::agent_session::{AgentWaitAnswer, BackgroundTaskStart};
 use crate::engine::thread_events::MessageOrigin;
 use crate::engine::LucidosEngine;
@@ -127,14 +128,19 @@ pub(crate) impl LucidosEngine {
             return Err("A background task needs a command.".to_string());
         }
         let cwd = self.agent_worktree(thread_id).await?;
-        if let Some(found) = crate::engine::command_guard::catastrophic_reason_for_command_at(
-            self,
-            command,
-            Some(&cwd),
-        ) {
+        let guard = self.guard_service().ok_or_else(|| {
+            "Refused: the command guard is unavailable. The command was not run.".to_string()
+        })?;
+        if let Some(found) = guard.catastrophic_reason_for_command_at(command, Some(&cwd)) {
             return Err(background_floor_refusal(found));
         }
-        if crate::engine::command_guard::command_reads_secret(self, command) {
+        if let Some(refusal) = guard
+            .standing_deny_refusal_for(CommandKind::Shell, command)
+            .await
+        {
+            return Err(refusal);
+        }
+        if guard.command_reads_secret(command) {
             return Err("Refused: background tasks cannot read Lucidos secrets.".to_string());
         }
         let timeout_secs = agent_task_timeout_secs(timeout_secs);
@@ -217,35 +223,73 @@ pub(crate) impl LucidosEngine {
         max_secs: Option<u64>,
         actor: Option<MessageOrigin>,
     ) -> Result<AgentWaitAnswer, String> {
+        const BACKGROUND_WAIT_STEP_GRACE: std::time::Duration =
+            std::time::Duration::from_millis(500);
+
         self.refuse_another_threads_task(thread_id, task_id).await?;
-        let wait = std::time::Duration::from_secs(agent_wait_secs(max_secs));
+        let wait_secs = agent_wait_secs(max_secs);
+        let wait_budget = std::time::Duration::from_secs(wait_secs);
+        let wait_started = tokio::time::Instant::now();
+        let (_wait_guard, duplicate_in_turn) = if wait_secs == 0 {
+            (None, false)
+        } else {
+            let wait_gate = {
+                let sessions = self.agent_sessions.lock().await;
+                sessions
+                    .get(&thread_id)
+                    .map(|s| s.background_wait_gate.clone())
+            };
+            match wait_gate {
+                Some(gate) => match gate
+                    .enter_wait_or_await_step(BACKGROUND_WAIT_STEP_GRACE.min(wait_budget))
+                    .await
+                {
+                    Some(guard) => (Some(guard), false),
+                    None => (None, true),
+                },
+                None => (None, false),
+            }
+        };
+        let remaining_wait = wait_budget.saturating_sub(wait_started.elapsed());
         let waiting = self.child_reports_waiting(thread_id).await;
         let tools = self
             .tool_registry_port()
             .expect("ToolRegistryPort is not registered on LucidosEngine");
-        let output = match waiting.clone() {
-            Some(mut waiting) => {
-                let report_arrived = async {
-                    if waiting.wait_for(|n| *n > 0).await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    output = tools.drain_background_output(self, task_id, wait, thread_id) => output,
-                    () = report_arrived => {
-                        tools
-                            .drain_background_output(self, task_id, std::time::Duration::ZERO, thread_id)
-                            .await
+        let output = if duplicate_in_turn || remaining_wait.is_zero() {
+            tools
+                .drain_background_output(self, task_id, std::time::Duration::ZERO, thread_id)
+                .await
+        } else {
+            let wait = remaining_wait;
+            match waiting.clone() {
+                Some(mut waiting) => {
+                    let report_arrived = async {
+                        if waiting.wait_for(|n| *n > 0).await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        output = tools.drain_background_output(self, task_id, wait, thread_id) => output,
+                        () = report_arrived => {
+                            tools
+                                .drain_background_output(self, task_id, std::time::Duration::ZERO, thread_id)
+                                .await
+                        }
                     }
                 }
-            }
-            None => {
-                tools
-                    .drain_background_output(self, task_id, wait, thread_id)
-                    .await
+                None => {
+                    tools
+                        .drain_background_output(self, task_id, wait, thread_id)
+                        .await
+                }
             }
         }?;
+        let output = if duplicate_in_turn {
+            output
+        } else {
+            overwrite_waited_secs(output, wait_started.elapsed().as_secs())
+        };
         let child_reports = match waiting {
             Some(waiting) if *waiting.borrow() > 0 => {
                 self.take_child_reports(thread_id, actor).await
@@ -255,6 +299,7 @@ pub(crate) impl LucidosEngine {
         Ok(AgentWaitAnswer {
             output,
             child_reports,
+            duplicate_in_turn,
         })
     }
 
@@ -309,6 +354,17 @@ pub(crate) impl LucidosEngine {
             Some(true) | None => Ok(()),
         }
     }
+}
+
+fn overwrite_waited_secs(output: String, waited_secs: u64) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&output) else {
+        return output;
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("waited_secs".to_string(), serde_json::json!(waited_secs));
+        return value.to_string();
+    }
+    output
 }
 
 #[cfg(feature = "test-support")]

@@ -2,8 +2,15 @@ use serde_json::{Map, Value};
 
 use crate::http::{
     client as http_client, client_with_timeout as http_client_with_timeout, send_and_print,
+    send_expect_json,
 };
 use crate::workspace::{BoxError, Workspace};
+
+pub(crate) fn cmd_projection_checkpoint(ws: &Workspace) -> Result<(), BoxError> {
+    let body: Value = serde_json::from_reader(std::io::stdin().lock())?;
+    let url = format!("{}/api/v1/events/projection-checkpoint", ws.base_url());
+    send_and_print("POST", &url, http_client()?.post(&url).json(&body))
+}
 
 pub(crate) fn cmd_emit(
     ws: &Workspace,
@@ -58,8 +65,22 @@ pub(crate) struct QueryFilters<'a> {
     pub until: Option<&'a str>,
     pub before_event_id: Option<&'a str>,
     pub after_event_id: Option<&'a str>,
+    pub after_sequence: Option<i64>,
+    pub through_sequence: Option<i64>,
+    pub event_id: Option<&'a str>,
     pub thread_id: Option<&'a str>,
+    pub after_restore: bool,
     pub limit: Option<u32>,
+}
+
+impl QueryFilters<'_> {
+    fn is_sequence_query(&self) -> bool {
+        self.after_sequence.is_some() || self.through_sequence.is_some()
+    }
+
+    pub(crate) fn needs_envelope(&self) -> bool {
+        self.after_restore || self.is_sequence_query()
+    }
 }
 
 pub(crate) fn cmd_query(ws: &Workspace, filters: QueryFilters<'_>) -> Result<(), BoxError> {
@@ -70,7 +91,48 @@ pub(crate) fn cmd_query(ws: &Workspace, filters: QueryFilters<'_>) -> Result<(),
     if !params.is_empty() {
         req = req.query(&params);
     }
+    if filters.needs_envelope() {
+        return print_event_query_envelope(send_expect_json("GET", &url, req)?, &filters);
+    }
     send_and_print("GET", &url, req)
+}
+
+fn is_post_restore_envelope(body: &Value) -> bool {
+    body["events"].is_array()
+        && body
+            .get("restore_boundary_sequence")
+            .is_some_and(|sequence| sequence.is_null() || sequence.as_u64().is_some())
+}
+
+fn validate_event_query_envelope(body: &Value, filters: &QueryFilters<'_>) -> Result<(), BoxError> {
+    if filters.is_sequence_query() {
+        let horizon = body["through_sequence"].as_i64();
+        if !horizon.is_some_and(|horizon| {
+            horizon >= filters.after_sequence.unwrap_or(0)
+                && filters
+                    .through_sequence
+                    .is_none_or(|through| through == horizon)
+        }) || body["generation"].as_i64().is_none()
+            || !body
+                .get("restore_id")
+                .is_some_and(|id| id.is_null() || id.is_string())
+        {
+            return Err("The engine did not return the requested bounded sequence page.".into());
+        }
+    }
+    if !is_post_restore_envelope(body) {
+        return Err("The engine did not return a restore-aware event query response.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn print_event_query_envelope(
+    body: Value,
+    filters: &QueryFilters<'_>,
+) -> Result<(), BoxError> {
+    validate_event_query_envelope(&body, filters)?;
+    println!("{}", serde_json::to_string(&body)?);
+    Ok(())
 }
 
 pub(crate) struct CountFilters<'a> {
@@ -209,6 +271,18 @@ pub(crate) fn build_query_params(filters: &QueryFilters<'_>) -> Vec<(&'static st
     }
     if let Some(ids) = filters.thread_ids {
         params.push(("thread_ids", ids.to_string()));
+    }
+    if let Some(id) = filters.event_id {
+        params.push(("event_id", id.to_string()));
+    }
+    if let Some(sequence) = filters.after_sequence {
+        params.push(("after_sequence", sequence.to_string()));
+    }
+    if let Some(sequence) = filters.through_sequence {
+        params.push(("through_sequence", sequence.to_string()));
+    }
+    if filters.after_restore {
+        params.push(("after_restore", "true".into()));
     }
     if let Some(l) = filters.limit {
         params.push(("limit", l.to_string()));
@@ -367,6 +441,44 @@ mod tests {
             ..Default::default()
         });
         assert!(params.is_empty(), "expected no params, got {:?}", params);
+    }
+
+    #[test]
+    fn build_query_params_requests_post_restore_events() {
+        let params = build_query_params(&QueryFilters {
+            after_restore: true,
+            ..Default::default()
+        });
+        assert_eq!(params, vec![("after_restore", "true".into())]);
+    }
+
+    #[test]
+    fn post_restore_events_refuse_the_legacy_array() {
+        assert!(!is_post_restore_envelope(&serde_json::json!([])));
+        assert!(!is_post_restore_envelope(
+            &serde_json::json!({"events": []})
+        ));
+        assert!(is_post_restore_envelope(&serde_json::json!({
+            "events": [], "restore_boundary_sequence": null,
+        })));
+    }
+
+    #[test]
+    fn sequence_queries_require_the_requested_sequence_envelope() {
+        let filters = QueryFilters {
+            through_sequence: Some(12),
+            ..Default::default()
+        };
+        let mut body = serde_json::json!({"events": [], "restore_boundary_sequence": null});
+        assert!(filters.needs_envelope());
+        assert!(validate_event_query_envelope(&body, &QueryFilters::default()).is_ok());
+        assert!(validate_event_query_envelope(&body, &filters).is_err());
+        body["through_sequence"] = 12.into();
+        body["generation"] = 1.into();
+        body["restore_id"] = Value::Null;
+        assert!(validate_event_query_envelope(&body, &filters).is_ok());
+        body["through_sequence"] = 13.into();
+        assert!(validate_event_query_envelope(&body, &filters).is_err());
     }
 
     #[test]

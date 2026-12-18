@@ -52,6 +52,7 @@ pub mod test_support {
         )
         .await;
         let _event_wait = lucidos_event_wait::EventWaitServiceImpl::register(&engine).await;
+        lucidos_engine_boot::register(&engine);
         crate::guard_wiring::register(&engine);
         crate::tools_wiring::register(&engine);
         crate::chat_wiring::register(&engine);

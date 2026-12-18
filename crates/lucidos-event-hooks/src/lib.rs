@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use lucidos_core::core::contained_path::{join_contained, join_data_contained};
 use lucidos_core::core::event_hooks::{
     EventHooks, HookDefinition, HookListing, HookedEventKind, ARMING_EVENT_TYPES,
-    DEFAULT_TIMEOUT_SECS, HOOKS_DIR, HOOK_DEFINITION_FILE, REFUSED_EVENT_TYPE,
+    DEFAULT_TIMEOUT_SECS, HOOKS_DIR, HOOK_DEFINITION_FILE, OBSERVED_EVENT_TYPE, REFUSED_EVENT_TYPE,
     TIMEOUT_CEILING_SECS,
 };
 use lucidos_core::core::event_subscription::{
@@ -173,6 +173,17 @@ fn definition_source(root: &Path, slug: &str) -> Result<(PathBuf, String), Strin
         ));
     }
     let file = contained(&dir, HOOK_DEFINITION_FILE)?;
+    let file_meta = std::fs::symlink_metadata(&file)
+        .map_err(|e| format!("{HOOK_DEFINITION_FILE} cannot be read: {e}"))?;
+    if file_meta.file_type().is_symlink() {
+        return Err(format!(
+            "'{HOOK_DEFINITION_FILE}' is a link. A hook's folder holds plain files only, so its \
+             arming covers everything the hook can run."
+        ));
+    }
+    if !file_meta.file_type().is_file() {
+        return Err(format!("'{HOOK_DEFINITION_FILE}' is not a plain file."));
+    }
     let text = std::fs::read_to_string(&file)
         .map_err(|e| format!("{HOOK_DEFINITION_FILE} cannot be read: {e}"))?;
     Ok((dir, text))
@@ -200,9 +211,20 @@ fn hooked_event_kind(event_type: &str) -> Result<HookedEventKind, String> {
              about what a hook caused."
         ));
     }
-    use lucidos_core::core::event_hooks::{APPLY_CHECK_EVENT, PROPOSAL_CHECK_EVENT};
+    if event_type == OBSERVED_EVENT_TYPE {
+        return Err(format!(
+            "event_type: '{event_type}' records a hook's observation, and no hook is asked \
+             about what a hook caused."
+        ));
+    }
+    use lucidos_core::core::event_hooks::{
+        APPLY_CHECK_EVENT, LANE_LANDING_REQUESTED_EVENT, PROPOSAL_CHECK_EVENT,
+    };
     if matches!(event_type, PROPOSAL_CHECK_EVENT | APPLY_CHECK_EVENT) {
         return Ok(HookedEventKind::Thread);
+    }
+    if event_type == LANE_LANDING_REQUESTED_EVENT {
+        return Ok(HookedEventKind::System);
     }
     match validate_subscribable_event_type(event_type, SubscriptionSurface::Trigger) {
         Ok(SubscriptionVerdict::KnownThreadEvent) => Ok(HookedEventKind::Thread),

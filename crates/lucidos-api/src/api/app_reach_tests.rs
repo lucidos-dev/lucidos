@@ -85,6 +85,13 @@ fn host_log_transfer_routes_are_agent_only() {
 }
 
 #[test]
+fn review_capabilities_is_host_only() {
+    let path = "/review/capabilities";
+    assert_eq!(entry_for(path), Some((Reach::Host, &[][..])));
+    assert!(!app_may_call(path, "GET"));
+}
+
+#[test]
 fn a_denied_route_lists_no_methods() {
     for (path, reach, methods) in ROUTE_REACH {
         if *reach != App {

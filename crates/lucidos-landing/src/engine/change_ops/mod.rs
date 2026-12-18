@@ -9,16 +9,17 @@ pub use lucidos_engine::engine::change_ops::apply_claim;
 mod discard;
 mod proposal_hold;
 mod propose;
+mod recovery;
 mod set_aside;
 
 pub use crate::engine::ports::landing::{
-    apply_must_harden, bind_in_place_conflict_resolution, branch_is_hardened,
-    branch_moved_since_last_idle, change_plan_context, decide_merge_ownership,
-    emit_change_withdrawn, emit_proposal_withheld, held_plan, load_apply_kind_context,
-    now_epoch_millis, read_proposal_hold, thread_is_external_repo, withhold_handed_off_work,
-    AppliedMerge, ApplyKindContext, HoldReentry, LiveSessionInfo, MergeOwnership, PlanFloor,
-    PlanHold, ProposalHold, ProposeChangeInput, ProposeOutcome, APPLIED_IN_BROADCAST,
-    CHANGE_APPLIED_ONCE_INDEX, MERGE_OWNED_BY_RESOLVER_MESSAGE, SET_ASIDE_APPLY_REFUSAL,
+    apply_must_harden, bind_in_place_conflict_resolution, branch_moved_since_last_idle,
+    change_plan_context, decide_merge_ownership, emit_change_withdrawn, emit_proposal_withheld,
+    held_plan, load_apply_kind_context, now_epoch_millis, read_proposal_hold,
+    thread_is_external_repo, withhold_handed_off_work, AppliedMerge, ApplyKindContext, HoldReentry,
+    LiveSessionInfo, MergeOwnership, PlanFloor, PlanHold, ProposalHold, ProposeChangeInput,
+    ProposeOutcome, APPLIED_IN_BROADCAST, CHANGE_APPLIED_ONCE_INDEX,
+    MERGE_OWNED_BY_RESOLVER_MESSAGE, SET_ASIDE_APPLY_REFUSAL,
 };
 
 #[path = "../change_ops_emitters.rs"]
@@ -293,3 +294,7 @@ mod engine_origin_stamping;
 #[cfg(test)]
 #[path = "../change_ops_withheld_work_tests.rs"]
 mod withheld_work_tests;
+
+#[cfg(test)]
+#[path = "../interrupted_apply_tests.rs"]
+mod interrupted_apply_tests;

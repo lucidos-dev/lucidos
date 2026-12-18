@@ -1,4 +1,4 @@
-use crate::core::{prefs, PreferenceStore};
+use crate::core::PreferenceStore;
 use crate::engine::chat::held_messages::HeldMessageDeliveryExt;
 use crate::engine::chat::process::context_sections::ContextSectionsExt;
 use crate::engine::chat::process::history::HistoryExt;
@@ -20,11 +20,12 @@ use crate::engine::thread_events::{ActorMode, EventChannel, MessageOrigin};
 use crate::engine::types::*;
 use crate::engine::{InjectedPrompt, LucidosEngine, ThreadGuard};
 use crate::llm::Message;
+pub(super) use crate::runtime::intelligence_ladder::trigger_model_override;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::super::events::describe_images;
-use super::super::images::{build_user_content_with_images, current_image_handles};
+use super::super::images::prepare_user_content_with_images_cancellable;
 use super::super::process_helpers::{
     build_trigger_started_event, classify_or_fallback, pinned_classification, TriggerContext,
     TriggerTurn,
@@ -37,23 +38,6 @@ use super::PreEmittedOrigin;
 use crate::engine::message_events::{emit_routing_failure, make_message_received};
 
 const ADMISSION_ATTEMPTS: u32 = 2;
-
-pub(super) async fn trigger_model_override(
-    pool: &sqlx::PgPool,
-    registry: &crate::llm::ModelRegistry,
-    is_configured: impl Fn(crate::llm::ProviderKind) -> bool,
-    pinned: Option<&str>,
-) -> Option<String> {
-    if let Some(pinned) = pinned {
-        return Some(pinned.to_string());
-    }
-    if let Some(stored) = prefs::TRIGGER_MODEL.stored_or_inherited(pool).await {
-        return Some(stored);
-    }
-    let default = prefs::TRIGGER_MODEL.default_text();
-    crate::llm::model_registry::reaches(registry, default, None, is_configured, |_, _| false)
-        .then(|| default.to_string())
-}
 
 /// INVARIANT: Retain the batch until a claimed or live session owns its queued inputs.
 struct CodingAgentFollowups<'a> {
@@ -1709,6 +1693,28 @@ pub(super) impl LucidosEngine {
             }
         } else if use_coding_agent == Some(true) && !keep_alive {
             if let Some((coding_agent, model, effort)) = resolved_cc_rung.as_ref() {
+                if let Some(sessions) = self.agent_session_port() {
+                    if let Err(error) = sessions
+                        .gate_metered_billing_admission(
+                            self,
+                            thread_id,
+                            origin_id,
+                            *coding_agent,
+                            model.as_deref(),
+                            reasoning_effort,
+                        )
+                        .await
+                    {
+                        drop(input_turn.take());
+                        drop(turn_start);
+                        drop(spawn_claim);
+                        let orphans = self
+                            .drain_turn_orphans(thread_id, guard, &mut injection_rx)
+                            .await;
+                        self.resubmit_orphans_of_failed_turn(thread_id, orphans);
+                        return Err(error);
+                    }
+                }
                 if let Some(claim) = spawn_claim.as_ref() {
                     let mut sessions = self.agent_sessions.lock().await;
                     if let Some(session) = sessions
@@ -2388,7 +2394,7 @@ pub(super) impl LucidosEngine {
         });
 
         // INVARIANT: Attached images ride inline as base64 image blocks on the user message
-        // (`build_user_content_with_images` below) and stay visible for the whole
+        // (`prepare_user_content_with_images` below) and stay visible for the whole
         // turn. No on-disk path annotation: the chat `read_file` tool is rooted at
         // `data/artifacts/`, so a `.lucidos/tmp/images/…` hint only sent the model
         // chasing a path it can't reach ("the bot can't see my attached image").
@@ -2431,18 +2437,23 @@ pub(super) impl LucidosEngine {
         );
         let capture_model = resolved_model.to_string();
 
-        let user_content = memory_views.lead(
-            turn_text.stable,
-            build_user_content_with_images(
+        let Some(prepared_user_content) = until_canceled(
+            &cancel_token,
+            prepare_user_content_with_images_cancellable(
                 turn_text.volatile,
                 &self.workspace_path,
-                &history_image_hashes,
+                history_image_hashes,
                 user_images,
-                &user_images
-                    .map(|imgs| current_image_handles(&self.workspace_path, imgs))
-                    .unwrap_or_default(),
+                cancel_token.clone(),
             ),
-        );
+        )
+        .await
+        else {
+            return Ok(self
+                .cancel_during_setup(&cancel_exit, guard, &mut injection_rx)
+                .await);
+        };
+        let user_content = memory_views.lead(turn_text.stable, prepared_user_content?);
 
         let mut messages = resume_tool_blocks;
         messages.push(Message {

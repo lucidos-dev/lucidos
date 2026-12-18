@@ -1,9 +1,10 @@
 use super::*;
-use crate::{engine_hop::test_engine, server::PairingOutcome};
+use crate::server::PairingOutcome;
 use axum::{body::Bytes, http::Request};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use lucidos_diagnostic_log::bundle::{Bundle, Missing, Source};
+use lucidos_gateway_base::engine_hop::test_engine;
 use lucidos_gateway_stamp::{StampKey, HEADER_GATEWAY_STAMP};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -705,25 +706,25 @@ async fn options_orders_running_local_workspaces_before_stopped_and_failed_ones(
     // Adopted external engine has a route but no stamp key, so send_local cannot deliver to it.
     state.set_route_for_test(
         "adopted",
-        crate::engine_hop::EngineAddress::for_workspace(dir.path(), 17183),
+        lucidos_gateway_base::engine_hop::EngineAddress::for_workspace(dir.path(), 17183),
     );
     state.set_route_for_test(
         "failed",
-        crate::engine_hop::EngineAddress::for_workspace(dir.path(), 17182),
+        lucidos_gateway_base::engine_hop::EngineAddress::for_workspace(dir.path(), 17182),
     );
     state.set_stamp_key_for_test("failed", StampKey::generate().unwrap());
     state.set_boot_failure(
         "failed",
-        crate::boot_failure::BootFailure::terminal("postgres failed to start"),
+        lucidos_gateway_base::boot_failure::BootFailure::terminal("postgres failed to start"),
     );
     state.set_route_for_test(
         "recovering",
-        crate::engine_hop::EngineAddress::for_workspace(dir.path(), 17184),
+        lucidos_gateway_base::engine_hop::EngineAddress::for_workspace(dir.path(), 17184),
     );
     state.set_stamp_key_for_test("recovering", StampKey::generate().unwrap());
     state.set_route_for_test(
         "active",
-        crate::engine_hop::EngineAddress::for_workspace(dir.path(), 17181),
+        lucidos_gateway_base::engine_hop::EngineAddress::for_workspace(dir.path(), 17181),
     );
     state.set_stamp_key_for_test("active", StampKey::generate().unwrap());
     // Holding an unrelated workspace's stack mutex must not block recipient discovery,
@@ -796,12 +797,12 @@ async fn delivery_ready_workspaces_excludes_workspace_stopped_during_lock_wait()
         .await;
     state.set_route_for_test(
         "active",
-        crate::engine_hop::EngineAddress::for_workspace(dir.path(), 17191),
+        lucidos_gateway_base::engine_hop::EngineAddress::for_workspace(dir.path(), 17191),
     );
     state.set_stamp_key_for_test("active", StampKey::generate().unwrap());
     state.set_route_for_test(
         "stopping",
-        crate::engine_hop::EngineAddress::for_workspace(dir.path(), 17192),
+        lucidos_gateway_base::engine_hop::EngineAddress::for_workspace(dir.path(), 17192),
     );
     state.set_stamp_key_for_test("stopping", StampKey::generate().unwrap());
 

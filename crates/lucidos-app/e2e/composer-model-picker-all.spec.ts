@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { test, expect } from './fixtures';
 import { assertHealthy, navigateToApp, ensureOnThreadPane, waitForPaneAtRest, hideDashboardRail, isMobileViewport } from './helpers';
-import { psql, cleanupCCThread } from './db-helpers';
+import { projectOpenCard, psql, cleanupCCThread } from './db-helpers';
 
 for (const status of ['idle', 'running', 'waiting_for_user_answer'] as const) {
   test(`the composer keeps its model picker in place while ${status}`, async ({ page }) => {
@@ -13,10 +13,10 @@ for (const status of ['idle', 'running', 'waiting_for_user_answer'] as const) {
     psql([
       `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, state, is_coding_agent, active_children_count, total_children_count, coding_agent_change_state, coding_agent_is_external_repo) VALUES ('${threadId}', 'Model picker regression', 'chat', '${now}', 1, false, true, '${status}', 'inbox', 'active', false, 0, 0, 'none', false)`,
       event('MessageReceived', { text: 'Model picker regression', channel: 'chat' }),
-      ...(status === 'waiting_for_user_answer' ? [event('UserQuestionAsked', {
+      ...(status === 'waiting_for_user_answer' ? [projectOpenCard(event('UserQuestionAsked', {
         tool_use_id: 'picker-question', question: 'Which option?',
         options: [{ id: 'a', label: 'Option A' }, { id: 'b', label: 'Option B' }],
-      })] : status === 'idle' ? [event('ResponseGenerated', { text: 'Done', images: [] })] : []),
+      }))] : status === 'idle' ? [event('ResponseGenerated', { text: 'Done', images: [] })] : []),
     ].join(';\n'));
     try {
       await page.addInitScript((tid) => localStorage.setItem('lucidos-focused-thread', tid), threadId);

@@ -573,28 +573,9 @@ async fn held_input_frees_its_user_slot_while_it_waits_for_the_receipt() {
     teardown_test_db(&f.db).await;
 }
 
-async fn insert_thread_event(
-    pool: &sqlx::PgPool,
-    thread: Uuid,
-    event_type: &str,
-    payload: serde_json::Value,
-) {
-    sqlx::query(
-        "INSERT INTO events (id, thread_id, event_type, payload, aggregate, aggregate_id) \
-         VALUES ($1, $2, $3, $4, 'thread', $2::text)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(thread)
-    .bind(event_type)
-    .bind(payload)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
 async fn raise_engine_permission_card(pool: &sqlx::PgPool, thread: Uuid) -> String {
     let tool_use_id = format!("permission-request:{}", Uuid::new_v4());
-    insert_thread_event(
+    crate::test_support::seed_open_card(
         pool,
         thread,
         "UserQuestionAsked",
@@ -651,11 +632,17 @@ async fn a_live_engine_card_holds_a_typed_message_until_its_answer() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(executor.executed_ids().is_empty());
     assert_eq!(row_status(&f.pool, entry).await.as_deref(), Some("queued"));
-    insert_thread_event(
-        &f.pool,
+    emit_on(
+        &bus,
         thread,
-        "UserQuestionAnswered",
-        serde_json::json!({"tool_use_id": card, "answer": {"kind": "Selected", "value": "Allow"}}),
+        crate::engine::thread_events::ThreadEvent::UserQuestionAnswered {
+            compose: None,
+            tool_use_id: card,
+            answer: crate::engine::thread_events::AnswerKind::Selected {
+                option_id: "Allow".into(),
+            },
+            quiet: false,
+        },
     )
     .await;
     queue.drain().await;
@@ -2338,6 +2325,7 @@ fn user_question_asked() -> crate::engine::thread_events::ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     }
 }

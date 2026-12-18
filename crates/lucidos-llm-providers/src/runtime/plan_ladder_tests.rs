@@ -1,12 +1,12 @@
 #[tokio::test]
 async fn ladder_availability_reuses_the_plan_listing_without_spending_it() {
-    const SOL: &str = "gpt-6.1-sol";
+    const SOL: &str = "gpt-6.2-sol";
     let (provider, requests) =
         crate::llm::openai::plan_test_support::plan_availability_fixture().await;
     use crate::llm::LlmProvider;
     for (model, expected) in [
-        ("gpt-6.1-sol", true),
-        ("gpt-6.2-sol", false),
+        ("gpt-6.2-sol", true),
+        ("gpt-6.3-astra", false),
         ("gpt-reserve", false),
     ] {
         assert_eq!(
@@ -41,10 +41,7 @@ async fn ladder_availability_reuses_the_plan_listing_without_spending_it() {
     .await;
     assert!(!ladder.pairs().is_empty());
     assert!(ladder.pairs().iter().all(|p| p.model == SOL));
-    assert!(ladder
-        .intelligence_rungs
-        .iter()
-        .any(|p| p.model == "gpt-6.2-sol"));
+    assert!(ladder.intelligence_rungs.iter().any(|p| p.model != SOL));
     crate::test_support::teardown_test_db(&db_name).await;
     assert!(requests.lock().unwrap().is_empty());
 }

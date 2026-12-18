@@ -5,7 +5,7 @@ import { openCodingAgentAutoAnswerSettings, openCommandJudgeModelSettings } from
 import { useBackgroundModels } from '../settings/useBackgroundModels';
 import { PREF_MODEL_COMMAND_JUDGE } from '@lucidos/preference-catalog';
 import { currentCodingAgentAutoAnswer } from '../../store/actions/preferences';
-import { ChevronDownIcon, SettingsIcon } from '../shared/icons';
+import { ChevronDownIcon, SettingsIcon, WarningIcon } from '../shared/icons';
 import { OverflowMenu } from '../shared/OverflowMenu';
 import { resolveCodingAgentPermission, resolveCommandPermission, resolveMcpPermission } from '../../store/actions/permissions';
 import { changeKindName, type AllowScope } from '../../store/thread-events';
@@ -14,7 +14,8 @@ import { CHOICE_CARD_ROLE, handAnsweredCardFocusToPrompt, handleChoiceCardKeyDow
 import { pendingAnswers, pendingDecisions } from '../../store/pendingDecisions';
 import { usePickMark, type PickMark } from '../../hooks/usePickMark';
 import { followConfirmedCard, followResolvedPermission } from './scrollState';
-import type { GrantOffer, PermissionChoice, PermissionRequest } from '../../generated/thread-event-wire';
+import type { GrantOffer, JudgeFailureInfo, PermissionChoice, PermissionRequest } from '../../generated/thread-event-wire';
+import { CHANGE_JUDGE_MODEL_LABEL } from '../../utils/commandJudgeSettings';
 import { UNPROVEN_WORKSPACE_DESTRUCTION_NOTE } from '../../generated/permission-notes';
 import type { AnswerKind, QuestionOption, TypedAnswer } from '../../store/thread-events';
 import { QUESTION_SUPERSEDED_NOTE, QuestionText, TypedAnswerBlock, UnsentNotice, pickAnswer, retryPick, typedAnswerBlock, useAnswerLifecycle } from './QuestionCard';
@@ -391,10 +392,33 @@ function JudgeModelLink() {
   );
 }
 
+export const JUDGE_FAILURE_NOTICE_TITLE = 'Command judge failed — asking you instead';
+
+function JudgeFailureNotice({ failure }: { failure: JudgeFailureInfo }) {
+  return (
+    <div class="judge-fail-notice">
+      <div class="judge-fail-notice-copy">
+        <WarningIcon className="judge-fail-notice-icon" />
+        <strong>{JUDGE_FAILURE_NOTICE_TITLE}</strong>
+        <p>{failure.reason}</p>
+      </div>
+      <button
+        type="button"
+        class={failure.permanent ? 'action-btn' : 'action-btn action-btn-secondary'}
+        data-not-choice="true"
+        onClick={openCommandJudgeModelSettings}
+      >
+        {CHANGE_JUDGE_MODEL_LABEL}
+      </button>
+    </div>
+  );
+}
+
 function PermissionBodyShell({
   requestId,
   toolUseId,
   question,
+  judgeFailure,
   buttons,
   selected,
   answered,
@@ -407,6 +431,7 @@ function PermissionBodyShell({
   requestId: string;
   toolUseId?: string;
   question: ComponentChildren;
+  judgeFailure?: JudgeFailureInfo;
   buttons: ButtonSpec[];
   selected: PermissionCardChoice | null;
   answered: boolean;
@@ -435,6 +460,7 @@ function PermissionBodyShell({
       onKeyDown={live ? (e) => handleChoiceCardKeyDown(e, ref.current) : undefined}
     >
       <div class="permission-text">{question}</div>
+      {judgeFailure && <JudgeFailureNotice failure={judgeFailure} />}
       <div class="permission-actions">
         {settingsLink === 'auto-answer' && live && (
           <button
@@ -623,6 +649,7 @@ interface CommandPermissionEvent {
   summary: string;
   grant_head?: string;
   grant_offer?: GrantOffer;
+  judge_failure?: JudgeFailureInfo;
 }
 
 interface CommandPermissionBodyProps {
@@ -676,6 +703,7 @@ export function CommandPermissionBody({ threadId, event, resolved, terminated }:
     <PermissionBodyShell
       requestId={event.request_id}
       question={renderCommandQuestion(event.command, event.summary)}
+      judgeFailure={event.judge_failure}
       buttons={buttons}
       selected={selected}
       answered={answered}
@@ -788,11 +816,14 @@ export function renderMcpQuestion(serverName: string, toolName: string, argsSumm
 export type PermissionSlot = 'deny' | 'once' | 'remember' | 'other';
 
 export const CANCEL_LABEL = 'Cancel';
+export const DISMISS_LABEL = 'Dismiss';
+export const DONT_ALLOW_LABEL = "Don't allow";
 
 export function permissionSlot(choice: PermissionChoice | undefined): PermissionSlot {
   switch (choice?.kind) {
     case 'refuse': return 'deny';
-    case 'refuse_standing': return 'remember';
+    case 'refuse_standing':
+    case 'grant_trigger_coding_agent': return 'remember';
     case 'grant': return choice.lifetime === 'once' ? 'once' : 'remember';
     default: return 'other';
   }
@@ -813,7 +844,11 @@ export function enginePermissionButtons(
     let slot = permissionSlot(choice);
     if ((slot === 'deny' || slot === 'once') && taken.has(slot)) slot = 'other';
     taken.add(slot);
-    const cancels = slot === 'deny' && option.label === CANCEL_LABEL;
+    const cancels = slot === 'deny' && (option.label === CANCEL_LABEL || option.label === DISMISS_LABEL);
+    const useDenyLabel =
+      slot === 'deny' &&
+      option.label === DONT_ALLOW_LABEL &&
+      request.action !== 'start-trigger-coding-agent';
     const ariaLabel = option.description ? `${option.label}. ${option.description}` : option.label;
     const spec: EnginePermissionButton = {
       optionId: option.id,
@@ -823,7 +858,7 @@ export function enginePermissionButtons(
         ? 'action-btn action-btn-danger'
         : slot === 'once' ? 'action-btn action-btn-confirm'
         : 'action-btn action-btn-secondary',
-      label: cancels ? CANCEL_LABEL : slot === 'deny' ? 'Deny' : slot === 'once' ? 'Allow once' : option.label,
+      label: useDenyLabel ? 'Deny' : option.label,
       ariaLabel,
       onClick: () => pick(option.id),
       remembered: slot === 'remember',
@@ -836,7 +871,6 @@ export function enginePermissionButtons(
 export function engineAnswerNote(
   answer: AnswerKind | undefined,
   request: PermissionRequest,
-  buttons: readonly EnginePermissionButton[],
 ): string | null {
   if (answer?.kind === 'Canceled') return 'Canceled';
   if (answer?.kind === 'Superseded') return QUESTION_SUPERSEDED_NOTE;
@@ -849,8 +883,7 @@ export function engineAnswerNote(
       case 'refuse': return 'Canceled. Trigger grants did not change.';
     }
   }
-  const label = buttons.find(button => button.optionId === answer.option_id)?.label;
-  return label ? `Choice recorded: ${label}.` : 'Choice recorded.';
+  return null;
 }
 
 interface EnginePermissionBodyProps {
@@ -896,12 +929,13 @@ export function EnginePermissionBody({
       requestId={toolUseId}
       toolUseId={toolUseId}
       question={<QuestionText question={question} threadId={threadId} eventId={eventId} />}
+      judgeFailure={request.judge_failure}
       buttons={buttons}
       selected={picked?.choice ?? null}
       answered={effective !== undefined}
       mark={mark}
       terminated={!!terminated}
-      note={engineAnswerNote(resolved, request, buttons)}
+      note={engineAnswerNote(resolved, request)}
       footer={
         <>
           {unsentSelected && <UnsentNotice failure={unsentPick.failure} refusal={unsentPick.refusal} onRetry={() => void retryPick(threadId, toolUseId)} />}

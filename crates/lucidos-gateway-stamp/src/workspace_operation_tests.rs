@@ -122,7 +122,11 @@ fn routed_batch_reads_preserve_only_their_allowed_query_keys() {
         (
             ReadKind::Events,
             "/api/v1/events/query",
-            &[("thread_ids", "a,b"), ("event_types", "First,Second")][..],
+            &[
+                ("thread_ids", "a,b"),
+                ("event_types", "First,Second"),
+                ("after_restore", "true"),
+            ][..],
         ),
         (
             ReadKind::Threads,
@@ -619,4 +623,84 @@ fn a_sql_act_reaches_only_the_owning_agent_sql_route_and_only_exec_is_recorded()
         assert!(ActRequest::DbQuery { sql: sql.into() }.resolve().is_err());
         assert!(ActRequest::DbExec { sql: sql.into() }.resolve().is_err());
     }
+}
+
+#[test]
+fn a_ladder_edit_resolves_only_to_its_own_ladder_post() {
+    use crate::workspace_operation::{
+        ActBody, ActMethod, ActRequest, IntelligenceRungPair, LadderEdit, MAX_INTELLIGENCE_RUNGS,
+    };
+    let edit = |edit: LadderEdit| ActRequest::IntelligenceLadderEdit {
+        surface: "pi".into(),
+        reason: "why".into(),
+        edit,
+    };
+    let rung = |model: &str| IntelligenceRungPair {
+        model: model.into(),
+        effort: "low".into(),
+    };
+    for (request, verb, fields) in [
+        (
+            edit(LadderEdit::SetIntelligenceRungs {
+                intelligence_rungs: vec![rung("a"), rung("b")],
+            }),
+            "rungs",
+            serde_json::json!({"rungs": [
+                {"model": "a", "effort": "low"}, {"model": "b", "effort": "low"}]}),
+        ),
+        (
+            edit(LadderEdit::RemoveModel { model: "m".into() }),
+            "remove-model",
+            serde_json::json!({"model": "m"}),
+        ),
+        (edit(LadderEdit::Sort), "sort", serde_json::json!({})),
+        (
+            edit(LadderEdit::SetDefault {
+                model: "m".into(),
+                effort: "high".into(),
+            }),
+            "default",
+            serde_json::json!({"model": "m", "effort": "high"}),
+        ),
+    ] {
+        let route = request.resolve().unwrap();
+        assert_eq!(route.method, ActMethod::Post);
+        assert_eq!(route.path, format!("/api/v1/intelligence-ladder/{verb}"));
+        assert!(route.query.is_empty());
+        let mut body = fields;
+        body["surface"] = "pi".into();
+        body["reason"] = "why".into();
+        assert_eq!(route.body, ActBody::Json(body));
+        assert_eq!(request.name(), "intelligence-ladder-edit");
+    }
+    for surface in ["", "..", "pi/../x", "pi?x=1"] {
+        let request = ActRequest::IntelligenceLadderEdit {
+            surface: surface.into(),
+            reason: String::new(),
+            edit: LadderEdit::Sort,
+        };
+        assert!(request.resolve().is_err(), "{surface:?}");
+    }
+    for bad in [
+        edit(LadderEdit::RemoveModel { model: " ".into() }),
+        edit(LadderEdit::SetDefault {
+            model: "m".into(),
+            effort: "x".repeat(64 * 1024 + 1),
+        }),
+        edit(LadderEdit::SetIntelligenceRungs {
+            intelligence_rungs: vec![rung("a"); MAX_INTELLIGENCE_RUNGS + 1],
+        }),
+        ActRequest::IntelligenceLadderEdit {
+            surface: "pi".into(),
+            reason: "x".repeat(64 * 1024 + 1),
+            edit: LadderEdit::Sort,
+        },
+    ] {
+        assert!(bad.resolve().is_err(), "{bad:?}");
+    }
+    let wire = serde_json::json!({
+        "action": "intelligence-ladder-edit", "surface": "pi",
+        "edit": {"kind": "set-default", "model": "m", "effort": "low", "path": "/api/v1/db"},
+    });
+    assert!(serde_json::from_value::<ActRequest>(wire).is_err());
 }

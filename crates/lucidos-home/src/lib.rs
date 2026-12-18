@@ -369,13 +369,8 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_resolvers_match_the_rust_entry_rule() {
+    fn the_shell_resolver_matches_the_rust_entry_rule() {
         let lib = shell_function_body(STORAGE_ROOT_SH, "lucidos_private_entry_in");
-        let service = shell_function_body(SERVICE_SH, "lucidos_private_entry_in");
-        assert_eq!(
-            lib, service,
-            "service.sh's copy drifted from storage_root.sh"
-        );
         let names_line = lib
             .lines()
             .find_map(|line| line.trim().strip_prefix("local names=\""))

@@ -39,7 +39,7 @@ set the fallback for a brand-new thread's first message.
 
 With no stored model, automatic selection checks the configured routes and known account availability.
 When Vertex is the only configured backend, it tries Gemini 4 Neon and then Carbon first.
-Otherwise it tries Opus 5.5, GPT-6.2 Sol, GPT-6.1 Sol, Sonnet, Neon and Carbon in that order.
+Otherwise it tries Opus 5.5, GPT-6.2 Sol, Sonnet, GPT-6 Luna, Neon and Carbon in that order.
 Both orders end with Flash and a stable registry fallback.
 Gemini 4 Neon defaults to high and also offers xhigh.
 
@@ -105,18 +105,20 @@ override. `preferences(action="get")` shows the per-device effective value and t
 **Every background task runs on whichever configured provider serves its
 model.** That covers titles, change summaries, image descriptions, memory,
 query classification, conversation summaries, `find`, the command judge, the
-read decision, the wake decision and the compactor.
+read decision, the prose handoff check, the voice answer check, the wake
+decision and the compactor.
 
 - **Unset, a key resolves for the providers the user has.** Its own default
   runs if a configured provider serves it. Otherwise the first of
-  `gpt-6-luna` and `gemini-3.1-flash-lite` that one serves runs, and with
+  `gpt-6-luna` and `gemini-4-hydrogen` that one serves runs, and with
   neither, the chat model. Most tasks default to `claude-haiku-5-5`, the
-  command judge to `gemini-3.1-flash-lite`. The compactor has its own list
+  command judge to `gemini-4-hydrogen`. The compactor has its own list
   (see `model_summary_compaction`).
-- **Four tasks try a measured model before their default.** Fact extraction
+- **Six tasks try a measured model before their default.** Fact extraction
   tries `gpt-6-luna` first. The conversation summary tries the compactor's
-  three first. The read decision tries `gemini-3.8-flash`, then `gpt-6-luna`.
-  The wake decision tries `gemini-3.8-flash` and `gpt-6.1-sol`, then its
+  three first. The read decision, the prose handoff check and the voice answer
+  check try `gemini-4-hydrogen`, then `gpt-6-luna`.
+  The wake decision tries `gemini-4-hydrogen` and `gpt-6.2-sol`, then its
   default `gpt-6-luna`. Each task has its own key, and none follows another.
 - **The wake decision runs only on a measured model.** It skips the shared
   fallbacks and the chat model. With none of its three served, it asks nothing

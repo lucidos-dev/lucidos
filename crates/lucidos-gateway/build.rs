@@ -12,13 +12,57 @@ fn manifest_dir() -> PathBuf {
 
 const EMBEDDED_SOURCES: &[&str] = &["crates/lucidos-app/index.html"];
 
+/// The gateway crate and every `lucidos-gateway-*` path dependency its
+/// manifest names, each relative to the project root. An edit in any of them
+/// must change the build ID.
+fn gateway_crate_dirs(manifest_dir: &Path, project_root: &Path) -> Vec<PathBuf> {
+    let manifest_path = manifest_dir.join("Cargo.toml");
+    let manifest: toml::Table = std::fs::read_to_string(&manifest_path)
+        .expect("the gateway manifest is readable")
+        .parse()
+        .expect("the gateway manifest is TOML");
+    let deps = manifest["dependencies"]
+        .as_table()
+        .expect("the gateway manifest has dependencies");
+    let mut dirs = vec![manifest_dir.to_path_buf()];
+    for (name, spec) in deps {
+        if !name.starts_with("lucidos-gateway-") {
+            continue;
+        }
+        if let Some(path) = spec.get("path").and_then(|p| p.as_str()) {
+            dirs.push(
+                manifest_dir
+                    .join(path)
+                    .canonicalize()
+                    .expect("a gateway path dependency exists"),
+            );
+        }
+    }
+    let root = project_root
+        .canonicalize()
+        .expect("the project root exists");
+    dirs.into_iter()
+        .map(|dir| {
+            let dir = dir
+                .canonicalize()
+                .expect("a gateway crate directory exists");
+            dir.strip_prefix(&root)
+                .expect("a gateway crate sits under the project root")
+                .to_path_buf()
+        })
+        .collect()
+}
+
 fn main() {
     let manifest_dir = manifest_dir();
     let manifest_dir = manifest_dir.as_path();
     let project_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let crate_dirs = gateway_crate_dirs(manifest_dir, project_root);
 
-    println!("cargo:rerun-if-changed=src");
-    println!("cargo:rerun-if-changed=Cargo.toml");
+    for dir in &crate_dirs {
+        println!("cargo:rerun-if-changed=../../{}/src", dir.display());
+        println!("cargo:rerun-if-changed=../../{}/Cargo.toml", dir.display());
+    }
     println!("cargo:rerun-if-changed=../../Cargo.lock");
     for path in head_trigger_paths(project_root) {
         println!("cargo:rerun-if-changed={}", path.display());
@@ -27,19 +71,19 @@ fn main() {
         println!("cargo:rerun-if-changed=../../{rel}");
     }
 
-    let build_id = compute_build_id(project_root, manifest_dir);
+    let build_id = compute_build_id(project_root, &crate_dirs);
     println!("cargo:rustc-env=GATEWAY_BUILD_ID={build_id}");
 }
 
-fn compute_build_id(project_root: &Path, manifest_dir: &Path) -> String {
+fn compute_build_id(project_root: &Path, crate_dirs: &[PathBuf]) -> String {
     match git_short_head(project_root) {
-        Some(sha) => match gateway_diff(project_root) {
-            Some(diff) if !diff.trim().is_empty() => {
-                format!("{sha}-{:016x}", hash_str(&diff))
+        Some(sha) => match gateway_diff(project_root, crate_dirs) {
+            Some(diff) if !diff.trim_ascii().is_empty() => {
+                format!("{sha}-{:016x}", hash_bytes(&diff))
             }
             _ => sha,
         },
-        None => format!("src-{:016x}", hash_build_inputs(manifest_dir, project_root)),
+        None => format!("src-{:016x}", hash_build_inputs(project_root, crate_dirs)),
     }
 }
 
@@ -78,40 +122,69 @@ fn head_trigger_paths(project_root: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn gateway_diff(project_root: &Path) -> Option<String> {
-    let mut args = vec![
-        "--no-optional-locks",
-        "diff",
-        "HEAD",
-        "--",
-        "crates/lucidos-gateway",
-        "Cargo.lock",
-    ];
-    args.extend_from_slice(EMBEDDED_SOURCES);
-    let out = Command::new("git")
-        .args(&args)
-        .current_dir(project_root)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+/// The tracked changes against HEAD, then each untracked file's path and
+/// content. A new module that is not yet staged still changes the ID.
+fn gateway_diff(project_root: &Path, crate_dirs: &[PathBuf]) -> Option<Vec<u8>> {
+    let git = |args: &[&str]| -> Option<Vec<u8>> {
+        let out = Command::new("git")
+            .arg("--no-optional-locks")
+            .args(args)
+            .arg("--")
+            .arg("Cargo.lock")
+            .args(crate_dirs)
+            .args(EMBEDDED_SOURCES)
+            .current_dir(project_root)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let mut diff = git(&["diff", "HEAD"])?;
+    // `-z` prints each path raw, where the default would quote a non-ASCII name.
+    let untracked = git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+    for rel in untracked.split(|&b| b == 0).filter(|rel| !rel.is_empty()) {
+        diff.extend_from_slice(rel);
+        diff.push(b'\n');
+        if let Ok(bytes) = std::fs::read(project_root.join(path_from_git(rel))) {
+            diff.extend_from_slice(&bytes);
+        }
+    }
+    Some(diff)
 }
 
-fn hash_str(s: &str) -> u64 {
+#[cfg(unix)]
+fn path_from_git(raw: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+}
+
+#[cfg(not(unix))]
+fn path_from_git(raw: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
-    s.hash(&mut h);
+    bytes.hash(&mut h);
     h.finish()
 }
 
-fn hash_build_inputs(manifest_dir: &Path, project_root: &Path) -> u64 {
-    let mut entries: Vec<_> = walk(&manifest_dir.join("src"));
+fn hash_build_inputs(project_root: &Path, crate_dirs: &[PathBuf]) -> u64 {
+    let mut entries: Vec<_> = crate_dirs
+        .iter()
+        .flat_map(|dir| walk(&project_root.join(dir).join("src")))
+        .collect();
+    entries.extend(
+        crate_dirs
+            .iter()
+            .map(|dir| project_root.join(dir).join("Cargo.toml")),
+    );
     entries.sort();
+    entries.push(project_root.join("Cargo.lock"));
     entries.extend(EMBEDDED_SOURCES.iter().map(|rel| project_root.join(rel)));
     let mut h = DefaultHasher::new();
     for path in entries {
         if let Ok(bytes) = std::fs::read(&path) {
-            path.to_string_lossy().hash(&mut h);
+            path.as_os_str().hash(&mut h);
             bytes.hash(&mut h);
         }
     }

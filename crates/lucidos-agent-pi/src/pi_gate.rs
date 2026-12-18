@@ -1,3 +1,4 @@
+use lucidos_core::engine::review_verdict::REVIEW_FINDINGS_SCHEMA_JSON;
 use std::path::{Path, PathBuf};
 
 /// INVARIANT: The Lucidos gate extension, the only code Lucidos loads into pi. Nothing
@@ -21,7 +22,11 @@ const GATE_SUBCOMMAND: &str = "pi-gate";
 pub fn write_gate_extension(dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(GATE_EXTENSION_FILE);
-    std::fs::write(&path, GATE_EXTENSION_SOURCE)?;
+    let source = GATE_EXTENSION_SOURCE.replace(
+        r#"{ $id: "LUCIDOS_REVIEW_VERDICT_SCHEMA" }"#,
+        REVIEW_FINDINGS_SCHEMA_JSON,
+    );
+    std::fs::write(&path, source)?;
     Ok(path)
 }
 
@@ -68,16 +73,12 @@ mod tests {
         let dir = root.path().join("pi").join("thread-1");
         let path = write_gate_extension(&dir).unwrap();
         assert_eq!(path, dir.join(GATE_EXTENSION_FILE));
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            GATE_EXTENSION_SOURCE
-        );
+        let installed = std::fs::read_to_string(&path).unwrap();
+        assert!(installed.contains(REVIEW_FINDINGS_SCHEMA_JSON));
+        assert!(!installed.contains("REVIEW_VERDICT_SCHEMA"));
         std::fs::write(&path, "tampered").unwrap();
         write_gate_extension(&dir).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            GATE_EXTENSION_SOURCE
-        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), installed);
     }
 
     #[test]

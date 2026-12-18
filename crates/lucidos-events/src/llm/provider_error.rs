@@ -61,7 +61,7 @@ impl ProviderErrorKind {
     /// INVARIANT: One plain sentence on what the failure means and what to do about it.
     /// The retryable rows keep the phrases `is_transient_error` matches, so a
     /// rendered failure still reads as transient to the notification dedup.
-    fn meaning(&self, provider: &str) -> String {
+    pub fn meaning(&self, provider: &str) -> String {
         match self {
             Self::Internal => format!(
                 "{provider} had an internal error and is temporarily unavailable. \

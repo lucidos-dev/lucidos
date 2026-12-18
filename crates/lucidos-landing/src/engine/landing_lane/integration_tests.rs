@@ -13,6 +13,13 @@ async fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+async fn full_certificate_at(worktree: &Path) -> Option<HardenCertificate> {
+    Some(HardenCertificate::new(
+        git(worktree, &["rev-parse", "HEAD"]).await,
+        HardenTier::Full,
+    ))
+}
+
 async fn git_conflicts(dir: &Path, args: &[&str]) {
     let out = git_cmd(args, dir).await.unwrap();
     assert!(!out.status.success(), "git {args:?} should conflict");
@@ -128,9 +135,7 @@ async fn a_conflicted_batch_lands_as_one_landing_merge_per_member() {
         &fx.repo,
         &LandingOrder::OriginFirst,
         &lane.path,
-        &IntegrationCertification {
-            head: Some(git(&lane.path, &["rev-parse", "HEAD"]).await),
-        },
+        full_certificate_at(&lane.path).await,
         None,
     )
     .await
@@ -140,7 +145,8 @@ async fn a_conflicted_batch_lands_as_one_landing_merge_per_member() {
         landed,
         IntegrationLanding::Landed {
             pre: base.clone(),
-            post: head.clone()
+            post: head.clone(),
+            asked: None,
         },
         "main had not moved, so no catch-up"
     );
@@ -217,9 +223,7 @@ async fn a_pass_through_lands_mid_resolution_and_the_batch_catches_up() {
         &fx.repo,
         &LandingOrder::OriginFirst,
         &lane.path,
-        &IntegrationCertification {
-            head: Some(git(&lane.path, &["rev-parse", "HEAD"]).await),
-        },
+        full_certificate_at(&lane.path).await,
         None,
     )
     .await
@@ -235,21 +239,19 @@ async fn a_pass_through_lands_mid_resolution_and_the_batch_catches_up() {
         git(&fx.repo, &["rev-parse", "main"]).await,
         pass_merge.merge_sha
     );
-    let certification = IntegrationCertification {
-        head: Some(git(&lane.path, &["rev-parse", "HEAD"]).await),
-    };
+    let certification = full_certificate_at(&lane.path).await;
     let landed = land_integration(
         &[],
         MainLocks::private_for_test(),
         &fx.repo,
         &LandingOrder::OriginFirst,
         &lane.path,
-        &certification,
+        certification,
         None,
     )
     .await
     .unwrap();
-    let IntegrationLanding::Landed { pre, post } = landed else {
+    let IntegrationLanding::Landed { pre, post, .. } = landed else {
         panic!("the hardened catch-up lands: {landed:?}");
     };
     assert_eq!(
@@ -313,9 +315,7 @@ async fn a_catch_up_conflict_goes_back_to_the_lane_thread_and_never_fails() {
         &fx.repo,
         &LandingOrder::OriginFirst,
         &lane.path,
-        &IntegrationCertification {
-            head: Some(git(&lane.path, &["rev-parse", "HEAD"]).await),
-        },
+        full_certificate_at(&lane.path).await,
         None,
     )
     .await
@@ -357,9 +357,7 @@ async fn a_catch_up_conflict_goes_back_to_the_lane_thread_and_never_fails() {
         &fx.repo,
         &LandingOrder::OriginFirst,
         &lane.path,
-        &IntegrationCertification {
-            head: Some(git(&lane.path, &["rev-parse", "HEAD"]).await),
-        },
+        full_certificate_at(&lane.path).await,
         None,
     )
     .await
@@ -652,9 +650,7 @@ async fn a_batch_catches_up_with_origin_and_pushes_before_main_moves() {
         &fx.repo,
         &LandingOrder::OriginFirst,
         &lane.path,
-        &IntegrationCertification {
-            head: Some(git(&lane.path, &["rev-parse", "HEAD"]).await),
-        },
+        full_certificate_at(&lane.path).await,
         None,
     )
     .await
@@ -668,21 +664,19 @@ async fn a_batch_catches_up_with_origin_and_pushes_before_main_moves() {
     );
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
     assert_eq!(git(&origin, &["rev-parse", "main"]).await, theirs);
-    let certification = IntegrationCertification {
-        head: Some(git(&lane.path, &["rev-parse", "HEAD"]).await),
-    };
+    let certification = full_certificate_at(&lane.path).await;
     let landed = land_integration(
         &[],
         MainLocks::private_for_test(),
         &fx.repo,
         &LandingOrder::OriginFirst,
         &lane.path,
-        &certification,
+        certification,
         None,
     )
     .await
     .unwrap();
-    let IntegrationLanding::Landed { pre, post } = landed else {
+    let IntegrationLanding::Landed { pre, post, .. } = landed else {
         panic!("the batch lands: {landed:?}");
     };
     assert_eq!(pre, theirs, "the batch built on origin/main");
@@ -710,9 +704,7 @@ async fn an_outside_push_that_conflicts_goes_back_to_the_lane_thread() {
         &fx.repo,
         &LandingOrder::OriginFirst,
         &lane.path,
-        &IntegrationCertification {
-            head: Some(git(&lane.path, &["rev-parse", "HEAD"]).await),
-        },
+        full_certificate_at(&lane.path).await,
         None,
     )
     .await
@@ -745,9 +737,7 @@ async fn an_unreachable_origin_keeps_the_batch_waiting() {
         &fx.repo,
         &LandingOrder::OriginFirst,
         &lane.path,
-        &IntegrationCertification {
-            head: Some(git(&lane.path, &["rev-parse", "HEAD"]).await),
-        },
+        full_certificate_at(&lane.path).await,
         None,
     )
     .await
@@ -784,14 +774,14 @@ async fn an_unhardened_integration_never_moves_main() {
                 .await
                 .unwrap();
         }
-        let certification = IntegrationCertification::load(&pool, &fx.repo, &lane.branch).await;
+        let certification = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
         let outcome = land_integration(
             &[],
             MainLocks::private_for_test(),
             &fx.repo,
             &LandingOrder::LocalFirst,
             &lane.path,
-            &certification,
+            certification,
             None,
         )
         .await
@@ -808,14 +798,14 @@ async fn an_unhardened_integration_never_moves_main() {
     record_hardened(&pool, &fx.repo, &lane.branch, &head, HardenTier::Full)
         .await
         .unwrap();
-    let certification = IntegrationCertification::load(&pool, &fx.repo, &lane.branch).await;
+    let certification = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
     let outcome = land_integration(
         &[],
         MainLocks::private_for_test(),
         &fx.repo,
         &LandingOrder::LocalFirst,
         &lane.path,
-        &certification,
+        certification,
         None,
     )
     .await
@@ -869,19 +859,23 @@ async fn assert_catch_up_certificate(covered: bool, overlapping: bool) {
     record_hardened(&pool, &fx.repo, &lane.branch, &before, HardenTier::Full)
         .await
         .unwrap();
-    let certification = IntegrationCertification::load(&pool, &fx.repo, &lane.branch).await;
+    let certification = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
+    let member_snapshots = vec![snapshot.clone()];
     let outcome = land_integration(
         &[],
         MainLocks::private_for_test(),
         &fx.repo,
         &LandingOrder::LocalFirst,
         &lane.path,
-        &certification,
-        covered.then_some(CertificateCarry {
+        certification,
+        Some(LaneLandingContext {
             bus: &bus,
             batch_id: Uuid::new_v4(),
+            lane_thread_id: Uuid::new_v4(),
             branch: &lane.branch,
+            member_snapshots: &member_snapshots,
             merges: &merges,
+            covered,
         }),
     )
     .await
@@ -935,6 +929,750 @@ async fn assert_catch_up_certificate(covered: bool, overlapping: bool) {
     .unwrap();
     assert_eq!(heads, (before, post));
     teardown_test_db(&db).await;
+}
+
+mod lane_landing_hook_tests {
+    use super::*;
+    use crate::core::event_hooks::{
+        EventHookAsker, HookArmMode, HookAsk, HookVerdict, PendingEvent, Refusal, RefusalCause,
+        ReturnedEvent, LANE_LANDING_REQUESTED_EVENT,
+    };
+    use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
+    use crate::engine::git_ops::record_hardened;
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    async fn arm_lane_hook(bus: &EventBus, slug: &str, mode: HookArmMode) {
+        bus.emit(BusEvent::System(SystemEvent::EventHookArmed {
+            slug: slug.into(),
+            event_type: LANE_LANDING_REQUESTED_EVENT.into(),
+            content_hash: "h1".into(),
+            mode,
+            actor: None,
+        }))
+        .await
+        .unwrap();
+    }
+
+    async fn wait_for_observed(pool: &sqlx::PgPool, expected: i64) -> Vec<serde_json::Value> {
+        for _ in 0..100 {
+            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT payload FROM events WHERE event_type = 'EventHookObserved' ORDER BY sequence",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            if rows.len() as i64 >= expected {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {expected} EventHookObserved rows");
+    }
+
+    #[tokio::test]
+    async fn lane_landing_hook_runs_outside_main_locks() {
+        struct LockAcquiringAsker {
+            locks: &'static MainLocks,
+            asked: Mutex<Vec<PendingEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EventHookAsker for LockAcquiringAsker {
+            async fn ask(&self, ask: HookAsk<'_>) -> HookVerdict {
+                self.asked.lock().unwrap().push(ask.pending.clone());
+                let _merge = self.locks.lock_merge_named("test_hook_merge").await;
+                let _repo = self.locks.lock_repo_named("test_hook_repo").await;
+                HookVerdict::Allowed {
+                    events: Vec::new(),
+                    knowhow: None,
+                }
+            }
+        }
+
+        let fx = fixture().await;
+        let s1 = fx.member("b1", "a.txt", "m1\n").await;
+        let (lane, base) = fx.lane().await;
+        git(&lane.path, &["merge", "--no-ff", &s1, "-m", "Land: one"]).await;
+        let merges = verify_integration(&lane.path, &base, &[member(1, &s1)])
+            .await
+            .unwrap();
+        let head = git(&lane.path, &["rev-parse", "HEAD"]).await;
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let locks = MainLocks::private_for_test();
+        let asker = Arc::new(LockAcquiringAsker {
+            locks,
+            asked: Mutex::new(Vec::new()),
+        });
+        bus.install_event_hook_asker(asker.clone()).await.unwrap();
+        arm_lane_hook(&bus, "lock-check", HookArmMode::Enforcing).await;
+
+        record_hardened(&pool, &fx.repo, &lane.branch, &head, HardenTier::Full)
+            .await
+            .unwrap();
+        let cert = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
+        let member_snapshots = vec![s1.clone()];
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            land_integration(
+                &[],
+                locks,
+                &fx.repo,
+                &LandingOrder::LocalFirst,
+                &lane.path,
+                cert,
+                Some(LaneLandingContext {
+                    bus: &bus,
+                    batch_id: Uuid::new_v4(),
+                    lane_thread_id: Uuid::new_v4(),
+                    branch: &lane.branch,
+                    member_snapshots: &member_snapshots,
+                    merges: &merges,
+                    covered: true,
+                }),
+            ),
+        )
+        .await
+        .expect("hook must not deadlock on MAIN_LOCKS")
+        .unwrap();
+
+        assert!(matches!(outcome, IntegrationLanding::Landed { .. }));
+        let asked = asker.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].payload["commit_sha"], head);
+        assert_eq!(asked[0].payload["is_lane_batch"], true);
+        assert_eq!(asked[0].payload["remote"], false);
+        assert_eq!(
+            asked[0].payload["member_snapshots"],
+            serde_json::json!([s1])
+        );
+        assert!(asked[0].payload.get("catch_up").is_none());
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn main_movement_during_hook_reasks_with_exact_catch_up_and_drops_stale_carry() {
+        struct MovingMainAsker {
+            locks: &'static MainLocks,
+            repo: PathBuf,
+            asked: Mutex<Vec<PendingEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EventHookAsker for MovingMainAsker {
+            async fn ask(&self, ask: HookAsk<'_>) -> HookVerdict {
+                let call = {
+                    let mut asked = self.asked.lock().unwrap();
+                    asked.push(ask.pending.clone());
+                    asked.len()
+                };
+                if call == 1 {
+                    let _merge = self.locks.lock_merge_named("test_move_main").await;
+                    std::fs::write(self.repo.join("disjoint.txt"), "from main\n").unwrap();
+                    git(&self.repo, &["add", "disjoint.txt"]).await;
+                    git(&self.repo, &["commit", "-m", "main moved during hook"]).await;
+                    return HookVerdict::Allowed {
+                        events: vec![ReturnedEvent {
+                            event_type: "StaleCarryEvent".into(),
+                            payload: serde_json::json!({
+                                "commit_sha": ask.pending.payload["commit_sha"],
+                            })
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                        }],
+                        knowhow: None,
+                    };
+                }
+                HookVerdict::Allowed {
+                    events: vec![ReturnedEvent {
+                        event_type: "HardeningCarried".into(),
+                        payload: serde_json::json!({
+                            "commit_sha": ask.pending.payload["commit_sha"],
+                            "before_sha": ask.pending.payload["catch_up"]["before_sha"],
+                            "base_sha": ask.pending.payload["catch_up"]["base_sha"],
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    }],
+                    knowhow: None,
+                }
+            }
+        }
+
+        let fx = fixture().await;
+        let s1 = fx.member("b1", "a.txt", "m1\n").await;
+        let (lane, base) = fx.lane().await;
+        git(&lane.path, &["merge", "--no-ff", &s1, "-m", "Land: one"]).await;
+        let merges = verify_integration(&lane.path, &base, &[member(1, &s1)])
+            .await
+            .unwrap();
+        let before = git(&lane.path, &["rev-parse", "HEAD"]).await;
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let locks = MainLocks::private_for_test();
+        let asker = Arc::new(MovingMainAsker {
+            locks,
+            repo: fx.repo.clone(),
+            asked: Mutex::new(Vec::new()),
+        });
+        bus.install_event_hook_asker(asker.clone()).await.unwrap();
+        arm_lane_hook(&bus, "carry-gate", HookArmMode::Enforcing).await;
+
+        record_hardened(&pool, &fx.repo, &lane.branch, &before, HardenTier::Full)
+            .await
+            .unwrap();
+        let cert = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
+        let batch_id = Uuid::new_v4();
+        let member_snapshots = vec![s1.clone()];
+        let outcome = land_integration(
+            &[],
+            locks,
+            &fx.repo,
+            &LandingOrder::LocalFirst,
+            &lane.path,
+            cert,
+            Some(LaneLandingContext {
+                bus: &bus,
+                batch_id,
+                lane_thread_id: Uuid::new_v4(),
+                branch: &lane.branch,
+                member_snapshots: &member_snapshots,
+                merges: &merges,
+                covered: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let IntegrationLanding::Landed { pre, post, asked } = outcome else {
+            panic!("expected Landed after re-ask, got {outcome:?}");
+        };
+        let asked_token = asked.expect("enforcing hook allow returns AskedLaneLanding");
+        bus.emit_asked_system(
+            asked_token,
+            SystemEvent::LaneBatchLanded {
+                batch_id,
+                pre_sha: pre.clone(),
+                post_sha: post.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let calls = asker.asked.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "must re-ask after main moved during hook");
+        assert_eq!(calls[0].payload["commit_sha"], before);
+        assert!(calls[0].payload.get("catch_up").is_none());
+        assert_eq!(calls[1].payload["commit_sha"], post);
+        assert_eq!(calls[1].payload["catch_up"]["before_sha"], before);
+        assert_eq!(calls[1].payload["catch_up"]["base_sha"], pre);
+        assert_eq!(calls[1].payload["catch_up"]["disjoint_paths"], true);
+        assert_eq!(calls[1].payload["catch_up"]["main_check_covered"], true);
+
+        let stale_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = 'StaleCarryEvent'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stale_count, 0,
+            "stale verdict carry events must never commit"
+        );
+        let carried_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = 'HardeningCarried'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(carried_count, 1, "final enforcing allow carry must commit");
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn observing_hook_has_no_side_effects_and_sees_built_in_refused() {
+        struct RefusingAsker {
+            asked: Mutex<Vec<PendingEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EventHookAsker for RefusingAsker {
+            async fn ask(&self, ask: HookAsk<'_>) -> HookVerdict {
+                self.asked.lock().unwrap().push(ask.pending.clone());
+                let mut refusal =
+                    Refusal::new(RefusalCause::Refused, "shadow refusal".into(), None);
+                refusal.reenter_prompt = Some("/harden".into());
+                HookVerdict::Refused(refusal)
+            }
+        }
+
+        let fx = fixture().await;
+        let s1 = fx.member("b1", "a.txt", "m1\n").await;
+        let (lane, base) = fx.lane().await;
+        git(&lane.path, &["merge", "--no-ff", &s1, "-m", "Land: one"]).await;
+        let merges = verify_integration(&lane.path, &base, &[member(1, &s1)])
+            .await
+            .unwrap();
+        let head = git(&lane.path, &["rev-parse", "HEAD"]).await;
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let asker = Arc::new(RefusingAsker {
+            asked: Mutex::new(Vec::new()),
+        });
+        bus.install_event_hook_asker(asker.clone()).await.unwrap();
+        arm_lane_hook(&bus, "shadow-lane", HookArmMode::Observing).await;
+
+        let member_snapshots = vec![s1.clone()];
+        let ctx = || LaneLandingContext {
+            bus: &bus,
+            batch_id: Uuid::new_v4(),
+            lane_thread_id: Uuid::new_v4(),
+            branch: &lane.branch,
+            member_snapshots: &member_snapshots,
+            merges: &merges,
+            covered: true,
+        };
+
+        // 1. Unhardened HEAD: legacy refuses, observing hook sees built_in_refused=true.
+        let unhardened = land_integration(
+            &[],
+            MainLocks::private_for_test(),
+            &fx.repo,
+            &LandingOrder::LocalFirst,
+            &lane.path,
+            None,
+            Some(ctx()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unhardened,
+            IntegrationLanding::NeedsHardening {
+                caught_up: false,
+                head: head.clone(),
+            }
+        );
+        wait_for_observed(&pool, 1).await;
+
+        // 2. Hardened HEAD: legacy allows, observing hook refuses in shadow mode
+        //    with built_in_refused=false, and MUST NOT block landing.
+        record_hardened(&pool, &fx.repo, &lane.branch, &head, HardenTier::Full)
+            .await
+            .unwrap();
+        let cert = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
+        let landed = land_integration(
+            &[],
+            MainLocks::private_for_test(),
+            &fx.repo,
+            &LandingOrder::LocalFirst,
+            &lane.path,
+            cert,
+            Some(ctx()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(landed, IntegrationLanding::Landed { .. }));
+        wait_for_observed(&pool, 2).await;
+
+        let calls = asker.asked.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].payload["built_in_refused"], true);
+        assert_eq!(calls[1].payload["built_in_refused"], false);
+        let refused_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = 'EventHookRefused'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            refused_rows, 0,
+            "observing hook must never emit EventHookRefused"
+        );
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn staged_legacy_floor_holds_even_when_enforcing_hook_allows() {
+        struct AlwaysAllowAsker {
+            asked: Mutex<Vec<PendingEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EventHookAsker for AlwaysAllowAsker {
+            async fn ask(&self, ask: HookAsk<'_>) -> HookVerdict {
+                self.asked.lock().unwrap().push(ask.pending.clone());
+                HookVerdict::Allowed {
+                    events: Vec::new(),
+                    knowhow: None,
+                }
+            }
+        }
+
+        let fx = fixture().await;
+        let s1 = fx.member("b1", "a.txt", "m1\n").await;
+        let (lane, base) = fx.lane().await;
+        git(&lane.path, &["merge", "--no-ff", &s1, "-m", "Land: one"]).await;
+        let merges = verify_integration(&lane.path, &base, &[member(1, &s1)])
+            .await
+            .unwrap();
+        let head = git(&lane.path, &["rev-parse", "HEAD"]).await;
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let asker = Arc::new(AlwaysAllowAsker {
+            asked: Mutex::new(Vec::new()),
+        });
+        bus.install_event_hook_asker(asker.clone()).await.unwrap();
+        arm_lane_hook(&bus, "enforce-allow", HookArmMode::Enforcing).await;
+
+        let member_snapshots = vec![s1.clone()];
+        let outcome = land_integration(
+            &[],
+            MainLocks::private_for_test(),
+            &fx.repo,
+            &LandingOrder::LocalFirst,
+            &lane.path,
+            None,
+            Some(LaneLandingContext {
+                bus: &bus,
+                batch_id: Uuid::new_v4(),
+                lane_thread_id: Uuid::new_v4(),
+                branch: &lane.branch,
+                member_snapshots: &member_snapshots,
+                merges: &merges,
+                covered: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            IntegrationLanding::NeedsHardening {
+                caught_up: false,
+                head,
+            }
+        );
+        assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
+        assert!(
+            asker.asked.lock().unwrap().is_empty(),
+            "enforcing hook must not bypass Stage 2 legacy floor"
+        );
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn enforcing_hook_refusal_stops_landing_and_returns_reenter_prompt() {
+        struct RefusingAsker;
+
+        #[async_trait::async_trait]
+        impl EventHookAsker for RefusingAsker {
+            async fn ask(&self, _ask: HookAsk<'_>) -> HookVerdict {
+                let mut refusal = Refusal::new(
+                    RefusalCause::Refused,
+                    "This exact snapshot needs a full hardening certificate.".into(),
+                    None,
+                );
+                refusal.reenter_prompt = Some("/harden".into());
+                HookVerdict::Refused(refusal)
+            }
+        }
+
+        let fx = fixture().await;
+        let s1 = fx.member("b1", "a.txt", "m1\n").await;
+        let (lane, base) = fx.lane().await;
+        git(&lane.path, &["merge", "--no-ff", &s1, "-m", "Land: one"]).await;
+        let merges = verify_integration(&lane.path, &base, &[member(1, &s1)])
+            .await
+            .unwrap();
+        let head = git(&lane.path, &["rev-parse", "HEAD"]).await;
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        bus.install_event_hook_asker(Arc::new(RefusingAsker))
+            .await
+            .unwrap();
+        arm_lane_hook(&bus, "enforce-lane", HookArmMode::Enforcing).await;
+
+        record_hardened(&pool, &fx.repo, &lane.branch, &head, HardenTier::Full)
+            .await
+            .unwrap();
+        let cert = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
+        let member_snapshots = vec![s1.clone()];
+        let outcome = land_integration(
+            &[],
+            MainLocks::private_for_test(),
+            &fx.repo,
+            &LandingOrder::LocalFirst,
+            &lane.path,
+            cert,
+            Some(LaneLandingContext {
+                bus: &bus,
+                batch_id: Uuid::new_v4(),
+                lane_thread_id: Uuid::new_v4(),
+                branch: &lane.branch,
+                member_snapshots: &member_snapshots,
+                merges: &merges,
+                covered: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        match outcome {
+            IntegrationLanding::HookRefused {
+                caught_up,
+                head: refused_head,
+                refusal,
+            } => {
+                assert!(!caught_up);
+                assert_eq!(refused_head, head);
+                assert_eq!(refusal.reenter_prompt.as_deref(), Some("/harden"));
+            }
+            other => panic!("expected HookRefused, got {other:?}"),
+        }
+        assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn integration_head_movement_during_hook_drops_stale_verdict_and_reasks() {
+        struct MovingHeadAsker {
+            worktree: PathBuf,
+            asked: Mutex<Vec<PendingEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EventHookAsker for MovingHeadAsker {
+            async fn ask(&self, ask: HookAsk<'_>) -> HookVerdict {
+                let call = {
+                    let mut asked = self.asked.lock().unwrap();
+                    asked.push(ask.pending.clone());
+                    asked.len()
+                };
+                if call == 1 {
+                    std::fs::write(self.worktree.join("extra.txt"), "moved head\n").unwrap();
+                    git(&self.worktree, &["add", "extra.txt"]).await;
+                    git(&self.worktree, &["commit", "-m", "head moved during hook"]).await;
+                    return HookVerdict::Allowed {
+                        events: vec![ReturnedEvent {
+                            event_type: "StaleHeadCarry".into(),
+                            payload: serde_json::json!({ "from": "stale" })
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                        }],
+                        knowhow: None,
+                    };
+                }
+                HookVerdict::Allowed {
+                    events: Vec::new(),
+                    knowhow: None,
+                }
+            }
+        }
+
+        let fx = fixture().await;
+        let s1 = fx.member("b1", "a.txt", "m1\n").await;
+        let (lane, base) = fx.lane().await;
+        git(&lane.path, &["merge", "--no-ff", &s1, "-m", "Land: one"]).await;
+        let merges = verify_integration(&lane.path, &base, &[member(1, &s1)])
+            .await
+            .unwrap();
+        let initial_head = git(&lane.path, &["rev-parse", "HEAD"]).await;
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let asker = Arc::new(MovingHeadAsker {
+            worktree: lane.path.clone(),
+            asked: Mutex::new(Vec::new()),
+        });
+        bus.install_event_hook_asker(asker.clone()).await.unwrap();
+        arm_lane_hook(&bus, "head-move-gate", HookArmMode::Enforcing).await;
+
+        record_hardened(
+            &pool,
+            &fx.repo,
+            &lane.branch,
+            &initial_head,
+            HardenTier::Full,
+        )
+        .await
+        .unwrap();
+        let cert = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
+        let member_snapshots = vec![s1.clone()];
+        let outcome = land_integration(
+            &[],
+            MainLocks::private_for_test(),
+            &fx.repo,
+            &LandingOrder::LocalFirst,
+            &lane.path,
+            cert,
+            Some(LaneLandingContext {
+                bus: &bus,
+                batch_id: Uuid::new_v4(),
+                lane_thread_id: Uuid::new_v4(),
+                branch: &lane.branch,
+                member_snapshots: &member_snapshots,
+                merges: &merges,
+                covered: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let new_head = git(&lane.path, &["rev-parse", "HEAD"]).await;
+        assert_ne!(new_head, initial_head);
+        assert_eq!(
+            outcome,
+            IntegrationLanding::NeedsHardening {
+                caught_up: false,
+                head: new_head,
+            }
+        );
+        assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
+        let stale_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = 'StaleHeadCarry'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stale_count, 0,
+            "stale HEAD verdict events must never commit"
+        );
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn push_failure_resets_uncarried_catch_up_so_retry_keeps_certificate() {
+        let fx = fixture().await;
+        let origin = fx._tmp.path().join("origin.git");
+        git(
+            fx._tmp.path(),
+            &["init", "--bare", "-b", "main", origin.to_str().unwrap()],
+        )
+        .await;
+        git(
+            &fx.repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .await;
+        git(&fx.repo, &["push", "-u", "origin", "main"]).await;
+
+        let s1 = fx.member("b1", "a.txt", "m1\n").await;
+        let (lane, base) = fx.lane().await;
+        git(&lane.path, &["merge", "--no-ff", &s1, "-m", "Land: one"]).await;
+        let merges = verify_integration(&lane.path, &base, &[member(1, &s1)])
+            .await
+            .unwrap();
+        let before = git(&lane.path, &["rev-parse", "HEAD"]).await;
+
+        // Advance origin/main on a disjoint file so catch-up merges before push.
+        let other = fx._tmp.path().join("other");
+        git(
+            fx._tmp.path(),
+            &["clone", origin.to_str().unwrap(), other.to_str().unwrap()],
+        )
+        .await;
+        git(&other, &["config", "user.email", "t@t"]).await;
+        git(&other, &["config", "user.name", "t"]).await;
+        std::fs::write(other.join("b.txt"), "from-origin\n").unwrap();
+        git(&other, &["add", "."]).await;
+        git(&other, &["commit", "-m", "origin disjoint"]).await;
+        git(&other, &["push", "origin", "main"]).await;
+
+        // Fail every push via a pre-receive hook so fetch succeeds and push fails.
+        let hook = origin.join("hooks/pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        record_hardened(&pool, &fx.repo, &lane.branch, &before, HardenTier::Full)
+            .await
+            .unwrap();
+        let cert = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
+        let member_snapshots = vec![s1.clone()];
+        let outcome = land_integration(
+            &[],
+            MainLocks::private_for_test(),
+            &fx.repo,
+            &LandingOrder::OriginFirst,
+            &lane.path,
+            cert,
+            Some(LaneLandingContext {
+                bus: &bus,
+                batch_id: Uuid::new_v4(),
+                lane_thread_id: Uuid::new_v4(),
+                branch: &lane.branch,
+                member_snapshots: &member_snapshots,
+                merges: &merges,
+                covered: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(outcome, IntegrationLanding::WaitingForOrigin(_)),
+            "expected WaitingForOrigin on failed push, got {outcome:?}"
+        );
+        assert_eq!(
+            git(&lane.path, &["rev-parse", "HEAD"]).await,
+            before,
+            "uncarried catch-up merge must reset back to the certified HEAD"
+        );
+
+        // Remove the rejecting hook: retrying with the original certificate now lands.
+        std::fs::remove_file(&hook).unwrap();
+        let cert = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
+        let retry = land_integration(
+            &[],
+            MainLocks::private_for_test(),
+            &fx.repo,
+            &LandingOrder::OriginFirst,
+            &lane.path,
+            cert,
+            Some(LaneLandingContext {
+                bus: &bus,
+                batch_id: Uuid::new_v4(),
+                lane_thread_id: Uuid::new_v4(),
+                branch: &lane.branch,
+                member_snapshots: &member_snapshots,
+                merges: &merges,
+                covered: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(retry, IntegrationLanding::Landed { .. }),
+            "retry after transient push failure must land without re-hardening, got {retry:?}"
+        );
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
 }
 
 mod guard_tests {

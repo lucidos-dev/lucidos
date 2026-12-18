@@ -417,6 +417,7 @@ async fn a_held_card_prefixes_an_ordinary_hardening_hold() {
     bus.emit(BusEvent::Thread {
         thread_id: child_id,
         event: ThreadEvent::ProposalWithheld {
+            hook_refusal: None,
             branch_name: "claude-code/held-ordinary".into(),
             files: vec!["README.md".into()],
             reason: crate::engine::thread_events::UnproposedReason::HardeningMissing,

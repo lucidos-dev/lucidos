@@ -23,7 +23,7 @@ vi.mock('./thread-loading', () => ({
 }));
 
 const { handleGlobalEvent } = await import('./thread-sync');
-const { EMPTY_LANDING_LANE, IDLE_MAIN_CHECK, landingLane, landingLaneCanceling, mainCheck } = await import('../store');
+const { EMPTY_LANDING_LANE, landingLane, landingLaneCanceling } = await import('../store');
 
 const STARTED = {
   batch_id: 'b-1',
@@ -95,29 +95,6 @@ describe('handleGlobalEvent: landing lane frames', () => {
     expect(landingLane.value).toEqual(lane);
     handleGlobalEvent('ChangesUpdated', { pending: [], applied: [], set_aside: [] });
     expect(landingLane.value).toEqual(EMPTY_LANDING_LANE);
-  });
-});
-
-describe('handleGlobalEvent: main check frames', () => {
-  beforeEach(() => {
-    mainCheck.value = IDLE_MAIN_CHECK;
-  });
-
-  it('reach the mainCheck signal by name, start to red to closed', () => {
-    handleGlobalEvent('MainCheckStarted', { check_id: 'k-1', from_sha: 'aaa', to_sha: 'bbb' });
-    expect(mainCheck.value).toMatchObject({ state: 'running', check_id: 'k-1' });
-    handleGlobalEvent('MainCheckFailed', { check_id: 'k-1', summary: 'Failed: engine.', fix_thread_id: 'fix-t' });
-    expect(mainCheck.value).toMatchObject({ state: 'red', fix_thread_id: 'fix-t', summary: 'Failed: engine.' });
-    handleGlobalEvent('MainCheckRedClosed', { check_id: 'k-1', reason: 'closed' });
-    expect(mainCheck.value).toEqual(IDLE_MAIN_CHECK);
-  });
-
-  it('ChangesUpdated replaces the main check whole', () => {
-    const check = { state: 'passed' as const, check_id: 'k-2', to_sha: 'ccc' };
-    handleGlobalEvent('ChangesUpdated', { pending: [], applied: [], set_aside: [], main_check: check });
-    expect(mainCheck.value).toEqual(check);
-    handleGlobalEvent('ChangesUpdated', { pending: [], applied: [], set_aside: [] });
-    expect(mainCheck.value).toEqual(IDLE_MAIN_CHECK);
   });
 });
 

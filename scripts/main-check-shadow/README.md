@@ -1,8 +1,9 @@
 # Main check shadow reader
 
-The Software Factory's script trigger calls `reader.py` from a Lucidos
-source checkout. It compares the completed workflow's shard reports with the
-engine verdict for the linked run. The engine still owns dispatch and repair.
+Historical tool: `reader.py` compares a workflow's shard reports with the
+legacy engine verdict for the linked run. The instructions below describe
+shadow operation before cutover. Do not install this trigger for live checks;
+[Software Factory](../main-check-factory/README.md) now owns dispatch and repair.
 
 Supply the same start time and state directory on each fire. The reader
 compares checks that started at or after that time. Use the trigger's state

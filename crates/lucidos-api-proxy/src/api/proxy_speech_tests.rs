@@ -76,22 +76,12 @@ fn a_caller_chosen_stream_is_never_refused() {
 }
 
 #[test]
-fn a_tts_1_request_is_billed_by_its_characters() {
+fn a_per_character_speech_request_needs_no_rewrite() {
     for model in ["tts-1", "tts-1-hd"] {
         let request = speech(json!({"model": model, "input": "Héllo wörld"}));
         let (forwarded, plan) = plan("audio/speech", request.clone());
         assert_eq!(forwarded, request, "{model} is forwarded untouched");
-        let SpeechPlan::PerCharacter {
-            model: billed,
-            characters,
-        } = plan
-        else {
-            panic!("{model} is billed per character: {plan:?}");
-        };
-        assert_eq!((billed.as_str(), characters), (model, 11));
-        let call = per_character_call(billed, characters);
-        assert_eq!(call.usage.input_tokens, 11);
-        assert_eq!(call.usage.output_tokens, 0);
+        assert!(matches!(plan, SpeechPlan::Untouched));
     }
 }
 

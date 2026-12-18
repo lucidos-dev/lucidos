@@ -26,8 +26,15 @@ export const NO_ROUTE_FOR_A_CALL =
 
 export const NO_VOICE_MODEL = 'No voice model is configured. Set one in Settings.';
 
-export function isSettingsProblem(message: string): boolean {
-  return message === NO_VOICE_MODEL;
+export const VOICE_PROVIDER_UNCONFIGURED =
+  'The voice provider is not configured. Check Providers in Settings.';
+
+export function callSettingsSubview(message: string): 'models' | 'providers' | undefined {
+  switch (message) {
+    case NO_VOICE_MODEL: return 'models';
+    case VOICE_PROVIDER_UNCONFIGURED: return 'providers';
+    default: return undefined;
+  }
 }
 
 export function refusalName(err: unknown): string {

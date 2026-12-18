@@ -263,7 +263,9 @@ shows no landing row, and only one engine per host takes origin's queue.
 
 When A pushes a change to `main` on `origin`, it nudges each remote gateway.
 B's engines then check for the new `main` at once, instead of at the next
-`follow_main_interval_minutes` tick (ADR 0589). With `follow_main_build=auto`,
+`follow_main_interval_minutes` tick (ADR 0589). The nudge reaches only
+gateways A has added. While B waits for another host to land its changes, B
+also checks every 30 seconds by itself. With `follow_main_build=auto`,
 B builds in the background. With `follow_main_build=on-switch`, it follows
 without compiling and offers **Build new version** when engine source is newer.
 

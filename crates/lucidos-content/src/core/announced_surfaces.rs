@@ -364,6 +364,13 @@ pub const TABLES: &[TableRule] = &[
         },
     },
     TableRule {
+        table: "event_history_generation",
+        owners: &[],
+        announcement: Announcement::Silent {
+            reason: "Database triggers advance this counter to invalidate cached event projections.",
+        },
+    },
+    TableRule {
         table: "events",
         owners: &[
             "api/threads/delete.rs",

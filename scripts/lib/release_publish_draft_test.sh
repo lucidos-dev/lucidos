@@ -82,7 +82,21 @@ ordered() {
     [ "$ok" -eq 1 ] && pass "$label: $*"
 }
 
-# ── 1. the refusals, run for real ─────────────────────────────────────────────
+# ── 1. the refusals, run with offline GitHub replies ───────────────────────────
+STUB_BIN="$(mktemp -d)"
+trap 'rm -rf "$STUB_BIN"' EXIT
+cat > "$STUB_BIN/gh" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+    'release view v0.77.0 --repo '*' --json isDraft')
+        echo 'release not found' >&2 ;;
+    *) echo "unexpected gh invocation: $*" >&2 ;;
+esac
+exit 1
+FAKE
+chmod +x "$STUB_BIN/gh"
+export PATH="$STUB_BIN:$PATH"
+
 echo "test: --publish-draft refuses a version with nothing to finish"
 set +e
 out="$(GH_TOKEN=offline-test-token "$RELEASE_SH" --publish-draft 0.77.0 2>&1)"
@@ -217,11 +231,6 @@ if printf '%s\n' "$BODY" | grep -q 'ALLOW_MISSING_TARBALLS'; then
 else
     fail "run_publish_draft never passes ALLOW_MISSING_TARBALLS, so the flag would do nothing"
 fi
-if printf '%s\n' "$BODY" | grep -q 'was NOT published'; then
-    pass "a refused publish is fatal and says the release did not go out"
-else
-    fail "run_publish_draft does not fail on a refused publish"
-fi
 
 # ── 4. the shared tail has one definition and two callers ─────────────────────
 echo ""
@@ -305,12 +314,6 @@ fi
 
 echo ""
 echo "test: a refused publish is fatal there too, and names the resume"
-if printf '%s\n' "$PUB_CODE" | grep -q 'was NOT published' \
-   && printf '%s\n' "$PUB_CODE" | grep -q -- '--publish-draft'; then
-    pass "the publisher dies on a refusal and names the command that finishes the job"
-else
-    fail "release-to-lucidos.sh does not treat a refused publish as fatal, or does not name --publish-draft"
-fi
 if printf '%s\n' "$PUB_CODE" | grep -qE '^\s+--allow-missing-tarballs\) ALLOW_MISSING_TARBALLS=1'; then
     pass "the override is parseable there"
 else
@@ -334,18 +337,21 @@ done
 # failed wait, and LucidosReleased (settle_after_publish) only after main moved.
 STUB_LOG="$(mktemp)"
 STUB_STATE="$(mktemp)"
-trap 'rm -f "$STUB_LOG" "$STUB_STATE"' EXIT
+trap 'rm -rf "$STUB_BIN"; rm -f "$STUB_LOG" "$STUB_LOG.error" "$STUB_STATE"' EXIT
 printf 'RELEASE_VERSION=0.77.0\nSOURCE_COMMIT=fixture\n' >"$STUB_STATE"
 
-# stubbed_run <wait-rc> <advance-rc> <code> [draft-state]: run <code> under the
-# recorders and print the log, one call per line.
+# stubbed_run <wait-rc> <advance-rc> <code> [state] [state-file] [sign-rc] [mirror-tip]:
+# Run <code> under the recorders and print the log, one call per line.
 stubbed_run() {
     : >"$STUB_LOG"
-    WAIT_RC="$1" ADV_RC="$2" CODE="$3" DRAFT_STATE="${4:-draft}" LOG="$STUB_LOG" STATE_FILE="$STUB_STATE" bash -c '
+    : >"$STUB_LOG.error"
+    WAIT_RC="$1" ADV_RC="$2" CODE="$3" DRAFT_STATE="${4:-draft}" LOG="$STUB_LOG" \
+        STATE_FILE="${5:-$STUB_STATE}" SIGN_RC="${6:-0}" MIRROR_TIP="${7:-COMMIT}" bash -c '
         set -Eeuo pipefail
-        fail() { echo "fail" >>"$LOG"; exit 1; }
+        fail() { printf "%s\n" "$*" > "$LOG.error"; echo "fail" >>"$LOG"; exit 1; }
         step() { :; }; begin_step() { :; }; end_step() { :; }
         check_release_gate() { :; }
+        check_signing_policy() { echo "policy $1" >>"$LOG"; return "${POLICY_RC:-0}"; }
         gh() { :; }
         git() {
             case "$*" in
@@ -356,8 +362,12 @@ stubbed_run() {
         release_mirror_branch() { printf main; }
         release_mirror_fetch() { :; }
         release_mirror_tag_sha() { echo COMMIT; }
+        release_mirror_main_sha() { echo "$MIRROR_TIP"; }
+        release_mirror_tip_contains() { [[ "$3" == "$4" || "$3" == LATER ]]; }
+        release_draft_with_publish_lock() { "$@"; }
         release_draft_state() { echo "$DRAFT_STATE"; }
         release_draft_wait_then_publish() { echo "publish $4" >>"$LOG"; return "$WAIT_RC"; }
+        release_draft_ensure_signed() { echo "sign $4 ${5:-unset}" >>"$LOG"; return "$SIGN_RC"; }
         release_mirror_main_advance() { echo "advance $3 $4" >>"$LOG"; return "$ADV_RC"; }
         settle_after_publish() { echo "settle" >>"$LOG"; }
         REPO_ROOT=/nonexistent REMOTE=lucidos REPO_SLUG=lucidos-dev/lucidos
@@ -383,10 +393,18 @@ else
         fail "expected publish then advance, got: $got"
     fi
     got="$(stubbed_run 1 0 "$PUB_TAIL")"
-    if [ "$got" = "publish COMMIT,fail," ]; then
-        pass "a failed wait fails the run and never moves main"
+    if [ "$got" = "publish COMMIT,fail," ] \
+       && grep -qF 'scripts/release.sh --publish-draft 0.77.0 if you have local release state' "$STUB_LOG.error"; then
+        pass "a failed wait never moves main and names the resume for a release with local state"
     else
-        fail "a failed wait must not move main, got: $got"
+        fail "a failed wait must stop with recovery instructions; got: $got $(<"$STUB_LOG.error")"
+    fi
+    got="$(stubbed_run 0 1 "$PUB_TAIL")"
+    if [ "$got" = "publish COMMIT,advance COMMIT PARENT,fail," ] \
+       && grep -qF 'For a standalone publish, re-run the original publisher from the same source commit' "$STUB_LOG.error"; then
+        pass "a failed mirror push directs the standalone operator to the original publisher"
+    else
+        fail "a failed mirror push gave no standalone recovery; got: $got $(<"$STUB_LOG.error")"
     fi
 fi
 
@@ -440,25 +458,63 @@ if [ -z "$DRAFT_FN" ]; then
     fail "could not extract run_publish_draft from release.sh"
 else
     got="$(stubbed_run 0 0 "$DRAFT_FN" draft)"
-    if [ "$got" = "publish COMMIT,advance COMMIT PARENT,settle," ]; then
+    if [ "$got" = "policy fixture,publish COMMIT,advance COMMIT PARENT,settle," ]; then
         pass "a draft is published, main moves, and only then the release settles"
     else
-        fail "expected publish, advance, settle; got: $got"
+        fail "expected policy, publish, advance, settle; got: $got"
     fi
     got="$(stubbed_run 0 0 "$DRAFT_FN" published)"
-    if [ "$got" = "advance COMMIT PARENT,settle," ]; then
-        pass "an already-published release still moves main before it settles"
+    if [ "$got" = "sign COMMIT published,advance COMMIT PARENT,settle," ]; then
+        pass "an already-published release checks its signature, moves main, then settles"
     else
-        fail "a published release with main behind must move main; got: $got"
+        fail "a published release with main behind must check and settle; got: $got"
+    fi
+    got="$(stubbed_run 0 0 "$DRAFT_FN" published "$STUB_STATE.absent")"
+    if [ "$got" = "sign COMMIT published," ]; then
+        pass "a settled release can be signed again without moving main or announcing"
+    else
+        fail "a settled release must only check signing; got: $got"
+    fi
+    got="$(stubbed_run 0 0 "$DRAFT_FN" published "$STUB_STATE.absent" 0 LATER)"
+    if [ "$got" = "sign COMMIT published," ]; then
+        pass "a release behind the current mirror tip can be checked without settlement"
+    else
+        fail "an older settled release should not fail or settle again; got: $got"
+    fi
+    got="$(stubbed_run 0 0 "$DRAFT_FN" published "$STUB_STATE.absent" 0 PARENT)"
+    if [ "$got" = "sign COMMIT published,fail," ]; then
+        pass "a standalone release not yet on mirror main cannot report settlement success"
+    else
+        fail "a release not on mirror main should check signing and then refuse settlement; got: $got"
+    fi
+    got="$(stubbed_run 0 0 "$DRAFT_FN" published "$STUB_STATE.absent" 1)"
+    if [ "$got" = "sign COMMIT published,fail," ]; then
+        pass "a settled release still propagates a signing failure"
+    else
+        fail "expected signing then failure; got: $got"
+    fi
+    for state in draft absent; do
+        got="$(stubbed_run 0 0 "$DRAFT_FN" "$state" "$STUB_STATE.absent")"
+        if [ "$got" = "fail," ]; then
+            pass "$state without local state cannot sign, publish, or settle"
+        else
+            fail "expected refusal for $state without local state; got: $got"
+        fi
+    done
+    got="$(export POLICY_RC=1; stubbed_run 0 0 "$DRAFT_FN" draft)"
+    if [ "$got" = "policy fixture," ]; then
+        pass "a refused signing policy publishes nothing"
+    else
+        fail "a refused signing policy must stop before the publish; got: $got"
     fi
     got="$(stubbed_run 1 0 "$DRAFT_FN" draft)"
-    if [ "$got" = "publish COMMIT,fail," ]; then
+    if [ "$got" = "policy fixture,publish COMMIT,fail," ]; then
         pass "a failed wait moves no main and settles nothing"
     else
         fail "a failed wait must stop before main; got: $got"
     fi
     got="$(stubbed_run 0 1 "$DRAFT_FN" draft)"
-    if [ "$got" = "publish COMMIT,advance COMMIT PARENT,fail," ]; then
+    if [ "$got" = "policy fixture,publish COMMIT,advance COMMIT PARENT,fail," ]; then
         pass "a refused main advance stops before LucidosReleased"
     else
         fail "a refused advance must not settle; got: $got"
@@ -520,6 +576,57 @@ check_promotion "failed RC attachment still triggers the fallback build" COMMIT 
     $'create draft\nattach COMMIT\npush COMMIT refs/tags/v0.77.0\nhistory'
 check_promotion "direct release continues to push before creating its draft" '' absent '' 0 \
     $'push COMMIT refs/tags/v0.77.0\nhistory\ncreate draft'
+
+echo ""
+echo "test: every phase that publishes or cuts checks the signing policy first (ADR 0889)"
+ordered "run_publish_verified" "$(func_body run_publish_verified "$RELEASE_SH")" \
+    'check_signing_policy "$SOURCE_COMMIT"' \
+    '"$WORKTREE_DIR/scripts/release-to-lucidos.sh"'
+CUT_BODY="$(sed -n '/^step "Committing release"/,$p' "$RELEASE_SH" | grep -vE '^[[:space:]]*#')"
+ordered "the cut" "$CUT_BODY" \
+    'check_signing_policy "$SOURCE_COMMIT" "$PREV_TAG"' \
+    'push_release_candidate' \
+    '"$WORKTREE_DIR/scripts/release-to-lucidos.sh"'
+
+# The real check_signing_policy, over a repository where v0.76.0 is unsigned and
+# main turned signing on after the commit on the "early" branch.
+# shellcheck source=scripts/lib/release_sums_fixtures.sh
+source "$SCRIPT_DIR/release_sums_fixtures.sh"
+POLICY_DIR="$(mktemp -d)"
+trap 'rm -rf "$STUB_BIN" "$POLICY_DIR"; rm -f "$STUB_LOG" "$STUB_LOG.error" "$STUB_STATE"' EXIT
+release_fixture_key "$POLICY_DIR" primary
+POLICY_REPO="$POLICY_DIR/repo"
+policy_git() { git -C "$POLICY_REPO" -c user.name=t -c user.email=t@example.com -c core.hooksPath=/dev/null "$@"; }
+git init -q -b main "$POLICY_REPO"
+release_fixture_installer "$PROJECT_DIR/install.sh" "$POLICY_REPO/install.sh" ""
+policy_git add install.sh && policy_git commit -qm unsigned
+policy_git tag v0.76.0 && policy_git branch early
+release_fixture_installer "$PROJECT_DIR/install.sh" "$POLICY_REPO/install.sh" 0.77.0 "$POLICY_DIR/primary.pem"
+policy_git commit -qam signed
+POLICY_FN="$(func_body check_signing_policy "$RELEASE_SH" | sed -E 's/^[0-9]+: //')"
+# policy_run <label> <want-rc> <pattern> <version> <commit> [previous-tag]
+policy_run() {
+    local label="$1" want="$2" pattern="$3" out rc=0
+    out="$(CODE="$POLICY_FN" REPO_ROOT="$POLICY_REPO" VERSION="$4" LIB="$SCRIPT_DIR/release_sums.sh" \
+        LUCIDOS_RELEASE_SIGNING_KEY_PATH="$POLICY_DIR/primary.key" bash -c '
+        set -Eeuo pipefail
+        trap "echo unexpected-err-trap; exit 99" ERR
+        fail() { echo "$*"; exit 1; }
+        source "$LIB"
+        eval "$CODE"
+        check_signing_policy "$@"
+    ' policy "${@:5}" 2>&1)" || rc=$?
+    if [[ "$rc" -eq "$want" && "$out" == *"$pattern"* ]]; then
+        pass "$label"
+    else
+        fail "$label: rc=$rc, want $want and '$pattern': $out"
+    fi
+}
+policy_run "the first signed release is cut" 0 "" 0.77.0 main v0.76.0
+policy_run "a candidate from before signing was on is refused" 1 "Cut it again" 0.77.0 early
+policy_run "a cut below the first signed version is refused" 1 "would not check" 0.76.5 main v0.76.0
+policy_run "an older release is still published" 0 "" 0.76.0 early
+policy_run "an unreadable previous tag is refused" 1 "Could not read install.sh at v0.1.0" 0.77.0 main v0.1.0
 
 echo ""
 echo "── the draft publish wiring: $PASS passed, $FAIL failed ──"

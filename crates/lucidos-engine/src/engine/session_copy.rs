@@ -29,6 +29,8 @@ pub struct SessionCopy {
     pub permission_mode: Option<String>,
     pub additional_directories: Vec<PathBuf>,
     pub sandbox: crate::runtime::agent_sandbox::Sandbox,
+    pub approved_billing_provider:
+        Option<crate::engine::thread_events::billing_provider::BillingProvider>,
 }
 
 impl SessionCopy {
@@ -67,6 +69,7 @@ impl SessionCopy {
             agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
             sandbox: self.sandbox.clone(),
             read_only_review: false,
+            approved_billing_provider: self.approved_billing_provider,
         }
     }
 
@@ -83,26 +86,24 @@ impl SessionCopy {
     }
 }
 
-impl SessionCopyReply {
-    pub async fn record_cost(
-        &self,
-        capture: &AuxCapture,
-        model: &str,
-        question_chars: usize,
-        cli_detail: CallDetail,
-    ) {
-        if let SessionCopyCost::Cli { usage, billing } = &self.cost {
-            capture
-                .record_usage_detailed(
-                    model,
-                    question_chars,
-                    *usage,
-                    CallDetail {
-                        provider: Some(billing.recorded_provider()),
-                        ..cli_detail
-                    },
-                )
-                .await;
-        }
+pub async fn record_session_copy_cost(
+    reply: &SessionCopyReply,
+    capture: &AuxCapture,
+    model: &str,
+    question_chars: usize,
+    cli_detail: CallDetail,
+) {
+    if let SessionCopyCost::Cli { usage, billing } = &reply.cost {
+        capture
+            .record_usage_detailed(
+                model,
+                question_chars,
+                *usage,
+                CallDetail {
+                    provider: Some(billing.recorded_provider()),
+                    ..cli_detail
+                },
+            )
+            .await;
     }
 }

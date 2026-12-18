@@ -2,15 +2,46 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::dispatch::{copilot_body_signals, forward_copilot, prepare_call};
+use serde_json::Value;
+
+use super::dispatch::{copilot_body_signals, forward_copilot, prepare_call as prepare_pinned_call};
 use super::vertex::{forward, upstream_url, VertexTarget};
 use super::*;
-use crate::engine::ContextPurpose;
+use crate::engine::{ApiUsage, ContextPurpose};
 use crate::llm::github_copilot::{CopilotSessionToken, CopilotTokenError};
 use crate::llm::model_registry::{ModelRegistry, ModelRouting, ProviderKind, RouteEntry};
+use crate::llm::model_registry_db::migrated_test_registry;
 use crate::llm::provider_factory::CopilotSessionAccess;
 use crate::models::pi_model_options;
 use crate::pi_session_keys::PiWireFamily;
+
+fn prepare_call(
+    registry: &ModelRegistry,
+    configured: &[ProviderKind],
+    family: PiWireFamily,
+    body: Bytes,
+) -> Result<super::dispatch::PreparedCall, Refusal> {
+    prepare_pinned_call(registry, configured, family, body, None)
+}
+
+#[test]
+fn retired_model_requires_the_matching_session_pin() {
+    let registry = migrated_test_registry();
+    let model = "gpt-6.1-sol";
+    let body = Bytes::from(json!({"model": model, "input": []}).to_string());
+    let call = |pin| {
+        prepare_pinned_call(
+            &registry,
+            &[ProviderKind::OpenAi],
+            PiWireFamily::OpenAiResponses,
+            body.clone(),
+            pin,
+        )
+    };
+    assert_eq!(status_of(call(None)), StatusCode::FORBIDDEN);
+    assert_eq!(status_of(call(Some("gpt-6.2-sol"))), StatusCode::FORBIDDEN);
+    assert_eq!(call(Some(model)).unwrap().model, model);
+}
 
 const PROJECT: &str = "example-project";
 
@@ -23,6 +54,7 @@ fn target<'a>(
         registry,
         project,
         location,
+        pinned_model: None,
     }
 }
 
@@ -64,10 +96,10 @@ fn registry_with(entries: Vec<(&str, Vec<(ProviderKind, &str)>)>) -> ModelRegist
                     .into_iter()
                     .map(|(provider, wire_id)| RouteEntry::new(provider, wire_id))
                     .collect(),
-                preferred: None,
                 vision: true,
-                default_effort: None,
-                successor: None,
+                enabled: true,
+                is_builtin: true,
+                ..ModelRouting::default()
             },
         );
     }
@@ -88,19 +120,17 @@ fn report_for(
     let (key, calls) = keys.mint(uuid::Uuid::new_v4());
     let orphans = Orphans::default();
     let recorded = orphans.clone();
-    let report = Report {
-        admitted: keys.admit(key.value()).unwrap(),
-        model: "gemini-4-neon".to_string(),
-        provider: ProviderKind::Vertex.into(),
-        started: Instant::now(),
-        reader: UsageReader::new(false),
-        capture: Box::new(move |thread_id, task| {
+    let report = Report::new(
+        keys.admit(key.value()).unwrap(),
+        "gemini-4-neon".to_string(),
+        ProviderKind::Vertex.into(),
+        Box::new(move |thread_id, task| {
             recorded
                 .lock()
                 .unwrap()
                 .push((thread_id, task.purpose, task.call));
         }),
-    };
+    );
     (report, key, calls, orphans)
 }
 
@@ -136,72 +166,6 @@ fn chunks(parts: &[&str]) -> impl Stream<Item = Result<Bytes, std::io::Error>> +
 }
 
 #[test]
-fn an_event_stream_is_read_for_its_last_running_total_across_any_chunking() {
-    let stream = format!(
-        "data: {}\r\n\r\ndata: {}\r\n\r\n",
-        frame(100, 40, 3, 0),
-        frame(100, 40, 9, 6)
-    );
-    for size in [1, 7, stream.len()] {
-        let mut reader = UsageReader::new(true);
-        for chunk in stream.as_bytes().chunks(size) {
-            reader.read(chunk);
-        }
-        assert_eq!(reader.finish(), Some(used(100, 40, 15)), "chunks of {size}");
-    }
-}
-
-#[test]
-fn sse_usage_reader_extracts_anthropic_responses_and_completions_usage() {
-    // Anthropic Messages: message_start carries input+cache, message_delta carries output
-    let mut anthropic = UsageReader::new(true);
-    anthropic.read(
-        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":10,\"output_tokens\":1}}}\n\n\
-          event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n",
-    );
-    let got = anthropic.finish().unwrap();
-    assert_eq!(got.input_tokens, 110);
-    assert_eq!(got.cache_read_tokens, 80);
-    assert_eq!(got.cache_creation_tokens, 10);
-    assert_eq!(got.output_tokens, 42);
-
-    // OpenAI Responses: response.completed carries response.usage
-    let mut responses = UsageReader::new(true);
-    responses.read(
-        b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":90,\"output_tokens\":25,\"input_tokens_details\":{\"cached_tokens\":30}}}}\n\n",
-    );
-    assert_eq!(responses.finish(), Some(used(90, 30, 25)));
-
-    // OpenAI Chat Completions: final chunk carries top-level usage
-    let mut completions = UsageReader::new(true);
-    completions.read(
-        b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
-          data: {\"choices\":[],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":15}}}\n\n\
-          data: [DONE]\n\n",
-    );
-    assert_eq!(completions.finish(), Some(used(60, 15, 12)));
-}
-
-#[test]
-fn a_whole_answer_is_read_for_its_usage_as_an_object_or_a_list() {
-    let mut whole = UsageReader::new(false);
-    whole.read(frame(50, 0, 4, 1).as_bytes());
-    assert_eq!(whole.finish(), Some(used(50, 0, 5)));
-
-    let mut list = UsageReader::new(false);
-    list.read(format!("[{},{}]", frame(50, 0, 1, 0), frame(50, 0, 8, 0)).as_bytes());
-    assert_eq!(list.finish(), Some(used(50, 0, 8)));
-}
-
-#[test]
-fn an_answer_with_no_usage_reports_nothing() {
-    let mut refused = UsageReader::new(false);
-    refused.read(br#"{"error":{"code":429,"message":"quota"}}"#);
-    assert_eq!(refused.finish(), None);
-    assert_eq!(UsageReader::new(true).finish(), None);
-}
-
-#[test]
 fn a_no_usage_warning_describes_why_the_relay_ended() {
     use lucidos_diagnostic_log::Destination;
 
@@ -213,7 +177,7 @@ fn a_no_usage_warning_describes_why_the_relay_ended() {
     ] {
         let (mut report, _key, _calls, _) = report_for(&keys);
         report.provider = ProviderKind::GitHubCopilot.into();
-        report.reader = UsageReader::new(true);
+        report.content_type = Some(HeaderValue::from_static("application/json"));
         let partial = r#"data: {"choices":[{"delta":{},"finish_reason":"error"}]}"#;
         let bytes = if matches!(ending, StreamEnd::UpstreamFinished) {
             let (first, last) = partial.as_bytes().split_at(20);
@@ -225,15 +189,18 @@ fn a_no_usage_warning_describes_why_the_relay_ended() {
         };
         let now = Instant::now();
         report.started = now - Duration::from_secs(9);
+        let mut read = std::mem::take(&mut report.reader).finish();
         if bytes > 0 {
-            report.reader.last_byte_at = Some(now - Duration::from_secs(2));
+            read.last_byte_at = Some(now - Duration::from_secs(2));
         }
-        let warning = report.finish(ending, now).expect_err("no usage");
+        assert_eq!(read.usage, CallUsage::CostUnknown);
+        let warning = report.no_usage_warning(&read, &ending, now);
         let owner = warning.render(Destination::Owner);
         assert!(owner.contains("WARNING"), "{owner}");
         assert!(owner.contains("gemini-4-neon"), "{owner}");
         assert!(owner.contains("github-copilot"), "{owner}");
         assert!(owner.contains(label), "{owner}");
+        assert!(owner.contains("content_type=application/json"), "{owner}");
         assert!(owner.contains("duration_ms=9000"), "{owner}");
         assert!(owner.contains(&format!("bytes_relayed={bytes}")), "{owner}");
         let idle = if bytes > 0 { 2000 } else { 9000 };
@@ -245,21 +212,11 @@ fn a_no_usage_warning_describes_why_the_relay_ended() {
     }
 }
 
-#[test]
-fn a_route_call_with_usage_has_no_no_usage_warning() {
-    let keys = PiSessionKeys::default();
-    let (mut report, _key, _calls, _) = report_for(&keys);
-    report.reader.read(frame(100, 40, 9, 6).as_bytes());
-    let usage = report.finish(StreamEnd::UpstreamFinished, Instant::now());
-    assert_eq!(usage.ok(), Some(used(100, 40, 15)));
-}
-
 #[tokio::test]
 async fn a_finished_answer_is_reported_to_the_holder_of_the_key() {
     use futures::StreamExt;
     let keys = PiSessionKeys::default();
-    let (mut report, _key, mut calls, orphans) = report_for(&keys);
-    report.reader = UsageReader::new(true);
+    let (report, _key, mut calls, orphans) = report_for(&keys);
     let body = format!("data: {}\n\n", frame(100, 40, 9, 6));
     let passed: Vec<_> = Metered {
         upstream: chunks(&[&body]),
@@ -273,7 +230,7 @@ async fn a_finished_answer_is_reported_to_the_holder_of_the_key() {
     let reported = calls.settled().await;
     assert_eq!(reported.len(), 1);
     assert_eq!(reported[0].model, "gemini-4-neon");
-    assert_eq!(reported[0].usage, used(100, 40, 15));
+    assert_eq!(reported[0].usage, CallUsage::Known(used(100, 40, 15)));
     assert!(orphans.lock().unwrap().is_empty());
 }
 
@@ -281,8 +238,7 @@ async fn a_finished_answer_is_reported_to_the_holder_of_the_key() {
 async fn a_caller_that_hangs_up_is_still_charged_what_vertex_produced() {
     use futures::StreamExt;
     let keys = PiSessionKeys::default();
-    let (mut report, _key, mut calls, _orphans) = report_for(&keys);
-    report.reader = UsageReader::new(true);
+    let (report, _key, mut calls, _orphans) = report_for(&keys);
     let first = format!("data: {}\n\n", frame(100, 0, 3, 0));
     let mut metered = Metered {
         upstream: chunks(&[&first, "data: {\"candidates\":[]}\n\n"]),
@@ -293,7 +249,7 @@ async fn a_caller_that_hangs_up_is_still_charged_what_vertex_produced() {
 
     let reported = calls.settled().await;
     assert_eq!(reported.len(), 1);
-    assert_eq!(reported[0].usage, used(100, 0, 3));
+    assert_eq!(reported[0].usage, CallUsage::Known(used(100, 0, 3)));
 }
 
 #[tokio::test]
@@ -316,7 +272,7 @@ async fn a_call_that_outlives_its_session_is_recorded_by_the_route() {
     let (owner, purpose, call) = &orphans[0];
     assert_eq!((*owner, *purpose), (thread_id, ContextPurpose::Proxy));
     assert_eq!(call.provider, BillingProvider::Vertex);
-    assert_eq!(call.usage, used(50, 0, 5));
+    assert_eq!(call.usage, CallUsage::Known(used(50, 0, 5)));
 }
 
 #[tokio::test]
@@ -332,17 +288,22 @@ async fn side_question_calls_are_captured_before_the_copy_exits_and_if_they_outl
     let keys = PiSessionKeys::default();
     let thread_id = uuid::Uuid::new_v4();
     let (key, captures) = keys.mint_side_question(thread_id);
-    let report = |model: &str, provider| Report {
-        admitted: keys.admit(key.value()).unwrap(),
-        model: model.to_owned(),
-        provider,
-        started: Instant::now() - Duration::from_secs(2),
-        reader: UsageReader::new(false),
-        capture: capture_on_route(bus.clone()),
+    let report = |model: &str, provider| {
+        let mut report = Report::new(
+            keys.admit(key.value()).unwrap(),
+            model.to_owned(),
+            provider,
+            capture_on_route(bus.clone()),
+        );
+        report.started -= Duration::from_secs(2);
+        report
     };
     let first = report("test-first", BillingProvider::ClaudeGateway);
     let late = report("test-late", BillingProvider::Vertex);
-    let check = |frame: crate::engine::event_bus::EmittedEvent, model, provider, usage| {
+    let check = |frame: crate::engine::event_bus::EmittedEvent,
+                 model,
+                 provider,
+                 usage: Option<ApiUsage>| {
         let BusEvent::Thread {
             thread_id: owner,
             event:
@@ -351,6 +312,7 @@ async fn side_question_calls_are_captured_before_the_copy_exits_and_if_they_outl
                     model: captured_model,
                     provider: captured_provider,
                     usage: captured_usage,
+                    cost_unknown,
                     duration_ms,
                     telemetry_owned_by_cli,
                     ..
@@ -364,7 +326,8 @@ async fn side_question_calls_are_captured_before_the_copy_exits_and_if_they_outl
         assert_eq!(purpose, ContextPurpose::SideQuestion);
         assert_eq!(captured_model, model);
         assert_eq!(captured_provider, Some(provider));
-        assert_eq!(captured_usage, Some(usage));
+        assert_eq!(captured_usage, usage);
+        assert_eq!(cost_unknown, usage.is_none());
         assert!(duration_ms.unwrap() >= 2_000);
         assert!(!telemetry_owned_by_cli);
     };
@@ -382,7 +345,7 @@ async fn side_question_calls_are_captured_before_the_copy_exits_and_if_they_outl
         captured,
         "test-first",
         BillingProvider::ClaudeGateway.into(),
-        used(41, 0, 7),
+        Some(used(41, 0, 7)),
     );
     assert!(
         keys.admit(key.value()).is_some(),
@@ -391,7 +354,7 @@ async fn side_question_calls_are_captured_before_the_copy_exits_and_if_they_outl
 
     drop(key);
     let _: Vec<_> = Metered {
-        upstream: chunks(&[&frame(53, 0, 9, 0)]),
+        upstream: chunks(&["data: [DONE]\n\n"]),
         report: Some(late),
     }
     .collect()
@@ -409,12 +372,7 @@ async fn side_question_calls_are_captured_before_the_copy_exits_and_if_they_outl
         .await
         .unwrap()
         .unwrap();
-    check(
-        captured,
-        "test-late",
-        BillingProvider::Vertex.into(),
-        used(53, 0, 9),
-    );
+    check(captured, "test-late", BillingProvider::Vertex.into(), None);
 
     pool.close().await;
     teardown_test_db(&db).await;
@@ -485,10 +443,7 @@ fn prepare_call_enforces_pi_menu_wire_family_and_rewrites_wire_id() {
     let registry = registry_with(vec![
         (
             "claude-opus-5-5",
-            vec![
-                (ProviderKind::GitHubCopilot, "claude-opus-5.5"),
-                (ProviderKind::Anthropic, "claude-opus-5-5"),
-            ],
+            vec![(ProviderKind::GitHubCopilot, "claude-opus-5.5")],
         ),
         (
             "gpt-6.1-sol",
@@ -568,8 +523,8 @@ fn a_pi_model_without_a_supported_route_is_not_sent_to_vertex() {
     ) else {
         panic!("a model without supported routes must not be sent");
     };
-    assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(error.message.contains("no supported provider route"));
+    assert_eq!(error.status, StatusCode::FORBIDDEN);
+    assert!(error.message.contains("does not offer model"));
     assert!(!error.message.contains("Vertex"));
 }
 
@@ -684,7 +639,7 @@ fn pi_effort_vocabulary_stays_within_pi_accepted_thinking_levels() {
 
 #[test]
 fn a_gemini_4_call_goes_to_the_global_location_whatever_the_region() {
-    let registry = crate::llm::model_registry::empty();
+    let registry = migrated_test_registry();
     for location in ["global", "europe-west1", "eu"] {
         let (model, url) = upstream_url(
             &target(&registry, PROJECT, location),
@@ -704,8 +659,8 @@ fn a_gemini_4_call_goes_to_the_global_location_whatever_the_region() {
 
 #[test]
 fn every_gemini_model_on_the_pi_menu_has_a_vertex_url() {
-    let registry = crate::llm::model_registry::empty();
-    for row in pi_model_options()
+    let registry = migrated_test_registry();
+    for row in pi_model_options(&registry)
         .iter()
         .filter(|row| row.value.starts_with("gemini-"))
     {
@@ -717,7 +672,7 @@ fn every_gemini_model_on_the_pi_menu_has_a_vertex_url() {
 
 #[test]
 fn a_call_outside_the_pi_menu_is_refused() {
-    let registry = crate::llm::model_registry::empty();
+    let registry = migrated_test_registry();
     let at = target(&registry, PROJECT, "global");
     for (call, status) in [
         (
@@ -751,11 +706,17 @@ struct Seen {
     body: Vec<u8>,
 }
 
-async fn upstream_stub(seen: Arc<Mutex<Seen>>, status: StatusCode) -> String {
+async fn upstream_stub(
+    seen: Arc<Mutex<Seen>>,
+    status: StatusCode,
+    content_type: Option<&'static str>,
+    reply: Vec<u8>,
+) -> String {
     let app = Router::new().route(
         "/v1/model:streamGenerateContent",
         post(move |headers: HeaderMap, body: Bytes| {
             let seen = seen.clone();
+            let reply = reply.clone();
             async move {
                 let text = |name: &str| {
                     headers
@@ -768,11 +729,14 @@ async fn upstream_stub(seen: Arc<Mutex<Seen>>, status: StatusCode) -> String {
                     key: text(KEY_HEADER),
                     body: body.to_vec(),
                 };
-                (
-                    status,
-                    [(header::CONTENT_TYPE, "text/event-stream")],
-                    "data: {\"candidates\":[]}\n\n",
-                )
+                let mut answer = Response::new(Body::from(reply));
+                *answer.status_mut() = status;
+                if let Some(content_type) = content_type {
+                    answer
+                        .headers_mut()
+                        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                }
+                answer
             }
         }),
     );
@@ -818,7 +782,10 @@ async fn copilot_refreshes_once_on_unauthorized_and_preserves_the_final_status()
         .unwrap();
     let registry = registry_with(vec![(
         "gpt-6.1-sol",
-        vec![(ProviderKind::GitHubCopilot, "gpt-6.1-sol")],
+        vec![
+            (ProviderKind::GitHubCopilot, "gpt-6.1-sol"),
+            (ProviderKind::OpenAi, "gpt-6.1-sol"),
+        ],
     )]);
     let family = PiWireFamily::OpenAiResponses;
     let prepared = prepare_call(
@@ -889,7 +856,13 @@ async fn copilot_refreshes_once_on_unauthorized_and_preserves_the_final_status()
 #[tokio::test]
 async fn a_call_is_forwarded_under_the_workspace_credential_and_streamed_back() {
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let url = upstream_stub(seen.clone(), StatusCode::OK).await;
+    let url = upstream_stub(
+        seen.clone(),
+        StatusCode::OK,
+        Some("text/event-stream"),
+        b"data: {\"candidates\":[]}\n\n".to_vec(),
+    )
+    .await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     let upstream = forward(
@@ -926,18 +899,77 @@ async fn a_call_is_forwarded_under_the_workspace_credential_and_streamed_back() 
 #[tokio::test]
 async fn a_refusal_from_vertex_reaches_pi_as_it_came() {
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let url = upstream_stub(seen, StatusCode::TOO_MANY_REQUESTS).await;
+    let reply = b"data: {\"error\":\"quota\"}\n\n";
+    let url = upstream_stub(
+        seen,
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("text/event-stream"),
+        reply.to_vec(),
+    )
+    .await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let upstream = forward(&client, &url, "token", Bytes::new()).await.unwrap();
     let keys = PiSessionKeys::default();
     let (report, _key, mut calls, _orphans) = report_for(&keys);
     let response = streamed(upstream, report);
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    drop(response);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        reply
+    );
     assert!(
         calls.settled().await.is_empty(),
         "a refused call used nothing"
     );
+}
+
+#[tokio::test]
+async fn usage_follows_the_stream_body_not_the_headers() {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for content_type in [Some("text/event-stream"), None, Some("application/json")] {
+        let reply = format!("data: {}\n\n", frame(50, 0, 4, 1)).into_bytes();
+        let url = upstream_stub(Arc::default(), StatusCode::OK, content_type, reply.clone()).await;
+        let upstream = forward(&client, &url, "token", Bytes::new()).await.unwrap();
+        let keys = PiSessionKeys::default();
+        let (report, _key, mut calls, _orphans) = report_for(&keys);
+        let response = streamed(upstream, report);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            reply.as_slice()
+        );
+        let calls = calls.settled().await;
+        assert_eq!(calls.len(), 1, "content_type={content_type:?}");
+        assert_eq!(calls[0].usage, CallUsage::Known(used(50, 0, 5)));
+    }
+}
+
+#[tokio::test]
+async fn a_finished_answer_with_no_usage_is_reported_to_the_holder() {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let reply = b"data: {\"candidates\":[]}\n\n";
+    let url = upstream_stub(Arc::default(), StatusCode::OK, None, reply.to_vec()).await;
+    let upstream = forward(&client, &url, "token", Bytes::new()).await.unwrap();
+    let keys = PiSessionKeys::default();
+    let (report, _key, mut calls, _orphans) = report_for(&keys);
+    let response = streamed(upstream, report);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        reply
+    );
+    let calls = calls.settled().await;
+    assert_eq!(calls.len(), 1, "unknown cost must not drop the call");
+    assert_eq!(calls[0].usage, CallUsage::CostUnknown);
 }
 
 struct FlakyResolver {
@@ -1137,4 +1169,65 @@ async fn the_router_serves_the_routes_the_gate_exempts() {
     drop(app);
     pool.close().await;
     teardown_test_db(&db).await;
+}
+
+#[test]
+fn admitted_call_verify_approved_billing_enforces_pinned_model_and_provider_fail_closed() {
+    use crate::llm::billing_provider::BillingProvider;
+
+    let keys = PiSessionKeys::default();
+    let thread_id = uuid::Uuid::new_v4();
+
+    // Unpinned key accepts any model/provider (backward-compatible for unit tests).
+    let (unpinned, _calls) = keys.mint(thread_id);
+    let admitted = keys.admit(unpinned.value()).expect("admitted");
+    assert!(admitted
+        .verify_approved_billing("gemini-3.8-flash", BillingProvider::Vertex)
+        .is_ok());
+
+    // Key pinned to (model, billing_provider) enforces exact match on both.
+    let (pinned, _calls2) = keys.mint(thread_id);
+    pinned.pin_model("gemini-3.8-flash");
+    pinned.pin_billing_provider(BillingProvider::Vertex);
+    let admitted = keys.admit(pinned.value()).expect("admitted");
+    assert_eq!(
+        admitted.approved_billing_provider(),
+        Some(BillingProvider::Vertex)
+    );
+    assert!(admitted
+        .verify_approved_billing("gemini-3.8-flash", BillingProvider::Vertex)
+        .is_ok());
+    assert!(
+        admitted
+            .verify_approved_billing("gemini-3.8-flash", BillingProvider::XAi)
+            .is_err(),
+        "mismatched billing provider must fail closed"
+    );
+    assert!(
+        admitted
+            .verify_approved_billing("gemini-3.8-flash", BillingProvider::GithubCopilot)
+            .is_err(),
+        "plan vs metered drift must fail closed"
+    );
+    assert!(
+        admitted
+            .verify_approved_billing("grok-4.6", BillingProvider::Vertex)
+            .is_err(),
+        "mismatched model must fail closed"
+    );
+
+    // Side-question keys also enforce the billing pin.
+    let (sq_key, _captures) = keys.mint_side_question(thread_id);
+    sq_key.pin_model("claude-opus-5-5");
+    sq_key.pin_billing_provider(BillingProvider::AnthropicSubscription);
+    let sq_admitted = keys.admit(sq_key.value()).expect("admitted");
+    assert!(sq_admitted
+        .verify_approved_billing("claude-opus-5-5", BillingProvider::AnthropicSubscription)
+        .is_ok());
+    assert!(
+        sq_admitted
+            .verify_approved_billing("claude-opus-5-5", BillingProvider::Anthropic)
+            .is_err(),
+        "subscription-to-API-key drift must fail closed on side questions too"
+    );
 }

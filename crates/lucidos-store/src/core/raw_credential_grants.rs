@@ -442,7 +442,3 @@ pub async fn raw_lookup_note(
         names.join(", ")
     )))
 }
-
-#[cfg(test)]
-#[path = "raw_credential_grants_tests.rs"]
-mod tests;

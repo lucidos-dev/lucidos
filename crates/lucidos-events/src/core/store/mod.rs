@@ -210,6 +210,8 @@ pub struct ThreadAggregate {
     pub live_event_waits: Vec<EventWaitSummary>,
     pub cache_keep_alive_status: Option<CacheKeepAliveStatus>,
     pub coding_agent_change_state: CodingAgentChangeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_hook_refusal: Option<crate::core::event_hooks::ProposalHookRefusal>,
     pub coding_agent_is_external_repo: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coding_agent_integrated: bool,

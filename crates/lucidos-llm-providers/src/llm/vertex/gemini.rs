@@ -1334,18 +1334,20 @@ mod tests {
 
     #[test]
     fn gemini_four_preserves_efforts_and_caps_nonstreaming_output() {
-        for (input, level) in [
-            ("none", "low"),
-            ("low", "low"),
-            ("medium", "medium"),
-            ("high", "high"),
-            ("xhigh", "xhigh"),
-            ("max", "xhigh"),
-        ] {
-            let defaults = sdk_request_defaults("gemini-4-neon", Some(input));
-            let config = &defaults["body"]["generationConfig"];
-            assert_eq!(config["thinkingConfig"]["thinkingLevel"], level);
-            assert_eq!(config["maxOutputTokens"], 65_536);
+        for model in ["gemini-4-neon", "gemini-4-hydrogen"] {
+            for (input, level) in [
+                ("none", "low"),
+                ("low", "low"),
+                ("medium", "medium"),
+                ("high", "high"),
+                ("xhigh", "xhigh"),
+                ("max", "xhigh"),
+            ] {
+                let defaults = sdk_request_defaults(model, Some(input));
+                let config = &defaults["body"]["generationConfig"];
+                assert_eq!(config["thinkingConfig"]["thinkingLevel"], level, "{model}");
+                assert_eq!(config["maxOutputTokens"], 65_536, "{model}");
+            }
         }
         for model in ["gemini-4-argon", "gemini-4-carbon"] {
             for effort in ["xhigh", "max"] {
@@ -1371,6 +1373,27 @@ mod tests {
                 &["low", "medium", "high"]
             );
         }
+    }
+
+    #[test]
+    fn gemini_4_hydrogen_uses_global_vertex_endpoint_for_chat_and_grounding() {
+        let chat_url = crate::llm::vertex_defaults::google_model_url(
+            "test-proj",
+            "eu",
+            "gemini-4-hydrogen",
+            crate::llm::vertex_defaults::GENERATE_CONTENT,
+        );
+        assert_eq!(
+            chat_url,
+            "https://aiplatform.googleapis.com/v1/projects/test-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent"
+        );
+        let grounding_url = crate::llm::vertex_defaults::google_model_url_at(
+            "test-proj",
+            crate::llm::vertex_defaults::GLOBAL_LOCATION,
+            "gemini-4-hydrogen",
+            crate::llm::vertex_defaults::GENERATE_CONTENT,
+        );
+        assert_eq!(grounding_url, chat_url);
     }
 
     #[test]

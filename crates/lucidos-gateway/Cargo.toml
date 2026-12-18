@@ -13,12 +13,28 @@ license.workspace = true
 # string, a Postgres readiness probe) is duplicated here rather than shared, on
 # purpose. Tailscale is the exception: two copies drifted, so it lives in
 # `lucidos-tailscale`, which depends on `libc` alone and stays that way.
+#
+# Crate ownership (ADR 0738). New code lands in the crate that owns its
+# feature, so a binary-only edit recompiles less:
+# - `lucidos-gateway-base`: logging macros, auth, atomic files, build ID and
+#   other primitives every gateway crate shares.
+# - `lucidos-gateway-storage`: Postgres, trash, cleanup, workspace storage and
+#   relocation data operations, behind the `EngineControl` trait.
+# - `lucidos-gateway-releases`: release checks and the update relay feeds.
+# - `lucidos-gateway-diagnostics`: diagnostic bundles, drops and slowness.
+# - This binary: routing, proxying, engine supervision, federation and the
+#   flows that call storage under the operation guard.
+# None of the libraries may depend on an engine crate or sqlx.
 
 [[bin]]
 name = "lucidos-gateway"
 path = "src/main.rs"
 
 [dependencies]
+lucidos-gateway-base = { path = "../lucidos-gateway-base" }
+lucidos-gateway-diagnostics = { path = "../lucidos-gateway-diagnostics" }
+lucidos-gateway-releases = { path = "../lucidos-gateway-releases" }
+lucidos-gateway-storage = { path = "../lucidos-gateway-storage" }
 lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
 lucidos-secret-store = { path = "../lucidos-secret-store" }
 lucidos-tailscale = { path = "../lucidos-tailscale" }
@@ -35,7 +51,6 @@ lucidos-gateway-stamp = { path = "../lucidos-gateway-stamp" }
 # What each connection is served over (decision 15 of
 # `docs/plans/2026-11-19-desktop-window-https.md`).
 lucidos-gateway-tls = { path = "../lucidos-gateway-tls" }
-lucidos-file-backup-exclusion = { path = "../lucidos-file-backup-exclusion" }
 lucidos-pg-url = { path = "../lucidos-pg-url" }
 lucidos-gateway-constants = { path = "../lucidos-gateway-constants" }
 # Enumerating the machine's Lucidos installs, shared with `lucidos-app` so the
@@ -46,13 +61,12 @@ tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-age = "0.12"
 zstd = "0.13"
 toml = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 libc = "0.2"
 lucidos-shell-env = { path = "../lucidos-shell-env" }
-# Free disk space for the slowness warning, the same call the engine makes.
+# File locks and free disk space, the same calls the engine makes.
 # Already in the lockfile through the engine.
 fs2 = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "rustls-tls-native-roots"] }
@@ -101,13 +115,15 @@ tempfile = "3"
 # Already in the lockfile via the engine and scheduler.
 p256 = { version = "0.13", features = ["ecdsa", "pem"] }
 
-# macOS reports a process's processor time in Mach ticks, and converting them
-# needs `mach_timebase_info`. `libc` deprecates its copy in favour of this crate,
-# which is already in the lockfile, so it adds nothing to download.
-[target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.4"
+[build-dependencies]
+# The build script reads this manifest for the gateway crates the build ID
+# covers. Already in the lockfile through `toml` above.
+toml = "0.8"
 
 [dev-dependencies]
+lucidos-gateway-base = { path = "../lucidos-gateway-base", features = ["test-support"] }
+# The relocation query hook and the inherited cleanup lock descriptor.
+lucidos-gateway-storage = { path = "../lucidos-gateway-storage", features = ["test-support"] }
 # Stages a listener held by a stranger, which one user cannot otherwise do.
 lucidos-engine-socket = { path = "../lucidos-engine-socket", features = ["test-support"] }
 # A stand-in engine serving a router on an engine socket, as the real one does.

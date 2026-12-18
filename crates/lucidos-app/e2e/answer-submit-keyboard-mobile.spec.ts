@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import { navigateToApp, assertHealthy, openThreadDrawer, ensureOnThreadPane, isMobileViewport, touchPress } from './helpers';
-import { psql, createCCThreadWithChange, cleanupCCThread } from './db-helpers';
+import { projectOpenCard, psql, createCCThreadWithChange, cleanupCCThread } from './db-helpers';
 import { randomUUID } from 'crypto';
 
 
@@ -33,7 +33,7 @@ test.describe('Answer Submit with the mobile keyboard up', () => {
 
     psql([
       `UPDATE thread_summaries SET status = 'waiting_for_user_answer' WHERE thread_id = '${threadId}'`,
-      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'UserQuestionAsked', '${question}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
+      projectOpenCard(`INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'UserQuestionAsked', '${question}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`),
     ].join(';\n'));
 
     try {

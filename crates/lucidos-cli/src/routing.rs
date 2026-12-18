@@ -98,7 +98,7 @@ pub(crate) fn operation(
 }
 
 /// The status and body of one routed operation, refusals included.
-fn send_operation(
+pub(crate) fn send_operation(
     ws: &Workspace,
     route: &Selection,
     operation: WorkspaceOperation,
@@ -136,7 +136,7 @@ fn send_operation(
     Ok((status, text))
 }
 
-const ACT_TARGET: &str = "An act reaches only a machine-made workspace this one created, on this gateway. Select it with --workspace <name>, with no @remote and no --via.";
+pub(crate) const ACT_TARGET: &str = "An act reaches only a machine-made workspace this one created, on this gateway. Select it with --workspace <name>, with no @remote and no --via.";
 
 /// The routed act's reply, or the refusal that stopped it before it ran.
 /// `NotOwner` means this workspace did not create the target. `Refused` is
@@ -464,13 +464,21 @@ pub(crate) fn events(
     action: &EventsCmd,
 ) -> Result<(), BoxError> {
     let read = match action {
-        EventsCmd::Query { event_type, types, thread_ids, since, until, before_event_id, after_event_id, thread_id, limit } => {
+        EventsCmd::Query { event_type, types, thread_ids, since, until, before_event_id, after_event_id, after_sequence, through_sequence, event_id, thread_id, after_restore, limit } => {
             liveness(ws, route, thread_id.as_deref());
-            request(ReadKind::Events, thread_id.clone(), crate::events::build_query_params(&crate::events::QueryFilters {
+            let filters = crate::events::QueryFilters {
                 event_types: types.as_deref(), thread_ids: thread_ids.as_deref(),
                 event_type: event_type.as_deref(), since: since.as_deref(), until: until.as_deref(),
-                before_event_id: before_event_id.as_deref(), after_event_id: after_event_id.as_deref(), thread_id: thread_id.as_deref(), limit: *limit,
-            }))
+                before_event_id: before_event_id.as_deref(), after_event_id: after_event_id.as_deref(),
+                after_sequence: *after_sequence, through_sequence: *through_sequence,
+                event_id: event_id.as_deref(),
+                thread_id: thread_id.as_deref(), after_restore: *after_restore, limit: *limit,
+            };
+            let read = request(ReadKind::Events, thread_id.clone(), crate::events::build_query_params(&filters));
+            if filters.needs_envelope() {
+                return crate::events::print_event_query_envelope(read_value(ws, route, read)?, &filters);
+            }
+            read
         }
         EventsCmd::Count { event_type, since, until, thread_id } => {
             liveness(ws, route, thread_id.as_deref());
@@ -478,6 +486,7 @@ pub(crate) fn events(
                 event_type: event_type.as_deref(), since: since.as_deref(), until: until.as_deref(), thread_id: thread_id.as_deref(),
             }))
         }
+        EventsCmd::ProjectionCheckpoint => return Err("Projection checkpoints require a local trigger.".into()),
         EventsCmd::Emit { .. } => return Err("Remote event emission is not a routed operation. Routing permits event reads and counts only.".into()),
     };
     print_read(ws, route, read)

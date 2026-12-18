@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # check-plan-sections.sh: refuse an implementation plan that skips the user
-# journey or the visual decisions. `lucidos planned mark --plan` runs it next to
+# journey, the visual decisions or the layer placement. `lucidos planned mark --plan` runs it next to
 # the prose and em-dash gates, so a plan without them never reaches approval.
 #
 #   ./scripts/check-plan-sections.sh --path docs/plans/<plan>.md
@@ -15,14 +15,15 @@
 #
 # The section names live only in REQUIRED_SECTIONS. The implementation-plan
 # skill's template must carry the same headings; the test pins that.
-# Why: docs/plans/2026-11-27-plan-gate-user-journey-and-visual-decisions.md.
+# Why: docs/plans/2026-11-27-plan-gate-user-journey-and-visual-decisions.md
+# and docs/plans/2026-12-13-review-budget.md (Layer Placement).
 #
 # Exit status: 0 clean, 1 refused OR the check could not run.
 
 set -uo pipefail
 
 ARTIFACT_SECTION="Visual Decisions"
-REQUIRED_SECTIONS=("User Journey" "$ARTIFACT_SECTION")
+REQUIRED_SECTIONS=("User Journey" "$ARTIFACT_SECTION" "Layer Placement")
 
 usage() {
     echo "Usage: $0 --path <plan.md> | --list-sections" >&2

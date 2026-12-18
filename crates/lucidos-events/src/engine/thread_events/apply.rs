@@ -18,3 +18,17 @@ pub struct ApplyFailure {
     pub change_id: Uuid,
     pub error: String,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyAnswerStatus {
+    Applied,
+    Noop,
+    Queued,
+    Hardening,
+    Conflict,
+    Error,
+    /// INVARIANT: A value a newer engine wrote. Never emit.
+    #[serde(other)]
+    Unknown,
+}

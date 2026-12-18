@@ -20,7 +20,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 
-use crate::auth::AuthenticatedDevice;
 use crate::gateway_protocol::{
     AuthenticatedGateway, ADMIN_PATH, ADMIN_PROTOCOL, CONTROL_PATH, CONTROL_PROTOCOL,
     DIAGNOSTIC_ADMIN_PROTOCOL, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL, MANAGE_PATH,
@@ -29,6 +28,7 @@ use crate::gateway_protocol::{
 use crate::relay::{self, ClaimRefusal, RelayClaim};
 use crate::remote_gateways::RemoteGateway;
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth::AuthenticatedDevice;
 
 /// One hop: where it lives, what B checks, and what A passes through.
 pub struct Hop {
@@ -239,7 +239,7 @@ async fn require_grant(State(hop): State<&'static Hop>, mut req: Request, next: 
     let claim = match hop.verify_claim(req.headers(), credential, now) {
         Ok(claim) => claim,
         Err(refused) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] refused a {} call from '{}': {}",
                 hop.name(),
                 gateway.label,
@@ -266,7 +266,7 @@ async fn require_grant(State(hop): State<&'static Hop>, mut req: Request, next: 
         &device.label,
         &gateway.label,
     ) {
-        crate::log_legacy!("{line}");
+        lucidos_gateway_base::log_legacy!("{line}");
     }
     let diagnostic_owner = relay::stamped_diagnostic_owner(req.headers(), credential);
     req.extensions_mut().remove::<AuthenticatedDevice>();
@@ -484,7 +484,7 @@ async fn forward(
         Ok(response) => response,
         Err(e) => {
             let e = e.without_url();
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] {} call to remote gateway '{name}' failed: {}",
                 hop.name(),
                 crate::external_address::error_chain(&e)
@@ -502,7 +502,7 @@ async fn forward(
     }
     let headers = response.headers().clone();
     if !is_inert(&headers, allow_binary_download) {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] refused a {} answer from remote gateway '{name}': {:?}",
             hop.name(),
             headers.get(header::CONTENT_TYPE)
@@ -614,7 +614,7 @@ async fn ensure_protocol(
         .unwrap_or(0);
     if protocol > remote.gateway_protocol {
         if let Err(e) = state.remote_gateways().set_protocol(name, protocol) {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] could not record the protocol of remote gateway '{name}': {e}"
             );
         }

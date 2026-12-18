@@ -3,7 +3,7 @@ import { API, ApiError, json, mutatingFetch, throwIfNotOk } from './client';
 import type { ThreadSection, ThreadInitiator, ThreadAggregate, EventWaitSummary, ThreadComposeState } from '../store/thread-events';
 import type { ThreadStatus } from '../generated/thread-lifecycle';
 import type { ComposeSelectionOverride } from '../store/composeSelections';
-import type { CacheKeepAliveStatus, UnproposedReason, ComposeRestoration, MessageOrigin } from '../generated/thread-event-wire';
+import type { CacheKeepAliveStatus, UnproposedReason, ComposeRestoration, MessageOrigin, ProposalHookRefusal } from '../generated/thread-event-wire';
 import type { AppKind, WidgetSize } from '../store/types';
 
 export type CodingAgentChangeState =
@@ -55,6 +55,7 @@ export interface ThreadSummary {
   status: ThreadStatus;
   summary_version: number;
   coding_agent_change_state: CodingAgentChangeState;
+  proposal_hook_refusal?: ProposalHookRefusal;
   coding_agent_is_external_repo: boolean;
   coding_agent_integrated?: boolean;
   last_revived_at: string | null;
@@ -353,6 +354,7 @@ export type ThreadEventsSnapshot = {
   maxSequence?: number;
   pairStamps?: PairStamp[];
   cardSizes?: CardSize[];
+  priorCodingAgent?: CodingAgent;
 };
 
 export interface FetchThreadEventsOptions {

@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::error::ApiError;
 use super::AppState;
-use crate::engine::config_change;
+use crate::engine::ports::boot::{ConfigUndoError, ConfigUndoOutcome};
 
 pub(super) fn router() -> Router<AppState> {
     Router::new().route("/config-changes/:event_id/undo", post(undo))
@@ -20,30 +20,34 @@ async fn undo(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let actor = crate::api::actor::require_user_actor(&headers, &state.pool, None).await?;
-    let change = config_change::stored_change(&state.pool, event_id)
+    let owner_permitted = super::triggers::refuse_unowned_grant(&headers, true).is_ok();
+    match state
+        .engine
+        .undo_config_change(event_id, actor, owner_permitted)
         .await
-        .map_err(ApiError::db)?
-        .ok_or_else(|| ApiError::not_found("No config change has this event id."))?;
-    let Some(undo) = change.undo else {
-        return Err(ApiError::new(
+    {
+        Ok(ConfigUndoOutcome::Undone) => Ok(Json(serde_json::json!({ "undone": true }))),
+        Ok(ConfigUndoOutcome::NotFound) => {
+            Err(ApiError::not_found("No config change has this event id."))
+        }
+        Ok(ConfigUndoOutcome::NotUndoable) => Err(ApiError::new(
             StatusCode::CONFLICT,
             "This change cannot be undone. Change it back by hand.",
         )
-        .with_reason("not_undoable"));
-    };
-    if let config_change::ConfigUndo::WriteTrigger { trigger_id, .. } = &undo {
-        let current = state.scheduler.get_trigger_config(trigger_id).await;
-        super::triggers::refuse_unowned_grant(&headers, undo.needs_the_owner(current.as_ref()))?;
-    }
-    let applied = config_change::apply_undo(&state.engine.undo_targets(), event_id, undo, actor)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    if !applied {
-        return Err(ApiError::new(
+        .with_reason("not_undoable")),
+        Ok(ConfigUndoOutcome::NeedsOwner) => {
+            super::triggers::refuse_unowned_grant(&headers, true)?;
+            Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Only the owner can undo this trigger change.",
+            ))
+        }
+        Ok(ConfigUndoOutcome::MovedOn) => Err(ApiError::new(
             StatusCode::CONFLICT,
             "The config has changed since, so there is nothing to undo.",
         )
-        .with_reason("moved_on"));
+        .with_reason("moved_on")),
+        Err(ConfigUndoError::Db(e)) => Err(ApiError::db(e)),
+        Err(ConfigUndoError::Apply(msg)) => Err(ApiError::internal(msg)),
     }
-    Ok(Json(serde_json::json!({ "undone": true })))
 }

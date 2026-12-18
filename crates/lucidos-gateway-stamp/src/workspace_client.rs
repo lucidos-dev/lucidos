@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 4;
-pub const MIN_SUPPORTED_VERSION: u32 = 3;
+pub const VERSION: u32 = 5;
+pub const MIN_SUPPORTED_VERSION: u32 = 5;
 const GATEWAY: &[&str] = &["trusted-remote-client", "opaque-remote-content"];
 const ENGINE: &[&str] = &["workspace-api-v1"];
 /// The engine calls its gateway at the https loopback origin. An older engine
@@ -123,24 +123,19 @@ mod tests {
         let current_gateway = ClientContract::gateway();
         let current_engine = ClientContract::engine();
         let old_gateway = ClientContract {
-            min: 3,
-            max: 3,
+            min: MIN_SUPPORTED_VERSION - 1,
+            max: MIN_SUPPORTED_VERSION - 1,
             ..ClientContract::gateway()
         };
         let old_engine = ClientContract {
-            min: 3,
-            max: 3,
+            min: MIN_SUPPORTED_VERSION - 1,
+            max: MIN_SUPPORTED_VERSION - 1,
             ..ClientContract::engine()
         };
-        let exact_four_gateway = ClientContract {
-            min: 4,
-            max: 4,
-            ..ClientContract::gateway()
-        };
 
-        assert!(current_engine.supports_engine_with_gateway(&old_gateway));
-        assert!(old_engine.supports_engine_with_gateway(&current_gateway));
-        assert!(!old_engine.supports_engine_with_gateway(&exact_four_gateway));
+        assert!(current_engine.supports_engine_with_gateway(&current_gateway));
+        assert!(!current_engine.supports_engine_with_gateway(&old_gateway));
+        assert!(!old_engine.supports_engine_with_gateway(&current_gateway));
     }
 
     #[test]

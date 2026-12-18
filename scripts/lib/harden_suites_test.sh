@@ -87,7 +87,7 @@ echo "the read check on this checkout"
 # nothing else says so. Pinned here, so the drift fails where it lands.
 CHECKOUT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 expect_eq "no file in this checkout turns the allowlist off" "" \
-    "$(hs_read_check "$CHECKOUT" | tr '\n' ' ' | sed 's/ $//')"
+    "$(hs_read_check "$CHECKOUT" 2>&1)"
 
 echo "conservative retry history"
 HISTORY="$TMP/history"
@@ -177,7 +177,7 @@ printf '%s\n' crates/lucidos-api/src/api \
     | hs_normalize_paths "$TMP" > "$TMP/vitest-inputs"
 # A workspace graph shaped like the real one, as `start` records it: the engine
 # has four dependents, and the gateway, app and CLI have none.
-printf 'lucidos-agent-codex\tcrates/lucidos-agent-codex\tlucidos-engine lucidos-core\nlucidos-agent-loop\tcrates/lucidos-agent-loop\tlucidos-engine lucidos-core\nlucidos-agent-pi\tcrates/lucidos-agent-pi\tlucidos-engine lucidos-core\nlucidos-agent-sandbox\tcrates/lucidos-agent-sandbox\t\nlucidos-agent-session\tcrates/lucidos-agent-session\tlucidos-engine lucidos-core\nlucidos-api\tcrates/lucidos-api\tlucidos-engine\nlucidos-api-proxy\tcrates/lucidos-api-proxy\tlucidos-engine lucidos-core\nlucidos-api-threads\tcrates/lucidos-api-threads\tlucidos-engine lucidos-core\nlucidos-app\tcrates/lucidos-app\tlucidos-home\nlucidos-capabilities\tcrates/lucidos-capabilities\t\nlucidos-chat\tcrates/lucidos-chat\tlucidos-engine lucidos-core\nlucidos-cli\tcrates/lucidos-cli\tlucidos-capabilities lucidos-home\nlucidos-content\tcrates/lucidos-content\tlucidos-store\nlucidos-e2e\tcrates/lucidos-e2e\tlucidos-engine lucidos-local-token\nlucidos-events\tcrates/lucidos-events\tlucidos-home\nlucidos-core\tcrates/lucidos-core\tlucidos-store lucidos-home lucidos-local-token\nlucidos-engine\tcrates/lucidos-engine\tlucidos-core lucidos-content lucidos-snapshot lucidos-llm\nlucidos-engine-bin\tcrates/lucidos-engine-bin\tlucidos-agent-codex lucidos-agent-loop lucidos-agent-pi lucidos-agent-session lucidos-api lucidos-api-proxy lucidos-api-threads lucidos-chat lucidos-engine lucidos-local-token lucidos-llm-providers lucidos-runtime lucidos-tools\nlucidos-llm\tcrates/lucidos-llm\tlucidos-store\nlucidos-llm-providers\tcrates/lucidos-llm-providers\tlucidos-engine lucidos-core\nlucidos-runtime\tcrates/lucidos-runtime\tlucidos-engine lucidos-core\nlucidos-snapshot\tcrates/lucidos-snapshot\tlucidos-store\nlucidos-store\tcrates/lucidos-store\tlucidos-events lucidos-agent-sandbox lucidos-home lucidos-local-token\nlucidos-tools\tcrates/lucidos-tools\tlucidos-engine lucidos-core\nlucidos-gateway\tcrates/lucidos-gateway\tlucidos-home\nlucidos-home\tcrates/lucidos-home\t\nlucidos-local-token\tcrates/lucidos-local-token\tlucidos-home\n' > "$TMP/sel-graph"
+printf 'lucidos-agent-codex\tcrates/lucidos-agent-codex\tlucidos-engine lucidos-core\nlucidos-agent-loop\tcrates/lucidos-agent-loop\tlucidos-engine lucidos-core\nlucidos-agent-pi\tcrates/lucidos-agent-pi\tlucidos-engine lucidos-core\nlucidos-agent-sandbox\tcrates/lucidos-agent-sandbox\t\nlucidos-agent-session\tcrates/lucidos-agent-session\tlucidos-engine lucidos-core\nlucidos-api\tcrates/lucidos-api\tlucidos-engine\nlucidos-api-proxy\tcrates/lucidos-api-proxy\tlucidos-engine lucidos-core\nlucidos-api-threads\tcrates/lucidos-api-threads\tlucidos-engine lucidos-core\nlucidos-app\tcrates/lucidos-app\tlucidos-home\nlucidos-capabilities\tcrates/lucidos-capabilities\t\nlucidos-chat\tcrates/lucidos-chat\tlucidos-engine lucidos-core\nlucidos-cli\tcrates/lucidos-cli\tlucidos-capabilities lucidos-home\nlucidos-content\tcrates/lucidos-content\tlucidos-store\nlucidos-e2e\tcrates/lucidos-e2e\tlucidos-engine lucidos-local-token\nlucidos-events\tcrates/lucidos-events\tlucidos-home\nlucidos-core\tcrates/lucidos-core\tlucidos-store lucidos-home lucidos-local-token\nlucidos-engine\tcrates/lucidos-engine\tlucidos-core lucidos-content lucidos-snapshot lucidos-llm\nlucidos-engine-bin\tcrates/lucidos-engine-bin\tlucidos-agent-codex lucidos-agent-loop lucidos-agent-pi lucidos-agent-session lucidos-api lucidos-api-proxy lucidos-api-threads lucidos-chat lucidos-engine lucidos-local-token lucidos-llm-providers lucidos-runtime lucidos-tools\nlucidos-llm\tcrates/lucidos-llm\tlucidos-store\nlucidos-llm-providers\tcrates/lucidos-llm-providers\tlucidos-engine lucidos-core\nlucidos-runtime\tcrates/lucidos-runtime\tlucidos-engine lucidos-core\nlucidos-snapshot\tcrates/lucidos-snapshot\tlucidos-store\nlucidos-store\tcrates/lucidos-store\tlucidos-events lucidos-agent-sandbox lucidos-home lucidos-local-token\nlucidos-tools\tcrates/lucidos-tools\tlucidos-engine lucidos-core\nlucidos-gateway\tcrates/lucidos-gateway\tlucidos-gateway-base lucidos-gateway-storage lucidos-home\nlucidos-gateway-base\tcrates/lucidos-gateway-base\tlucidos-home\nlucidos-gateway-storage\tcrates/lucidos-gateway-storage\tlucidos-gateway-base\nlucidos-home\tcrates/lucidos-home\t\nlucidos-local-token\tcrates/lucidos-local-token\tlucidos-home\n' > "$TMP/sel-graph"
 printf 'CHANGELOG.md\tcrates/lucidos-engine\ncrates/lucidos-llm-providers/src/llm/openai/responses.rs\tcrates/lucidos-core\ncrates/lucidos-llm-providers/src/llm/openai/responses.rs\tcrates/lucidos-engine\n' > "$TMP/sel-owners"
 ALL_SUITES="lint-static lint-rust crates gateway cli app-lib eval core engine agents confinement"
 select_cfg() { # [drift-file] [tier]
@@ -203,6 +203,10 @@ expect_eq "an empty graph selects every crate" "$ALL_SUITES" \
 expect_eq "a missing graph selects every crate" "$ALL_SUITES" \
     "$(printf '%s\n' crates/lucidos-gateway/src/a.rs | hs_select_suites "$TMP/inputs" "" "" "" "" "" "" /nonexistent /nonexistent | sed '/^knowhow-generated$/d' | tr '\n' ' ' | sed 's/ $//')"
 expect_eq "a gateway edit skips the engine and every other crate" "lint-static lint-rust gateway" "$(select_for crates/lucidos-gateway/src/a.rs)"
+expect_eq "a gateway library edit tests that library and the gateway" "lint-static lint-rust crates gateway" \
+    "$(select_for crates/lucidos-gateway-base/src/auth.rs)"
+expect_eq "a storage library edit tests that library and the gateway" "lint-static lint-rust crates gateway" \
+    "$(select_for crates/lucidos-gateway-storage/src/trash.rs)"
 expect_eq "a small crate edit tests the small crates and the CLI above it" "lint-static lint-rust crates cli" "$(select_for crates/lucidos-capabilities/Cargo.toml)"
 expect_eq "a shared crate reaches every crate that depends on it" "lint-static lint-rust crates gateway cli app-lib eval core engine agents" \
     "$(select_for crates/lucidos-home/src/a.rs)"
@@ -273,7 +277,8 @@ expect_eq "installer: service.sh" "lint-static gateway install" "$(select_for sc
 for f in uninstall.sh scripts/lib/stage_runtime.sh \
     scripts/lib/stage_runtime_test.sh scripts/lib/stage_runtime_linux_smoke.sh \
     scripts/build-headless.sh scripts/lib/install_test.sh \
-    scripts/lib/headless_tarball.sh scripts/lib/install_common.sh; do
+    scripts/lib/headless_tarball.sh scripts/lib/install_common.sh \
+    scripts/sync-installer-libs.sh scripts/lib/sync_installer_libs_test.sh; do
     expect_eq "installer: $f" "lint-static install" "$(select_for "$f")"
 done
 for f in scripts/lib/stage_runtime_linux.py scripts/lib/stage_runtime_linux_test.py; do
@@ -327,7 +332,7 @@ expect_eq "ts already runs Vitest" "lint-static lint-rust crates eval core engin
 expect_eq "vitest stays selected on a >64KB path list under pipefail" "vitest" \
     "$(bash -c 'set -uo pipefail; source "$1"; { echo ".agents/rules/frontend.md"; awk "BEGIN { for (i = 0; i < 2000; i++) printf \"docs/plans/2026-01-01-long-plan-name-%04d-padding-to-exceed-pipe-buf.md\\n\", i }"; } | hs_select_suites "$2" "$3" "$4" "" "" "" "" "$5" "$6" | sed "/^knowhow-generated$/d" | tr "\n" " " | sed "s/ $//"' _ "$SCRIPT_DIR/harden_suites.sh" "$TMP/inputs" "$TMP/cli-inputs" "$TMP/vitest-inputs" "$TMP/sel-graph" "$TMP/sel-owners")"
 
-echo "the main-check setting"
+echo "the main-check coverage probe result"
 for v in here another-host; do
     if hs_main_check_covers "$v"; then pass "$v covers the round"; else fail "$v covers the round"; fi
 done
@@ -806,6 +811,11 @@ expect_eq "early agents with lucidos-agent-codex skips the codex driver modules"
 expect_eq "normal agents with lucidos-agent-codex skips nothing" \
     "./scripts/test-engine.sh --agents --package lucidos-agent-codex" \
     "$(command_for agents normal)"
+printf '%s\n' "voice::call::tests::a_reply" > "$CMD_STATE/agents.retry"
+expect_eq "agents retry keeps the reached extra engine packages" \
+    "./scripts/test-engine.sh --agents --package lucidos-agent-codex -- -- --exact voice::call::tests::a_reply" \
+    "$(command_for agents normal)"
+rm -f "$CMD_STATE/agents.retry"
 paths_are crates/lucidos-gateway/src/a.rs
 expect_eq "a gateway edit lints the gateway alone" "make lint-rust CLIPPY_SCOPE='-p lucidos-gateway'" "$(command_for lint-rust normal)"
 paths_are crates/lucidos-engine/src/a.rs
@@ -848,7 +858,7 @@ expect_eq "an explicit filter keeps all libraries alongside a module filter" \
     "$(command_for engine-touched normal)"
 paths_are crates/lucidos-home/src/a.rs
 expect_eq "a leaf-dependency edit lints each crate that reaches it" \
-    "make lint-rust CLIPPY_SCOPE='-p lucidos-agent-codex -p lucidos-agent-loop -p lucidos-agent-pi -p lucidos-agent-session -p lucidos-api -p lucidos-api-proxy -p lucidos-api-threads -p lucidos-app -p lucidos-chat -p lucidos-cli -p lucidos-content -p lucidos-core -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin -p lucidos-events -p lucidos-gateway -p lucidos-home -p lucidos-llm -p lucidos-llm-providers -p lucidos-local-token -p lucidos-runtime -p lucidos-snapshot -p lucidos-store -p lucidos-tools'" "$(command_for lint-rust normal)"
+    "make lint-rust CLIPPY_SCOPE='-p lucidos-agent-codex -p lucidos-agent-loop -p lucidos-agent-pi -p lucidos-agent-session -p lucidos-api -p lucidos-api-proxy -p lucidos-api-threads -p lucidos-app -p lucidos-chat -p lucidos-cli -p lucidos-content -p lucidos-core -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin -p lucidos-events -p lucidos-gateway -p lucidos-gateway-base -p lucidos-gateway-storage -p lucidos-home -p lucidos-llm -p lucidos-llm-providers -p lucidos-local-token -p lucidos-runtime -p lucidos-snapshot -p lucidos-store -p lucidos-tools'" "$(command_for lint-rust normal)"
 paths_are crates/lucidos-home/src/a.rs crates/lucidos-capabilities/src/a.rs crates/lucidos-agent-sandbox/src/a.rs
 expect_eq "reaching every member lints the workspace" "make lint-rust" "$(command_for lint-rust normal)"
 for p in Cargo.lock Cargo.toml .cargo/config.toml rust-toolchain.toml clippy.toml Makefile crates/vendor/x/src/lib.rs; do
@@ -862,7 +872,7 @@ paths_are crates/lucidos-capabilities/src/a.rs
 expect_eq "a small crate edit tests that crate" "cargo test --locked -p lucidos-capabilities" "$(command_for crates normal)"
 paths_are crates/lucidos-home/src/a.rs
 expect_eq "small crate tests that reach the executable use disposable Postgres" \
-    "./scripts/test-engine.sh --package-targets --package lucidos-engine-bin --package lucidos-home --package lucidos-local-token" \
+    "./scripts/test-engine.sh --package-targets --package lucidos-engine-bin --package lucidos-gateway-base --package lucidos-gateway-storage --package lucidos-home --package lucidos-local-token" \
     "$(command_for crates normal)"
 paths_are crates/lucidos-api/src/api/settings.rs
 expect_eq "the agents suite runs only the API library" "./scripts/test-engine.sh --agents" "$(command_for agents normal)"
@@ -1014,9 +1024,10 @@ echo "a retried suite runs only what failed"
 printf '%s\n' engine::a::tests::x engine::b::tests::y > "$CMD_STATE/engine.retry"
 expect_eq "engine tests by exact name" "./scripts/test-engine.sh --engine -- -- --exact engine::a::tests::x engine::b::tests::y" \
     "$(command_for engine early)"
+agents_full="$(command_for agents normal)"
 cp "$CMD_STATE/engine.retry" "$CMD_STATE/agents.retry"
 expect_eq "agent retries stay in the agents suite" \
-    "./scripts/test-engine.sh --agents -- -- --exact engine::a::tests::x engine::b::tests::y" \
+    "$agents_full -- -- --exact engine::a::tests::x engine::b::tests::y" \
     "$(command_for agents normal)"
 cp "$CMD_STATE/engine.retry" "$CMD_STATE/engine-filtered.retry"
 expect_eq "a filtered engine suite reruns by name too" \
@@ -1264,6 +1275,7 @@ mkdir -p "$REPO/crates/lucidos-engine/src" "$REPO/crates/lucidos-app/src" "$REPO
 # A stable fingerprint keeps suite fixtures independent of real Cargo writers.
 printf '#!/bin/sh\necho fixture-fingerprint\n' > "$REPO/scripts/codegen.sh"
 chmod +x "$REPO/scripts/codegen.sh"
+export HS_CODEGEN="$REPO/scripts/codegen.sh"
 echo "fn a() {}" > "$REPO/crates/lucidos-engine/src/a.rs"
 echo "export {}" > "$REPO/crates/lucidos-app/src/a.ts"
 git -C "$REPO" add -A && git -C "$REPO" commit -qm base
@@ -1292,6 +1304,7 @@ if [ -f "$d/$s.child" ]; then
     sleep 300 &
     echo $! > "$d/$s.childpid"
 fi
+while [ -f "$d/$s.hold" ]; do sleep 0.1; done
 [ -f "$d/$s.say" ] && cat "$d/$s.say"
 [ -f "$d/$s.killlane" ] && kill -9 "$(cat .lucidos/harden-suites/codegen-step.pid)"
 [ -f "$d/$s.sleep" ] && sleep "$(cat "$d/$s.sleep")"
@@ -1310,6 +1323,12 @@ exit 0
 EOF3
 chmod +x "$STUB_DIR/lucidos.sh"
 export HS_LUCIDOS_CMD="$STUB_DIR/lucidos.sh"
+cat > "$STUB_DIR/coverage.sh" << 'EOF'
+#!/bin/bash
+cat "$(dirname "$0")/coverage.answer"
+EOF
+chmod +x "$STUB_DIR/coverage.sh"
+export HS_MAIN_CHECK_COVERAGE_CMD="$STUB_DIR/coverage.sh"
 export HARDEN_TIER=full
 
 # The build memory gate, stubbed so no test reads the real host. It records
@@ -1326,13 +1345,14 @@ export HS_MEMORY_GATE_CMD="$STUB_DIR/gate.sh"
 hs() { (cd "$REPO" && bash "$CLI" "$@"); }
 reset_stub() { rm -f "$STUB_DIR"/*.rc "$STUB_DIR"/*.sleep "$STUB_DIR"/*.child "$STUB_DIR"/*.ran \
     "$STUB_DIR"/*.pgid "$STUB_DIR"/*.incremental "$STUB_DIR"/*.childpid "$STUB_DIR"/*.killlane "$STUB_DIR"/driver.notests "$STUB_DIR"/gate.calls "$STUB_DIR"/*.say \
-    "$STUB_DIR"/select.fail "$STUB_DIR"/select.out "$STUB_DIR"/select.hold "$STUB_DIR"/events "$TMP"/repo*/.lucidos/harden-retry "$TMP"/repo*/.lucidos/harden-retry-base "$TMP"/repo*/.lucidos/harden-carried "$TMP"/repo*/.lucidos/harden-included-suites; }
-# A loaded host can spend many seconds before the stub engine spawns its child.
-# A stop sent before then tests a refusal or a spawn race, not a stopped suite.
-await_engine_child() {
-    for _ in $(seq 1 1200); do [ -s "$STUB_DIR/engine.childpid" ] && break; sleep 0.1; done
-    expect_eq "the engine child started" yes "$([ -s "$STUB_DIR/engine.childpid" ] && echo yes)"
+    "$STUB_DIR"/select.fail "$STUB_DIR"/select.out "$STUB_DIR"/*.hold "$STUB_DIR"/events "$TMP"/repo*/.lucidos/harden-retry "$TMP"/repo*/.lucidos/harden-retry-base "$TMP"/repo*/.lucidos/harden-carried "$TMP"/repo*/.lucidos/harden-included-suites; }
+# A loaded host can spend many seconds before a stub writes its marker.
+# An action taken before then tests a refusal or a spawn race instead.
+await_file() { # <path>
+    for _ in $(seq 1 1200); do [ -s "$1" ] && break; sleep 0.1; done
+    expect_eq "$(basename "$1") was written" yes "$([ -s "$1" ] && echo yes)"
 }
+await_engine_child() { await_file "$STUB_DIR/engine.childpid"; }
 commit_file() { # <relpath> <content>
     mkdir -p "$REPO/$(dirname "$1")"
     echo "$2" > "$REPO/$1"
@@ -1346,7 +1366,7 @@ if ( : >&8 ) 2>/dev/null; then exit 99; fi
 printf 'cheap\n' >> "$(dirname "$0")/cheap.calls"
 if [ -f "$(dirname "$0")/cheap.sleep" ]; then
     echo $$ > "$(dirname "$0")/cheap.pid"
-    touch "$(dirname "$0")/cheap.entered"
+    echo entered > "$(dirname "$0")/cheap.entered"
     sleep 30
 fi
 exit "$(cat "$(dirname "$0")/cheap.rc" 2>/dev/null || echo 0)"
@@ -1377,7 +1397,7 @@ echo preserved > "$REPO/.lucidos/harden-suites/old-evidence"
 touch "$STUB_DIR/cheap.sleep"
 hs start > "$TMP/startup.out" 2>&1 &
 startup_job=$!
-for _ in $(seq 1 100); do [ -f "$STUB_DIR/cheap.entered" ] && break; sleep 0.1; done
+await_file "$STUB_DIR/cheap.entered"
 out="$(hs verdict)"
 expect_eq "pending startup has no stale verdict" 3 "$?"
 expect_has "pending startup is visible" "startup gates" "$out"
@@ -1397,7 +1417,7 @@ reset_stub
 touch "$STUB_DIR/cheap.sleep"
 (cd "$REPO" && exec bash "$CLI" start) > "$TMP/killed-start.out" 2>&1 &
 startup_job=$!
-for _ in $(seq 1 100); do [ -f "$STUB_DIR/cheap.entered" ] && break; sleep 0.1; done
+await_file "$STUB_DIR/cheap.entered"
 supervisor="$startup_job"
 old_gate="$(cat "$STUB_DIR/cheap.pid")"
 # exec makes this the exact CLI pid, including on Bash 3.2.
@@ -1622,6 +1642,7 @@ expect_has "selects lint, engine and ts" "Suites (normal): lint-static lint-rust
 out="$(hs wait --budget 20)"
 rc=$?
 expect_eq "wait exit" 0 "$rc"
+expect_eq "no coverage answer records off" off "$(cat "$REPO/.lucidos/harden-suites/main-check-setting")"
 expect_has "engine passes" "engine PASS" "$out"
 expect_has "ts passes" "ts PASS" "$out"
 expect_eq "run shares the caller's process group" "$(ps -o pgid= -p $$ | tr -d ' ')" "$(cat "$STUB_DIR/engine.pgid")"
@@ -1652,11 +1673,13 @@ expect_eq "the codegen step leads the lane" "start codegen-step" "$(grep -E '^st
 
 echo "explicit suites add coverage and survive retry and full rounds"
 reset_stub
-echo here > "$STUB_DIR/lucidos.answer"
+echo here > "$STUB_DIR/coverage.answer"
 printf '%s\n' 'running 1 test' 'test guard_tests::fixture ... ok' > "$STUB_DIR/engine-touched.say"
 echo 1 > "$STUB_DIR/gateway.rc"
 hs start --include-suite gateway --include-suite gateway > "$TMP/out" 2>&1
-expect_eq "repeatable includes are accepted" 0 "$?"
+rc=$?
+[ "$rc" -eq 0 ] || cat "$TMP/out"
+expect_eq "repeatable includes are accepted" 0 "$rc"
 expect_eq "included cargo suite executes once" 1 "$(cat "$STUB_DIR/gateway.ran" 2>/dev/null | wc -l | tr -d ' ')"
 expect_eq "included cargo work shares the serial lane" "" "$(lane_overlaps "$STUB_DIR/events")"
 expect_has "automatic suites remain selected" lint-rust "$(cat "$REPO/.lucidos/harden-suites/suites")"
@@ -1683,7 +1706,7 @@ expect_eq "invalid request leaves evidence intact" "$before" "$(cat "$REPO/.luci
 expect_eq "invalid request never replaces the run directory" retained "$(cat "$REPO/.lucidos/harden-suites/evidence-sentinel")"
 hs start --include-suite > /dev/null 2>&1
 expect_eq "missing include argument is refused" 1 "$?"
-rm -f "$STUB_DIR/lucidos.answer"
+rm -f "$STUB_DIR/coverage.answer"
 hs start --include-suite gateway > /dev/null 2>&1
 expect_eq "uncovered selection also runs the include once per start" 4 "$(wc -l < "$STUB_DIR/gateway.ran" | tr -d ' ')"
 hs wait --budget 20 > /dev/null
@@ -1812,7 +1835,7 @@ echo 3 > "$STUB_DIR/engine.sleep"
 hs start > /dev/null 2>&1 &
 BG=$!
 # The edit waits for the engine suite to start: an earlier edit fails the start.
-for _ in $(seq 1 100); do [ -f "$STUB_DIR/engine.ran" ] && break; sleep 0.2; done
+await_file "$STUB_DIR/engine.ran"
 cp "$REPO/crates/lucidos-engine/src/a.rs" "$TMP/a.rs.bak"
 echo "fn a() { 3; }" > "$REPO/crates/lucidos-engine/src/a.rs"
 wait $BG
@@ -1833,13 +1856,13 @@ expect_has "names ts" "ts FAIL" "$out"
 
 echo "a failing suite is reported while a slow one still runs"
 reset_stub
-echo here > "$STUB_DIR/lucidos.answer"
+echo here > "$STUB_DIR/coverage.answer"
 printf 'running 1 test\ntest guard_tests::example ... ok\n' > "$STUB_DIR/engine-touched.say"
 echo 1 > "$STUB_DIR/ts.rc"
 echo 30 > "$STUB_DIR/engine-touched.sleep"
 hs start > /dev/null 2>&1 &
 BG=$!
-for _ in $(seq 1 100); do [ -f "$STUB_DIR/engine-touched.ran" ] && break; sleep 0.2; done
+await_file "$STUB_DIR/engine-touched.ran"
 started=$SECONDS
 out="$(hs wait --budget 25)"
 rc=$?
@@ -1857,10 +1880,8 @@ commit_file crates/lucidos-app/src/interrupted.test.ts "test('fixed', () => {});
 rm -f "$STUB_DIR/ts.rc" "$STUB_DIR/engine-touched.ran"
 hs start > /dev/null 2>&1 &
 BG=$!
-for _ in $(seq 1 100); do
-    [ -f "$STUB_DIR/engine-touched.ran" ] && [ -f "$REPO/.lucidos/harden-suites/ts.exit" ] && break
-    sleep 0.2
-done
+await_file "$STUB_DIR/engine-touched.ran"
+await_file "$REPO/.lucidos/harden-suites/ts.exit"
 out="$(hs verdict)"
 expect_eq "passing ts with engine-touched still running cannot certify" 3 "$?"
 expect_has "ts has completed in the retry" "ts PASS" "$out"
@@ -1886,7 +1907,7 @@ hs wait --budget 20 > /dev/null
 expect_eq "finishing all obligations certifies the test-only fix" 0 "$?"
 expect_eq "completed lint is retained across repeated retries" 1 "$(wc -l < "$STUB_DIR/lint-static.ran" | tr -d ' ')"
 
-rm -f "$STUB_DIR/lucidos.answer"
+rm -f "$STUB_DIR/coverage.answer"
 
 echo "missing coverage without a failed suite remains owed"
 reset_stub
@@ -2038,8 +2059,7 @@ expect_has "says so" "driver FAIL ran no tests" "$out"
 
 echo "the driver runs in the background and wait joins it"
 reset_stub
-# Long enough that a loaded host's verdict call still sees it running.
-echo 20 > "$STUB_DIR/driver.sleep"
+touch "$STUB_DIR/driver.hold"
 hs start --include-suite driver > /dev/null 2>&1
 out="$(hs wait --budget 1)"
 expect_eq "a driver run past the budget: still running" 3 "$?"
@@ -2052,12 +2072,13 @@ expect_eq "a running driver is never a verdict" 3 "$?"
 expect_has "says so" "driver RUNNING" "$out"
 hs start > /dev/null 2>&1
 expect_eq "a running driver refuses a new start" 1 "$?"
+rm -f "$STUB_DIR/driver.hold"
 out="$(hs wait --budget 30)"
 expect_eq "the next wait joins the driver" 0 "$?"
 expect_has "driver passes" "driver PASS" "$out"
 expect_eq "the driver ran once" "ran" "$(cat "$STUB_DIR/driver.ran")"
 reset_stub
-echo 30 > "$STUB_DIR/driver.sleep"
+touch "$STUB_DIR/driver.hold"
 hs start --include-suite driver > /dev/null 2>&1
 hs wait --budget 1 > /dev/null
 hs stop > /dev/null
@@ -2177,7 +2198,7 @@ expect_eq "a plain mention without an anchor is not a read" "" "$(read_hits)"
 commit_file crates/x/src/c.rs 'fs::read_to_string("../../docs/adr/1.md")'
 expect_eq "a relative path is a read" "crates/x/src/c.rs 1" "$(read_hits)"
 git -C "$REPO" rm -q crates/x/src/c.rs && git -C "$REPO" commit -qm rm
-PINNED=crates/lucidos-engine/src/engine/frontend_refresh.rs
+PINNED=crates/lucidos-engine-boot/src/engine/frontend_refresh.rs
 commit_file "$PINNED" "$(printf 'include_str!("x");\n"see docs/plans/y.md"')"
 expect_eq "a pinned file at its count passes" "" "$(read_hits)"
 commit_file "$PINNED" "$(printf 'include_str!("x");\n"see docs/plans/y.md"\n"and docs/adr/z.md"')"
@@ -2273,12 +2294,38 @@ hs2 start > /dev/null 2>&1
 out="$(hs2 wait --budget 20)"
 expect_eq "a busy e2e lock passes the verdict (ADR 0541)" 0 "$?"
 expect_has "the row says it skipped, and why" "e2e-touched SKIP every e2e slot was busy" "$out"
+review="$REPO2/.lucidos/harden-review-head"
+git -C "$REPO2" rev-parse HEAD > "$review"
+cat > "$STUB_DIR/factory-evidence.sh" <<'EVIDENCE'
+#!/bin/sh
+printf '%s\n' "$*" >> "$(dirname "$0")/factory-evidence.log"
+EVIDENCE
+chmod +x "$STUB_DIR/factory-evidence.sh"
+certify2() { HS_FACTORY_EVIDENCE_CMD="$STUB_DIR/factory-evidence.sh" hs2 certify; }
+certify2 > /dev/null 2>&1
+expect_eq "a skipped suite cannot emit a certificate" 1 "$?"
+expect_eq "the skipped run emits nothing" '' "$(cat "$STUB_DIR/factory-evidence.log" 2>/dev/null)"
+reset_stub
+rm -rf "$REPO2/.lucidos/harden-carried" "$REPO2/.lucidos/harden-carried.untracked"
+hs2 start > /dev/null 2>&1
+hs2 wait --budget 20 > /dev/null
+certify2 > /dev/null 2>&1
+expect_eq "an exact reviewed and passing head emits" 0 "$?"
+expect_has "certificate binds the head, tier, reviewed head and suites" \
+    "hardening-pass feature $(cat "$review") full $(cat "$review")" "$(cat "$STUB_DIR/factory-evidence.log" 2>/dev/null)"
+git -C "$REPO2" rev-parse HEAD^ > "$review"
+certify2 > /dev/null 2>&1
+expect_eq "a stale review cannot emit a certificate" 1 "$?"
 reset_stub
 echo "$E2E_LOCK_BUSY_EXIT" > "$STUB_DIR/engine.rc"
 hs2 start > /dev/null 2>&1
 out="$(hs2 wait --budget 20)"
 expect_eq "the busy exit from a non-e2e suite still fails" 1 "$?"
 expect_has "and reads FAIL" "engine FAIL" "$out"
+git -C "$REPO2" rev-parse HEAD > "$review"
+certify2 > /dev/null 2>&1
+expect_eq "a failed suite cannot emit a certificate" 1 "$?"
+expect_eq "only the verified pass emitted" 1 "$(wc -l < "$STUB_DIR/factory-evidence.log" | tr -d ' ')"
 reset_stub
 echo 'export const label = "Open canvas now";' > "$REPO2/crates/lucidos-app/src/a.ts"
 git -C "$REPO2" commit -qam again
@@ -2557,8 +2604,15 @@ cat "$(dirname "$0")/$2" 2>/dev/null
 LANECLI
 chmod +x "$LANE_CLI/lucidos.sh"
 git -C "$LANE" rev-parse member-one member-two > "$LANE_CLI/reviewed-heads"
-lane_paths() { HS_LUCIDOS_CMD="$LANE_CLI/lucidos.sh" HS_MAIN_CHECK_COVERED="$1" \
-    hs_branch_paths "$LANE" "$SCRIPT_DIR/../harden-scope.sh" | sort -u | tr '\n' ' ' | sed 's/ $//'; }
+cat > "$LANE_CLI/scope.sh" << 'LANESCOPE'
+#!/bin/bash
+[ "$1" = --reviewed-heads ] || exit 1
+cat "$(dirname "$0")/reviewed-heads" 2>/dev/null
+LANESCOPE
+chmod +x "$LANE_CLI/scope.sh"
+lane_paths() { HS_LUCIDOS_CMD="$LANE_CLI/lucidos.sh" HS_REVIEWED_HEADS_CMD="$LANE_CLI/scope.sh" \
+    HS_MAIN_CHECK_COVERED="$1" hs_branch_paths "$LANE" "$SCRIPT_DIR/../harden-scope.sh" \
+    | sort -u | tr '\n' ' ' | sed 's/ $//'; }
 expect_eq "covered: only the resolution" "index.txt" "$(lane_paths 1)"
 expect_eq "uncovered: the whole branch diff" "index.txt one.txt two.txt" "$(lane_paths "")"
 git -C "$LANE" rev-parse member-one > "$LANE_CLI/reviewed-heads"

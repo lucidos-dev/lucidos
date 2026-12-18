@@ -725,18 +725,13 @@ pub async fn git_commit_no_edit(worktree_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// INVARIANT: Auto-commit changes in a worktree, preserving the harden marker if fresh.
+/// INVARIANT: Auto-commit dirty worktree files, re-stamping a fresh harden
+/// certificate only when the auto-commit changes no code or docs outside
+/// `docs/plans/` and engine-injected paths. Unreviewed edits made after
+/// hardening never inherit the previous commit's certificate.
 ///
-/// The auto-commit can create a new commit (e.g. .claude/ artifacts CC didn't
-/// commit), advancing HEAD and invalidating the harden marker even though
-/// /harden already reviewed the working tree. This function checks the marker
-/// BEFORE committing and re-stamps it afterward with the new HEAD SHA.
-///
-/// Short-circuits: if the worktree has no uncommitted files, no marker check
-/// is needed (HEAD won't move). `or_unknown(true)`, so an unanswerable
-/// `git status` takes the commit path rather than the short-circuit: against a
-/// clean tree the commit is a harmless no-op and the marker is re-stamped with
-/// the unchanged HEAD, while skipping would leave real edits uncommitted.
+/// Short-circuits when the worktree is clean. `or_unknown(true)` takes the
+/// commit path on an unreadable `git status` rather than dropping edits.
 pub async fn auto_commit_preserving_marker(
     pool: &sqlx::PgPool,
     worktree_path: &Path,
@@ -748,25 +743,47 @@ pub async fn auto_commit_preserving_marker(
     if !has_changes {
         return;
     }
-    let fresh_tier = match harden_marker(pool, repo_root, branch_name).await {
-        HardenMarker::Recorded {
-            fresh: true, tier, ..
-        } => Some(tier),
+    let old_head = current_head_sha(worktree_path).await;
+    let fresh_tier = match (
+        &old_head,
+        HardenCertificate::load(pool, repo_root, branch_name).await,
+    ) {
+        (Some(head), Some(cert)) if cert.covers(head, HardenTier::Fast) => Some(cert.tier()),
         _ => None,
     };
     stage_and_commit_logged(worktree_path, message).await;
-    if let Some(tier) = fresh_tier {
-        if let Some(sha) = current_head_sha(worktree_path).await {
-            if let Err(e) = record_hardened(pool, repo_root, branch_name, &sha, tier).await {
-                log_legacy!(
-                    "[Git] Failed to re-stamp hardened_branches for {}: {}",
-                    branch_name,
-                    e
-                );
-            } else {
-                log_legacy!("[Git] Re-stamped harden marker after auto-commit");
-            }
-        }
+    let (Some(old_head), Some(tier)) = (old_head, fresh_tier) else {
+        return;
+    };
+    let Some(new_head) = current_head_sha(worktree_path).await else {
+        return;
+    };
+    if new_head == old_head {
+        return;
+    }
+    if branch_head_sha(repo_root, branch_name).await.as_deref() != Some(new_head.as_str()) {
+        return;
+    }
+    let range = format!("{old_head}..{new_head}");
+    let Ok(committed) = changed_files_in_range(worktree_path, &range).await else {
+        return;
+    };
+    if !committed.iter().all(|path| is_plan_file(path)) {
+        log_legacy!(
+            "[Git] Not re-stamping harden marker on {} after auto-commit: {} non-plan file(s) changed",
+            branch_name,
+            committed.len()
+        );
+        return;
+    }
+    if let Err(e) = record_hardened(pool, repo_root, branch_name, &new_head, tier).await {
+        log_legacy!(
+            "[Git] Failed to re-stamp hardened_branches for {}: {}",
+            branch_name,
+            e
+        );
+    } else {
+        log_legacy!("[Git] Re-stamped harden marker after plan-only auto-commit");
     }
 }
 
@@ -839,6 +856,9 @@ pub async fn recover_no_commits_branch(
     change_files: &[String],
 ) -> Result<NoCommitsRecovery, Box<dyn std::error::Error + Send + Sync>> {
     match find_worktree_for_branch(repo_root, branch_name).await {
+        WorktreeLookup::Found(wt) if is_same_checkout(&wt, repo_root) => {
+            return Err(primary_checkout_refusal_message(branch_name, repo_root).into());
+        }
         WorktreeLookup::Found(wt) => {
             commit_worktree_or_err(&wt, "Coding agent changes (pre-apply auto-commit)")
                 .await

@@ -153,11 +153,18 @@ describe('the agent marks of a thread that ran on several backends', () => {
     expect(host.querySelector('.thread-row-agents')).toBeNull();
   });
 
-  it('draws the marks first-used on top, under a label naming both', () => {
+  it('draws the marks first-used on the left, under a label naming all of them', () => {
     mount(0, { codingAgents: ['claude-code', 'codex'], codingAgent: 'codex' });
     expect(glyphs()).toEqual(['claude', 'codex']);
     expect(host.querySelector('.thread-row-meta > .thread-row-agents')!.getAttribute('aria-label'))
       .toBe('Claude Code, then Codex');
+  });
+
+  it('keeps the first-use order across three backends', () => {
+    mount(0, { codingAgents: ['claude-code', 'copilot', 'pi'], codingAgent: 'pi' });
+    expect(glyphs()).toEqual(['claude', 'copilot', 'pi']);
+    expect(host.querySelector('.thread-row-agents')!.getAttribute('aria-label'))
+      .toBe('Claude Code, then Copilot, then Pi');
   });
 
   it('keeps the first-use order when Codex came first', () => {

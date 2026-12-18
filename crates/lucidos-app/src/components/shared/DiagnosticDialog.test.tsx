@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { render } from 'preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '../../api/client/_core';
 import type { DiagnosticOptions } from '../../api/client/diagnostics';
 import { ApprovalAttestationError } from '../../store/approvalKey';
 import { diagnosticDialog } from '../../store/diagnostics';
@@ -154,5 +155,44 @@ describe('DiagnosticDialog', () => {
         'pairing-remote-9',
       );
     });
+  });
+
+  it('shows the server failure reason without a raw status code prefix and stays retryable when unchanged', async () => {
+    clientMocks.diagnosticOptions.mockResolvedValue({
+      destinations: [
+        {
+          destination: { kind: 'workspace', workspace: 'dev' },
+          label: 'dev',
+          consent: 'Plaintext diagnostic bundle to dev',
+          unavailable: null,
+        },
+      ],
+      unreachable_gateways: [],
+      note_max_chars: 1000,
+      note_consent: 'Your note is included.',
+    });
+    const reason = 'Could not prepare the diagnostic bundle: the workspace engine timed out while collecting the diagnostic snapshot.';
+    clientMocks.sendDiagnostics.mockRejectedValue(
+      new ApiError(503, reason, { error: reason, changed: false }),
+    );
+    diagnosticDialog.value = { anchor: null, context: null };
+
+    render(<DiagnosticDialog />, host);
+    let sendBtn!: HTMLButtonElement;
+    await vi.waitFor(() => {
+      const btn = Array.from(host.querySelectorAll('.surface-foot button')).find(
+        (b) => b.textContent?.trim() === 'Send',
+      ) as HTMLButtonElement | undefined;
+      expect(btn?.disabled).toBe(false);
+      sendBtn = btn!;
+    });
+    sendBtn.click();
+
+    await vi.waitFor(() => {
+      const alertText = host.querySelector('[role="alert"]')?.textContent ?? '';
+      expect(alertText).toBe(reason);
+      expect(alertText).not.toMatch(/^503\b/);
+    });
+    expect(sendBtn.disabled).toBe(false);
   });
 });

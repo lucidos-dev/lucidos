@@ -16,6 +16,7 @@ fn user_question_asked_serialization() {
                 widget: None,
                 quiet: false,
                 quiet_reply: None,
+                emits: None,
             },
             QuestionOption {
                 id: "o2".into(),
@@ -25,12 +26,14 @@ fn user_question_asked_serialization() {
                 widget: None,
                 quiet: false,
                 quiet_reply: None,
+                emits: None,
             },
         ],
         worktree_path: Some("/tmp/cc-abc".into()),
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     };
     let v = serde_json::to_value(&event).unwrap();
@@ -134,6 +137,7 @@ fn user_question_asked_empty_options_skipped() {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     };
     let v = serde_json::to_value(&event).unwrap();
@@ -159,6 +163,7 @@ fn user_question_asked_event_type() {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     };
     assert_eq!(event.event_type(), "UserQuestionAsked");
@@ -177,6 +182,7 @@ fn user_question_asked_carries_multi_select() {
         multi_select: true,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     };
     let v = serde_json::to_value(&event).unwrap();

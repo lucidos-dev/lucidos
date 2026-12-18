@@ -91,3 +91,37 @@ async fn an_ordinary_row_records_nothing() {
     assert_eq!(stored_provenance(&pool, event_id).await, (None, None));
     teardown_test_db(&db).await;
 }
+
+#[tokio::test]
+async fn custom_emitters_cannot_write_factory_main_check_facts() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let actor = MessageOrigin::Device {
+        device_id: "test-device".into(),
+    };
+    let payload = serde_json::json!({"summary": "red", "check_id": Uuid::new_v4()});
+    for transient in [false, true] {
+        let refused = bus
+            .emit_domain_event(
+                "FactoryMainCheckFailed",
+                payload.clone(),
+                transient,
+                actor.clone(),
+                None,
+            )
+            .await;
+        assert!(refused.is_err());
+    }
+    let wake = bus
+        .emit_domain_event(
+            "FactoryMainCheckWorkflowCompleted",
+            payload,
+            false,
+            actor,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(wake.is_some());
+    teardown_test_db(&db).await;
+}

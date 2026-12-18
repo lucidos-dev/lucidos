@@ -200,6 +200,36 @@ export const PREF_REASONING_READ_DECISION = {
   fallback: "none",
 } as const;
 
+export const PREF_MODEL_PROSE_HANDOFF = {
+  key: "model_prose_handoff",
+  scope: "global",
+  type: "text",
+  fallback: "claude-haiku-5-5",
+} as const;
+
+export const PREF_REASONING_PROSE_HANDOFF = {
+  key: "reasoning_prose_handoff",
+  scope: "global",
+  type: "enum",
+  values: ["none", "low", "medium", "high", "xhigh", "max"],
+  fallback: "none",
+} as const;
+
+export const PREF_MODEL_VOICE_ANSWER_CHECK = {
+  key: "model_voice_answer_check",
+  scope: "global",
+  type: "text",
+  fallback: "claude-haiku-5-5",
+} as const;
+
+export const PREF_REASONING_VOICE_ANSWER_CHECK = {
+  key: "reasoning_voice_answer_check",
+  scope: "global",
+  type: "enum",
+  values: ["none", "low", "medium", "high", "xhigh", "max"],
+  fallback: "none",
+} as const;
+
 export const PREF_MODEL_WAKE_DECISION = {
   key: "model_wake_decision",
   scope: "global",
@@ -301,6 +331,13 @@ export const PREF_MODEL_VOICE_TRANSCRIBER = {
   scope: "global",
   type: "text",
   fallback: "gpt-transcribe",
+} as const;
+
+export const PREF_VOICE_LANGUAGE = {
+  key: "voice_language",
+  scope: "global",
+  type: "text",
+  fallback: "Automatic",
 } as const;
 
 export const PREF_VOICE_TALKER_VOICE = {
@@ -577,14 +614,6 @@ export const PREF_LANDING_SETTING = {
   fallback: "here",
 } as const;
 
-export const PREF_MAIN_CHECK_SETTING = {
-  key: "main_check_setting",
-  scope: "global",
-  type: "enum",
-  values: ["here", "another-host", "off"],
-  fallback: null,
-} as const;
-
 export const PREF_INTELLIGENCE_LADDER_CHAT = {
   key: "intelligence_ladder_chat",
   scope: "global",
@@ -668,6 +697,14 @@ export const PREF_PUSH_NOTIFICATIONS = {
   scope: "device",
   type: "enum",
   values: ["enabled", "declined"],
+  fallback: null,
+} as const;
+
+export const PREF_NOTIFY_WHEN_NEEDED_OFFER = {
+  key: "notify_when_needed_offer",
+  scope: "global",
+  type: "enum",
+  values: ["declined"],
   fallback: null,
 } as const;
 
@@ -781,7 +818,7 @@ export const PREF_MODEL_COMMAND_JUDGE = {
   key: "model_command_judge",
   scope: "global",
   type: "text",
-  fallback: "gemini-3.1-flash-lite",
+  fallback: "gemini-4-hydrogen",
 } as const;
 
 export const PREF_REASONING_COMMAND_JUDGE = {
@@ -815,6 +852,20 @@ export const PREF_JUDGMENT_MEMORY_FIND = {
 
 export const PREF_JUDGMENT_READ_DECISION = {
   key: "judgment_read_decision",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_JUDGMENT_PROSE_HANDOFF = {
+  key: "judgment_prose_handoff",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_JUDGMENT_VOICE_ANSWER_CHECK = {
+  key: "judgment_voice_answer_check",
   scope: "global",
   type: "text",
   fallback: null,
@@ -1081,7 +1132,7 @@ export const PREF_REASONING_CODEX = {
   key: "reasoning_codex",
   scope: "global",
   type: "enum",
-  values: ["low", "medium", "high", "xhigh", "max"],
+  values: ["low", "medium", "high", "xhigh", "max", "persistent"],
   fallback: "medium",
 } as const;
 
@@ -1175,6 +1226,10 @@ export const PREFERENCE_CATALOG = {
   "reasoning_memory_find": PREF_REASONING_MEMORY_FIND,
   "model_read_decision": PREF_MODEL_READ_DECISION,
   "reasoning_read_decision": PREF_REASONING_READ_DECISION,
+  "model_prose_handoff": PREF_MODEL_PROSE_HANDOFF,
+  "reasoning_prose_handoff": PREF_REASONING_PROSE_HANDOFF,
+  "model_voice_answer_check": PREF_MODEL_VOICE_ANSWER_CHECK,
+  "reasoning_voice_answer_check": PREF_REASONING_VOICE_ANSWER_CHECK,
   "model_wake_decision": PREF_MODEL_WAKE_DECISION,
   "reasoning_wake_decision": PREF_REASONING_WAKE_DECISION,
   "model_expected_wake_decision": PREF_MODEL_EXPECTED_WAKE_DECISION,
@@ -1189,6 +1244,7 @@ export const PREFERENCE_CATALOG = {
   "voice_enabled": PREF_VOICE_ENABLED,
   "model_voice_talker": PREF_MODEL_VOICE_TALKER,
   "model_voice_transcriber": PREF_MODEL_VOICE_TRANSCRIBER,
+  "voice_language": PREF_VOICE_LANGUAGE,
   "voice_talker_voice": PREF_VOICE_TALKER_VOICE,
   "voice_resident_sections": PREF_VOICE_RESIDENT_SECTIONS,
   "reasoning_conversation_summary": PREF_REASONING_CONVERSATION_SUMMARY,
@@ -1223,7 +1279,6 @@ export const PREFERENCE_CATALOG = {
   "cache_keep_alive_mode": PREF_CACHE_KEEP_ALIVE_MODE,
   "coding_agent_context_ceiling": PREF_CODING_AGENT_CONTEXT_CEILING,
   "landing_setting": PREF_LANDING_SETTING,
-  "main_check_setting": PREF_MAIN_CHECK_SETTING,
   "intelligence_ladder_chat": PREF_INTELLIGENCE_LADDER_CHAT,
   "long_prompt_share": PREF_LONG_PROMPT_SHARE,
   "agent-icon-colors": PREF_AGENT_ICON_COLORS,
@@ -1235,6 +1290,7 @@ export const PREFERENCE_CATALOG = {
   "theme": PREF_THEME,
   "autocorrect": PREF_AUTOCORRECT,
   "push_notifications": PREF_PUSH_NOTIFICATIONS,
+  "notify_when_needed_offer": PREF_NOTIFY_WHEN_NEEDED_OFFER,
   "backup_schedule": PREF_BACKUP_SCHEDULE,
   "backup_provider": PREF_BACKUP_PROVIDER,
   "backup_retention": PREF_BACKUP_RETENTION,
@@ -1255,6 +1311,8 @@ export const PREFERENCE_CATALOG = {
   "judgment_query_classification": PREF_JUDGMENT_QUERY_CLASSIFICATION,
   "judgment_memory_find": PREF_JUDGMENT_MEMORY_FIND,
   "judgment_read_decision": PREF_JUDGMENT_READ_DECISION,
+  "judgment_prose_handoff": PREF_JUDGMENT_PROSE_HANDOFF,
+  "judgment_voice_answer_check": PREF_JUDGMENT_VOICE_ANSWER_CHECK,
   "judgment_wake_decision": PREF_JUDGMENT_WAKE_DECISION,
   "judgment_expected_wake_decision": PREF_JUDGMENT_EXPECTED_WAKE_DECISION,
   "judgment_permission_answer": PREF_JUDGMENT_PERMISSION_ANSWER,

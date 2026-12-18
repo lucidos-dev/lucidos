@@ -1112,7 +1112,7 @@ async fn thread_archived_clears_is_saved() {
             .unwrap();
     assert!(
         !saved,
-        "ThreadArchived must clear is_saved so the row leaves the Saved section"
+        "ThreadArchived must clear is_saved so the row leaves the Pinned section"
     );
     assert_eq!(
         archive_state, "archived",

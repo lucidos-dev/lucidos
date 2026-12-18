@@ -94,6 +94,14 @@ describe('clampToOffered', () => {
       .toBe('xhigh');
   });
 
+  it('keeps persistent when offered and falls back to max when switching off Astra', () => {
+    const astra = [...CODING_AGENT, { value: 'persistent', label: 'Persistent' }];
+    const otherCodexModel = tierOptions(CODEX_MODELS[1].reasoningEfforts, astra);
+    expect(clampToOffered('persistent', astra)).toBe('persistent');
+    expect(clampToOffered('persistent', otherCodexModel)).toBe('max');
+    expect(clampToOffered('none', astra)).toBe('low');
+  });
+
   it('answers nothing when nothing is selected yet', () => {
     expect(clampToOffered(null, CODING_AGENT)).toBeNull();
   });

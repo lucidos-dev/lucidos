@@ -8,7 +8,9 @@ use uuid::Uuid;
 use crate::engine::http::workspace_client::{
     self, cross_workspace_http_client, CrossWorkspaceSpawn, WorkspaceCallCtx,
 };
-use crate::engine::thread_events::{ActorMode, EventChannel, EventMeta, SpawnVerdict, WakeMode};
+use crate::engine::thread_events::{
+    ActorMode, AnswerKind, EventChannel, EventMeta, SpawnVerdict, WakeMode,
+};
 use crate::engine::LucidosEngine;
 use crate::llm::tool_names as tn;
 use crate::triggers::{normalize_route_setting, validate_trigger_reasoning_effort};
@@ -120,7 +122,7 @@ pub(crate) fn pick_installed_coding_agent(
         (_, None) => Err(
             "No coding agent is installed on this machine, so no session can start. \
              Tell the user to install a coding agent or set a binary path in \
-             Settings › Coding Agents."
+             Settings → Coding Agents."
                 .to_string(),
         ),
     }
@@ -465,7 +467,10 @@ pub(super) impl LucidosEngine {
                     Err(e) => return failure(format!("Error: {e}")),
                 };
                 for (arg, owner) in [
-                    ("allowed_tools", "Settings › Coding agents › allowed tools"),
+                    (
+                        "allowed_tools",
+                        "Settings → Permissions → Coding agent permissions",
+                    ),
                     ("append_system_prompt", "the engine's own session prompt"),
                 ] {
                     if tool_args.get(arg).is_some_and(|v| !v.is_null()) {
@@ -497,6 +502,7 @@ pub(super) impl LucidosEngine {
                             tool_args,
                             &hook_args,
                             user_images.is_some_and(|images| !images.is_empty()),
+                            tool_use_id,
                             SpawnSource {
                                 thread_id,
                                 tool_called_event_id,
@@ -533,6 +539,7 @@ pub(super) impl LucidosEngine {
                     surface,
                     spawn_model.as_deref(),
                     spawn_effort.as_deref(),
+                    None,
                 )
                 .await
                 {
@@ -671,6 +678,12 @@ pub(super) impl LucidosEngine {
 
                 let caller_title = tool_args["title"].as_str();
                 let images = resolved_images.as_deref().or(user_images);
+                if let Err(error) = self
+                    .authorize_coding_agent_spawn(thread_id, tool_use_id)
+                    .await
+                {
+                    return failure(error);
+                }
                 let cc_thread_id = uuid::Uuid::new_v4();
                 let request = crate::engine::thread_queue::ThreadQueueRequest::CodingAgent {
                     hook_args,
@@ -717,17 +730,27 @@ pub(super) impl LucidosEngine {
                     Ok(r) => r,
                     Err(e) => return failure(format!("Error: {e}")),
                 };
-                if let Err(e) = crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
-                    self.pool(),
-                    &self.model_routes(),
-                    self.agent_registry(),
-                    crate::runtime::intelligence_ladder::LadderSurface::Chat,
-                    normalize_route_setting(tool_args["model"].as_str()).as_deref(),
-                    normalize_route_setting(tool_args["reasoning_effort"].as_str()).as_deref(),
-                )
-                .await
-                {
-                    return failure(format!("Error: {e}"));
+                let overrides = match sub_thread_route_overrides(tool_args, caller_route) {
+                    Ok(overrides) => overrides,
+                    Err(e) => return failure(format!("Error: {e}")),
+                };
+                let requested = normalize_route_setting(tool_args["model"].as_str()).is_some()
+                    || normalize_route_setting(tool_args["reasoning_effort"].as_str()).is_some();
+                if requested {
+                    if let Err(e) =
+                        crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
+                            self.pool(),
+                            &self.model_routes(),
+                            self.agent_registry(),
+                            crate::runtime::intelligence_ladder::LadderSurface::Chat,
+                            overrides.model.as_deref(),
+                            overrides.reasoning_effort.as_deref(),
+                            overrides.provider.as_deref(),
+                        )
+                        .await
+                    {
+                        return failure(format!("Error: {e}"));
+                    }
                 }
                 let (parent_thread_id, spawning_event_id) =
                     relation.spawn_linkage(thread_id, tool_called_event_id);
@@ -750,11 +773,6 @@ pub(super) impl LucidosEngine {
                         }
                         Ok(_) => {
                             let child_thread_id = uuid::Uuid::new_v4();
-                            let overrides =
-                                match sub_thread_route_overrides(tool_args, caller_route) {
-                                    Ok(overrides) => overrides,
-                                    Err(e) => return failure(format!("Error: {e}")),
-                                };
                             // INVARIANT: Resolved and clamped now, so the child's eager
                             // MessageReceived stamps the route it runs on.
                             let route = crate::engine::port_adapters::chat_port(self)
@@ -878,7 +896,16 @@ pub(super) impl LucidosEngine {
                     .call_tool(thread_id, &server_id, &mcp_tool_name, tool_args.clone())
                     .await
                 {
-                    Ok((result, _, _)) => ToolExecutionOutcome::success_data(result),
+                    Ok((output, _, _)) => match tokio::task::spawn_blocking(move || {
+                        super::mcp_content::render_mcp_output(output)
+                    })
+                    .await
+                    {
+                        Ok(content) => ToolExecutionOutcome::External(content),
+                        Err(e) => ToolExecutionOutcome::error(format!(
+                            "Error: MCP tool result could not be read: {e}"
+                        )),
+                    },
                     Err(e) => {
                         ToolExecutionOutcome::error(format!("Error: MCP tool call failed: {e}"))
                     }
@@ -886,6 +913,85 @@ pub(super) impl LucidosEngine {
             )
         } else {
             None
+        }
+    }
+
+    async fn authorize_coding_agent_spawn(
+        &self,
+        thread_id: Uuid,
+        tool_use_id: &str,
+    ) -> Result<(), String> {
+        use crate::engine::agent_question::QuestionAsker;
+        use crate::engine::ports::agent_session::{
+            describe_spawn_refusal, spawn_provenance, trigger_start_card, SpawnRefusal,
+        };
+        use crate::engine::thread_events::permission::PermissionChoice;
+        let mut asked = std::collections::HashSet::new();
+        loop {
+            let (refusal, card) = {
+                let _guard = self.trigger_write_lock().lock().await;
+                let provenance = spawn_provenance(self.pool(), thread_id).await;
+                let Some(refusal) =
+                    describe_spawn_refusal(self.pool(), provenance, &self.trigger_configs).await
+                else {
+                    return Ok(());
+                };
+                let card = match &refusal {
+                    SpawnRefusal::UngrantedTrigger { trigger_id, .. }
+                        if asked.insert(trigger_id.clone()) =>
+                    {
+                        trigger_start_card(&self.trigger_configs, thread_id, trigger_id, false)
+                    }
+                    _ => None,
+                };
+                (refusal, card)
+            };
+            let Some(card) = card else {
+                return Err(format!("Error: {refusal}"));
+            };
+            let question_id = format!(
+                "{tool_use_id}:trigger-start:{}",
+                card.breadth
+                    .as_deref()
+                    .expect("trigger start card has a trigger")
+            );
+            let (words, mut request) = card.into_parts();
+            request.prepared = Some(question_id.clone());
+            let outcome = self
+                .walk_question_batch(
+                    thread_id,
+                    &question_id,
+                    &words.questions(),
+                    None,
+                    QuestionAsker {
+                        cc_session_id: String::new(),
+                        channel: EventChannel::Chat,
+                        permission_request: Some(request.clone()),
+                        prepared_card: None,
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    format!("Error: Could not ask for coding agent permission: {error}")
+                })?;
+            let answer = outcome
+                .answer_kinds
+                .into_iter()
+                .next()
+                .and_then(|kind| serde_json::from_value::<AnswerKind>(kind).ok());
+            let allowed = match answer {
+                Some(AnswerKind::Selected { option_id }) => matches!(
+                    request.choices.get(&option_id),
+                    Some(
+                        PermissionChoice::Grant { .. }
+                            | PermissionChoice::GrantTriggerCodingAgent { .. }
+                    )
+                ),
+                _ => false,
+            };
+            if !allowed {
+                return Err("Error: The coding agent start was declined.".into());
+            }
         }
     }
 
@@ -899,6 +1005,7 @@ pub(super) impl LucidosEngine {
         tool_args: &serde_json::Value,
         hook_args: &crate::core::event_hooks::HookArgs,
         has_current_images: bool,
+        tool_use_id: &str,
         source: SpawnSource,
     ) -> ToolExecutionOutcome {
         if matches!(relation, Relation::Child(_)) {
@@ -964,20 +1071,21 @@ pub(super) impl LucidosEngine {
             model: tool_args.get("model").and_then(|v| v.as_str()),
             reasoning_effort: tool_args.get("reasoning_effort").and_then(|v| v.as_str()),
         };
-        let verdict = crate::engine::ports::agent_session::thread_spawn_verdict(
-            self.event_bus.pool(),
-            &self.trigger_configs,
-            source.thread_id,
-        );
         let Some(target) = target else {
-            let verdict = verdict.await;
-            if let SpawnVerdict::Refused { reason } = &verdict {
-                return ToolExecutionOutcome::error(format!("Error: {reason}"));
+            if let Err(error) = self
+                .authorize_coding_agent_spawn(source.thread_id, tool_use_id)
+                .await
+            {
+                return ToolExecutionOutcome::error(error);
             }
             let thread_id = Uuid::new_v4();
             let request = remote_coding_agent_request(target_ws, thread_id, spawn, &ctx);
-            return match send_outbound_operation(request, source.thread_id, verdict.to_header())
-                .await
+            return match send_outbound_operation(
+                request,
+                source.thread_id,
+                SpawnVerdict::Allowed.to_header(),
+            )
+            .await
             {
                 Ok(reply) => remote_coding_agent_reply(
                     reply.status,
@@ -1029,6 +1137,12 @@ pub(super) impl LucidosEngine {
             reasoning_effort: reasoning_effort.as_deref(),
             ..spawn
         };
+        if let Err(error) = self
+            .authorize_coding_agent_spawn(source.thread_id, tool_use_id)
+            .await
+        {
+            return ToolExecutionOutcome::error(error);
+        }
         match crate::engine::http::workspace_client::spawn_coding_agent_in_workspace(
             cross_workspace_http_client(),
             &target,
@@ -1036,7 +1150,7 @@ pub(super) impl LucidosEngine {
             &ctx,
             &target.proto,
             crate::core::base_path::gateway_port().as_deref(),
-            &verdict.await,
+            &SpawnVerdict::Allowed,
         )
         .await
         {
@@ -1059,24 +1173,19 @@ pub(super) impl LucidosEngine {
         tool_use_id: &str,
         tool_args: &serde_json::Value,
         meta: &EventMeta,
+        prepared: crate::engine::permission::prepare::PreparedAsk,
     ) -> ChatAskOutcome {
-        let questions = tool_args
+        let original = tool_args
             .get("questions")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
+            .unwrap_or(&serde_json::Value::Null);
+        let questions = prepared.questions(original).clone();
         if !questions.is_array() {
             return ChatAskOutcome::failed(
                 "Error: `questions` must be an array of question objects",
             );
         }
 
-        use crate::engine::permission::prepare::{prepared_ask, PreparedAsk};
-        let (questions, permission_request) =
-            match prepared_ask(self.pool(), thread_id, &questions).await {
-                Ok(PreparedAsk::Ordinary) => (questions, None),
-                Ok(PreparedAsk::Request { request, questions }) => (questions, Some(request)),
-                Err(refusal) => return ChatAskOutcome::failed(format!("Error: {refusal}")),
-            };
+        let (permission_request, prepared_card) = prepared.into_binding();
 
         use crate::engine::agent_question::{card_message, CardMessage};
         let message = card_message(tool_args).map(|text| CardMessage { text, meta });
@@ -1090,6 +1199,7 @@ pub(super) impl LucidosEngine {
                     cc_session_id: String::new(),
                     channel: EventChannel::Chat,
                     permission_request,
+                    prepared_card,
                 },
             )
             .await;

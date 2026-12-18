@@ -145,7 +145,7 @@ pub(crate) impl LucidosEngine {
             return Ok("No unread notifications to mark read.".to_string());
         }
         Ok(format!(
-            "[ACTION COMPLETED] Marked {} notification(s) read; inbox is clear.",
+            "[ACTION COMPLETED] Marked {} notification(s) read in the Notifications panel.",
             count
         ))
     }

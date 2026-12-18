@@ -228,6 +228,34 @@
     overscroll-behavior: contain;
 }
 
+.approval-oob-copy-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+    padding: var(--space-sm) var(--space-sm) var(--space-sm) var(--space-md);
+    margin-block-end: var(--space-sm);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-control);
+    background: var(--bg-secondary);
+}
+
+.approval-oob-copy-row code {
+    overflow-wrap: anywhere;
+    user-select: all;
+}
+
+.approval-webauthn-reenroll {
+    display: inline-block;
+    margin-block-start: var(--space-sm);
+    font-size: var(--font-size-sm);
+}
+
+.approval-webauthn-reenroll:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
 .confirm-message {
     color: var(--text-primary);
     font-size: var(--font-size-md);

@@ -293,9 +293,25 @@ test('first observed live only affects the reported timestamp', () => {
 
 test('rework counts reverts, failed applies and red main checks', () => {
   const { events, observed_at } = load('two-changes');
-  const red = { seq: 99, at: '2026-11-02T13:00:00Z', type: 'MainCheckFailed', thread: null, data: {} };
-  const board = buildScoreboard([...events, red], { observedAt: observed_at, days: 7 });
-  assert.deepEqual(board.rework, { reverted: 1, apply_failed: 0, main_check_failed: 1 });
+  const red = { seq: 99, at: '2026-11-02T13:00:00Z', type: 'MainCheckFailed', thread: null, data: { check_id: 'one' } };
+  const duplicate = { ...red, seq: 100, type: 'FactoryMainCheckFailed', thread: 'trigger' };
+  const next = { ...duplicate, seq: 101, data: { check_id: 'two' } };
+  const stalePass = { ...duplicate, seq: 102, type: 'FactoryMainCheckPassed' };
+  const board = buildScoreboard([...events, next, duplicate, red, stalePass], { observedAt: observed_at, days: 7 });
+  assert.deepEqual(board.rework, { reverted: 1, apply_failed: 0, main_check_failed: 2 });
+});
+
+test('scoreboard change rows include red main commit ranges when recorded', () => {
+  const events = [
+    { seq: 1, at: '2026-11-02T10:00:00Z', type: 'FactoryMainCheckFailed', thread: 'trigger', data: { check_id: 'red-1', from_sha: 'aaaa111', to_sha: 'bbbb222' } },
+    { seq: 2, at: '2026-11-02T10:05:00Z', type: 'ChangeProposed', thread: 'thread-a', data: { change_id: 'change-a', content: 'code', hardened: true } },
+    { seq: 3, at: '2026-11-02T10:15:00Z', type: 'FactoryMainCheckPassed', thread: 'trigger', data: { check_id: 'green-1', from_sha: 'bbbb222', to_sha: 'cccc333' } },
+    { seq: 4, at: '2026-11-02T10:20:00Z', type: 'ChangeApplied', thread: 'thread-a', data: { change_id: 'change-a', content: 'code' } },
+  ];
+  const board = buildScoreboard(events, { observedAt: '2026-11-02T11:00:00Z', days: 7 });
+  assert.deepEqual(board.changes[0].red_main, [
+    { start: '2026-11-02T10:05:00.000Z', end: '2026-11-02T10:15:00.000Z', from_sha: 'aaaa111', to_sha: 'bbbb222' },
+  ]);
 });
 
 test('a revert inside the window counts even when its change landed before it', () => {

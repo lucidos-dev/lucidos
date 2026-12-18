@@ -11,9 +11,10 @@ use super::actor::{owner_attestation, require_user_actor, OwnerAttestation};
 use super::error::ApiError;
 use super::owner_door::unattested;
 use super::permission_requests::{
-    calling_agent_thread, ladder_ask, permission_required, prepare, restore_spent, spend_live_once,
-    LADDER_BREADTH,
+    calling_agent_thread, ladder_ask, ladder_breadth, permission_required, prepare, restore_spent,
+    spend_live_once, LADDER_BREADTH,
 };
+use super::workspace_operations::OPERATION_NOT_SENT;
 use super::{ApiResult, AppState};
 use crate::engine::permission::{thread_user, Action};
 use crate::engine::thread_events::MessageOrigin;
@@ -156,6 +157,11 @@ pub(crate) async fn ladder_edit_gate(
     headers: &HeaderMap,
 ) -> Result<LadderEditGate, ApiError> {
     let actor = require_user_actor(headers, &state.pool, None).await?;
+    // INVARIANT: an owning-agent act already spent the owner's grant in its
+    // source workspace, and only a verified act from the creator scopes it.
+    if crate::api_shared::owning_agent().is_some() {
+        return Ok(LadderEditGate::Act { actor, spent: None });
+    }
     match owner_attestation(headers) {
         OwnerAttestation::Owner => Ok(LadderEditGate::Act { actor, spent: None }),
         OwnerAttestation::Agent => {
@@ -211,8 +217,72 @@ pub(crate) async fn ask_to_edit_ladder(
     caller: uuid::Uuid,
     reason: &str,
 ) -> Result<Response, ApiError> {
-    let request_id = prepare(&state.engine.event_bus, caller, ladder_ask(reason)?).await?;
+    let request_id = prepare(&state.engine.event_bus, caller, ladder_ask(None, reason)?).await?;
     Ok(permission_required(&request_id))
+}
+
+/// What the source engine does with an agent's ladder edit routed to
+/// another workspace, before it forwards anything.
+pub(crate) enum RoutedLadderEdit {
+    /// A grant for that workspace paid. An Allow once names its permission.
+    Forward(Option<uuid::Uuid>),
+    /// No grant: the owner's card is prepared, and this reply names it.
+    Asked(Response),
+}
+
+/// Spend the caller's grant to edit `workspace`'s ladders, or ask for one.
+/// A grant for this workspace's own ladders, or another's, never pays.
+pub(crate) async fn routed_ladder_edit_grant(
+    state: &AppState,
+    caller: uuid::Uuid,
+    workspace: &str,
+    reason: &str,
+) -> Result<RoutedLadderEdit, ApiError> {
+    let bus = &state.engine.event_bus;
+    let breadth = ladder_breadth(Some(workspace))?;
+    let action = Action::EditIntelligenceLadder;
+    if let Some(once) = spend_live_once(bus, &thread_user(caller), action, &breadth).await {
+        return Ok(RoutedLadderEdit::Forward(once));
+    }
+    let request_id = prepare(bus, caller, ladder_ask(Some(workspace), reason)?).await?;
+    Ok(RoutedLadderEdit::Asked(permission_required(&request_id)))
+}
+
+/// Give the Allow once back when the target refused the edit. A server
+/// error leaves the outcome uncertain, so it keeps the grant spent.
+pub(crate) async fn settle_routed_ladder_edit(
+    state: &AppState,
+    caller: uuid::Uuid,
+    once: Option<uuid::Uuid>,
+    status: axum::http::StatusCode,
+    body: &[u8],
+) -> Result<(), ApiError> {
+    let Some(permission) = once else {
+        return Ok(());
+    };
+    let declined = status.is_success()
+        && serde_json::from_slice::<serde_json::Value>(body)
+            .is_ok_and(|reply| reply["success"] == serde_json::Value::Bool(false));
+    if status.is_client_error() || declined {
+        restore_spent(&state.engine.event_bus, caller, permission).await?;
+    }
+    Ok(())
+}
+
+/// Give the Allow once back when the edit never left this engine. Any other
+/// failure may have reached the target, so it keeps the grant spent.
+pub(crate) async fn restore_unsent_routed_ladder_edit(
+    state: &AppState,
+    caller: uuid::Uuid,
+    once: Option<uuid::Uuid>,
+    error: &ApiError,
+) -> Result<(), ApiError> {
+    match once {
+        Some(permission) if error.reason == Some(OPERATION_NOT_SENT) => {
+            restore_spent(&state.engine.event_bus, caller, permission).await
+        }
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Serialize)]

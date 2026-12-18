@@ -6,11 +6,13 @@
 //! journal holds no committed recovery copy of.
 
 use super::{stop_engine_process, GatewayState};
-use crate::cleanup_audit::{Actor, Audit};
-use crate::error::ApiError;
-use crate::registry::Workspace;
-use crate::trash::{Entry, Phase};
-use crate::{postgres, stack, BoxError};
+use crate::stack;
+use lucidos_gateway_base::cleanup_audit::{Actor, Audit};
+use lucidos_gateway_base::error::ApiError;
+use lucidos_gateway_base::registry::Workspace;
+use lucidos_gateway_base::BoxError;
+use lucidos_gateway_storage::postgres;
+use lucidos_gateway_storage::trash::{Entry, Phase};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -26,7 +28,7 @@ pub(super) struct PostgresDeletion<'a>(pub(super) &'a GatewayState);
 
 impl DeletionDatabase for PostgresDeletion<'_> {
     async fn exists(&self, ws: &Workspace) -> Result<bool, BoxError> {
-        let backend = self.0.inner.pg_backend.clone();
+        let backend = self.0.inner.storage.pg_backend.clone();
         let app_data = self.0.app_data().to_owned();
         let database = postgres::database_name(&ws.id)?;
         tokio::task::spawn_blocking(move || {
@@ -36,7 +38,7 @@ impl DeletionDatabase for PostgresDeletion<'_> {
     }
 
     async fn dump(&self, ws: &Workspace, path: PathBuf) -> Result<(), BoxError> {
-        let backend = self.0.inner.pg_backend.clone();
+        let backend = self.0.inner.storage.pg_backend.clone();
         let app_data = self.0.app_data().to_owned();
         let id = ws.id.clone();
         tokio::task::spawn_blocking(move || postgres::cleanup_dump(&backend, &app_data, &id, &path))
@@ -44,7 +46,7 @@ impl DeletionDatabase for PostgresDeletion<'_> {
     }
 
     async fn mark_original(&self, ws: &Workspace, operation: String) -> Result<(), BoxError> {
-        let backend = self.0.inner.pg_backend.clone();
+        let backend = self.0.inner.storage.pg_backend.clone();
         let app_data = self.0.app_data().to_owned();
         let id = ws.id.clone();
         tokio::task::spawn_blocking(move || {
@@ -77,7 +79,7 @@ impl GatewayState {
             .filter(|other| other.id != ws.id)
             .cloned()
             .collect::<Vec<_>>();
-        crate::cleanup::registered_resources(&others, self.app_data(), peers)?
+        lucidos_gateway_storage::cleanup::registered_resources(&others, self.app_data(), peers)?
             .require_unowned(dir, &postgres::database_name(&ws.id)?)
     }
 
@@ -149,7 +151,7 @@ impl GatewayState {
             if reg.contains(id) {
                 let mut updated = reg.clone();
                 updated.remove(id)?;
-                updated.save(&self.inner.registry_path)?;
+                updated.save(&self.inner.storage.registry_path)?;
                 *reg = updated;
             }
         }
@@ -373,13 +375,13 @@ mod tests {
         let (state, _temp, dir, id) = interrupted_delete(Phase::Prepared).await;
         assert!(state.snapshot_restore_blocks("personal"));
         let finishable = |state: &GatewayState| {
-            crate::trash::list(state.app_data())
+            lucidos_gateway_storage::trash::list(state.app_data())
                 .unwrap()
                 .iter()
                 .any(|row| row.id == id && row.finish_available)
         };
         assert!(finishable(&state));
-        assert!(crate::trash::list(state.app_data())
+        assert!(lucidos_gateway_storage::trash::list(state.app_data())
             .unwrap()
             .iter()
             .any(|row| row.id == id && row.database_backup));

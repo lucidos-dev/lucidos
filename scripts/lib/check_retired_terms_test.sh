@@ -121,6 +121,34 @@ class GateTests(unittest.TestCase):
         self.put('current.md', '`old term` and old term')
         self.assertIn('1 unqualified mentions', self.run_gate(1))
 
+    def test_canonical_ui_vocabulary_rules(self):
+        registry = CHECK.parents[1] / 'docs' / 'retired-terms.tsv'
+        rules = [line for line in registry.read_text().splitlines()
+                 if line.endswith('-canonical-ui-vocabulary-and-settings-paths.md')]
+        self.assertEqual(len(rules), 8)
+        for rule in rules:
+            self.put(rule.split('\t')[2], '# Decision')
+        self.put('docs/retired-terms.tsv', '\n'.join(rules) + '\n')
+        self.put('current.md', '\n'.join((
+            '**Move to Current**', 'Pinned section', 'Current and Pinned',
+            'Notifications panel', 'notification detail', 'Diagnostic inbox',
+            "archive_state = 'inbox' row", 'IMAP INBOX', 'ThreadUnarchived',
+            'Auto-answer coding-agent cards', 'Settings → Coding Agents',
+            'Settings → System → Environment Variables', 'Settings → Appearance & Behavior',
+            'Settings → Appearance &amp; Behavior', 'Settings → Models → Background tasks → Command judge',
+        )))
+        self.run_gate(0)
+        for obsolete in (
+            '**Un' + 'archive**', 'Saved' + ' section', 'Current and ' + 'Saved',
+            'notification ' + 'inbox', 'inbox ' + 'modal', 'inbox ' + 'detail',
+            'inbox ' + 'notice', 'inbox ' + 'badge', 'Answer ' + 'coding-agent questions',
+            'Settings → ' + 'Coding agents', 'Settings → System → ' + 'Environment variables',
+            'Settings → ' + 'Appearance', 'Settings → Models → ' + 'Command judge',
+        ):
+            with self.subTest(obsolete=obsolete):
+                self.put('current.md', obsolete)
+                self.assertIn('current.md:1:', self.run_gate(1))
+
     def test_working_copy_of_tracked_file_is_checked(self):
         (self.root / 'current.md').write_text('old term')
         self.run_gate(1)

@@ -27,6 +27,12 @@ pub struct ApiUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modality: Option<ModalityUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_session_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_incomplete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<crate::llm::ServiceTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_1h_tokens: Option<u32>,
@@ -53,6 +59,15 @@ impl ApiUsage {
 
     pub fn usd_on(&self, model: &str, day: chrono::NaiveDate) -> Option<f64> {
         let table = crate::llm::model_prices::price_table();
+        if self.voice_incomplete == Some(true) {
+            return None;
+        }
+        if let Some(cards) = table.voice_models.get(model) {
+            return cards.iter().rev().find(|c| c.from <= day)?.rates.usd(self);
+        }
+        if self.voice_session_id.is_some() || self.voice_ms.is_some() {
+            return None;
+        }
         let Some(card) = table.card_on(model, day) else {
             return self
                 .reported_cost_micro_usd
@@ -315,4 +330,36 @@ mod tests {
         let roundtrip: ApiUsage = serde_json::from_value(encoded).unwrap();
         assert_eq!(roundtrip, with_cost);
     }
+}
+
+#[test]
+fn voice_bill_uses_only_reported_units() {
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+    let usage: ApiUsage = serde_json::from_value(serde_json::json!({
+        "input_tokens": 15, "output_tokens":5,"cache_read_tokens":5,"cache_creation_tokens":0,
+        "modality":{"input_text_tokens":5,"input_audio_tokens":10,"input_image_tokens":0,
+        "cache_read_text_tokens":2,"cache_read_audio_tokens":3,"cache_read_image_tokens":0,
+        "output_text_tokens":1,"output_audio_tokens":4}
+    }))
+    .unwrap();
+    let price = |u: ApiUsage| u.usd_on("gpt-realtime-2.1", day);
+    assert_eq!(price(usage), Some(0.000_518));
+    assert_eq!(
+        price(ApiUsage {
+            input_tokens: 16,
+            ..usage
+        }),
+        None
+    );
+    assert_eq!(price(ApiUsage::default()), None);
+    let mut raw = serde_json::to_value(ApiUsage::default()).unwrap();
+    raw["voice_ms"] = 30000.into();
+    let duration = |v| serde_json::from_value::<ApiUsage>(v).unwrap();
+    assert_eq!(duration(raw.clone()).usd_on("gpt-live-1", day), Some(0.025));
+    assert_eq!(
+        duration(raw.clone()).usd_on("gpt-transcribe", day),
+        Some(0.00225)
+    );
+    raw["voice_incomplete"] = true.into();
+    assert_eq!(duration(raw).usd_on("gpt-live-1", day), None);
 }

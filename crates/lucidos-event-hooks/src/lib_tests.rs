@@ -555,3 +555,67 @@ fn software_factory_archive_bundles_both_shadow_hooks() {
         2
     );
 }
+
+#[test]
+fn hook_definition_rejects_event_hook_observed() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook_dir = dir.path().join("obs-loop");
+    std::fs::create_dir_all(&hook_dir).unwrap();
+    std::fs::write(hook_dir.join("check.sh"), "#!/bin/sh\necho '{}'\n").unwrap();
+    std::fs::write(
+        hook_dir.join("hook.toml"),
+        "name = \"Loop\"\nevent_type = \"EventHookObserved\"\nscript = \"check.sh\"\n",
+    )
+    .unwrap();
+    match crate::load(dir.path(), "obs-loop".into()) {
+        HookListing::Invalid { problems, .. } => {
+            assert!(
+                problems.iter().any(|p| p.contains("EventHookObserved")),
+                "expected EventHookObserved refusal, got {problems:?}"
+            );
+        }
+        other => panic!("expected Invalid listing for EventHookObserved, got {other:?}"),
+    }
+}
+
+#[test]
+fn software_factory_lane_hook_validates_as_system_event() {
+    use lucidos_core::core::event_hooks::{
+        is_observe_only_event_type, LANE_LANDING_REQUESTED_EVENT,
+    };
+    use lucidos_engine::core::plugins::validate_tree;
+
+    assert!(!is_observe_only_event_type(LANE_LANDING_REQUESTED_EVENT));
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/software-factory-plan-rule");
+    let staging = tempfile::tempdir().unwrap();
+    let root = staging.path();
+    for file in [
+        "manifest.toml",
+        "hooks/software-factory-lane/hook.toml",
+        "scripts/plan_rule.py",
+    ] {
+        let target = root.join(file);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(source.join(file), target).unwrap();
+    }
+    let (_manifest, mut files) = validate_tree(root).unwrap();
+    WorkspaceHooks
+        .bundle_plugin_scripts(root, &mut files)
+        .unwrap();
+    let hooks = WorkspaceHooks.list_at(&root.join(HOOKS_DIR)).unwrap();
+    assert_eq!(hooks.len(), 1);
+    match &hooks[0] {
+        HookListing::Valid {
+            slug,
+            event_kind,
+            definition,
+            ..
+        } => {
+            assert_eq!(slug, "software-factory-lane");
+            assert_eq!(*event_kind, HookedEventKind::System);
+            assert_eq!(definition.event_type, LANE_LANDING_REQUESTED_EVENT);
+        }
+        invalid => panic!("expected valid lane hook, got {invalid:?}"),
+    }
+}

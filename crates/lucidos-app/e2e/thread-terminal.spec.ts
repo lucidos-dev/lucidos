@@ -7,8 +7,9 @@ import {
 
 const SWITCH = '/api/v1/preferences?key=terminal_enabled';
 const TERMINAL_BUTTON = '.thread-terminal-button:visible';
-const STATUS = '.terminal-view:visible [data-role="terminal-status"]';
-const SCREEN = '.terminal-view:visible .terminal-screen';
+const VIEW = '.terminal-view:visible';
+const STATUS = `${VIEW} [data-role="terminal-status"]`;
+const SCREEN = `${VIEW} .terminal-screen`;
 
 async function clearSwitch(page: Page): Promise<void> {
   await apiRequest(page).delete(SWITCH);
@@ -58,7 +59,8 @@ test.describe('the thread terminal', () => {
     const threadId = await startChatThread(page);
 
     await page.locator(TERMINAL_BUTTON).click();
-    await expect(page.locator(STATUS)).toContainText('1 device attached', { timeout: 20_000 });
+    await expect(page.locator(VIEW)).toHaveAttribute('data-phase', 'attached', { timeout: 20_000 });
+    await expect(page.locator(STATUS)).toHaveCount(0);
 
     await typeLine(page, 'echo "marker-$((6*7))"; pwd');
     await expect(page.locator(SCREEN)).toContainText('marker-42', { timeout: 10_000 });
@@ -66,13 +68,14 @@ test.describe('the thread terminal', () => {
     await page.reload();
     await waitForEventStream(page);
     if (!(await page.locator(SCREEN).isVisible())) await page.locator(TERMINAL_BUTTON).click();
-    await expect(page.locator(STATUS)).toContainText('attached', { timeout: 20_000 });
+    await expect(page.locator(VIEW)).toHaveAttribute('data-phase', 'attached', { timeout: 20_000 });
     await expect(page.locator(SCREEN)).toContainText('marker-42');
 
     const archived = await apiRequest(page).post('/api/v1/threads/archive', { data: { thread_id: threadId } });
     expect(archived.ok()).toBe(true);
     await expect(page.locator(STATUS)).toContainText('Shell ended.', { timeout: 20_000 });
     await expect(page.locator('.terminal-view:visible .terminal-exit-cause')).toContainText('archived');
+    await expect(page.locator(SCREEN)).toBeHidden();
   });
 
   test('turning the switch off ends an open pane', async ({ page }) => {
@@ -80,7 +83,7 @@ test.describe('the thread terminal', () => {
     expect(put.ok()).toBe(true);
     await startChatThread(page);
     await page.locator(TERMINAL_BUTTON).click();
-    await expect(page.locator(STATUS)).toContainText('attached', { timeout: 20_000 });
+    await expect(page.locator(VIEW)).toHaveAttribute('data-phase', 'attached', { timeout: 20_000 });
 
     await clearSwitch(page);
     await expect(page.locator(STATUS)).toContainText('Terminal is off.', { timeout: 20_000 });

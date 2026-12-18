@@ -238,12 +238,12 @@ pub mod agent_permission {
 pub mod permission {
     pub use lucidos_core::engine::permission::{
         action_wire, card_request, device_session, engine_card_sql, inline_code, list,
-        live_permission, menu, one_line, parsed_options, permission_row, prepare, raise_request,
-        raise_turn_holding_request, remote_start, resolve_answer, revoke, spend, tappable_request,
-        thread_user, tool_grants, Action, GrantBreadth, Holder, Lifetime, PermissionCardText,
-        PermissionChoice, PermissionRequest, PermissionRow, PermissionUser, PickedBy, PreparedCard,
-        PreparedOption, RequestCard, RequestOption, Resolution, RevokeOutcome, LIVE_SQL,
-        REASON_HEADING,
+        live_permission, menu, metered_billing, one_line, parsed_options, permission_row, prepare,
+        raise_request, raise_turn_holding_request, remote_start, resolve_answer, revoke, spend,
+        tappable_request, thread_user, tool_grants, Action, GrantBreadth, Holder, Lifetime,
+        PermissionCardText, PermissionChoice, PermissionRequest, PermissionRow, PermissionUser,
+        PickedBy, PreparedCard, PreparedOption, RequestCard, RequestOption, Resolution,
+        RevokeOutcome, LIVE_SQL, REASON_HEADING,
     };
 
     pub mod legacy {

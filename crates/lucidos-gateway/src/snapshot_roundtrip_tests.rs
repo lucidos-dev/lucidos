@@ -200,7 +200,7 @@ impl FixturePostgres {
 impl Drop for FixturePostgres {
     fn drop(&mut self) {
         if self.finish().is_err() {
-            crate::log_legacy!("[SnapshotE2E] private Postgres cleanup failed");
+            lucidos_gateway_base::log_legacy!("[SnapshotE2E] private Postgres cleanup failed");
         }
     }
 }
@@ -221,13 +221,13 @@ async fn child() -> Result<(), BoxError> {
     let mut state = GatewayState::for_tests_with(Some(home), &token).with_live_engine_sockets();
     let inner = Arc::get_mut(&mut state.inner).ok_or("fixture state shared too soon")?;
     inner.app_data = app_data.clone();
-    inner.registry_path = app_data.join("config/workspaces.json");
-    inner.snapshot_home = root.clone();
+    inner.storage.registry_path = app_data.join("config/workspaces.json");
+    inner.storage.snapshot_home = root.clone();
     inner.gateway_port = port;
     inner.engine_bin =
         PathBuf::from(std::env::var_os("E2E_SNAPSHOT_ENGINE_BIN").ok_or("built engine missing")?);
     inner.static_dir = None;
-    inner.pg_backend = postgres::PgBackend::from_env()?;
+    inner.storage.pg_backend = postgres::PgBackend::from_env()?;
     std::fs::create_dir_all(app_data.join("config"))?;
     let mut workspaces = Vec::new();
     let mut reservations = Vec::new();
@@ -239,9 +239,9 @@ async fn child() -> Result<(), BoxError> {
             reservation.local_addr()?.port(),
         );
         ws.cleanup.origin = if suffix == "source" {
-            crate::registry::WorkspaceOrigin::E2e
+            lucidos_gateway_base::registry::WorkspaceOrigin::E2e
         } else {
-            crate::registry::WorkspaceOrigin::Unknown
+            lucidos_gateway_base::registry::WorkspaceOrigin::Unknown
         };
         state.inner.registry.lock().unwrap().add(ws.clone())?;
         workspaces.push(ws);
@@ -252,7 +252,7 @@ async fn child() -> Result<(), BoxError> {
         .registry
         .lock()
         .unwrap()
-        .save(&state.inner.registry_path)?;
+        .save(&state.inner.storage.registry_path)?;
     drop(reservations);
     let serving = state.clone();
     let server = tokio::spawn(serve_listener(
@@ -300,7 +300,7 @@ async fn exercise_roundtrip(
         loop {
             let response = client
                 .get(format!("{origin}/{}/api/v1/health", ws.id))
-                .header(crate::auth::HEADER_LOCAL_TOKEN, token)
+                .header(lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN, token)
                 .send()
                 .await;
             if response.is_ok_and(|response| response.status().is_success()) {
@@ -318,14 +318,14 @@ async fn exercise_roundtrip(
     let target_api = format!("{origin}/{}/api/v1", target.id);
     let device = "snapshot-roundtrip-owner";
     let credential = "snapshot-roundtrip-credential";
-    state.seed_device_for_test(crate::auth::PairedDevice {
+    state.seed_device_for_test(lucidos_gateway_base::auth::PairedDevice {
         id: device.into(),
         label: "Snapshot owner".into(),
-        credential_digest: crate::auth::digest(credential),
+        credential_digest: lucidos_gateway_base::auth::digest(credential),
         paired_at: "2020-01-01T00:00:00Z".into(),
         last_seen_at: None,
     })?;
-    let cookie = crate::auth::CookieForm::Hardened.name(state.device_cookie_name());
+    let cookie = lucidos_gateway_base::auth::CookieForm::Hardened.name(state.device_cookie_name());
     let owner = fixture_client_builder()?
         .timeout(Duration::from_secs(5))
         .default_headers({
@@ -445,7 +445,10 @@ async fn exercise_roundtrip(
         reqwest::StatusCode::OK
     );
     state
-        .classify_workspace(&target.id, crate::registry::WorkspaceOrigin::E2e)
+        .classify_workspace(
+            &target.id,
+            lucidos_gateway_base::registry::WorkspaceOrigin::E2e,
+        )
         .await
         .map_err(|_| "fixture classification failed")?;
     require_success(

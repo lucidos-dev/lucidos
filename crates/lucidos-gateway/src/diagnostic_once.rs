@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use lucidos_diagnostic_log::bundle::{MAINTAINER_KEYS, MAINTAINER_UNAVAILABLE};
 
-pub(crate) fn run(app_data: &Path) -> Result<(), crate::BoxError> {
+pub(crate) fn run(app_data: &Path) -> Result<(), lucidos_gateway_base::BoxError> {
     if MAINTAINER_KEYS.is_empty() {
         return Err(MAINTAINER_UNAVAILABLE.into());
     }
@@ -13,7 +13,7 @@ pub(crate) fn run(app_data: &Path) -> Result<(), crate::BoxError> {
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
-    pub(super) fn run(_: &std::path::Path) -> Result<(), crate::BoxError> {
+    pub(super) fn run(_: &std::path::Path) -> Result<(), lucidos_gateway_base::BoxError> {
         Err("The native diagnostic dialog is available only in the macOS app".into())
     }
 }
@@ -23,30 +23,36 @@ fn collect(
     app_data: &Path,
     workspace: Option<&Path>,
     client_data: Option<PathBuf>,
-) -> Result<crate::diagnostic_bundle::BuiltReport, crate::BoxError> {
-    use crate::diagnostic_bundle::{self, Sources};
+) -> Result<
+    lucidos_gateway_diagnostics::diagnostic_bundle::BuiltReport,
+    lucidos_gateway_base::BoxError,
+> {
     use lucidos_diagnostic_log::{snapshot::SnapshotRequest, Destination};
-    let sources = Sources::for_scope(workspace, app_data, client_data);
+    use lucidos_gateway_diagnostics::diagnostic_bundle::{self, Sources};
+    let sources = Sources::for_scope(
+        workspace,
+        app_data,
+        client_data,
+        crate::server::GATEWAY_BUILD_ID,
+    );
     diagnostic_bundle::build_report(
         &sources,
         None,
         Destination::Maintainer,
         SnapshotRequest::default(),
-        crate::diagnostic_drop::MAINTAINER_PAYLOAD_CAP,
+        lucidos_gateway_diagnostics::diagnostic_drop::MAINTAINER_PAYLOAD_CAP,
     )
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    use crate::{
-        diagnostic_drop::{self, Ciphertext},
-        registry,
-    };
     use lucidos_diagnostic_log::{
         bundle::ReportDestination,
         sent::{SentReport, SentReports},
     };
+    use lucidos_gateway_base::registry;
+    use lucidos_gateway_diagnostics::diagnostic_drop::{self, Ciphertext};
     use std::process::Command;
 
     // INVARIANT: This invocation takes no action argument or authorization token. Even when
@@ -70,7 +76,7 @@ end run
         Save(PathBuf),
     }
 
-    fn confirm() -> Result<Choice, crate::BoxError> {
+    fn confirm() -> Result<Choice, lucidos_gateway_base::BoxError> {
         let consent = ReportDestination::Maintainer.consent(false);
         let output = Command::new("/usr/bin/osascript")
             .args(["-e", DIALOG, &consent])
@@ -94,7 +100,7 @@ end run
         }
     }
 
-    pub(super) fn run(app_data: &Path) -> Result<(), crate::BoxError> {
+    pub(super) fn run(app_data: &Path) -> Result<(), lucidos_gateway_base::BoxError> {
         let choice = confirm()?;
         if matches!(choice, Choice::Cancel) {
             return Ok(());
@@ -111,17 +117,21 @@ end run
         let report = collect(
             app_data,
             workspace.as_deref(),
-            crate::diagnostic_bundle::client_data_dir(),
+            lucidos_gateway_diagnostics::diagnostic_bundle::client_data_dir(),
         )?;
         let ciphertext = Ciphertext::encrypt(&report.bytes, MAINTAINER_KEYS)?;
         if let Choice::Save(path) = choice {
-            if crate::atomic_file::write_owner_only(&path, &ciphertext.into_bytes()).is_err() {
+            if lucidos_gateway_base::atomic_file::write_owner_only(&path, &ciphertext.into_bytes())
+                .is_err()
+            {
                 return Err("Could not write the encrypted diagnostic file".into());
             }
-            crate::diagnostic_log::probe(format_args!("Diagnostic file saved. Nothing was sent."));
+            lucidos_gateway_base::diagnostic_log::probe(format_args!(
+                "Diagnostic file saved. Nothing was sent."
+            ));
             return Ok(());
         }
-        let size_bytes = ciphertext.len() as u64;
+        let size_bytes = ciphertext.size_bytes() as u64;
         // No server, listener, or engine hop is brought up in this invocation.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -146,7 +156,9 @@ end run
                 " The workspace could not record the send."
             };
         }
-        crate::diagnostic_log::probe(format_args!("Sent. Report code {report_code}.{recording}"));
+        lucidos_gateway_base::diagnostic_log::probe(format_args!(
+            "Sent. Report code {report_code}.{recording}"
+        ));
         Ok(())
     }
 }

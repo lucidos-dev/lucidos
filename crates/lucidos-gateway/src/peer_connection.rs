@@ -1,9 +1,9 @@
-use crate::auth;
 use crate::gateway_protocol::{
     PairAnswer, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL, PAIRING_PATH, PAIR_PATH,
 };
 use crate::peers::GATEWAY_HEALTH_PATH;
 use crate::remote_gateways::{ExtraHeaders, RemoteGateway};
+use lucidos_gateway_base::auth;
 use std::time::Duration;
 pub(crate) const PEER_TIMEOUT: Duration = Duration::from_secs(10);
 

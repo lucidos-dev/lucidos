@@ -110,8 +110,9 @@ call, and setting `engine` in an authored tree is an inline edit.
 ### Event hooks
 
 Use `lucidos hooks list` to check which hooks a plugin owns. The install
-record provides the plugin id. A changed armed hook refuses its events.
-Ask the owner to review its content in **Settings > Event Hooks**. To remove
+record provides the plugin id. A changed enforcing hook refuses its events,
+while a changed observing hook stops running and records `changed`.
+Ask the owner to review its content in **Settings → Event Hooks**. To remove
 the hook with its plugin, stage the uninstall panel for the owner.
 If the owner sees a stale uninstall error, stage it again.
 

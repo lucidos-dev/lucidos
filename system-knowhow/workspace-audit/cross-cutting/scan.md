@@ -20,8 +20,10 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 
 ## Checks
 
-- **Pi spawn recipes that check the caller's setup.** Pi needs a Vertex provider and a usable pi binary in the destination workspace.
-  Flag a recipe that reads the caller's own Vertex setup as proof the destination can run Pi as **stale**.
+- **Display language used as a call preference.** Flag as **stale** when a script treats the UI locale as the call's language pin. See `system-knowhow/js-sdk/lucidos-preferences-user-settings.md` § Common keys.
+
+- **Pi spawn recipes that check the caller's setup.** Pi needs a usable binary and a provider that serves the selected model on the destination workspace.
+  Flag a recipe that uses the caller's setup as proof the destination can run Pi as **stale**.
   See `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`.
 - **The lander inferred from pairing direction.** Read `lucidos landing setting` in the workspace whose behavior you are auditing.
 - **Fix evidence counted as an owner decision.** Check the kind and origin of `PlanApproved`.
@@ -51,6 +53,10 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Pair gateways to check future calls; retrying the same direct spawn does not establish its identity.
   Use the returned thread link. The destination workspace ID identifies the thread and says nothing about the caller’s verification.
   Flag a recipe that spawns into a paired gateway's workspace by absolute path, not `--to <workspace>@<pairing>`, as **stale**.
+
+- **Standing Apply assumed to widen authority.** Flag scripts that expect
+  `lucidos changes arm-standing-apply` to bypass Apply authority as **broken**.
+  Check the command in `system-knowhow/lucidos-cli/subcommands-10.md`.
 
 - **Host-log transfers with simulated consent or blind retries.** Flag agent-authored approvals and retries of uncertain operations as **broken**.
   Check `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-log prepare-host-transfer` and § `lucidos diagnostic-log host-transfer-status`.
@@ -89,8 +95,11 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 - **Ladder edits assumed open to agents.** Check ladder recipes against `system-knowhow/lucidos-cli/subcommands-4.md` § Editing a ladder.
   An agent's edit needs the owner's `edit-intelligence-ladder` permission.
   Flag a recipe that writes a ladder preference directly, or skips the printed request id, as **broken**.
+  An edit routed with `--to <workspace>` needs a grant that names that workspace.
+  Flag a recipe that expects a local grant to pay for a routed edit as **broken**.
+  Flag an edit that passes `--via` or `--to <workspace>@<remote>` as **broken**: both are refused.
 
-- **Disabled Codex review family requested in recipes.** Flag recipes that pass `--families codex` to `lucidos review spawn` as **broken**.
+- **Disabled Codex review family requested in recipes.** Flag recipes that pass `--families codex` or `--slot codex:...` to `lucidos review spawn` as **broken**.
   Codex reviews are disabled; use an OpenAI model with Pi instead.
   See `system-knowhow/lucidos-cli/subcommands-15.md` § `lucidos review spawn`.
 
@@ -161,6 +170,9 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Flag direct compose clearing or arbitrary Human-mode POSTs offered as submission shortcuts as **broken**.
   Submission goes through `lucidos threads submit-draft` (§ `lucidos threads submit-draft`), with a standing instruction or a permission.
   Flag a recipe that submits a draft on reach alone, even over its own child, as **broken**.
+
+- **Draft image refusal mistaken for a partial write.** Check recipes against the refusal contract in `system-knowhow/lucidos-cli/subcommands-3.md` § `lucidos threads create-draft`.
+  Flag recipes that retry HTTP 415 with unchanged attachments or try to clean up earlier attachments from the refused batch as **broken**.
 
 - **A created workspace changed behind its owning agent's back.** Check recipes against `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created.
   An agent changes a workspace it created through `--workspace` verbs and `lucidos db`, which record each act there.

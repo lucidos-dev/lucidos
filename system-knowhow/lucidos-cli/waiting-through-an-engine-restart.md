@@ -89,7 +89,7 @@ App UIs in the browser use the JS SDK (`lucidos.data.*`, `lucidos.events.*`). Th
 
 **A fact worth keeping goes in `data/`, never in the agent's own memory directory.** Claude Code writes per-user memory under `$CLAUDE_CONFIG_DIR/projects/<cwd>/memory/`, outside both the worktree and the workspace. The engine never indexes it, and Codex, the user and the next session on another machine never read it. Write the fact to `knowhow/<topic>/`, or the relevant app's or plugin's knowhow, with `lucidos data write`. In the Lucidos repo itself, a convention for coding agents goes in `CLAUDE.md` or `.claude/rules/`, committed with the change.
 
-The CLI embeds the coding-agent effort menus from `crates/lucidos-agent-claude-code/src/cc_menu_options.json` and `crates/lucidos-agent-codex/src/codex_menu_options.json`.
+The CLI checks effort names. The target workspace validates the model and effort together against its live coding-agent menu.
 Its data path tests check the prefix list in `crates/lucidos-events/src/core/data_prefixes.rs`.
 
 ## Subcommands

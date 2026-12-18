@@ -15,6 +15,8 @@ vi.mock('typebox', () => ({
     Array: () => ({}),
     Union: () => ({}),
     Boolean: () => ({}),
+    Record: () => ({}),
+    Unknown: () => ({}),
   },
 }));
 

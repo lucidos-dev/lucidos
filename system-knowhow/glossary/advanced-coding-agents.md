@@ -8,11 +8,11 @@ One part of `system-knowhow/glossary`, which lists every part.
 ## Advanced (coding agents) (continued)
 
 ### Active coding thread
-A *coding-agent thread* in this workspace that is ongoing or blocked, including Claude Code, Codex and Pi. It counts while running a turn, paused for resume after **Switch**, waiting on its own background task, or awaiting a question or permission answer. Keep-alive-only turns do not count. Idle, finished, failed, canceled and archived threads do not count unless they still have a live event wait.
+An ongoing or blocked *coding-agent thread* in this workspace, whether it runs Claude Code, Codex, Pi or Copilot. It counts while running, paused for resume after **Switch**, waiting on its own background task, or awaiting a question or permission answer. Keep-alive-only turns do not count. Idle, finished, failed, canceled and archived threads do not count unless they still have a live event wait.
 See also: *build deferral*.
 
 ### Landing nudge
-The call a gateway makes to each *remote gateway* after it pushes a new `main`, a queue entry, or a landing result to `origin`. Each one then *follows main* at once, rather than at its next interval. A lost nudge costs one interval, and an older gateway that lacks the call is skipped quietly.
+The call a gateway makes to each *remote gateway* after it pushes a new `main`, a queue entry, or a landing result to `origin`. Each one then *follows main* at once, rather than at its next interval. A lost nudge costs one interval, or 30 seconds while a change waits for another host to land it. An older gateway that lacks the call is skipped quietly.
 See also: *follow main*, *gateway pairing*.
 
 ### Lane batch
@@ -31,36 +31,22 @@ When its turn ends cleanly, the batch lands. A message you send while it works g
 **Stop** ends its turn and keeps everything, as on any thread: the batch stays open with its worktree, and your next message or **Continue** carries it on. The lane's **Cancel** fails the batch. So do a failed turn, a turn that cannot start, and discarding, archiving or deleting the thread, even while it sits idle. A crash leaves it a Continue, and no second batch starts meanwhile.
 
 ### Main check
-A GitHub run on a stripped copy of `main` after changes landed (ADR 0464). It runs the engine, crates and script suites on Linux and macOS, and every e2e suite, and gates nothing: `main` never waits for it. One runs at a time. When it ends, the next covers everything that landed meanwhile. A red one schedules one *main repair*.
+A GitHub run on a stripped copy of `main` after changes landed (ADR 0464). It runs the engine, crates and script suites on Linux and macOS, and every e2e suite, and gates nothing: `main` never waits for it. The owner-authorized Software Factory trigger dispatches and settles runs after a landing or a *follow main* update. It catches up on its schedule and opens one *main repair* for a red verdict. In the source checkout, `python3 scripts/main-check-factory/status.py --json` reads the range, findings, and repair owner in the Factory workspace.
 
-A *landing lane* landing starts one, and so does a `main` that *follow main* fast-forwarded to another gateway's landing (`MainFollowed`). It starts only under the *main-check setting* `here`, in a checkout with the release libraries and the `lucidos` remote. An engine restart picks up the GitHub run it left going, once that run is on record. A run that ends without a verdict (GitHub down, a refused push, a restart before the run started) starts nothing by itself: the next landing does.
-
-A newer `main` cancels a check whose tests have not started, and the next check starts on it (`MainCheckSuperseded`). A check whose tests started runs to its verdict. Its events are `MainCheckStarted`, `MainCheckRunLinked`, `MainCheckPassed`, `MainCheckFailed`, `MainCheckAbandoned`, `MainCheckSuperseded`, `MainCheckRedClosed` and `MainCheckRepairStarted`.
-
-The *landing lane*'s line in the Lucidos menu says where it stands: "Main check: passing", "Main check: running" linking the run, or "Main red: <what failed>" linking the fix thread, with **Close**. While it runs or main is red, the line shows even with the lane empty. `lucidos main-check status` reads the same.
-
-### Main-check setting
-Which workspace runs the *main check* (ADR 0694), in Settings → Coding Agents. `here`: this workspace checks every new `main` and repairs a red one. `another-host`: another workspace checks `main`, so nothing starts here. `off`: no main check covers this workspace.
-
-Unset, it is `here` in a checkout that can run the main check, else `off`. Under `here` and `another-host`, `/harden` leaves the slow suites to the main check. Under `off`, it runs every suite before a change lands. Two workspaces set to `here` both check and both repair: set one of them to `another-host`. A workspace an agent, demo, eval or e2e run made always acts as `another-host` (ADR 0868). `lucidos main-check setting` prints it.
+### Main-check coverage
+Whether `/harden` leaves slow suites to the *main check*. Software Factory reports `here` when its owner-authorized trigger is scheduled and unpaused, matches the source checkout, and passes GitHub preflight. Otherwise the *landing setting* can designate `another-host`. With neither, the workspace runs full hardening. A workspace an agent, demo, eval, or e2e run made acts as `another-host` for Lucidos-source work (ADR 0868). Installing a packaged build or having a checkout without a verified Factory trigger does not grant local coverage.
 
 ### Main repair
 The single repair that owns open main-check failures and flaky tests (ADR 0682). Its fix-thread identity stays stable across continued failures.
 
-Under the *main-check setting* `here`, a red starts its repair at once, with no idle wait. Under `another-host` or `off` it waits, and **Fix now** starts it as owner work, under any setting. Automatic repairs use background build slots that yield to chosen work. Running repairs are never stopped.
-
-A working repair arms an *event wait* on its red. Each later failing check, each flaky finding and the closing pass then reach it while it works.
-
-The Lucidos menu shows the running repair's thread, or whether the repair waits and why. A red sends no notification: the repair thread is the signal. If the engine cannot record the start, it retries every 30 seconds. If the fix thread's latest turn failed, the repair waits for **Fix now** or a manual Continue, and the menu names why. A later pass closes the red. Archived or deleted repair threads stay gone; a newer failure or **Fix now** can replace them.
+Software Factory starts automatic repairs in background build slots that yield to chosen work. A working repair can arm an *event wait* on its findings and closure. Read its owner in the Factory status and use **Continue** from the repair thread if it needs another turn.
 
 ### Fix thread
 The one *coding-agent thread* a *main repair* runs in, titled "Fix main: <what failed>". Its first prompt carries the failure and its tail, the run, the range, and the changes that landed in it. It is an ordinary thread: its change goes through the *landing lane* when you press Apply.
 
 Checks continue while main is red. A newer failure updates the red under the same repair owner; a newer pass closes it. A fix landing also closes red. A check that predates that fix cannot reopen red.
 
-You can close red with **Close** (`POST /api/v1/main-check/close`). Close never stops a running repair. An agent cannot close red.
-
-Its first prompt lists each failed test with the head of its error. It runs on Claude Code, Sonnet 5.5, medium effort, whatever the workspace's own default is.
+Its first prompt lists each failed test with the head of its error.
 
 ### Flaky fix thread
 The *coding-agent thread* a *main check* opens when it passes but some tests failed once and passed a retry, titled "Fix flaky: <first test>". The engine suite reruns its failed tests once, and Playwright retries each browser test once. A test that fails twice still turns main red.
@@ -99,7 +85,7 @@ Cancelling stops what has not started. A change already merging or hardening fin
 A *coding-agent thread* that is running, paused, or on an *event wait*. This is the set the workspace sweep can newly arm. A thread parked on a question is not settling, since only you can answer, but a single *standing apply* can be armed there and wait.
 
 ### Cancel (Stop)
-The user-clicked **Stop** action on a working *coding-agent thread*. Like **Esc** in the *Claude Code* CLI, it *interrupts* the current turn but keeps the session resumable. The same `cc_session_id` and branch are kept, so the next message continues the *same* conversation (a `--resume`) with full context. It is NOT a kill and NOT a fresh start.
+The user-clicked **Stop** action on a working *coding-agent thread*. For Claude Code, Codex, Pi and Copilot, it interrupts the turn but keeps the branch and session available. The next message resumes the same conversation with its context. Stop is not a kill or a fresh start.
 
 It emits `ResponseCanceled` (the visible "Canceled" chip) and `CodingAgentIdled` (the resume anchor). *Apply*, Discard and Archive are distinct: each ends the turn with its own lifecycle event. A stopped turn proposes nothing. Its work stays on the branch as *unproposed work* with reason `turn_incomplete`, and the *Not ready* strip offers **Continue** (ADR 0400). Stopped work does not block Archive: archiving sets it aside.
 
@@ -121,7 +107,7 @@ A change's file list tracks git. When later commits cancel the diff out (a commi
 ### Set-aside change
 A *change* kept for later, out of the way. A change is set aside only with its thread: **Hold** sets each pending change of the held thread and its sub-threads aside. A set-aside change leaves the Review list, the attention badge and *Apply All*. The branch stays. A *thread on hold* lists under **On hold**, and **Resume** returns exactly the changes its hold set aside to pending. A set-aside change also returns by itself when its thread's agent proposes new work on the same branch.
 
-Lucidos keeps work this way for you in a few cases, such as a thread archived with *unproposed work* on its branch. That includes uncommitted files in its *worktree*: about an hour after the archive, Lucidos commits them on the branch and removes the worktree. Archived work sits on no list, and its row reads " · Incomplete" when nobody saw its turn finish. **Unarchive** offers it again: a new change if the last turn finished, otherwise unproposed work with its reason. When Lucidos keeps work on a live thread, it puts that thread on hold.
+Lucidos also sets aside *unproposed work* when you archive its thread. About an hour later, Lucidos commits any uncommitted files and removes the *worktree*. Archived work stays off the Changes panel, and its thread row reads " · Incomplete" if the last turn did not finish. **Move to Current** restores the work. A finished turn gets a new change; an unfinished turn shows its unproposed work and the reason.
 
 ### Change state
 What a *coding-agent thread*'s branch holds, as one of three values (ADR 0400):
@@ -143,7 +129,7 @@ Work on a *coding-agent thread*'s branch that no pending *change* carries. Its r
 | `plan_changed` | The plan changed after approval. Restoring the approved text reuses the approval. |
 | `plan_awaiting_approval` | The plan is not approved yet. |
 | `outside_bound` | A security fix reaches past the files it named. |
-| `hardening_missing` | The work never ran `/harden`, so *Apply* would have to harden it first. A branch that carries only implementation plans is never held for this. |
+| `hardening_missing` | The latest commit has not been hardened. A branch that carries only implementation plans is never held for this. |
 | `turn_incomplete` | The turn did not finish: a Stop, a failure or an engine restart. |
 | `awaiting_landing` | The thread's change waits in the *landing lane*. The newer work is proposed once that change lands or its batch fails. |
 | `integrated_into_parent` | An *integrated sub-thread*'s hardened work. It is never proposed: its parent's agent merges the branch. If the parent's change lands without it, the work is set aside. |

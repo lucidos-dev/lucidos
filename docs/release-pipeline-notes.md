@@ -77,23 +77,158 @@ The static halves live in `build_dmg_test.sh`. See ADR 0160.
 Every place a fetched payload reaches a shell is sniffed first, and fails closed.
 Production origins soft-404: they answer an unknown path with landing-page HTML
 at status 200. `curl -fsSL` plus a non-empty test then passes, and the shell runs
-HTML. There are five sites, all covered by `scripts/lib/install_test.sh`.
+HTML. There are three sites, all covered by `scripts/lib/install_test.sh`.
 
 | site | reaches the shell via |
 |---|---|
-| `install.sh` `_source_libs` (helper libs) | `.` (source) |
-| `install.sh` bootstrap guard (dash re-exec) | `exec bash -c` |
-| `install.sh` `dispatch_uninstall` (fetched uninstaller) | `exec bash -c` |
-| `uninstall.sh` `source_service_lib` (fetched `service.sh`) | `.` (source) |
-| `uninstall.sh` bootstrap guard (dash re-exec) | `exec bash -c` |
+| `install.sh` bootstrap guard (dash re-exec) | `exec bash -s` (stdin) |
+| `install.sh` `dispatch_uninstall` (fetched uninstaller) | `exec bash -s` (stdin) |
+| `uninstall.sh` bootstrap guard (dash re-exec) | `exec bash -s` (stdin) |
 
-- The last four assert that the payload starts with `#!`. `_source_libs` keeps a
-  leading-`<` rejection, because its message names the lib it refuses.
+- Each asserts that the payload starts with `#!`.
+- Each feeds the payload on stdin. Linux caps one argument at 128 KiB, and
+  the self-contained `install.sh` is larger than that.
 - Both re-exec guards must stay POSIX sh, since they run before bash is
   guaranteed.
-- `uninstall.sh`'s lib fetch is the likeliest to meet a soft-404. It derives its
-  lib base from the origin (`${LUCIDOS_INSTALL_URL%/install.sh}/scripts/lib`),
-  not from a checkout.
+- No front door fetches a helper lib: each carries its libs inline (ADR 0889).
+  So a piped run sources nothing it fetched.
+
+## Release signing key
+
+A signed GA release carries `SHA256SUMS` and `SHA256SUMS.sig`, an ECDSA P-256
+signature that `install.sh` checks against its baked keys (ADR 0889).
+
+**Signing follows the published installer.** `release_draft_ensure_signed` reads
+the `install.sh` the mirror holds at the release's commit, never a working file.
+It is a no-op while that file sets no `LUCIDOS_FIRST_SIGNED_VERSION`. Once set,
+publication requires a verified signature, unless `--allow-missing-tarballs`
+is set and there are no tarballs to sign. A failed read of the installer refuses
+publication too.
+
+The step, in `scripts/lib/release_draft.sh` and `scripts/lib/release_sums.sh`:
+
+1. Verify what the release holds (`release_draft_sums_verified`). Stop here on a pass.
+2. Download the release's tarballs and their `.sha256` sidecars.
+3. Check each tarball against its sidecar, then write `SHA256SUMS`.
+4. For a release that was already public, preserve every previously signed hash.
+   If neither manifest asset exists, require terminal confirmation instead.
+5. Sign it, and verify the signature against that installer's baked keys.
+6. Attach both files with `--clobber`, then verify the release again.
+
+Verification downloads `SHA256SUMS`, its signature and the `.sha256` sidecars
+from the release. It compares hashes with the sidecars, not tarball bytes.
+
+Every publishing path checks before and after the draft goes public. CI may
+replace a draft's assets, so the same run can re-sign what it sees after
+publication. A failure before publication leaves the draft intact. A failure
+on the second check reports the release as public and stops before settlement.
+`scripts/release.sh --publish-draft <version>` can resume either case when it
+has local release state. Without that state, rerun the standalone publisher
+from the same source commit to finish.
+
+The release Mac locks signing and publication across local checkouts. It
+rechecks whether the release is public after waiting for the tarballs.
+`require_release_signing_credentials` test-signs before any build, so a bad key
+fails before anything is pushed.
+
+**After a platform backfill, re-run `--publish-draft <version>`.** CI attaches the
+tarball and its sidecar, and holds no key. Until the re-run signs a manifest that
+names the new tarball, `install.sh` refuses that platform. On a settled release,
+the command checks or signs the manifest without moving the mirror or
+announcing the release again.
+
+**Recovering a public release with changed hashes.** The signer refuses to
+overwrite a signed hash during a rerun. Verify that the replacement is intended
+and compare it with trusted artifacts before removing both manifest assets.
+Then rerun `--publish-draft <version>` at a terminal on the release Mac. Compare
+the proposed hashes with the trusted ones and type the exact tag to sign them.
+
+If you did not expect the pair to be absent, stop and investigate. A run without
+a terminal cannot authorize first signing or recovery on a public release.
+
+The `rc-<version>` draft carries no tarballs, so it is not signed. The RC front
+door runs payload mode and installs nothing.
+
+### Custody
+
+| Key | Where it lives |
+|---|---|
+| Primary private key | the release Mac only, mode 0600, named by `LUCIDOS_RELEASE_SIGNING_KEY_PATH` |
+| Recovery private key | offline storage, never on the release Mac |
+| Both public keys | `install.sh`'s `release_signing_keys`, with fingerprints in `SECURITY.md` |
+
+Neither private key may reach CI or the repository (ADR 0034, ADR 0031).
+`release_sums_test.sh` fails if a workflow names the key variable.
+
+The primary is a plain file with no passphrase. ADR 0889 records why.
+
+### The signing policy check
+
+Signing is on, and `LUCIDOS_FIRST_SIGNED_VERSION` never changes again.
+`check_signing_policy` in `scripts/release.sh` runs when a release is cut and
+before each phase that publishes it. It refuses:
+
+- a version that its own `install.sh` would not check;
+- a first signed version that differs from the previous release's;
+- a release that `install.sh` on `main` would reject. lucidos.dev serves that
+  copy, so a candidate cut before a key change must be cut again.
+
+**Land a key change with no release in flight**, for that last reason.
+
+### Making keys
+
+1. Mount encrypted removable media on the release Mac, and check that it is there.
+2. Run `scripts/release-signing-key.sh init --recovery-out <path on that media>`.
+   Set `LUCIDOS_RELEASE_SIGNING_KEY_PATH` first: the primary goes there.
+3. Eject the media and store it away from the Mac.
+4. Bake the public keys into `release_signing_keys`, and list their fingerprints
+   in `SECURITY.md`, in one commit.
+
+`init` refuses, and writes nothing, when the recovery path's directory does not
+exist. It cannot tell a mounted volume from a plain directory with the same
+name. So step 1's check is yours: a recovery key written to the Mac's own disk
+is not offline.
+
+The tests bake their own keys into a copy of `install.sh`
+(`scripts/lib/release_sums_fixtures.sh`), so they hold for any baked keys. One
+case in `install_test.sh` runs the committed file, and expects a refusal.
+The `install-smoke.yml` leg that installs over `file://` signs its CI-built
+tarball the same way, with a throwaway key.
+
+### Rotation
+
+1. Add the new public key in release N, which the old key still signs.
+2. Sign with the new key from release N+1.
+3. Remove the old public key once no supported installer needs it.
+
+### Compromise
+
+1. Remove the compromised public key from `install.sh`, and from `SECURITY.md`.
+2. With the recovery key, re-sign every release that must stay installable.
+   Replace each release's `SHA256SUMS.sig` with `gh release upload --clobber`.
+3. Make a new primary pair, and add it as in Rotation.
+
+### Lost keys
+
+No installed Lucidos checks these keys, so running installs are not affected.
+
+**The primary is lost.** Nobody else holds it, so its public key stays baked.
+
+1. Make a new pair, and add its public key as in Rotation.
+2. Point `LUCIDOS_RELEASE_SIGNING_KEY_PATH` at the recovery key for release N, so
+   saved installers accept it.
+3. Sign with the new primary from release N+1.
+
+**Both keys are lost.** No release can be built until new keys are baked.
+
+1. Make two new keys, and add both public keys and their fingerprints.
+2. Keep the old public keys, so older signed releases still verify.
+3. Leave `LUCIDOS_FIRST_SIGNED_VERSION` unchanged.
+4. Cut the next release from that `main`, signed with the new primary.
+
+A saved `install.sh` from before step 1 refuses that release. Say so in its
+release notes. A release signed by a lost key cannot gain a platform tarball
+later: its own `install.sh` trusts only the lost keys. Cut a new release instead.
 
 ## Two installers, one `.app` layout
 

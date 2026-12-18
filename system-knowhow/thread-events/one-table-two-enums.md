@@ -46,10 +46,10 @@ The queue restores it for the first-message event hook ask.
 The scheduler forwards EventBus events to the trigger matcher. Each enum has
 its own gate. The `BusEvent::Thread` branch calls
 `core::event_subscription::is_subscribable` from
-`crates/lucidos-scheduler/src/scheduler/mod.rs`. It drops three groups:
+`crates/lucidos-core/src/ports/scheduler/mod.rs`. It drops three groups:
 
 - **Per-token streaming** (`ThreadEvent::is_per_token_streaming`): `TextStreamed`, `ThoughtStreamed`, `CodingAgentTextStreamed`, `CodingAgentThoughtStreamed`. Each fires once per text chunk, so a trigger never belongs on one.
-- **Side questions** (`ThreadEvent::is_side_question_event`): `SideQuestionAsked`, `SideQuestionAnswered`, `SideQuestionFailed`, `SideQuestionDismissed`. They record a card no agent may see, so a subscription on one is refused (ADR 0320).
+- **Transcript-only events** (`ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES`): the four `SideQuestion*` events and `ScriptTriggerRetryFinished`. They display an outcome without advancing a turn. Neither triggers nor event waits can subscribe to them. Side questions are also private to the user (ADR 0320).
 
 - **Engine turn idles** (`ThreadEvent::is_engine_turn_idle`):
   `CodingAgentIdled` carrying the reason `cache_keep_alive` or
@@ -87,7 +87,7 @@ Second, the recursion cap bounds a chain ACROSS triggers. An event a fire emits 
 
 **When the cap stops a fire, you get a notification.** It names the trigger, the event and the ceiling, once per trigger per ten minutes. Raise `max_event_trigger_depth` in the Thread Queue panel if a chain is legitimately longer. `system-knowhow/triggers.md` covers what the two gates mean for authors.
 
-A new per-token streaming variant goes into `ThreadEvent::is_per_token_streaming` in the same change. Other `ThreadEvent` variants need no scheduler change. Neither does a new `engine::event_bus::SystemEvent`: being persisted is what makes it subscribable.
+Classify new per-token or transcript-only variants in the corresponding blocklist in the same change. Other `ThreadEvent` variants need no scheduler change. Neither does a new `engine::event_bus::SystemEvent`: being persisted is what makes it subscribable.
 
 The `Triggerable` column in every table below answers "would a trigger fire on this today?" **Triggerable does not mean "good idea to subscribe without a condition"**: scope any per-action variant with `condition:`.
 

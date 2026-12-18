@@ -215,6 +215,7 @@ async fn seed_typed_answer(bus: &EventBus, thread_id: Uuid, question: &str, type
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
@@ -246,6 +247,7 @@ async fn seed_typed_answer(bus: &EventBus, thread_id: Uuid, question: &str, type
                     widget: None,
                     quiet: false,
                     quiet_reply: None,
+                    emits: None,
                 },
                 QuestionOption {
                     id: "opt-1".into(),
@@ -255,12 +257,14 @@ async fn seed_typed_answer(bus: &EventBus, thread_id: Uuid, question: &str, type
                     widget: None,
                     quiet: false,
                     quiet_reply: None,
+                    emits: None,
                 },
             ],
             worktree_path: None,
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta {
@@ -296,6 +300,7 @@ async fn seed_typed_answer(bus: &EventBus, thread_id: Uuid, question: &str, type
 #[tokio::test]
 async fn answered_after_idle_resume_carries_the_answer_and_denies_the_rejection() {
     use crate::engine::agent_recovery::{continue_input_for_reason, ANSWERED_AFTER_IDLE_REASON};
+    use crate::engine::thread_events::{permission::{Action, PermissionRequest}, AnswerKind};
 
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
@@ -304,6 +309,46 @@ async fn answered_after_idle_resume_carries_the_answer_and_denies_the_rejection(
     let question = "Approve this plan, or take the narrower deadline variant?";
     let typed = "think hard, do we really need this or is it overengineering?";
     seed_typed_answer(&bus, thread_id, question, typed).await;
+    let tool_use_id = "permission-request:queued-start".to_string();
+    emit_cc(
+        &bus,
+        thread_id,
+        ThreadEvent::UserQuestionQueued {
+            tool_use_id: tool_use_id.clone(),
+            cc_session_id: String::new(),
+            question: "Allow the coding-agent start?".into(),
+            batch: None,
+            options: vec![],
+            worktree_path: None,
+            multi_select: false,
+            owner_approval: None,
+            permission_request: Some(PermissionRequest {
+                action: Action::StartTriggerCodingAgent,
+                breadth: Some("test-trigger".into()),
+                prepared: None,
+                choices: Default::default(),
+                batch: None,
+                lines: None,
+                holds_a_turn: true,
+                wakes_thread: false,
+                judge_failure: None,
+            }),
+            prepared_card: None,
+            hook_input: None,
+        },
+    )
+    .await;
+    emit_cc(
+        &bus,
+        thread_id,
+        ThreadEvent::UserQuestionAnswered {
+            compose: None,
+            tool_use_id,
+            answer: AnswerKind::Superseded,
+            quiet: true,
+        },
+    )
+    .await;
 
     let input = continue_input_for_reason(
         &pool,
@@ -556,6 +601,48 @@ async fn seed_unread_engine_prompt_after_switch(
     .expect("emit succeeds");
     emit_cc(bus, thread_id, aborted(AbortCause::RecoveryAfterRestart)).await;
     prompt_id
+}
+
+#[tokio::test]
+async fn a_parked_continue_keeps_unread_input_before_and_after_the_request() {
+    use crate::engine::continuation_reason::USER_CLICKED_CONTINUE_REASON;
+    use crate::engine::undelivered_input::parked_start_source;
+
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread_id = Uuid::new_v4();
+    let original = seed_unread_engine_prompt_after_switch(&bus, thread_id, "Original task").await;
+    let request = emit_cc(
+        &bus,
+        thread_id,
+        ThreadEvent::ContinuationRequested {
+            reason: USER_CLICKED_CONTINUE_REASON.into(),
+        },
+    )
+    .await;
+
+    let source = parked_start_source(&pool, thread_id, request).await.unwrap();
+    assert_eq!(source.reason.as_deref(), Some(USER_CLICKED_CONTINUE_REASON));
+    let input = source.input.expect("the original task is unread");
+    assert_eq!(input.text, "Original task");
+    assert_eq!(input.event_ids, [original]);
+
+    let queued = emit_cc(
+        &bus,
+        thread_id,
+        crate::test_support::message_received("Additional task"),
+    )
+    .await;
+    let input = parked_start_source(&pool, thread_id, request)
+        .await
+        .unwrap()
+        .input
+        .unwrap();
+    assert_eq!(input.text, "Original task\n\nAdditional task");
+    assert_eq!(input.event_ids, [original, queued]);
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
 }
 
 #[tokio::test]

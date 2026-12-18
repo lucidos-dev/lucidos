@@ -233,8 +233,10 @@ describe('chatModelOptions', () => {
     expect(MODELS.some((m) => m.value === DEFAULT_CHAT_MODEL)).toBe(true);
   });
 
-  it('offers GPT-6 Astra', () => {
-    expect(MODELS).toContainEqual({ value: 'gpt-6-astra', label: 'GPT-6 Astra' });
+  it('offers current Astra models and not the retired GPT-6 Astra', () => {
+    expect(MODELS).toContainEqual({ value: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' });
+    expect(MODELS).toContainEqual({ value: 'gpt-6.2-astra', label: 'GPT-6.2 Astra' });
+    expect(MODELS.some((m) => m.value === 'gpt-6-astra')).toBe(false);
   });
 
   it('offers no 1M twin of a model that only runs at 1M', () => {
@@ -245,11 +247,15 @@ describe('chatModelOptions', () => {
 
   it('offers Fable 5.2 first and not the retired Fable 5', () => {
     expect(MODELS[0]).toEqual({ value: 'claude-fable-5-2', label: 'Fable 5.2' });
-    expect(MODELS).toContainEqual({ value: 'gemini-4-argon', label: 'Gemini 4 Argon' });
-    expect(MODELS).toContainEqual({ value: 'gemini-4-neon', label: 'Gemini 4 Neon' });
-    expect(MODELS).toContainEqual({ value: 'gemini-4-carbon', label: 'Gemini 4 Carbon' });
     expect(MODELS.some((m) => m.value.startsWith('claude-fable-5['))).toBe(false);
     expect(MODELS.some((m) => m.value === 'claude-fable-5')).toBe(false);
+  });
+
+  it('offers Hydrogen, Neon and Carbon but not the retired Gemini models', () => {
+    expect(MODELS.map((m) => m.label)).toEqual(expect.arrayContaining([
+      'Gemini 4 Hydrogen', 'Gemini 4 Neon', 'Gemini 4 Carbon',
+    ]));
+    expect(MODELS.some((m) => ['gemini-3.8-flash', 'gemini-4-argon'].includes(m.value))).toBe(false);
   });
 
   it('offers Opus 5.6 and not the retired Opus 5', () => {
@@ -432,6 +438,12 @@ describe('formatContextWindow', () => {
 });
 
 describe('displayModelName', () => {
+  it('keeps labels for retired Gemini pins before the registry loads', () => {
+    chatModels.value = { status: 'not-loaded' };
+    expect(displayModelName('gemini-3.8-flash')).toBe('Gemini 3.8 Flash');
+    expect(displayModelName('gemini-4-argon')).toBe('Gemini 4 Argon');
+  });
+
   it('resolves Fable 5 from the static fallback labels', () => {
     chatModels.value = { status: 'not-loaded' };
     expect(displayModelName('claude-fable-5')).toBe('Fable 5');

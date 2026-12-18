@@ -510,6 +510,7 @@ async fn test_cc_child_session_ended_without_idle_sends_callback() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
@@ -633,6 +634,7 @@ async fn test_cc_child_no_duplicate_callback_after_idle_then_session_ended() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
@@ -1114,6 +1116,7 @@ async fn a_wake_never_overwrites_a_parent_parked_on_a_question() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta::NONE,
@@ -1270,6 +1273,7 @@ async fn parent_wake_clears_stale_unproposed_reason_and_rollback_restores_it() {
     bus.emit(BusEvent::Thread {
         thread_id: parent_id,
         event: ThreadEvent::ProposalWithheld {
+            hook_refusal: None,
             agent_returns: false,
             branch_name: "feature/hold".into(),
             files: vec!["src/main.rs".into()],
@@ -1386,6 +1390,7 @@ async fn undo_parent_wake_handles_concurrent_change_state_and_newer_hold() {
     bus.emit(BusEvent::Thread {
         thread_id: parent_id,
         event: ThreadEvent::ProposalWithheld {
+            hook_refusal: None,
             agent_returns: false,
             branch_name: "feature/hold".into(),
             files: vec!["src/main.rs".into()],

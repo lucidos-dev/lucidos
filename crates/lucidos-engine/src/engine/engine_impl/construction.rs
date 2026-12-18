@@ -83,664 +83,6 @@ impl LucidosEngine {
         });
     }
 
-    pub fn start_spawn_request_consumer(
-        self: &Arc<Self>,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::engine::event_bus::SpawnRequest>,
-    ) {
-        let engine = self.clone();
-        tokio::spawn(async move {
-            while let Some(req) = rx.recv().await {
-                let engine = engine.clone();
-                tokio::spawn(async move {
-                    use crate::engine::event_bus::SpawnRequest;
-                    match req {
-                        SpawnRequest::Continue {
-                            thread_id,
-                            event_id,
-                        } => {
-                            crate::log_legacy!(
-                                "[SpawnConsumer] Continue thread={} event={} — invoking run_direct_agent (--resume + non-empty stdin placeholder)",
-                                thread_id,
-                                event_id
-                            );
-
-                            let (continue_actor, continue_reason): (
-                                Option<crate::engine::thread_events::MessageOrigin>,
-                                Option<String>,
-                            ) = match engine.event_store().get_event_by_id(event_id).await {
-                                Ok(Some(row)) => {
-                                    let actor = row.payload.get("actor").and_then(|v| {
-                                        match serde_json::from_value::<
-                                            crate::engine::thread_events::MessageOrigin,
-                                        >(v.clone())
-                                        {
-                                            Ok(o) => Some(o),
-                                            Err(e) => {
-                                                crate::log_legacy!(
-                                                    "[SpawnConsumer] Continue event {} has malformed actor payload: {} — chip will fall back to engine",
-                                                    event_id, e
-                                                );
-                                                None
-                                            }
-                                        }
-                                    });
-                                    let reason = row
-                                        .payload
-                                        .get("reason")
-                                        .and_then(|v| v.as_str())
-                                        .map(String::from);
-                                    (actor, reason)
-                                }
-                                Ok(None) => (None, None),
-                                Err(e) => {
-                                    crate::log_legacy!(
-                                        "[SpawnConsumer] Failed to load continue event {}: {} — chip will fall back to engine and the resume boundary will be skipped",
-                                        event_id, e
-                                    );
-                                    (None, None)
-                                }
-                            };
-
-                            let mut claim = loop {
-                                match engine.claim_thread_for_spawn(thread_id, None).await {
-                                    Ok(Some(claim)) => break Ok(claim),
-                                    Err(e) => break Err(e),
-                                    Ok(None) => {
-                                        let input = engine
-                                            .agent_host()
-                                            .continue_input_for_reason(
-                                                &engine,
-                                                thread_id,
-                                                continue_reason.as_deref(),
-                                            )
-                                            .await;
-                                        let routed = engine
-                                            .route_to_live_run(
-                                                thread_id,
-                                                crate::engine::AgentUserInput::continuation(
-                                                    input, event_id,
-                                                ),
-                                            )
-                                            .await;
-                                        if routed {
-                                            crate::log_legacy!(
-                                                "[SpawnConsumer] Continue thread={} event={} routed to the live run",
-                                                thread_id,
-                                                event_id
-                                            );
-                                            return;
-                                        }
-                                    }
-                                }
-                            };
-
-                            if claim.is_ok()
-                                && crate::engine::continuation_reason::continue_should_open_resume_exchange(
-                                    continue_reason.as_deref(),
-                                )
-                            {
-                                engine
-                                    .event_bus
-                                    .emit_or_log(
-                                        crate::engine::event_bus::BusEvent::Thread {
-                                            thread_id,
-                                            event: crate::engine::thread_events::ThreadEvent::ContinuationStarted {
-                                                branch: String::new(),
-                                                origin: None,
-                                                reason: continue_reason.clone(),
-                                                resumed_abort_id: None,
-                                            },
-                                            meta: crate::engine::thread_events::EventMeta {
-                                                channel: Some(
-                                                    crate::engine::thread_events::EventChannel::CODING_AGENT,
-                                                ),
-                                                actor: continue_actor.clone(),
-                                                ..crate::engine::thread_events::EventMeta::NONE
-                                            },
-                                        },
-                                        "[SpawnConsumer] ContinuationStarted (continue)",
-                                    )
-                                    .await;
-                            }
-
-                            // INVARIANT: Re-attach an in-flight conflict-resolution duty.
-                            // A stray-killed merge session's completion hands
-                            // off instead of aborting (see
-                            // `ConflictResolutionCleanupAction::HandOff`), so
-                            // the pending change's `MergeConflictDetected` is
-                            // still unpaired — the resumed session must carry
-                            // `conflict_change_id` (and run in the merge
-                            // worktree), or the merge duty is silently dropped
-                            // and the apply the user is watching never
-                            // resolves.
-                            let conflict_duty = engine
-                                .resolve_continue_conflict_duty(
-                                    thread_id,
-                                    continue_reason.as_deref(),
-                                )
-                                .await;
-                            let conflict_claim = match conflict_duty.as_ref() {
-                                Some((change, _)) => {
-                                    let claim = engine
-                                        .claim_pending_change(change.id)
-                                        .await
-                                        .unwrap_or_else(|e| {
-                                            crate::log_legacy!(
-                                                "[SpawnConsumer] Could not claim change {} for its merge duty: {}",
-                                                change.id,
-                                                e
-                                            );
-                                            None
-                                        });
-                                    if claim.is_none() {
-                                        crate::log_legacy!(
-                                            "[SpawnConsumer] Continue thread={} leaves the merge duty for change {} to the apply that holds it",
-                                            thread_id,
-                                            change.id
-                                        );
-                                    }
-                                    claim
-                                }
-                                None => None,
-                            };
-                            let conflict_duty = conflict_duty.filter(|_| conflict_claim.is_some());
-                            let conflict_worktree =
-                                conflict_duty.as_ref().map(|(_, pair)| pair.clone());
-
-                            let is_review = crate::core::store::review::is_review_thread(
-                                engine.pool(),
-                                thread_id,
-                            )
-                            .await
-                            .unwrap_or(false);
-                            // INVARIANT: Review sub-threads use ephemeral per-session
-                            // state across every driver, so no backend session survives
-                            // a restart. Start fresh with the full original review prompt
-                            // instead of passing a dead session id.
-                            let resume_sid = if is_review {
-                                None
-                            } else {
-                                crate::engine::session_queries::lookup_latest_cc_session_id(
-                                    engine.pool(),
-                                    thread_id,
-                                )
-                                .await
-                            };
-                            let request_id = uuid::Uuid::new_v4();
-                            let cancel_token = tokio_util::sync::CancellationToken::new();
-                            // INVARIANT: Reason-dependent, and guaranteed non-empty by
-                            // `continue_input_for_reason` (see
-                            // CONTINUE_RESUME_USER_MESSAGE's doc for the
-                            // empty-stdin zombie write-up). An
-                            // `answered_after_idle` continuation carries the
-                            // answer it was spawned for; every other reason
-                            // gets the bare continue message, unless
-                            // `resume_input` below replaces it.
-                            //
-                            // Direct run_direct_agent (bypasses
-                            // process_message_with_steps): engine-driven
-                            // Claude Code session recovery via `--resume`
-                            // against `resume_sid`. The unified router has
-                            // no `--resume`/resume_sid concept — chat
-                            // rebuilds context from events on every
-                            // iteration. Continue is fundamentally a Claude
-                            // Code session resurrection, not a new user
-                            // message.
-                            //
-                            // A thread whose agent never engaged gets the prompts
-                            // it was never given, for every reason.
-                            //
-                            // Try again after a start failure delivers the
-                            // message the agent never read, with its images.
-                            //
-                            // The first prompt carries the inputs' ids, so its
-                            // read settles them.
-                            let undelivered = crate::engine::undelivered_input::resume_input(
-                                engine.pool(),
-                                thread_id,
-                                continue_reason.as_deref(),
-                            )
-                            .await;
-                            let carried_event_ids = undelivered
-                                .as_ref()
-                                .map_or(&[][..], |u| u.event_ids.as_slice());
-                            let continue_images = undelivered
-                                .as_ref()
-                                .map(|u| engine.resolve_message_image_hashes(&u.image_hashes))
-                                .unwrap_or(Ok(None));
-                            let continue_input = if is_review {
-                                match crate::core::store::review::review_prompt_text(
-                                    engine.pool(),
-                                    thread_id,
-                                )
-                                .await
-                                .ok()
-                                .flatten()
-                                {
-                                    Some(prompt) => prompt,
-                                    None => match &undelivered {
-                                        Some(u) => u.text.clone(),
-                                        None => {
-                                            engine
-                                                .agent_host()
-                                                .continue_retry_input(
-                                                    &engine,
-                                                    thread_id,
-                                                    continue_reason.as_deref(),
-                                                )
-                                                .await
-                                        }
-                                    },
-                                }
-                            } else {
-                                match &undelivered {
-                                    Some(u) => u.text.clone(),
-                                    None => {
-                                        engine
-                                            .agent_host()
-                                            .continue_input_for_reason(
-                                                &engine,
-                                                thread_id,
-                                                continue_reason.as_deref(),
-                                            )
-                                            .await
-                                    }
-                                }
-                            };
-                            let mut result = match (claim.as_mut(), continue_images.as_ref()) {
-                                (_, Err(e)) => Err(e.to_string().into()),
-                                (Err(e), _) => Err(e.to_string().into()),
-                                (Ok(claim), Ok(images)) => {
-                                    engine
-                                        .agent_host()
-                                        .run_direct_agent(
-                                            &engine,
-                                            claim,
-                                            request_id,
-                                            &continue_input,
-                                            images.as_deref(),
-                                            event_id,
-                                            carried_event_ids,
-                                            None,
-                                            &cancel_token,
-                                            conflict_claim.as_ref(),
-                                            conflict_worktree.clone(),
-                                            None,
-                                            None,
-                                            resume_sid,
-                                            None,
-                                            None,
-                                            None,
-                                        )
-                                        .await
-                                }
-                            };
-
-                            use crate::engine::continuation_reason::ContinueRecovery;
-                            let mut retried = false;
-                            let err_text =
-                                |r: &Result<_, Box<dyn std::error::Error + Send + Sync>>| {
-                                    r.as_ref().err().map(|e| e.to_string())
-                                };
-
-                            if crate::engine::continuation_reason::continue_recovery(
-                                err_text(&result).as_deref(),
-                                retried,
-                            ) == ContinueRecovery::RetryFresh
-                            {
-                                crate::log_legacy!(
-                                    "[SpawnConsumer] Stale resume on continuation thread={} — retrying with a fresh session",
-                                    thread_id
-                                );
-                                retried = true;
-                                let retry_text = match &undelivered {
-                                    Some(u) => {
-                                        engine
-                                            .agent_host()
-                                            .resume_failed_input(&engine, thread_id, &u.text)
-                                            .await
-                                    }
-                                    None => {
-                                        engine
-                                            .agent_host()
-                                            .continue_retry_input(
-                                                &engine,
-                                                thread_id,
-                                                continue_reason.as_deref(),
-                                            )
-                                            .await
-                                    }
-                                };
-                                result = match claim.as_mut() {
-                                    Err(e) => Err(e.to_string().into()),
-                                    Ok(claim) => {
-                                        engine.agent_host().run_direct_agent(
- &engine,
-                                                claim,
-                                                request_id,
-                                                &retry_text,
-                                                continue_images
-                                                    .as_ref()
-                                                    .expect("only a started session can request a fresh retry")
-                                                    .as_deref(),
-                                                event_id,
-                                                carried_event_ids,
-                                                None,
-                                                &cancel_token,
-                                                conflict_claim.as_ref(),
-                                                conflict_worktree.clone(),
-                                                None,
-                                                None,
-                                                None,
-                                                None,
-                                                None,
-                                                None,
-                                            )
-                                            .await
-                                    }
-                                };
-                            }
-
-                            let final_err = err_text(&result);
-                            let settle = match crate::engine::continuation_reason::continue_recovery(
-                                final_err.as_deref(),
-                                retried,
-                            ) {
-                                ContinueRecovery::Settle => true,
-                                ContinueRecovery::Nothing | ContinueRecovery::RetryFresh => false,
-                            };
-                            // INVARIANT: A turn this continuation owned says why it failed:
-                            // a spawn refusal, or the CLI's own exit. Land that as
-                            // the turn's failure while the claim still holds, so no
-                            // new turn can start under it. A failed claim owned no
-                            // turn, and another session may hold the thread. A run
-                            // parked on the owner's card is waiting, not failed.
-                            if let (true, Err(error), Ok(_)) = (settle, &result, &claim) {
-                                crate::engine::failure_terminator::ensure_run_failure_terminator_emitted(
-                                    &engine.event_bus,
-                                    engine.pool(),
-                                    thread_id,
-                                    event_id,
-                                    Some(crate::engine::thread_events::EventChannel::CODING_AGENT),
-                                    error.as_ref(),
-                                )
-                                .await;
-                            }
-                            drop(claim);
-                            if settle {
-                                let e = final_err.as_deref().unwrap_or_default();
-                                crate::log_legacy!(
-                                    "[SpawnConsumer] Continue thread={} event={} failed: {}",
-                                    thread_id,
-                                    event_id,
-                                    e
-                                );
-                                // INVARIANT: Fail-loud backstop for a re-attached duty:
-                                // the resumed session died before its
-                                // completion could settle the merge (spawn
-                                // failure, DB error, missing merge worktree
-                                // state). The hand-off deliberately skipped
-                                // the failure emits, so without this the
-                                // apply dangles forever — pending change,
-                                // open pairing, no toast, an Apply-All batch
-                                // member that never resolves. Re-check the
-                                // pairing first: run_direct_agent can also
-                                // fail AFTER its completion already applied
-                                // or aborted, and those paths closed the
-                                // pairing themselves.
-                                if let Some((change, wt)) = conflict_duty {
-                                    let still_open = engine
-                                        .changes()
-                                        .conflict_pairing_open(thread_id, change.id)
-                                        .await
-                                        .unwrap_or_else(|e| {
-                                            crate::log_legacy!(
-                                                "[SpawnConsumer] pairing re-check failed for change {}: {} — leaving duty as-is",
-                                                change.id,
-                                                e
-                                            );
-                                            false
-                                        });
-                                    if still_open {
-                                        engine
-                                            .close_stranded_conflict_duty(
-                                                thread_id,
-                                                &change,
-                                                "continuation failed before settling the merge",
-                                                Some(wt.0.as_path()),
-                                            )
-                                            .await;
-                                    }
-                                }
-
-                                // INVARIANT: Zombie-`running` backstop. A continuation is
-                                // engine-driven: nothing else is watching it. The
-                                // in-memory watchdogs only scan live
-                                // `agent_sessions`, and
-                                // `settle_orphaned_live_threads`
-                                // runs only at boot, so a `running` projection
-                                // left behind here survives until the user clicks
-                                // Stop. Safe to run for EVERY settling error, not
-                                // just the ones known to skip their own terminal:
-                                // `settle_stuck_running_thread` re-checks
-                                // `running` first, so it no-ops whenever a
-                                // terminal already landed.
-                                //
-                                // Actor: the device that triggered the
-                                // continuation (Switch / Continue), so the chip
-                                // reads "You" rather than "System". The cause is
-                                // `StaleSettle`, NOT `EngineShutdown`, so this can
-                                // never be mistaken for a switch teardown by
-                                // `switch_was_user_initiated`.
-                                let settle_actor = continue_actor.clone().unwrap_or_else(
-                                    crate::engine::thread_events::MessageOrigin::system,
-                                );
-                                match engine.agent_host().settle_unclaimed_running_thread(
- &engine,
-                                        thread_id,
-                                        Some(settle_actor),
-                                        crate::engine::agent_host::SettleTerminal::StuckProjection,
-                                    )
-                                    .await
-                                {
-                                    Ok(true) => crate::log_legacy!(
-                                        "[SpawnConsumer] Settled thread {} left `running` by a failed continuation",
-                                        thread_id
-                                    ),
-                                    Ok(false) => {}
-                                    Err(e) => crate::log_legacy!(
-                                        "[SpawnConsumer] Failed to settle thread {} after a failed continuation: {}",
-                                        thread_id,
-                                        e
-                                    ),
-                                }
-                            }
-                            if let Ok(res) = result {
-                                if !res.orphaned_injections.is_empty() {
-                                    engine
-                                        .agent_host()
-                                        .process_orphan_chain(
-                                            &engine,
-                                            thread_id,
-                                            res.orphaned_injections,
-                                        )
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-            crate::log_legacy!("[SpawnConsumer] channel closed — consumer exiting");
-        });
-    }
-
-    /// INVARIANT: Try to re-attach an in-flight conflict-resolution duty to a `Continue`
-    /// spawn: the pending change whose `MergeConflictDetected` pairing is
-    /// still open, plus the worktree the resumed merge runs in — the
-    /// temp-worktree shape from the change row when recorded and still on
-    /// disk, else the thread's own worktree for the change branch (mirroring
-    /// `run_merge_session_tier2`).
-    ///
-    /// Gated on the continuation being recovery-shaped
-    /// (`continue_should_open_resume_exchange`): a recovery resumes the
-    /// interrupted merge turn itself, so the duty rides along. An
-    /// `answered_after_idle` continuation is a DIFFERENT interaction —
-    /// binding a (possibly stranded) open pairing to it would let an
-    /// unrelated question-answer turn end `Generated` and silently ff-merge
-    /// the change without a fresh Apply click.
-    ///
-    /// A duty that exists but can no longer be carried (no worktree anywhere)
-    /// is closed loudly here rather than dropped — see
-    /// `close_stranded_conflict_duty`. "No worktree anywhere" means git said
-    /// so. A lookup that could not run leaves the duty parked instead.
-    async fn resolve_continue_conflict_duty(
-        &self,
-        thread_id: Uuid,
-        continue_reason: Option<&str>,
-    ) -> Option<(crate::core::changes::Change, (PathBuf, String))> {
-        if !crate::engine::continuation_reason::continue_should_open_resume_exchange(
-            continue_reason,
-        ) {
-            return None;
-        }
-        let change = match self
-            .changes()
-            .pending_conflict_change_for_thread(thread_id)
-            .await
-        {
-            Ok(Some(c)) => c,
-            Ok(None) => return None,
-            Err(e) => {
-                crate::log_legacy!(
-                    "[SpawnConsumer] Continue thread={}: conflict-duty lookup failed: {} — resuming without re-attaching the merge",
-                    thread_id,
-                    e
-                );
-                return None;
-            }
-        };
-        let recorded = match change.merge_worktree() {
-            Some(merge) => {
-                let p = PathBuf::from(&merge.path);
-                if crate::engine::git_ops::is_live_worktree_at(&p).await {
-                    Some((p, merge.temp_branch.clone()))
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-        let worktree = match recorded {
-            Some(pair) => Some(pair),
-            None => match crate::engine::git_ops::find_worktree_for_branch(
-                std::path::Path::new(&change.repo_root),
-                &change.branch_name,
-            )
-            .await
-            {
-                crate::engine::git_ops::WorktreeLookup::Found(p) => {
-                    Some((p, change.branch_name.clone()))
-                }
-                crate::engine::git_ops::WorktreeLookup::NotFound => None,
-                // INVARIANT: Closing the duty runs `merge --abort`, `worktree remove
-                // --force` and `branch -D` on the recorded temp pair, then
-                // writes MergeResolutionCleared and ChangeApplyFailed. None of
-                // that may ride on a probe that never ran. The duty stays
-                // parked for the next boot instead.
-                crate::engine::git_ops::WorktreeLookup::Unknown => {
-                    crate::log_legacy!(
-                        "[SpawnConsumer] Continue thread={} could not locate the worktree for branch {} (git worktree list gave no answer); leaving the conflict duty parked",
-                        thread_id,
-                        change.branch_name
-                    );
-                    return None;
-                }
-            },
-        };
-        match worktree {
-            Some(pair) => {
-                crate::log_legacy!(
-                    "[SpawnConsumer] Continue thread={} re-attaching conflict resolution for change {} (branch {})",
-                    thread_id,
-                    change.id,
-                    change.branch_name
-                );
-                Some((change, pair))
-            }
-            None => {
-                self.close_stranded_conflict_duty(
-                    thread_id,
-                    &change,
-                    "merge worktree no longer exists",
-                    None,
-                )
-                .await;
-                None
-            }
-        }
-    }
-
-    async fn close_stranded_conflict_duty(
-        &self,
-        thread_id: Uuid,
-        change: &crate::core::changes::Change,
-        why: &str,
-        merge_worktree: Option<&std::path::Path>,
-    ) {
-        crate::log_legacy!(
-            "[SpawnConsumer] Closing stranded conflict resolution for change {} ({}) — emitting the failure the hand-off deferred",
-            change.id,
-            why
-        );
-        let temp_pair = change.merge_worktree();
-        if let Some(wt) = merge_worktree.filter(|wt| {
-            temp_pair
-                .as_ref()
-                .is_none_or(|m| std::path::Path::new(&m.path) != *wt)
-        }) {
-            let _ = crate::engine::git_ops::git_cmd(&["merge", "--abort"], wt).await;
-        }
-        // INVARIANT: The MergeResolutionCleared below nulls the row's merge columns —
-        // the startup stale-merge cleanup keys on them, so any recorded
-        // Tier-3 temp state must be cleared NOW or the temp worktree +
-        // branch leak with no pointer left anywhere (the completion Abort
-        // arm deletes them for the same reason).
-        if let Some(merge) = temp_pair {
-            let repo = std::path::PathBuf::from(&change.repo_root);
-            if let Err(e) = crate::engine::git_ops::clear_temp_merge_state(
-                &repo,
-                std::path::Path::new(&merge.path),
-                &merge.temp_branch,
-                &change.branch_name,
-                "[SpawnConsumer]",
-            )
-            .await
-            {
-                log_legacy!(
-                    "[SpawnConsumer] Temp merge state for change {} needs manual cleanup ({}): the merge columns are cleared below, so nothing points at it any more",
-                    change.id,
-                    e
-                );
-            }
-        }
-        let actor = self.pending_apply_actors.take(change.id);
-        let tid = change.thread_id.unwrap_or(thread_id);
-        self.emit_merge_resolution_cleared(
-            tid,
-            change.id,
-            "[SpawnConsumer] MergeResolutionCleared (stranded duty)",
-        )
-        .await;
-        self.emit_apply_failed(
-            tid,
-            change.id,
-            "Conflict resolution could not resume after recovery, so Lucidos stopped the merge. The change is still pending; try applying again.",
-            actor,
-        )
-        .await;
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub async fn new(
         workspace_path: PathBuf,
@@ -749,6 +91,7 @@ impl LucidosEngine {
         agent_host: Arc<dyn agent_host::AgentHost>,
         workspace_providers: Box<dyn provider_host::WorkspaceProviders>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let models = provider_ctx.model_registry.clone();
         Self::new_with_settlement(
             workspace_path,
             database_url,
@@ -756,7 +99,7 @@ impl LucidosEngine {
             agent_host,
             workspace_providers,
             Arc::new(crate::runtime::StubAgentBackend),
-            crate::engine_test_support::test_coding_agent_drivers(),
+            crate::engine_test_support::test_coding_agent_drivers(Arc::new(move || models.clone())),
             None,
             &restore_boot::NormalRestoreSettlement,
         )
@@ -1412,16 +755,7 @@ impl LucidosEngine {
             );
         }
 
-        // INVARIANT: Build the wasmtime engine ONCE — both `proxy_modules` (compiled
-        // here at startup) and `WasmSignerLayer::apply` (instantiated
-        // per-request in `proxy.rs`) MUST share this same engine.
-        // wasmtime interns `FuncType` identity per-engine, so a separate
-        // engine for each side rejects the host imports as "incompatible
-        // import type" / panics with "id from different slab".
-        let wasm_engine = Arc::new(
-            crate::engine::proxy_wasm_signer::build_wasmtime_engine()
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?,
-        );
+        migrate_legacy_auth_modules_dir(&workspace_path);
 
         // INVARIANT: Shared with SchedulerManager AND the Thread Queue (drain consults
         // trigger pause/deletion state), so all three see one registry.
@@ -1435,15 +769,6 @@ impl LucidosEngine {
         let event_wait_service: Arc<
             std::sync::OnceLock<Arc<dyn crate::engine::ports::event_wait::EventWaitPort>>,
         > = Arc::new(std::sync::OnceLock::new());
-
-        let version_tracking = crate::engine::engine_version::VersionTracking::from_env();
-        if version_tracking == crate::engine::engine_version::VersionTracking::PinnedToBuild {
-            crate::log_legacy!(
-                "[Rebuild] engine version pinned to {} ({}): newer commits neither rebuild nor announce this engine",
-                crate::build_identity().id,
-                crate::engine::engine_version::PIN_ENGINE_VERSION_ENV
-            );
-        }
 
         let coding_agent_ctx = crate::runtime::CodingAgentContext {
             event_bus: event_bus.clone(),
@@ -1483,6 +808,7 @@ impl LucidosEngine {
             })
             .collect();
         let engine = Self {
+            projection_checkpoints: Default::default(),
             agent_host,
             agent_backend,
             artifact_manager,
@@ -1513,31 +839,7 @@ impl LucidosEngine {
             shutting_down,
             archive_job_slot,
             database_health: Default::default(),
-            build_state: std::sync::RwLock::new(crate::engine::engine_version::BuildState::Idle),
-            version_tracking,
-            update_check: std::sync::Mutex::new(Default::default()),
-            source_behind_cache: std::sync::Mutex::new(Default::default()),
-            disk_direction_cache: std::sync::Mutex::new(Default::default()),
-            pending_commits_cache: std::sync::Mutex::new(Default::default()),
-            head_sha_cache: std::sync::Mutex::new(Default::default()),
-            self_heal_state: std::sync::Mutex::new(Default::default()),
-            background_build: Default::default(),
-            engine_build_runner: Box::new(
-                crate::engine::engine_version::UnregisteredEngineBuildRunner,
-            ),
-            build_process_group: std::sync::atomic::AtomicU32::new(0),
-            served_frontend: std::sync::OnceLock::new(),
             api_router: std::sync::OnceLock::new(),
-            activated_frontend_commit: std::sync::Mutex::new(None),
-            served_commit_write_done: std::sync::Mutex::new(None),
-            served_frontend_source: std::sync::OnceLock::new(),
-            frontend_refresh_generation: std::sync::atomic::AtomicU64::new(0),
-            frontend_refresh_task: std::sync::Mutex::new(None),
-            frontend_refresh_started: std::sync::Mutex::new(None),
-            frontend_build_watch_stopped: std::sync::Mutex::new(None),
-            frontend_worktree_pin_warned: std::sync::atomic::AtomicBool::new(false),
-            frontend_preview: tokio::sync::Mutex::new(None),
-            frontend_preview_lifecycle: tokio::sync::Mutex::new(()),
             restart_actor: std::sync::Mutex::new(None),
             teardown_actor: std::sync::Mutex::new(None),
             teardown_handover: Default::default(),
@@ -1548,33 +850,7 @@ impl LucidosEngine {
                 &workspace_path,
                 agent_registry.legacy_default_id(),
             )),
-            proxy_modules: {
-                migrate_legacy_auth_modules_dir(&workspace_path);
-                let dir = workspace_path.join("data/auth-modules");
-                let modules =
-                    match crate::engine::proxy_wasm_signer::load_wasm_modules(&dir, &wasm_engine) {
-                        Ok(m) => {
-                            if !m.is_empty() {
-                                log_legacy!(
-                                    "[Startup] loaded {} WASM auth module(s) from {}",
-                                    m.len(),
-                                    dir.display()
-                                );
-                            }
-                            m
-                        }
-                        Err(e) => {
-                            log_legacy!(
-                                "[Startup] WASM auth module load failed at {}: {} \
-                                 (proceeding with no signer modules)",
-                                dir.display(),
-                                e
-                            );
-                            std::collections::HashMap::new()
-                        }
-                    };
-                Arc::new(tokio::sync::RwLock::new(modules))
-            },
+            proxy_wasm_state: std::sync::OnceLock::new(),
             workspace_path,
             repo_root: repo_root.clone(),
             user_dir,
@@ -1599,7 +875,6 @@ impl LucidosEngine {
             proxy_token_cache: Arc::new(
                 lucidos_core::engine::proxy_token_cache::ProxyTokenCache::new(),
             ),
-            wasm_engine,
             pending_captures: Arc::default(),
             pending_widget_fits: Arc::default(),
             widget_fit_sessions: Arc::default(),
@@ -1608,6 +883,8 @@ impl LucidosEngine {
             pending_uninstalls: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             frontend_origin: std::sync::Mutex::new(None),
             agent_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            #[cfg(any(test, feature = "test-support"))]
+            claim_wait_observer: Default::default(),
             sign_in_contexts: Default::default(),
             sent_device_contexts: Arc::default(),
             apply_claims: Arc::default(),
@@ -1641,7 +918,6 @@ impl LucidosEngine {
                 event_wait_service.clone(),
             ),
             pending_apply_actors: pending_apply_actors::PendingApplyActors::default(),
-            apply_estimates: Arc::default(),
             machine_made_workspace: crate::core::workspace_origin::is_machine_made(
                 workspace_origin.as_deref(),
             ),
@@ -1653,6 +929,7 @@ impl LucidosEngine {
             trigger_group_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             trigger_write_lock,
             scheduler_service: std::sync::OnceLock::new(),
+            boot_port: std::sync::OnceLock::new(),
             proxy_port: std::sync::OnceLock::new(),
             tool_registry_port: std::sync::OnceLock::new(),
             chat_port: std::sync::OnceLock::new(),
@@ -1699,12 +976,14 @@ impl LucidosEngine {
         }
     }
 }
-enum TempMergeCleanup {
+#[doc(hidden)]
+pub enum TempMergeCleanup {
     Retained,
     Cleared(Result<(), String>),
 }
 
-async fn clear_unretained_temp_merge_state(
+#[doc(hidden)]
+pub async fn clear_unretained_temp_merge_state(
     repo: &std::path::Path,
     worktree: &std::path::Path,
     temp_branch: &str,
@@ -1725,58 +1004,4 @@ async fn clear_unretained_temp_merge_state(
         )
         .await,
     )
-}
-
-#[cfg(test)]
-mod restore_cleanup_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn startup_keeps_retained_merge_tree_and_branch_but_cleans_unretained_state() {
-        use crate::engine::git_ops::git_ran_ok;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        git_ran_ok(&["init", "-b", "main"], root).await.unwrap();
-        git_ran_ok(
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "initial",
-            ],
-            root,
-        )
-        .await
-        .unwrap();
-        let tree = root.join("merge-tree");
-        let path = tree.to_str().unwrap();
-        git_ran_ok(&["worktree", "add", "-b", "merge-temp", path], root)
-            .await
-            .unwrap();
-        let retained = std::collections::BTreeSet::from([tree.clone()]);
-        assert!(matches!(
-            clear_unretained_temp_merge_state(root, &tree, "merge-temp", "main", &retained).await,
-            TempMergeCleanup::Retained
-        ));
-        assert!(tree.is_dir());
-        git_ran_ok(&["rev-parse", "--verify", "merge-temp"], root)
-            .await
-            .unwrap();
-        assert!(matches!(
-            clear_unretained_temp_merge_state(
-                root,
-                &tree,
-                "merge-temp",
-                "main",
-                &Default::default()
-            )
-            .await,
-            TempMergeCleanup::Cleared(Ok(()))
-        ));
-        assert!(!tree.exists());
-    }
 }

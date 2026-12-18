@@ -48,6 +48,7 @@ fn start_merge_and_get_prompt_signature_and_prompt_match() {
                 target_branch,
                 body_intro,
                 description,
+                None,
             )
             .await
     }

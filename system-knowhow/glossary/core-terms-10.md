@@ -68,7 +68,7 @@ A script *trigger* in a *team workspace* that turns a source's raw input into a 
 See also: *team workspace*, *actor*, *continue key*.
 
 ### Review
-The *Ongoing grouping* group for finished work that is your turn to look at. It lists every Current and Saved *thread* whose turn has ended and that holds a ready *change* or a *read request*. A change the *landing lane* holds leaves Review, since the lane decides when it lands. Opening one from Review lands on the change's turn when a change is ready, and otherwise on the start of the newest turn.
+The *Ongoing grouping* group for work ready for your review. *Threads* in **Current**, **Pinned** or custom folders appear here after a turn ends with a ready *change* or a *read request*. A change in the *landing lane* leaves Review, since the lane decides when it lands. Opening a row from Review takes you to the change's turn or, without a ready change, to the start of the newest turn.
 A saved position in that turn or later, including the live edge, restores instead. A read request adds nothing to the Blocked count.
 
 Its tile splits the count into changes and unread. A thread with both a ready change and a read request counts as a change. Press the selected Review tile again to list only the changes, again for only the unread ones, and once more for all. The filter skips a kind with no threads, and with only one kind there is nothing to filter. The tile marks the count it lists. When the listed kind runs out, or you select another group, the whole group lists again.
@@ -91,6 +91,14 @@ The sub-thread's own agent is told the same, so it decides the same way. A child
 For an *integrated sub-thread*, the parent carries the read for agent-opened turns in every wake mode. A yes on such a turn records the decision without adding a read request to Review. A yes on a turn you open still adds a read request.
 
 A no changes nothing you see, and never clears an earlier read request you have not read yet. The exception is a sub-thread spawned with `wake` or `wake-when-all-done`: its parent already has the earlier report, so a later no clears it. A request from a turn you opened, answered a question in, or wrote into in that sub-thread stays (ADR 0417). Answering a question the thread asked does clear it, since the question sits at the end of the reply, as sending a message does.
+
+### Prose handoff
+A reply that ends without a question card but waits for you to answer or report back in this thread.
+It can be a choice, a confirmation, or one step in a walkthrough.
+Lucidos gives the chat agent one more chance to put that step on a card without replacing the reply.
+
+Settings → Models → Background tasks → Prose handoff picks the model that checks the reply.
+If the check fails, the thread ends on the reply as written.
 
 ### Wake mode
 What a *child thread*'s report does to its *parent thread*, declared by the spawn: `wake_mode` on `run_thread` and `run_coding_agent`, `--wake-mode` on `lucidos spawn-thread --relation child`.

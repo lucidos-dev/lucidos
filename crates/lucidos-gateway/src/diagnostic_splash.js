@@ -15,7 +15,7 @@
   const root = '/~/api/v1/diagnostic-bundles';
   const authRoot = '/~/api/v1/auth/approval-keys';
   const source = link.dataset.diagnosticSource;
-  let options, working, awaitingApproval, finished, uncertain, code, approvalKey, activeAbort;
+  let options, working, awaitingApproval, finished, uncertain, code, approvalKey, activeDialog;
 
   const PRIMES = (() => {
     const out = [];
@@ -322,45 +322,109 @@
     return signP256Fallback(key.privateKey, payload);
   }
 
-  async function authJson(path, init) {
+  async function authResponse(path, init, acceptedStatuses = []) {
     const res = await fetch(`${authRoot}${path}`, {
       credentials: 'same-origin',
       ...init,
       headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     });
-    if (!res.ok) {
+    if (!res.ok && !acceptedStatuses.includes(res.status)) {
       const body = await res.json().catch(() => null);
       throw unchangedError(body?.error ?? `Approval check failed (${res.status}).`);
     }
-    return res.json();
+    return res;
   }
 
-  async function awaitOob(key, req, signal) {
-    status.textContent = `Confirm code ${req.code} in another Lucidos session or run: lucidos approvals confirm ${req.code}`;
-    while (!signal.aborted) {
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 1500);
-        signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
-      });
-      if (signal.aborted) throw unchangedError('Approval confirmation was cancelled.');
-      const poll = await authJson(`/oob/status/${encodeURIComponent(req.confirmation_id)}`, { method: 'GET', signal });
-      if (poll.status === 'confirmed') {
-        key.attested = true;
-        key.expiresAt = poll.expires_at;
-        return key;
-      }
-      if (poll.status === 'expired') throw unchangedError('Approval confirmation code expired.');
+  async function authJson(path, init) {
+    return (await authResponse(path, init)).json();
+  }
+
+  const OOB_REQUEST_TIMEOUT_MS = 10_000;
+
+  async function withOobDeadline(run, signal) {
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal.reason);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(() => controller.abort(unchangedError('Approval check timed out.')), OOB_REQUEST_TIMEOUT_MS);
+    try {
+      return await run(controller.signal);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
     }
-    throw unchangedError('Approval confirmation was cancelled.');
+  }
+
+  async function awaitOob(key, req, signal, purpose) {
+    signal.throwIfAborted();
+    const confirmationCopy = purpose === 'passkey-enrollment'
+      ? 'You created a passkey on this device. Confirm this one-time code to activate your passkey and this browser session. Future sessions only need your passkey.'
+      : 'Confirm this browser session to send the diagnostic bundle.';
+    status.textContent = `${confirmationCopy} Enter ${req.code} under Settings → Devices on another confirmed device. On the host, run lucidos approvals confirm ${req.code}`;
+    const id = encodeURIComponent(req.confirmation_id);
+    const path = `/oob/request/${id}`;
+    const readStatus = () => withOobDeadline(
+      (signal) => authJson(`/oob/status/${id}`, { method: 'GET', signal }), signal,
+    );
+    const accept = (snapshot) => {
+      signal.throwIfAborted();
+      key.attested = true;
+      key.expiresAt = snapshot.expires_at;
+      return key;
+    };
+    try {
+      let observed;
+      if (req.listing_deferred) {
+        try {
+          await withOobDeadline((signal) => authResponse(path, { method: 'PUT', signal }), signal);
+        } catch (error) {
+          observed = await readStatus().catch(() => undefined);
+          if (!observed || (observed.status === 'pending' && !observed.listed)) {
+            throw unchangedError(`Couldn't show the pending approval to other devices: ${describeError(error, 'Connection failed.')}`);
+          }
+        }
+      }
+      while (!signal.aborted) {
+        if (!observed) {
+          await new Promise((resolve) => {
+            const finish = () => {
+              clearTimeout(timer);
+              signal.removeEventListener('abort', finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 1500);
+            signal.addEventListener('abort', finish, { once: true });
+          });
+          signal.throwIfAborted();
+          observed = await readStatus();
+        }
+        if (observed.status === 'confirmed') return accept(observed);
+        if (observed.status === 'expired') break;
+        observed = undefined;
+      }
+      signal.throwIfAborted();
+    } catch (error) {
+      if (req.listing_deferred) {
+        const cancelled = await withOobDeadline(
+          (signal) => authResponse(path, { method: 'DELETE', signal }, [404, 409]),
+        );
+        if (!signal.aborted && cancelled.status === 409) {
+          const observed = await readStatus();
+          if (observed.status === 'confirmed') return accept(observed);
+        }
+      }
+      throw error;
+    }
+    throw unchangedError('Approval confirmation code expired.');
   }
 
   async function attestViaOob(key, signal) {
     const req = await authJson('/oob/request', {
       method: 'POST',
       signal,
-      body: JSON.stringify({ approval_key_id: key.id, public_key_spki: key.publicKeySpki }),
+      body: JSON.stringify({ approval_key_id: key.id, public_key_spki: key.publicKeySpki, defer_listing: true }),
     });
-    return awaitOob(key, req, signal);
+    return awaitOob(key, req, signal, 'session');
   }
 
   const WEBAUTHN_CHALLENGE_REFRESH_MS = 150_000;
@@ -435,9 +499,10 @@
         attestation_object: toBase64Url(cred.response.attestationObject),
         approval_key_id: key.id,
         approval_public_key_spki: key.publicKeySpki,
+        defer_listing: true,
       }),
     });
-    if (finish.pending_oob) return awaitOob(key, finish.pending_oob, signal);
+    if (finish.pending_oob) return awaitOob(key, finish.pending_oob, signal, 'passkey-enrollment');
     if (!finish.enrolled) throw unchangedError('Passkey setup was not confirmed.');
     key.attested = true;
     key.expiresAt = finish.approval_key?.expires_at;
@@ -445,6 +510,7 @@
   }
 
   function promptPasskeyOrOob(key, initialPrepared, signal, initialMessage) {
+    signal.throwIfAborted();
     if (!passkeyBtn || !oobBtn) return attestViaOob(key, signal);
     return new Promise((resolve, reject) => {
       let currentPrepared = initialPrepared;
@@ -526,7 +592,9 @@
             if (finishCalled) {
               try {
                 currentPrepared = await prepareWebAuthn(key, attempt.mode, signal);
+                if (settled) return;
               } catch (prepErr) {
+                if (settled) return;
                 if (signal.aborted) { doneReject(unchangedError('Approval confirmation was cancelled.')); return; }
                 currentPrepared = { ...attempt, fetchedAt: 0 };
                 busy = false;
@@ -598,9 +666,9 @@
     }
   }
 
-  async function ensureAttestedKey(forceRenew, signal) {
-    if (!forceRenew && isKeyValid(approvalKey)) return approvalKey;
+  async function attestKey(signal) {
     const key = await generateApprovalKey();
+    signal.throwIfAborted();
     if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
       const sessionRes = await fetch('/~/api/v1/auth/session', { credentials: 'same-origin', signal });
       const session = sessionRes.ok ? await sessionRes.json().catch(() => null) : null;
@@ -613,13 +681,11 @@
       });
       key.attested = true;
       key.expiresAt = res?.expires_at;
-      approvalKey = key;
       return key;
     }
     if (window.isSecureContext && navigator.credentials && typeof PublicKeyCredential !== 'undefined') {
       try {
-        approvalKey = await attestViaWebAuthn(key, signal);
-        return approvalKey;
+        return await attestViaWebAuthn(key, signal);
       } catch (err) {
         if (signal.aborted) throw unchangedError('Approval confirmation was cancelled.');
         if (!(err instanceof DOMException && err.name === 'NotSupportedError')) {
@@ -627,8 +693,7 @@
         }
       }
     }
-    approvalKey = await attestViaOob(key, signal);
-    return approvalKey;
+    return attestViaOob(key, signal);
   }
 
   async function signHeaders(path, body) {
@@ -655,6 +720,7 @@
       } catch (err) {
         throw unchangedError(describeError(err, 'Approval signing failed.'));
       }
+      signal.throwIfAborted();
       return fetch(`${root}/${path}`, {
         method: 'POST',
         credentials: 'same-origin',
@@ -667,16 +733,21 @@
     if (response.status === 403) {
       const errBody = await response.clone().json().catch(() => null);
       if (errBody?.reason === 'approval_attestation_required') {
+        signal.throwIfAborted();
         awaitingApproval = true;
         update();
         try {
-          await ensureAttestedKey(true, signal);
+          const attested = await attestKey(signal);
+          signal.throwIfAborted();
+          approvalKey = attested;
         } catch (err) {
           throw unchangedError(describeError(err, 'Approval attestation failed.'));
         } finally {
-          awaitingApproval = false;
-          setPasskeyPromptVisible(false);
-          update();
+          if (!signal.aborted) {
+            awaitingApproval = false;
+            setPasskeyPromptVisible(false);
+            update();
+          }
         }
         status.textContent = path === 'send' ? 'Sending…' : 'Preparing file…';
         response = await attempt();
@@ -717,9 +788,18 @@
     });
   }
 
+  function abortDialogWork() {
+    const abort = activeDialog;
+    activeDialog = null;
+    abort?.abort();
+  }
+
   link.addEventListener('click', async (event) => {
     event.preventDefault();
     if (dialog.open) return;
+    abortDialogWork();
+    const load = new AbortController();
+    activeDialog = load;
     options = null;
     working = false;
     awaitingApproval = false;
@@ -734,8 +814,6 @@
     status.textContent = 'Finding recipients…';
     update();
     dialog.showModal();
-    const load = new AbortController();
-    dialog.addEventListener('close', () => load.abort(), { once: true });
     try {
       const query = new URLSearchParams({ source });
       const response = await checked(`options?${query}`, { signal: load.signal });
@@ -760,9 +838,12 @@
 
   select.addEventListener('change', () => { status.textContent = ''; update(); });
   note.addEventListener('input', () => { status.textContent = ''; update(); });
-  close.addEventListener('click', () => { activeAbort?.abort(); dialog.close(); });
-  dialog.addEventListener('close', () => { activeAbort?.abort(); });
-  dialog.addEventListener('cancel', (event) => { if (working && !awaitingApproval) event.preventDefault(); });
+  close.addEventListener('click', () => { abortDialogWork(); dialog.close(); });
+  dialog.addEventListener('close', () => { if (!dialog.open) abortDialogWork(); });
+  dialog.addEventListener('cancel', (event) => {
+    if (working && !awaitingApproval) event.preventDefault();
+    else abortDialogWork();
+  });
   copy.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(code); copy.textContent = 'Copied'; }
     catch { status.textContent = `Copy this report code: ${code}`; }
@@ -770,16 +851,17 @@
 
   async function submit(path) {
     const choice = current();
-    if (!choice || choice.unavailable || overLimit() || working || finished || (uncertain && path === 'send')) return;
+    const abort = activeDialog;
+    if (!abort || !choice || choice.unavailable || overLimit() || working || finished || (uncertain && path === 'send')) return;
     working = true;
-    activeAbort = new AbortController();
     status.textContent = path === 'send' ? 'Sending…' : 'Preparing file…';
     update();
     try {
       const body = JSON.stringify({ source, destination: choice.destination, note: note.value || null });
-      const response = await postSigned(path, body, activeAbort.signal);
+      const response = await postSigned(path, body, abort.signal);
       if (path === 'send') {
         const result = await response.json();
+        if (activeDialog !== abort) return;
         code = result.report_code;
         const headline = code ? `Sent. Report code ${code}.` : `Sent to ${result.destination}.`;
         const recording = result.recording === 'pending' ? ' The workspace will record the send when it can.'
@@ -788,7 +870,9 @@
         copy.hidden = !code;
         copy.textContent = 'Copy code';
       } else {
-        const url = URL.createObjectURL(await response.blob());
+        const blob = await response.blob();
+        if (activeDialog !== abort) return;
+        const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
         a.download = choice.destination.kind === 'maintainer' ? 'diagnostics.age' : 'diagnostics.json.zst';
@@ -799,15 +883,17 @@
       finished = true;
       close.textContent = 'Done';
     } catch (error) {
+      if (activeDialog !== abort) return;
       const definite = error?.httpCode !== undefined && (error.httpCode < 500 || error.unchanged);
       uncertain = uncertain || (path === 'send' && !definite);
       status.textContent = uncertain && path === 'send'
         ? 'Lucidos did not receive an answer. Check the recipient before sending again.'
         : describeError(error, 'The diagnostic request failed.');
     } finally {
-      activeAbort = null;
-      working = false;
-      update();
+      if (activeDialog === abort) {
+        working = false;
+        update();
+      }
     }
   }
 

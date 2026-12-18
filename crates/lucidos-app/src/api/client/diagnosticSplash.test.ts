@@ -149,7 +149,8 @@ afterEach(() => {
 });
 
 describe('diagnostic_splash.js', () => {
-  it('supports plain-HTTP LAN OOB attestation and produces verifiable P-256 fallback signatures without crypto.subtle', async () => {
+  it.each(['session', 'passkey enrollment', 'closed dialog', 'reopened dialog'] as const)('handles approval for %s without crypto.subtle', async (purpose) => {
+    const enrolling = purpose === 'passkey enrollment';
     Object.defineProperty(globalThis, 'crypto', {
       configurable: true,
       value: {
@@ -158,13 +159,39 @@ describe('diagnostic_splash.js', () => {
     });
     Object.defineProperty(window, 'isSecureContext', {
       configurable: true,
-      value: false,
+      value: enrolling,
+    });
+    Object.defineProperty(globalThis, 'PublicKeyCredential', {
+      configurable: true,
+      value: enrolling ? function PublicKeyCredential() {} : undefined,
+    });
+    Object.defineProperty(navigator, 'userActivation', {
+      configurable: true,
+      value: { isActive: true },
+    });
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: {
+        create: vi.fn(async () => ({
+          rawId: new Uint8Array([1]).buffer,
+          response: {
+            clientDataJSON: new Uint8Array([2]).buffer,
+            attestationObject: new Uint8Array([3]).buffer,
+          },
+        })),
+      },
     });
 
     let registeredSpki = '';
     let signedHeaders: Record<string, string> = {};
     let signedBody = '';
     let sendAttempts = 0;
+    let announced = false;
+    const withdrawals: string[] = [];
+    let finishWithdrawal!: () => void;
+    const withdrawalFinished = new Promise<void>((resolve) => { finishWithdrawal = resolve; });
+    let releaseStatus!: () => void;
+    const statusReleased = new Promise<void>((resolve) => { releaseStatus = resolve; });
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -173,7 +200,7 @@ describe('diagnostic_splash.js', () => {
       }
       if (url === '/~/api/v1/diagnostic-bundles/send') {
         sendAttempts += 1;
-        if (sendAttempts === 1) {
+        if (!new Headers(init?.headers).has('x-lucidos-approval-key-id')) {
           return Response.json(
             { error: 'Approval attestation is required', reason: 'approval_attestation_required', changed: false },
             { status: 403 },
@@ -183,22 +210,81 @@ describe('diagnostic_splash.js', () => {
         signedBody = String(init?.body ?? '');
         return Response.json({ destination: 'Inbox', report_code: null, recording: 'recorded' });
       }
-      if (url === '/~/api/v1/auth/approval-keys/oob/request') {
-        const parsed = JSON.parse(String(init?.body ?? '{}')) as { public_key_spki: string };
+      if (enrolling && url.endsWith('/approval-keys/status')) {
+        return Response.json({ enrolled: false });
+      }
+      if (enrolling && url.endsWith('/webauthn/enroll/options')) {
+        return Response.json({
+          challenge_id: 'we_1', challenge: 'AQ', rp_id: 'localhost',
+          user_id: 'AQ', user_name: 'owner', exclude_credentials: [],
+        });
+      }
+      if (enrolling && url.endsWith('/webauthn/enroll/finish')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { approval_public_key_spki: string; defer_listing: boolean };
+        expect(parsed.defer_listing).toBe(true);
+        registeredSpki = parsed.approval_public_key_spki;
+        return Response.json({ pending_oob: { confirmation_id: 'oob-1', code: '1234-5678', listing_deferred: true } });
+      }
+      if (!enrolling && url === '/~/api/v1/auth/approval-keys/oob/request') {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { public_key_spki: string; defer_listing: boolean };
+        expect(parsed.defer_listing).toBe(true);
         registeredSpki = parsed.public_key_spki;
-        return Response.json({ confirmation_id: 'oob-1', code: '123-456' });
+        return Response.json({ confirmation_id: `oob-${sendAttempts}`, code: sendAttempts === 1 ? '1234-5678' : '9876-5432', listing_deferred: true });
+      }
+      if (url.startsWith('/~/api/v1/auth/approval-keys/oob/request/oob-')) {
+        if (init?.method === 'DELETE') {
+          withdrawals.push(url.split('/').pop()!);
+          if (purpose === 'reopened dialog' && withdrawals.length === 1) await withdrawalFinished;
+          return new Response(null, { status: 204 });
+        }
+        expect(init?.method).toBe('PUT');
+        announced = true;
+        if (enrolling) throw new TypeError('Connection dropped');
+        return new Response(null, { status: 204 });
       }
       if (url === '/~/api/v1/auth/approval-keys/oob/status/oob-1') {
+        expect(announced).toBe(true);
+        await statusReleased;
         return Response.json({ status: 'confirmed', expires_at: Math.floor(Date.now() / 1000) + 3600 });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     }) as unknown as typeof fetch;
 
-    const { link, sendBtn, statusEl } = mountSplash();
+    const { link, dialog, sendBtn, statusEl } = mountSplash();
     link.click();
     await vi.waitFor(() => expect(sendBtn.disabled).toBe(false));
 
     sendBtn.click();
+    await vi.waitFor(() => {
+      expect(statusEl.textContent).toContain('lucidos approvals confirm 1234-5678');
+      if (enrolling) {
+        expect(statusEl.textContent).toContain('You created a passkey on this device.');
+        expect(statusEl.textContent).toContain('Confirm this one-time code to activate your passkey and this browser session.');
+        expect(statusEl.textContent).toContain('Future sessions only need your passkey.');
+      } else {
+        expect(statusEl.textContent).toContain('Confirm this browser session to send the diagnostic bundle.');
+        expect(statusEl.textContent).not.toContain('passkey');
+      }
+    });
+    if (purpose === 'closed dialog' || purpose === 'reopened dialog') {
+      dialog.close();
+      await vi.waitFor(() => expect(withdrawals).toEqual(['oob-1']));
+      expect(sendAttempts).toBe(1);
+      if (purpose === 'reopened dialog') {
+        link.click();
+        await vi.waitFor(() => expect(sendBtn.disabled).toBe(false));
+        sendBtn.click();
+        await vi.waitFor(() => expect(statusEl.textContent).toContain('9876-5432'));
+        finishWithdrawal();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(statusEl.textContent).toContain('9876-5432');
+        dialog.close();
+        await vi.waitFor(() => expect(withdrawals).toEqual(['oob-1', 'oob-2']));
+        expect(sendAttempts).toBe(2);
+      }
+      return;
+    }
+    releaseStatus();
     await vi.waitFor(
       () => expect(statusEl.textContent).toContain('Sent to Inbox.'),
       { timeout: 5000 },
@@ -234,7 +320,22 @@ describe('diagnostic_splash.js', () => {
     expect(valid).toBe(true);
   });
 
-  it('offers a fresh-gesture passkey retry when WebAuthn fails with NotAllowedError', async () => {
+  it('does not abort the new recipient load when the previous close event arrives late', async () => {
+    globalThis.fetch = vi.fn(async (_input, init) => {
+      await Promise.resolve();
+      init?.signal?.throwIfAborted();
+      return Response.json(sampleOptions);
+    }) as typeof fetch;
+    const { link, dialog, sendBtn } = mountSplash();
+    link.click();
+    await vi.waitFor(() => expect(sendBtn.disabled).toBe(false));
+    dialog.removeAttribute('open');
+    link.click();
+    dialog.dispatchEvent(new Event('close'));
+    await vi.waitFor(() => expect(sendBtn.disabled).toBe(false));
+  });
+
+  it.each(['retry', 'close during refresh'])('handles a fresh-gesture passkey %s', async (scenario) => {
     Object.defineProperty(globalThis, 'crypto', {
       configurable: true,
       value: webcrypto,
@@ -270,6 +371,9 @@ describe('diagnostic_splash.js', () => {
     });
 
     let sendAttempts = 0;
+    let challengeReads = 0;
+    let finishRefresh!: () => void;
+    const refreshFinished = new Promise<void>((resolve) => { finishRefresh = resolve; });
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.startsWith('/~/api/v1/diagnostic-bundles/options')) return Response.json(sampleOptions);
@@ -285,6 +389,7 @@ describe('diagnostic_splash.js', () => {
       }
       if (url === '/~/api/v1/auth/approval-keys/status') return Response.json({ enrolled: true });
       if (url === '/~/api/v1/auth/approval-keys/webauthn/assert/options') {
+        if (++challengeReads === 2) await refreshFinished;
         return Response.json({
           challenge_id: 'ch-1',
           challenge: 'AQID',
@@ -293,12 +398,13 @@ describe('diagnostic_splash.js', () => {
         });
       }
       if (url === '/~/api/v1/auth/approval-keys/webauthn/assert/finish') {
+        if (scenario === 'close during refresh') return Response.json({ error: 'Verify again' }, { status: 400 });
         return Response.json({ expires_at: Math.floor(Date.now() / 1000) + 3600 });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     }) as unknown as typeof fetch;
 
-    const { link, sendBtn, passkeyBtn, oobBtn, statusEl } = mountSplash();
+    const { link, dialog, sendBtn, passkeyBtn, oobBtn, statusEl } = mountSplash();
     link.click();
     await vi.waitFor(() => expect(sendBtn.disabled).toBe(false));
 
@@ -307,6 +413,18 @@ describe('diagnostic_splash.js', () => {
     expect(oobBtn.hidden).toBe(false);
 
     passkeyBtn.click();
+    if (scenario === 'close during refresh') {
+      await vi.waitFor(() => expect(challengeReads).toBe(2));
+      dialog.close();
+      link.click();
+      await vi.waitFor(() => expect(sendBtn.disabled).toBe(false));
+      finishRefresh();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(passkeyBtn.hidden).toBe(true);
+      expect(oobBtn.hidden).toBe(true);
+      expect(statusEl.textContent).not.toContain('Verify again');
+      return;
+    }
     await vi.waitFor(() => expect(statusEl.textContent).toContain('Sent to Inbox.'));
     expect(passkeyBtn.hidden).toBe(true);
     expect(getCalls).toBe(2);

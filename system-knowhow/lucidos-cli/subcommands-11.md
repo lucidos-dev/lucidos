@@ -17,7 +17,7 @@ On a calling thread, the marker and its lifecycle event commit atomically. The p
 The plan version tolerates the status flip that `approve` writes.
 The CLI reports whether approval carried forward or a new proposal awaits approval.
 When the repository ships prose, em-dash or plan-section gates, the CLI runs them on the committed plan before recording a marker.
-The plan-section gate refuses a plan without a `User Journey` and a `Visual Decisions` section.
+Lucidos's own plan-section gate refuses a plan without a `User Journey`, a `Visual Decisions` and a `Layer Placement` section.
 If a gate fails, fix the reported issue, commit the plan and mark it again.
 
 `approve` atomically records `PlanApproved` and its scope with the marker transition, refuses a changed proposed revision, and records one approval across concurrent calls or retries. Historical event replay never restores consumed marker permission.

@@ -47,6 +47,7 @@ fn agent_card(tool_use_id: &str) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     }
 }
@@ -178,6 +179,87 @@ fn posted_both() -> Vec<(String, String)> {
         row("UserQuestionQueued", "b"),
         row("UserQuestionAsked", "b"),
     ]
+}
+
+#[tokio::test]
+async fn open_posted_card_query_uses_thread_indexes() {
+    use lucidos_engine::engine::question_park_sql::open_posted_card_before_sql;
+
+    let (pool, db) = setup_test_db().await;
+    let mut tx = pool.begin().await.unwrap();
+    let thread_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO events (id, aggregate, aggregate_id, thread_id, event_type, payload)
+         SELECT gen_random_uuid(), 'thread', t::text, t, event_type, '{\"tool_use_id\":\"ask\"}'
+         FROM (SELECT CASE WHEN i % 2 = 0 THEN $1 ELSE gen_random_uuid() END AS t,
+                      'TextStreamed' AS event_type FROM generate_series(1, 12000) AS i
+               UNION ALL
+               SELECT gen_random_uuid(), event_type
+               FROM generate_series(1, 500)
+               CROSS JOIN (VALUES ('UserQuestionAsked'), ('UserQuestionAnswered')) AS cards(event_type)
+               UNION ALL
+               SELECT $1, 'UserQuestionAsked') AS history",
+    )
+    .bind(thread_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::raw_sql("ANALYZE events; SET LOCAL enable_seqscan = off;")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let posted = open_posted_card_before_sql("c", "$1", "$2");
+    for limit in ["", "LIMIT 1"] {
+        let plan = sqlx::query_scalar::<_, String>(&format!(
+            "EXPLAIN SELECT c.sequence FROM events c WHERE {posted} ORDER BY c.sequence {limit}"
+        ))
+        .bind(thread_id.to_string())
+        .bind(i64::MAX)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap()
+        .join("\n");
+        for index in [
+            "events_user_question_answered_unique",
+            "idx_events_thread_seq",
+        ] {
+            assert!(plan.contains(index), "missing {index} in:\n{plan}");
+        }
+        if limit.is_empty() {
+            assert!(plan.contains("idx_events_user_question_asked"), "{plan}");
+        }
+        assert!(!plan.contains("idx_events_sequence"), "{plan}");
+        assert!(!plan.contains("Materialize"), "{plan}");
+    }
+    tx.rollback().await.unwrap();
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn open_card_reads_use_the_summary_primary_key() {
+    use lucidos_engine::engine::question_park_sql::{open_card_exists_sql, OPEN_CARDS_SQL};
+
+    let (pool, db) = setup_test_db().await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for sql in [
+        OPEN_CARDS_SQL.to_string(),
+        format!("SELECT {}", open_card_exists_sql("$1")),
+    ] {
+        let plan = sqlx::query_scalar::<_, String>(&format!("EXPLAIN {sql}"))
+            .bind(Uuid::new_v4())
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("thread_summaries_pkey"), "{plan}");
+        assert!(!plan.contains("events"), "{plan}");
+    }
+    tx.rollback().await.unwrap();
+    teardown_test_db(&db).await;
 }
 
 #[tokio::test]
@@ -411,7 +493,8 @@ async fn a_follow_up_supersedes_queued_agent_cards() {
 #[tokio::test]
 async fn an_engine_card_promoted_mid_turn_stays_open_after_the_turn_ends() {
     use lucidos_engine::engine::question_park_sql::{
-        open_card, open_card_exists, open_permission_card_exists, OpenCardKind,
+        open_card, open_card_exists, open_permission_card_before, open_permission_card_exists,
+        OpenCardKind,
     };
     let (_pool, db) = setup_test_db().await;
     let (engine, _workspace, thread_id) = boot_with_thread(&db).await;
@@ -429,16 +512,24 @@ async fn an_engine_card_promoted_mid_turn_stays_open_after_the_turn_ends() {
     release(&engine, thread_id).await.unwrap();
 
     let mut conn = engine.pool().acquire().await.unwrap();
-    let open = open_card(&mut conn, thread_id).await.unwrap();
-    assert_eq!(
-        open.as_ref().map(|c| c.id.as_str()),
-        Some(engine_card.as_str())
-    );
-    assert_eq!(open.map(|c| c.kind), Some(OpenCardKind::EngineRequest));
+    let open = open_card(&mut conn, thread_id).await.unwrap().unwrap();
+    assert_eq!(open.id, engine_card);
+    assert_eq!(open.kind, OpenCardKind::EngineRequest);
     assert!(open_card_exists(&mut conn, thread_id).await.unwrap());
     assert!(open_permission_card_exists(&mut conn, thread_id)
         .await
         .unwrap());
+    assert!(
+        !open_permission_card_before(&mut conn, thread_id, Some(open.sequence))
+            .await
+            .unwrap()
+    );
+    let fence = open.sequence + 1;
+    assert!(
+        open_permission_card_before(&mut conn, thread_id, Some(fence))
+            .await
+            .unwrap()
+    );
     drop(conn);
     assert_eq!(
         lucidos_engine::engine::open_question::open_question(engine.pool(), thread_id)
@@ -453,6 +544,14 @@ async fn an_engine_card_promoted_mid_turn_stays_open_after_the_turn_ends() {
         Some(&row("UserQuestionQueued", "c")),
         "a second card queues behind the open engine card"
     );
+    answer(&engine, thread_id, &engine_card, AnswerKind::Canceled).await;
+    let mut conn = engine.pool().acquire().await.unwrap();
+    assert!(
+        !open_permission_card_before(&mut conn, thread_id, Some(fence))
+            .await
+            .unwrap()
+    );
+    drop(conn);
     teardown_test_db(&db).await;
 }
 
@@ -469,19 +568,24 @@ async fn an_agent_card_closes_with_its_turn() {
 }
 
 async fn post_legacy_copy(engine: &LucidosEngine, thread_id: Uuid, tool_use_id: &str, copy: &str) {
-    sqlx::query(
-        "INSERT INTO events (id, aggregate, aggregate_id, thread_id, event_type, payload) \
-         SELECT gen_random_uuid(), aggregate, aggregate_id, thread_id, event_type, \
-                jsonb_set(payload, '{tool_use_id}', to_jsonb($3::text)) \
-         FROM events WHERE aggregate_id = $1 AND event_type = 'UserQuestionAsked' \
+    let payload = sqlx::query_scalar(
+        "SELECT jsonb_set(payload, '{tool_use_id}', to_jsonb($3::text))
+         FROM events WHERE thread_id = $1 AND event_type = 'UserQuestionAsked'
            AND payload->>'tool_use_id' = $2",
     )
-    .bind(thread_id.to_string())
+    .bind(thread_id)
     .bind(tool_use_id)
     .bind(copy)
-    .execute(engine.pool())
+    .fetch_one(engine.pool())
     .await
     .unwrap();
+    lucidos_engine::test_support::seed_open_card(
+        engine.pool(),
+        thread_id,
+        "UserQuestionAsked",
+        payload,
+    )
+    .await;
 }
 
 #[tokio::test]

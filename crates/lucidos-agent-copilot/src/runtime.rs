@@ -29,7 +29,8 @@ use crate::engine::thread_events::billing_provider::{
     BillingAttribution, BillingEvidenceSource, BillingProvider,
 };
 use crate::engine::thread_events::{ProviderError, TurnEndFacts, TurnEndStatus};
-use crate::engine::types::ChatImage;
+use crate::engine::types::{ChatImage, ChatImageExt as _};
+use crate::llm::model_registry::ModelRegistry;
 use crate::managed;
 use crate::models::{self, FUSION_MODEL_ID};
 use crate::permissions::{CopilotQuestionHandler, CopilotToolGate};
@@ -69,33 +70,55 @@ pub fn fusion_tier_for_effort(effort: Option<&str>) -> Result<FusionTier, String
     }
 }
 
-pub fn chat_images_to_attachments(images: &[ChatImage]) -> Option<Vec<Attachment>> {
-    if images.is_empty() {
-        return None;
+pub(super) async fn prepare_message(mut text: String, images: Vec<ChatImage>) -> MessageOptions {
+    let count = images.len();
+    let attachments = if count == 0 {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            images
+                .into_iter()
+                .filter_map(|image| {
+                    let fitted = image.try_fit_for_llm().ok()?;
+                    Some(Attachment::Blob {
+                        data: fitted.base64,
+                        mime_type: fitted.mime_type,
+                        display_name: None,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let omitted = count - attachments.len();
+    if omitted > 0 {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!(
+            "[{omitted} unreadable image attachment(s) omitted.]"
+        ));
     }
-    Some(
-        images
-            .iter()
-            .map(|img| Attachment::Blob {
-                data: img.base64.clone(),
-                mime_type: if img.mime_type.is_empty() {
-                    "image/png".to_string()
-                } else {
-                    img.mime_type.clone()
-                },
-                display_name: None,
-            })
-            .collect(),
-    )
+    if attachments.is_empty() && text.is_empty() {
+        text = "[No message text or readable image attachments.]".into();
+    }
+    let mut msg = MessageOptions::new(text);
+    msg.attachments = (!attachments.is_empty()).then_some(attachments);
+    msg
 }
 
 pub struct CopilotRuntime {
     bus: EventBus,
+    model_registry: ModelRegistry,
 }
 
 impl CopilotRuntime {
-    pub fn new(bus: EventBus) -> Self {
-        Self { bus }
+    pub fn new(bus: EventBus, model_registry: ModelRegistry) -> Self {
+        Self {
+            bus,
+            model_registry,
+        }
     }
 
     pub(crate) async fn spawn_with_timeout(
@@ -126,14 +149,14 @@ impl CopilotRuntime {
             .filter(|m| !m.is_empty())
             .unwrap_or(FUSION_MODEL_ID)
             .to_string();
-        models::validate_copilot_model_id(&model).map_err(AgentStartFailure::startup)?;
-        let effort = models::validate_copilot_effort(Some(&model), args.reasoning_effort)
-            .map_err(AgentStartFailure::startup)?;
+        let (sdk_model, effort) = models::session_model(
+            &self.model_registry,
+            Some(&model),
+            args.reasoning_effort,
+            args.resume_session_id.is_some(),
+        )
+        .map_err(AgentStartFailure::startup)?;
         let fusion_tier = if model == FUSION_MODEL_ID {
-            let effective = effort.as_deref().unwrap_or("medium");
-            if let Some(reason) = crate::model_discovery::fusion_tier_entitlement_error(effective) {
-                return Err(AgentStartFailure::startup(reason));
-            }
             Some(fusion_tier_for_effort(effort.as_deref()).map_err(AgentStartFailure::startup)?)
         } else {
             None
@@ -299,7 +322,7 @@ impl CopilotRuntime {
         let session_started = Instant::now();
         let session_res = if args.resume_session_id.is_some() {
             let mut opts = ResumeSessionOptions::new(session_id.clone())
-                .with_model(&model)
+                .with_model(&sdk_model)
                 .with_working_directory(args.worktree_path)
                 .with_config_directory(&profile.state_dir)
                 .with_enable_config_discovery(false)
@@ -330,7 +353,7 @@ impl CopilotRuntime {
         } else {
             let mut opts = CreateSessionOptions::default()
                 .with_session_id(session_id.clone())
-                .with_model(&model)
+                .with_model(&sdk_model)
                 .with_working_directory(args.worktree_path)
                 .with_config_directory(&profile.state_dir)
                 .with_enable_config_discovery(false)
@@ -1054,9 +1077,38 @@ async fn driver_task(
                     cancelled = true;
                     break;
                 };
-                let input = cfg.owed_context.lead(raw_input);
-                let mut msg = MessageOptions::new(input.text.clone());
-                msg.attachments = chat_images_to_attachments(&input.images);
+                let mut input = cfg.owed_context.led(raw_input);
+                let images = std::mem::take(&mut input.images);
+                let mut msg = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cancelled = true;
+                        let _ = tokio::time::timeout(Duration::from_secs(1), session.abort()).await;
+                        break;
+                    }
+                    req = control_rx.recv() => match req {
+                        Some(ControlRequest::Interrupt) => {
+                            let _ = session.abort().await;
+                            let _ = events_tx.send(AgentEvent::InputRejected { input: input.uuid });
+                            if !state.active_turn {
+                                let _ = events_tx.send(AgentEvent::Result {
+                                    text: String::new(),
+                                    duration_ms: 0,
+                                    error: None,
+                                    provider_error: None,
+                                    turn_end: Some(TurnEndFacts::of_status(TurnEndStatus::Interrupted)),
+                                });
+                            }
+                            continue;
+                        }
+                        None => {
+                            cancelled = true;
+                            let _ = tokio::time::timeout(Duration::from_secs(1), session.abort()).await;
+                            break;
+                        }
+                    },
+                    msg = prepare_message(input.text.clone(), images) => msg,
+                };
                 let steering = state.active_turn;
                 if steering {
                     msg.mode = Some(if input.defer_on_steer_failure {
@@ -1065,22 +1117,26 @@ async fn driver_task(
                         DeliveryMode::Immediate
                     });
                 }
-                match session.send(msg).await {
-                    Ok(_) => {
+                let fallback = (steering && !input.defer_on_steer_failure).then(|| {
+                    let mut fallback = msg.clone();
+                    fallback.mode = Some(DeliveryMode::Enqueue);
+                    fallback
+                });
+                match (session.send(msg).await, fallback) {
+                    (Ok(_), _) => {
+                        cfg.owed_context.delivered(&input);
                         state.mark_turn_started();
                         let _ = events_tx.send(AgentEvent::InputRead { input: input.uuid });
                     }
-                    Err(e) if steering && !input.defer_on_steer_failure => {
+                    (Err(e), Some(fallback)) => {
                         // Immediate steer failed: fall back to enqueue without losing the input.
                         let _ = events_tx.send(AgentEvent::SteerFallback {
                             can_steer: false,
                             interrupting: false,
                         });
-                        let mut fallback = MessageOptions::new(input.text);
-                        fallback.attachments = chat_images_to_attachments(&input.images);
-                        fallback.mode = Some(DeliveryMode::Enqueue);
                         match session.send(fallback).await {
                             Ok(_) => {
+                                cfg.owed_context.delivered(&input);
                                 let _ = events_tx.send(AgentEvent::InputRead { input: input.uuid });
                             }
                             Err(e2) => {
@@ -1091,7 +1147,7 @@ async fn driver_task(
                             }
                         }
                     }
-                    Err(e) => {
+                    (Err(e), None) => {
                         let _ = events_tx.send(AgentEvent::InputRejected { input: input.uuid });
                         for ev in state.fail_turn_or_start(format!("Copilot failed to accept input: {e}")) {
                             let _ = events_tx.send(ev);
@@ -1196,6 +1252,26 @@ async fn driver_task(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn attachment_payload_keeps_only_readable_images_with_supported_mime() {
+        let images = vec![
+            ChatImage {
+                base64: "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA/wAAAA==".into(),
+                mime_type: "image/bmp".into(),
+            },
+            ChatImage { base64: "AAAA".into(), mime_type: "image/heic".into() },
+        ];
+        let unreadable = images[1].clone();
+        let mixed = prepare_message("Describe this".into(), images).await;
+        assert!(mixed.prompt.contains("Describe this") && mixed.prompt.contains("omitted"));
+        assert!(
+            matches!(mixed.attachments.as_deref(), Some([Attachment::Blob { mime_type, .. }]) if mime_type == "image/jpeg")
+        );
+        let unreadable_only = prepare_message(String::new(), vec![unreadable]).await;
+        assert!(unreadable_only.prompt.contains("omitted"));
+        assert!(unreadable_only.attachments.is_none());
+    }
 
     #[test]
     fn fusion_tier_mapping_handles_standard_high_max_and_refuses_unknown() {

@@ -5,10 +5,10 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Serialize;
 
-use crate::auth::AuthenticatedDevice;
-use crate::error::ApiError;
 use crate::pairing::{Minter, PairingAnswer, PairingKind};
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth::AuthenticatedDevice;
+use lucidos_gateway_base::error::ApiError;
 
 const ENGINE_PAIRING_REQUESTS_CHANGED_PATH: &str = "/api/v1/pairing-requests/changed";
 
@@ -121,7 +121,7 @@ fn answer(
         PairingAnswer::Allow => "allowed",
         PairingAnswer::Decline => "declined",
     };
-    crate::log_legacy!("[Gateway] {} {verb} a pairing request", device.label);
+    lucidos_gateway_base::log_legacy!("[Gateway] {} {verb} a pairing request", device.label);
     signal_engines(&state, None);
     Ok(StatusCode::NO_CONTENT)
 }

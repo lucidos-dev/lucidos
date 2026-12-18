@@ -4,14 +4,14 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-use crate::engine_hop::{self, Credential, EngineAddress};
+use lucidos_gateway_base::engine_hop::{self, Credential, EngineAddress};
 use lucidos_gateway_stamp::StampKey;
 
 pub(crate) const HEADER_CALLER_KIND: &str = "x-lucidos-caller-kind";
 
 fn caller_kind(headers: &HeaderMap, extensions: &axum::http::Extensions) -> &'static str {
     if extensions
-        .get::<crate::auth::AuthenticatedDevice>()
+        .get::<lucidos_gateway_base::auth::AuthenticatedDevice>()
         .is_some()
         || headers.contains_key(header::ORIGIN)
         || headers
@@ -20,10 +20,10 @@ fn caller_kind(headers: &HeaderMap, extensions: &axum::http::Extensions) -> &'st
     {
         "browser"
     } else if extensions
-        .get::<crate::auth::AuthenticatedLocalProcess>()
+        .get::<lucidos_gateway_base::auth::AuthenticatedLocalProcess>()
         .is_some()
         || extensions
-            .get::<crate::auth::AgentRestoreCaller>()
+            .get::<lucidos_gateway_base::auth::AgentRestoreCaller>()
             .is_some()
         || extensions
             .get::<crate::workspace_calls::AttestedWorkspaceCall>()
@@ -62,8 +62,8 @@ pub(crate) fn gateway_owns_header(name: &HeaderName, keep_handover: bool) -> boo
         || n.eq_ignore_ascii_case("x-forwarded-prefix")
         || n.eq_ignore_ascii_case("x-forwarded-host")
         || n.eq_ignore_ascii_case(HEADER_CALLER_KIND)
-        || n.eq_ignore_ascii_case(crate::stack::HEADER_DEVICE_ID)
-        || n.eq_ignore_ascii_case(crate::stack::HEADER_DEVICE_LABEL)
+        || n.eq_ignore_ascii_case(lucidos_gateway_base::auth::HEADER_DEVICE_ID)
+        || n.eq_ignore_ascii_case(lucidos_gateway_base::auth::HEADER_DEVICE_LABEL)
         || n.eq_ignore_ascii_case(lucidos_gateway_stamp::HEADER_GATEWAY_STAMP)
         || n.eq_ignore_ascii_case(lucidos_gateway_stamp::HEADER_DEVICE_SESSION)
         || n.eq_ignore_ascii_case(
@@ -76,8 +76,8 @@ pub(crate) fn gateway_owns_header(name: &HeaderName, keep_handover: bool) -> boo
         || n.eq_ignore_ascii_case(lucidos_gateway_stamp::HEADER_CALLER_THREAD)
         || n.eq_ignore_ascii_case(lucidos_gateway_stamp::HEADER_CALLER_VERDICT)
         || n.eq_ignore_ascii_case(crate::workspace_calls::HEADER_RELAYED_CALL_SIGNATURE)
-        || n.eq_ignore_ascii_case(crate::auth::HEADER_LOCAL_TOKEN)
-        || n.eq_ignore_ascii_case(crate::auth::HEADER_HOOK_SOCKET_TOKEN)
+        || n.eq_ignore_ascii_case(lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN)
+        || n.eq_ignore_ascii_case(lucidos_gateway_base::auth::HEADER_HOOK_SOCKET_TOKEN)
         || n.eq_ignore_ascii_case(lucidos_engine_socket::CREDENTIAL_HEADER)
         || n.eq_ignore_ascii_case(crate::gateway_protocol::HEADER_GATEWAY_CREDENTIAL)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_CLAIM)
@@ -395,7 +395,7 @@ pub(crate) async fn verify_client_owner_approval(
     method: &axum::http::Method,
     rest: &str,
     headers: &HeaderMap,
-    device: Option<&crate::auth::AuthenticatedDevice>,
+    device: Option<&lucidos_gateway_base::auth::AuthenticatedDevice>,
     approval_keys: Option<&std::sync::Arc<crate::approval_keys::ApprovalKeyRegistry>>,
     body: Body,
 ) -> Result<(Body, VerifiedOwnerApproval), Response> {
@@ -509,7 +509,7 @@ struct OwnerApprovalProxyInput<'a> {
     method: &'a axum::http::Method,
     rest: &'a str,
     headers: &'a HeaderMap,
-    device: Option<&'a crate::auth::AuthenticatedDevice>,
+    device: Option<&'a lucidos_gateway_base::auth::AuthenticatedDevice>,
     relayed: Option<&'a crate::relay::RelayedOwnerApproval>,
     slug: &'a str,
     stamp_key: Option<&'a StampKey>,
@@ -562,7 +562,7 @@ async fn maybe_verify_owner_approval(
         let binding = extract_owner_approval_binding(route, input.headers, &bytes)
             .map_err(|msg| approval_error_response(REASON_APPROVAL_SIGNATURE_INVALID, &msg))?;
         let actual_digest = binding.as_ref().digest();
-        if !crate::auth::ct_eq(&actual_digest, &relayed.binding_digest) {
+        if !lucidos_gateway_base::auth::ct_eq(&actual_digest, &relayed.binding_digest) {
             return Err(approval_error_response(
                 REASON_APPROVAL_SIGNATURE_INVALID,
                 "relayed approval binding does not match request body",
@@ -685,7 +685,9 @@ pub async fn proxy(
             method: &parts.method,
             rest,
             headers: &parts.headers,
-            device: parts.extensions.get::<crate::auth::AuthenticatedDevice>(),
+            device: parts
+                .extensions
+                .get::<lucidos_gateway_base::auth::AuthenticatedDevice>(),
             relayed: parts.extensions.get::<crate::relay::RelayedOwnerApproval>(),
             slug,
             stamp_key,
@@ -718,7 +720,10 @@ pub async fn proxy(
     {
         upstream = upstream.header(crate::oauth_callback::HEADER_LOCAL_BROWSER, "1");
     }
-    if let Some(device) = parts.extensions.get::<crate::auth::AuthenticatedDevice>() {
+    if let Some(device) = parts
+        .extensions
+        .get::<lucidos_gateway_base::auth::AuthenticatedDevice>()
+    {
         for (name, value) in device.forwarded_headers(slug, stamp_key) {
             upstream = upstream.header(name, value);
         }
@@ -749,7 +754,7 @@ pub async fn proxy(
     let upstream = match engine_hop::send(engine, upstream, Credential::Local(local_token)).await {
         Ok(r) => r,
         Err(e) if e.is_foreign() => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] proxy {} -> {} refused: {}",
                 request_path_for_log(&path_and_query),
                 engine,
@@ -762,7 +767,7 @@ pub async fn proxy(
                 .into_response();
         }
         Err(e) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] proxy {} -> {} failed: {}",
                 request_path_for_log(&path_and_query),
                 engine,
@@ -805,7 +810,7 @@ async fn proxy_upgrade(
         ..
     } = *hop;
     if let Some(origin) = foreign_origin(req.headers()) {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] websocket upgrade to /{}{} refused: it came from {}, and this gateway \
              is reached at {:?}",
             slug,
@@ -844,7 +849,7 @@ async fn proxy_upgrade(
     }
     let device = req
         .extensions()
-        .get::<crate::auth::AuthenticatedDevice>()
+        .get::<lucidos_gateway_base::auth::AuthenticatedDevice>()
         .cloned();
     if let Some(device) = &device {
         for (name, value) in device.forwarded_headers(slug, stamp_key) {
@@ -859,7 +864,7 @@ async fn proxy_upgrade(
         match engine_hop::send_upgrade(engine, upstream, Credential::Local(local_token)).await {
             Ok(r) => r,
             Err(e) if e.is_unreachable() => {
-                crate::log_legacy!(
+                lucidos_gateway_base::log_legacy!(
                     "[Gateway] websocket upgrade to {}{} could not connect: {}",
                     engine,
                     request_path_for_log(rest),
@@ -868,7 +873,7 @@ async fn proxy_upgrade(
                 return (StatusCode::SERVICE_UNAVAILABLE, "engine unreachable").into_response();
             }
             Err(e) => {
-                crate::log_legacy!(
+                lucidos_gateway_base::log_legacy!(
                     "[Gateway] websocket upgrade to {}{} failed: {}",
                     engine,
                     request_path_for_log(rest),
@@ -901,7 +906,10 @@ async fn proxy_upgrade(
         let (client_io, engine_io) = match tokio::try_join!(client_upgrade, upstream_upgrade) {
             Ok(pair) => pair,
             Err(e) => {
-                crate::log_legacy!("[Gateway] websocket upgrade never completed: {}", e);
+                lucidos_gateway_base::log_legacy!(
+                    "[Gateway] websocket upgrade never completed: {}",
+                    e
+                );
                 return;
             }
         };
@@ -927,7 +935,7 @@ pub(crate) async fn splice_websocket(
         if e.kind() != std::io::ErrorKind::ConnectionReset
             && e.kind() != std::io::ErrorKind::BrokenPipe
         {
-            crate::log_legacy!("[Gateway] websocket relay ended: {}", e);
+            lucidos_gateway_base::log_legacy!("[Gateway] websocket relay ended: {}", e);
         }
     }
 }
@@ -1518,7 +1526,7 @@ mod tests {
     #[test]
     fn retrying_splash_states_the_reason_and_keeps_refreshing() {
         let resp = starting_page(
-            &crate::boot_failure::BootFailure::retrying(
+            &lucidos_gateway_base::boot_failure::BootFailure::retrying(
                 "The Docker daemon is not running yet.",
                 2,
                 5,
@@ -1645,16 +1653,16 @@ mod tests {
 #[cfg(test)]
 mod proxy_tests {
     use super::*;
-    use crate::boot_phase::DEFAULT_LABEL;
-    use crate::engine_hop::test_engine;
+    use lucidos_gateway_base::boot_phase::DEFAULT_LABEL;
+    use lucidos_gateway_base::engine_hop::test_engine;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const TEST_DEVICE_LABEL: &str = "Café iPhone";
     pub(super) const TEST_DEVICE_LABEL_HEADER: &str = "x-lucidos-device-label: caf%c3%a9%20iphone";
 
-    pub(super) fn test_device(id: &str) -> crate::auth::AuthenticatedDevice {
-        crate::auth::AuthenticatedDevice {
+    pub(super) fn test_device(id: &str) -> lucidos_gateway_base::auth::AuthenticatedDevice {
+        lucidos_gateway_base::auth::AuthenticatedDevice {
             id: id.into(),
             label: TEST_DEVICE_LABEL.into(),
         }
@@ -1707,7 +1715,7 @@ mod proxy_tests {
                 .unwrap();
             if local {
                 req.extensions_mut()
-                    .insert(crate::auth::AuthenticatedLocalProcess);
+                    .insert(lucidos_gateway_base::auth::AuthenticatedLocalProcess);
             }
             let response =
                 proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
@@ -1728,10 +1736,10 @@ mod proxy_tests {
         let mut headers = HeaderMap::new();
         headers.insert(HEADER_CALLER_KIND, "local-process".parse().unwrap());
         assert_eq!(caller_kind(&headers, &extensions), "external");
-        extensions.insert(crate::auth::AuthenticatedLocalProcess);
+        extensions.insert(lucidos_gateway_base::auth::AuthenticatedLocalProcess);
         assert_eq!(caller_kind(&headers, &extensions), "local-process");
         let mut agent = axum::http::Extensions::new();
-        agent.insert(crate::auth::AgentRestoreCaller);
+        agent.insert(lucidos_gateway_base::auth::AgentRestoreCaller);
         assert_eq!(caller_kind(&headers, &agent), "local-process");
         extensions.insert(test_device("paired"));
         assert_eq!(caller_kind(&headers, &extensions), "browser");
@@ -1933,7 +1941,7 @@ mod proxy_tests {
         assert!(
             got.contains(&format!(
                 "{}: {TEST_LOCAL_TOKEN}",
-                crate::auth::HEADER_LOCAL_TOKEN
+                lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN
             )),
             "the gateway's own credential must reach the engine; upstream saw:\n{got}"
         );
@@ -1942,8 +1950,8 @@ mod proxy_tests {
     #[tokio::test]
     async fn a_client_cannot_supply_either_engine_credential() {
         for spoofed in [
-            crate::auth::HEADER_LOCAL_TOKEN,
-            crate::auth::HEADER_HOOK_SOCKET_TOKEN,
+            lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+            lucidos_gateway_base::auth::HEADER_HOOK_SOCKET_TOKEN,
         ] {
             let (_dir, target, captured) = capturing_upstream().await;
             let req = axum::http::Request::builder()
@@ -1970,7 +1978,7 @@ mod proxy_tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let got = captured.lock().await.to_lowercase();
         assert!(
-            !got.contains(crate::auth::HEADER_HOOK_SOCKET_TOKEN),
+            !got.contains(lucidos_gateway_base::auth::HEADER_HOOK_SOCKET_TOKEN),
             "the hook socket token has no business on this path; upstream saw:\n{got}"
         );
     }
@@ -2297,8 +2305,8 @@ mod proxy_tests {
 mod upgrade_tests {
     use super::proxy_tests::{test_device, TEST_DEVICE_LABEL_HEADER};
     use super::*;
-    use crate::boot_phase::DEFAULT_LABEL;
-    use crate::engine_hop::test_engine;
+    use lucidos_gateway_base::boot_phase::DEFAULT_LABEL;
+    use lucidos_gateway_base::engine_hop::test_engine;
     use std::sync::Arc;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -2691,7 +2699,7 @@ mod upgrade_tests {
             header::CONTENT_LENGTH.as_str(),
             "x-forwarded-prefix",
             "x-forwarded-host",
-            crate::stack::HEADER_DEVICE_ID,
+            lucidos_gateway_base::auth::HEADER_DEVICE_ID,
             lucidos_gateway_stamp::HEADER_GATEWAY_STAMP,
             lucidos_gateway_stamp::HEADER_DEVICE_SESSION,
             crate::relay_navigation::WAIT_HEADER,

@@ -10,6 +10,10 @@ One *audit section* of `system-knowhow/workspace-audit`. The root says how to
 run it alone or in a full pass, how to merge its receipts, and how to write
 the report. This file carries its scan, its checks and its fixes.
 
+For an app that derives live state from events, check whether it needs the
+restore-scoped query in the [SDK route reference](../js-sdk/lucidos-apiurl.md).
+Do not treat events from before the last restore as live instructions.
+
 ## Parts
 
 This section is split into parts so each one fits a coding agent's tool output. To run the section, load every part below, in order.

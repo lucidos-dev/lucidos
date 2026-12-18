@@ -209,6 +209,25 @@ pub(crate) fn resolve_coding_agent_spawn_model(
         .map_err(ApiError::bad_request)
 }
 
+pub(crate) fn resolve_coding_agent_spawn_effort(
+    registry: &crate::runtime::AgentRegistry,
+    has_started: bool,
+    use_coding_agent: Option<bool>,
+    coding_agent: Option<crate::runtime::CodingAgent>,
+    cc_model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    if has_started || use_coding_agent != Some(true) {
+        return Ok(reasoning_effort.map(str::to_string));
+    }
+    let agent_id = coding_agent
+        .map(|agent| agent.agent_id())
+        .unwrap_or_else(|| registry.legacy_default_id().clone());
+    registry
+        .validate_effort(&agent_id, cc_model, reasoning_effort)
+        .map_err(ApiError::bad_request)
+}
+
 /// INVARIANT: Announce every orphan in `batch` as `PromptInjected`, anchored on the
 /// batch's first message (the turn the re-process runs under).
 ///
@@ -1116,6 +1135,17 @@ pub(super) async fn chat_submit(
         return Err(super::owner_door::unattested());
     }
 
+    if request.use_coding_agent == Some(true) && !has_started {
+        let origin = origin.clone().ok_or_else(super::owner_door::unattested)?;
+        let verdict = crate::engine::ports::agent_session::spawn_verdict(
+            &state.pool,
+            &state.engine.trigger_configs,
+            origin,
+        )
+        .await;
+        super::owner_door::require_allowed_spawn(&verdict, true)?;
+    }
+
     refuse_unroutable_provider(
         &state,
         request.model.as_deref(),
@@ -1155,10 +1185,9 @@ pub(super) async fn chat_submit(
     // and one refusal cover both wire fields, and a refusal lands before
     // anything has started. `image_hashes` wins when a caller sends both.
     //
-    // The hashes then resolve to ChatImage, at original resolution and with
-    // the sniffed mime. `ChatImage::fit_for_llm` fits them at the LLM
-    // boundary, so compression lives in exactly one place. The Thread Queue
-    // branch below persists these hashes, never inline base64.
+    // The hashes resolve to original images. `ChatImageExt::try_fit_for_llm`
+    // validates and fits them at the LLM boundary. The Thread Queue persists
+    // the hashes, never inline base64.
     let supplied_image_hashes = match (request.image_hashes.take(), request.images.take()) {
         (Some(hashes), _) => Some(hashes),
         (None, Some(images)) => Some(
@@ -1196,6 +1225,14 @@ pub(super) async fn chat_submit(
         coding_agent,
         request.cc_model.as_deref(),
     )?;
+    let reasoning_effort = resolve_coding_agent_spawn_effort(
+        state.engine.agent_registry(),
+        has_started,
+        use_coding_agent,
+        coding_agent,
+        cc_model.as_deref(),
+        reasoning_effort.as_deref(),
+    )?;
     if !has_started && crate::api_shared::is_agent_caller(&headers, origin.as_ref()) {
         let (surface, picked_model) = match use_coding_agent {
             Some(true) => (
@@ -1218,6 +1255,7 @@ pub(super) async fn chat_submit(
             surface,
             picked_model,
             reasoning_effort.as_deref(),
+            provider.as_deref(),
         )
         .await?;
     }
@@ -1908,15 +1946,7 @@ pub(super) async fn chat_settings(
         }
     }
     refuse_unroutable_provider(&state, Some(model), request.provider.as_deref())?;
-    if crate::api_shared::is_agent_caller(&headers, actor.as_ref()) {
-        crate::api_shared::refuse_off_ladder(
-            &state,
-            crate::runtime::intelligence_ladder::LadderSurface::Chat,
-            Some(model),
-            request.reasoning_effort.as_deref(),
-        )
-        .await?;
-    }
+    let require_ladder_pick = crate::api_shared::is_agent_caller(&headers, actor.as_ref());
     let source: Option<String> =
         sqlx::query_scalar("SELECT source FROM thread_summaries WHERE thread_id = $1")
             .bind(thread_id)
@@ -1941,12 +1971,16 @@ pub(super) async fn chat_settings(
         .engine
         .chat_port()
         .expect("chat port registered")
-        .record_chat_settings(&state.engine, thread_id, pick, actor)
+        .record_chat_settings(&state.engine, thread_id, pick, actor, require_ladder_pick)
         .await
         .map_err(|e| ApiError::internal(format!("Could not record the pick: {e}")))?
     {
         crate::engine::ports::chat::ChatSettingsOutcome::Recorded => {
             Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        crate::engine::ports::chat::ChatSettingsOutcome::OffLadder(reason) => {
+            Err(ApiError::bad_request(reason)
+                .with_reason(crate::runtime::intelligence_ladder::OFF_LADDER_REASON))
         }
     }
 }

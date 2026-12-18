@@ -11,7 +11,8 @@ use uuid::Uuid;
 use crate::api::actor::user_actor;
 use crate::api::thread_reach::refuse_without_authority;
 use crate::api::{ApiError, AppState};
-use crate::core::blobs::write_blob_from_base64;
+use crate::api_shared::blob_refusal;
+use crate::core::blobs::write_uploaded_blobs_from_base64;
 use crate::core::store::{
     ComposeReport, ComposeReportRow, COMPOSE_REPORT_COLS, MAX_COMPOSE_IMAGES,
     MAX_COMPOSE_SELECTION_BYTES, MAX_COMPOSE_TEXT_BYTES,
@@ -357,21 +358,8 @@ fn upload_legacy_compose_images(
         "[Compat] legacy image upload via PUT compose ({} images)",
         images.len()
     );
-    let mut hashes = Vec::with_capacity(images.len());
-    for img in images {
-        let blob = write_blob_from_base64(workspace, &img.base64).map_err(|e| {
-            let status = match e {
-                crate::core::blobs::BlobError::BadEncoding(_) => StatusCode::BAD_REQUEST,
-                crate::core::blobs::BlobError::UnsupportedMime(_) => {
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE
-                }
-                crate::core::blobs::BlobError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            ApiError::new(status, e.to_string())
-        })?;
-        hashes.push(blob.hash);
-    }
-    Ok(hashes)
+    write_uploaded_blobs_from_base64(workspace, images.iter().map(|img| img.base64.as_str()))
+        .map_err(blob_refusal)
 }
 
 fn stale_compose_epoch_response(current: ComposeReport) -> Response {
@@ -451,10 +439,12 @@ pub(super) async fn put_compose(
         }
         Some(hashes)
     } else if let Some(legacy) = body.images {
-        Some(upload_legacy_compose_images(
-            state.engine.workspace_path(),
-            legacy,
-        )?)
+        let workspace = state.engine.workspace_path().to_path_buf();
+        Some(
+            tokio::task::spawn_blocking(move || upload_legacy_compose_images(&workspace, legacy))
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))??,
+        )
     } else {
         None
     };
@@ -685,13 +675,12 @@ mod tests {
 
     fn distinct_png_base64(seed: u8) -> String {
         use base64::Engine as _;
-        let mut bytes: Vec<u8> = vec![
-            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
-            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            0x00,
-        ];
-        bytes.push(seed);
-        base64::engine::general_purpose::STANDARD.encode(&bytes)
+        let pixels = image::RgbImage::from_pixel(1, 1, image::Rgb([seed, 0, 0]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
     }
 
     #[test]
@@ -773,6 +762,18 @@ mod tests {
             0,
             "a refused batch must leave no blob behind"
         );
+    }
+
+    #[test]
+    fn a_legacy_upload_validates_the_whole_batch_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut batch = legacy_batch(1);
+        batch.push(LegacyComposeImage {
+            base64: "JVBERi0xLjc=".into(),
+        });
+        let err = upload_legacy_compose_images(tmp.path(), batch).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(blob_count(tmp.path()), 0);
     }
 
     #[test]

@@ -202,20 +202,9 @@ fn test_image_size_guard() {
 fn test_read_image_file_returns_base64_marker() {
     let dir = tempfile::tempdir().unwrap();
     let img_path = dir.path().join("test.png");
-    let png_bytes: Vec<u8> = vec![
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x62, 0x00,
-        0x00, 0x00, 0x02, 0x00, 0x01, 0xE5, 0x27, 0xDE, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-        0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
+    let png_bytes = real_image_bytes(image::ImageFormat::Png);
     std::fs::write(&img_path, &png_bytes).unwrap();
-
-    let extension = "png";
-    let media_type = image_media_type(extension).unwrap();
-    let bytes = std::fs::read(&img_path).unwrap();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let result = format!("[IMAGE_CONTENT:{}]\n{}", media_type, b64);
+    let result = read_resolved_file("test.png", &img_path, &serde_json::json!({})).unwrap();
 
     assert!(result.starts_with("[IMAGE_CONTENT:image/png]\n"));
     let rest = result.strip_prefix("[IMAGE_CONTENT:image/png]\n").unwrap();
@@ -360,13 +349,7 @@ fn read_undecodable_oversized_image_reports_clear_error() {
 
 #[test]
 fn read_small_image_is_not_recompressed() {
-    let png_bytes: Vec<u8> = vec![
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x62, 0x00,
-        0x00, 0x00, 0x02, 0x00, 0x01, 0xE5, 0x27, 0xDE, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-        0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
+    let png_bytes = real_image_bytes(image::ImageFormat::Png);
     let result = encode_image_for_read(png_bytes.clone(), "image/png").unwrap();
     let (media_type, b64) = parse_image_content_marker(&result).unwrap();
     assert_eq!(media_type, "image/png");
@@ -376,9 +359,17 @@ fn read_small_image_is_not_recompressed() {
     assert_eq!(decoded, png_bytes);
 }
 
+fn real_image_bytes(format: image::ImageFormat) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(1, 1, image::Rgb([255, 12, 34]))
+        .write_to(&mut bytes, format)
+        .unwrap();
+    bytes.into_inner()
+}
+
 #[test]
 fn a_jpeg_saved_with_a_png_extension_is_sent_as_jpeg() {
-    let jpeg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    let jpeg_bytes = real_image_bytes(image::ImageFormat::Jpeg);
     let result = encode_image_for_read(jpeg_bytes, "image/png").unwrap();
     assert!(
         result.starts_with("[IMAGE_CONTENT:image/jpeg]\n"),
@@ -388,28 +379,34 @@ fn a_jpeg_saved_with_a_png_extension_is_sent_as_jpeg() {
 }
 
 #[test]
-fn a_real_png_still_reports_as_png() {
-    let png_bytes: Vec<u8> = vec![
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00,
-    ];
-    let result = encode_image_for_read(png_bytes, "image/png").unwrap();
-    assert!(
-        result.starts_with("[IMAGE_CONTENT:image/png]\n"),
-        "got: {}",
-        &result[..result.floor_char_boundary(60)]
-    );
+fn an_unrecognized_blob_is_not_sent_as_the_extension_mime() {
+    let error =
+        encode_image_for_read(vec![0x00, 0x01, 0x02, 0x03, 0x04], "image/webp").unwrap_err();
+    assert!(error.contains("Image could not be read"), "got: {error}");
 }
 
 #[test]
-fn an_unrecognized_blob_falls_back_to_the_extension() {
-    let unknown_bytes: Vec<u8> = vec![0x00, 0x01, 0x02, 0x03, 0x04];
-    let result = encode_image_for_read(unknown_bytes, "image/webp").unwrap();
-    assert!(
-        result.starts_with("[IMAGE_CONTENT:image/webp]\n"),
-        "got: {}",
-        &result[..result.floor_char_boundary(60)]
-    );
+fn read_file_fits_a_real_tiff_and_refuses_a_corrupt_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.tiff");
+    image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 127]))
+        .save(&path)
+        .unwrap();
+    let args = serde_json::json!({});
+    let result = read_resolved_file("photo.tiff", &path, &args).unwrap();
+    let (mime, data) = parse_image_content_marker(&result).unwrap();
+    assert_eq!(mime, "image/jpeg");
+    assert!(image::load_from_memory(
+        &base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap()
+    )
+    .is_ok());
+    std::fs::write(&path, b"II*\0").unwrap();
+    assert!(read_resolved_file("photo.tiff", &path, &args)
+        .unwrap_err()
+        .to_string()
+        .contains("Image could not be read"));
 }
 
 #[test]

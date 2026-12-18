@@ -196,6 +196,8 @@ even when stdout contains data. Ordinary non-zero exits record
 `failure_kind: "routine"` while keeping `[tool_outcome: error]` for the model;
 timeouts and folder-sandbox refusals record `failure_kind: "actionable"`.
 
+If a script calls `lucidos spawn-thread` without coding-agent permission, the CLI reports a refusal before creating a thread. See `system-knowhow/triggers/grouping-triggers.md` under "Coding-agent grant".
+
 `pipefail` reports the **rightmost failing** stage, and `0` only when every
 stage succeeded. So `sh -c 'exit 42' | sh -c 'exit 7'` reports `7`, not `42`.
 It tells you *that* a pipeline failed. To learn *which* of several stages
@@ -262,6 +264,10 @@ While the command guard is on, which is the default, every `run_bash` / `run_bas
 - **In-workspace deletion/overwrite → runs, with a one-click Undo.** Destroying files *inside* the workspace (`rm -rf data/tmp`, clobbering `data/artifacts/x`) is recoverable, so the guard doesn't prompt. It snapshots the workspace, runs the command, and leaves a one-click **Undo** on the command's card. You need do nothing. Undo removes files the command created and restores files it deleted or overwrote. It keeps any file edited since the command ran.
 
 A trigger's irreversible command runs when the trigger's program grant covers it. If the guard can offer a covering grant, an intent run pauses on a permission request in its own thread. A notification links it. Allow once or Always allow carries the run on, and Don't allow ends it. A script run fails instead, and its request offers to grant the program and run again.
+
+When the command judge fails, the guard still requires permission or blocks the run.
+The permission card or trigger failure notification gives a reason and a **Change judge model** action.
+Changing the model does not approve or rerun the command.
 
 A Bash program grant can cover a command that starts with a proven move into the workspace, such as `cd data`. The guard checks the tool's launch environment and the directory on disk. An unproven move or a command that needs several grants may fail without a card. Read the refusal before telling the owner what happened.
 

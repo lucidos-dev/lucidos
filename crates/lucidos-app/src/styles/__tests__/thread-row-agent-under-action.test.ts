@@ -40,4 +40,12 @@ describe('the drawer row agent mark', () => {
       expect(set, `no ${VAR} on .thread-row under ${layout}`).toHaveLength(1);
     }
   });
+
+  it('lays multiple agent marks out horizontally with the last centred under the action', () => {
+    const row = RULES.find(r => r.selector === '.thread-row-agents' && r.atRules === '')!;
+    expect(row.props.get('flex-direction')).toBe('row');
+    expect(row.props.get('padding-right')).toBe(`calc((var(${VAR}) - var(--icon-size-sm)) / 2)`);
+    const item = RULES.find(r => r.selector === '.thread-row-agents > .thread-row-agent' && r.atRules === '')!;
+    expect(item.props.get('width')).toBe('var(--icon-size-sm)');
+  });
 });

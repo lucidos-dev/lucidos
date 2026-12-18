@@ -707,12 +707,8 @@ async fn rebuild_one_from_events(
     .fetch_all(pool)
     .await?;
 
-    // INVARIANT: Per-commit ChangeProposed emits carry an empty change_id (filtered out
-    // upstream by the uuid regex), so any ChangeProposed reaching us here is
-    // an aggregate. The `commit_sha` guard is defense in depth.
-    let is_aggregate_proposed = |r: &RebuildEvent| {
-        r.0 == "ChangeProposed" && r.1.get("commit_sha").map(|v| v.is_null()).unwrap_or(true)
-    };
+    // INVARIANT: Per-commit events have no change_id and cannot match the query.
+    let is_aggregate_proposed = |r: &RebuildEvent| r.0 == "ChangeProposed";
 
     let Some(first) = rows.iter().find(|r| is_aggregate_proposed(r)) else {
         crate::log_legacy!(

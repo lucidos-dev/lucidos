@@ -585,6 +585,47 @@ async fn routed_spawn_gate_case() {
         result.starts_with("Error:") && result.contains("the host system"),
         "{result}"
     );
+
+    let root = tempfile::tempdir().unwrap();
+    std::env::set_var("LUCIDOS_WORKSPACES_ROOT", root.path());
+    let target_state = root.path().join("target/.lucidos");
+    std::fs::create_dir_all(&target_state).unwrap();
+    std::fs::write(target_state.join("ports"), "API_PORT=1\nPROTO=http\n").unwrap();
+    let agent_bin = fake_agent_binary(root.path());
+    point_agents_at(&engine, &agent_bin, "/nonexistent/codex").await;
+    let app_folder = engine.workspace_path().join("data/apps/sample");
+    std::fs::create_dir_all(&app_folder).unwrap();
+    for args in [
+        json!({"prompt": "do it", "folder": app_folder, "coding_agent": "claude-code"}),
+        json!({"prompt": "do it", "workspace": "target", "relation": "top", "coding_agent": "pi"}),
+    ] {
+        let result = engine
+            .handle_special_tool(
+                tn::RUN_CODING_AGENT,
+                &args,
+                thread_id,
+                None,
+                None,
+                None,
+                "tu-2",
+                &EventMeta::NONE,
+                &crate::tokio_util::sync::CancellationToken::new(),
+                &caller(),
+            )
+            .await
+            .unwrap();
+        assert!(error_text(result).contains("the host system"));
+    }
+    let persisted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM events
+         WHERE event_type = 'UserQuestionAsked'
+            OR (event_type = 'MessageReceived' AND thread_id <> $1))",
+    )
+    .bind(thread_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!persisted);
     drop(engine);
     pool.close().await;
     crate::test_support::teardown_test_db(&db).await;

@@ -370,8 +370,9 @@ impl AgentRegistry {
             .map_or(&[], |driver| driver.effort_vocabulary())
     }
 
-    pub fn effort_options(&self, id: &AgentId) -> &'static [CcMenuOption] {
-        self.get(id).map_or(&[], |driver| driver.effort_options())
+    pub fn effort_options(&self, id: &AgentId) -> Vec<CcMenuOption> {
+        self.get(id)
+            .map_or_else(Vec::new, |driver| driver.effort_options())
     }
 
     pub fn command_definitions(&self, id: &AgentId) -> Option<serde_json::Value> {
@@ -422,6 +423,13 @@ impl AgentRegistry {
             .get(id)
             .ok_or_else(|| format!("Unknown coding agent: {:?}", id.as_str()))?;
         driver.validate_effort(model, effort)
+    }
+
+    pub fn clamp_default_effort(&self, id: &AgentId, model: &str, effort: &str) -> Option<String> {
+        self.get(id).map_or_else(
+            || Some(effort.to_string()),
+            |driver| driver.clamp_default_effort(model, effort),
+        )
     }
 
     pub fn reconcile_model_id(
@@ -650,7 +658,7 @@ impl AgentRegistry {
 
     /// Lightweight registry of stub drivers matching the built-in drivers'
     /// capabilities for unit tests that do not wire the leaf driver crates.
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn test_builtin() -> Self {
         use crate::runtime::agent_driver::{
             canonicalize_standard_file_tool, StubAgentDriver, FILE_TOOL_NO_BROAD,
@@ -767,7 +775,8 @@ impl AgentRegistry {
                             persisted_name: "Bash",
                             auto_allow_safe_without_opt_in: true,
                         },
-                        "edit" | "create" | "write" | "apply_patch" | "str_replace_editor" => {
+                        "apply_patch" => CanonicalTool::MultiFilePatch,
+                        "edit" | "create" | "write" | "str_replace_editor" => {
                             CanonicalTool::FileWrite
                         }
                         "view" | "read" | "grep" | "glob" | "rg" | "list_dir" => {
@@ -831,241 +840,113 @@ impl lucidos_core::ports::guard::GuardToolRegistry for AgentRegistry {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::agent_driver::StubAgentDriver;
-    use lucidos_core::runtime::{McpSignInTrigger, PermissionModel, SignInKind};
-
-    fn stub_driver(id: &str) -> Arc<dyn CodingAgentDriver> {
-        Arc::new(StubAgentDriver::new(id))
+#[async_trait::async_trait]
+impl lucidos_llm::runtime::AgentLadderCatalog for AgentRegistry {
+    fn legacy_default_id(&self) -> &AgentId {
+        AgentRegistry::legacy_default_id(self)
     }
 
-    #[test]
-    fn new_rejects_empty_duplicate_and_missing_legacy_default() {
-        let default_id = AgentId::new("stub-agent").unwrap();
-        assert!(AgentRegistry::new(Vec::new(), default_id.clone()).is_err());
-
-        let dup = AgentRegistry::new(
-            vec![stub_driver("stub-agent"), stub_driver("stub-agent")],
-            default_id.clone(),
-        );
-        assert!(dup.is_err());
-
-        let missing_default = AgentRegistry::new(
-            vec![stub_driver("stub-agent")],
-            AgentId::new("other-agent").unwrap(),
-        );
-        assert!(missing_default.is_err());
+    fn agent_ids(&self) -> Vec<AgentId> {
+        self.drivers.iter().map(|d| d.id().clone()).collect()
     }
 
-    #[test]
-    fn registry_preserves_order_and_resolves_by_id_and_str() {
-        let alpha = AgentId::new("alpha-agent").unwrap();
-        let beta = AgentId::new("beta-agent").unwrap();
-        let registry = AgentRegistry::new(
-            vec![
-                Arc::new(
-                    StubAgentDriver::new("alpha-agent")
-                        .with_legacy_branch_prefixes(&["alpha-legacy/"])
-                        .with_mutating_gate_exempt_routes(&["/alpha/call"]),
-                ),
-                Arc::new(
-                    StubAgentDriver::new("beta-agent").with_capabilities(AgentCapabilities {
-                        sign_in_kind: SignInKind::McpOnly,
-                        mcp_sign_in_trigger: McpSignInTrigger::OnToolCall,
-                        supports_managed_install: true,
-                        permission_model: PermissionModel::GateExtension,
-                        ..AgentCapabilities::default()
-                    }),
-                ),
-            ],
-            alpha.clone(),
-        )
-        .expect("valid registry");
-
-        assert_eq!(registry.len(), 2);
-        assert!(!registry.is_empty());
-        assert_eq!(registry.legacy_default_id(), &alpha);
-        assert_eq!(
-            registry.ids().map(AgentId::as_str).collect::<Vec<_>>(),
-            vec!["alpha-agent", "beta-agent"]
-        );
-        assert!(registry.contains(&alpha));
-        assert!(registry.contains_str("beta-agent"));
-        assert!(!registry.contains_str("gamma-agent"));
-        assert_eq!(
-            registry
-                .get(&beta)
-                .map(|d| d.capabilities().supports_managed_install),
-            Some(true)
-        );
-        assert_eq!(
-            registry.capabilities(&beta).map(|c| c.sign_in_kind),
-            Some(SignInKind::McpOnly)
-        );
-
-        assert_eq!(registry.parse_stored(None), Ok(alpha.clone()));
-        assert_eq!(registry.parse_stored(Some("beta-agent")), Ok(beta));
-        assert!(registry.parse_stored(Some("")).is_err());
-        assert!(registry.parse_stored(Some("gamma-agent")).is_err());
-
-        assert!(registry.is_legacy_branch("alpha-legacy/fix-1"));
-        assert!(!registry.is_legacy_branch("beta-legacy/fix-1"));
-        assert_eq!(registry.mutating_gate_exempt_routes(), vec!["/alpha/call"]);
+    fn has_agent(&self, id: &AgentId) -> bool {
+        self.get(id).is_some()
     }
 
-    #[test]
-    fn registry_delegates_protected_paths_tool_canonicalization_broad_grants_and_allowed_tools() {
-        use crate::runtime::agent_driver::CanonicalTool;
-
-        let alpha = AgentId::new("alpha-agent").unwrap();
-        let beta = AgentId::new("beta-agent").unwrap();
-        let registry = AgentRegistry::new(
-            vec![
-                Arc::new(
-                    StubAgentDriver::new("alpha-agent")
-                        .with_protected_path_markers(&[".alpha/", ".shared/"])
-                        .with_allowed_tools_renderer(|grants| {
-                            Some(format!("alpha-base,{}", grants.join(",")))
-                        }),
-                ),
-                Arc::new(
-                    StubAgentDriver::new("beta-agent")
-                        .with_protected_path_markers(&[".shared/", ".beta/"])
-                        .with_tool_canonicalizer(|raw| match raw {
-                            "exec_shell" => CanonicalTool::Command {
-                                persisted_name: "Bash",
-                                auto_allow_safe_without_opt_in: true,
-                            },
-                            "patch_files" => CanonicalTool::MultiFilePatch,
-                            _ => CanonicalTool::Other,
-                        })
-                        .with_broad_grant_policy(|tool| tool != "custom_no_broad"),
-                ),
-            ],
-            alpha.clone(),
-        )
-        .expect("valid registry");
-
-        assert_eq!(
-            registry.protected_path_markers(),
-            vec![".git/", ".alpha/", ".shared/", ".beta/"]
-        );
-        assert_eq!(
-            registry.canonicalize_tool_name("exec_shell"),
-            CanonicalTool::Command {
-                persisted_name: "Bash",
-                auto_allow_safe_without_opt_in: true,
-            }
-        );
-        assert_eq!(
-            registry.canonicalize_tool_name("patch_files"),
-            CanonicalTool::MultiFilePatch
-        );
-        assert!(!registry.allows_broad_grant("custom_no_broad"));
-        assert!(registry.allows_broad_grant("WebFetch"));
-        assert_eq!(
-            registry.render_allowed_tools(&alpha, vec!["WebFetch".into()]),
-            Some("alpha-base,WebFetch".to_string())
-        );
-        assert_eq!(
-            registry.render_allowed_tools(&beta, vec!["WebFetch".into()]),
-            None
-        );
+    fn agent_id_for(&self, agent: CodingAgent) -> Option<AgentId> {
+        self.get_agent(agent).map(|d| d.id().clone())
     }
 
-    #[test]
-    fn new_rejects_driver_with_colliding_preference_key() {
-        use crate::core::preference_catalog::{
-            PrefAccess, PrefDefault, PrefScope, PrefSideEffect, PrefValue,
-        };
-
-        static COLLIDING: PrefSpec = PrefSpec {
-            key: crate::core::prefs::CODING_AGENT_DEFAULT.key(),
-            label: "Duplicate",
-            access: PrefAccess::Agent,
-            scope: PrefScope::Global,
-            value: PrefValue::Text,
-            default: PrefDefault::Unset("none"),
-            description: "Collides with core catalog.",
-            side_effect: PrefSideEffect::None,
-        };
-
-        let alpha = AgentId::new("alpha-agent").unwrap();
-        let err = AgentRegistry::new(
-            vec![Arc::new(
-                StubAgentDriver::new("alpha-agent").with_pref_specs(vec![&COLLIDING]),
-            )],
-            alpha,
-        )
-        .err()
-        .expect("colliding pref key must fail registry construction");
-        assert!(
-            err.contains(crate::core::prefs::CODING_AGENT_DEFAULT.key()),
-            "{err}"
-        );
+    fn display_name(&self, id: &AgentId) -> Option<&str> {
+        self.get(id).map(|d| d.display_name())
     }
 
-    #[test]
-    fn builtin_capabilities_report_mid_turn_queueing() {
-        let registry = AgentRegistry::test_builtin();
-        assert!(
-            registry
-                .capabilities(&CodingAgent::ClaudeCode.agent_id())
-                .unwrap()
-                .supports_mid_turn_queueing
-        );
-        assert!(
-            registry
-                .capabilities(&CodingAgent::Pi.agent_id())
-                .unwrap()
-                .supports_mid_turn_queueing
-        );
-        assert!(
-            !registry
-                .capabilities(&CodingAgent::Codex.agent_id())
-                .unwrap()
-                .supports_mid_turn_queueing
-        );
+    fn surface_display_name(
+        &self,
+        surface: &lucidos_llm::runtime::intelligence_ladder::LadderSurface,
+    ) -> String {
+        AgentRegistry::surface_display_name(self, surface)
     }
 
-    #[test]
-    fn parse_agent_and_stored_helpers_round_trip_registered_agents() {
-        let registry = AgentRegistry::test_builtin();
-        assert_eq!(
-            registry.parse_agent("claude-code"),
-            Some(CodingAgent::ClaudeCode)
-        );
-        assert_eq!(registry.parse_agent("claude_code"), None);
-        assert_eq!(registry.parse_agent("codex"), Some(CodingAgent::Codex));
-        assert_eq!(registry.parse_agent("pi"), Some(CodingAgent::Pi));
-        assert_eq!(registry.parse_agent("copilot"), Some(CodingAgent::Copilot));
-        assert_eq!(registry.parse_agent("unknown"), None);
+    fn model_options(&self, id: &AgentId) -> Arc<[CcMenuOption]> {
+        AgentRegistry::model_options(self, id)
+    }
 
-        assert_eq!(
-            registry.parse_stored_agent(None),
-            Ok(CodingAgent::ClaudeCode)
-        );
-        assert_eq!(
-            registry.parse_stored_agent(Some("codex")),
-            Ok(CodingAgent::Codex)
-        );
-        assert_eq!(
-            registry.parse_stored_agent(Some("copilot")),
-            Ok(CodingAgent::Copilot)
-        );
-        assert!(registry.parse_stored_agent(Some("unknown")).is_err());
+    fn effort_vocabulary(&self, id: &AgentId) -> &'static [&'static str] {
+        AgentRegistry::effort_vocabulary(self, id)
+    }
 
-        assert_eq!(registry.default_coding_agent(), CodingAgent::ClaudeCode);
-        assert_eq!(
-            registry.registered_coding_agents(),
-            vec![
-                CodingAgent::ClaudeCode,
-                CodingAgent::Codex,
-                CodingAgent::Pi,
-                CodingAgent::Copilot,
-            ]
-        );
+    fn validate_model_id(&self, id: &AgentId, value: &str) -> Result<(), String> {
+        AgentRegistry::validate_model_id(self, id, value)
+    }
+
+    fn validate_effort(
+        &self,
+        id: &AgentId,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        AgentRegistry::validate_effort(self, id, model, effort)
+    }
+
+    fn clamp_default_effort(&self, id: &AgentId, model: &str, effort: &str) -> Option<String> {
+        AgentRegistry::clamp_default_effort(self, id, model, effort)
+    }
+
+    fn is_model_refused(&self, id: &AgentId, model: &str) -> bool {
+        AgentRegistry::is_model_refused(self, id, model)
+    }
+
+    fn uses_workspace_provider_routes(&self, id: &AgentId) -> bool {
+        AgentRegistry::uses_workspace_provider_routes(self, id)
+    }
+
+    fn ladder_pref_key(&self, id: &AgentId) -> Option<&'static str> {
+        AgentRegistry::ladder_pref_key(self, id)
+    }
+
+    fn default_model_pref_key(&self, id: &AgentId) -> Option<&'static str> {
+        self.get(id).map(|d| d.default_model_pref_key())
+    }
+
+    fn default_effort_pref_key(&self, id: &AgentId) -> Option<&'static str> {
+        self.get(id).map(|d| d.default_effort_pref_key())
+    }
+
+    fn merged_pref_specs(&self) -> &[&'static PrefSpec] {
+        AgentRegistry::merged_pref_specs(self)
+    }
+
+    fn default_model_family(&self, id: &AgentId) -> Option<&str> {
+        self.get(id).and_then(|d| d.default_model_family())
+    }
+
+    fn review_unavailable_reason(&self, id: &AgentId) -> Option<&str> {
+        self.get(id).and_then(|d| d.review_unavailable_reason())
+    }
+
+    fn review_thread_title(&self, id: &AgentId) -> Option<String> {
+        self.get(id).map(|d| d.review_thread_title())
+    }
+
+    async fn installed_coding_agent_ids(
+        &self,
+        pool: &PgPool,
+        routes: &lucidos_llm::runtime::intelligence_ladder::ModelRoutes,
+    ) -> Vec<AgentId> {
+        AgentRegistry::installed_coding_agent_ids(self, pool, routes).await
+    }
+
+    async fn installed_and_usable(
+        &self,
+        id: &AgentId,
+        pool: &PgPool,
+        routes: &lucidos_llm::runtime::intelligence_ladder::ModelRoutes,
+    ) -> bool {
+        match self.get(id) {
+            Some(driver) => driver.installed_and_usable(pool, routes).await,
+            None => false,
+        }
     }
 }

@@ -916,7 +916,7 @@ test_source_pins_the_engine_version_for_the_engine_it_starts() {
 
 test_the_engine_reads_the_variable_the_script_sets() {
     echo "test: the engine's pin variable is the one e2e.sh exports"
-    local src="$SCRIPT_DIR/../../crates/lucidos-engine/src/engine/engine_version.rs"
+    local src="$SCRIPT_DIR/../../crates/lucidos-engine-boot/src/engine/engine_version.rs"
     if grep -q 'PIN_ENGINE_VERSION_ENV: &str = "LUCIDOS_PIN_ENGINE_VERSION";' "$src"; then
         pass "engine_version.rs reads LUCIDOS_PIN_ENGINE_VERSION"
     else

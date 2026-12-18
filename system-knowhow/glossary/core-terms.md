@@ -35,7 +35,7 @@ An agent archiving a *thread* itself, through the `threads` tool's `archive` act
 
 An agent's own thread is archived once its turn ends and it has settled, and a new message before then keeps it open. Lucidos never archives a thread by itself, not even after its change is applied (ADR 0310).
 
-*Thread triage* is the one wider path: under a triage the user replied to, an agent may archive any inbox thread that needs nothing from the user (ADR 0349).
+*Thread triage* is the one wider path. After the user replies to the proposal, the agent may archive any eligible unarchived thread that needs nothing from the user (ADR 0349).
 
 ### Agent browser
 The Chrome the Lucidos Agent drives through its `browser_*` tools, headless or in a visible window, with its own profile in the workspace. Lucidos uses the Chrome installed on the machine and bundles none.
@@ -54,11 +54,13 @@ The banner then warns instead (ADR 0645).
 An absolute file or folder path outside workspaces and registered repositories that the owner adds in Settings → Permissions to keep agents from opening it. The machine-wide list applies across workspaces on the Lucidos home. Each workspace can add paths. The section reports the local sandbox's enforcement level, and running agent processes pick up changes when they next start.
 
 ### Archive all
-The **Archive all** action on the drawer's *Current section* header, under the *Folders grouping*. It archives only what is safe, so a thread that needs the user stays, and so does a running one. Needing the user means an unanswered question, a pending *change*, unproposed branch work, an unsent *draft* or a failed run, here or in a sub-thread. A *pinned thread* sits in Pinned and is never touched, and neither is any thread of its family, even below an archived one.
+The **Archive all** action on the drawer's *Current section* header, under the *Folders grouping*. It archives only what is safe, so a thread that needs the user stays, and so does a running one. Needing the user means an unanswered question, a pending *change*, unproposed branch work, an unsent *draft* or a failed run, here or in a sub-thread. It leaves every *pinned thread* alone, including those in custom folders, and leaves their whole thread families alone too.
 
-A confirm counts what goes and what stays, and the engine archives only the threads it listed, if they are still safe. Each kept family is counted with its reason, and its other threads beside it. Every count is threads not archived, sub-threads included, as the section badge counts them, so the two totals add up to the Current badge. The result toast offers **Undo**, which *unarchives* that batch (`ThreadUnarchived`). It is the owner's button only: an agent uses *thread triage* instead, through the same classifier (ADR 0349).
+The confirmation counts unarchived threads, including sub-threads, and gives reasons for the threads it will keep. This scope can include unpinned threads outside **Current**, such as threads **On hold**. Lucidos archives only the confirmed threads that are still safe to archive. The result toast offers **Undo**, which restores that batch (`ThreadUnarchived`).
 
-A thread in the Archive section comes back through **Move to Current**, in its thread menu. It unarchives the thread and the sub-threads under it, as Archive took them. A thread stored archived but still shown in Current offers Archive instead.
+Only the owner can use **Archive all**. An agent uses *thread triage* instead, through the same classifier (ADR 0349).
+
+In **Archive**, the thread menu offers **Move to Current**. It restores the thread and its archived sub-threads. A thread stored as archived but still shown in **Current** offers **Archive** instead.
 
 ### Action blocker
 Why Archive or Delete cannot run on a thread, as one reason. The reasons are the home thread, a running turn, a question waiting for the user, a pending *change*, and a *held idle proposal*. Each of the last four also counts when a *sub-thread* holds it. When several hold, the strongest is named.

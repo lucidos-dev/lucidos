@@ -653,7 +653,7 @@ describe('the Ongoing grouping', () => {
 
             viewportIsMobile.value = false;
             focusedPane.value = 'drawer';
-            drawerHighlightNonce.value += 1;
+            act(() => { drawerHighlightNonce.value += 1; });
             act(() => { focusedPane.value = 'thread'; });
             act(() => { while (rafQueue.length > 0) rafQueue.shift()!(0); });
             expect(highlightedThread()).toBeUndefined();
@@ -662,7 +662,7 @@ describe('the Ongoing grouping', () => {
             const scrollSpy = vi.fn();
             row.scrollIntoView = scrollSpy;
             act(() => { focusedPane.value = 'drawer'; });
-            drawerHighlightNonce.value += 1;
+            act(() => { drawerHighlightNonce.value += 1; });
             act(() => { while (rafQueue.length > 0) rafQueue.shift()!(0); });
             expect(highlightedThread()).toBe('q');
             expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });

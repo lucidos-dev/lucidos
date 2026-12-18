@@ -1,4 +1,6 @@
-pub use super::model_registry_db::{load_from_db, reload};
+pub use super::model_registry_db::{
+    create_and_reload, delete_and_reload, load_from_db, reload, update_and_reload,
+};
 pub use lucidos_events::llm::model_registry::*;
 
 #[cfg(test)]

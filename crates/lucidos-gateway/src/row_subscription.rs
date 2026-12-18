@@ -10,8 +10,8 @@ use lucidos_gateway_stamp::row_stream::{self, Poke};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::badge_events::BadgeEvents;
-use crate::engine_hop::{self, Credential, EngineAddress};
 use crate::stack::{self, StackRuntime};
+use lucidos_gateway_base::engine_hop::{self, Credential, EngineAddress};
 
 const SNAPSHOT_RETRY: Duration = Duration::from_secs(2);
 
@@ -160,9 +160,13 @@ async fn run(
     };
     match end {
         End::Refused(_) if s.row_subscription.refused == refused => {}
-        End::Refused(status) => crate::log!("[Gateway] row stream to '{}' refused: {}", id, status),
-        End::Stalled => crate::log!("[Gateway] row stream to '{}' stalled, dropped", id),
-        End::Closed => crate::log!("[Gateway] row stream to '{}' ended", id),
+        End::Refused(status) => {
+            lucidos_gateway_base::log!("[Gateway] row stream to '{}' refused: {}", id, status)
+        }
+        End::Stalled => {
+            lucidos_gateway_base::log!("[Gateway] row stream to '{}' stalled, dropped", id)
+        }
+        End::Closed => lucidos_gateway_base::log!("[Gateway] row stream to '{}' ended", id),
     }
     s.row_subscription.refused = refused;
     s.blank_row();
@@ -247,7 +251,7 @@ async fn refresh_on_poke(
                 s.last_unread = unread;
                 s.last_successful_backup = backup;
                 if !complete && !failing {
-                    crate::log!(
+                    lucidos_gateway_base::log!(
                         "[Gateway] snapshot read of '{}' failed (unread count read: {}, \
                          backup line read: {}), retrying every {}s",
                         private(s.ws.id.clone()),

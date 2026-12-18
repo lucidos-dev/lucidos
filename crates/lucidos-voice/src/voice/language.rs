@@ -1,3 +1,4 @@
+use crate::core::prefs::VOICE_LANGUAGE;
 use sqlx::PgPool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +54,7 @@ const NAMES: &[(&str, &[&str])] = &[
 impl SpokenLanguage {
     pub fn resolve(preference: &str) -> Option<Self> {
         let name = preference.trim();
-        if name.is_empty() {
+        if name.is_empty() || name.eq_ignore_ascii_case(VOICE_LANGUAGE.default_text()) {
             return None;
         }
         let lowered = name.to_lowercase();
@@ -68,17 +69,41 @@ impl SpokenLanguage {
     }
 }
 
-pub async fn for_workspace(pool: &PgPool) -> Option<SpokenLanguage> {
-    crate::core::prefs::LANGUAGE
-        .read(pool)
-        .await
-        .as_deref()
-        .and_then(SpokenLanguage::resolve)
+pub async fn for_workspace(pool: &PgPool) -> Result<Option<SpokenLanguage>, sqlx::Error> {
+    Ok(SpokenLanguage::resolve(
+        &VOICE_LANGUAGE.try_read(pool).await?,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_voice_language_pins_a_call() {
+        use crate::core::PreferenceStore;
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        PreferenceStore::set_row_for_test(&pool, crate::core::prefs::LANGUAGE.key(), "English")
+            .await
+            .unwrap();
+        assert_eq!(for_workspace(&pool).await.unwrap(), None);
+        PreferenceStore::set_row_for_test(&pool, VOICE_LANGUAGE.key(), "Norwegian")
+            .await
+            .unwrap();
+        assert_eq!(
+            for_workspace(&pool).await.unwrap(),
+            Some(resolved("Norwegian"))
+        );
+        PreferenceStore::set_row_for_test(
+            &pool,
+            VOICE_LANGUAGE.key(),
+            VOICE_LANGUAGE.default_text(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(for_workspace(&pool).await.unwrap(), None);
+        crate::test_support::teardown_test_db(&db).await;
+    }
 
     fn resolved(preference: &str) -> SpokenLanguage {
         SpokenLanguage::resolve(preference).expect("a non-blank preference resolves")

@@ -11,9 +11,9 @@ use lucidos_gateway_constants::{
     OAUTH_CALLBACK_PATH, OAUTH_CALLBACK_PORT, OAUTH_DELIVERY_ROUTE, OAUTH_STATE_PREFIX_SEPARATOR,
 };
 
-use crate::engine_hop::{self, Credential};
 use crate::pairing::{is_forwarded, Peer};
 use crate::server::GatewayState;
+use lucidos_gateway_base::engine_hop::{self, Credential};
 
 pub const HANDOFF_PATH: &str = "/~/oauth/handoff";
 
@@ -57,7 +57,7 @@ pub async fn serve(addr: SocketAddr, state: GatewayState, handle: axum_server::H
     loop {
         match std::net::TcpListener::bind(addr) {
             Ok(listener) => {
-                crate::log_legacy!("[OAuth] callback listener on http://{addr}");
+                lucidos_gateway_base::log_legacy!("[OAuth] callback listener on http://{addr}");
                 reported = None;
                 let serving = crate::server::serve_listener(
                     listener,
@@ -68,14 +68,16 @@ pub async fn serve(addr: SocketAddr, state: GatewayState, handle: axum_server::H
                 match serving.await {
                     Ok(()) => return,
                     Err(e) => {
-                        crate::log_legacy!("[OAuth] callback listener on {addr} stopped ({e})")
+                        lucidos_gateway_base::log_legacy!(
+                            "[OAuth] callback listener on {addr} stopped ({e})"
+                        )
                     }
                 }
             }
             Err(e) => {
                 if reported != Some(e.kind()) {
                     reported = Some(e.kind());
-                    crate::log_legacy!(
+                    lucidos_gateway_base::log_legacy!(
                         "[OAuth] cannot bind the callback port {addr} ({e}); retrying every {}s. \
                          Another Lucidos install on this machine may hold it, and hands \
                          callbacks on to this one",
@@ -192,7 +194,7 @@ async fn route_callback(
             }
         }
     }
-    crate::log_legacy!("[OAuth] no workspace on this machine claimed a callback");
+    lucidos_gateway_base::log_legacy!("[OAuth] no workspace on this machine claimed a callback");
     Delivery::Unclaimed.into_answer()
 }
 
@@ -257,7 +259,7 @@ async fn deliver_to_remote(state: &GatewayState, slug: &str, name: &str, query: 
     )
     .await;
     let Ok(response) = relayed else {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[OAuth] remote gateway '{name}' took over {RELAY_TIMEOUT:?} to take a callback"
         );
         return Delivery::Unclaimed;
@@ -267,7 +269,7 @@ async fn deliver_to_remote(state: &GatewayState, slug: &str, name: &str, query: 
         status,
         StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
     ) {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[OAuth] remote gateway '{name}' did not take a callback for '{slug}' ({status})"
         );
     }
@@ -297,11 +299,13 @@ async fn deliver_to_engine(state: &GatewayState, slug: &str, query: &str) -> Del
     let upstream = match sent {
         Ok(Ok(upstream)) => upstream,
         Ok(Err(e)) => {
-            crate::log_legacy!("[OAuth] '{slug}' could not take a callback: {e}");
+            lucidos_gateway_base::log_legacy!("[OAuth] '{slug}' could not take a callback: {e}");
             return Delivery::Unclaimed;
         }
         Err(_) => {
-            crate::log_legacy!("[OAuth] '{slug}' took over {ENGINE_TIMEOUT:?} to take a callback");
+            lucidos_gateway_base::log_legacy!(
+                "[OAuth] '{slug}' took over {ENGINE_TIMEOUT:?} to take a callback"
+            );
             return Delivery::Unclaimed;
         }
     };

@@ -91,9 +91,11 @@ them. It is the one surface a stranger can reach.
 A **thread** is one run of work. A chat, a trigger run and a coding-agent run
 are all threads in the same workspace. The assistant (the *Lucidos Agent*) can
 split a job into **sub-threads** that run in parallel, and each one reports back
-when it ends. It can also hand code work to a **coding agent** (Claude Code,
-Codex or Pi). The coding agent works in its own git worktree and proposes a
-change for you to review and Apply.
+when it ends. It can also hand code work to a **coding agent**: Claude Code,
+Codex, Pi or Copilot. The coding agent works in its own Git worktree. On
+[your own repository](run-a-coding-agent.md), review the diff and use your usual
+Git workflow to merge and push. Apply is for changes to Lucidos source or an
+installed app.
 
 {%
    include-markdown "../../system-knowhow/glossary/core-terms-9.md"

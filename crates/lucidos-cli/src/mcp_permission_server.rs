@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, Write};
 
-use crate::ask_user_question_hook::{card_not_shown_reason, post_question, QUIET_ANSWER_NOTE};
+use crate::ask_user_question_hook::{
+    card_not_shown_reason, post_question, AskUserQuestionResponseBody,
+};
 use crate::http::{permission_prompt_client, ConnectRetry};
 use crate::workspace::{resolve_from_env, BoxError};
 
@@ -205,6 +207,17 @@ fn tool_definitions(tools: ToolSet) -> Vec<Value> {
                                                 ![label](app:<id>?params={...})"
                                         },
                                         "preview": { "type": "string" },
+                                        "emits": {
+                                            "type": "object",
+                                            "description": "Record this domain event if a verified device picks the option.",
+                                            "properties": {
+                                                "event_type": { "type": "string" },
+                                                "payload": { "type": "object", "additionalProperties": true },
+                                                "ref_event_id": { "type": "string", "format": "uuid" },
+                                                "digest": { "type": "string" }
+                                            },
+                                            "required": ["event_type", "payload"]
+                                        },
                                         "quiet": {
                                             "type": "boolean",
                                             "description": "True for an option that \
@@ -297,15 +310,6 @@ struct AskUserQuestionRequestBody<'a> {
     questions: Value,
 }
 
-#[derive(Deserialize)]
-struct AskUserQuestionResponseBody {
-    answers: Value,
-    #[serde(default)]
-    refusal: Option<String>,
-    #[serde(default)]
-    quiet: bool,
-}
-
 fn call_ask_user_question(
     params: &Value,
     client: &crate::http::EngineClient,
@@ -373,7 +377,7 @@ fn tool_error_result(text: &str) -> Value {
     })
 }
 
-fn parse_options(raw: Option<&Value>) -> Result<Vec<Value>, String> {
+pub(crate) fn parse_options(raw: Option<&Value>) -> Result<Vec<Value>, String> {
     let decoded;
     let entries = match raw {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -421,6 +425,9 @@ fn engine_option(option: &Value) -> Option<Value> {
     if let Some(reply) = option.get("quiet_reply").and_then(Value::as_str) {
         out["quiet_reply"] = Value::from(reply);
     }
+    if let Some(event) = option.get("emits") {
+        out["emits"] = event.clone();
+    }
     Some(out)
 }
 
@@ -428,9 +435,15 @@ fn ask_tool_result(resp: &AskUserQuestionResponseBody, question: &str) -> Value 
     match &resp.refusal {
         Some(refusal) => tool_error_result(refusal),
         None => {
-            let answer = extract_single_answer(&resp.answers, question);
-            let text = if resp.quiet {
-                format!("{answer}\n\n{QUIET_ANSWER_NOTE}")
+            let resolved = resp
+                .questions
+                .get(0)
+                .and_then(|q| q["question"].as_str())
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or(question);
+            let answer = extract_single_answer(&resp.answers, resolved);
+            let text = if let Some(note) = &resp.quiet_note {
+                format!("{answer}\n\n{note}")
             } else {
                 answer
             };
@@ -655,6 +668,21 @@ mod tests {
     }
 
     #[test]
+    fn question_option_emits_is_forwarded_to_the_engine_for_validation() {
+        for emits in [
+            serde_json::json!({
+                "event_type": "RepositoryDecisionRecorded",
+                "payload": {"decision": "approve"},
+                "digest": "revision-1"
+            }),
+            serde_json::json!("malformed metadata"),
+        ] {
+            let option = serde_json::json!({"label": "Approve", "emits": emits});
+            assert_eq!(engine_option(&option), Some(option));
+        }
+    }
+
+    #[test]
     fn options_absent_null_blank_or_empty_mean_a_free_text_question() {
         assert!(parse_options(None).unwrap().is_empty());
         for free_text in [
@@ -762,17 +790,17 @@ mod tests {
     }
 
     #[test]
-    fn a_quiet_answer_tells_the_agent_to_end_its_turn() {
+    fn a_prepared_answer_uses_the_resolved_text_and_the_engine_quiet_note() {
+        let note = "The engine's quiet note.";
         let resp: AskUserQuestionResponseBody = serde_json::from_value(serde_json::json!({
-            "answers": { "Draft it?": "Leave it" },
-            "quiet": true
+            "questions": [{ "question": "Draft it?\n" }],
+            "answers": { "Draft it?\n": "Leave it" },
+            "quiet": true,
+            "quiet_note": note
         }))
         .unwrap();
-        let result = ask_tool_result(&resp, "Draft it?");
-        assert_eq!(
-            result["content"][0]["text"],
-            format!("Leave it\n\n{QUIET_ANSWER_NOTE}")
-        );
+        let result = ask_tool_result(&resp, "qcard-example");
+        assert_eq!(result["content"][0]["text"], format!("Leave it\n\n{note}"));
     }
 
     #[test]

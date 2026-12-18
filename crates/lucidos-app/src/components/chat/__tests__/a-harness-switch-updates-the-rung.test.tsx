@@ -49,6 +49,7 @@ const responses: Record<CodingAgent, CodingAgentCommandsResponse> = {
         options: [
           { value: 'default', label: 'Default (recommended)', description: '' },
           { value: 'gpt-6-codex', label: 'GPT-6 Codex', description: '', reasoning_efforts: ['medium', 'high'] },
+          { value: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', description: '', reasoning_efforts: ['medium'] },
         ],
       }],
     }, {
@@ -147,6 +148,9 @@ vi.mock('../../../api/client', async (importOriginal) => ({
 const { RungControl } = await import('../RungControl');
 const { _resetRungCacheForTesting } = await import('../useRungState');
 const { controlMenuParts } = await import('../controlMenuParts');
+const { intelligenceLadderVersion } = await import('../../../store/store');
+const { LADDER_PREFS } = await import('../../../store/intelligenceLadderPrefs');
+const codexLadderVersion = LADDER_PREFS.codex.version;
 
 beforeAll(() => controlMenuParts.preload());
 
@@ -170,7 +174,63 @@ afterEach(() => {
   render(null, host);
   host.remove();
   composeSelections.value = new Map();
+  intelligenceLadderVersion.value = 0;
+  codexLadderVersion.value = 0;
   vi.unstubAllGlobals();
+});
+
+it('follows Codex ladder changes without offering stale rungs during refresh or remount', async () => {
+  const codex = responses.codex;
+  const astra = { model: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', effort: 'medium' };
+  const enabled: CodingAgentCommandsResponse = {
+    ...codex,
+    ladder_rungs: [
+      ...(codex.ladder_rungs ?? []),
+      { ...astra, estimated: false, intelligence: null, cost: null, time: null },
+    ],
+  };
+  let response: CodingAgentCommandsResponse | Promise<CodingAgentCommandsResponse> = codex;
+  fetchMock.mockImplementation((_threadId, _repoId, agent) =>
+    Promise.resolve(agent === 'codex' ? response : responses[agent ?? 'claude-code']));
+  async function mountAndOpen() {
+    render(<RungControl composeThreadId="d-astra" codingAgent="codex" />, host);
+    await settle();
+    host.querySelector<HTMLButtonElement>('.rung-trigger')!.click();
+    await settle();
+  }
+  await mountAndOpen();
+  const astraOption = () => [...document.querySelectorAll<HTMLElement>('.control-option')]
+    .find(el => el.textContent?.includes(astra.label));
+  expect(astraOption()).toBeUndefined();
+
+  response = enabled;
+  codexLadderVersion.value++;
+  await settle();
+  expect(astraOption()).toBeDefined();
+
+  response = new Promise(() => {});
+  fetchMock.mockClear();
+  intelligenceLadderVersion.value++;
+  await settle();
+  expect(fetchMock).toHaveBeenCalledWith(undefined, '', 'codex');
+  expect(astraOption()).toBeDefined();
+
+  codexLadderVersion.value++;
+  await settle();
+  expect(astraOption()).toBeUndefined();
+  render(null, host);
+  await mountAndOpen();
+  expect(astraOption()).toBeUndefined();
+  expect(document.body.textContent).toContain('Edit the intelligence ladder');
+
+  response = enabled;
+  codexLadderVersion.value++;
+  await settle();
+  astraOption()!.click();
+  expect(getComposeSelectionOverride('d-astra')).toMatchObject({
+    ccModel: astra.model,
+    ccReasoningEffort: astra.effort,
+  });
 });
 
 describe('switching harness in a draft updates the rung', () => {

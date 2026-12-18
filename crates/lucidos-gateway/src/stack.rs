@@ -1,8 +1,9 @@
-use crate::engine_hop::{self, Credential, EngineAddress};
-use crate::postgres::PgHandle;
-use crate::registry::Workspace;
 use crate::row_subscription::RowSubscription;
+use lucidos_gateway_base::engine_hop::{self, Credential, EngineAddress};
+use lucidos_gateway_base::registry::Workspace;
+use lucidos_gateway_diagnostics::slowness::{DatabaseHealth, ProbeOutcome};
 use lucidos_gateway_stamp::{StampKey, ENV_STAMP_KEY_ON_STDIN, ENV_STARTED_BY_GATEWAY};
+use lucidos_gateway_storage::postgres::PgHandle;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -73,7 +74,7 @@ impl StackRuntime {
         badge_events: Option<crate::badge_events::BadgeEvents>,
     ) {
         if self.row_subscription.note_engine_stream(event_filter) {
-            crate::log!(
+            lucidos_gateway_base::log!(
                 "[Gateway] the engine of '{}' is older than the row stream: its picker row shows \
                  no badge and no backup line until it restarts",
                 lucidos_diagnostic_log::private(self.ws.id.clone())
@@ -116,12 +117,12 @@ pub struct WorkspaceStatus {
     pub port: u16,
     pub health: Health,
     pub autostart: bool,
-    pub origin: crate::registry::WorkspaceOrigin,
+    pub origin: lucidos_gateway_base::registry::WorkspaceOrigin,
     pub machine_made: bool,
     /// The workspace and thread that made it. Its agents are the owning
     /// agent, for a machine-made workspace only.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<crate::registry::CreatedBy>,
+    pub created_by: Option<lucidos_gateway_base::registry::CreatedBy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,7 +162,8 @@ impl WorkspaceStatus {
             unread_count: None,
             last_successful_backup: None,
             delete_interrupted: false,
-            relocation_pending: crate::workspace_storage::legacy_relative_dir(ws).is_some(),
+            relocation_pending: lucidos_gateway_storage::workspace_storage::legacy_relative_dir(ws)
+                .is_some(),
             relocation_skipped: None,
         }
     }
@@ -185,7 +187,10 @@ impl StackRuntime {
                 .last_successful_backup
                 .map(|line| line.as_of(chrono::Utc::now())),
             delete_interrupted: false,
-            relocation_pending: crate::workspace_storage::legacy_relative_dir(&self.ws).is_some(),
+            relocation_pending: lucidos_gateway_storage::workspace_storage::legacy_relative_dir(
+                &self.ws,
+            )
+            .is_some(),
             relocation_skipped: None,
         }
     }
@@ -256,11 +261,11 @@ pub fn spawn_engine(
         restart_span,
     } = launch;
     let stamp_key = StampKey::generate()?;
-    crate::diagnostic_log::secret(stamp_key.handover_line().trim().to_owned());
+    lucidos_gateway_base::diagnostic_log::secret(stamp_key.handover_line().trim().to_owned());
     let state_dir = resolved_dir.join(".lucidos");
     std::fs::create_dir_all(&state_dir)?;
 
-    crate::file_backup::exclude(&state_dir, "workspace state dir");
+    lucidos_gateway_base::file_backup::exclude(&state_dir, "workspace state dir");
 
     let mut cmd = Command::new(engine_bin);
     let span_env = lucidos_gateway_stamp::restart_span::ENGINE_RESTART_SPAN_ENV;
@@ -281,7 +286,7 @@ pub fn spawn_engine(
 
     if let Some(dir) = std::env::var_os("LUCIDOS_STATIC_DIR") {
         if !disposable && path_is_in_cc_worktree(Path::new(&dir)) {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] refusing to pass worktree-pinned LUCIDOS_STATIC_DIR to engine \
                  '{}': {} — relaunch the stack from the real checkout \
                  (see docs/plans/2026-07-26-worktree-pinned-stack-guard.md)",
@@ -328,14 +333,14 @@ pub struct SpawnedEngine {
 fn hand_over_stamp_key(child: &mut Child, key: StampKey) -> Option<StampKey> {
     use std::io::Write as _;
     let Some(mut stdin) = child.stdin.take() else {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] engine pid {} has no stdin pipe for its stamp key",
             child.id()
         );
         return None;
     };
     if let Err(e) = stdin.write_all(key.handover_line().as_bytes()) {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] could not hand engine pid {} its stamp key: {e}",
             child.id()
         );
@@ -349,7 +354,7 @@ pub fn publish_ports_file(resolved_dir: &Path, ws: &Workspace, api_port: u16, pr
     let existing = std::fs::read_to_string(&path).ok();
     let contents = merge_ports_file(existing.as_deref(), api_port, proto);
     if let Err(e) = std::fs::write(&path, contents) {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] could not write {} for '{}': {e} \
              (cross-workspace spawns aimed at this workspace will not resolve it)",
             path.display(),
@@ -400,7 +405,7 @@ pub fn adopted_engine_alive(resolved_dir: &Path) -> bool {
 
 #[cfg(unix)]
 pub fn pid_is_live(pid: u32) -> bool {
-    let Some(pid) = single_process_pid(pid) else {
+    let Some(pid) = lucidos_gateway_base::cleanup_process::single_process_pid(pid) else {
         return false;
     };
     let stopping = STOPPING_ENGINES.lock().unwrap();
@@ -447,7 +452,7 @@ const ENGINE_STOP_POLL: Duration = Duration::from_millis(100);
 pub async fn wait_for_engine_exit(resolved_dir: &Path) {
     let deadline = Instant::now() + ENGINE_RECLAIM_KILL_GRACE + ENGINE_STOP_POLL;
     while matches!(
-        crate::workspace_storage::workspace_in_use(resolved_dir),
+        lucidos_gateway_storage::workspace_storage::workspace_in_use(resolved_dir, &ProcessEngines),
         Ok(true)
     ) && Instant::now() < deadline
     {
@@ -478,7 +483,7 @@ struct EngineStop(libc::pid_t);
 #[cfg(unix)]
 impl EngineStop {
     fn claim(pid: u32) -> Option<Self> {
-        let pid = single_process_pid(pid)?;
+        let pid = lucidos_gateway_base::cleanup_process::single_process_pid(pid)?;
         if STOPPING_ENGINES.lock().unwrap().insert(pid) {
             Some(Self(pid))
         } else {
@@ -537,6 +542,19 @@ impl EngineDrain {
         }
         #[cfg(not(unix))]
         let _ = resolved_dir;
+    }
+}
+
+/// Engine supervision for workspace storage, over this process's engines.
+pub(crate) struct ProcessEngines;
+
+impl lucidos_gateway_storage::engine_control::EngineControl for ProcessEngines {
+    fn pid_is_live(&self, pid: u32) -> bool {
+        pid_is_live(pid)
+    }
+
+    fn reclaim_stale_engine(&self, resolved_dir: &Path) {
+        reclaim_stale_engine(resolved_dir);
     }
 }
 
@@ -657,7 +675,7 @@ fn drain_child(mut child: Child, grace: Duration) -> EngineDrain {
 fn wait_or_kill_child(_stop: EngineStop, mut child: Child, grace: Duration) {
     if !wait_until_deadline(grace, || !matches!(child.try_wait(), Ok(None))) {
         if let Err(error) = child.kill() {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] SIGKILL of engine pid {} failed: {error}",
                 child.id()
             );
@@ -683,7 +701,7 @@ fn wait_until_deadline(grace: Duration, mut exited: impl FnMut() -> bool) -> boo
 
 #[cfg(unix)]
 fn pid_runs_engine(pid: libc::pid_t) -> bool {
-    pid_executable(pid).is_some_and(|exe| executable_is_named(&exe, ENGINE_EXECUTABLE_NAME))
+    lucidos_gateway_base::cleanup_process::pid_runs(pid, ENGINE_EXECUTABLE_NAME)
 }
 
 #[cfg(unix)]
@@ -694,54 +712,15 @@ fn signal_process(pid: libc::pid_t, signal: libc::c_int) -> bool {
     }
     let error = std::io::Error::last_os_error();
     if error.raw_os_error() != Some(libc::ESRCH) {
-        crate::log_legacy!("[Gateway] signal {signal} to engine pid {pid} failed: {error}");
+        lucidos_gateway_base::log_legacy!(
+            "[Gateway] signal {signal} to engine pid {pid} failed: {error}"
+        );
     }
     false
 }
 
 #[cfg(unix)]
-pub(crate) fn single_process_pid(pid: u32) -> Option<libc::pid_t> {
-    libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)
-}
-
-#[cfg(unix)]
 const ENGINE_EXECUTABLE_NAME: &str = "lucidos-engine";
-
-#[cfg(unix)]
-pub(crate) fn other_program_at_pid(pid: libc::pid_t, expected: &str) -> Option<PathBuf> {
-    pid_executable(pid).filter(|exe| !executable_is_named(exe, expected))
-}
-
-#[cfg(unix)]
-fn executable_is_named(exe: &Path, expected: &str) -> bool {
-    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    name.strip_suffix(" (deleted)").unwrap_or(name) == expected
-}
-
-#[cfg(target_os = "macos")]
-fn pid_executable(pid: libc::pid_t) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: the buffer is writable and its length is passed alongside it.
-    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    (len > 0).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len as usize])))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn pid_executable(pid: libc::pid_t) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ProbeOutcome {
-    Healthy,
-    Unreachable,
-    Slow,
-    Other,
-    Foreign,
-}
 
 pub async fn probe_health(engine: &EngineAddress, workspace: &Path) -> ProbeOutcome {
     probe_engine(engine, workspace).await.outcome
@@ -762,7 +741,9 @@ async fn get_body(
             .await
             .map_err(|e| {
                 if e.is_foreign() {
-                    crate::log_legacy!("[Gateway] engine probe {path} at {engine} refused: {e}");
+                    lucidos_gateway_base::log_legacy!(
+                        "[Gateway] engine probe {path} at {engine} refused: {e}"
+                    );
                     ProbeOutcome::Foreign
                 } else if e.is_unreachable() {
                     ProbeOutcome::Unreachable
@@ -795,13 +776,6 @@ pub struct EngineProbe {
     pub started_by_gateway: bool,
     pub calls_gateway_over_tls: bool,
     pub event_filter: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DatabaseHealth {
-    Reachable,
-    NotAnswering,
-    PoolExhausted,
 }
 
 pub async fn probe_engine(engine: &EngineAddress, workspace: &Path) -> EngineProbe {
@@ -921,10 +895,6 @@ fn parse_last_successful_backup(body: &str) -> Option<LastSuccessfulBackup> {
     })
 }
 
-pub const HEADER_DEVICE_ID: &str = "x-lucidos-device-id";
-
-pub const HEADER_DEVICE_LABEL: &str = "x-lucidos-device-label";
-
 const RESTART_INTENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -943,7 +913,7 @@ pub async fn notify_restart_intent(
         return RestartIntentNotify::Skipped;
     };
     let mut req = axum::http::Request::post("/api/v1/internal/restart-intent")
-        .header(HEADER_DEVICE_ID, device_id);
+        .header(lucidos_gateway_base::auth::HEADER_DEVICE_ID, device_id);
     if let Some((workspace_id, key)) = signer {
         req = req.header(
             lucidos_gateway_stamp::HEADER_GATEWAY_STAMP,
@@ -964,18 +934,18 @@ pub async fn notify_restart_intent(
     match sent {
         Ok(Ok(r)) if r.status().is_success() => RestartIntentNotify::Delivered,
         Ok(Ok(r)) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] restart intent to {engine} returned {}",
                 r.status()
             );
             RestartIntentNotify::Failed
         }
         Ok(Err(e)) => {
-            crate::log_legacy!("[Gateway] restart intent to {engine} failed: {e}");
+            lucidos_gateway_base::log_legacy!("[Gateway] restart intent to {engine} failed: {e}");
             RestartIntentNotify::Failed
         }
         Err(_) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] restart intent to {engine} timed out after {RESTART_INTENT_TIMEOUT:?}"
             );
             RestartIntentNotify::Failed
@@ -986,8 +956,8 @@ pub async fn notify_restart_intent(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine_hop::test_engine;
-    use crate::registry::Workspace;
+    use lucidos_gateway_base::engine_hop::test_engine;
+    use lucidos_gateway_base::registry::Workspace;
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1155,58 +1125,6 @@ mod tests {
         }
         let _ = bystander.wait();
         let _ = pid;
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn only_a_positive_pid_is_a_kill_target() {
-        assert_eq!(single_process_pid(0), None);
-        assert_eq!(single_process_pid(u32::MAX), None);
-        assert_eq!(single_process_pid(1 << 31), None);
-        assert_eq!(single_process_pid(4242), Some(4242));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_program_is_recognised_by_its_file_name_alone() {
-        let engine = ENGINE_EXECUTABLE_NAME;
-        assert!(executable_is_named(
-            Path::new("/opt/x/runtime/lucidos-engine"),
-            engine
-        ));
-        assert!(executable_is_named(
-            Path::new("/tmp/lucidos-engine (deleted)"),
-            engine
-        ));
-        assert!(!executable_is_named(Path::new("/bin/sleep"), engine));
-        assert!(!executable_is_named(
-            Path::new("/tmp/lucidos-engine-old"),
-            engine
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_reused_pid_is_named_by_what_it_now_runs() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sleep");
-        let pid = single_process_pid(child.id()).expect("a positive pid");
-        let exe = pid_executable(pid);
-        let other = other_program_at_pid(pid, ENGINE_EXECUTABLE_NAME);
-        let name = exe
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let itself = other_program_at_pid(pid, &name);
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(exe.is_some(), "a live child's executable must be readable");
-        assert_eq!(other, exe);
-        assert_eq!(itself, None);
     }
 
     #[cfg(unix)]
@@ -1823,7 +1741,7 @@ mod tests {
 
     #[test]
     fn a_spawned_engine_gets_its_registered_origin() {
-        use crate::registry::WorkspaceOrigin;
+        use lucidos_gateway_base::registry::WorkspaceOrigin;
         for origin in [
             WorkspaceOrigin::User,
             WorkspaceOrigin::Unknown,
@@ -1838,7 +1756,7 @@ mod tests {
                 dir: "/ws/sample".into(),
                 port: 5173,
                 database_url: None,
-                cleanup: crate::registry::WorkspaceCleanup {
+                cleanup: lucidos_gateway_base::registry::WorkspaceCleanup {
                     origin,
                     ..Default::default()
                 },

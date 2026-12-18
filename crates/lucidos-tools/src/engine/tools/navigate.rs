@@ -238,8 +238,8 @@ pub(super) fn presence_note(presence: Option<&SeenDevice>, payload: &serde_json:
         " Lucidos is not seen visible on it now (last seen {}). \
          A navigate is not stored or retried: if Lucidos is closed or suspended there, \
          it never arrives. Tell the user so. To reach that device later, offer \
-         send_notification with tap {tap}. A notification stays in the inbox on every \
-         device, is pushed when no device is active, and opens this target when tapped.",
+         send_notification with tap {tap}. A notification stays in the Notifications panel \
+         on every device, is pushed when no device is active, and opens this target when tapped.",
         crate::engine::agent_context::format_age(seen.seen_secs_ago)
     )
 }
@@ -308,7 +308,7 @@ pub(super) const BACKUP_SETTINGS_GUIDE: &str = "Settings → System → Backup s
      user to connect an account here. Restore is not in the app either, it happens \
      from the workspace picker.";
 
-const ENV_VARS_SETTINGS_GUIDE: &str = "Settings → System → Environment variables shows:\n\
+const ENV_VARS_SETTINGS_GUIDE: &str = "Settings → System → Environment Variables shows:\n\
      - The user's environment variables as NAME = value rows\n\
      - Buttons to add, edit, or delete a variable\n\
      These are non-secret values injected into every subprocess Lucidos spawns \

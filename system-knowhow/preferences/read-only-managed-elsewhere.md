@@ -17,7 +17,7 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
 - `model_command_judge`, `reasoning_command_judge`: the model the judge runs
   on, for the guard and for coding-agent auto-answer. Settings → Models
   (Command judge) only. Unset, it runs the first measured model a provider
-  serves (`gemini-3.1-flash-lite`, `gpt-6-luna`, `claude-haiku-5-5`), never
+  serves (`gemini-4-hydrogen`, `gpt-6-luna`, `claude-haiku-5-5`), never
   the chat model. With none served and no System One judge picked, a turn
   under the guard and its judge refuses to start and names the fix.
 - `coding_agent_auto_answer`: whether Lucidos answers coding-agent command
@@ -69,6 +69,16 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
   tasks). Unset runs on the chat model, `model_read_decision`. A System One
   model there reads every undecided reply, so only the user decides. A failed
   call or a missing answer still asks to be read.
+- `model_prose_handoff` and `judgment_prose_handoff`: the Prose handoff row
+  in Settings → Models (Background tasks). Only the user picks who checks
+  chat replies for a missing question card. Unset uses the chat model ladder
+  for the read decision, not the user's read-decision setting. A failed check
+  leaves the reply as it was.
+- `model_voice_answer_check` and `judgment_voice_answer_check`: the Voice
+  answer check row in Settings → Models (Background tasks). Only the user
+  picks who reads what a voice caller said. The check runs when the voice left
+  the caller's words unanswered for six seconds. Unset uses the same model
+  ladder as Prose handoff. A failed or slow check hands the words to Lucidos.
 - `judgment_memory_find`: the same choice for the recall tool's `find`. It has
   no control yet, so `find` runs on chat (`model_memory_find`) unless the user
   sets it. Picking a System One model there would send memory lines to that

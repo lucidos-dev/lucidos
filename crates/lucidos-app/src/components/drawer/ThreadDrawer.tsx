@@ -46,7 +46,6 @@ import { forgetSavedScroll } from '../../store/savedScroll';
 import { useRowActionsGesture } from '../shared/useRowActionsGesture';
 import { RowWindowContext, WindowedRows, replanDrawerRowWindow, revealDrawerRow, rowWindowIsMounted, useRowWindowController } from './WindowedRows';
 import { getRemPx } from '../../utils/dom';
-import { clearStackedMark, placeStackedMark } from './agentMarkLift';
 import { isMobile, viewportIsMobile } from '../../utils/viewport';
 import { scrollBehavior } from '../../utils/motion';
 import type { ThreadSearchResult } from '../../api/threads';
@@ -1180,7 +1179,7 @@ const AGENT_GLYPHS: Record<AgentGlyph, () => VNode> = {
     lucidos: () => <LucidosGlyph />,
 };
 
-function isStackedAgents(channel: string | undefined, agents: CodingAgent[] | undefined): agents is CodingAgent[] {
+function hasMultipleAgents(channel: string | undefined, agents: CodingAgent[] | undefined): agents is CodingAgent[] {
     return channel === 'claude_code' && !!agents && agents.length > 1;
 }
 
@@ -1201,8 +1200,8 @@ function agentGlyph(channel: string, codingAgent?: CodingAgent): AgentGlyph | nu
 function ThreadAgentMark(
     { channel, codingAgent, codingAgents }: { channel: string; codingAgent?: CodingAgent; codingAgents?: CodingAgent[] },
 ) {
-    if (isStackedAgents(channel, codingAgents)) {
-        return <ThreadAgentStack channel={channel} agents={codingAgents} />;
+    if (hasMultipleAgents(channel, codingAgents)) {
+        return <ThreadAgentRow channel={channel} agents={codingAgents} />;
     }
     const glyph = agentGlyph(channel, codingAgent);
     if (!glyph) {
@@ -1217,7 +1216,7 @@ function ThreadAgentMark(
     );
 }
 
-function ThreadAgentStack({ channel, agents }: { channel: string; agents: CodingAgent[] }) {
+function ThreadAgentRow({ channel, agents }: { channel: string; agents: CodingAgent[] }) {
     const names = agents.map(agent => formatThreadChannelLabel(channel, agent));
     return (
         <span class="thread-row-agents" role="group" aria-label={names.join(', then ')}>
@@ -1433,24 +1432,6 @@ export function familyDisclosureLabel(totalChildren: number, isCollapsed: boolea
 
 function ThreadRowContentImpl(props: Partial<ThreadRowContentProps>) {
     const sk = useSkeleton();
-    const leftRef = useRef<HTMLDivElement>(null);
-    const stacked = !sk && isStackedAgents(props.channel, props.codingAgents);
-    useLayoutEffect(() => {
-        const left = leftRef.current;
-        if (!stacked || !left) return;
-        placeStackedMark(left);
-        let frame = 0;
-        const observer = new ResizeObserver(() => {
-            cancelAnimationFrame(frame);
-            frame = requestAnimationFrame(() => placeStackedMark(left));
-        });
-        observer.observe(left);
-        return () => {
-            observer.disconnect();
-            cancelAnimationFrame(frame);
-            clearStackedMark(left);
-        };
-    }, [stacked, props.title]);
     const depth = props.depth ?? 0;
     const hasLiveFamily = !!props.collapsible && (props.totalChildren ?? 0) > 0;
     const hasArchivedToggle = (props.hiddenArchivedCount ?? 0) > 0;
@@ -1505,7 +1486,7 @@ function ThreadRowContentImpl(props: Partial<ThreadRowContentProps>) {
                  role={props.id ? 'treeitem' : undefined}
                  aria-selected={props.id ? (props.isHighlighted ?? false) : undefined}
                  {...gesture.handlers}>
-                <div class="thread-row-left" ref={leftRef}>
+                <div class="thread-row-left">
                     <span class="thread-row-title-row">
                         <span class="thread-row-title-text">
                             <span class="thread-status-line"><ThreadStatusIcon status={sk ? null : (props.visualStatus ?? null)} /></span>

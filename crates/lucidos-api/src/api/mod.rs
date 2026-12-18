@@ -30,7 +30,6 @@ mod form_requests;
 mod frame_capability;
 mod frame_file_cors;
 mod frontend_preview;
-use crate::engine::frontend_snapshot;
 mod gateway_signals;
 pub use lucidos_engine::api_shared::gateway_stamp;
 pub(crate) mod handshake_scripts;
@@ -47,7 +46,6 @@ pub(crate) mod internal;
 mod knowhow;
 pub(crate) use lucidos_engine::api_shared::local_auth;
 mod mailbox;
-mod main_check;
 mod mcp;
 #[cfg(any(test, feature = "test-support"))]
 pub use mcp::approve_launch_by_owner_click;
@@ -835,7 +833,6 @@ fn api_routes_with_extra(state: &AppState, extra_api_routes: Router<AppState>) -
         .merge(side_questions::router())
         .merge(permission_requests::router())
         .merge(permissions::router())
-        .merge(main_check::router())
         .merge(gateway_signals::router())
         .merge(notifications::router())
         .merge(artifacts::router())
@@ -1022,7 +1019,7 @@ pub fn create_router_with_api_surface(
             // reload, never a newer and possibly incompatible one. Packaged
             // serves the bundled Resources dir unchanged. See `frontend_snapshot`.
             let source = PathBuf::from(&static_dir);
-            let served = frontend_snapshot::resolve_served_dir(source.clone(), &workspace_path);
+            let served = engine.resolve_served_frontend_dir(source.clone(), &workspace_path);
             let handle = Arc::new(std::sync::RwLock::new(served));
             engine.init_served_frontend(handle.clone(), source);
             handle
@@ -1304,38 +1301,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn small_image_compressed_to_jpeg() {
-        let img = make_test_image(100, 100);
-        let result = img.compress();
-        assert_eq!(result.mime_type, "image/jpeg");
+    fn assert_fits_as_jpeg(bytes: &[u8], dimensions: (u32, u32)) {
+        let fitted = ChatImage {
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            mime_type: "application/octet-stream".into(),
+        }
+        .try_fit_for_llm()
+        .unwrap();
+        assert_eq!(fitted.mime_type, "image/jpeg");
         let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&result.base64)
+            .decode(fitted.base64)
             .unwrap();
-        assert!(decoded.starts_with(&[0xFF, 0xD8]), "must be valid JPEG");
+        let image =
+            image::load_from_memory_with_format(&decoded, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(image::GenericImageView::dimensions(&image), dimensions);
     }
 
     #[test]
-    fn large_dimensions_capped() {
-        let img = make_test_image(4000, 3000);
-        let result = img.compress();
-        assert!(
-            result.base64.len() <= MAX_IMAGE_BASE64_BYTES,
-            "must be under limit: {} bytes",
-            result.base64.len()
-        );
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&result.base64)
-            .unwrap();
-        let loaded = image::load_from_memory(&decoded).unwrap();
-        let (w, h) = image::GenericImageView::dimensions(&loaded);
-        assert!(
-            w <= MAX_IMAGE_DIMENSION && h <= MAX_IMAGE_DIMENSION,
-            "dimensions {}x{} must be <= {}",
-            w,
-            h,
-            MAX_IMAGE_DIMENSION
-        );
+    fn try_fit_for_llm_converts_raster_formats_outside_provider_allowlist() {
+        for format in [
+            image::ImageFormat::Tiff,
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Ico,
+        ] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(4, 2, Rgba([50, 100, 200, 127]))
+                .write_to(&mut bytes, format)
+                .unwrap();
+            assert_fits_as_jpeg(bytes.get_ref(), (4, 2));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn try_fit_for_llm_converts_heic_and_avif_with_sips() {
+        let heic =
+            include_bytes!("../../../lucidos-content/src/core/image-fixtures/orientation-6.heic");
+        let avif = include_bytes!("../../../lucidos-content/src/core/image-fixtures/still.avif");
+        assert_fits_as_jpeg(heic, (24, 40));
+        assert_fits_as_jpeg(avif, (6, 4));
     }
 
     #[test]
@@ -1358,41 +1362,22 @@ mod tests {
     }
 
     #[test]
-    fn oversized_image_compressed_under_limit() {
-        let img = make_test_image(5000, 4000);
-        assert!(
-            img.base64.len() > MAX_IMAGE_BASE64_BYTES,
-            "Test image must exceed limit: {} bytes",
-            img.base64.len()
-        );
-
-        let result = img.compress();
-        assert!(
-            result.base64.len() <= MAX_IMAGE_BASE64_BYTES,
-            "Compressed image must be under limit: {} bytes",
-            result.base64.len()
-        );
-        assert_eq!(result.mime_type, "image/jpeg");
+    fn try_fit_for_llm_refuses_invalid_base64_corrupt_images_and_non_images() {
+        for base64 in ["not-valid-base64!!!", "AAAA", "JVBERi0xLjc="] {
+            assert!(ChatImage {
+                base64: base64.into(),
+                mime_type: "image/png".into(),
+            }
+            .try_fit_for_llm()
+            .is_err());
+        }
     }
 
     #[test]
-    fn invalid_base64_returns_unchanged() {
-        let img = ChatImage {
-            base64: "not-valid-base64!!!".to_string(),
-            mime_type: "image/png".to_string(),
-        };
-        let result = img.compress();
-        assert_eq!(result.base64, "not-valid-base64!!!");
-    }
-
-    #[test]
-    fn fit_for_llm_passes_small_image_through_untouched() {
-        let img = ChatImage {
-            base64: "AAAA".to_string(),
-            mime_type: "image/png".to_string(),
-        };
-        let result = img.fit_for_llm();
-        assert_eq!(result.base64, "AAAA");
+    fn try_fit_for_llm_passes_small_image_through_untouched() {
+        let img = make_test_image(20, 10);
+        let result = img.clone().try_fit_for_llm().unwrap();
+        assert_eq!(result.base64, img.base64);
         assert_eq!(result.mime_type, "image/png");
     }
 
@@ -1411,19 +1396,19 @@ mod tests {
     }
 
     #[test]
-    fn fit_for_llm_keeps_an_image_the_provider_accepts_byte_identical() {
-        let img = make_flat_png(3000, 7900);
+    fn try_fit_for_llm_keeps_an_image_the_provider_accepts_byte_identical() {
+        let img = make_flat_png(32, 8000);
         let original = img.base64.clone();
-        let result = img.fit_for_llm();
+        let result = img.try_fit_for_llm().unwrap();
         assert_eq!(result.base64, original);
         assert_eq!(result.mime_type, "image/png");
     }
 
     #[test]
-    fn fit_for_llm_downscales_a_tall_image_that_is_small_in_bytes() {
-        let img = make_flat_png(1485, 8420);
+    fn try_fit_for_llm_downscales_a_tall_image_that_is_small_in_bytes() {
+        let img = make_flat_png(32, 8001);
 
-        let result = img.fit_for_llm();
+        let result = img.try_fit_for_llm().unwrap();
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(&result.base64)
             .unwrap();
@@ -1436,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn fit_for_llm_compresses_oversized_image() {
+    fn try_fit_for_llm_compresses_oversized_image() {
         let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(1400, 1400, |x, y| {
             let mut h = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(2_246_822_519);
             h ^= h >> 15;
@@ -1458,7 +1443,7 @@ mod tests {
             "fixture must start over the target, got {} bytes",
             img.base64.len()
         );
-        let result = img.fit_for_llm();
+        let result = img.try_fit_for_llm().unwrap();
         assert!(
             result.base64.len() <= MAX_IMAGE_BASE64_BYTES,
             "fitted payload must be within target, got {} bytes",
@@ -1506,8 +1491,8 @@ mod tests {
         result
     }
 
-    fn assert_compressed_dimensions(img: ChatImage, expected_w: u32, expected_h: u32, label: &str) {
-        let result = img.compress();
+    fn assert_fitted_dimensions(img: ChatImage, expected_w: u32, expected_h: u32, label: &str) {
+        let result = img.try_fit_for_llm().unwrap();
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(&result.base64)
             .unwrap();
@@ -1535,30 +1520,20 @@ mod tests {
     }
 
     #[test]
-    fn compress_applies_exif_orientation() {
-        assert_compressed_dimensions(
-            make_exif_chat_image(200, 100, 6),
-            100,
-            200,
-            "EXIF orientation 6",
-        );
-        assert_compressed_dimensions(
-            make_exif_chat_image(200, 100, 8),
-            100,
-            200,
-            "EXIF orientation 8",
-        );
-        assert_compressed_dimensions(
-            make_exif_chat_image(200, 100, 3),
-            200,
-            100,
-            "EXIF orientation 3",
-        );
-    }
-
-    #[test]
-    fn compress_no_exif_preserves_dimensions() {
-        assert_compressed_dimensions(make_test_image(200, 100), 200, 100, "no EXIF (PNG)");
+    fn try_fit_for_llm_applies_exif_when_reencoding() {
+        let short_side = MAX_IMAGE_DIMENSION / 64;
+        for (orientation, width, height) in [
+            (6, short_side, MAX_IMAGE_DIMENSION),
+            (8, short_side, MAX_IMAGE_DIMENSION),
+            (3, MAX_IMAGE_DIMENSION, short_side),
+        ] {
+            assert_fitted_dimensions(
+                make_exif_chat_image(8192, 128, orientation),
+                width,
+                height,
+                &format!("EXIF orientation {orientation}"),
+            );
+        }
     }
 
     #[test]

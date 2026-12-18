@@ -6,10 +6,10 @@ use axum::http::{Request, StatusCode};
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::engine_hop::{self, Credential, EngineAddress};
 use crate::gateway_protocol::GATEWAY_API_PREFIX;
 use crate::remote_gateways::RemoteGateway;
 use crate::server::GatewayState;
+use lucidos_gateway_base::engine_hop::{self, Credential, EngineAddress};
 
 pub const MAIN_LANDED_PATH: &str = "/main-landed";
 
@@ -52,11 +52,11 @@ pub async fn nudge_remote_gateways(
             let answer = nudge(&client, &gateway).await;
             match &answer {
                 Ok(NudgeAnswer::Delivered) => {}
-                Ok(NudgeAnswer::Unsupported) => crate::log_legacy!(
+                Ok(NudgeAnswer::Unsupported) => lucidos_gateway_base::log_legacy!(
                     "[Gateway] remote gateway {} predates the landing nudge; it follows by polling",
                     gateway.name
                 ),
-                Err(e) => crate::log_legacy!(
+                Err(e) => lucidos_gateway_base::log_legacy!(
                     "[Gateway] could not nudge remote gateway {}: {e}",
                     gateway.name
                 ),
@@ -103,13 +103,17 @@ async fn nudge_engine(engine: &EngineAddress, local_token: &str) {
     let sent = engine_hop::send(engine, request, Credential::Local(local_token));
     match tokio::time::timeout(ENGINE_NUDGE_TIMEOUT, sent).await {
         Ok(Ok(response)) if response.status().is_success() => {}
-        Ok(Ok(response)) => crate::log_legacy!(
+        Ok(Ok(response)) => lucidos_gateway_base::log_legacy!(
             "[Gateway] engine at {engine} refused the landing nudge: HTTP {}",
             response.status().as_u16()
         ),
-        Ok(Err(e)) => crate::log_legacy!("[Gateway] could not nudge the engine at {engine}: {e}"),
+        Ok(Err(e)) => lucidos_gateway_base::log_legacy!(
+            "[Gateway] could not nudge the engine at {engine}: {e}"
+        ),
         Err(_) => {
-            crate::log_legacy!("[Gateway] the engine at {engine} did not take the nudge in time")
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] the engine at {engine} did not take the nudge in time"
+            )
         }
     }
 }

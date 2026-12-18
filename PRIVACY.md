@@ -98,17 +98,17 @@ their source on first use. After that they run locally.
 
 ### Coding-agent threads
 
-A coding-agent thread runs an **external coding-agent CLI** as a subprocess:
-**Claude Code** (`claude`) or **Codex** (`codex`). That CLI is a separate
-program with its own network behaviour:
+A coding-agent thread runs an external CLI on your machine. Where it sends
+code and context for inference depends on the CLI:
 
-- It sends the **code and context it works on** to **its own** model provider
-  (Anthropic for Claude Code, OpenAI for Codex). That tool's and that
-  provider's terms apply. This provider is separate from the one you configured
-  for the Lucidos agent.
-- It runs ordinary developer commands **on your behalf**. These include `git`
-  operations (clone, fetch, push to the remotes *you* configured) and dependency
-  installs (`npm`, `cargo`, …) that reach those tools' package registries.
+- **Claude Code** (`claude`) sends them to the backend configured for Claude Code itself.
+- **Codex** (`codex`) uses OpenAI by default, with an API key or a ChatGPT plan. If you configure a different endpoint in Codex, it uses that endpoint.
+- **Pi** (`pi`) sends them through the engine's loopback route to the configured provider for the chosen model. Pi does not receive your provider credentials.
+- **GitHub Copilot CLI** (`copilot`) sends them directly to GitHub. Sign in under **Settings → Providers → GitHub Copilot**.
+
+The CLI's and provider's terms apply. A coding agent can also run developer
+commands on your behalf. Git commands can reach your configured remotes.
+Dependency installs can reach package registries.
 
 ### Update checks
 

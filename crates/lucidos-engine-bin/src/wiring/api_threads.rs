@@ -26,6 +26,7 @@ pub fn install_test_support() {
 
     fn verify_submit_draft(engine: SharedEngine) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
+            lucidos_engine_boot::register(&engine);
             let pool = engine.pool().clone();
             let scheduler =
                 lucidos_engine::scheduler::TestSchedulerHandle::new(engine.trigger_configs.clone());

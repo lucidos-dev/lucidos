@@ -78,8 +78,9 @@ shadows a local workspace and no local route changes.
 - A's devices see B's frontend, served by B's engine, at A's origin. Links,
   notifications and the workspace list follow in later phases of the plan.
 - Relayed workspaces support voice and thread terminal sockets. Both gateways
-  must support the WebSocket relay. The client checks that a message can make
-  the round trip before opening a shell or dialing a call through the relay.
+  must support the WebSocket relay. The client checks the round trip
+  before opening a shell. Voice diagnoses a failed upgrade afterwards.
+  A slow echo cannot rule out a working call.
 - B's engine sees one device row per relayed device per pairing. Unpairing
   leaves those rows as history.
 

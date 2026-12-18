@@ -79,13 +79,29 @@ fn the_wait_response_adds_the_next_step_only_while_running() {
         "t5",
         serde_json::json!({"finished": false, "stdout": "a"}),
         &[],
+        false,
     );
     let msg = running["message"].as_str().unwrap();
     assert!(msg.contains("lucidos background-task wait t5"), "{msg}");
+    assert!(msg.contains("never batch"), "{msg}");
     assert!(running.get("child_reports").is_none());
 
+    let duplicate = wait_response(
+        "t5",
+        serde_json::json!({"finished": false, "stdout": ""}),
+        &[],
+        true,
+    );
+    let dup_msg = duplicate["message"].as_str().unwrap();
+    assert!(dup_msg.contains("Skipped waiting"), "{dup_msg}");
+    assert!(
+        dup_msg.contains("lucidos background-task wait t5"),
+        "{dup_msg}"
+    );
+
     let record = serde_json::json!({"finished": true, "exit_code": 0, "stdout": "b"});
-    assert_eq!(wait_response("t5", record.clone(), &[]), record);
+    assert_eq!(wait_response("t5", record.clone(), &[], false), record);
+    assert_eq!(wait_response("t5", record.clone(), &[], true), record);
 }
 
 #[test]
@@ -98,6 +114,7 @@ fn the_wait_response_carries_the_reports_it_took() {
         "t5",
         serde_json::json!({"finished": false, "stdout": "a"}),
         std::slice::from_ref(&report),
+        false,
     );
     let msg = running["message"].as_str().unwrap();
     assert!(msg.contains("child_reports"), "{msg}");
@@ -109,10 +126,22 @@ fn the_wait_response_carries_the_reports_it_took() {
     );
     assert_eq!(running["stdout"], "a", "the task's output is untouched");
 
+    let dup_with_report = wait_response(
+        "t5",
+        serde_json::json!({"finished": false, "stdout": ""}),
+        std::slice::from_ref(&report),
+        true,
+    );
+    let dup_msg = dup_with_report["message"].as_str().unwrap();
+    assert!(dup_msg.contains("child_reports"), "{dup_msg}");
+    assert!(dup_msg.contains("Skipped waiting"), "{dup_msg}");
+    assert_eq!(dup_with_report["child_reports"][0]["report"], report.text);
+
     let finished = wait_response(
         "t5",
         serde_json::json!({"finished": true, "exit_code": 0}),
         std::slice::from_ref(&report),
+        false,
     );
     assert!(!finished["message"].as_str().unwrap().contains("Re-issue"));
     assert_eq!(finished["child_reports"][0]["report"], report.text);

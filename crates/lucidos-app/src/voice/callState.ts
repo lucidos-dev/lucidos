@@ -25,13 +25,19 @@ export interface CallState {
   hearing: string | null;
   said: string;
   replyCount: number;
+  replyEventId: string | null;
 }
 
 export type CallInput =
   | { kind: 'toggle'; threadId: string }
   | { kind: 'leave' }
   | { kind: 'frame'; frame: ServerFrame }
-  | { kind: 'speech'; open: boolean; quietMs: number }
+  | { kind: 'talker-started' }
+  | { kind: 'talker-ended' }
+  | { kind: 'caption'; text: string; eventId?: string }
+  | { kind: 'captions-drained' }
+  | { kind: 'speech'; open: boolean; quietMs: number; playing?: boolean; currentAudio?: boolean }
+  | { kind: 'cut'; playing: boolean; currentAudio: boolean }
   | { kind: 'utterance-timeout' }
   | { kind: 'socket-closed' }
   | { kind: 'failed'; message: string }
@@ -41,8 +47,9 @@ export type CallEffect =
   | { kind: 'open'; threadId: string }
   | { kind: 'send'; control: ClientControl }
   | { kind: 'stop-playback' }
-  | { kind: 'forget-speech' }
+  | { kind: 'hold-cut' }
   | { kind: 'flush-audio' }
+  | { kind: 'report'; message: string }
   | { kind: 'teardown' };
 
 const HANG_UP: CallEffect = { kind: 'send', control: { type: 'hang_up' } };
@@ -52,7 +59,7 @@ const STARTED_SPEAKING: CallEffect = {
   control: { type: 'caller_started_speaking' },
 };
 const STOP_PLAYBACK: CallEffect = { kind: 'stop-playback' };
-const FORGET_SPEECH: CallEffect = { kind: 'forget-speech' };
+const HOLD_CUT: CallEffect = { kind: 'hold-cut' };
 const FLUSH_AUDIO: CallEffect = { kind: 'flush-audio' };
 const TEARDOWN: CallEffect = { kind: 'teardown' };
 
@@ -95,8 +102,18 @@ export function stepCall(
       return ringOff(state);
     case 'frame':
       return onFrame(state, input.frame);
+    case 'talker-started':
+      return unchanged(talkerStarted(state));
+    case 'talker-ended':
+      return unchanged(talkerEnded(state));
+    case 'caption':
+      return unchanged(appendCaption(state, input.text, input.eventId));
+    case 'captions-drained':
+      return unchanged(clearCaption(state));
     case 'speech':
-      return onSpeech(state, input.open, input.quietMs);
+      return onSpeech(state, input);
+    case 'cut':
+      return onCut(state, input);
     case 'utterance-timeout':
       return state.utterance === 'landing' || state.utterance === 'transcribed'
         ? { state: { ...state, utterance: 'none', heard: null, hearing: null }, effects: [] }
@@ -120,8 +137,7 @@ function spokeIntoTheConnectWindow(state: CallState): boolean {
 
 function onSpeech(
   state: CallState,
-  open: boolean,
-  quietMs: number,
+  { open, quietMs, playing, currentAudio }: Extract<CallInput, { kind: 'speech' }>,
 ): { state: CallState; effects: CallEffect[] } {
   if (!hearsTheCaller(state.phase)) return unchanged(state);
   if (!open) {
@@ -130,13 +146,25 @@ function onSpeech(
       : unchanged(state);
   }
   const heard = startUtterance(state);
-  const started = isLive(state.phase) ? [STARTED_SPEAKING] : [];
-  return state.phase === 'speaking' && quietMs >= BARGE_IN_QUIET_MS
-    ? {
-        state: { ...heard, phase: 'listening' },
-        effects: [...started, STOP_PLAYBACK, BARGE_IN],
-      }
-    : { state: heard, effects: started };
+  if (!isLive(state.phase)) return { state: heard, effects: [] };
+  const overTheTalker = state.phase === 'speaking' || currentAudio || playing;
+  return {
+    state: heard,
+    effects: overTheTalker && quietMs >= BARGE_IN_QUIET_MS ? [STARTED_SPEAKING, HOLD_CUT] : [STARTED_SPEAKING],
+  };
+}
+
+function onCut(
+  state: CallState,
+  { playing, currentAudio }: Extract<CallInput, { kind: 'cut' }>,
+): { state: CallState; effects: CallEffect[] } {
+  if (!isLive(state.phase)) return unchanged(state);
+  const current = state.phase === 'speaking' || currentAudio;
+  if (!current && !playing) return unchanged(state);
+  return {
+    state: clearCaption(talkerEnded(state)),
+    effects: current ? [STOP_PLAYBACK, BARGE_IN] : [STOP_PLAYBACK],
+  };
 }
 
 function startUtterance(state: CallState): CallState {
@@ -162,13 +190,37 @@ function ringOff(state: CallState): { state: CallState; effects: CallEffect[] } 
   if (state.phase === 'idle' || state.phase === 'ending') return unchanged(state);
   if (state.phase === 'connecting') return { state: CALL_IDLE, effects: [TEARDOWN] };
   return {
-    state: { ...state, phase: 'ending', utterance: 'none', heard: null, hearing: null },
+    state: { ...clearCaption(state), phase: 'ending', utterance: 'none', heard: null, hearing: null },
     effects: [HANG_UP, STOP_PLAYBACK],
   };
 }
 
 function hungUp(state: CallState): { state: CallState; effects: CallEffect[] } {
   return { state: { ...CALL_IDLE, note: state.note }, effects: [TEARDOWN] };
+}
+
+function talkerStarted(state: CallState): CallState {
+  if (state.phase !== 'listening') return state;
+  const utterance = state.utterance === 'live' ? 'transcribed' : state.utterance;
+  return { ...state, phase: 'speaking', utterance };
+}
+
+function talkerEnded(state: CallState): CallState {
+  return state.phase === 'speaking' ? { ...state, phase: 'listening' } : state;
+}
+
+function appendCaption(state: CallState, text: string, eventId?: string): CallState {
+  if (!isOnCall(state.phase) || !text) return state;
+  return {
+    ...state,
+    said: state.said + text,
+    replyCount: state.said ? state.replyCount : state.replyCount + 1,
+    replyEventId: eventId ?? state.replyEventId,
+  };
+}
+
+function clearCaption(state: CallState): CallState {
+  return state.said ? { ...state, said: '', replyEventId: null } : state;
 }
 
 function onFrame(
@@ -203,33 +255,19 @@ function onFrame(
       const hearing = heard === null ? state.hearing : null;
       return { state: { ...state, utterance: 'transcribed', heard, hearing }, effects: [] };
     }
-    case 'talker_transcript': {
-      if (!isOnCall(state.phase)) return unchanged(state);
-      if (frame.text === '') return unchanged(state);
-      const opens = state.said === '';
-      const said = state.said + frame.text;
-      const replyCount = opens ? state.replyCount + 1 : state.replyCount;
-      if (state.phase !== 'listening') {
-        return { state: { ...state, said, replyCount }, effects: [] };
-      }
-      const utterance = state.utterance === 'live' ? 'transcribed' : state.utterance;
-      return {
-        state: { ...state, phase: 'speaking', utterance, said, replyCount },
-        effects: [FORGET_SPEECH],
-      };
-    }
+    case 'talker_transcript':
+      return unchanged(frame.text ? appendCaption(talkerStarted(state), frame.text, frame.reply_event_id) : state);
     case 'talker_turn_ended':
-      if (state.phase === 'speaking') {
-        return { state: { ...state, phase: 'listening', said: '' }, effects: [FORGET_SPEECH] };
-      }
-      return state.said === '' ? unchanged(state) : { state: { ...state, said: '' }, effects: [] };
+      return unchanged(clearCaption(talkerEnded(state)));
     case 'interrupted':
       return isLive(state.phase)
-        ? { state: { ...state, phase: 'listening' }, effects: [STOP_PLAYBACK] }
+        ? { state: clearCaption(talkerEnded(state)), effects: [STOP_PLAYBACK] }
         : unchanged(state);
     case 'session_ended':
       return state.phase === 'idle' ? unchanged(state) : hungUp(state);
     case 'error':
-      return { state: { ...state, note: frame.message }, effects: [] };
+      return state.phase === 'connecting'
+        ? { state: { ...state, note: frame.message }, effects: [] }
+        : { state, effects: [{ kind: 'report', message: frame.message }] };
   }
 }

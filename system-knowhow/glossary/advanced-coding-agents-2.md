@@ -10,7 +10,7 @@ One part of `system-knowhow/glossary`, which lists every part.
 ### Successor session
 A fresh coding-agent session that carries on a heavy thread's work in the same thread, with a clean context. It starts from a *handoff narrative*, or a *handoff brief* when the prompt cache is cold or a resume failed. A *New session* card in state "Handed off" marks where it began. It names the checkpoint, with the opening message folded under it. A request typed at the *Successor card* starts the session as the user's own message, above that card.
 
-It may run on another implementer, Claude Code, Codex or Pi. The branch, the change and the parent's wait stay with the thread. A thread may hand off any number of times.
+It may run on a different implementer: Claude Code, Codex, Pi or Copilot. The branch, the change and the parent's wait stay with the thread. A thread may hand off any number of times.
 
 Five moments start one:
 
@@ -61,18 +61,35 @@ The coding agent that builds a thread's work: a backend, a model and a reasoning
 A plan card recommends one for the *successor session*, as an *intelligence rung* on the *intelligence ladder*. It always does when the *handoff estimate* pays, beside the thread's own. Otherwise it offers a lower rung, or a higher one for a hard plan. `lucidos successor start` takes the choice as `--coding-agent`, `--coding-agent-model` and `--reasoning-effort`.
 
 ### Default implementer
-The model and effort a coding-agent thread runs on when nobody picked one. Claude Code's comes from the `model_claude_code` and `reasoning_claude_code` *preferences*, Opus 5.5 at medium unless the owner changed it. Codex's comes from `model_codex` and `reasoning_codex`, GPT-6.2 Sol at medium unless the owner changed it. Pi uses `model_pi` and `reasoning_pi`, Gemini 4 Neon at medium unless the owner changed it. Lucidos pins the choice at spawn.
+The model and effort a coding-agent thread runs on when nobody picked one. The owner can set the default for each coding agent in **Settings → Intelligence**. Lucidos pins the choice at spawn.
+
+| Coding agent | Shipped default | Preferences |
+|---|---|---|
+| Claude Code | Opus 5.5 at medium | `model_claude_code`, `reasoning_claude_code` |
+| Codex | GPT-6.2 Sol at medium | `model_codex`, `reasoning_codex` |
+| Pi | Gemini 4 Neon at medium | `model_pi`, `reasoning_pi` |
+| Copilot | Copilot Fusion at Standard | `model_copilot`, `reasoning_copilot` |
 
 ### Intelligence ladder
-One *ladder surface*'s model options, ordered from least to most intelligent, each an *intelligence rung*. There is one each for the Lucidos Agent, Claude Code, Codex and Pi. The shipped ladder uses Lucidos’s estimates, weighted toward Artificial Analysis, to compare intelligence and cost.
+One *ladder surface*'s model options, ordered from least to most intelligent, each an *intelligence rung*.
+There is one for the Lucidos Agent and one for each coding agent.
+The shipped ladder uses Lucidos's estimates, weighted toward Artificial Analysis, to compare intelligence and cost.
 A shipped rung is on when no eligible pair dominates it. The default stays on whenever available, even on a customised ladder. Shipped updates leave the saved list alone.
 
 For the Lucidos Agent, eligibility follows the workspace's configured routes, supported efforts and known account availability.
 An unavailable pair cannot suppress an available rung. The catalogue still includes unconfigured models, and saved owner lists retain their values and order.
+**Settings → Intelligence** opens each ladder on its enabled rungs. Search for a model or effort.
+Choose **Off** to browse the disabled rungs, or **All** to see both, grouped by model.
+A supported effort can appear before it has estimates. Turn on its rung to offer it under *Not estimated* in the rung control.
 
-The owner's lists are the `intelligence_ladder_chat`, `intelligence_ladder_claude_code` and `intelligence_ladder_codex` *preferences*, and **Settings → Intelligence** edits all three. The page also shows when the prices were last checked, and offers **Keep prices current**: a trigger, daily or weekly, created only when you press it. **Copy from Lucidos Agent** copies the Lucidos Agent's rungs a coding agent runs onto its ladder, once. An agent may pick only a rung that is on, and Lucidos refuses any other pick it makes. Your own *rung control* offers the same rungs that are on, so it lists no old model. `lucidos intelligence-ladder --surface <surface>` prints it.
+Each ladder has its own *preference*. An agent may pick only a rung that is on. Your own *rung control* offers those same rungs.
+`lucidos intelligence-ladder --surface <surface>` prints the ladder.
+**Copy from Lucidos Agent** copies the Lucidos Agent's rungs a coding agent runs onto its ladder, once.
+**Keep prices current** creates a daily or weekly trigger only when you press it.
 
-A ladder with an owner's saved order wears a **Customised** mark, and **Reset** brings back the shipped one. When the rungs that are on do not climb in intelligence, the page says so above the rows and offers **Sort by intelligence**: one tap restates the order, keeping what is on. Nothing re-sorts without that tap.
+A ladder with an owner's saved order wears a **Customised** mark. **Reset** restores the shipped ladder.
+To reorder, choose **On** and clear the search and effort filters.
+When the rungs do not climb in intelligence, **Sort by intelligence** changes the order without changing which rungs are on.
 
 ### Rung control
 The prompt-bar control for choosing a thread's model and effort. It is a small pill beside the send button, showing the model, effort ("Opus 5.5 · medium") and a chevron. The ‹ and › at its ends step one rung down or up the list, and the pill keeps one width as it steps. The compose view and a started thread draw the same pill, a phone with smaller steps. Before any icon folds into the ⋯ menu, a narrow bar sheds the effort for the rung's *band* ("1.12×"), then the name. Last go the steps and the chevron, leaving the band alone in the pill's frame, which still opens the list.
@@ -109,7 +126,7 @@ Both profiles smooth downward fluctuations within a model: higher effort never g
 Coding agents rank their rungs on `coding`. The Lucidos Agent's ladder ranks on `general`.
 
 ### Ladder surface
-A place that picks from its own *intelligence ladder*: the Lucidos Agent, Claude Code, Codex and Pi. The UI names each by its agent, so the Lucidos Agent's ladder is never "the chat ladder". Its wire and storage key stays `chat` (`--surface chat`, `intelligence_ladder_chat`). The surfaces share one set of rung estimates, and each keeps its own on-list: the shipped one, or the owner's edit.
+An agent that picks from its own *intelligence ladder*: Lucidos Agent, Claude Code, Codex, Pi or Copilot. The UI names each by its agent, so the Lucidos Agent's ladder is never "the chat ladder". Its wire and storage key stays `chat` (`--surface chat`, `intelligence_ladder_chat`). The surfaces share rung estimates, but each has its own list of enabled rungs.
 
 ### Long-prompt share
 The share of coding-agent calls whose prompt passes 100k tokens. Some models, such as Haiku 5.5, bill the whole call higher past that line, so their cost *band* rises with it. Lucidos measures it from the last 30 days of Claude Code calls. The slider in Settings → Intelligence overrides it, saved as the `long_prompt_share` *preference*.

@@ -1,10 +1,10 @@
 use super::*;
-use crate::engine_hop::test_engine;
 use crate::gateway_protocol::{GatewayRedemption, GATEWAY_PROTOCOL};
 use crate::pairing::{Minter, OwnerGate};
-use crate::registry::Workspace;
 use crate::return_access::ReturnRoute;
 use axum::http::StatusCode;
+use lucidos_gateway_base::engine_hop::test_engine;
+use lucidos_gateway_base::registry::Workspace;
 use lucidos_gateway_stamp::remote_start::{
     RemotePairing, RemoteStart, RemoteStartSetting, HEADER_REMOTE_START,
 };
@@ -71,7 +71,7 @@ fn sign(
         caller_workspace: "source".into(),
         caller_thread_id: "00000000-0000-0000-0000-000000000001".into(),
         verdict: String::new(),
-        nonce: crate::auth::mint_credential().unwrap(),
+        nonce: lucidos_gateway_base::auth::mint_credential().unwrap(),
     };
     let digest = envelope.digest().unwrap();
     let stamp = key.sign_now(Claim::WorkspaceOperation(envelope.claim(&digest)));
@@ -82,7 +82,10 @@ async fn call(state: &GatewayState, signed: &SignedOperation, local: bool) -> Re
     let mut request = Request::post("/~/api/v1/workspace-operations")
         .header(header::CONTENT_TYPE, "application/json");
     if local {
-        request = request.header(crate::auth::HEADER_LOCAL_TOKEN, state.local_token());
+        request = request.header(
+            lucidos_gateway_base::auth::HEADER_LOCAL_TOKEN,
+            state.local_token(),
+        );
     }
     crate::server::gateway_router(state.clone())
         .oneshot(
@@ -224,7 +227,7 @@ fn engine_serving(
 fn engine_serving_as(
     state: &GatewayState,
     routes: &[&'static str],
-    cleanup: crate::registry::WorkspaceCleanup,
+    cleanup: lucidos_gateway_base::registry::WorkspaceCleanup,
 ) -> (Seen, Starts, tempfile::TempDir) {
     let dir = test_engine::scratch();
     state.register_for_test(Workspace {
@@ -844,7 +847,7 @@ fn discard_act() -> WorkspaceOperation {
 
 #[tokio::test]
 async fn an_act_reaches_only_a_machine_made_workspace_its_caller_created() {
-    use crate::registry::{CreatedBy, WorkspaceCleanup, WorkspaceOrigin};
+    use lucidos_gateway_base::registry::{CreatedBy, WorkspaceCleanup, WorkspaceOrigin};
     let creator = |workspace: &str| {
         Some(CreatedBy {
             workspace_id: workspace.into(),
@@ -911,14 +914,18 @@ async fn a_stopped_act_target_names_the_start_command() {
     let (state, _dir) = isolated();
     let key = source(&state);
     state.register_for_test(
-        crate::registry::Workspace::gateway_provisioned("target".into(), "Target".into(), 5555)
-            .agent_made(
-                false,
-                crate::registry::CreatedBy {
-                    workspace_id: "source".into(),
-                    thread_id: "00000000-0000-0000-0000-000000000001".into(),
-                },
-            ),
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "target".into(),
+            "Target".into(),
+            5555,
+        )
+        .agent_made(
+            false,
+            lucidos_gateway_base::registry::CreatedBy {
+                workspace_id: "source".into(),
+                thread_id: "00000000-0000-0000-0000-000000000001".into(),
+            },
+        ),
     );
     let response = call(
         &state,

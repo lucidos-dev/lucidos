@@ -44,7 +44,7 @@ fn read_network_toml_at(path: &Path) -> NetworkToml {
         Ok(contents) => parse_network_toml(&contents),
         Err(e) => {
             if let Some(warning) = read_failure_warning(path, &e) {
-                crate::log_legacy!("{warning}");
+                lucidos_gateway_base::log_legacy!("{warning}");
             }
             NetworkToml::default()
         }
@@ -73,7 +73,7 @@ pub fn parse_network_toml(contents: &str) -> NetworkToml {
                 .collect(),
         },
         Err(e) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[NetConfig] malformed network.toml ({e}); using safe defaults (loopback)"
             );
             NetworkToml::default()
@@ -179,13 +179,13 @@ pub fn valid_external_address(raw: &str) -> Result<String, String> {
 
 fn parse_external_entry(port: &str, origin: &toml::Value) -> Option<(u16, String)> {
     let Ok(port) = port.parse::<u16>() else {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[NetConfig] ignoring external address key '{port}': not a gateway port"
         );
         return None;
     };
     let Some(origin) = origin.as_str() else {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[NetConfig] ignoring the external address for port {port}: not a string"
         );
         return None;
@@ -200,7 +200,9 @@ fn external_address_or_warn(raw: &str, source: &str) -> Option<String> {
     }
     valid_external_address(raw)
         .map_err(|why| {
-            crate::log_legacy!("[NetConfig] ignoring the external address in {source}: {why}")
+            lucidos_gateway_base::log_legacy!(
+                "[NetConfig] ignoring the external address in {source}: {why}"
+            )
         })
         .ok()
 }
@@ -259,7 +261,7 @@ pub fn parse_bind_value(value: &str) -> BindChoice {
         _ => match value.trim().parse::<IpAddr>() {
             Ok(ip) => BindChoice::Address(ip),
             Err(_) => {
-                crate::log_legacy!(
+                lucidos_gateway_base::log_legacy!(
                     "[NetConfig] invalid bind address '{value}' — falling back to loopback only"
                 );
                 BindChoice::Loopback
@@ -306,7 +308,7 @@ pub fn resolve_gateway_bind(
         if !trimmed.is_empty() {
             match trimmed.parse::<IpAddr>() {
                 Ok(ip) => return BindChoice::Address(ip),
-                Err(_) => crate::log_legacy!(
+                Err(_) => lucidos_gateway_base::log_legacy!(
                     "[NetConfig] invalid LUCIDOS_GATEWAY_BIND_ADDR '{trimmed}' — ignoring, falling back"
                 ),
             }
@@ -375,7 +377,7 @@ pub fn side_port(
             Ok(0) => None,
             Ok(port) => Some(port),
             Err(_) => {
-                crate::log_legacy!(
+                lucidos_gateway_base::log_legacy!(
                     "[Gateway] {var} '{raw}' is not a port, so that listener stays off"
                 );
                 None
@@ -388,7 +390,7 @@ pub fn side_port(
 pub fn side_bind_addr(var: &str, configured: Option<&str>, port: u16) -> SocketAddr {
     let ip = match configured.map(str::trim) {
         Some(raw) if !raw.is_empty() => raw.parse::<IpAddr>().unwrap_or_else(|_| {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] {var} '{raw}' is not an IP address, so that listener stays on loopback"
             );
             IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -754,27 +756,22 @@ mod tests {
 
     #[test]
     fn no_gateway_site_asks_whether_a_tls_name_is_merely_set() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut scanned: Vec<String> = Vec::new();
-        for entry in std::fs::read_dir(&src).expect("the gateway's own src directory") {
-            let path = entry.expect("a readable directory entry").path();
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if !name.ends_with(".rs") || name == "net_config.rs" {
+        for file in lucidos_gateway_base::gateway_sources::every_source() {
+            if file.file_name() == "net_config.rs" {
                 continue;
             }
-            let source = std::fs::read_to_string(&path).expect("a readable source file");
             for var in ["LUCIDOS_TLS_CERT", "LUCIDOS_TLS_KEY"] {
                 assert!(
-                    !source.contains(&format!("var_os(\"{var}\")")),
-                    "{name} asks whether {var} is set; ask serves_tls_from_env instead"
+                    !file.text.contains(&format!("var_os(\"{var}\")")),
+                    "{}/{} asks whether {var} is set; ask serves_tls_from_env instead",
+                    file.crate_name,
+                    file.relative
                 );
             }
-            scanned.push(name);
+            scanned.push(file.relative);
         }
-        for expected in ["server.rs", "stack.rs", "auth_api.rs"] {
+        for expected in ["server.rs", "stack.rs", "auth_api.rs", "auth.rs"] {
             assert!(
                 scanned.iter().any(|n| n == expected),
                 "the scan never reached {expected}; it saw {scanned:?}"

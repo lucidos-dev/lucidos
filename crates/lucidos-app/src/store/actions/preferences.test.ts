@@ -1824,7 +1824,7 @@ describe('a stored background selection', () => {
   it('reads null for both halves while unset, whatever the keys it inherits hold', () => {
     preferences.value = {
       status: 'loaded',
-      data: { model_title: 'gemini-3.8-flash', reasoning_title: 'low' },
+      data: { model_title: 'gemini-4-carbon', reasoning_title: 'low' },
     };
     expect(storedBackgroundSelection('model_change_summary', 'reasoning_change_summary'))
       .toEqual({ model: null, effort: null });

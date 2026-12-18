@@ -856,11 +856,37 @@ async fn spawn_thread_reasoning_effort_requires_a_coding_agent() {
     );
 }
 
+async fn start_rejecting_server(message: &'static str) -> (u16, Captured) {
+    let captured: Captured = Arc::new(Mutex::new(None));
+    let cap = captured.clone();
+    let app = axum::Router::new().route(
+        "/api/v1/chat/stream",
+        axum::routing::post(move |body: axum::Json<serde_json::Value>| {
+            let cap = cap.clone();
+            async move {
+                *cap.lock().unwrap() = Some(body.0);
+                (axum::http::StatusCode::BAD_REQUEST, message)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (port, captured)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_thread_rejects_an_effort_the_named_model_lacks() {
+    let (port, captured) = start_rejecting_server(
+        "reasoning_effort 'max' is not offered for model 'gpt-6-luna' by codex. \
+         It offers: low, medium, high, xhigh",
+    )
+    .await;
     let tmp = tempfile::tempdir().unwrap();
     let caller = tmp.path().join("dev");
-    write_ports_file(&caller, 1);
+    write_ports_file(&caller, port);
 
     let bin = env!("CARGO_BIN_EXE_lucidos");
     let output = cli(bin)
@@ -871,7 +897,7 @@ async fn spawn_thread_rejects_an_effort_the_named_model_lacks() {
             "--coding-agent",
             "codex",
             "--coding-agent-model",
-            "gpt-5.5",
+            "gpt-6-luna",
             "--reasoning-effort",
             "max",
             "--message",
@@ -886,21 +912,34 @@ async fn spawn_thread_rejects_an_effort_the_named_model_lacks() {
         .expect("spawn cli");
     assert!(
         !output.status.success(),
-        "CLI must reject max on a Codex model that does not offer it"
+        "CLI must fail when the engine rejects max on a Codex model that lacks it"
     );
+    let body = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("CLI must forward capability checks to the engine");
+    assert_eq!(body["coding_agent"], "codex");
+    assert_eq!(body["cc_model"], "gpt-6-luna");
+    assert_eq!(body["reasoning_effort"], "max");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("gpt-5.6-sol"),
-        "stderr must name a model that does offer max, got: {}",
+        stderr.contains("gpt-6-luna") && stderr.contains("400"),
+        "stderr must surface the engine refusal, got: {}",
         stderr
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_thread_rejects_codex_max_with_no_model_named() {
+    let (port, captured) = start_rejecting_server(
+        "reasoning_effort 'max' runs only on these codex models: gpt-6.3-astra, gpt-6.2-sol. \
+         Pass one as `model`; on any other the backend drops the tier and runs at its own default.",
+    )
+    .await;
     let tmp = tempfile::tempdir().unwrap();
     let caller = tmp.path().join("dev");
-    write_ports_file(&caller, 1);
+    write_ports_file(&caller, port);
 
     let bin = env!("CARGO_BIN_EXE_lucidos");
     let output = cli(bin)
@@ -923,12 +962,20 @@ async fn spawn_thread_rejects_codex_max_with_no_model_named() {
         .expect("spawn cli");
     assert!(
         !output.status.success(),
-        "codex max with no model always drops, so the CLI must refuse it"
+        "CLI must fail when the engine refuses codex max with no model"
     );
+    let body = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("CLI must forward capability checks to the engine");
+    assert_eq!(body["coding_agent"], "codex");
+    assert_eq!(body["reasoning_effort"], "max");
+    assert!(body.get("cc_model").is_none());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("--coding-agent-model"),
-        "stderr must say what to pass, got: {}",
+        stderr.contains("gpt-6.3-astra") && stderr.contains("400"),
+        "stderr must surface the engine refusal, got: {}",
         stderr
     );
 }

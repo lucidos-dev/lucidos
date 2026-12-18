@@ -84,13 +84,13 @@ mod tests {
         CcMenuOption {
             value: value.to_string(),
             resolved_model: None,
+            moving_alias: false,
             label: value.to_string(),
             description: String::new(),
             supported_models: None,
             context_window: None,
             reasoning_efforts: None,
             default_effort: None,
-            offered: true,
         }
     }
 

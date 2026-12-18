@@ -186,6 +186,9 @@ impl ReadRequest {
                 "until",
                 "before_event_id",
                 "after_event_id",
+                "after_sequence",
+                "through_sequence",
+                "after_restore",
                 "limit",
                 "byte_limit",
                 "event_id",
@@ -378,7 +381,44 @@ pub enum ActRequest {
     DbExec {
         sql: String,
     },
+    /// One edit to an intelligence ladder. The source spends the owner's
+    /// `edit-intelligence-ladder` grant for this workspace before it routes one.
+    IntelligenceLadderEdit {
+        surface: String,
+        #[serde(default)]
+        reason: String,
+        edit: LadderEdit,
+    },
 }
+
+/// The four ladder edits, each one existing `/api/v1/intelligence-ladder` POST.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum LadderEdit {
+    #[serde(rename = "set-rungs")]
+    SetIntelligenceRungs {
+        #[serde(rename = "rungs")]
+        intelligence_rungs: Vec<IntelligenceRungPair>,
+    },
+    RemoveModel {
+        model: String,
+    },
+    Sort,
+    SetDefault {
+        model: String,
+        effort: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntelligenceRungPair {
+    pub model: String,
+    pub effort: String,
+}
+
+/// The most rungs one `set-rungs` edit names.
+pub const MAX_INTELLIGENCE_RUNGS: usize = 256;
 
 /// The engine route, under `/api/v1`, that runs an owning agent's SQL. Only
 /// the receive-act router serves it.
@@ -702,6 +742,40 @@ impl ActRequest {
                         "reason": reason,
                     }),
                 )
+            }
+            Self::IntelligenceLadderEdit {
+                surface,
+                reason,
+                edit,
+            } => {
+                plain(surface)?;
+                bounded_text(reason, true)?;
+                let rung = |model: &str, effort: &str| {
+                    bounded_text(model, false)?;
+                    bounded_text(effort, false)?;
+                    Ok::<_, &'static str>(json!({ "model": model, "effort": effort }))
+                };
+                let (verb, mut body) = match edit {
+                    LadderEdit::SetIntelligenceRungs { intelligence_rungs } => {
+                        if intelligence_rungs.len() > MAX_INTELLIGENCE_RUNGS {
+                            return Err("A ladder edit names too many rungs.");
+                        }
+                        let rungs = intelligence_rungs
+                            .iter()
+                            .map(|r| rung(&r.model, &r.effort))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        ("rungs", json!({ "rungs": rungs }))
+                    }
+                    LadderEdit::RemoveModel { model } => {
+                        bounded_text(model, false)?;
+                        ("remove-model", json!({ "model": model }))
+                    }
+                    LadderEdit::Sort => ("sort", json!({})),
+                    LadderEdit::SetDefault { model, effort } => ("default", rung(model, effort)?),
+                };
+                body["surface"] = surface.as_str().into();
+                body["reason"] = reason.as_str().into();
+                with_json(Post, format!("/api/v1/intelligence-ladder/{verb}"), body)
             }
         })
     }

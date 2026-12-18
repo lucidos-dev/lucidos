@@ -28,7 +28,8 @@ async fn setup_test_db() -> (sqlx::PgPool, String) {
 async fn boot_mock_engine(db: &str) -> (Arc<LucidosEngine>, tempfile::TempDir) {
     let (engine, workspace) =
         boot_mock_engine_with_host(db, Arc::new(agent_host_wiring::EngineAgentHost)).await;
-    proxy_wiring::register(&engine);
+    lucidos_engine_boot::register(&engine);
+    proxy_wiring::register(&engine).expect("proxy wiring register");
     (engine, workspace)
 }
 

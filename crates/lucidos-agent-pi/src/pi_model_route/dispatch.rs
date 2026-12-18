@@ -1,8 +1,6 @@
 //! Native wire-family Pi model routes for Anthropic Messages, OpenAI Responses,
 //! and OpenAI Chat Completions (`/coding-agents/pi/{anthropic,openai-responses,openai-completions}`).
 
-use std::time::Instant;
-
 use axum::{
     body::Bytes,
     extract::{RawQuery, State},
@@ -12,9 +10,7 @@ use axum::{
 use serde_json::Value;
 
 use super::RouteState;
-use super::{
-    authorize, capture_on_route, refusal, streamed, vertex, Refusal, Report, UsageReader, UPSTREAM,
-};
+use super::{authorize, capture_on_route, refusal, streamed, vertex, Refusal, Report, UPSTREAM};
 use crate::core::{prefs, AuthType, CredentialStore};
 use crate::llm::anthropic_wire::ANTHROPIC_OAUTH_BETA;
 use crate::llm::github_copilot::{copilot_headers, copilot_request_headers};
@@ -27,7 +23,7 @@ use crate::llm::{
     OPENAI_API_KEY_ENV, OPENAI_DEFAULT_BASE_URL, OPENCODE_FREE_BASE_URL, OPENROUTER_API_KEY_ENV,
     OPENROUTER_BASE_URL, XAI_BASE_URL,
 };
-use crate::models::pi_model_options;
+use crate::models::model_allowed;
 use crate::pi_session_keys::PiWireFamily;
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -47,6 +43,7 @@ pub(super) fn prepare_call(
     configured: &[ProviderKind],
     expected_family: PiWireFamily,
     raw_body: Bytes,
+    pinned_model: Option<&str>,
 ) -> Result<PreparedCall, Refusal> {
     let mut json: Value = serde_json::from_slice(&raw_body)
         .map_err(|_| refusal(StatusCode::BAD_REQUEST, "Request body must be valid JSON"))?;
@@ -58,7 +55,7 @@ pub(super) fn prepare_call(
         .ok_or_else(|| refusal(StatusCode::BAD_REQUEST, "Request body must name a model"))?
         .to_string();
 
-    if !pi_model_options().iter().any(|row| row.value == model) {
+    if !model_allowed(registry, &model, pinned_model) {
         return Err(refusal(
             StatusCode::FORBIDDEN,
             format!("Pi does not offer model '{model}'"),
@@ -509,15 +506,31 @@ async fn dispatch_call(
     let engine = &state.engine;
     let admitted = authorize(&state.keys, &headers)?;
     let configured = engine.configured_provider_kinds();
-    let prepared = prepare_call(engine.model_registry(), &configured, family, raw_body)?;
-    let mut report = Report {
-        admitted,
-        model: prepared.model.clone(),
-        provider: prepared.route.provider.into(),
-        started: Instant::now(),
-        reader: UsageReader::new(false),
-        capture: capture_on_route(engine.event_bus.clone()),
+    let prepared = prepare_call(
+        engine.model_registry(),
+        &configured,
+        family,
+        raw_body,
+        admitted.pinned_model(),
+    )?;
+    let anthropic_auth_resolved = if prepared.route.provider == ProviderKind::Anthropic {
+        Some(anthropic_auth(&state.pool).await?)
+    } else {
+        None
     };
+    let actual_billing = anthropic_auth_resolved
+        .as_ref()
+        .map(AnthropicAuth::billing_provider)
+        .unwrap_or_else(|| prepared.route.provider.into());
+    if let Err(message) = admitted.verify_approved_billing(&prepared.model, actual_billing) {
+        return Err(refusal(StatusCode::CONFLICT, message));
+    }
+    let report = Report::new(
+        admitted,
+        prepared.model.clone(),
+        actual_billing,
+        capture_on_route(engine.event_bus.clone()),
+    );
 
     let upstream = match prepared.route.provider {
         ProviderKind::GitHubCopilot => {
@@ -536,12 +549,11 @@ async fn dispatch_call(
             .await?
         }
         ProviderKind::Anthropic => {
-            let auth = anthropic_auth(&state.pool).await?;
+            let auth = anthropic_auth_resolved.expect("resolved for Anthropic");
             let url = with_query(
                 format!("{}/messages", ANTHROPIC_API_BASE_URL.trim_end_matches('/')),
                 query.as_deref(),
             );
-            report.provider = auth.billing_provider();
             let (builder, extra_beta) = match auth {
                 AnthropicAuth::ApiKey(key) => (UPSTREAM.post(&url).header("x-api-key", key), None),
                 AnthropicAuth::OAuthBearer(token) => (

@@ -56,6 +56,15 @@ pub struct SessionOpening {
 /// implementation can coalesce or split provider frames freely.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceEvent {
+    Usage {
+        model: Option<String>,
+        usage: ApiUsage,
+    },
+    InputCommitted,
+    InputFailed,
+    Preview {
+        text: String,
+    },
     /// Talker audio to play. Forwarded to the socket and never written down
     /// (parent plan, decision 12).
     Audio(Vec<u8>),
@@ -68,20 +77,28 @@ pub enum VoiceEvent {
     ///
     /// A transcriber that streams none is ordinary, not a failure. The bubble
     /// then pulses until the turn ends, exactly as it did before.
-    UserTranscript { text: String },
+    UserTranscript {
+        text: String,
+    },
     /// The provider heard the caller open their mouth. No words yet.
     ///
-    /// **The one signal that does not wait on a transcriber** (ADR 0211). It is
-    /// what opens a call's shut floor when the configured transcriber streams
-    /// no partials. Such a model sends only the completed frame, which is
-    /// asynchronous and can land after the reply it prompted.
-    ///
-    /// It carries nothing and is written nowhere. A provider whose partials are
-    /// reliable may leave it unemitted.
+    /// Start a hold until words arrive. An onset alone earns no reply.
     CallerStartedSpeaking,
     /// The provider decided the caller stopped talking. Semantic or
     /// audio-native, never a silence timer we wrote (parent plan, decision 11).
-    UserTurnEnded { transcript: String },
+    UserTurnEnded {
+        transcript: String,
+    },
+    /// Words recovered from a closing stream without a caller turn boundary.
+    UserTurnUnfinished {
+        transcript: String,
+    },
+    /// Live finalized these words at delegation without timing them wholly
+    /// inside the current reply. A local cut makes their placement ambiguous.
+    LiveDelegationInput {
+        transcript: String,
+        has_later_words: bool,
+    },
     /// The rest of a sentence the talker already asked the doer about.
     ///
     /// The ask went out on what was heard by then, so these words reach the
@@ -89,9 +106,23 @@ pub enum VoiceEvent {
     /// caller's own, never something the talker said.
     ///
     /// A provider whose turn ends are stated before any ask never emits one.
-    UserTurnContinued { transcript: String },
+    UserTurnContinued {
+        transcript: String,
+    },
+    /// INVARIANT: What the provider still holds after a final, in arrival order.
+    ///
+    /// A timed final takes only the words said before its boundary. The rest
+    /// stay held for the next one, and the call keeps the same copy. Every
+    /// fragment here had its [`Self::UserTranscript`] queued ahead of this.
+    CallerWordsStillHeld {
+        fragments: Vec<HeldFragment>,
+    },
     /// A piece of what the talker is saying, as it says it.
-    TalkerTranscript { text: String },
+    TalkerTranscript {
+        text: String,
+        /// Milliseconds from the start of the reply's audible audio.
+        at_ms: Option<u64>,
+    },
     /// The talker called `delegate`: this needs the doer.
     ///
     /// It arrives DURING the talker's turn, before [`Self::TalkerTurnEnded`].
@@ -107,6 +138,8 @@ pub enum VoiceEvent {
         tool_call_id: String,
         /// The talker's own few words on what the caller wants.
         reason: String,
+        /// Live finalized a new caller turn using this delegation's offset.
+        finalized_timed_caller_turn: bool,
     },
     /// The talker called `answer`: the caller picked one of the choices.
     ///
@@ -123,13 +156,58 @@ pub enum VoiceEvent {
     /// It ends the CALL and never the work. A doer turn in flight keeps
     /// running and the thread carries on, exactly as when the caller rings off
     /// on the button.
-    HangupRequested { tool_call_id: String },
+    HangupRequested {
+        tool_call_id: String,
+    },
     /// The talker finished a reply, and reported what it spent.
-    TalkerTurnEnded { transcript: String, usage: ApiUsage },
+    TalkerTurnEnded {
+        transcript: String,
+        usage: ApiUsage,
+    },
     /// The talker stopped mid-utterance because the caller spoke over it.
     Interrupted,
     /// The session cannot continue. The runtime ends the call and says why.
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
+}
+
+/// One held piece of caller text, numbered by its [`VoiceEvent::UserTranscript`].
+///
+/// The provider numbers its caller transcript events from zero, in the order
+/// it emits them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldFragment {
+    pub number: u64,
+    pub text: String,
+}
+
+/// How many [`VoiceEvent::UserTranscript`] events the call has read.
+///
+/// A take drops only the fragments numbered below it. A fragment whose event
+/// still waits in the queue stays held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeardThrough(pub u64);
+
+pub(super) fn pcm_is_silent(pcm: &[u8]) -> bool {
+    let count = pcm.len() / 2;
+    if count == 0 {
+        return true;
+    }
+    let power: f64 = pcm
+        .chunks_exact(2)
+        .map(|pair| {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            let scale = if sample < 0 { 32_768.0 } else { 32_767.0 };
+            f64::from(f32::from(sample) / scale).powi(2)
+        })
+        .sum();
+    (power / count as f64).sqrt() <= crate::engine::ports::voice::AUDIBLE_FRAME_ENERGY
+}
+
+pub(super) fn provider_ms(seconds: &serde_json::Value) -> Option<u64> {
+    let duration = std::time::Duration::try_from_secs_f64(seconds.as_f64()?).ok()?;
+    duration.as_millis().try_into().ok()
 }
 
 /// Opens sessions. One implementation per way of holding a conversation.
@@ -160,6 +238,12 @@ pub trait VoiceProvider: Send + Sync {
         true
     }
 
+    /// Idle silence threshold in milliseconds when a provider infers talker
+    /// turn ends rather than receiving an authoritative boundary frame.
+    fn inferred_turn_idle_ms(&self) -> Option<u64> {
+        None
+    }
+
     async fn open(&self, opening: SessionOpening) -> Result<Box<dyn VoiceSession>, BoxError>;
 }
 
@@ -168,12 +252,11 @@ pub trait VoiceProvider: Send + Sync {
 /// A backstop, not the usual path: a reader exits on its own when the socket
 /// goes, dropping the sender and ending the drain. This bounds a server that
 /// takes the close frame and then stays quiet.
-const CLOSING_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+pub(super) const CLOSING_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Take everything a closing session's reader has left, bounded.
 ///
-/// Shared by both providers, because both hold their reader behind one channel
-/// and both owe the caller's last words at close. See [`VoiceSession::close`].
+/// See [`VoiceSession::close`].
 pub async fn drain_held(rx: &mut tokio::sync::mpsc::Receiver<VoiceEvent>) -> Vec<VoiceEvent> {
     let mut held = Vec::new();
     let deadline = tokio::time::Instant::now() + CLOSING_DRAIN;
@@ -218,7 +301,7 @@ pub trait VoiceSession: Send {
     /// asks for a reply on top.
     ///
     /// **The caller decides when.** A talker mid-sentence must not be asked for
-    /// a second reply, and this makes no such check: `call.rs` owns the floor.
+    /// a second reply. The adapter serializes any outstanding wire requests.
     async fn speak(&mut self, note: &str) -> Result<(), BoxError>;
 
     /// Tell the talker one of its tool calls landed.
@@ -235,8 +318,22 @@ pub trait VoiceSession: Send {
     /// The next thing the talker produced, or `None` once the session is over.
     async fn next(&mut self) -> Option<VoiceEvent>;
 
+    /// Allow a provider with manual replies to answer the caller's final
+    /// transcript, or discard that reply if the engine needs a fresh answer.
+    fn finish_caller_reply(&mut self, _accepted: bool) -> Result<(), BoxError> {
+        Ok(())
+    }
+
     /// Stop the talker mid-utterance, because the caller spoke over it.
-    async fn cancel(&mut self) -> Result<(), BoxError>;
+    async fn cancel(&mut self, reply: u64) -> Result<(), BoxError>;
+
+    fn reply_in_flight(&self) -> bool {
+        false
+    }
+
+    async fn playback_stopped(&mut self, _reply: u64, _played_ms: u64) -> Result<(), BoxError> {
+        Ok(())
+    }
 
     /// The caller's words were taken above the seam, so stop holding them.
     ///
@@ -246,9 +343,11 @@ pub trait VoiceSession: Send {
     /// still holding its own copy. Its next boundary would hand the same
     /// sentence over again, and one breath would draw two rows.
     ///
+    /// Only the words the call has read go. See [`HeardThrough`].
+    ///
     /// Nothing to do for a protocol that states its own turn ends, which is
     /// why the default does nothing.
-    async fn caller_words_were_taken(&mut self) {}
+    async fn caller_words_were_taken(&mut self, _heard: HeardThrough) {}
 
     /// Close the session down, and hand back whatever it was still holding.
     ///
@@ -258,7 +357,101 @@ pub trait VoiceSession: Send {
     /// reading [`Self::next`], so those words reached no row at all. Closing
     /// returns them rather than dropping them.
     ///
-    /// Usage is NOT owed here. It was reported per reply on
-    /// [`VoiceEvent::TalkerTurnEnded`].
+    /// Include final usage even if the caller disconnected.
     async fn close(&mut self) -> Vec<VoiceEvent>;
+}
+
+// INVARIANT: Voice reply diagnostics in docs/temporary-measures.md accept only bounded code tokens.
+pub(super) fn diagnostic_code(code: Option<&str>) -> &str {
+    code.filter(|s| {
+        (1..=64).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+    .unwrap_or("unknown")
+}
+
+/// The longest control-sequence tail a [`CallerText::Cut`] holds back.
+const CUT_TAIL_CHARS: usize = 24;
+
+/// Keep a delimiter across chunks without retaining hidden text.
+#[derive(Default)]
+pub(super) enum CallerText {
+    #[default]
+    Plain,
+    Less,
+    Hidden,
+    Pipe,
+    /// INVARIANT: A boundary cut an open control sequence. The text held here
+    /// is its tail when a `|>` ends it before any whitespace, and caller words
+    /// otherwise.
+    Cut(String),
+}
+
+impl CallerText {
+    pub fn push(&mut self, text: &str) -> String {
+        let mut output = String::new();
+        for ch in text.chars() {
+            self.step(ch, &mut output);
+        }
+        output
+    }
+
+    /// Forget an open control sequence at a turn boundary, without letting
+    /// its tail through as caller words.
+    pub fn forget_open_sequence(&mut self) {
+        if matches!(self, Self::Less | Self::Hidden | Self::Pipe) {
+            *self = Self::Cut(String::new());
+        }
+    }
+
+    /// Hand back the caller words a [`Self::Cut`] still holds, as the line
+    /// closes. A held piece with a pipe in it is a tail, and stays hidden.
+    pub fn flush(&mut self) -> String {
+        let mut output = String::new();
+        if let Self::Cut(held) = std::mem::take(self) {
+            if !held.contains('|') {
+                for ch in held.chars() {
+                    self.step(ch, &mut output);
+                }
+            }
+        }
+        output
+    }
+
+    fn step(&mut self, ch: char, output: &mut String) {
+        use CallerText::*;
+        if let Cut(held) = self {
+            if ch == '>' && held.ends_with('|') {
+                *self = Plain;
+            } else if ch.is_whitespace() || held.chars().count() >= CUT_TAIL_CHARS {
+                let held = std::mem::take(held);
+                *self = Plain;
+                for held_ch in held.chars() {
+                    self.step(held_ch, output);
+                }
+                self.step(ch, output);
+            } else {
+                held.push(ch);
+            }
+            return;
+        }
+        *self = match (&*self, ch) {
+            (Less, '|') => Hidden,
+            (Hidden | Pipe, '|') => Pipe,
+            (Pipe, '>') => Plain,
+            (Hidden | Pipe, _) => Hidden,
+            (state, ch) => {
+                if matches!(state, Less) {
+                    output.push('<');
+                }
+                if ch == '<' {
+                    Less
+                } else {
+                    output.push(ch);
+                    Plain
+                }
+            }
+        };
+    }
 }

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { effect } from '@preact/signals';
 import type { ApplyEstimates, Change, LandingLane } from '../../api/client';
-import { changes, EMPTY_LANDING_LANE, IDLE_MAIN_CHECK, NO_APPLY_ESTIMATES, threadMap, type ApplyPhaseReading } from '../store';
+import { changes, EMPTY_LANDING_LANE, NO_APPLY_ESTIMATES, threadMap, type ApplyPhaseReading } from '../store';
 import { makeOptimisticThreadState } from '../thread-events';
 import type { BackgroundActivity } from '../backgroundActivity';
 import { activityRows, liveActivityRows, type ActivityRowsInput } from './activityRows';
@@ -47,7 +47,6 @@ const IDLE: ActivityRowsInput = {
   batch: null,
   pending: [],
   lane: EMPTY_LANDING_LANE,
-  mainCheck: IDLE_MAIN_CHECK,
   phases: new Map(),
   applyingNow: new Set(),
   estimates: NO_APPLY_ESTIMATES,
@@ -292,7 +291,6 @@ describe('activityRows', () => {
       gathering: false,
     };
     const PENDING = [change('c-1', 't-1'), change('c-2', 't-2'), change('c-3', 't-3', { thread_title: 'Fix the parser' })];
-    const RED = { state: 'red' as const, check_id: 'k-1', fix_thread_id: 'fix-t', summary: 'Failed: engine.' };
 
     it('has no row while the lane is empty', () => {
       expect(activityRows({ ...IDLE, pending: PENDING })).toEqual([]);
@@ -324,21 +322,6 @@ describe('activityRows', () => {
       expect(row.label).toBe('1 change waiting to land');
       expect(row.detail).toBeUndefined();
       expect(row.queued).toBe(true);
-    });
-
-    it('gives a running check a spinning row, even with the lane empty', () => {
-      const [row] = activityRows({ ...IDLE, mainCheck: { state: 'running', check_id: 'k-1' } });
-      expect(row).toMatchObject({ key: 'landing-lane', label: 'Checking main', queued: false });
-    });
-
-    it('gives a red check a row that spins nothing', () => {
-      const [row] = activityRows({ ...IDLE, mainCheck: RED });
-      expect(row).toMatchObject({ key: 'landing-lane', label: 'Main is red', queued: true });
-    });
-
-    it('draws no row for a passed, idle or unavailable check alone', () => {
-      expect(activityRows({ ...IDLE, mainCheck: { state: 'passed', check_id: 'k-1' } })).toEqual([]);
-      expect(activityRows({ ...IDLE, mainCheck: { state: 'unavailable', summary: 'no remote' } })).toEqual([]);
     });
 
     it('gives a member the lane holds no apply row of its own', () => {

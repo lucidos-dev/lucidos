@@ -119,6 +119,7 @@ export interface ContextCapture {
   tools: string[];
   estimated_total_tokens: number;
   usage?: ApiUsage;
+  cost_unknown?: boolean;
   trimmed: boolean;
   legacy?: boolean;
   sections_stripped?: boolean;
@@ -547,6 +548,7 @@ export type ConfirmState = ConfirmAlternative & {
   cancelLabel?: string;
   variant?: ConfirmVariant;
   resolve?: (value: boolean) => void;
+  onDismiss?: () => void;
   details?: ConfirmDetails;
   acknowledge?: boolean;
 };

@@ -9,17 +9,14 @@
 # only surfaced the next morning as three red rc-push legs.
 #
 # What this pins:
-#   1. the route set is derived from EACH ORIGIN'S OWN served scripts, never
-#      from a hardcoded list and never from this checkout, so a new helper lib
-#      is covered the day it ships;
-#   2. the uninstaller's own lib fetch is part of that derivation, not covered
-#      only by coincidence through install.sh's list;
-#   3. the three severities: production-ahead is fatal and names the route,
-#      candidate-ahead is a warning (an in-flight candidate legitimately leads),
-#      and missing-at-both is a warning (the front-door job owns that verdict);
-#   4. every parse fails CLOSED. A comparison that could not be made must never
+#   1. a served front door that fetches or sources helper code fails, so a
+#      piped run only ever executes what its reader read;
+#   2. the three severities: production-ahead is fatal and names the route,
+#      candidate-ahead is a warning, and missing-at-both is a warning (the
+#      front-door job owns that verdict);
+#   3. every parse fails CLOSED. A comparison that could not be made must never
 #      read as "the two origins agree";
-#   5. the lib base is compared by EQUALITY, so an installer pinned at the other
+#   4. each self URL is compared by EQUALITY, so a script pinned at the other
 #      origin cannot vacuously satisfy the check.
 #
 # Hermetic and offline: both origins are `file://` trees, so no network, no
@@ -54,42 +51,32 @@ unset RC_ACCESS_CLIENT_ID RC_ACCESS_CLIENT_SECRET
 
 # ── origin fixtures ──────────────────────────────────────────────────────────
 # An installer shaped like the real one: a baked LUCIDOS_INSTALL_URL pinned at
-# its own origin, a LUCIDOS_LIBS list, and the source_service_lib call that
-# declares the launch-path libs.
-write_installer() { # <dir> <origin> [<extra-lib>…]
-  local dir="$1" origin="$2"; shift 2
+# its own origin and an inlined lib block, whose marker names scripts/lib in a
+# comment only.
+write_installer() { # <dir> <origin>
+  local dir="$1" origin="$2"
   mkdir -p "$dir"
   cat > "$dir/install.sh" <<EOF
 #!/usr/bin/env bash
 LUCIDOS_INSTALL_URL="\${LUCIDOS_INSTALL_URL:-$origin/install.sh}"
 LUCIDOS_DEFAULT_VERSION="0.18.0"
-LUCIDOS_LIBS="stage_runtime.sh headless_tarball.sh install_common.sh $*"
-source_service_lib() { _source_libs storage_root.sh loopback_curl.sh service.sh install_common.sh; }
+# >>> inlined from scripts/lib/service.sh
+service_noop() { :; }
+# <<< inlined from scripts/lib/service.sh
 EOF
 }
 
-# An uninstaller shaped like the real one: its own self URL, its own baked
-# LUCIDOS_INSTALL_URL, and the literal \$base/<lib>.sh fetch inside
-# source_service_lib that install.sh does NOT declare.
-write_uninstaller() { # <dir> <origin> [<lib-basename>]
-  local dir="$1" origin="$2" lib="${3:-service}"
+# An uninstaller shaped like the real one: its own self URL and an inlined lib.
+write_uninstaller() { # <dir> <origin>
+  local dir="$1" origin="$2"
   mkdir -p "$dir"
   cat > "$dir/uninstall.sh" <<EOF
 #!/usr/bin/env bash
 LUCIDOS_UNINSTALL_SELF_URL="\${LUCIDOS_UNINSTALL_SELF_URL:-$origin/uninstall.sh}"
-LUCIDOS_INSTALL_URL="\${LUCIDOS_INSTALL_URL:-$origin/install.sh}"
-source_service_lib() {
-    base="\${LUCIDOS_LIB_BASE_URL:-\${LUCIDOS_INSTALL_URL%/install.sh}/scripts/lib}"
-    curl -fsSL "\$base/$lib.sh" -o "\$tmp/$lib.sh" || die "no $lib.sh"
-}
+# >>> inlined from scripts/lib/service.sh
+service_noop() { :; }
+# <<< inlined from scripts/lib/service.sh
 EOF
-}
-
-write_libs() { # <dir> <name…>
-  local dir="$1"; shift
-  mkdir -p "$dir/scripts/lib"
-  local n
-  for n in "$@"; do printf '#!/usr/bin/env bash\n: %s\n' "$n" > "$dir/scripts/lib/$n"; done
 }
 
 # The soft 404: Cloudflare Pages answers a missing path with the landing page at
@@ -102,11 +89,9 @@ write_soft_404() { # <file>
 EOF
 }
 
-# A complete, healthy origin: installer, uninstaller, and all six libs.
 write_healthy_origin() { # <dir> <origin>
   write_installer "$1" "$2"
   write_uninstaller "$1" "$2"
-  write_libs "$1" stage_runtime.sh headless_tarball.sh install_common.sh service.sh storage_root.sh loopback_curl.sh
 }
 
 reset_origins() {
@@ -115,47 +100,33 @@ reset_origins() {
   write_healthy_origin "$RC_DIR" "$RC"
 }
 
-echo "== 1. the route set comes from each origin's OWN served scripts =="
+echo "== 1. a served front door that fetches helper code fails =="
 
+# The shape every front door had before its libs were inlined: a piped run
+# fetched them from the origin and sourced them, so what ran was never read.
+for shape in fetch source seam; do
+  reset_origins
+  # shellcheck disable=SC2016 # literal shell lines, appended unexpanded to a fixture
+  case "$shape" in
+    fetch) line='curl -fsSL "${LUCIDOS_INSTALL_URL%/install.sh}/scripts/lib/service.sh" -o "$tmp/s.sh"' ;;
+    source) line='    . "$lib_dir/$name"' ;;
+    seam) line='base="${LUCIDOS_INSTALL_URL%/install.sh}/scripts/lib"' ;;
+  esac
+  printf '%s\n' "$line" >> "$RC_DIR/install.sh"
+  out="$(fdp_compare "$PROD" "$RC" 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'fetches or sources helper code'; then
+    pass "refuses an installer that keeps a $shape of helper code"
+  else
+    fail "accepted an installer with a $shape of helper code (rc=$rc): $out"
+  fi
+done
 reset_origins
-routes="$(fdp_derive_routes "$PROD" "$(mktemp -d)")"
-expected="/install.sh
-/uninstall.sh
-/scripts/lib/headless_tarball.sh
-/scripts/lib/install_common.sh
-/scripts/lib/loopback_curl.sh
-/scripts/lib/service.sh
-/scripts/lib/stage_runtime.sh
-/scripts/lib/storage_root.sh"
-if [ "$(printf '%s\n' "$routes" | sort)" = "$(printf '%s\n' "$expected" | sort)" ]; then
-  pass "derives the eight publish routes a piped run would fetch"
+# shellcheck disable=SC2016 # a literal source line, appended unexpanded
+printf '. "$tmp/service.sh"\n' >> "$PROD_DIR/uninstall.sh"
+if fdp_compare "$PROD" "$RC" >/dev/null 2>&1; then
+  fail "accepted an uninstaller that sources a fetched lib"
 else
-  fail "derived the wrong route set: $(printf '%s' "$routes" | tr '\n' ' ')"
-fi
-
-# The candidate declares a lib production has never heard of. If the derivation
-# were reading this checkout's install.sh (or a hardcoded list) both origins
-# would report the same set, which is the failure this case exists to catch.
-write_installer "$RC_DIR" "$RC" "brand_new_lib.sh"
-write_libs "$RC_DIR" brand_new_lib.sh
-rc_routes="$(fdp_derive_routes "$RC" "$(mktemp -d)")"
-if printf '%s\n' "$rc_routes" | grep -qx '/scripts/lib/brand_new_lib.sh' \
-   && ! printf '%s\n' "$routes" | grep -qx '/scripts/lib/brand_new_lib.sh'; then
-  pass "two origins serving different installers derive different route sets"
-else
-  fail "the derivation is not reading the served installer (rc: $(printf '%s' "$rc_routes" | tr '\n' ' '))"
-fi
-
-# The uninstaller's own \$base/<lib>.sh fetch must join the set. install.sh does
-# not declare it, so without this the uninstaller's helper is covered only
-# because service.sh happens to be in install.sh's list today.
-reset_origins
-write_uninstaller "$PROD_DIR" "$PROD" "uninstall_only_lib"
-routes="$(fdp_derive_routes "$PROD" "$(mktemp -d)")"
-if printf '%s\n' "$routes" | grep -qx '/scripts/lib/uninstall_only_lib.sh'; then
-  pass "a lib fetched only by uninstall.sh is part of the route set"
-else
-  fail "uninstall.sh's own lib fetch was not derived: $(printf '%s' "$routes" | tr '\n' ' ')"
+  pass "holds the served uninstaller to the same rule"
 fi
 
 echo "== 2. production ahead of the candidate is FATAL and names the route =="
@@ -181,32 +152,20 @@ else
   fail "the failure does not point at the publisher: $out"
 fi
 
-# A helper lib, not just the uninstaller: the same rule must hold for every
-# publish route, since all of them reach a shell.
-reset_origins
-write_soft_404 "$RC_DIR/scripts/lib/service.sh"
-if fdp_compare "$PROD" "$RC" >/dev/null 2>&1; then
-  fail "reported parity while the candidate soft-404s a helper lib"
-else
-  pass "fails on a diverged helper lib too, not only on the uninstaller"
-fi
-
 echo "== 3. the candidate ahead of production is a WARNING, not a failure =="
 
-# An in-flight candidate that ADDS a route legitimately leads production, which
-# only gets it at publish. Failing here would red the daily cron through every
-# such release window.
+# Production missing a route the candidate serves is the front-door job's
+# verdict to give against production. Here it is only reported.
 reset_origins
-write_installer "$RC_DIR" "$RC" "brand_new_lib.sh"
-write_libs "$RC_DIR" brand_new_lib.sh
+write_soft_404 "$PROD_DIR/uninstall.sh"
 out="$(fdp_compare "$PROD" "$RC" 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ]; then
   pass "stays green when the candidate serves a route production does not"
 else
   fail "redded on a candidate that is merely ahead of production: $out"
 fi
-if printf '%s' "$out" | grep -q 'WARNING.*brand_new_lib.sh'; then
-  pass "warns about the route production will need at publish"
+if printf '%s' "$out" | grep -q 'WARNING.*uninstall.sh'; then
+  pass "warns about the route production lacks"
 else
   fail "no warning for the production-lacks case: $out"
 fi
@@ -269,25 +228,10 @@ else
   pass "rejects an installer that is really the landing page at 200"
 fi
 
-# A real shell script whose lib declaration scraped to nothing: the parser
-# changed shape, so it must never be read as "no libs to check".
+# No parsable LUCIDOS_INSTALL_URL: a piped run's re-fetch and its uninstaller
+# URL could point anywhere.
 reset_origins
-cat > "$RC_DIR/install.sh" <<EOF
-#!/usr/bin/env bash
-LUCIDOS_INSTALL_URL="\${LUCIDOS_INSTALL_URL:-$RC/install.sh}"
-echo hi
-EOF
-out="$(fdp_compare "$PROD" "$RC" 2>&1)"; rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'scraped only'; then
-  pass "fails closed when the lib scrape finds nothing"
-else
-  fail "a lib declaration that scraped to nothing did not fail closed: $out"
-fi
-
-# No parsable LUCIDOS_INSTALL_URL: the lib base cannot be resolved, so the paths
-# probed would not be the paths a piped run fetches.
-reset_origins
-printf '#!/usr/bin/env bash\nLUCIDOS_LIBS="a.sh b.sh"\n' > "$RC_DIR/install.sh"
+printf '#!/usr/bin/env bash\necho hi\n' > "$RC_DIR/install.sh"
 if fdp_compare "$PROD" "$RC" >/dev/null 2>&1; then
   fail "passed an installer with no parsable LUCIDOS_INSTALL_URL"
 else
@@ -295,25 +239,24 @@ else
 fi
 
 # The uninstaller's pin is parsed just as strictly as the installer's: it is
-# where its own service.sh comes from, and install.sh does not export its copy
-# before exec-ing the delegated uninstaller.
+# where a piped dash run re-fetches itself from.
 reset_origins
 printf '#!/usr/bin/env bash\necho no pins here\n' > "$RC_DIR/uninstall.sh"
 if fdp_compare "$PROD" "$RC" >/dev/null 2>&1; then
-  fail "passed an uninstaller with no parsable LUCIDOS_INSTALL_URL"
+  fail "passed an uninstaller with no parsable LUCIDOS_UNINSTALL_SELF_URL"
 else
   pass "fails closed on an unparsable pin in the served uninstaller"
 fi
 
-echo "== 7. the lib base is compared by EQUALITY, not by prefix =="
+echo "== 7. each self URL is compared by EQUALITY, not by prefix =="
 
-# An installer served at one origin but pinned at another fetches its libs from
-# there, so this origin's script paths were never exercised. A prefix match was
-# vacuous the moment two origins shared an apex.
+# An installer served at one origin but pinned at another re-fetches itself and
+# the uninstaller from there. A prefix match was vacuous the moment two origins
+# shared an apex.
 reset_origins
 write_installer "$RC_DIR" "$PROD"
 out="$(fdp_compare "$PROD" "$RC" 2>&1)"; rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'points its helper-lib fetch at'; then
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "pins LUCIDOS_INSTALL_URL at $PROD/install.sh"; then
   pass "refuses an installer pinned at a DIFFERENT origin"
 else
   fail "a foreign-pinned installer was accepted: $out"
@@ -341,19 +284,13 @@ else
   fail "a missing service token was not diagnosed (rc=$rc): $out"
 fi
 
-echo "== 9. the scrape matches the REAL install.sh and uninstall.sh =="
+echo "== 9. the REAL install.sh and uninstall.sh pass the check =="
 
-# Every case above feeds the derivation a FIXTURE. That proves the semantics and
-# nothing about whether the scrape patterns still match the scripts this repo
-# actually ships. They can rot silently: the `fewer than 2 libs` floor catches a
-# scrape that finds NOTHING, but a partial miss (one declaration site reworded,
-# the other still matching) sails straight through and the guard quietly stops
-# checking a route that a piped run really fetches.
-#
-# So build an origin out of the tree's own install.sh + uninstall.sh, with their
-# baked URLs rewritten to point at it, which is exactly what the site publisher
-# does at deploy time. This is the ONE place the tree is read, and it is the
-# test reading it, never the harness.
+# Every case above feeds the check a FIXTURE. Build an origin out of the tree's
+# own front doors, with their baked URLs rewritten to point at it, which is
+# exactly what the site publisher does at deploy time. A grep that bites on
+# the real inlined code, or a pin the publisher can no longer rewrite, reds
+# here. This is the ONE place the tree is read.
 REAL_DIR="$ROOT/real"; REAL="file://$REAL_DIR"
 mkdir -p "$REAL_DIR"
 repin() { # <src> <dst>
@@ -364,27 +301,11 @@ repin() { # <src> <dst>
 repin "$SCRIPT_DIR/../../install.sh" "$REAL_DIR/install.sh"
 repin "$SCRIPT_DIR/../../uninstall.sh" "$REAL_DIR/uninstall.sh"
 
-real_routes="$(fdp_derive_routes "$REAL" "$(mktemp -d)" 2>&1)"; rc=$?
-# The route set since the loopback health check (desktop-window-https plan). This list is an ASSERTION, not configuration:
-# it must never be edited to make a red go away. A diff here means a piped run
-# now fetches a different set of paths, which is the moment to check that BOTH
-# of the site publisher's route-discovery paths know about the change.
-real_expected="/install.sh
-/uninstall.sh
-/scripts/lib/headless_tarball.sh
-/scripts/lib/install_common.sh
-/scripts/lib/loopback_curl.sh
-/scripts/lib/service.sh
-/scripts/lib/stage_runtime.sh
-/scripts/lib/storage_root.sh"
-if [ "$rc" -eq 0 ] && [ "$(printf '%s\n' "$real_routes" | sort)" = "$(printf '%s\n' "$real_expected" | sort)" ]; then
-  pass "the real installers derive exactly the eight known publish routes"
+out="$(fdp_check_origin "$REAL" "$(mktemp -d)" 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ]; then
+  pass "the real front doors pin their origin and fetch no helper code"
 else
-  fail "the real route set changed, or the scrape stopped matching (rc=$rc): $(printf '%s' "$real_routes" | tr '\n' ' ')
-        If a route was ADDED or REMOVED on purpose, update real_expected here AND make sure the site
-        publisher's production and release-candidate route discovery both learned about it. If the set
-        looks short, a declaration site in install.sh or uninstall.sh was reworded and fdp_derive_libs
-        needs the new shape."
+  fail "the real front doors failed the served-copy check (rc=$rc): $out"
 fi
 
 echo "== 9b. the Access service token reaches ONLY the gated origin =="

@@ -1,7 +1,7 @@
 import { test, expect, Page, Locator } from './fixtures';
 import { randomUUID } from 'crypto';
 import { navigateToApp, assertHealthy, openThreadDrawer, ensureOnThreadPane } from './helpers';
-import { psql } from './db-helpers';
+import { projectOpenCard, psql } from './db-helpers';
 
 
 const FIXED_COVER =
@@ -53,7 +53,7 @@ function seedQuestion(title: string): string {
       `VALUES ('${threadId}', '${title}', 'claude_code', '${now}', 1, false, false, 'waiting_for_user_answer', 'inbox', true, 0)`,
     insertEvent(threadId, 'MessageReceived', { text: 'start', channel: 'claude_code' }, now),
     insertEvent(threadId, 'SessionStarted', { session_id: 'sess-e2e' }, now),
-    insertEvent(threadId, 'UserQuestionAsked', question, now),
+    projectOpenCard(insertEvent(threadId, 'UserQuestionAsked', question, now)),
   ].join(';\n'));
   return threadId;
 }

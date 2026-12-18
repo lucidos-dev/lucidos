@@ -447,6 +447,7 @@ async fn seed_cc_thread(bus: &crate::engine::event_bus::EventBus, thread_id: Uui
             app_id: None,
             coding_agent: crate::runtime::CodingAgent::ClaudeCode,
             integrated: false,
+            fork_sha: None,
             review: None,
             auto_compact_window: None,
             auto_compact_arm: None,

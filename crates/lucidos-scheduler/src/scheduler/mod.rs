@@ -971,6 +971,19 @@ impl SchedulerService for SchedulerServiceImpl {
         user_tasks::notify_trigger_grants_cleared(&self.host, config).await;
     }
 
+    async fn notify_resumed_trigger_failure(
+        &self,
+        config: &TriggerConfig,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
+    ) {
+        if let Some(blocked) = error
+            .downcast_ref::<TriggerCommandBlocked>()
+            .filter(|blocked| blocked.judge_failure.is_some())
+        {
+            user_tasks::notify_blocked_trigger_failure(&self.host, config, blocked).await;
+        }
+    }
+
     async fn run_backup(
         &self,
         guard: BackupGuard,

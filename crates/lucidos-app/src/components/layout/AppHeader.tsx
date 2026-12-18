@@ -41,7 +41,7 @@ function ThreadsHeader() {
   return (
     <div class={`threads-header${searchOpen ? ' search-active' : ''}`}
          onClick={() => focusPane('drawer')}>
-      <div class="thread-search-bar">
+      <div class="thread-search-bar" inert={!searchOpen}>
         <SearchField
           inputRef={searchInputRef}
           inputClass="thread-search-input"

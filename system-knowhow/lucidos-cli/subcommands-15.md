@@ -192,7 +192,26 @@ scale.
 The *workspace audit* reads this in its prompt-footprint section. There is no
 LLM tool for it, so measuring the prompt adds nothing to it (ADR 0413).
 
-### `lucidos review spawn --base <ref> --head <ref> [--repo <name>] [--prompt <text> | --prompt-file <path>] [--families <list>] [--scope full|delta] [--tier light|standard|deep] [--max-rounds <n>]`
+### `lucidos review capabilities [--thread-id <uuid>]`
+
+Print installed review harnesses, runnable models, efforts, workspace provider
+routes, billing signals and author identity as JSON from
+`GET /api/v1/review/capabilities`. Defaults to `$LUCIDOS_THREAD_ID` for author
+resolution when `--thread-id` is omitted.
+
+```bash
+lucidos review capabilities
+lucidos review capabilities --thread-id <uuid>
+```
+
+Each harness lists `coding_agent`, `installed_and_usable`,
+`review_unavailable_reason`, `native_billing_is_plan` (from the latest
+`CodingAgentBillingObserved` event on native harnesses) and `models`. Each
+model lists `model`, `model_family`, `efforts`, `route_provider` and
+`route_is_plan`. Workspace-routed harnesses like Pi reflect live provider route
+availability.
+
+### `lucidos review spawn --base <ref> --head <ref> [--repo <name>] [--prompt <text> | --prompt-file <path>] [--families <list> | --slot <agent>:<model>:<effort>...] [--scope full|delta] [--tier light|standard|deep] [--cycle <label>] [--reviewers <n>] [--max-rounds <n>]`
 
 Spawn parallel read-only *review sub-threads* across installed coding-agent
 families (Claude Code, Pi, Copilot) for a git commit range. Codex reviews are
@@ -203,19 +222,31 @@ and external registered *repositories*, and refuses app folders.
 lucidos review spawn --base main --head HEAD
 lucidos review spawn --base main --head HEAD --tier deep
 lucidos review spawn --base HEAD~1 --head HEAD --scope delta
+lucidos review spawn --base main --head HEAD \
+  --slot pi:claude-opus-5-5:high --slot pi:gpt-6.3-astra:high
 ```
 
 The command resolves `--base` and `--head` to 40-character commit SHAs in the
 current worktree and posts `POST /api/v1/review/spawn`. `--scope full` (the
 default) computes a deterministic *review tier* (`light`, `standard`, or
 `deep`) and targets a shared `coding_band` per family (ADR 0854). `--tier`
-escalates upward only. `--scope delta` reassesses prior Round 1 verdicts and
-delta diff facts, staying light, escalating, or returning `skipped: true` on
-small mechanical edits after a clean review. The engine caps review spawns at 6
-rounds per hardening cycle (HTTP `409` beyond that) unless `--max-rounds <n>`
-explicitly raises the ceiling. The response lists `tier`, `tier_reason`,
-`skipped`, `spawned` sub-threads, and any `unavailable` families, and arms
-`wake-when-all-done` when sub-threads spawn.
+escalates upward only. `--scope delta` defaults to one reviewer. It can skip
+small mechanical edits after a clean review, unless the caller requests an
+explicit panel, tier, set of families or explicit `--slot` list.
+
+`--slot` is repeatable and conflicts with `--families` and `--reviewers`. When
+the same harness appears in multiple slots, titles include the model family
+(for example `Review #1 (Pi · OpenAI)`). Unrunnable or prohibited slots appear
+in `unavailable`. `--reviewers <n>` replaces the tier's panel size, up to the
+number of servable families. `--cycle <label>` keeps rounds, titles and prior
+results apart from other labels and the default cycle. The engine caps spawns
+at 6 rounds per cycle (HTTP `409` beyond that), unless `--max-rounds <n>` sets
+another ceiling.
+
+The response lists `round`, `tier`, `tier_reason`, `skipped`, `spawned`
+sub-threads and `unavailable` families. It arms `wake-when-all-done` when
+sub-threads spawn. After the wake, query `ReviewVerdictRecorded` and match the
+returned review thread IDs. Only validated verdicts produce the event.
 
 ### `lucidos terminal suggest --command <line> [--label <text>]`
 
@@ -234,7 +265,7 @@ $ lucidos terminal suggest --command "git status --short" --label "See what chan
 - **You never see the terminal.** No agent reads its screen or sends it keys,
   so ask the user what the command printed.
 - **The Terminal switch can be off.** It is off by default and only the user
-  turns it on, in Settings > System > Developer > Terminal. A suggestion still posts, and the row
+  turns it on, in Settings → System → Developer → Terminal. A suggestion still posts, and the row
   tells the user to turn Terminal on.
 - **A busy terminal is never typed into.** When a program runs in it, the row
   offers Copy instead.
@@ -331,7 +362,7 @@ For Claude Code sessions it also writes a skill file at `<worktree>/.claude/skil
 ## Implementation
 
 - Source: `crates/lucidos-cli/`
-- Shared engine wiring: `crates/lucidos-engine/src/runtime/lucidos_cli.rs`. `lucidos_cli_dir` discovers the binary, `ensure_workspace_bin_symlink` installs the workspace-relative symlink, `workspace_script_env_vars` builds the env var bundle.
+- Shared engine wiring: `crates/lucidos-agent-runtime/src/runtime/lucidos_cli.rs`. `lucidos_cli_dir` discovers the binary, `ensure_workspace_bin_symlink` installs the workspace-relative symlink, `workspace_script_env_vars` builds the env var bundle.
 - Used by `claude_code.rs` (Claude Code sessions) and `build_script_env_vars` in `crates/lucidos-engine/src/engine/engine_impl/scripts.rs` (Python and bash tool calls, scheduled scripts).
 - For the in-browser equivalent used by app UIs, see [`js-sdk.md`](.././js-sdk.md).
 

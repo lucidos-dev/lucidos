@@ -67,7 +67,7 @@ pub fn router() -> Router<GatewayState> {
 
 async fn list(
     State(state): State<GatewayState>,
-    device: Option<Extension<crate::auth::AuthenticatedDevice>>,
+    device: Option<Extension<lucidos_gateway_base::auth::AuthenticatedDevice>>,
 ) -> Json<Vec<RemoteGatewayListing>> {
     let device = device.map(|Extension(d)| d);
     Json(list_for_device(&state, device.as_ref()).await)
@@ -75,14 +75,14 @@ async fn list(
 
 pub(crate) async fn list_for_device(
     state: &GatewayState,
-    device: Option<&crate::auth::AuthenticatedDevice>,
+    device: Option<&lucidos_gateway_base::auth::AuthenticatedDevice>,
 ) -> Vec<RemoteGatewayListing> {
     list_for_device_with_timeout(state, device, LIST_TIMEOUT).await
 }
 
 pub(crate) async fn list_for_device_with_timeout(
     state: &GatewayState,
-    device: Option<&crate::auth::AuthenticatedDevice>,
+    device: Option<&lucidos_gateway_base::auth::AuthenticatedDevice>,
     timeout: Duration,
 ) -> Vec<RemoteGatewayListing> {
     let client = state.peer_connection().clone();
@@ -160,7 +160,7 @@ async fn fetch(
     state: &GatewayState,
     client: &crate::peer_connection::PeerConnection,
     gateway: &RemoteGateway,
-    device: Option<&crate::auth::AuthenticatedDevice>,
+    device: Option<&lucidos_gateway_base::auth::AuthenticatedDevice>,
     timeout: Duration,
 ) -> Result<(Vec<ListedWorkspace>, bool), (ReasonKind, String)> {
     match fetch_once(state, client, gateway, device, timeout).await {
@@ -193,7 +193,7 @@ async fn fetch_once(
     state: &GatewayState,
     client: &crate::peer_connection::PeerConnection,
     gateway: &RemoteGateway,
-    device: Option<&crate::auth::AuthenticatedDevice>,
+    device: Option<&lucidos_gateway_base::auth::AuthenticatedDevice>,
     timeout: Duration,
 ) -> Result<(Vec<ListedWorkspace>, bool), FetchError> {
     if gateway.gateway_protocol < 1 {
@@ -279,9 +279,9 @@ async fn inbox_count(
     client: &crate::peer_connection::PeerConnection,
     gateway: &RemoteGateway,
     slug: &str,
-    device: &crate::auth::AuthenticatedDevice,
+    device: &lucidos_gateway_base::auth::AuthenticatedDevice,
 ) -> Option<u64> {
-    if !crate::registry::is_valid_id(slug) {
+    if !lucidos_gateway_base::registry::is_valid_id(slug) {
         return None;
     }
     let (_, headers) = crate::relay::signed_claim_headers(

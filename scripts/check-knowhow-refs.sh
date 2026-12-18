@@ -5,7 +5,7 @@
 #
 #   ./scripts/check-knowhow-refs.sh
 # Checks references and reverse event, CLI and SDK documentation coverage.
-# Checks local MkDocs include sources and delimiters.
+# Checks local MkDocs include sources and Settings breadcrumbs.
 # Reads docs/generated/agent-surface.json without Cargo. Missing inputs fail.
 # Domain examples declare `<!-- domain-event: Name: reason -->` in their file.
 # A `system-knowhow/<file>.md` followed by `§ <section>` must name a file that
@@ -42,21 +42,24 @@ if ! command -v python3 > /dev/null 2>&1; then
 fi
 
 python3 - <<'PYTHON'
+import bisect
 import glob
+import html
 import json
+import os
 import pathlib
+import re
 import shlex
 import subprocess
-import urllib.parse
-
-import os
-import re
 import sys
+import urllib.parse
 
 sys.excepthook = lambda kind, value, trace: sys.stderr.write("ERROR: knowhow references: %s\n" % value)
 
 SURFACE = "docs/generated/agent-surface.json"
 SETTINGS = "crates/lucidos-app/src/components/search/searchIndex.ts"
+PROVIDER_PATH_SOURCE = "crates/lucidos-app/src/store/modelProviders.ts"
+SYSTEM_ONE_PROVIDERS_SOURCE = "crates/lucidos-app/src/components/settings/judgmentBackend.ts"
 AUDIT = "system-knowhow/workspace-audit.md"
 LEARNING = "system-knowhow/workspace-learning.md"
 AUDIT_SECTIONS_GLOB = "system-knowhow/workspace-audit/**/*.md"
@@ -184,6 +187,302 @@ def table_cells(line):
     return [cell.strip() for cell in stripped.strip("|").split("|")]
 
 
+SETTINGS_START = re.compile(r"\bSettings[ \t]*→")
+WS = r"(?:[ \t]|\\\n[ \t]*)"
+WS_MD = r"(?:[ \t]|(?<!\n)\n[ \t]*(?!\n))"
+GT = r"(?:>|&gt;|›|&rsaquo;)"
+
+
+def _old_settings_separator(ws):
+    seg = r"(?:[\w &;-]|(?<=\w)['’](?=\w)|\((?:[\w &;-]|(?<=\w)['’](?=\w))+\))"
+    return re.compile(
+        r"(?<![<:])\bSettings(?:" + ws + r"*→(?:(?!\bSettings\b)" + seg + r")+)*"
+        r"(?:" + ws + r"*-" + GT + r"|" + ws + r"+" + GT + ws + r"*(?=[*_`]*\w|\$?\{|$)|"
+        + GT + ws + r"*(?=[*_`]*[A-Za-z]|\$\{))",
+        re.M,
+    )
+
+
+OLD_SETTINGS_SEPARATOR = _old_settings_separator(WS)
+OLD_SETTINGS_SEPARATOR_MD = _old_settings_separator(WS_MD)
+THIRD_PARTY_SETTINGS = re.compile(r"\b(?:System|iOS|macOS|Safari|ChatGPT)(?:['’]s)?\s*(?:\*\*)?$")
+SETTINGS_TAIL = re.compile(
+    r'''(?:(?!\n[ \t]*\n|\bSettings[ \t]*→)'''
+    r'''(?:&amp;|\\'|\((?:(?!\n[ \t]*\n|\bSettings[ \t]*→)[^()"`*|.,;:<>[\]\\])+\)|[^"`*|.,;:()<>\[\]\\]))*''',
+)
+COMMENTS = r"(?P<comment>//[^\n]*|/\*.*?(?:\*/|\Z))"
+RUST_TOKENS = re.compile(
+    COMMENTS
+    + r'''|(?P<char>(?:\bb)?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])')'''
+    + r'|\b(?:b|c)?r(?P<hashes>\#*)"(?P<raw>.*?)"(?P=hashes)|"(?P<string>(?:\\.|[^"\\])*)"',
+    re.S,
+)
+TS_LITERAL_BODY = r'''(?P<string>(?:\\.|(?!(?P=quote))[^\\\n])*)(?P=quote)|`(?P<template>(?:\\.|[^`\\])*)`'''
+TS_TOKENS = re.compile(COMMENTS + r'''|(?P<quote>["'])''' + TS_LITERAL_BODY, re.S)
+TSX_TOKENS = re.compile(COMMENTS + r'''|(?P<quote>"|(?<!\w)')''' + TS_LITERAL_BODY, re.S)
+
+
+def _skip_js_comment_or_string(source, i, n, allow_single_quote=True):
+    ch = source[i]
+    if ch == "/" and i + 1 < n and source[i + 1] == "/":
+        j = source.find("\n", i + 2)
+        return n if j == -1 else j
+    if ch == "/" and i + 1 < n and source[i + 1] == "*":
+        j = source.find("*/", i + 2)
+        return n if j == -1 else j + 2
+    if ch == '"' or (ch == "'" and allow_single_quote):
+        j = i + 1
+        while j < n and source[j] != "\n":
+            if source[j] == "\\":
+                j += 2
+            elif source[j] == ch:
+                return j + 1
+            else:
+                j += 1
+        return min(j, n)
+    if ch == "`":
+        j = i + 1
+        while j < n:
+            if source[j] == "\\":
+                j += 2
+            elif source[j] == "`":
+                return j + 1
+            else:
+                j += 1
+        return min(j, n)
+    return i
+
+
+INLINE_JSX_TAGS = frozenset({
+    "a", "abbr", "b", "bdi", "bdo", "button", "cite", "code", "data", "del", "dfn",
+    "em", "i", "ins", "kbd", "mark", "q", "s", "samp", "small", "span",
+    "strong", "sub", "sup", "time", "u", "var", "wbr",
+})
+
+
+def mask_tsx_jsx_text(source):
+    n = len(source)
+    out = list(source)
+
+    def blank(start, end, fill=" "):
+        for k in range(start, end):
+            if out[k] != "\n":
+                out[k] = fill
+
+    i = 0
+    while i < n:
+        ch = source[i]
+        allow_sq = i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")
+        end = _skip_js_comment_or_string(source, i, n, allow_single_quote=allow_sq)
+        if end > i:
+            blank(i, end)
+            i = end
+            continue
+        if ch == "<" and i + 1 < n and (source[i + 1] in "/>" or source[i + 1].isalpha() or source[i + 1] == "_"):
+            j = i + 1
+            angle = 1
+            brace = 0
+            while j < n and angle > 0:
+                c = source[j]
+                skip = _skip_js_comment_or_string(source, j, n, allow_single_quote=True)
+                if skip > j:
+                    j = skip
+                    continue
+                if c == "{":
+                    brace += 1
+                elif c == "}" and brace > 0:
+                    brace -= 1
+                elif brace == 0:
+                    if c == "<":
+                        angle += 1
+                    elif c == ">":
+                        angle -= 1
+                    elif c == ";":
+                        break
+                j += 1
+            if angle == 0:
+                name_start = i + 2 if source[i + 1] == "/" else i + 1
+                name_end = name_start
+                while name_end < j and (source[name_end].isalnum() or source[name_end] in "_-"):
+                    name_end += 1
+                tag_name = source[name_start:name_end]
+                is_self_closing = j - i >= 3 and source[j - 2] == "/"
+                is_inline = tag_name in INLINE_JSX_TAGS and not is_self_closing
+                blank(i, j, " " if is_inline else "|")
+                i = j
+                continue
+        i += 1
+    return "".join(out)
+
+
+def read_settings_chains():
+    text = read(SETTINGS)
+    provider_path = None
+    if re.search(r"\bPROVIDERS_SETTINGS_PATH\b", text):
+        match = re.search(r"\bconst PROVIDERS_SETTINGS_PATH\s*=\s*(['\"])(.*?)\1", read(PROVIDER_PATH_SOURCE))
+        if not match:
+            fatal("PROVIDERS_SETTINGS_PATH has no string value in %s" % PROVIDER_PATH_SOURCE)
+        provider_path = match[2]
+        text = text.replace("${PROVIDERS_SETTINGS_PATH}", provider_path)
+    chains = []
+    for entry in re.findall(r"\{[^{}]*\}", text):
+        label = re.search(r"\blabel:\s*(['\"])(.*?)\1", entry)
+        path = re.search(r"\bpath:\s*(?:(['\"`])(.*?)\1|(PROVIDERS_SETTINGS_PATH)\b)", entry)
+        if label and path and (not path[2] or "${" not in path[2]):
+            chains.append((path[2] or provider_path).split(" → ") + [label[2]])
+    if provider_path and re.search(r"\bSYSTEM_ONE_PROVIDERS\b", text):
+        catalog = read(SYSTEM_ONE_PROVIDERS_SOURCE)
+        block = re.search(r"\bconst SYSTEM_ONE_PROVIDERS\b[^=]*=\s*\{(.*?)\n\};", catalog, re.S)
+        if not block:
+            fatal("SYSTEM_ONE_PROVIDERS block not found in %s" % SYSTEM_ONE_PROVIDERS_SOURCE)
+        base_parts = provider_path.split(" → ")
+        labels = [m[2] for m in re.finditer(r"\blabel:\s*(['\"])(.*?)\1", block[1])]
+        labels.extend(m[2] for m in re.finditer(r"\bchatProviderRow\(\s*['\"][^'\"]+['\"]\s*,\s*(['\"])(.*?)\1", block[1]))
+        if not labels:
+            fatal("SYSTEM_ONE_PROVIDERS has no labels in %s" % SYSTEM_ONE_PROVIDERS_SOURCE)
+        for label in labels:
+            chains.append(base_parts + [label, "%s: in use by" % label])
+    if not chains:
+        fatal("Settings search index parsed to nothing")
+    return chains
+
+
+def resolves_settings_chain(chain):
+    for candidate in settings_chains:
+        length = len(chain)
+        if length > len(candidate) or chain[:-1] != candidate[:length - 1]:
+            continue
+        label = candidate[length - 1]
+        if chain[-1] == label or re.match(re.escape(label) + r"(?:\s+[a-z]|\s+/|\s+\()", chain[-1]):
+            return True
+    return False
+
+
+def check_settings_region(path, region, start, newlines, source=False):
+    for match in SETTINGS_START.finditer(region):
+        prefix = region[region.rfind("\n", 0, match.start()) + 1:match.start()]
+        if THIRD_PARTY_SETTINGS.search(prefix):
+            continue
+        tail = SETTINGS_TAIL.match(region, match.end())[0]
+        if not source:
+            tail = re.sub(r"\n[ \t]*//", "\n", tail)
+        tail = html.unescape(tail).replace("\\'", "'")
+        parts = [re.sub(r"\s+", " ", part).strip().rstrip("'") for part in tail.split("→")]
+        if source and any(re.match(r"\$?\{", part) for part in parts):
+            continue
+        chain = ["Settings", *parts]
+        if not resolves_settings_chain(chain):
+            number = bisect.bisect_left(newlines, start + match.start()) + 1
+            problems.append("%s:%d: Settings chain does not resolve: %s" % (path, number, " → ".join(chain)))
+
+
+def source_text_regions(path, source):
+    rust = path.endswith(".rs")
+    jsx = path.endswith(".tsx")
+    tokens = RUST_TOKENS if rust else TSX_TOKENS if jsx else TS_TOKENS
+    for token in tokens.finditer(source):
+        if token.group("comment") is not None or (rust and token.group("char") is not None):
+            continue
+        yield token[token.lastgroup], token.start(token.lastgroup)
+    if jsx:
+        yield mask_tsx_jsx_text(source), 0
+
+
+def check_source_settings(path):
+    source = read(path)
+    if not SETTINGS_START.search(source):
+        return
+    newlines = [m.start() for m in re.finditer("\n", source)]
+    rust = path.endswith(".rs")
+    for region, start in source_text_regions(path, source):
+        if rust:
+            region = region.replace("\\\n", " \n")
+        check_settings_region(path, region, start, newlines, source=True)
+
+
+def check_old_settings_separator(path, number, line):
+    for match in OLD_SETTINGS_SEPARATOR.finditer(line):
+        if not THIRD_PARTY_SETTINGS.search(line[:match.start()]):
+            problems.append("%s:%d: use Settings → with the exact UI labels" % (path, number))
+            return
+
+
+def check_old_settings_separators_md(path, text, newlines):
+    reported = set()
+    for match in OLD_SETTINGS_SEPARATOR_MD.finditer(text):
+        prefix = text[text.rfind("\n", 0, match.start()) + 1:match.start()]
+        if THIRD_PARTY_SETTINGS.search(prefix):
+            continue
+        number = bisect.bisect_left(newlines, match.start()) + 1
+        if number not in reported:
+            reported.add(number)
+            problems.append("%s:%d: use Settings → with the exact UI labels" % (path, number))
+
+
+def check_source_file_separators(path, added=None):
+    file = pathlib.Path(path)
+    if not file.is_file():
+        return
+    data = file.read_bytes()
+    if b"\0" in data:
+        return
+    text = data.decode("utf-8", errors="replace")
+    if path.endswith((".rs", ".ts", ".tsx")):
+        newlines = [m.start() for m in re.finditer("\n", text)]
+        reported = set()
+        for region, start in source_text_regions(path, text):
+            for match in OLD_SETTINGS_SEPARATOR.finditer(region):
+                prefix = region[region.rfind("\n", 0, match.start()) + 1:match.start()]
+                if THIRD_PARTY_SETTINGS.search(prefix):
+                    continue
+                first = bisect.bisect_left(newlines, start + match.start()) + 1
+                last = bisect.bisect_left(newlines, start + match.end()) + 1
+                if added is not None and not any(n in added for n in range(first, last + 1)):
+                    continue
+                if first not in reported:
+                    reported.add(first)
+                    problems.append("%s:%d: use Settings → with the exact UI labels" % (path, first))
+    else:
+        for number, line in enumerate(text.splitlines(), 1):
+            if added is None or number in added:
+                check_old_settings_separator(path, number, line)
+
+
+def check_new_source_separators(paths):
+    def resolve(*args):
+        result = subprocess.run(["git", *args], capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    head = resolve("rev-parse", "--verify", "HEAD")
+    if not head:
+        for path in paths:
+            check_source_file_separators(path)
+        return
+    baseline = resolve("merge-base", "main", head) or head
+    diff = subprocess.check_output([
+        "git", "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv",
+        "--no-color", "--no-prefix", "--unified=0", "--no-renames", baseline, "--", "crates/",
+    ], text=True)
+    added_by_path = {}
+    path = None
+    number = 0
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            number = 0
+            path = None
+        elif number == 0 and line.startswith("+++ "):
+            raw = line[4:].rstrip("\t")
+            path = None if raw == "/dev/null" else raw
+        elif line.startswith("@@ "):
+            number = int(re.search(r" \+(\d+)", line)[1])
+        elif number and path and line.startswith(("+", " ")):
+            if line.startswith("+"):
+                added_by_path.setdefault(path, set()).add(number)
+            number += 1
+    for path, added in added_by_path.items():
+        check_source_file_separators(path, added)
+
+
 # --- inputs ----------------------------------------------------------------
 
 knowhow_files = sorted(glob.glob("system-knowhow/**/*.md", recursive=True))
@@ -211,15 +510,7 @@ for kind in ("thread", "system", "legacy"):
     known_events |= names(surface.get("events", {}).get(kind), kind + " events")
 thread_events = set(surface["events"]["thread"])
 event_suffixes = {re.findall(r"[A-Z][a-z0-9]*", name)[-1] for name in known_events}
-settings_text = read(SETTINGS)
-settings_chains = []
-for entry in re.findall(r"\{[^{}]*\}", settings_text):
-    label = re.search(r"\blabel:\s*(['\"])(.*?)\1", entry)
-    path = re.search(r"\bpath:\s*(['\"])(.*?)\1", entry)
-    if label and path:
-        settings_chains.append((path[2] + " → " + label[2]).split(" → "))
-if not settings_chains:
-    fatal("Settings search index parsed to nothing")
+settings_chains = read_settings_chains()
 read(LEARNING)
 
 # The audit's sections carry its checks, so they share its event and severity
@@ -320,19 +611,17 @@ for path in knowhow_files:
             if target and not (pathlib.Path(path).parent / target).exists():
                 problems.append("%s:%d: relative markdown link does not resolve: %s" % (path, number, target))
 
-    for match in re.finditer(r"Settings[ \t]*[→>][ \t]*((?:(?!\n[ \t]*\n)[^`*|.,;:()<])+)", text):
-        number = text.count("\n", 0, match.start()) + 1
-        prefix = text[:match.start()].rsplit("\n", 1)[-1]
-        if re.search(r"(?:System|iOS|macOS)\s*(?:\*\*)?$", prefix):
-            continue
-        chain = ["Settings"] + [re.sub(r"\s+", " ", part.replace("//", " ")).strip().rstrip('"\'] ') for part in re.split(r"[→>]", match[1])]
-        def matches(candidate):
-            if len(chain) > len(candidate) or chain[:-1] != candidate[:len(chain)-1]:
-                return False
-            label = candidate[len(chain)-1]
-            return chain[-1] == label or re.match(re.escape(label) + r"(?:\s+[a-z]|\s+/)", chain[-1]) is not None
-        if not any(matches(candidate) for candidate in settings_chains):
-            problems.append("%s:%d: Settings chain does not resolve: %s" % (path, number, " → ".join(chain)))
+    newlines = [m.start() for m in re.finditer("\n", text)]
+    check_settings_region(path, text, 0, newlines)
+    check_old_settings_separators_md(path, text, newlines)
+
+crate_paths = subprocess.check_output(["git", "ls-files", "-z", "--", "crates/"], text=True).split("\0")
+for path in crate_paths:
+    if (path.endswith((".rs", ".ts", ".tsx")) and not path.endswith(".d.ts")
+            and not re.search(r"/(?:tests|__tests__|e2e|test_support)/|(?:[_.](?:tests?|spec)|/tests?)\.[^.]+$", path)
+            and os.path.isfile(path)):
+        check_source_settings(path)
+check_new_source_separators(filter(None, crate_paths))
 
 
 # --- arm 4: the audit's severity vocabulary is closed ----------------------

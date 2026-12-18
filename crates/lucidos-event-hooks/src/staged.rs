@@ -49,11 +49,11 @@ pub(crate) fn clear_stale(workspace: &Path) {
 }
 
 fn refusal(cause: RefusalCause, slug: &str, why: String) -> Refusal {
-    Refusal {
+    Refusal::new(
         cause,
-        reason: format!("The hook '{slug}' could not be asked: {why}"),
-        detail: None,
-    }
+        format!("The hook '{slug}' could not be asked: {why}"),
+        None,
+    )
 }
 
 fn copy_folder(src: &Path, dest: &Path) -> Result<(), (RefusalCause, String)> {

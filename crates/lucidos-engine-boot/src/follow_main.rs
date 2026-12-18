@@ -1,8 +1,11 @@
+use crate::engine::follow_main::{follow_source_main, FollowHost};
 use lucidos_core::engine::git_ops::{FollowOutcome, LandingOrder};
 use lucidos_core::log_legacy;
-use lucidos_engine::engine::follow_main::{follow_source_main, FollowHost};
 use lucidos_engine::runtime::is_packaged;
 use std::sync::Arc;
+use std::time::Duration;
+
+const HANDED_OFF_POLL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Follower {
@@ -72,7 +75,17 @@ async fn wait_for_next_round<H: FollowHost>(host: &H) {
     let interval = host.follow_interval().await;
     tokio::select! {
         _ = tokio::time::sleep(interval) => {}
+        _ = handed_off_poll(host) => {}
         _ = host.follow_nudge().notified() => {}
+    }
+}
+
+async fn handed_off_poll<H: FollowHost>(host: &H) {
+    loop {
+        tokio::time::sleep(HANDED_OFF_POLL).await;
+        if host.changes_handed_off().await {
+            return;
+        }
     }
 }
 

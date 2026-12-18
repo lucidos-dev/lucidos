@@ -50,6 +50,7 @@ vi.mock('./actions/devices', () => ({
 vi.mock('../utils/platform', () => ({
   isTauri: () => false,
   isIOS: () => false,
+  isIOSPwa: () => false,
 }));
 
 import { inputMode, repositories, selectedScope, threadMap, type Scope } from './store';

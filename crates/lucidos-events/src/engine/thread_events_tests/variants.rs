@@ -105,18 +105,14 @@ fn context_captured_event_type_and_persistence() {
         }],
         tools: vec!["read_file".to_string()],
         estimated_total_tokens: 1,
+        cost_unknown: false,
         usage: Some(crate::llm::api_usage::ApiUsage {
             input_tokens: 12_345,
             output_tokens: 678,
             cache_read_tokens: 10_000,
             cache_creation_tokens: 200,
             modality: None,
-            service_tier: None,
-            cache_creation_1h_tokens: None,
-            cache_creation_30m_tokens: None,
-            cache_creation_12h_tokens: None,
-            cache_creation_requested_ttl: None,
-            reported_cost_micro_usd: None,
+            ..Default::default()
         }),
         trimmed: false,
         trim_passes: Vec::new(),
@@ -270,7 +266,25 @@ fn a_capture_api_call_id_round_trips_and_is_omitted_when_absent() {
 }
 
 #[test]
-fn a_turn_capture_writes_neither_new_key() {
+fn only_a_live_capture_without_usage_writes_cost_unknown() {
+    use crate::engine::thread_events::{aux_capture::auxiliary_capture, ContextPurpose};
+    for (usage, reconstructed, expected) in [
+        (None, false, Some(serde_json::json!(true))),
+        (None, true, None),
+        (Some(Default::default()), false, None),
+    ] {
+        let capture =
+            auxiliary_capture(ContextPurpose::Proxy, "test-model", 0, usage, reconstructed);
+        let wire = serde_json::to_value(&capture).unwrap();
+        assert_eq!(wire.get("cost_unknown"), expected.as_ref());
+        assert_eq!(wire.get("usage").is_some(), usage.is_some());
+        let decoded: ThreadEvent = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    }
+}
+
+#[test]
+fn a_turn_capture_omits_default_keys() {
     let event = ThreadEvent::ContextCaptured {
         producer: crate::engine::thread_events::ContextProducer::MainLlm,
         model: "claude-opus-4-7".to_string(),
@@ -278,6 +292,7 @@ fn a_turn_capture_writes_neither_new_key() {
         sections: vec![],
         tools: vec![],
         estimated_total_tokens: 1,
+        cost_unknown: true,
         usage: None,
         trimmed: false,
         trim_passes: Vec::new(),
@@ -340,10 +355,9 @@ fn stored_call_rows_preserve_canonical_ids_and_handle_legacy_providers() {
         ),
     ] {
         let event = ThreadEvent::from_stored(event_type, base.clone()).unwrap();
-        assert!(serde_json::to_value(event)
-            .unwrap()
-            .get("provider")
-            .is_none());
+        let legacy = serde_json::to_value(event).unwrap();
+        assert!(legacy.get("provider").is_none());
+        assert!(legacy.get("cost_unknown").is_none());
         for (inbound, outbound) in [
             ("claude-gateway", "claude-gateway"),
             ("legacy-provider", "unknown"),
@@ -711,6 +725,7 @@ fn is_per_token_streaming_allows_per_action_lifecycle_and_blocking_request_varia
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     }
     .is_per_token_streaming());
@@ -774,7 +789,11 @@ fn is_per_token_streaming_allows_per_action_lifecycle_and_blocking_request_varia
 }
 
 fn voice_started(session_id: uuid::Uuid) -> ThreadEvent {
-    ThreadEvent::VoiceSessionStarted { session_id }
+    ThreadEvent::VoiceSessionStarted {
+        session_id,
+        model: None,
+        transport: None,
+    }
 }
 
 fn voice_ended(session_id: uuid::Uuid, reason: VoiceSessionEndReason) -> ThreadEvent {
@@ -782,6 +801,7 @@ fn voice_ended(session_id: uuid::Uuid, reason: VoiceSessionEndReason) -> ThreadE
         session_id,
         reason,
         duration_secs: 42,
+        spoken_result_ids: None,
     }
 }
 
@@ -808,6 +828,17 @@ fn voice_session_events_are_persisted_and_triggerable() {
             "{} must stay triggerable",
             event.event_type()
         );
+    }
+}
+
+#[test]
+fn voice_starts_preserve_only_known_provenance() {
+    let old = serde_json::json!({"type":"VoiceSessionStarted","session_id":uuid::Uuid::new_v4()});
+    let new = serde_json::json!({"type":"VoiceSessionStarted","session_id":uuid::Uuid::new_v4(),
+        "model":"test-talker","transport":"live"});
+    for wire in [old, new] {
+        let start: ThreadEvent = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(start).unwrap(), wire);
     }
 }
 
@@ -841,6 +872,7 @@ fn a_voice_session_pairs_by_id_across_the_wire() {
             session_id,
             reason,
             duration_secs,
+            ..
         } => {
             assert_eq!(session_id, id);
             assert_eq!(reason, VoiceSessionEndReason::EngineShutdown);

@@ -13,6 +13,7 @@ use super::agent_runtime::{
 };
 use super::pi_gate::PROOF_KEY;
 use crate::engine::thread_events::{TurnEndFacts, TurnEndStatus};
+use crate::engine::types::ChatImage;
 use crate::prefs::CODING_AGENT_PI_PATH;
 use lucidos_pi_tools::{permission_ask, PiTool, SUBMIT_REVIEW_VERDICT_TOOL};
 
@@ -146,6 +147,9 @@ pub(super) struct PiTracker {
     session_context: SessionContextDue,
     /// Accepted from the engine, not yet sent to pi.
     queue: VecDeque<AgentInput>,
+    /// True while the driver holds inputs (being fitted or queued behind a fit)
+    /// that have not yet entered `queue`, so `fail()` still answers them.
+    driver_pending_inputs: bool,
     /// Queued inside pi during a run, not yet shown to the model.
     steered: VecDeque<AgentInput>,
     input_in_command: bool,
@@ -176,6 +180,7 @@ impl PiTracker {
             stopped: false,
             session_context,
             queue: VecDeque::new(),
+            driver_pending_inputs: false,
             steered: VecDeque::new(),
             input_in_command: false,
             clearing: false,
@@ -189,8 +194,26 @@ impl PiTracker {
         }
     }
 
+    pub(super) fn set_driver_pending_inputs(&mut self, pending: bool) {
+        self.driver_pending_inputs = pending;
+    }
+
     pub(super) fn is_ready(&self) -> bool {
         self.ready
+    }
+
+    pub(super) fn set_fitted_session_context(&mut self, context: SessionContextBlock) {
+        let needs_context = self.spawn.resume_session_id.is_none()
+            || (self.ready
+                && self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.message_count == 0));
+        self.spawn.session_context = Some(context);
+        if needs_context {
+            self.session_context =
+                SessionContextDue::for_spawn(None, self.spawn.session_context.as_ref());
+        }
     }
 
     /// INVARIANT: pi writes the gate's proof before it answers a command. So the answer
@@ -217,6 +240,10 @@ impl PiTracker {
         self.accept(input);
         self.pump(&mut out);
         out
+    }
+
+    pub(super) fn is_idle(&self) -> bool {
+        self.turn.is_none() && !self.input_in_command
     }
 
     pub(super) fn on_interrupt(&mut self) -> Vec<Step> {
@@ -246,7 +273,8 @@ impl PiTracker {
         let owed = turn.is_some()
             || self.input_in_command
             || !self.queue.is_empty()
-            || !self.steered.is_empty();
+            || !self.steered.is_empty()
+            || self.driver_pending_inputs;
         if owed {
             let turn = turn.unwrap_or_else(Turn::begin);
             out.push(Step::Emit(AgentEvent::Result {
@@ -307,18 +335,8 @@ impl PiTracker {
             input = self.session_context.led(input);
         }
         input.text = guarded_text(&input.text);
-        let mut command = json!({
-            "type": "prompt",
-            "message": input.text,
-            "streamingBehavior": "steer",
-        });
-        if !input.images.is_empty() {
-            command["images"] = input
-                .images
-                .iter()
-                .map(|image| json!({ "type": "image", "data": image.base64, "mimeType": image.mime_type }))
-                .collect();
-        }
+        let mut command = prompt_command(&input.text, &input.images);
+        command["streamingBehavior"] = "steer".into();
         self.input_in_command = true;
         self.send(out, Pending::Input { input, led }, command);
     }
@@ -919,10 +937,25 @@ fn take_text(texts: &mut Vec<String>, text: &str) -> bool {
     }
 }
 
+pub(super) fn prompt_command(text: &str, images: &[ChatImage]) -> Value {
+    let text = if text.is_empty() && images.is_empty() {
+        "[No message text or readable image attachments.]"
+    } else {
+        text
+    };
+    let mut command = json!({ "type": "prompt", "message": text });
+    if !images.is_empty() {
+        command["images"] = images.iter().map(|image| {
+            json!({ "type": "image", "data": image.base64, "mimeType": image.mime_type })
+        }).collect();
+    }
+    command
+}
+
 /// INVARIANT: pi runs a prompt that starts with `/<command>` as that command. The gate's
 /// own command is the only one registered, and a leading space makes it text.
 fn guarded_text(text: &str) -> String {
-    let first_word = text.split(' ').next().unwrap_or_default();
+    let first_word = text.split(char::is_whitespace).next().unwrap_or_default();
     if first_word == format!("/{PROOF_KEY}") {
         format!(" {text}")
     } else {

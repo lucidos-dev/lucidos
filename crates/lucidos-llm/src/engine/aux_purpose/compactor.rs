@@ -12,11 +12,11 @@ pub struct CompactorDefault {
 
 pub const COMPACTOR_DEFAULTS: &[CompactorDefault] = &[
     CompactorDefault {
-        model: "gpt-6.1-sol",
+        model: "gpt-6.2-sol",
         effort: "low",
     },
     CompactorDefault {
-        model: "gemini-3.8-flash",
+        model: "gemini-4-hydrogen",
         effort: "low",
     },
     CompactorDefault {

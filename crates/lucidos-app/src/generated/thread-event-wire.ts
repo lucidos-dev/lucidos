@@ -65,6 +65,8 @@ export type Action =
   | 'grant-trigger-programs'
   | 'grant-trigger-folders'
   | 'start-remote-thread'
+  | 'start-trigger-coding-agent'
+  | 'continue-on-metered-billing'
   | 'use-raw-credential'
   | 'create-top-thread'
   | 'detach-child'
@@ -156,6 +158,9 @@ export interface ApiUsage {
   cache_read_tokens: number;
   cache_creation_tokens: number;
   modality?: ModalityUsage;
+  voice_session_id?: string;
+  voice_ms?: number;
+  voice_incomplete?: boolean;
   service_tier?: ServiceTier;
   cache_creation_1h_tokens?: number;
   cache_creation_30m_tokens?: number;
@@ -167,6 +172,15 @@ export interface ApiUsage {
    *  Used by `usd_on` only when the price table has no card for the model. */
   reported_cost_micro_usd?: number;
 }
+
+export type ApplyAnswerStatus =
+  | 'applied'
+  | 'noop'
+  | 'queued'
+  | 'hardening'
+  | 'conflict'
+  | 'error'
+  | 'unknown';
 
 export type ApplyNowOutcome =
   | 'finished'
@@ -209,6 +223,8 @@ export type BatchItem =
       option_label: string;
       /** SHA-256 of the card's question and options when the batch was built. */
       card_digest: string;
+      /** The digest declared by the picked option when this batch was presented. */
+      option_digest?: string;
       /** The plan this pick approves, when the thread waits on one. */
       plan?: PlanBinding;
     }
@@ -663,6 +679,8 @@ export type ContextPurpose =
   | 'web_search'
   | 'proxy'
   | 'read_decision'
+  | 'prose_handoff'
+  | 'voice_answer_check'
   | 'wake_decision'
   | 'expected_wake_decision'
   | 'permission_answer'
@@ -935,6 +953,11 @@ export type Holder =
     }
   | { kind: 'workspace' };
 
+export interface HookAction {
+  label: string;
+  prompt: string;
+}
+
 export interface HookChoice {
   value: string;
   label: string;
@@ -964,6 +987,11 @@ export interface IntegratedBranch {
 export interface IntelligenceRung {
   model: string;
   effort: string;
+}
+
+export interface JudgeFailureInfo {
+  reason: string;
+  permanent: boolean;
 }
 
 export interface LegacyArrangedTile {
@@ -1174,6 +1202,14 @@ export type OfferWithheld =
   | 'standing-deny-unavailable-secret-read'
   | 'unproven-workspace-destruction';
 
+/** A domain event recorded only when a device picks this option. */
+export interface OptionDomainEvent {
+  event_type: string;
+  payload: Record<string, unknown>;
+  ref_event_id?: string;
+  digest?: string;
+}
+
 export interface OwnerApproval {
   verb: Action;
   target_thread_id?: string;
@@ -1193,6 +1229,10 @@ export type PermissionChoice =
   | { kind: 'refuse_standing' }
   | { kind: 'revoke' }
   | {
+      kind: 'grant_trigger_coding_agent';
+      definition_digest: string;
+    }
+  | {
       kind: 'grant_app_token';
       provider: string;
       app_id: string;
@@ -1200,6 +1240,7 @@ export type PermissionChoice =
 
 export interface PermissionRequest {
   action: Action;
+  judge_failure?: JudgeFailureInfo;
   breadth?: string;
   prepared?: string;
   choices: Record<string, PermissionChoice>;
@@ -1302,6 +1343,11 @@ export interface PreparedOption {
   description: string;
 }
 
+export interface ProposalHookRefusal {
+  reason: string;
+  action?: HookAction;
+}
+
 export interface ProviderError {
   code: string;
   detail?: string;
@@ -1335,6 +1381,7 @@ export interface QuestionOption {
   widget?: WidgetEmbed;
   quiet?: boolean;
   quiet_reply?: string;
+  emits?: OptionDomainEvent;
 }
 
 /** One long-term memory the pre-turn recall injected into the turn's context,
@@ -1390,6 +1437,8 @@ export type RetrySkipReason =
 export interface ReviewRange {
   base_sha: string;
   head_sha: string;
+  cycle?: string;
+  round?: number;
 }
 
 /** The resolved sandbox mode recorded for a spawned session. */
@@ -1398,6 +1447,16 @@ export type SandboxMode =
   | 'inherited'
   | 'owner-opted-out'
   | 'permitted-outside';
+
+export type ScriptTriggerRetryOutcome =
+  | {
+      kind: 'success';
+      summary: string;
+    }
+  | {
+      kind: 'failure';
+      reason: string;
+    };
 
 export type ServiceTier =
   | 'flex';
@@ -1761,6 +1820,8 @@ export type ThreadEvent =
       tools?: string[];
       estimated_total_tokens: number;
       usage?: ApiUsage;
+      /** The live call supplied no measured usage. Omitted on known or historical captures. */
+      cost_unknown?: boolean;
       trimmed?: boolean;
       trim_passes?: number[];
       purpose?: ContextPurpose;
@@ -1803,6 +1864,7 @@ export type ThreadEvent =
       launch_id: string;
       attribution: BillingAttribution;
       billing_mode?: BillingMode;
+      model?: string;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -2027,6 +2089,11 @@ export type ThreadEvent =
       app_id?: string;
       coding_agent?: CodingAgent;
       integrated?: boolean;
+      /** INVARIANT: Commit SHA this branch forked from when created from a
+       *  parent branch (rather than `main`). Projected monotonically onto
+       *  `thread_summaries.coding_agent_fork_sha` so resumes and handoffs
+       *  keep the original fork point. */
+      fork_sha?: string;
       review?: ReviewRange;
       auto_compact_window?: number;
       auto_compact_arm?: AutoCompactArm;
@@ -2750,6 +2817,17 @@ export type ThreadEvent =
       actor?: MessageOrigin;
     }
   | {
+      type: 'QuestionCardPrepared';
+      card_id: string;
+      questions: unknown;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
       type: 'BatchItemRan';
       permission_id: string;
       index: number;
@@ -2851,6 +2929,19 @@ export type ThreadEvent =
       /** Who initiated. Absent when an internal state machine acted. */
       actor?: MessageOrigin;
     }
+  /** A script retry's result in its refusal thread, independent of any turn. */
+  | {
+      type: 'ScriptTriggerRetryFinished';
+      trigger_id: string;
+      queue_entry_id: string;
+      outcome: ScriptTriggerRetryOutcome;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
   | {
       type: 'TriggerCompleted';
       trigger_id: string;
@@ -2910,6 +3001,30 @@ export type ThreadEvent =
       change_id: string;
       branch_name: string;
       repo_root: string;
+      /** Zero means written before outcome tracking. One is a fresh Apply,
+       *  and two is a boot-recovered retry. */
+      attempt?: number;
+      /** Branch head SHA observed when Apply began, when readable. */
+      commit_sha?: string;
+      /** Immutable source selected for this attempt. Older requests have only commit_sha. */
+      snapshot_sha?: string;
+      files?: string[];
+      /** Owning Apply All batch when Apply All started this request. */
+      batch_id?: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  /** Records the return status of a tracked Apply call. */
+  | {
+      type: 'ChangeApplyAnswered';
+      change_id: string;
+      status: ApplyAnswerStatus;
+      /** Sequence of the `ChangeApplyRequested` event this answer closes. */
+      request_sequence?: number;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -2925,13 +3040,12 @@ export type ThreadEvent =
       files?: string[];
       requires_restart?: boolean;
       origin?: MessageOrigin;
+      /** The proposed commit. Legacy per-commit events have no change_id. */
       commit_sha?: string;
       branch_name?: string;
       repo_root?: string;
-      /** INVARIANT: `true` if the originating commit landed on a hardened HEAD; surfaced
-       *  in the projection so the apply UI can short-circuit re-hardening.
-       *  Stamped from `has_full_harden_marker` at end-of-turn aggregate
-       *  emit; engine-internal recovery emits resolve it the same way. */
+      /** INVARIANT: `true` if a full certificate covered the proposed commit.
+       *  Apply checks its own snapshot, not this historical flag. */
       hardened?: boolean;
       incomplete?: boolean;
       set_aside?: boolean;
@@ -3011,6 +3125,7 @@ export type ThreadEvent =
       branch_name: string;
       files: string[];
       reason: UnproposedReason;
+      hook_refusal?: ProposalHookRefusal;
       agent_returns?: boolean;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
@@ -3417,6 +3532,7 @@ export type ThreadEvent =
       owner_approval?: OwnerApproval;
       permission_request?: PermissionRequest;
       hook_input?: HookInputCard;
+      prepared_card?: string;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3441,6 +3557,7 @@ export type ThreadEvent =
       owner_approval?: OwnerApproval;
       permission_request?: PermissionRequest;
       hook_input?: HookInputCard;
+      prepared_card?: string;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3538,6 +3655,7 @@ export type ThreadEvent =
     }
   | {
       type: 'CommandPermissionRequested';
+      judge_failure?: JudgeFailureInfo;
       /** INVARIANT: Deciding layer, static evidence and judge distribution. No command text. */
       decision_trace?: string;
       request_id: string;
@@ -3885,6 +4003,8 @@ export type ThreadEvent =
   | {
       type: 'VoiceSessionStarted';
       session_id: string;
+      model?: string;
+      transport?: string;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3899,6 +4019,7 @@ export type ThreadEvent =
       session_id: string;
       reason: VoiceSessionEndReason;
       duration_secs: number;
+      spoken_result_ids?: string[];
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3921,6 +4042,7 @@ export type ThreadEvent =
     }
   | {
       type: 'SpokenMessageReceived';
+      permission_sequence?: number;
       session_id: string;
       text: string;
       /** Links this event back to the request that opened the turn. */
@@ -4332,6 +4454,7 @@ const THREAD_EVENT_TYPE_FLAGS = {
   PermissionRestored: true,
   PermissionRevoked: true,
   PermissionRequestPrepared: true,
+  QuestionCardPrepared: true,
   BatchItemRan: true,
   ThreadStarted: true,
   ThreadDiscarded: true,
@@ -4339,11 +4462,13 @@ const THREAD_EVENT_TYPE_FLAGS = {
   ImageUploaded: true,
   TriggerStarted: true,
   TriggerRunInterrupted: true,
+  ScriptTriggerRetryFinished: true,
   TriggerCompleted: true,
   PlanStarted: true,
   PlanProposed: true,
   PlanApproved: true,
   ChangeApplyRequested: true,
+  ChangeApplyAnswered: true,
   ChangeProposed: true,
   ChangeApplied: true,
   ChangeDiscarded: true,

@@ -98,8 +98,8 @@ needs no quote, only a pointer to the step.
 
 Lucidos ships two default flows, each as a reference file:
 
-- `system-knowhow/coding-agent-flows/implementation-plan`: a plan flow, with an
-  offered checkpoint at approval and an automatic one between phases.
+- `system-knowhow/coding-agent-flows/implementation-plan`: a plan flow with
+  review before approval and handoff checkpoints at approval and between phases.
 - `system-knowhow/coding-agent-flows/hardening`: a review flow, with an
   automatic checkpoint at its first entry.
 

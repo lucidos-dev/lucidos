@@ -7,15 +7,18 @@ use bytes::Bytes;
 use serde::Deserialize;
 
 use crate::api::proxy::{
-    browser_proxy_request_allowed, dispatch_scoped, forbidden_cross_origin_proxy_response,
-    plaintext_to_a_public_host, redirect_path_within_base, ScopeContext, ScopedPipeline,
-    MAX_PROXY_REQUEST_BYTES,
+    browser_proxy_request_allowed, build_target_url, dispatch_scoped,
+    forbidden_cross_origin_proxy_response, plaintext_to_a_public_host, redirect_path_within_base,
+    ScopeContext, ScopedPipeline, MAX_PROXY_REQUEST_BYTES,
 };
+use crate::api::proxy_cost::{cost_owner, prepare_request, record_model_call};
 use crate::api::proxy_oauth_layer::{DbOAuthTokenSource, OAuthLayer};
 use crate::api::proxy_static_layers::StaticHeaderLayer;
 use crate::api::AppState;
 use crate::core::oauth::UrlAccount;
 use crate::core::{auth_header_value, credential_for_url, Credential};
+use crate::engine::http_model_usage::{model_host_provider, Upstream};
+use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::proxy_auth_layer::{AuthLayer, ScopeBinding};
 
 #[derive(Deserialize)]
@@ -32,6 +35,7 @@ pub(crate) struct UrlTarget {
     pub credential: Option<Credential>,
     pub oauth_provider: Option<String>,
     pub label: String,
+    model_provider: Option<BillingProvider>,
 }
 
 fn bad_request(message: String) -> (StatusCode, String) {
@@ -114,6 +118,7 @@ pub(crate) async fn resolve_url_target(
         base_url,
         path,
         query: parsed.query().map(str::to_string),
+        model_provider: model_host_provider(&parsed),
         credential,
         oauth_provider,
         label,
@@ -158,11 +163,27 @@ pub(crate) async fn dispatch_url(
     body: Bytes,
 ) -> Result<Response, (StatusCode, String)> {
     let target = resolve_url_target(ctx.pool, url, oauth_provider).await?;
+    dispatch_url_target(ctx, target, method, headers, body).await
+}
+
+async fn dispatch_url_target(
+    ctx: &ScopeContext<'_>,
+    target: UrlTarget,
+    method: Method,
+    mut headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, (StatusCode, String)> {
     let layers = layers_for(ctx.pool, &target).await?;
     let scoped =
         ScopedPipeline::bind(ctx, &target.label, target.base_url.clone(), layers, false).await?;
     let timeout = crate::api::proxy_timeout::resolve(ctx.pool, None).await?;
-    dispatch_scoped(
+    let owner = cost_owner(&headers);
+    let upstream = target.model_provider.map(Upstream::Direct);
+    prepare_request(upstream, &mut headers);
+    let model_url = target.model_provider.and_then(|_| {
+        reqwest::Url::parse(&build_target_url(&target.base_url, &target.path, None)).ok()
+    });
+    let response = dispatch_scoped(
         &target.label,
         &scoped,
         timeout,
@@ -170,9 +191,18 @@ pub(crate) async fn dispatch_url(
         target.path,
         target.query,
         headers,
-        body,
+        body.clone(),
     )
-    .await
+    .await?;
+    Ok(record_model_call(
+        ctx.event_bus,
+        owner,
+        upstream,
+        model_url.as_ref().map_or("", reqwest::Url::path),
+        &body,
+        response,
+    )
+    .await)
 }
 
 pub(super) async fn proxy_url_handler(

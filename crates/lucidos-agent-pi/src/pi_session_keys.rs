@@ -8,11 +8,11 @@ use tokio::sync::{mpsc, Notify};
 use uuid::Uuid;
 
 use crate::engine::ContextPurpose;
-use crate::llm::api_usage::ApiUsage;
 use crate::llm::billing_provider::BillingProvider;
 use crate::llm::github_copilot::{wire_api_for_model, CopilotWireApi};
 use crate::llm::model_registry::{self, ModelRegistry, ProviderKind};
 use crate::llm::openai_wire::uses_responses_api;
+use crate::llm::usage_wire::CallUsage;
 
 /// The routes pi's model calls arrive on, relative to the API mount.
 ///
@@ -101,7 +101,8 @@ impl PiWireFamily {
 pub struct RouteCall {
     pub model: String,
     pub provider: BillingProvider,
-    pub usage: ApiUsage,
+    pub usage: CallUsage,
+    pub served_model: Option<String>,
     pub duration_ms: u64,
 }
 
@@ -165,6 +166,8 @@ enum CallSink {
 
 struct Holder {
     thread_id: Uuid,
+    pinned_model: Option<Arc<str>>,
+    approved_billing_provider: Option<BillingProvider>,
     sink: CallSink,
     in_flight: Arc<InFlight>,
 }
@@ -195,6 +198,8 @@ impl PiSessionKeys {
             key.clone(),
             Holder {
                 thread_id,
+                pinned_model: None,
+                approved_billing_provider: None,
                 sink,
                 in_flight,
             },
@@ -211,6 +216,8 @@ impl PiSessionKeys {
         let holder = keys.get(key)?;
         Some(AdmittedCall {
             thread_id: holder.thread_id,
+            pinned_model: holder.pinned_model.clone(),
+            approved_billing_provider: holder.approved_billing_provider,
             sink: holder.sink.clone(),
             in_flight: holder.in_flight.enter(),
         })
@@ -227,11 +234,48 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// `report` transfers its guard to a route-side capture task.
 pub struct AdmittedCall {
     thread_id: Uuid,
+    pinned_model: Option<Arc<str>>,
+    approved_billing_provider: Option<BillingProvider>,
     sink: CallSink,
     in_flight: InFlightGuard,
 }
 
 impl AdmittedCall {
+    pub fn pinned_model(&self) -> Option<&str> {
+        self.pinned_model.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn approved_billing_provider(&self) -> Option<BillingProvider> {
+        self.approved_billing_provider
+    }
+
+    pub fn verify_approved_billing(
+        &self,
+        model: &str,
+        actual_provider: BillingProvider,
+    ) -> Result<(), String> {
+        let Some(approved) = self.approved_billing_provider else {
+            return Ok(());
+        };
+        if let Some(pinned) = self.pinned_model.as_deref() {
+            if pinned != model {
+                return Err(format!(
+                    "Model '{model}' does not match pinned model '{pinned}' for approved billing provider {}",
+                    approved.label()
+                ));
+            }
+        }
+        if actual_provider != approved {
+            return Err(format!(
+                "Model '{model}' now routes via {} instead of approved provider {}; confirm or re-pick on the thread.",
+                actual_provider.label(),
+                approved.label()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn thread_id(&self) -> Uuid {
         self.thread_id
     }
@@ -318,6 +362,26 @@ pub struct PiSessionKey {
 }
 
 impl PiSessionKey {
+    pub(super) fn pin_model(&self, model: &str) {
+        let mut keys = lock(&self.keys.0);
+        let holder = keys.get_mut(&self.key).expect("live Pi key has a holder");
+        assert!(
+            holder.pinned_model.is_none(),
+            "Pi key already has a model pin"
+        );
+        holder.pinned_model = Some(Arc::from(model));
+    }
+
+    pub fn pin_billing_provider(&self, provider: BillingProvider) {
+        let mut keys = lock(&self.keys.0);
+        let holder = keys.get_mut(&self.key).expect("live Pi key has a holder");
+        assert!(
+            holder.approved_billing_provider.is_none(),
+            "Pi key already has a billing provider pin"
+        );
+        holder.approved_billing_provider = Some(provider);
+    }
+
     pub fn value(&self) -> &str {
         &self.key
     }
@@ -350,10 +414,11 @@ mod tests {
         RouteCall {
             model: "gemini-4-neon".to_string(),
             provider: BillingProvider::Vertex,
-            usage: ApiUsage {
+            usage: CallUsage::Known(crate::llm::api_usage::ApiUsage {
                 input_tokens,
-                ..ApiUsage::default()
-            },
+                ..Default::default()
+            }),
+            served_model: None,
             duration_ms: 1,
         }
     }

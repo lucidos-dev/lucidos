@@ -3,107 +3,162 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use lucidos_core::engine::thread_events::AgentSignInTarget;
 use lucidos_engine::llm::coding_agent_models::{
-    context_window_from_options, validate_effort_against, validate_model_against,
-    validate_model_id_against, CcMenuOption, MenuOptionsFile,
+    current_builtin, default_model_option, CcMenuOption, ContextWindowSource, CuratedMenuPolicy,
 };
+use lucidos_engine::llm::model_registry::{routing_for, ModelRegistry, ModelRouting, ProviderKind};
 use lucidos_engine::runtime::agent_commands::model_and_effort_commands;
 use lucidos_engine::runtime::agent_sign_in::{
     mcp_login_suggestion, shell_quote, SignInReason, SignInSuggestion,
 };
 use lucidos_engine::runtime::{detect_cli_binary, AgentBinaryStatus};
 
-const CC_MENU_OPTIONS_JSON: &str = include_str!("cc_menu_options.json");
-
-static CC_MENU_OPTIONS: LazyLock<MenuOptionsFile> = LazyLock::new(|| {
-    serde_json::from_str(CC_MENU_OPTIONS_JSON).expect(
-        "cc_menu_options.json is malformed: see lucidos-agent-claude-code/src/cc_menu_options.json",
-    )
-});
-
-static OFFERED_CURATED_CC_MODEL_OPTIONS: LazyLock<Arc<[CcMenuOption]>> =
-    LazyLock::new(|| offered_cc_model_options(None));
-
 /// Efforts accepted on the Claude Code intelligence ladder.
 pub const CC_EFFORTS: &[&str] = lucidos_core::core::preference_catalog::CODING_AGENT_EFFORTS;
+
+const CC_ALIASES: &[(&str, &str)] = &[
+    ("opus", "Opus (latest)"),
+    ("opus[1m]", "Opus (latest, 1M)"),
+    ("sonnet", "Sonnet (latest)"),
+    ("haiku", "Haiku (latest)"),
+];
+
+pub fn cc_dated_base(id: &str) -> &str {
+    let base = id.split(['[', '@']).next().unwrap_or(id);
+    base.rsplit_once('-')
+        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(base, |(base, _)| base)
+}
+
+pub fn is_cc_moving_alias(id: &str) -> bool {
+    CC_ALIASES.iter().any(|(alias, _)| *alias == id)
+}
+
+fn cc_default_option() -> CcMenuOption {
+    default_model_option("Use the default model for your plan")
+}
+
+fn cc_route_provider(id: &str, _row: &ModelRouting) -> Option<ProviderKind> {
+    id.starts_with("claude-").then_some(ProviderKind::Anthropic)
+}
+
+fn cc_1m_companion(id: &str, option: &CcMenuOption) -> Option<CcMenuOption> {
+    if option.context_window.is_some_and(|w| w >= 1_000_000)
+        && (id.starts_with("claude-opus-") || id.starts_with("claude-sonnet-"))
+        && !id.contains("[1m]")
+    {
+        let mut companion = option.clone();
+        companion.value = format!("{}[1m]", cc_dated_base(id));
+        companion.label = format!("{} (1M)", option.label);
+        Some(companion)
+    } else {
+        None
+    }
+}
+
+const CLAUDE_CODE_MENU_POLICY: CuratedMenuPolicy = CuratedMenuPolicy {
+    leading_option: Some(cc_default_option),
+    route_provider: cc_route_provider,
+    effort_vocabulary: CC_EFFORTS,
+    context_window: ContextWindowSource::ProviderOrFirstRoute,
+    companion_row: Some(cc_1m_companion),
+    trailing_aliases: CC_ALIASES,
+    restricted_effort_tiers: &[],
+    additional_model_efforts: &[],
+};
+
+pub fn cc_curated_model_options(registry: &ModelRegistry) -> Vec<CcMenuOption> {
+    CLAUDE_CODE_MENU_POLICY.curated_options(registry)
+}
 
 pub fn cc_efforts() -> &'static [&'static str] {
     CC_EFFORTS
 }
 
-pub fn curated_cc_model_options() -> &'static [CcMenuOption] {
-    &CC_MENU_OPTIONS.models
+pub fn cc_model_options(registry: &ModelRegistry) -> Arc<[CcMenuOption]> {
+    let discovered = crate::model_discovery::discovered_options();
+    offered_cc_model_options(registry, discovered.as_deref())
 }
 
-pub fn cc_model_options() -> Arc<[CcMenuOption]> {
-    crate::model_discovery::offered_options()
-        .unwrap_or_else(|| OFFERED_CURATED_CC_MODEL_OPTIONS.clone())
+fn withdrawn(registry: &ModelRegistry, id: &str) -> bool {
+    let base = cc_dated_base(id);
+    match routing_for(registry, base).or_else(|| routing_for(registry, cc_model_base(id))) {
+        Some(row) if row.is_builtin => !current_builtin(&row),
+        Some(_) => false,
+        None => base.starts_with("claude-") && !family_and_version(base).1.is_empty(),
+    }
 }
 
-/// INVARIANT: Claude Code's own rows first, then the offered curated rows it did not list.
-///
-/// A model Claude Code accepts through `--model` can be absent from its list, so
-/// the curated rows fill that gap. A discovered row wins on its value, which
-/// keeps Claude Code's label and the `resolvedModel` it reported. A discovered
-/// row whose value a curated `offered: false` row withdraws is dropped, because
-/// a withdrawn model stays withdrawn whatever Claude Code lists.
-pub fn offered_cc_model_options(discovered: Option<&[CcMenuOption]>) -> Arc<[CcMenuOption]> {
-    let discovered = discovered.unwrap_or_default();
-    let is_withdrawn = |value: &str| {
-        curated_cc_model_options()
-            .iter()
-            .any(|c| !c.offered && c.value == value)
-    };
-    let kept = discovered.iter().filter(|d| !is_withdrawn(&d.value));
-    let unlisted = curated_cc_model_options()
+/// INVARIANT: Discovery supplies live labels and tiers, but cannot revive old pins.
+pub fn offered_cc_model_options(
+    registry: &ModelRegistry,
+    discovered: Option<&[CcMenuOption]>,
+) -> Arc<[CcMenuOption]> {
+    let curated = cc_curated_model_options(registry);
+    let mut offered: Vec<_> = discovered
+        .unwrap_or_default()
         .iter()
-        .filter(|c| c.offered && !discovered.iter().any(|d| d.value == c.value));
-    kept.chain(unlisted).cloned().collect()
+        .filter(|row| !withdrawn(registry, &row.value))
+        .cloned()
+        .collect();
+    for row in curated {
+        if !offered.iter().any(|d| d.value == row.value) {
+            offered.push(row);
+        }
+    }
+    offered.into()
 }
 
 pub fn cc_model_base(id: &str) -> &str {
     id.split(['[', '@']).next().unwrap_or(id)
 }
 
-pub fn cc_reasoning_effort_options() -> &'static [CcMenuOption] {
-    &CC_MENU_OPTIONS.reasoning_efforts
+pub fn cc_reasoning_effort_options() -> Vec<CcMenuOption> {
+    CLAUDE_CODE_MENU_POLICY.effort_options(&[])
 }
 
-pub fn validate_cc_model_id(value: &str) -> Result<(), String> {
-    validate_model_id_against("claude-code", value, &cc_model_options())
+pub fn cc_validation_options(registry: &ModelRegistry) -> Arc<[CcMenuOption]> {
+    let mut rows = cc_model_options(registry);
+    for row in Arc::make_mut(&mut rows) {
+        if row
+            .resolved_model
+            .as_deref()
+            .is_some_and(|id| withdrawn(registry, id))
+        {
+            row.resolved_model = None;
+        }
+    }
+    rows
 }
 
-pub fn validate_cc_model(model: Option<&str>) -> Result<Option<String>, String> {
-    validate_model_against("claude-code", model, &cc_model_options())
-}
-
-pub fn validate_cc_effort(
-    model: Option<&str>,
-    effort: Option<&str>,
-) -> Result<Option<String>, String> {
-    validate_effort_against(
-        "claude-code",
-        model,
-        effort,
-        &cc_model_options(),
-        cc_reasoning_effort_options(),
-    )
-}
-
-pub fn context_window_for_cc_model(model: &str) -> Option<usize> {
-    context_window_from_options(curated_cc_model_options(), model)
+pub fn context_window_for_cc_model(registry: &ModelRegistry, model: &str) -> Option<usize> {
+    if model.contains("[1m]") {
+        return None;
+    }
+    let base = cc_dated_base(model);
+    [model, cc_model_base(model), base]
+        .into_iter()
+        .find_map(|id| {
+            CLAUDE_CODE_MENU_POLICY
+                .pinned_option(registry, id)?
+                .context_window
+        })
+        .or_else(|| {
+            // INVARIANT: Claude Code ran these bare pins at 1M, unlike Lucidos's bare API request.
+            matches!(
+                base,
+                "claude-opus-4-8" | "claude-opus-4-7" | "claude-sonnet-5"
+            )
+            .then_some(1_000_000)
+        })
 }
 
 /// Map a full CC CLI model ID (e.g. `claude-sonnet-4-6`) back to the short
-/// alias we originally sent (e.g. `sonnet`). Returns the input unchanged if
-/// it already is a known `cc_model_options()` value or doesn't match any alias.
+/// alias we originally sent (e.g. `sonnet`).
 pub fn normalize_cc_model_id(full_id: &str) -> &str {
-    if cc_model_options().iter().any(|m| m.value == full_id) {
-        return full_id;
-    }
     if full_id.starts_with("claude-sonnet-4") {
         return "sonnet";
     }
@@ -122,7 +177,11 @@ pub fn normalize_cc_model_id(full_id: &str) -> &str {
 /// `context_window_for` keys on. Re-attach the suffix when the engine pinned
 /// `[1m]` and CC reports the same base model.
 pub fn reconcile_cc_model(original: Option<&str>, cc_reported: &str) -> String {
-    let normalized = normalize_cc_model_id(cc_reported);
+    let normalized = if original.is_some_and(|id| cc_model_base(id) == cc_reported) {
+        cc_reported
+    } else {
+        normalize_cc_model_id(cc_reported)
+    };
     if let Some(orig_base) = original.and_then(|o| o.strip_suffix("[1m]")) {
         if orig_base == normalized || orig_base == cc_reported {
             return format!("{}[1m]", normalized);
@@ -192,17 +251,15 @@ pub fn cc_picker_rows(options: &[CcMenuOption]) -> Vec<CcMenuOption> {
 }
 
 /// The Claude Code picker's control commands.
-pub fn cc_command_definitions() -> serde_json::Value {
+pub fn cc_command_definitions(registry: &ModelRegistry) -> serde_json::Value {
     model_and_effort_commands(
-        &cc_picker_rows(&cc_model_options()),
-        cc_reasoning_effort_options(),
+        &cc_picker_rows(&cc_model_options(registry)),
+        &cc_reasoning_effort_options(),
     )
 }
 
 fn is_valid_effort(value: &str) -> bool {
-    cc_reasoning_effort_options()
-        .iter()
-        .any(|m| m.value == value)
+    CC_EFFORTS.contains(&value)
 }
 
 /// Where one Claude Code session finds its defaults, read fresh per spawn.
@@ -345,15 +402,26 @@ pub fn claude_sign_in_suggestion(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lucidos_engine::llm::coding_agent_models::{effort_within_row_tiers, offered_row};
-    use lucidos_engine::llm::intelligence_rungs::strip_version_pin;
+    use lucidos_engine::llm::coding_agent_models::{
+        effort_within_row_tiers, validate_model_against,
+    };
+    use lucidos_engine::llm::model_registry_db::migrated_test_registry;
     use lucidos_engine::runtime::agent_commands::model_and_effort_options;
+    use lucidos_engine::runtime::CodingAgentDriver;
+
+    fn validate(model: Option<&str>) -> Result<Option<String>, String> {
+        validate_model_against(
+            "claude-code",
+            model,
+            &cc_validation_options(&migrated_test_registry()),
+        )
+    }
 
     #[test]
     fn a_model_claude_code_offers_is_accepted_unchanged() {
         assert_eq!(
-            validate_cc_model(Some("claude-sonnet-5")),
-            Ok(Some("claude-sonnet-5".to_string()))
+            validate(Some("claude-sonnet-5-5")),
+            Ok(Some("claude-sonnet-5-5".to_string()))
         );
     }
 
@@ -361,7 +429,7 @@ mod tests {
     fn an_absent_or_blank_model_inherits_the_backend_default() {
         for input in [None, Some(""), Some("   ")] {
             assert_eq!(
-                validate_cc_model(input),
+                validate(input),
                 Ok(None),
                 "{input:?} means 'unpinned', which is not an error"
             );
@@ -370,7 +438,7 @@ mod tests {
 
     #[test]
     fn an_unknown_model_is_refused_and_names_offered_models() {
-        let err = validate_cc_model(Some("claude-sonnet-9"))
+        let err = validate(Some("claude-sonnet-9"))
             .expect_err("an id the backend does not offer must fail the spawn");
         assert!(err.contains("claude-sonnet-9"), "{err}");
         assert!(err.contains("claude-opus-5-5[1m]"), "{err}");
@@ -379,7 +447,7 @@ mod tests {
 
     #[test]
     fn a_near_miss_id_names_the_likely_intended_one_before_the_list() {
-        let err = validate_cc_model(Some("claude-opus-5-5@default[1m]"))
+        let err = validate(Some("claude-opus-5-5@default[1m]"))
             .expect_err("an id no backend offers must fail the spawn");
         assert!(
             err.contains("which spells that model 'claude-opus-5-5[1m]'"),
@@ -393,12 +461,12 @@ mod tests {
             value: value.to_string(),
             label: value.to_string(),
             resolved_model: Some(runs.to_string()),
+            moving_alias: value != runs,
             description: String::new(),
             context_window: None,
             supported_models: None,
             reasoning_efforts: Some(tiers.iter().map(|t| (*t).to_string()).collect()),
             default_effort: None,
-            offered: true,
         };
         vec![
             row("default", "claude-opus-5-5[1m]", &["low", "high"]),
@@ -409,12 +477,12 @@ mod tests {
                 value: "haiku".to_string(),
                 label: "Haiku 4.5".to_string(),
                 resolved_model: Some("claude-haiku-4-5".to_string()),
+                moving_alias: true,
                 description: String::new(),
                 context_window: None,
                 supported_models: None,
                 reasoning_efforts: Some(Vec::new()),
                 default_effort: None,
-                offered: true,
             },
             row(
                 "claude-opus-5-5[1m]",
@@ -427,7 +495,7 @@ mod tests {
     #[test]
     fn every_discovered_picker_row_is_accepted_both_ways_and_when_folded() {
         let picker = discovered_picker();
-        let (served, _) = model_and_effort_options(&picker, cc_reasoning_effort_options());
+        let (served, _) = model_and_effort_options(&picker, &cc_reasoning_effort_options());
         assert_eq!(served.len(), picker.len());
         for (wire, row) in served.iter().zip(&picker) {
             let value = wire["value"].as_str().expect("value");
@@ -451,7 +519,7 @@ mod tests {
 
     #[test]
     fn every_model_the_picker_endpoint_serves_is_accepted() {
-        let definitions = cc_command_definitions();
+        let definitions = cc_command_definitions(&migrated_test_registry());
         let set_model = definitions
             .as_array()
             .and_then(|all| all.iter().find(|c| c["subtype"] == "set_model"))
@@ -462,98 +530,49 @@ mod tests {
         assert!(!served.is_empty());
         for row in served {
             let value = row["value"].as_str().expect("value");
-            assert_eq!(validate_cc_model(Some(value)), Ok(Some(value.to_string())));
+            assert_eq!(validate(Some(value)), Ok(Some(value.to_string())));
         }
     }
 
     #[test]
-    fn overlay_only_models_are_withdrawn_even_if_discovered_but_keep_context_windows() {
-        let row = |value: &str| CcMenuOption {
-            value: value.to_string(),
-            label: value.to_string(),
-            resolved_model: Some(value.to_string()),
-            description: String::new(),
-            context_window: None,
-            supported_models: None,
-            reasoning_efforts: None,
-            default_effort: None,
-            offered: true,
-        };
-        let discovered = vec![
-            row("default"),
-            row("claude-sonnet-5-5"),
-            row("claude-fable-5-1"),
-            row("claude-opus-5[1m]"),
+    fn discovery_cannot_revive_retired_or_unregistered_pins() {
+        let registry = migrated_test_registry();
+        let mut alias = CcMenuOption::named("opus", "Opus");
+        alias.resolved_model = Some("claude-opus-4-8".into());
+        let withdrawn_ids = [
+            "claude-opus-4-8@default",
+            "claude-opus-4-8-20260901[1m]",
+            "claude-opus-4-1",
         ];
-        for options in [
-            offered_cc_model_options(None),
-            offered_cc_model_options(Some(&discovered)),
-        ] {
-            for id in ["claude-opus-5", "claude-opus-5[1m]", "claude-fable-5-1"] {
-                assert!(offered_row(&options, id).is_none(), "{id}");
-                assert!(validate_model_against("claude-code", Some(id), &options).is_err());
-            }
-            for id in [
-                "claude-opus-5-5",
-                "claude-opus-5-5[1m]",
-                "claude-sonnet-5-5",
-            ] {
-                assert_eq!(
-                    validate_model_against("claude-code", Some(id), &options),
-                    Ok(Some(id.to_string()))
-                );
-            }
+        let mut discovered = vec![alias.clone()];
+        discovered.extend(withdrawn_ids.iter().map(|&id| CcMenuOption::named(id, id)));
+        discovered.push(CcMenuOption::named("claude-opus-5-5[1m]", "Live Opus"));
+        let rows = offered_cc_model_options(&registry, Some(&discovered));
+        assert_eq!(rows[0], alias);
+        for id in withdrawn_ids {
+            assert!(!rows.iter().any(|r| r.value == id));
         }
-        for id in [
-            "claude-fable-5-1",
-            "claude-fable-5",
-            "claude-opus-5",
-            "claude-opus-4-8",
-            "claude-sonnet-5",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-        ] {
-            assert_eq!(context_window_for_cc_model(id), Some(1_000_000), "{id}");
-        }
-        for id in [
-            "claude-opus-4-8[1m]",
-            "claude-fable-5-1[1m]",
-            "claude-opus-5-5[1m]",
-            "claude-sonnet-5-5[1m]",
-            "haiku",
-            "default",
-            "opus",
-            "sonnet",
-        ] {
-            assert_eq!(context_window_for_cc_model(id), None, "{id}");
-        }
-    }
-
-    #[test]
-    fn curated_cc_rows_have_unique_keys_no_resolved_model_and_plausible_windows() {
-        let mut seen = std::collections::HashSet::new();
-        for option in curated_cc_model_options() {
-            assert_eq!(option.resolved_model, None, "{}", option.value);
-            let key = strip_version_pin(&option.value);
-            assert!(seen.insert(key.clone()), "duplicate key {key}");
-            if let Some(window) = option.context_window {
-                assert!(window >= 200_000, "{} window {window}", option.value);
-            }
-        }
+        assert_eq!(rows[1].label, "Live Opus");
+        assert_eq!(
+            context_window_for_cc_model(&registry, "claude-opus-4-8@default"),
+            Some(1_000_000)
+        );
+        assert!(context_window_for_cc_model(&registry, "claude-opus-4-8[1m]").is_none());
     }
 
     #[test]
     fn cc_effort_validation_accepts_offered_tiers_and_refuses_none() {
+        let driver = crate::ClaudeCodeDriver::new();
         assert_eq!(
-            validate_cc_effort(None, Some("low")),
+            driver.validate_effort(None, Some("low")),
             Ok(Some("low".into()))
         );
         assert_eq!(
-            validate_cc_effort(None, Some("max")),
+            driver.validate_effort(None, Some("max")),
             Ok(Some("max".into()))
         );
-        assert!(validate_cc_effort(None, Some("none")).is_err());
-        assert!(validate_cc_effort(None, Some("xxhigh")).is_err());
+        assert!(driver.validate_effort(None, Some("none")).is_err());
+        assert!(driver.validate_effort(None, Some("xxhigh")).is_err());
         let tiers = ["low".to_string(), "high".to_string()];
         assert_eq!(
             effort_within_row_tiers("claude-code", "opus", "high", &tiers),

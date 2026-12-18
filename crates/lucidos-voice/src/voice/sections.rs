@@ -95,36 +95,36 @@ pub const SECTIONS: &[ResidentSection] = &[
 ];
 
 fn who_and_where(engine: &LucidosEngine, _thread_id: uuid::Uuid) -> SectionFuture<'_> {
-    Box::pin(async move {
-        let pool = engine.pool();
-        let timezone = prefs::TIMEZONE.read(pool).await;
+    Box::pin(async move { workspace_clock(engine.pool(), &engine.workspace_name()).await })
+}
 
-        let mut out = format!("Workspace: {}\n", engine.workspace_name());
-        match &timezone {
-            Some(tz) => {
-                out.push_str(&format!("Timezone: {}\n", tz));
-                match crate::engine::ports::voice::format_local_time(
-                    tz,
-                    Utc::now(),
-                    "%A %-d %B %Y, %H:%M",
-                ) {
-                    Some(formatted) => out.push_str(&format!(
-                        "Local time when this call started: {}\n",
-                        formatted
-                    )),
-                    None => out.push_str(&format!(
-                        "The stored timezone '{}' does not resolve, so say you are \
+async fn workspace_clock(pool: &sqlx::PgPool, workspace: &str) -> Result<String, BoxError> {
+    let timezone = prefs::TIMEZONE.try_read(pool).await?;
+
+    let mut out = format!("Workspace: {workspace}\n");
+    match &timezone {
+        Some(tz) => {
+            out.push_str(&format!("Timezone: {}\n", tz));
+            match crate::engine::ports::voice::format_local_time(
+                tz,
+                Utc::now(),
+                "%A %-d %B %Y, %H:%M",
+            ) {
+                Some(formatted) => out.push_str(&format!(
+                    "Local time when this call started: {}\n",
+                    formatted
+                )),
+                None => out.push_str(&format!(
+                    "The stored timezone '{}' does not resolve, so say you are \
                          unsure of the local time.\n",
-                        tz
-                    )),
-                }
+                    tz
+                )),
             }
-            None => out.push_str(
-                "No timezone is set, so you do not know the local time. Say so if asked.\n",
-            ),
         }
-        Ok(out)
-    })
+        None => out
+            .push_str("No timezone is set, so you do not know the local time. Say so if asked.\n"),
+    }
+    Ok(out)
 }
 
 /// INVARIANT: This thread's title, its recent turns, and anything it is waiting on.
@@ -158,7 +158,7 @@ fn this_thread(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFuture<'
         let dropped = earlier_turns_were_dropped(events.len(), record.len(), lines.len());
         out.push_str(&fenced_record(&lines, dropped));
 
-        for decision in &open {
+        for decision in &open? {
             out.push_str(&open_decision_block(decision));
         }
         Ok(out)
@@ -435,33 +435,31 @@ fn workspace_shape(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFutu
                 .titles_awaiting_answer(SHAPE_ITEMS as i64),
         );
 
-        let unread: Vec<String> = unread
-            .unwrap_or_default()
-            .into_iter()
-            .map(|n| n.title)
-            .collect();
-        Ok(shape_lines(&apps, &triggers, &unread, running, waiting))
+        let unread = unread
+            .map(|rows| rows.into_iter().map(|n| n.title).collect())
+            .map_err(Into::into);
+        Ok(shape_lines(apps, &triggers, unread, running, waiting))
     })
 }
 
 fn shape_lines(
-    apps: &[String],
+    apps: Result<Vec<String>, BoxError>,
     triggers: &[String],
-    unread: &[String],
+    unread: Result<Vec<String>, BoxError>,
     running: Result<Vec<String>, BoxError>,
     waiting: Result<Vec<String>, BoxError>,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&list_line("Apps", apps));
+    out.push_str(&read_line("Apps", apps));
     out.push_str(&list_line("Triggers", triggers));
-    out.push_str(&list_line("Unread notifications", unread));
+    out.push_str(&read_line("Unread notifications", unread));
     out.push_str(THREAD_LINES_DIFFER);
-    out.push_str(&thread_line(RUNNING_LABEL, running));
-    out.push_str(&thread_line(WAITING_LABEL, waiting));
+    out.push_str(&read_line(RUNNING_LABEL, running));
+    out.push_str(&read_line(WAITING_LABEL, waiting));
     out
 }
 
-fn thread_line(label: &str, read: Result<Vec<String>, BoxError>) -> String {
+fn read_line(label: &str, read: Result<Vec<String>, BoxError>) -> String {
     match read {
         Ok(names) => list_line(label, &names),
         Err(e) => {
@@ -521,13 +519,14 @@ async fn running_thread_names(
         .collect())
 }
 
-fn app_names(app_manager: &crate::core::AppManager) -> Vec<String> {
+fn app_names(app_manager: &crate::core::AppManager) -> Result<Vec<String>, BoxError> {
     let mut names: Vec<String> = app_manager
-        .list_apps()
-        .map(|apps| apps.into_iter().map(|a| a.name).collect())
-        .unwrap_or_default();
+        .list_apps()?
+        .into_iter()
+        .map(|a| a.name)
+        .collect();
     names.sort();
-    names
+    Ok(names)
 }
 
 fn list_line(label: &str, items: &[String]) -> String {
@@ -558,7 +557,35 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let manager = crate::core::AppManager::new(tmp.path()).unwrap();
         crate::core::apps::tests::app_and_widget(&manager, &bus).await;
-        assert_eq!(app_names(&manager), vec!["Habit Tracker".to_string()]);
+        assert_eq!(
+            app_names(&manager).unwrap(),
+            vec!["Habit Tracker".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn timezone_absence_requires_a_successful_read() {
+        let (pool, db) = setup_test_db().await;
+        assert!(workspace_clock(&pool, "Demo")
+            .await
+            .unwrap()
+            .contains("No timezone is set"));
+        pool.close().await;
+        assert!(workspace_clock(&pool, "Demo").await.is_err());
+        teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn unreadable_apps_do_not_look_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = crate::core::AppManager::new(tmp.path()).unwrap();
+        let apps = tmp.path().join("data/apps");
+        std::fs::create_dir_all(apps.parent().unwrap()).unwrap();
+        if apps.exists() {
+            std::fs::remove_dir(&apps).unwrap();
+        }
+        std::fs::write(apps, "").unwrap();
+        assert!(app_names(&manager).is_err());
     }
 
     #[test]
@@ -746,9 +773,9 @@ mod tests {
     #[test]
     fn the_section_carries_both_thread_lines_under_the_fact_that_parts_them() {
         let body = shape_lines(
-            &["Habit Tracker".to_string()],
+            Ok(vec!["Habit Tracker".to_string()]),
             &["Nightly release prep".to_string()],
-            &[],
+            Ok(vec![]),
             Ok(vec!["UI Chat Bubbles".to_string()]),
             Ok(vec!["Run Nightly release prep".to_string()]),
         );
@@ -768,7 +795,15 @@ mod tests {
 
     #[test]
     fn a_thread_line_whose_read_failed_says_so_rather_than_saying_none() {
-        let body = shape_lines(&[], &[], &[], Err("pool timed out".into()), Ok(vec![]));
+        let body = shape_lines(
+            Ok(vec![]),
+            &[],
+            Err("unavailable".into()),
+            Err("pool timed out".into()),
+            Ok(vec![]),
+        );
+        assert!(body.contains("Unread notifications: could not be read"));
+        assert!(body.contains("Apps: none"));
         assert!(
             body.contains(&format!("{}: could not be read", RUNNING_LABEL)),
             "{}",
@@ -799,6 +834,7 @@ mod tests {
                     widget: None,
                     quiet: false,
                     quiet_reply: None,
+                    emits: None,
                 },
                 QuestionOption {
                     id: "opt-1".to_string(),
@@ -808,6 +844,7 @@ mod tests {
                     widget: None,
                     quiet: false,
                     quiet_reply: None,
+                    emits: None,
                 },
             ],
             multi_select,

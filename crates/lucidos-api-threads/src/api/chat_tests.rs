@@ -2,6 +2,55 @@ use super::*;
 use crate::engine::thread_events::ThreadEvent;
 
 #[tokio::test]
+async fn spawn_gate_refuses_a_new_coding_agent_before_persisting_the_thread() {
+    use crate::test_support::*;
+    if !in_engine_child(
+        "api::chat::tests::spawn_gate_refuses_a_new_coding_agent_before_persisting_the_thread",
+    )
+    .await
+    {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let state = test_state(engine, workspace.path().to_path_buf()).await;
+    let parent = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created, thread_id)
+         VALUES ($1, 'thread', $2, 'MessageReceived', $3, NOW(), $2::uuid)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(parent.to_string())
+    .bind(serde_json::json!({"origin": MessageOrigin::System}))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let request = serde_json::from_value(serde_json::json!({
+        "thread_id": child,
+        "parent_thread_id": parent,
+        "new_thread": true,
+        "mode": "agent",
+        "use_coding_agent": true,
+        "message": "Review the changes",
+    }))
+    .unwrap();
+    let result = chat_submit(State(state), Default::default(), Json(request)).await;
+    assert!(matches!(result, Err(error) if error.status == StatusCode::FORBIDDEN));
+    let persisted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE thread_id = $1)
+             OR EXISTS (SELECT 1 FROM thread_summaries WHERE thread_id = $1)",
+    )
+    .bind(child)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!persisted);
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn stop_restores_before_canceling_a_live_turn_and_still_cancels_on_restore_failure() {
     use crate::engine::event_bus::OrdinarySubmissionIntent;
     use crate::engine::thread_events::MessageOrigin;
@@ -492,6 +541,88 @@ fn an_offered_or_absent_model_passes() {
             "{model:?}"
         );
     }
+}
+
+#[test]
+fn coding_agent_spawn_effort_follows_the_receiving_drivers_model_tiers() {
+    use crate::runtime::CodingAgent;
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
+    let no_model_err = resolve_coding_agent_spawn_effort(
+        &registry,
+        false,
+        Some(true),
+        Some(CodingAgent::Codex),
+        None,
+        Some("max"),
+    )
+    .expect_err("codex max without a named model must be refused");
+    assert_eq!(no_model_err.status, StatusCode::BAD_REQUEST);
+    assert!(
+        no_model_err.message.contains("gpt-6.3-astra"),
+        "{}",
+        no_model_err.message
+    );
+
+    let unsupported_err = resolve_coding_agent_spawn_effort(
+        &registry,
+        false,
+        Some(true),
+        Some(CodingAgent::Codex),
+        Some("gpt-6-luna"),
+        Some("max"),
+    )
+    .expect_err("gpt-6-luna does not offer max");
+    assert_eq!(unsupported_err.status, StatusCode::BAD_REQUEST);
+    assert!(
+        unsupported_err.message.contains("gpt-6-luna"),
+        "{}",
+        unsupported_err.message
+    );
+
+    assert_eq!(
+        resolve_coding_agent_spawn_effort(
+            &registry,
+            false,
+            Some(true),
+            Some(CodingAgent::Codex),
+            Some("gpt-6.3-astra"),
+            Some("max"),
+        )
+        .unwrap()
+        .as_deref(),
+        Some("max")
+    );
+    assert_eq!(
+        resolve_coding_agent_spawn_effort(
+            &registry,
+            false,
+            Some(true),
+            Some(CodingAgent::Codex),
+            None,
+            Some("xhigh"),
+        )
+        .unwrap()
+        .as_deref(),
+        Some("xhigh")
+    );
+    assert!(resolve_coding_agent_spawn_effort(
+        &registry,
+        true,
+        Some(true),
+        Some(CodingAgent::Codex),
+        None,
+        Some("max"),
+    )
+    .is_ok());
+    assert!(resolve_coding_agent_spawn_effort(
+        &registry,
+        false,
+        Some(false),
+        None,
+        None,
+        Some("max"),
+    )
+    .is_ok());
 }
 
 #[test]

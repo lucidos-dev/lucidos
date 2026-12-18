@@ -50,7 +50,7 @@ The scheduler auto-creates an error notification when a trigger fails, so don't 
 
 By default, trigger runs are unattended: their threads go straight to Archive when they finish. They surface in the Current section only if the user follows up with a message. That suits most cron triggers (silent imports, periodic syncs, idle nudges).
 
-An interrupted run is an exception: boot restores its cut thread to the inbox, preserving its pin and failed status. This applies even when **Send directly to Archive** is on. Its retry runs in a new thread with the normal routing below.
+An interrupted run is an exception: boot makes the interrupted thread unarchived, preserving its pin and failed status. This applies even when **Send directly to Archive** is on. Its retry runs in a new thread with the normal routing below.
 
 A run that stops to ask the user a question, or to ask permission, always surfaces in Current, whatever `go_to_review` says. It stays there until the user answers or stops it.
 
@@ -112,8 +112,12 @@ continues on the same model rather than snapping to the account chat model.
 
 A model can have more than one route, one per backend that serves it. With no
 `provider`, the run follows the model's own *preferred provider*, then its first
-configured route. Set `provider` only when the user asks for a specific backend
-("run this one on the direct Anthropic API").
+configured route, unless a continuing fire inherits the thread's provider.
+Set `provider` only when the user asks for a specific backend.
+
+When an agent sets a model, effort or provider on a continuing trigger, it must name the effort.
+Without a provider pin, each configured route must take that effort.
+If the routes disagree, pick a compatible effort or ask which provider to pin.
 
 Unlike the model id, a `provider` pin **is checked when you save**:
 
@@ -133,11 +137,11 @@ vendor is a change nobody would notice.
 
 Three independent fields control the notification:
 
-- **`app_id`**: *which* app the notification is about. It drives the inbox modal's "Open <app>" button. Set it whenever the notification relates to a specific app, even when the tap routing is `{ kind: 'modal' }`.
-- **`tap`**: *what happens on tap*. A discriminated union of `{ kind: 'modal' }` and `{ kind: 'navigate', to: NavigateUi }`. The default, `modal`, opens the inbox detail showing the body, and suits informational pushes too, since every notification is openable. `navigate` delegates to the same router `navigate_ui` uses, and `to` is its arg shape. Both mark the source notification read on tap. The passive `{ kind: 'none' }` was retired.
+- **`app_id`**: *which* app the notification is about. It drives the notification detail's "Open <app>" button. Set it whenever the notification relates to a specific app, even when the tap routing is `{ kind: 'modal' }`.
+- **`tap`**: `{ kind: 'modal' }` or `{ kind: 'navigate', to: NavigateUi }`. `modal` opens the notification detail to show the body. Use it for informational pushes too. `navigate` sends `to` to the router `navigate_ui` uses. Both mark the notification read on tap. The passive `{ kind: 'none' }` is retired.
 - **`event_id`**: *which event inside the linked thread* raised the notification. Optional UUID. The §4 in-app matrix uses it to mark the notification read silently when the user is already looking at the source event. It is distinct from `tap.to.event_id`, the scroll-and-pulse target when the tap opens a thread, though the two usually hold the same value.
 
-Write the **`message` as content only, and never restate the `title` in it.** The in-app toast, the inbox detail and the OS push each show the title in their own right. So a body that opens by repeating the title shows it twice. Use a bare sentence for a single item and `"• "`-prefixed lines for a list. The toast shows each line as written, under the bold title. See `system-knowhow/notifications/3-the-presencecheck-protocol.md` §4.
+Write the **`message` as content only, and never restate the `title` in it.** The in-app toast, the notification detail and the OS push each show the title in their own right. So a body that opens by repeating the title shows it twice. Use a bare sentence for a single item and `"• "`-prefixed lines for a list. The toast shows each line as written, under the bold title. See `system-knowhow/notifications/3-the-presencecheck-protocol.md` §4.
 
 | Trigger says | `app_id` | `tap` | `event_id` |
 |---|---|---|---|
@@ -150,7 +154,7 @@ Write the **`message` as content only, and never restate the `title` in it.** Th
 | Habit-tracker weekly report (about an app, but the action is reading) | habit-tracker | `{ kind: 'modal' }` (default) | omit |
 | "Backup complete" / "Sync finished" (purely informational, no action needed) | omit | `{ kind: 'modal' }` (default) | omit |
 
-Tap defaults to `{ kind: 'modal' }` so the user reads the message and decides. `navigate` is the explicit opt-in for direct CTAs and panel deep-links. The notification always lands in the inbox, whatever `tap` says, so the user can reopen it from the bell icon.
+Omit `tap` to open the source event when the notification names both its thread and event. Otherwise it opens the notification detail. Set `navigate` for other direct links. Either way, the notification goes to the Notifications panel. The user can reopen it from the bell icon.
 
 See `system-knowhow/js-sdk/lucidos-preferences-user-settings.md` § `lucidos.notifications` for the full `NavigateUi` target list (panels, apps, threads, files, triggers, creation forms, URLs).
 
@@ -170,6 +174,18 @@ For schedule (cron) triggers there is no source event, so no `event_id`. For on-
 
 #### Worked example: push when agent needs me
 
+Use **Notify When Needed** for the usual request: questions, permission
+requests, and agent errors. Lucidos offers the plugin when the user turns
+on push. The user can also choose **Set up** under **Settings → Appearance & Behavior → Notifications**.
+
+When the user asks for this in chat, use the [official Lucidos marketplace](https://github.com/lucidos-dev/plugins).
+If it is missing, use `plugins(action="register_marketplace", source="https://github.com/lucidos-dev/plugins")` first.
+Find `notify-when-needed` in that marketplace's catalog and pass its source to
+`plugins(action="install", source=…)`. The user then confirms in the install
+panel. An explicit request overrides a previous decline of the offer.
+
+Build a trigger only for custom behavior. For example, to notify on questions only:
+
 ```yaml
 on:
   - event_type: UserQuestionAsked
@@ -177,7 +193,9 @@ run:
   intent: "Notify me when the agent has a question waiting for me. The push should deep-link straight to the question: tapping it takes me to the originating thread and pulses the question card on land."
 ```
 
-To notify for a `CodingAgentPermissionRequest`, add `condition: { "auto_resolved": { "$ne": true } }` so requests the engine already answered do not send a push. Read the message from `tool_name` or `summary`. Lucidos does not seed this trigger: workspaces opt in by creating it.
+For a custom `CodingAgentPermissionRequest` subscription, add
+`condition: { "auto_resolved": { "$ne": true } }`. This skips requests the
+engine already answered. Read the message from `tool_name` or `summary`.
 
 ## Script triggers: when an LLM call is overkill
 

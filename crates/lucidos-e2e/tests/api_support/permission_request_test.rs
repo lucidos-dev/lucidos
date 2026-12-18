@@ -1,6 +1,6 @@
 use crate::support::{
     base_url, count_events_of_type, db_url, local_process_client, seed_cc_thread_summary,
-    user_client, with_owner_approval_stamp, E2E_DEVICE_ID,
+    seed_open_card, user_client, with_owner_approval_stamp, E2E_DEVICE_ID,
 };
 use lucidos_gateway_stamp::owner_approval::{
     OwnerApprovalBinding, OwnerApprovalCardKind, REASON_APPROVAL_ATTESTATION_REQUIRED,
@@ -32,16 +32,7 @@ async fn insert_permission_request_card(pool: &sqlx::PgPool, thread_id: Uuid, to
         },
         "channel": "claude_code",
     });
-    sqlx::query(
-        "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created, thread_id) \
-         VALUES ($1, 'thread', $2::text, 'UserQuestionAsked', $3, NOW(), $2)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(thread_id)
-    .bind(payload)
-    .execute(pool)
-    .await
-    .expect("failed to insert the permission request card");
+    seed_open_card(pool, thread_id, "UserQuestionAsked", payload).await;
 }
 
 fn answer_question_url(thread_id: Uuid) -> String {

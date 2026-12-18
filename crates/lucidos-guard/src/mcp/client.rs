@@ -7,6 +7,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use super::types::*;
+use super::{McpContentPart, McpToolOutput};
 use crate::core::user_path::augmented_user_path;
 use crate::core::{
     argv_secret_values, inherited_secret_env, redact_argv, redact_subprocess_output,
@@ -25,6 +26,19 @@ use crate::engine::thread_events::ActorMode;
 pub(super) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_STDERR_CHUNK_BYTES: usize = 8 * 1024;
+
+fn error_text(parts: &[McpContentPart]) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            McpContentPart::Text(text) | McpContentPart::Other(text) => text.clone(),
+            McpContentPart::Image { mime_type, data } => {
+                format!("[Image: {} ({} bytes)]", mime_type, data.len())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 fn mcp_client_name(mode: ActorMode) -> &'static str {
     match mode {
@@ -312,7 +326,7 @@ impl McpClient {
         &mut self,
         name: &str,
         arguments: serde_json::Value,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<McpToolOutput, Box<dyn std::error::Error + Send + Sync>> {
         let params = ToolCallParams {
             name: name.to_string(),
             arguments,
@@ -334,26 +348,16 @@ impl McpClient {
             let call_result: ToolCallResult = serde_json::from_value(result)
                 .map_err(|e| format!("Failed to parse tool call result: {}", e))?;
 
-            let mut output = String::new();
-            for content in &call_result.content {
-                match content {
-                    ToolCallContent::Text { text } => {
-                        if !output.is_empty() {
-                            output.push('\n');
-                        }
-                        output.push_str(text);
-                    }
+            let parts: Vec<McpContentPart> = call_result
+                .content
+                .into_iter()
+                .map(|content| match content {
+                    ToolCallContent::Text { text } => McpContentPart::Text(text),
                     ToolCallContent::Image { data, mime_type } => {
-                        if !output.is_empty() {
-                            output.push('\n');
-                        }
-                        output.push_str(&format!("[Image: {} ({} bytes)]", mime_type, data.len()));
+                        McpContentPart::Image { mime_type, data }
                     }
                     ToolCallContent::Resource { .. } => {
-                        if !output.is_empty() {
-                            output.push('\n');
-                        }
-                        output.push_str("[Resource content]");
+                        McpContentPart::Other("[Resource content]".to_string())
                     }
                     ToolCallContent::Unknown => {
                         crate::log_legacy!(
@@ -361,19 +365,18 @@ impl McpClient {
                             self.server_label,
                             name
                         );
-                        if !output.is_empty() {
-                            output.push('\n');
-                        }
-                        output.push_str("[Unsupported content]");
+                        McpContentPart::Other("[Unsupported content]".to_string())
                     }
-                }
-            }
+                })
+                .collect();
 
             if call_result.is_error {
-                return Err(format!("MCP tool '{}' returned error: {}", name, output).into());
+                return Err(
+                    format!("MCP tool '{}' returned error: {}", name, error_text(&parts)).into(),
+                );
             }
 
-            Ok(output)
+            Ok(McpToolOutput { parts })
         } else {
             Err(format!("MCP tool '{}': no result in response", name).into())
         }

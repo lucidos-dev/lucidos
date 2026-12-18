@@ -144,7 +144,3 @@ pub async fn record_reply_seen(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "read_request_tests.rs"]
-mod tests;

@@ -9,7 +9,10 @@ fn routes(vertex: bool) -> ModelRoutes {
     ModelRoutes {
         registry: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::from([(
             "gemini-4-neon".into(),
-            ModelRouting::single(ProviderKind::Vertex, "gemini-4-neon"),
+            ModelRouting {
+                is_builtin: true,
+                ..ModelRouting::single(ProviderKind::Vertex, "gemini-4-neon")
+            },
         )]))),
         configured: if vertex {
             vec![ProviderKind::Vertex]
@@ -73,13 +76,13 @@ async fn provider_readiness_accepts_any_configured_route_that_serves_a_pi_model(
         "claude-opus-5-5".to_string(),
         crate::llm::model_registry::ModelRouting {
             routes: vec![crate::llm::model_registry::RouteEntry::new(
-                crate::llm::model_registry::ProviderKind::GitHubCopilot,
+                ProviderKind::GitHubCopilot,
                 "claude-opus-5.5",
             )],
-            preferred: None,
+            enabled: true,
+            is_builtin: true,
             vision: true,
-            default_effort: None,
-            successor: None,
+            ..crate::llm::model_registry::ModelRouting::default()
         },
     );
     let copilot_routes = crate::runtime::intelligence_ladder::ModelRoutes {

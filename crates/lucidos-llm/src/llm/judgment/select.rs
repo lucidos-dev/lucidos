@@ -16,6 +16,8 @@ pub enum JudgmentSite {
     QueryClassification,
     MemoryFind,
     ReadDecision,
+    ProseHandoff,
+    VoiceAnswerCheck,
     /// INVARIANT: The turn-end gate's *wake decision*: whether a child's report wakes its
     /// parent. Every doubt wakes, so a missing answer is a wake.
     WakeDecision,
@@ -24,11 +26,13 @@ pub enum JudgmentSite {
 }
 
 impl JudgmentSite {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::CommandGuard,
         Self::QueryClassification,
         Self::MemoryFind,
         Self::ReadDecision,
+        Self::ProseHandoff,
+        Self::VoiceAnswerCheck,
         Self::WakeDecision,
         Self::ExpectedWakeDecision,
         Self::PermissionAnswer,
@@ -40,6 +44,8 @@ impl JudgmentSite {
             Self::QueryClassification => &prefs::JUDGMENT_QUERY_CLASSIFICATION,
             Self::MemoryFind => &prefs::JUDGMENT_MEMORY_FIND,
             Self::ReadDecision => &prefs::JUDGMENT_READ_DECISION,
+            Self::ProseHandoff => &prefs::JUDGMENT_PROSE_HANDOFF,
+            Self::VoiceAnswerCheck => &prefs::JUDGMENT_VOICE_ANSWER_CHECK,
             Self::WakeDecision => &prefs::JUDGMENT_WAKE_DECISION,
             Self::ExpectedWakeDecision => &prefs::JUDGMENT_EXPECTED_WAKE_DECISION,
             Self::PermissionAnswer => &prefs::JUDGMENT_PERMISSION_ANSWER,
@@ -53,6 +59,8 @@ impl JudgmentSite {
             Self::QueryClassification => &prefs::MODEL_QUERY_CLASSIFICATION,
             Self::MemoryFind => &prefs::MODEL_MEMORY_FIND,
             Self::ReadDecision => &prefs::MODEL_READ_DECISION,
+            Self::ProseHandoff => &prefs::MODEL_PROSE_HANDOFF,
+            Self::VoiceAnswerCheck => &prefs::MODEL_VOICE_ANSWER_CHECK,
             Self::WakeDecision => &prefs::MODEL_WAKE_DECISION,
             Self::ExpectedWakeDecision => &prefs::MODEL_EXPECTED_WAKE_DECISION,
             Self::PermissionAnswer => &prefs::MODEL_PERMISSION_ANSWER,
@@ -63,6 +71,8 @@ impl JudgmentSite {
         match self {
             Self::WakeDecision => Some(WAKE_DECISION_DEFAULT),
             Self::ReadDecision
+            | Self::ProseHandoff
+            | Self::VoiceAnswerCheck
             | Self::ExpectedWakeDecision
             | Self::PermissionAnswer
             | Self::CommandGuard
@@ -77,6 +87,8 @@ impl JudgmentSite {
             Self::QueryClassification => "query classification",
             Self::MemoryFind => "memory find",
             Self::ReadDecision => "read decision",
+            Self::ProseHandoff => "prose handoff",
+            Self::VoiceAnswerCheck => "voice answer check",
             Self::WakeDecision => "wake decision",
             Self::ExpectedWakeDecision => "expected wake decision",
             Self::PermissionAnswer => "permission answer",
@@ -88,6 +100,8 @@ impl JudgmentSite {
         static QUERY_CLASSIFICATION: AtomicBool = AtomicBool::new(false);
         static MEMORY_FIND: AtomicBool = AtomicBool::new(false);
         static READ_DECISION: AtomicBool = AtomicBool::new(false);
+        static PROSE_HANDOFF: AtomicBool = AtomicBool::new(false);
+        static VOICE_ANSWER_CHECK: AtomicBool = AtomicBool::new(false);
         static WAKE_DECISION: AtomicBool = AtomicBool::new(false);
         static EXPECTED_WAKE_DECISION: AtomicBool = AtomicBool::new(false);
         static PERMISSION_ANSWER: AtomicBool = AtomicBool::new(false);
@@ -96,6 +110,8 @@ impl JudgmentSite {
             Self::QueryClassification => &QUERY_CLASSIFICATION,
             Self::MemoryFind => &MEMORY_FIND,
             Self::ReadDecision => &READ_DECISION,
+            Self::ProseHandoff => &PROSE_HANDOFF,
+            Self::VoiceAnswerCheck => &VOICE_ANSWER_CHECK,
             Self::WakeDecision => &WAKE_DECISION,
             Self::ExpectedWakeDecision => &EXPECTED_WAKE_DECISION,
             Self::PermissionAnswer => &PERMISSION_ANSWER,

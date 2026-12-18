@@ -34,10 +34,36 @@ export interface LastSuccessfulBackup {
   configured: boolean;
 }
 
-async function controlJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${CONTROL}${path}`, init);
-  if (!res.ok) throw new Error(await gatewayErrorReason(res));
-  return res.status === 204 || res.status === 202 ? (undefined as T) : res.json();
+async function controlJson<T>(path: string, init?: Omit<RequestInit, 'signal'>, timeoutMs?: number): Promise<T> {
+  let errorResponse: Response | null = null;
+  const read = async (request?: RequestInit): Promise<T> => {
+    const res = await fetch(`${CONTROL}${path}`, request);
+    if (!res.ok) {
+      errorResponse = res;
+      const { reason, reasonKind } = await gatewayErrorBody(res);
+      throw new GatewayError(reason, res.status, reasonKind);
+    }
+    return res.status === 204 || res.status === 202 ? (undefined as T) : res.json();
+  };
+  if (timeoutMs === undefined) return read(init);
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const abortReason = new DOMException(`Request timed out after ${timeoutMs}ms`, 'TimeoutError');
+      const error = errorResponse
+        ? new GatewayError(errorResponse.statusText || `HTTP ${errorResponse.status}`, errorResponse.status)
+        : abortReason;
+      reject(error);
+      controller.abort(abortReason);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([read({ ...init, signal: controller.signal }), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface WorkspaceListing {
@@ -206,20 +232,27 @@ export interface DesktopClient {
   blocker: string | null;
 }
 
-export interface UpdateRelayRequest {
+export interface UpdateRelayTicket {
   id: string;
   version: string;
+  client_request_id?: string;
+}
+
+export interface UpdateRelayRequest extends UpdateRelayTicket {
   state: 'requested' | 'running' | 'ended';
   progress: AppUpdateProgress | null;
 }
 
-export interface UpdateRelayTicket {
-  id: string;
-  version: string;
-}
+const RELAY_REQUEST_TIMEOUT_MS = 20_000;
 
-export async function requestUpdateRelay(): Promise<UpdateRelayTicket> {
-  return controlJson<UpdateRelayTicket>('/update-relay', { method: 'POST' });
+export function requestUpdateRelay(clientRequestId?: string): Promise<UpdateRelayTicket> {
+  return controlJson('/update-relay', {
+    method: 'POST',
+    ...(clientRequestId === undefined ? {} : {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_request_id: clientRequestId }),
+    }),
+  }, RELAY_REQUEST_TIMEOUT_MS);
 }
 
 export type InstallShape = 'desktop-app' | 'installer-rerun';
@@ -249,8 +282,10 @@ export interface ReleaseCheck {
   local_channel_dir?: string | null;
 }
 
-export async function getGatewayStatus(): Promise<GatewayStatus> {
-  return controlJson<GatewayStatus>('/gateway/status');
+const GATEWAY_STATUS_TIMEOUT_MS = 10_000;
+
+export function getGatewayStatus(): Promise<GatewayStatus> {
+  return controlJson('/gateway/status', { cache: 'no-store' }, GATEWAY_STATUS_TIMEOUT_MS);
 }
 
 export type UserKind = 'lucidos' | 'app' | 'process';

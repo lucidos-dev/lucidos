@@ -1,5 +1,5 @@
 use super::*;
-use crate::registry::Workspace;
+use lucidos_gateway_base::registry::Workspace;
 use std::os::unix::fs::PermissionsExt;
 
 fn workspace(id: &str, dir: &Path) -> Workspace {

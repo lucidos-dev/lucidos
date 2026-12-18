@@ -1,3 +1,6 @@
+// @vitest-environment jsdom
+import { h, render } from 'preact';
+import { ApprovalOobModal } from '../components/shared/ApprovalOobModal';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hmacSha256 } from '../utils/hmacSha256';
 import { generateP256KeyPair, signP256 } from '../utils/p256Fallback';
@@ -291,7 +294,7 @@ describe('approvalKey', () => {
       await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('1234-5678'));
 
       await vi.advanceTimersByTimeAsync(1500);
-      expect(approvalOobPrompt.value?.code).toBe('1234-5678');
+      expect(approvalOobPrompt.value).toMatchObject({ code: '1234-5678', purpose: 'session' });
 
       await vi.advanceTimersByTimeAsync(1500);
       const key = await attestPromise;
@@ -370,6 +373,7 @@ describe('approvalKey', () => {
       expect(capturedBody).toEqual({
         approval_key_id: key.id,
         public_key_spki: key.publicKeySpki,
+        defer_listing: true,
       });
 
       const binding = {
@@ -408,7 +412,10 @@ describe('approvalKey', () => {
     }
   });
 
-  it('does not fall through to a second OOB prompt when WebAuthn enrollment OOB is cancelled', async () => {
+  it.each([
+    'displayed', 'already confirmed', 'enrollment in flight', 'fallback in flight',
+    'confirmation observed', 'listing observed', 'confirm won the withdrawal race',
+  ])('settles the request when %s', async (when) => {
     const origSecureContext = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
     const origCredentials = Object.getOwnPropertyDescriptor(navigator, 'credentials');
     const origPublicKeyCredential = globalThis.PublicKeyCredential;
@@ -430,8 +437,41 @@ describe('approvalKey', () => {
       configurable: true,
     });
     const oobRequestCalls: string[] = [];
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const oobRequestMethods: (string | undefined)[] = [];
+    const deferListing: unknown[] = [];
+    const inFlight = when.endsWith('in flight');
+    const raced = when === 'confirm won the withdrawal race';
+    const lostResponse = when.endsWith('observed') || raced;
+    let statusReads = 0;
+    let markRequestStarted!: () => void;
+    let releaseResponse!: () => void;
+    const requestStarted = new Promise<void>((resolve) => { markRequestStarted = resolve; });
+    const responseReleased = new Promise<void>((resolve) => { releaseResponse = resolve; });
+    const holdResponse = async (signal?: AbortSignal | null) => {
+      markRequestStarted();
+      if (!inFlight) return;
+      await responseReleased;
+      signal?.throwIfAborted();
+    };
+    const fallback = when === 'fallback in flight';
+    const id = fallback ? 'oob_extra' : 'oob_webauthn_1';
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.endsWith(`/oob/request/${id}`)) {
+        oobRequestMethods.push(init?.method);
+        if (init?.method === 'PUT') {
+          if (lostResponse) throw new TypeError('Connection dropped');
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: when === 'already confirmed' || raced ? 409 : 404 });
+      }
+      if (url.endsWith(`/oob/status/${id}`) && lostResponse) {
+        statusReads += 1;
+        if (statusReads === 1 && (when === 'listing observed' || raced)) {
+          return Response.json({ status: 'pending', listed: !raced });
+        }
+        return Response.json({ status: 'confirmed', expires_at: Math.floor(Date.now() / 1000) + 3600 });
+      }
       if (url.endsWith('/status')) {
         return new Response(
           JSON.stringify({ enrolled: false, credential_ids: [], active_key_count: 0 }),
@@ -452,6 +492,8 @@ describe('approvalKey', () => {
         );
       }
       if (url.endsWith('/webauthn/enroll/finish')) {
+        deferListing.push(JSON.parse(String(init?.body)).defer_listing);
+        await holdResponse(init?.signal);
         return new Response(
           JSON.stringify({
             enrolled: false,
@@ -460,6 +502,7 @@ describe('approvalKey', () => {
               confirmation_id: 'oob_webauthn_1',
               code: '1111-2222',
               expires_in_secs: 300,
+              listing_deferred: true,
             },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -467,25 +510,47 @@ describe('approvalKey', () => {
       }
       if (url.endsWith('/oob/request')) {
         oobRequestCalls.push(url);
+        deferListing.push(JSON.parse(String(init?.body)).defer_listing);
+        await holdResponse(init?.signal);
         return new Response(
-          JSON.stringify({ confirmation_id: 'oob_extra', code: '9999-8888', expires_in_secs: 300 }),
+          JSON.stringify({ confirmation_id: 'oob_extra', code: '9999-8888', expires_in_secs: 300, listing_deferred: true }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
       return new Response('not found', { status: 404 });
     }) as typeof fetch;
 
+    const host = document.createElement('div');
     try {
+      render(h(ApprovalOobModal, {}), host);
       const attestPromise = ensureAttestedApprovalKey(true);
       await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
       if (approvalPrompt.value?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
-      approvalPrompt.value.retryWebAuthn();
-      await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('1111-2222'));
-      approvalOobPrompt.value?.cancel();
-      await expect(attestPromise).rejects.toThrow('cancelled');
-      expect(oobRequestCalls).toHaveLength(0);
+      await vi.waitFor(() => expect(host.textContent).toContain('Set up passkey (step 1 of 2)'));
+      const action = fallback ? 'oob' : 'continue';
+      host.querySelector<HTMLButtonElement>(`[data-role="approval-webauthn-${action}"]`)!.click();
+      await requestStarted;
+      if (lostResponse) {
+        await expect(attestPromise).resolves.toMatchObject({ attested: true });
+        expect(oobRequestMethods).toEqual(raced ? ['PUT', 'DELETE'] : ['PUT']);
+        return;
+      }
+      if (!inFlight) {
+        await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('1111-2222'));
+        expect(approvalOobPrompt.value?.purpose).toBe('passkey-enrollment');
+        await vi.waitFor(() => expect(host.textContent).toContain('Activate passkey (step 2 of 2)'));
+        host.querySelector<HTMLButtonElement>('[data-role="approval-oob-cancel"]')!.click();
+      } else {
+        host.querySelector<HTMLButtonElement>('[data-role="approval-webauthn-cancel"]')!.click();
+        releaseResponse();
+      }
+      await expect(attestPromise).rejects.toThrow(when === 'already confirmed' ? 'already confirmed' : 'cancelled');
+      expect(oobRequestCalls).toHaveLength(fallback ? 1 : 0);
+      expect(deferListing).toEqual([true]);
+      expect(oobRequestMethods).toEqual(inFlight ? [] : ['PUT', 'DELETE']);
       expect(approvalOobPrompt.value).toBeNull();
     } finally {
+      render(null, host);
       if (origSecureContext) Object.defineProperty(window, 'isSecureContext', origSecureContext);
       if (origCredentials) Object.defineProperty(navigator, 'credentials', origCredentials);
       Object.defineProperty(globalThis, 'PublicKeyCredential', {
@@ -1448,6 +1513,183 @@ describe('approvalKey', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it('switches from assert recovery to replacement enrollment and invokes credentials.create synchronously', async () => {
+      vi.useFakeTimers();
+      try {
+        const enrollRequestBodies: unknown[] = [];
+        const createMock = vi.fn(async (_opts?: CredentialCreationOptions) => ({
+          rawId: new Uint8Array([11, 12, 13, 14]).buffer,
+          response: {
+            clientDataJSON: new Uint8Array([15, 16]).buffer,
+            attestationObject: new Uint8Array([17, 18]).buffer,
+          },
+        }));
+        const getMock = vi.fn(async () => {
+          throw new DOMException('No passkeys found', 'NotAllowedError');
+        });
+        installWebAuthnEnv({ create: createMock, get: getMock, userActivationActive: true });
+
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith('/status')) {
+            return new Response(
+              JSON.stringify({ enrolled: true, credential_ids: ['AQIDBA'], active_key_count: 0 }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/webauthn/assert/options')) {
+            return new Response(
+              JSON.stringify({
+                challenge_id: 'wa_assert_missing',
+                challenge: 'AQIDBA',
+                rp_id: 'example.test',
+                allow_credentials: ['AQIDBA'],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/webauthn/enroll/options')) {
+            enrollRequestBodies.push(JSON.parse(String(init?.body ?? '{}')));
+            return new Response(
+              JSON.stringify({
+                challenge_id: 'wa_enroll_replace_1',
+                challenge: 'BQYHCA',
+                rp_id: 'example.test',
+                user_id: 'AQIDBA',
+                user_name: 'iPhone',
+                exclude_credentials: [],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/webauthn/enroll/finish')) {
+            return new Response(
+              JSON.stringify({
+                enrolled: false,
+                pending_oob: {
+                  confirmation_id: 'oob_replace_1',
+                  code: '4455-6677',
+                  expires_in_secs: 300,
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.includes('/oob/status/oob_replace_1')) {
+            return new Response(
+              JSON.stringify({
+                status: 'confirmed',
+                approval_key_id: 'ak_replaced',
+                expires_at: Math.floor(Date.now() / 1000) + 3600,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response('not found', { status: 404 });
+        }) as typeof fetch;
+
+        const attestPromise = ensureAttestedApprovalKey(true);
+        await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
+        const assertPrompt = approvalPrompt.value;
+        if (assertPrompt?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
+        expect(assertPrompt.mode).toBe('assert');
+        expect(assertPrompt.errorMessage).toContain('Passkey verification did not complete');
+        expect(assertPrompt.reEnrollPasskey).toBeTypeOf('function');
+
+        assertPrompt.reEnrollPasskey?.();
+        expect(createMock).not.toHaveBeenCalled();
+
+        await vi.waitFor(() => {
+          expect(approvalPrompt.value?.kind).toBe('webauthn');
+          if (approvalPrompt.value?.kind === 'webauthn') {
+            expect(approvalPrompt.value.mode).toBe('enroll');
+            expect(approvalPrompt.value.busy).toBe(false);
+          }
+        });
+
+        expect(enrollRequestBodies).toEqual([{ replace: true }]);
+        const enrollPrompt = approvalPrompt.value;
+        if (enrollPrompt?.kind !== 'webauthn') throw new Error('expected enroll prompt');
+        expect(enrollPrompt.errorMessage).toBeNull();
+        expect(enrollPrompt.reEnrollPasskey).toBeUndefined();
+
+        enrollPrompt.retryWebAuthn();
+        expect(createMock).toHaveBeenCalledTimes(1);
+        const createArg = createMock.mock.calls[0]?.[0];
+        expect(createArg?.publicKey?.authenticatorSelection).toEqual({
+          residentKey: 'preferred',
+          userVerification: 'required',
+        });
+        expect(createArg?.publicKey?.excludeCredentials).toEqual([]);
+
+        await vi.waitFor(() => {
+          expect(approvalPrompt.value?.kind).toBe('oob');
+          if (approvalPrompt.value?.kind === 'oob') {
+            expect(approvalPrompt.value.purpose).toBe('passkey-enrollment');
+            expect(approvalPrompt.value.code).toBe('4455-6677');
+          }
+        });
+
+        await vi.advanceTimersByTimeAsync(1500);
+        const key = await attestPromise;
+        expect(key.attested).toBe(true);
+        expect(approvalPrompt.value).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps the assert modal interactive when replacement enrollment options fail to load', async () => {
+      installWebAuthnEnv({ userActivationActive: false });
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/status')) {
+          return new Response(
+            JSON.stringify({ enrolled: true, credential_ids: ['AQIDBA'], active_key_count: 0 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/webauthn/assert/options')) {
+          return new Response(
+            JSON.stringify({
+              challenge_id: 'wa_assert_ok',
+              challenge: 'AQIDBA',
+              rp_id: 'example.test',
+              allow_credentials: ['AQIDBA'],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/webauthn/enroll/options')) {
+          return new Response(JSON.stringify({ error: 'gateway unavailable' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const attestPromise = ensureAttestedApprovalKey(true);
+      await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
+      if (approvalPrompt.value?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
+
+      approvalPrompt.value.reEnrollPasskey?.();
+      await vi.waitFor(() => {
+        expect(approvalPrompt.value?.kind).toBe('webauthn');
+        if (approvalPrompt.value?.kind === 'webauthn') {
+          expect(approvalPrompt.value.busy).toBe(false);
+          expect(approvalPrompt.value.errorMessage).toContain('gateway unavailable');
+        }
+      });
+
+      if (approvalPrompt.value?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
+      expect(approvalPrompt.value.mode).toBe('assert');
+      expect(approvalPrompt.value.reEnrollPasskey).toBeTypeOf('function');
+      approvalPrompt.value.cancel();
+      await expect(attestPromise).rejects.toThrow();
     });
   });
 });

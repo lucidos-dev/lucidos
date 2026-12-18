@@ -66,7 +66,7 @@ import { resetContentScroll } from './savedScroll';
 import type { Change, ChangelogRelease, DeferredBuild, PendingCommits, ReaderDevices, ReleaseNoticeView, ThreadContext } from '../api/client';
 import type { UpdateRelay, ReleaseCheck } from '../api/client/control';
 import type { LastSuccessfulBackupResponse } from '../api/client/settings';
-import type { ApplyEstimates, LandingLane, MainCheck } from '../api/client/changes';
+import type { ApplyEstimates, LandingLane } from '../api/client/changes';
 import type { EnvironmentVariable, IntelligenceLadder, ModelInfo, ResponseStyle } from '../api/types';
 import type { ChunkGate } from '../utils/lazyComponent';
 import { markSwUpdateDismissed, markEngineVersionDismissed, markBuildFailureDismissed } from '../hooks/sw-update';
@@ -330,19 +330,23 @@ export const latestTauriAppNotes = signal<string | null>(null);
 export const releaseCheck = signal<ReleaseCheck | null>(null);
 export const updateRelay = signal<UpdateRelay | null>(null);
 export interface RelayedUpdate {
-  id: string;
-  version: string;
+  id: string | null;
+  version: string | null;
   fromVersion: string;
   since: number;
+  clientRequestId?: string;
+  previousRequestId?: string | null;
+  missingSince?: number;
+  requestError?: string;
 }
 export const relayedUpdate = signal<RelayedUpdate | null>(null);
 export const appUpdateCheckError = signal<string | null>(null);
 export const appUpdateCheckInFlight = signal(false);
 export const appUpdateProgress = signal<AppUpdateRunning | null>(null);
-export const appUpdateCommitted = computed(() => {
-  const phase = appUpdateProgress.value?.phase;
-  return phase === 'installing' || phase === 'restarting-services' || phase === 'relaunching';
-});
+export const COMMITTED_UPDATE_PHASES = ['installing', 'restarting-services', 'relaunching'] as const;
+export const appUpdateCommitted = computed(() =>
+  COMMITTED_UPDATE_PHASES.some(phase => phase === appUpdateProgress.value?.phase),
+);
 export const databaseReachable = signal(true);
 export { enginePackaged };
 
@@ -673,7 +677,13 @@ export function successorOffer(
 
 export const successorCardThreadId = signal<string | null>(null);
 
-export const successorCardPick = signal<{ threadId: string; model: string; effort: string | null } | null>(null);
+export const successorCardPick = signal<{
+  threadId: string;
+  agent: import('../api/types').CodingAgent;
+  model: string;
+  effort: string | null;
+  ladderVersion: number;
+} | null>(null);
 
 function agentHoldsUnreadMessage(thread: ThreadState): boolean {
   if (thread.meta.status !== 'idle') return false;
@@ -1111,9 +1121,6 @@ export function lanePlace(lane: LandingLane, changeId: string | undefined): Lane
   return null;
 }
 export const landingLaneCanceling = signal<string | null>(null);
-export const IDLE_MAIN_CHECK: MainCheck = { state: 'idle' };
-export const mainCheck = signal<MainCheck>(IDLE_MAIN_CHECK);
-export const mainCheckClosing = signal<string | null>(null);
 export const APPLY_ALL_SUMMARY_TOAST_KEY = 'apply-all-summary';
 export type ApplyPhase = 'merging' | 'resolving-conflict' | 'hardening';
 export interface ApplyPhaseReading {
@@ -1448,8 +1455,10 @@ const CONFIRM_CLOSED: ConfirmState = { visible: false, message: '', okLabel: 'De
 export const confirmState = signal<ConfirmState>(CONFIRM_CLOSED);
 
 export function settleConfirm(value: boolean): void {
-  confirmState.peek().resolve?.(value);
+  const current = confirmState.peek();
   confirmState.value = CONFIRM_CLOSED;
+  if (!value) current.onDismiss?.();
+  current.resolve?.(value);
 }
 
 export const progressDialog = signal<ProgressDialogState>({
@@ -1603,6 +1612,7 @@ export type ConfirmOptions = ConfirmAlternative & {
   variant: ConfirmVariant;
   title?: string;
   cancelLabel?: string;
+  onDismiss?: () => void;
   details?: ConfirmDetails;
   acknowledge?: boolean;
 };
@@ -1652,6 +1662,7 @@ export function showConfirm(
         cancelLabel: options.cancelLabel,
         variant: options.variant,
         resolve,
+        onDismiss: options.onDismiss,
         ...(options.choices ? { choices: options.choices } : { extraAction: options.extraAction }),
         details: options.details,
         acknowledge: options.acknowledge,

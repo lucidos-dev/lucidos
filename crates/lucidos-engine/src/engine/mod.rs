@@ -4,19 +4,15 @@ pub use lucidos_llm::engine::{aux_purpose, model_call, AuxCapture};
 
 pub(crate) mod accepted_messages;
 pub mod agent_context;
-pub mod agent_drafts;
 pub mod agent_host;
 pub mod agent_pause;
 mod api_router;
 pub mod apply_all_driver {
     pub use crate::engine::ports::landing::{ApplyAllBatchSnapshot, ApplyAllOutcome};
 }
-pub mod apply_estimate;
-pub mod approved_plan;
 pub mod archive_family;
 pub mod archive_family_rules;
 pub mod archive_policy;
-mod background_build;
 mod event_wait_facades;
 pub use event_wait_facades::{
     agent_question, bash_background, bash_background_recovery, cc_question_wait, event_wait,
@@ -24,7 +20,7 @@ pub use event_wait_facades::{
 };
 pub mod build_deferral;
 pub mod coding_agent_updates;
-pub mod managed_binary;
+pub use lucidos_agent_runtime::engine::managed_binary;
 pub mod model_swap;
 pub mod sign_in_contexts;
 pub mod terminal;
@@ -35,15 +31,16 @@ mod guard_facades;
 pub use guard_facades::{
     agent_permission, command_guard, command_permission, mcp_permission, permission,
 };
-pub mod cache_ttl;
+pub use lucidos_events::engine::cache_ttl;
 pub mod change_ops;
 pub use change_ops::{apply_claim::ApplyClaim, LiveSessionInfo};
 pub use pending_handoff::Implementer;
 pub mod card_hold;
 pub mod card_queue;
 pub mod card_retirement;
-pub mod change_summary_consumer;
-pub mod changelog;
+pub mod changelog {
+    pub use lucidos_core::engine::boot_types::ChangelogRelease;
+}
 pub mod child_limits;
 pub mod child_report_channel;
 pub mod coding_task;
@@ -55,69 +52,77 @@ pub mod provider_host;
 pub mod provider_test_support;
 pub mod replay_inputs;
 pub mod resume_anchor;
-pub mod review_snapshot;
-pub mod review_verdict;
 pub mod session_spawn_gate;
 pub mod sse_connections;
 pub mod thread_stop;
 pub mod turn_start_gate;
 pub use command_guard::SideEffectCategory;
-pub mod config_change;
 /// The MCP surface and the request packer share one definition of context cost.
-pub mod context;
+pub use lucidos_llm::engine::context;
 pub mod context_ceiling;
-pub mod context_curation;
-pub mod context_guidance;
-pub mod db_health;
-pub mod engine_version;
+pub use lucidos_llm::engine::{context_curation, context_guidance};
+pub mod engine_version {
+    pub use crate::engine::engine_impl::shutdown::{open_teardown, stash_first_restart_actor};
+    pub use lucidos_core::engine::boot_types::{
+        BuildFailure, BuildFailureKind, CommitGroup, CommitGroupKind, DeferredBuild,
+        FrontendBuildWatchStopped, PendingCommits, QueuedBuild, VersionStatus,
+        ENGINE_BUILD_LOG_PATH,
+    };
+}
 /// The eval-only full-capture gate (ADR 0110). Inert without
 /// `LUCIDOS_EVAL_FULL_CAPTURE`, which only the eval harness sets.
 pub mod eval_capture;
 pub mod failure_terminator;
-pub mod file_text;
+pub use lucidos_events::engine::file_text;
 pub mod find_cache;
-pub mod follow_main;
-pub mod frontend_preview;
-pub(crate) mod frontend_refresh;
-pub mod frontend_snapshot;
-pub use frontend_refresh::{register_as_build_watch_consumer, BuildWatchTracker};
-pub mod dashboard;
-pub mod gateway_control;
+pub mod frontend_preview {
+    pub use lucidos_core::engine::boot_types::FrontendPreviewStatus;
+}
+pub use lucidos_content::engine::dashboard;
 pub mod git_ops;
 pub mod handoff_estimate;
-pub(crate) mod handoff_history;
 pub mod handoff_state;
+pub use lucidos_llm::llm::http_model_usage;
 pub mod image_size_hint;
 pub mod in_place_merge;
-pub mod inline_question_repair;
-pub mod inline_tool_call_repair;
-pub mod integrated;
+pub use lucidos_llm::engine::inline_question_repair;
+pub use lucidos_llm::engine::inline_tool_call_repair;
 pub mod landing_lane;
-pub mod loaded_knowhow;
-pub mod main_check;
+pub use lucidos_llm::engine::loaded_knowhow;
 /// The memory search endpoint and pre-turn injection share the same ranking.
 pub mod memory {
     pub use lucidos_core::ports::memory::{MEMORY_CORRECTED, MEMORY_CORRECTION_THRESHOLD};
 }
-pub mod merge_prompts;
 pub mod message_events;
 pub mod notification_plain_text;
 pub mod open_question;
-pub mod pending_answers;
-mod pending_apply_actors;
-pub mod pending_change_watch;
+pub mod pending_answers {
+    pub use lucidos_content::engine::pending_answers::{
+        await_answer, forget_answer, resolve_answer, AnswerRefusal, PendingAnswer, PendingAnswers,
+    };
+    pub type PendingCaptures = PendingAnswers<crate::engine::CaptureResult>;
+}
 pub mod pending_plugins;
 pub mod plan_lifecycle;
 pub mod ports;
 pub(crate) mod preferences;
 pub mod presence_tracker;
-pub mod prompt_footprint;
-pub(crate) mod proxy_wasm_host;
-pub mod proxy_wasm_signer;
+pub mod prompt_footprint {
+    pub use lucidos_core::ports::memory::{
+        file_older_than, judge_use, FootprintItem, FootprintLimits, FootprintSection, ItemKind,
+        ItemUsage, LastUse, McpThreadUse, SectionWhen, SystemPromptArea, UseEvidence, UseVerdict,
+        WorkspacePromptFootprint,
+    };
+}
 pub mod raw_credential_ask;
 pub mod read_request;
-pub mod release_notices;
-pub mod reviewed_heads;
+pub mod release_notices {
+    pub use crate::engine::ports::boot::{reported_release, running_release};
+    pub use lucidos_core::engine::boot_types::{
+        GuardExposure, NoticeCondition, NoticeItemState, NoticeState, NoticeView, ReleaseNotice,
+        ReleaseNoticeItem,
+    };
+}
 pub mod session_capture_sql;
 pub mod session_claim;
 pub mod session_claim_refusal;
@@ -173,15 +178,16 @@ pub mod summary_tree {
 }
 pub mod supervisor_respawn_sidecar;
 pub mod switch_estimate;
-pub mod text_search;
+pub mod text_search {
+    pub use lucidos_core::ports::memory::{TextSearchHit, TextSearchMode, TextSearchResponse};
+}
 pub mod thread_agent;
 pub mod thread_liveness;
 pub mod thread_search;
 pub mod thread_users;
-pub mod title_match;
-pub mod todo_consumer;
+pub use lucidos_events::engine::title_match;
 pub mod todo_state;
-pub mod tool_arg_entity_repair;
+pub use lucidos_llm::engine::tool_arg_entity_repair;
 pub mod triage_facts;
 pub mod triage_policy;
 pub mod trigger_group_writes;
@@ -192,10 +198,10 @@ pub mod undelivered_input;
 pub mod until_restored;
 pub mod user_only_message_delivery;
 pub mod user_profile;
-pub mod widget_fit;
-pub mod widget_fit_sessions;
-pub mod widget_guidance;
-pub mod widgets;
+pub use lucidos_content::engine::widget_fit;
+pub use lucidos_content::engine::widget_fit_sessions;
+pub use lucidos_content::engine::widget_guidance;
+pub use lucidos_content::engine::widgets;
 pub mod workspace_classification;
 pub mod workspace_deletion;
 pub mod workspace_directory;
@@ -204,19 +210,14 @@ pub mod worktree_cleanup;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use change_ops::bind_in_place_conflict_resolution;
-pub(crate) use change_ops::now_epoch_millis;
 // Re-exported for `api::claude_code`, which classifies an `apply_now` refusal
 // into an HTTP status by identity against this const (a 404 there means "no
 // live session" to the frontend, so misclassifying it runs the wrong fallback).
 pub use accepted_messages::chat_event_id_is_recorded;
 pub use change_ops::MERGE_OWNED_BY_RESOLVER_MESSAGE;
 pub use change_ops::SET_ASIDE_APPLY_REFUSAL;
-#[cfg(test)]
-pub(crate) use context::format_history_steps;
 pub use engine_impl::release_change_claim;
 pub use landing_lane::LaneRemoval;
-pub use main_check::CloseRefusal as MainCheckCloseRefusal;
-pub use main_check::MainCheckSnapshot;
 pub use message_events::emit_routing_failure;
 pub use thread_agent::thread_agent;
 pub use thread_agent::ThreadAgent;
@@ -561,7 +562,10 @@ impl ThreadHandle {
 /// Global counter for ThreadHandle generations.
 static THREAD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+pub mod projection_checkpoint;
+
 pub struct LucidosEngine {
+    pub projection_checkpoints: projection_checkpoint::ProjectionCheckpoints,
     agent_host: Arc<dyn agent_host::AgentHost>,
     pub agent_backend: Arc<dyn AgentBackend>,
     pub artifact_manager: ArtifactManager,
@@ -639,108 +643,11 @@ pub struct LucidosEngine {
     /// Is the workspace database answering, and if not, why? Only the background
     /// probe in `lucidos-engine-boot` writes it. `GET /api/v1/health`
     /// reads it per request, so an outage adds no latency to the endpoint the
-    /// gateway health-checks. See `engine::db_health` and ADR 0037.
-    database_health: db_health::DatabaseHealthCell,
-    /// Dev-only background-rebuild state driving the "new version available"
-    /// surface. Set by the Apply-triggered rebuild (Phase 2); read by
-    /// `GET /api/v1/engine/version-status`. Idle in packaged (no source rebuild).
-    /// See `engine/engine_version.rs`.
-    build_state: std::sync::RwLock<engine_version::BuildState>,
-    /// Whether newer builds of the checkout count as new versions, or this
-    /// engine stays pinned to its own (the e2e engine). Fixed at construction.
-    version_tracking: engine_version::VersionTracking,
-    /// Memoized "is a newer engine binary on disk?" verdict, keyed by the running
-    /// binary's last-seen mtime, so a status reader does not fork
-    /// `current_exe --build-id` every tick (mirrors the gateway's `UpdateCheck`).
-    update_check: std::sync::Mutex<engine_version::UpdateCheck>,
-    /// Throttled cache of "is the engine SOURCE behind HEAD with a
-    /// restart-requiring change pending?" (the `engine_source_matches_head` git
-    /// check). Status readers, the connected-page watcher and self-heal share it.
-    /// The underlying `git diff` runs at most
-    /// once per TTL regardless of client count. Dev-only; always false packaged.
-    /// See `engine_version::source_behind_head`.
-    source_behind_cache: std::sync::Mutex<engine_version::SourceBehindCache>,
-    /// Memoized "is the on-disk binary's commit an ANCESTOR of the running
-    /// engine's?" verdict, keyed by the on-disk build id. Answers the direction
-    /// question `update_available` needs — a DIFFERENT binary is only an update
-    /// when it isn't an older one — without forking `git merge-base` on every
-    /// version-status read. Dev-only. See
-    /// `engine_version::disk_binary_is_upgrade`.
-    disk_direction_cache: std::sync::Mutex<engine_version::DiskDirectionCache>,
-    /// Throttled cache of the commits a switch would bring (see
-    /// `engine_version::PendingCommits`), which the status toast lists while a
-    /// rebuild runs. Same reason as
-    /// `source_behind_cache`: version-status readers share the cached result because
-    /// this forks `git log`. Only read when a build is in flight or the source is
-    /// behind HEAD, so an idle workspace never populates it. Dev-only. See
-    /// `engine_version::pending_commits`.
-    pending_commits_cache: std::sync::Mutex<engine_version::PendingCommitsCache>,
-    /// Throttled HEAD cache shared by version-status and the self-heal budget.
-    /// Same TTL rationale as `source_behind_cache`. Dev-only.
-    /// See `engine_version::head_sha`.
-    head_sha_cache: std::sync::Mutex<engine_version::HeadShaCache>,
-    /// Self-heal bookkeeping: how many background rebuilds this engine has
-    /// auto-triggered for the current HEAD, so a genuinely broken `main` can't
-    /// spin builds forever (bounded per HEAD; reset when HEAD moves). Dev-only.
-    /// See `engine_version::self_heal_engine_version_if_needed`.
-    self_heal_state: std::sync::Mutex<engine_version::SelfHealState>,
-    /// The in-flight background rebuild task (dev): a later Apply joins it, an
-    /// explicit Rebuild restarts it. See `background_build`.
-    background_build: background_build::BackgroundBuild,
-    engine_build_runner: Box<dyn engine_version::EngineBuildRunner>,
-    /// Process group of THIS engine's in-flight rebuild, or 0 when none runs.
-    /// Published only while the build's `BuildProcessGroupGuard` is armed, so
-    /// it never names a group whose leader has been reaped.
-    build_process_group: std::sync::atomic::AtomicU32,
-    /// The router shares this path with `api::serve_frontend`.
-    /// In dev, frontend-only Apply swaps it without switching the engine.
-    /// A mixed change still requires a Switch (INV-A).
-    served_frontend: std::sync::OnceLock<Arc<std::sync::RwLock<PathBuf>>>,
+    /// gateway health-checks. See `lucidos_engine_boot::db_health_probe` and ADR 0037.
+    database_health: boot_types::DatabaseHealthCell,
     /// The built `/api/v1` router, with every layer a live request passes.
     /// See `engine::api_router`.
     api_router: std::sync::OnceLock<axum::Router>,
-    /// Commit captured at registration or swap, before a live dist can change.
-    activated_frontend_commit: std::sync::Mutex<Option<String>>,
-    /// Resolves when the latest `ServedFrontendCommitChanged` write lands.
-    /// The next write waits on it, so records keep swap order.
-    served_commit_write_done: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    /// The live frontend dir (`LUCIDOS_STATIC_DIR`) used to pin snapshots.
-    served_frontend_source: std::sync::OnceLock<PathBuf>,
-    /// Monotonic generation for served-frontend re-snapshots: coalesces rapid
-    /// frontend-only Applies (only the latest generation swaps) AND names the
-    /// snapshot subdir. Boot pins generation 0; the first refresh is generation 1.
-    frontend_refresh_generation: std::sync::atomic::AtomicU64,
-    /// Handle to the in-flight served-frontend refresh task, so a later Apply can
-    /// abort + supersede it. A snapshot is cheap to redo, unlike an engine build.
-    frontend_refresh_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// The generation and start time of the last applying frontend refresh.
-    /// It counts as in flight only while that generation is still current, so
-    /// a task the peer sync aborted cannot leave the indicator on. See
-    /// `engine::frontend_refresh::live_refresh_elapsed`.
-    frontend_refresh_started: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
-    frontend_build_watch_stopped:
-        std::sync::Mutex<Option<engine_version::FrontendBuildWatchStopped>>,
-    /// Has the worktree-pinned-frontend warning already fired this process? The
-    /// check runs on the ~10s peer-sync tick, so without this it would log every
-    /// tick forever. A field rather than a `static` so tests that build several
-    /// engines each get their own latch. See
-    /// `engine::frontend_refresh::warn_once_if_frontend_worktree_pinned`.
-    frontend_worktree_pin_warned: std::sync::atomic::AtomicBool,
-    /// Dev-only: the one supervised Vite dev server showing a coding-agent
-    /// worktree's frontend before Apply. One slot per workspace by design (see
-    /// `engine::frontend_preview`). Ephemeral by the statelessness rule: it is a
-    /// process handle, the child dies with this engine, and the on-disk sidecar
-    /// is what lets the NEXT engine reap an orphan rather than a claim to
-    /// restore. A `tokio` mutex because every operation on it awaits (spawn,
-    /// readiness probe, kill, wait).
-    frontend_preview: tokio::sync::Mutex<Option<frontend_preview::RunningPreview>>,
-    /// Serializes a WHOLE start or stop of the frontend preview, which the slot
-    /// mutex above cannot: a start releases the slot between stopping the old
-    /// preview, taking a port, spawning and waiting for readiness, so two
-    /// concurrent starts would both spawn and one child would be overwritten and
-    /// orphaned with nothing left tracking its pid. Separate from the slot rather
-    /// than held across it, because `stop` needs the slot too.
-    frontend_preview_lifecycle: tokio::sync::Mutex<()>,
     /// Device actor stashed at restart-REQUEST time and read by the
     /// graceful-shutdown boundary emit at ACTUAL teardown: the HTTP handler has
     /// the device, the SIGUSR1 signal handler does not. Present → a user asked
@@ -752,10 +659,10 @@ pub struct LucidosEngine {
     /// version* (`/api/v1/restart`) and the gateway's restart-intent notify
     /// (`/api/v1/internal/restart-intent`), which fires just before the picker's
     /// Restart / Stop signals this process. First writer wins. See
-    /// `engine_version::stash_first_restart_actor`.
+    /// `engine_impl::shutdown::stash_first_restart_actor`.
     restart_actor: std::sync::Mutex<Option<thread_events::MessageOrigin>>,
     /// The actor of the teardown currently under way: `restart_actor` above
-    /// taken ONCE by `engine_version::begin_teardown` and then readable for the
+    /// taken ONCE by `LucidosEngine::begin_teardown` and then readable for the
     /// rest of the process, by every `EngineShutdown` abort the teardown emits.
     ///
     /// `restart_actor` answers "did a user ask for this?", which is a question
@@ -819,19 +726,10 @@ pub struct LucidosEngine {
     /// across both the HTTP proxy and the `proxy_request` LLM tool so the
     /// handshake script runs once per expiry window regardless of caller.
     proxy_token_cache: Arc<proxy_token_cache::ProxyTokenCache>,
-    /// Compiled WASM signer modules (`data/auth-modules/<name>.wasm`)
-    /// loaded at startup. Keyed by file basename (without `.wasm`). Wrapped
-    /// in `RwLock` so the Phase-9 reload endpoint can swap the map atomically.
-    proxy_modules: Arc<
-        tokio::sync::RwLock<
-            std::collections::HashMap<String, Arc<proxy_wasm_signer::CompiledModule>>,
-        >,
-    >,
-    /// Shared wasmtime engine. Module compilation + per-request
-    /// instantiation must use the SAME engine (wasmtime forbids
-    /// cross-engine instantiation), so we hold it on the engine and hand
-    /// it out via `wasm_engine()`.
-    wasm_engine: Arc<wasmtime::Engine>,
+    /// Opaque slot holding `lucidos-api-proxy`'s `ProxyWasmState` (shared
+    /// wasmtime engine + compiled WASM signer modules). Owned by the
+    /// `lucidos-api-proxy` leaf so the kernel does not depend on `wasmtime`.
+    proxy_wasm_state: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// App UI captures waiting for an answer. `capture_app` / `refresh_app`
     /// insert one; `POST /api/v1/app-capture` resolves it.
     pub pending_captures: Arc<pending_answers::PendingCaptures>,
@@ -859,6 +757,8 @@ pub struct LucidosEngine {
     pub frontend_origin: std::sync::Mutex<Option<String>>,
     /// Active coding-agent sessions keyed by thread_id.
     pub agent_sessions: Arc<tokio::sync::Mutex<HashMap<Uuid, AgentSession>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    claim_wait_observer: std::sync::OnceLock<(Uuid, Arc<tokio::sync::Notify>)>,
     pub sign_in_contexts: sign_in_contexts::SignInContexts,
     /// The device and preferences block each coding-agent conversation last
     /// read. A cache: an empty map only costs one repeated block.
@@ -931,9 +831,6 @@ pub struct LucidosEngine {
     /// actor back out so `ChangeApplied` / `ChangeApplyFailed` carry the
     /// device that clicked Apply instead of collapsing to "Lucidos Engine".
     pub pending_apply_actors: pending_apply_actors::PendingApplyActors,
-    /// How long hardening and conflict resolution usually take, served to the
-    /// Changes panel and its apply toasts. A cache over the events table.
-    pub apply_estimates: Arc<apply_estimate::ApplyEstimateCache>,
     /// INVARIANT: An agent, demo, eval or e2e workspace. It never lands or checks
     /// main, whatever its settings say (ADR 0868).
     pub machine_made_workspace: bool,
@@ -1022,8 +919,9 @@ pub struct LucidosEngine {
     /// implementation.
     pub(crate) scheduler_service:
         std::sync::OnceLock<Arc<dyn lucidos_core::ports::scheduler::SchedulerService>>,
-    /// Root-registered Wave D ports (`lucidos-api-proxy`, `lucidos-tools`,
-    /// `lucidos-chat`, `lucidos-agent-loop`, `lucidos-agent-session`).
+    /// Root-registered Wave D/F ports (`lucidos-engine-boot`, `lucidos-api-proxy`,
+    /// `lucidos-tools`, `lucidos-chat`, `lucidos-agent-loop`, `lucidos-agent-session`).
+    pub(crate) boot_port: std::sync::OnceLock<Arc<dyn crate::engine::ports::boot::BootPort>>,
     pub(crate) proxy_port: std::sync::OnceLock<Arc<dyn crate::engine::ports::proxy::ProxyPort>>,
     pub(crate) tool_registry_port:
         std::sync::OnceLock<Arc<dyn crate::engine::ports::tools::ToolRegistryPort>>,
@@ -1104,8 +1002,9 @@ thread_local! {
 }
 
 /// What one read of the bus asks of a subscriber that mirrors a setting.
+#[doc(hidden)]
 #[derive(Debug, PartialEq)]
-enum MirrorRead<T> {
+pub enum MirrorRead<T> {
     /// Nothing this mirror cares about changed.
     Ignore,
     /// Refresh the mirror.
@@ -1126,7 +1025,8 @@ fn spawn_vertex_region_subscriber(
 
 /// Apply one read of the bus to the live Vertex region. Returns `false` once
 /// the bus closes.
-async fn follow_vertex_region(
+#[doc(hidden)]
+pub async fn follow_vertex_region(
     received: Result<event_bus::EmittedEvent, tokio::sync::broadcast::error::RecvError>,
     location: &crate::llm::vertex_defaults::LocationHandle,
     pool: &sqlx::PgPool,
@@ -1221,7 +1121,8 @@ fn spawn_models_registry_subscriber(
 
 /// Apply one read of the bus to the model registry. Returns `false` once the
 /// bus closes.
-async fn follow_models_table(
+#[doc(hidden)]
+pub async fn follow_models_table(
     received: Result<event_bus::EmittedEvent, tokio::sync::broadcast::error::RecvError>,
     registry: &crate::llm::model_registry::ModelRegistry,
     pool: &sqlx::PgPool,
@@ -1253,7 +1154,8 @@ async fn follow_models_table(
 /// `Some(label)` means rebuild, and the label names the source for the log.
 /// Everything else on the bus is ignored, including a preference the provider
 /// build never reads.
-fn provider_config_trigger(event: &event_bus::BusEvent) -> Option<String> {
+#[doc(hidden)]
+pub fn provider_config_trigger(event: &event_bus::BusEvent) -> Option<String> {
     use event_bus::{BusEvent, SystemEvent};
     match event {
         BusEvent::System(
@@ -1286,7 +1188,8 @@ fn provider_config_trigger(event: &event_bus::BusEvent) -> Option<String> {
 
 /// What one read of the bus asks of the provider subscriber. A rebuild carries
 /// the label of what changed, for the log.
-fn provider_config_read(
+#[doc(hidden)]
+pub fn provider_config_read(
     received: Result<event_bus::EmittedEvent, tokio::sync::broadcast::error::RecvError>,
 ) -> MirrorRead<String> {
     match received {
@@ -1413,7 +1316,8 @@ pub(crate) async fn swap_in_rebuilt_providers(
 /// the new path is absent — never merges, never clobbers. Filesystem errors
 /// are logged but non-fatal: the load step that follows surfaces a stale
 /// path as an empty module map.
-pub(crate) fn migrate_legacy_auth_modules_dir(workspace_path: &Path) {
+#[doc(hidden)]
+pub fn migrate_legacy_auth_modules_dir(workspace_path: &Path) {
     let legacy = workspace_path.join("data/artifacts/auth-modules");
     let new_dir = workspace_path.join("data/auth-modules");
     if !legacy.is_dir() {
@@ -1461,7 +1365,8 @@ pub use engine_impl::{mask_stored_events, ScriptRun};
 /// `processing_thread_ids - all_cc_thread_ids`. Idle coding-agent sessions stay in
 /// `active_threads` between turns, so the exclusion set must cover them or
 /// they get misclassified as chat threads.
-fn partition_chat_thread_ids(
+#[doc(hidden)]
+pub fn partition_chat_thread_ids(
     processing_thread_ids: &[Uuid],
     all_cc_thread_ids: &std::collections::HashSet<Uuid>,
 ) -> Vec<Uuid> {
@@ -1474,7 +1379,8 @@ fn partition_chat_thread_ids(
 
 /// What a caller gets when it wins admission for a thread: the turn's cancel
 /// token, its injection receiver, and the guard whose drop releases the thread.
-pub(crate) type ThreadRegistration = (
+#[doc(hidden)]
+pub type ThreadRegistration = (
     CancellationToken,
     mpsc::UnboundedReceiver<InjectedPrompt>,
     ThreadGuard,
@@ -1526,7 +1432,8 @@ impl Admission {
     /// The registration, or `None` when a turn already owns the thread. For a
     /// caller that coalesces instead of waiting, and so has no use for the
     /// blocking generation.
-    pub(crate) fn admitted(self) -> Option<ThreadRegistration> {
+    #[doc(hidden)]
+    pub fn admitted(self) -> Option<ThreadRegistration> {
         match self {
             Self::Admitted(registration) => Some(registration),
             Self::Busy { .. } => None,
@@ -1585,7 +1492,8 @@ pub fn try_register_thread(
 ///
 /// The evicted turn keeps unwinding with a stale generation, so its guard's
 /// drop no-ops and cannot remove the replacement.
-pub(crate) fn evict_and_register(
+#[doc(hidden)]
+pub fn evict_and_register(
     active_threads: &Arc<std::sync::Mutex<HashMap<Uuid, ThreadHandle>>>,
     completion_notify: &Arc<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Notify>>>>,
     thread_id: Uuid,
@@ -1628,7 +1536,8 @@ pub(crate) fn evict_and_register(
 /// **The budget is per HOLDER, not per caller.** Each time a different turn
 /// takes the thread, the wait starts again against that turn. A caller must
 /// not inherit impatience earned against work that has already finished.
-pub(crate) async fn admit_with_stuck_turn_eviction<F, Fut>(
+#[doc(hidden)]
+pub async fn admit_with_stuck_turn_eviction<F, Fut>(
     active_threads: &Arc<std::sync::Mutex<HashMap<Uuid, ThreadHandle>>>,
     completion_notify: &Arc<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Notify>>>>,
     thread_id: Uuid,
@@ -1707,7 +1616,8 @@ where
 /// already registered under the same `thread_id`, and a bare thread_id lookup
 /// would let the dying turn stamp its anchor over the live one. The next abort
 /// would then terminate the turn the user already abandoned.
-pub(crate) fn record_request_event_id(
+#[doc(hidden)]
+pub fn record_request_event_id(
     active_threads: &Arc<std::sync::Mutex<HashMap<Uuid, ThreadHandle>>>,
     thread_id: Uuid,
     generation: u64,
@@ -1729,7 +1639,8 @@ pub(crate) fn record_request_event_id(
 ///
 /// Call it BEFORE the read. Marked late, a row committed in between would be
 /// in neither the history nor an injection.
-pub(crate) fn record_history_read_begun(
+#[doc(hidden)]
+pub fn record_history_read_begun(
     active_threads: &Arc<std::sync::Mutex<HashMap<Uuid, ThreadHandle>>>,
     thread_id: Uuid,
     generation: u64,
@@ -1770,7 +1681,8 @@ pub enum RestOfSentence {
 ///   would make it read them twice.
 /// - A turn that has not taken `asked_turn` may still have it coalesced into
 ///   it, so it holds the words for that. Any other turn never hears of them.
-pub(crate) fn inject_the_rest_of_a_sentence(
+#[doc(hidden)]
+pub fn inject_the_rest_of_a_sentence(
     active_threads: &Arc<std::sync::Mutex<HashMap<Uuid, ThreadHandle>>>,
     thread_id: Uuid,
     asked_turn: Uuid,
@@ -1802,7 +1714,8 @@ pub enum OrphanAdmission {
 }
 
 /// Hand over a batch or install its re-run under the same lock.
-pub(crate) fn hand_over_or_admit(
+#[doc(hidden)]
+pub fn hand_over_or_admit(
     active_threads: &Arc<std::sync::Mutex<HashMap<Uuid, ThreadHandle>>>,
     completion_notify: &Arc<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Notify>>>>,
     thread_id: Uuid,
@@ -1982,93 +1895,21 @@ pub async fn emit_stuck_thread_eviction_abort(
     .await;
 }
 
-#[cfg(test)]
-#[path = "mod_tests/common.rs"]
-mod common;
+#[doc(hidden)]
+pub mod __accepted_messages_test_exports {
+    pub use super::accepted_messages::{
+        chat_event_id_is_recorded, lock, AcceptedMessages, REMEMBERED_FOR,
+    };
+}
 
-#[cfg(test)]
-#[path = "mod_tests/migration.rs"]
-mod migration_tests;
+#[doc(hidden)]
+pub mod __preferences_test_exports {
+    pub use super::preferences::{refuse_bad_value, PreferenceWriteOutcome};
+}
 
-#[cfg(test)]
-#[path = "mod_tests/provider_config_trigger.rs"]
-mod provider_config_trigger_tests;
-
-#[cfg(test)]
-#[path = "mod_tests/config_mirrors_after_lag.rs"]
-mod config_mirrors_after_lag_tests;
-
-#[cfg(test)]
-#[path = "mod_tests/lifecycle.rs"]
-mod lifecycle_tests;
-
-#[cfg(test)]
-#[path = "mod_tests/injection.rs"]
-mod injection_tests;
-
-#[cfg(test)]
-#[path = "mod_tests/restart_anchor.rs"]
-mod restart_anchor_tests;
-
-#[cfg(test)]
-#[path = "mod_tests/rest_of_sentence.rs"]
-mod rest_of_sentence_tests;
-
-#[cfg(test)]
-mod event_bus_engine_tests;
-
-#[cfg(test)]
-mod changes_reader_tests;
-
-#[cfg(test)]
-mod plugin_release_tests;
-
-#[cfg(test)]
-mod taken_back_message_tests;
-
-#[cfg(test)]
-mod session_scope_integration_tests;
-
-#[cfg(test)]
-mod resume_history_tests;
-
-#[cfg(test)]
-mod announced_surfaces_tests;
-#[cfg(test)]
-mod retired_question_tests;
-
-#[cfg(test)]
-mod model_call_trigger_tests {
-    use crate::engine::event_bus::EventBus;
-    use crate::engine::model_call::CallDetail;
-    use crate::engine::{AuxCapture, ContextPurpose};
-    use crate::test_support::{setup_test_db, teardown_test_db};
-
-    #[tokio::test]
-    async fn a_capture_stated_as_a_trigger_fire_stamps_its_row() {
-        let (pool, db) = setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-
-        AuxCapture::for_thread_or_home(&bus, None, ContextPurpose::Proxy)
-            .for_trigger_fire(Some("trg-hourly".into()))
-            .record_usage_detailed("gpt-5.4", 10, None, CallDetail::default())
-            .await;
-        crate::scheduler::user_tasks::ACTIVE_TRIGGER_ID
-            .scope("trg-ambient".into(), async {
-                AuxCapture::for_thread_or_home(&bus, None, ContextPurpose::Proxy)
-                    .record_usage_detailed("gpt-5.4", 10, None, CallDetail::default())
-                    .await;
-            })
-            .await;
-
-        let stamps: Vec<Option<String>> = sqlx::query_scalar(
-            "SELECT emitting_trigger_id FROM events \
-             WHERE event_type = 'ContextCaptured' ORDER BY sequence",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(stamps, vec![Some("trg-hourly".to_string()), None]);
-        teardown_test_db(&db).await;
-    }
+#[doc(hidden)]
+pub mod __session_entry_guard_test_exports {
+    pub use super::session_entry_guard::{
+        reap_entry, settle_dropped_session, Reaped, SessionEntryGuard,
+    };
 }

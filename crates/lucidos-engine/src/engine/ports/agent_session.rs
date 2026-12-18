@@ -57,6 +57,9 @@ use crate::engine::types::{
 use crate::engine::{release_change_claim, BuildRequest, LucidosEngine};
 use crate::runtime::InputWithdrawal;
 use crate::triggers::TriggerConfig;
+pub use lucidos_core::engine::permission::trigger_start::{
+    trigger_start_card, ALWAYS_ALLOW_TRIGGER_START_LABEL,
+};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -289,6 +292,7 @@ pub async fn lookup_pinned_cc_config_dir(
 pub struct AgentWaitAnswer {
     pub output: String,
     pub child_reports: Vec<ChildReport>,
+    pub duplicate_in_turn: bool,
 }
 
 #[derive(Debug)]
@@ -1202,6 +1206,7 @@ pub type FiredTrigger = (String, Option<String>);
 pub struct Provenance {
     pub root: SpawnRoot,
     pub fired_triggers: Vec<FiredTrigger>,
+    thread_ids: HashSet<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1426,6 +1431,7 @@ async fn walk_provenance(
     depth: usize,
     fired: &mut Vec<FiredTrigger>,
     pending: &mut BinaryHeap<Reverse<(usize, Uuid)>>,
+    thread_ids: &mut HashSet<Uuid>,
 ) -> SpawnRoot {
     let mut current = thread_id;
     let mut require_origin = depth > 0;
@@ -1434,6 +1440,7 @@ async fn walk_provenance(
         if !seen.insert(current) {
             break;
         }
+        thread_ids.insert(current);
         let read = match fetch_fired_triggers(pool, current).await {
             Ok(triggers) => {
                 for trigger in triggers {
@@ -1483,12 +1490,20 @@ pub async fn spawn_provenance(pool: &PgPool, thread_id: Uuid) -> Provenance {
     let mut seen = HashSet::new();
     let mut root = SpawnRoot::Refused(RefusedOrigin::Untraceable);
     let mut unattested_submitter = None;
+    let mut thread_ids = HashSet::new();
     while let Some(Reverse((depth, source))) = pending.pop() {
         if !seen.insert(source) {
             continue;
         }
-        let source_root =
-            walk_provenance(pool, source, depth, &mut fired_triggers, &mut pending).await;
+        let source_root = walk_provenance(
+            pool,
+            source,
+            depth,
+            &mut fired_triggers,
+            &mut pending,
+            &mut thread_ids,
+        )
+        .await;
         if matches!(
             source_root,
             SpawnRoot::Refused(_) | SpawnRoot::RefusedByCaller { .. }
@@ -1496,6 +1511,7 @@ pub async fn spawn_provenance(pool: &PgPool, thread_id: Uuid) -> Provenance {
             return Provenance {
                 root: source_root,
                 fired_triggers,
+                thread_ids,
             };
         }
         if source == thread_id {
@@ -1526,14 +1542,16 @@ pub async fn spawn_provenance(pool: &PgPool, thread_id: Uuid) -> Provenance {
     Provenance {
         root,
         fired_triggers,
+        thread_ids,
     }
 }
 
-pub fn spawn_refusal(
-    provenance: Provenance,
+fn spawn_refusal(
+    provenance: &Provenance,
     trigger_configs: &RwLock<HashMap<String, TriggerConfig>>,
+    granted_triggers: &HashSet<(String, String)>,
 ) -> Option<SpawnRefusal> {
-    let (root_trigger, unattested) = match provenance.root {
+    let (root_trigger, unattested) = match provenance.root.clone() {
         SpawnRoot::Owner => (None, None),
         SpawnRoot::Unattested(caller) => (None, Some(caller)),
         SpawnRoot::Refused(origin) => return Some(SpawnRefusal::Origin(origin)),
@@ -1545,34 +1563,56 @@ pub fn spawn_refusal(
             trigger_name,
         } => (Some((trigger_id, trigger_name)), None),
     };
-    root_trigger
-        .into_iter()
-        .chain(provenance.fired_triggers)
-        .find_map(|(trigger_id, trigger_name)| ungranted(trigger_id, trigger_name, trigger_configs))
-        .or(unattested.map(SpawnRefusal::Unattested))
+    let configs = trigger_configs.read().unwrap();
+    let mut missing_grant = None;
+    for (trigger_id, recorded_name) in root_trigger.iter().chain(&provenance.fired_triggers) {
+        let Some(config) = configs.get(trigger_id) else {
+            return Some(SpawnRefusal::DeletedTrigger {
+                trigger_id: trigger_id.clone(),
+                trigger_name: recorded_name
+                    .as_ref()
+                    .filter(|name| !name.trim().is_empty() && name.trim() != trigger_id)
+                    .cloned(),
+            });
+        };
+        if !config.coding_agent_grant
+            && !granted_triggers.contains(&(trigger_id.clone(), config.definition_digest()))
+        {
+            missing_grant.get_or_insert_with(|| SpawnRefusal::UngrantedTrigger {
+                trigger_id: trigger_id.clone(),
+                trigger_name: config.name.clone(),
+            });
+        }
+    }
+    unattested.map(SpawnRefusal::Unattested).or(missing_grant)
 }
 
-fn ungranted(
-    trigger_id: String,
-    trigger_name: Option<String>,
-    trigger_configs: &RwLock<HashMap<String, TriggerConfig>>,
-) -> Option<SpawnRefusal> {
-    let config = trigger_configs
-        .read()
-        .ok()
-        .and_then(|m| m.get(&trigger_id).cloned());
-    match config {
-        Some(c) if c.coding_agent_grant => None,
-        Some(c) => Some(SpawnRefusal::UngrantedTrigger {
-            trigger_name: c.name,
-            trigger_id,
-        }),
-        None => Some(SpawnRefusal::DeletedTrigger {
-            trigger_name: trigger_name
-                .filter(|name| !name.trim().is_empty() && name.trim() != trigger_id),
-            trigger_id,
-        }),
-    }
+async fn live_trigger_start_grants(
+    pool: &PgPool,
+    thread_ids: &HashSet<Uuid>,
+) -> Result<HashSet<(String, String)>, BoxError> {
+    use crate::engine::permission::{action_wire, LIVE_SQL};
+    let holders: Vec<String> = thread_ids.iter().map(Uuid::to_string).collect();
+    let grants = sqlx::query_as(&format!(
+        "SELECT DISTINCT p.breadth, choice.value->>'definition_digest'
+         FROM permissions p
+         JOIN events q ON q.thread_id = p.granted_in_thread_id
+              AND q.event_type = 'UserQuestionAsked'
+              AND q.payload->>'tool_use_id' = p.request_tool_use_id
+         CROSS JOIN LATERAL jsonb_each(q.payload->'permission_request'->'choices') choice
+         WHERE {live} AND action = $1 AND lifetime = $2 AND holder_kind = 'thread'
+           AND holder_id = ANY($3) AND holder_id = granted_in_thread_id::text
+           AND breadth IS NOT NULL AND pattern IS NULL
+           AND q.payload->'permission_request'->>'action' = $1
+           AND choice.value->>'definition_digest' IS NOT NULL",
+        live = *LIVE_SQL,
+    ))
+    .bind(action_wire(Action::StartTriggerCodingAgent)?)
+    .bind(Lifetime::ThisThread.wire())
+    .bind(holders)
+    .fetch_all(pool)
+    .await?;
+    Ok(grants.into_iter().collect())
 }
 
 pub async fn describe_spawn_refusal(
@@ -1580,7 +1620,17 @@ pub async fn describe_spawn_refusal(
     provenance: Provenance,
     trigger_configs: &RwLock<HashMap<String, TriggerConfig>>,
 ) -> Option<SpawnRefusal> {
-    let mut refusal = spawn_refusal(provenance, trigger_configs)?;
+    let mut refusal = spawn_refusal(&provenance, trigger_configs, &HashSet::new())?;
+    if matches!(refusal, SpawnRefusal::UngrantedTrigger { .. }) && !provenance.thread_ids.is_empty()
+    {
+        match live_trigger_start_grants(pool, &provenance.thread_ids).await {
+            Ok(granted) => refusal = spawn_refusal(&provenance, trigger_configs, &granted)?,
+            Err(error) => {
+                crate::log_legacy!("[SpawnGate] Could not read trigger start grants: {error}");
+                return Some(SpawnRefusal::Origin(RefusedOrigin::Untraceable));
+            }
+        }
+    }
     if let SpawnRefusal::DeletedTrigger {
         trigger_id,
         trigger_name,
@@ -1652,6 +1702,7 @@ pub async fn spawn_verdict(
         ProvenanceStep::Root(root) => Provenance {
             root,
             fired_triggers: Vec::new(),
+            thread_ids: HashSet::new(),
         },
         ProvenanceStep::Hop(thread_id) => spawn_provenance(pool, thread_id).await,
     };
@@ -1851,6 +1902,39 @@ pub trait AgentSessionPort: Send + Sync {
     );
 
     async fn begin_allowed_starts_on_startup(&self, engine: &Arc<LucidosEngine>);
+
+    async fn settle_trigger_start_answer(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        card_id: &str,
+    );
+
+    async fn settle_metered_billing_answer(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        card_id: &str,
+    );
+
+    #[allow(clippy::too_many_arguments)]
+    async fn gate_metered_billing_admission(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        origin_id: Uuid,
+        coding_agent: crate::runtime::CodingAgent,
+        model: Option<&str>,
+        explicit_effort: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    async fn retire_open_metered_billing_card(
+        &self,
+        engine: &LucidosEngine,
+        thread_id: Uuid,
+        new_model: &str,
+        actor: Option<MessageOrigin>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
 
     async fn withdraw_coding_agent_input(
         &self,

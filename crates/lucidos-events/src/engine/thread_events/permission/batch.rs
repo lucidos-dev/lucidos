@@ -54,6 +54,9 @@ pub enum BatchItem {
         option_label: String,
         /// SHA-256 of the card's question and options when the batch was built.
         card_digest: String,
+        /// The digest declared by the picked option when this batch was presented.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_digest: Option<String>,
         /// The plan this pick approves, when the thread waits on one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan: Option<PlanBinding>,

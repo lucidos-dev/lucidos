@@ -11,6 +11,7 @@ use super::AppState;
 use crate::core::prefs::COMMAND_GUARD_JUDGE;
 use crate::engine::aux_purpose::unresolved_judge;
 use crate::engine::event_bus::SystemEvent;
+use crate::engine::ports::boot::ResolveNoticeOutcome;
 use crate::engine::release_notices;
 use crate::engine::ContextPurpose;
 
@@ -25,7 +26,7 @@ fn running_release() -> Result<semver::Version, ApiError> {
     release_notices::running_release().map_err(ApiError::internal)
 }
 
-async fn notice_facts(state: &AppState) -> release_notices::NoticeFacts {
+async fn guard_exposure(state: &AppState) -> release_notices::GuardExposure {
     let unapproved_mcp_server = match state.engine.mcp_manager().list_servers().await {
         Ok(servers) => servers
             .iter()
@@ -48,17 +49,10 @@ async fn notice_facts(state: &AppState) -> release_notices::NoticeFacts {
             .await
             .is_some()
     };
-    let exposure = release_notices::GuardExposure {
+    release_notices::GuardExposure {
         unapproved_mcp_server,
         judge_unresolved,
-    };
-    release_notices::NoticeFacts::read(
-        &state.pool,
-        &state.workspace_path,
-        &state.engine.trigger_configs,
-        exposure,
-    )
-    .await
+    }
 }
 
 async fn list(
@@ -71,14 +65,12 @@ pub(super) async fn read_notices(
     state: &AppState,
 ) -> Result<release_notices::NoticeView, ApiError> {
     let running = running_release()?;
-    let facts = notice_facts(state).await;
-    let cursor = release_notices::stored_cursor(&state.pool).await;
-    Ok(release_notices::view(
-        release_notices::all(),
-        &running,
-        &facts,
-        cursor.as_deref(),
-    ))
+    let exposure = guard_exposure(state).await;
+    state
+        .engine
+        .read_release_notices(&running, exposure)
+        .await
+        .map_err(ApiError::internal)
 }
 
 #[derive(Deserialize)]
@@ -93,25 +85,23 @@ async fn resolve(
     Json(body): Json<ResolveRequest>,
 ) -> Result<Json<release_notices::NoticeView>, ApiError> {
     let running = running_release()?;
-    let notices = release_notices::all();
-    if !notices.iter().any(|n| n.id == body.id) {
-        return Err(ApiError::not_found(format!(
-            "no release notice with id {:?} in this build",
-            body.id
-        )));
-    }
     let actor = crate::api::actor::require_user_actor(&headers, &state.pool, None).await?;
-    let facts = notice_facts(&state).await;
-    let moved = release_notices::resolve(
-        &state.pool,
-        notices,
-        &running,
-        &facts,
-        &body.id,
-        body.shown_ids.as_deref(),
-    )
-    .await
-    .map_err(ApiError::db)?;
+    let exposure = guard_exposure(&state).await;
+    let outcome = state
+        .engine
+        .resolve_release_notice(&running, &body.id, body.shown_ids.as_deref(), exposure)
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::db)?;
+    let moved = match outcome {
+        ResolveNoticeOutcome::UnknownId => {
+            return Err(ApiError::not_found(format!(
+                "no release notice with id {:?} in this build",
+                body.id
+            )));
+        }
+        ResolveNoticeOutcome::Moved(moved) => moved,
+    };
     if moved {
         state
             .engine

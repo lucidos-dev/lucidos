@@ -5,8 +5,8 @@ use std::sync::{Arc, Weak};
 use lucidos_core::core::agent_sandbox::Sandbox;
 use lucidos_core::core::event_hooks::{
     effective_timeout, ArmedHook, EventHookAsker, HookAsk, HookChoice, HookChoiceContext,
-    HookDefinition, HookListing, HookVerdict, PendingEvent, Refusal, RefusalCause,
-    HOOK_CHOICE_LIMIT, HOOK_CHOICE_QUERY_LIMIT,
+    HookDefinition, HookListing, HookVerdict, ObservingPreflight, PendingEvent, Refusal,
+    RefusalCause, HOOK_CHOICE_LIMIT, HOOK_CHOICE_QUERY_LIMIT,
 };
 use lucidos_core::core::event_subscription::EventSubscription;
 use lucidos_engine::engine::LucidosEngine;
@@ -20,6 +20,7 @@ pub struct WorkspaceHookAsker {
     engine: Weak<LucidosEngine>,
     serving: watch::Receiver<bool>,
     choice_slots: tokio::sync::Semaphore,
+    preflight_slots: tokio::sync::Semaphore,
 }
 
 impl WorkspaceHookAsker {
@@ -29,6 +30,7 @@ impl WorkspaceHookAsker {
             engine: Arc::downgrade(engine),
             serving,
             choice_slots: tokio::sync::Semaphore::new(4),
+            preflight_slots: tokio::sync::Semaphore::new(4),
         }
     }
 }
@@ -46,12 +48,28 @@ async fn change_context(engine: &LucidosEngine, pending: &PendingEvent) -> Optio
         lucidos_engine::engine::change_ops::load_apply_kind_context(engine.pool(), Some(thread_id))
             .await
             .kind;
-    let marker = engine.plan_marker_snapshot(repo_root, branch_name).await;
-    let landing_files = if is_apply {
-        engine.landing_files(repo_root, branch_name).await
-    } else {
-        serde_json::from_value(pending.payload["files"].clone()).ok()
+    let rev = pending.payload["snapshot_sha"]
+        .as_str()
+        .or_else(|| pending.payload["commit_sha"].as_str());
+    let marker = match rev {
+        Some(sha) => {
+            lucidos_core::engine::git_ops::plan_marker_snapshot_at_commit(
+                engine.pool(),
+                repo_root,
+                branch_name,
+                sha,
+            )
+            .await
+        }
+        None => engine.plan_marker_snapshot(repo_root, branch_name).await,
     };
+    let files: Option<Vec<String>> = serde_json::from_value(pending.payload["files"].clone()).ok();
+    let landing_files =
+        if files.is_none() && is_apply && pending.payload.get("snapshot_sha").is_none() {
+            engine.landing_files(repo_root, branch_name).await
+        } else {
+            files
+        };
     Some(lucidos_engine::engine::change_ops::change_plan_context(
         kind,
         &marker,
@@ -59,16 +77,72 @@ async fn change_context(engine: &LucidosEngine, pending: &PendingEvent) -> Optio
     ))
 }
 
+fn unavailable_refusal(reason: String) -> Refusal {
+    Refusal::new(RefusalCause::Unavailable, reason, None)
+}
+
+async fn mask_refusal(pool: &sqlx::PgPool, slug: &str, refusal: &mut Refusal) {
+    match lucidos_engine::engine::engine_impl::stored_secret_values(pool).await {
+        Ok(secrets) => {
+            refusal.mask_text(|text| lucidos_core::core::redact_subprocess_output(text, &secrets));
+        }
+        Err(_) => {
+            refusal.reason = match refusal.cause {
+                RefusalCause::Changed => format!(
+                    "The hook '{slug}' changed or is no longer valid. The owner arms it again or disarms it."
+                ),
+                _ => format!("The hook '{slug}' could not be asked."),
+            };
+            refusal.detail = None;
+            refusal.reenter_prompt = None;
+            refusal.action = None;
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl EventHookAsker for WorkspaceHookAsker {
+    async fn preflight_observing(
+        &self,
+        hook: &ArmedHook,
+        pending: &PendingEvent,
+    ) -> ObservingPreflight {
+        let Some(engine) = self.engine.upgrade() else {
+            return ObservingPreflight::Matches;
+        };
+        let Ok(slot) = self.preflight_slots.acquire().await else {
+            return ObservingPreflight::Matches;
+        };
+        let workspace = engine.workspace_path().to_path_buf();
+        let slug = hook.slug.clone();
+        let expected_hash = hook.content_hash.clone();
+        let inspected = tokio::task::spawn_blocking(move || {
+            inspect_observing_hook(&workspace, &slug, &expected_hash)
+        })
+        .await;
+        drop(slot);
+        match inspected {
+            Ok(Ok(definition)) => {
+                if condition_matches(&definition, pending) {
+                    ObservingPreflight::Matches
+                } else {
+                    ObservingPreflight::Skipped
+                }
+            }
+            Ok(Err(mut refusal)) => {
+                mask_refusal(engine.pool(), &hook.slug, &mut refusal).await;
+                ObservingPreflight::Changed(refusal.reason)
+            }
+            Err(_) => ObservingPreflight::Matches,
+        }
+    }
+
     async fn ask(&self, ask: HookAsk<'_>) -> HookVerdict {
         let slug = ask.hook.slug.as_str();
         let unavailable = |why: String| {
-            HookVerdict::Refused(Refusal {
-                cause: RefusalCause::Unavailable,
-                reason: format!("The hook '{slug}' could not be asked: {why}"),
-                detail: None,
-            })
+            HookVerdict::Refused(unavailable_refusal(format!(
+                "The hook '{slug}' could not be asked: {why}"
+            )))
         };
         let Some(engine) = self.engine.upgrade() else {
             return unavailable("the engine is stopping.".to_string());
@@ -76,7 +150,10 @@ impl EventHookAsker for WorkspaceHookAsker {
         let workspace = engine.workspace_path();
         let (staged, definition) = match checked_copy(workspace, ask.hook) {
             Ok(checked) => checked,
-            Err(refusal) => return HookVerdict::Refused(refusal),
+            Err(mut refusal) => {
+                mask_refusal(engine.pool(), slug, &mut refusal).await;
+                return HookVerdict::Refused(refusal);
+            }
         };
         if !condition_matches(&definition, ask.pending) {
             return HookVerdict::Skipped;
@@ -108,18 +185,31 @@ impl EventHookAsker for WorkspaceHookAsker {
             definition.arguments.keys().map(String::as_str),
         );
         let mut pending = Cow::Borrowed(ask.pending);
-        if let Some(context) = change_context(&engine, &pending).await {
-            pending.to_mut().payload["change_context"] = context;
+        if pending.payload.get("change_context").is_none() {
+            if let Some(context) = change_context(&engine, &pending).await {
+                pending.to_mut().payload["change_context"] = context;
+            }
         }
         let input = match HookInput::read(engine.pool(), &pending, &arguments, &creations, &replies)
             .await
         {
             Ok(input) => input,
-            Err(e) => return unavailable(e),
+            Err(e) => {
+                let mut refusal =
+                    unavailable_refusal(format!("The hook '{slug}' could not be asked: {e}"));
+                mask_refusal(engine.pool(), slug, &mut refusal).await;
+                return HookVerdict::Refused(refusal);
+            }
         };
         let sandbox = match Sandbox::resolve(engine.pool(), workspace).await {
             Ok(sandbox) => sandbox,
-            Err(e) => return unavailable(format!("its sandbox could not be set up: {e}")),
+            Err(e) => {
+                let mut refusal = unavailable_refusal(format!(
+                    "The hook '{slug}' could not be asked: its sandbox could not be set up: {e}"
+                ));
+                mask_refusal(engine.pool(), slug, &mut refusal).await;
+                return HookVerdict::Refused(refusal);
+            }
         };
         let env = engine
             .build_event_hook_env_vars(ask.chain_depth, slug)
@@ -238,18 +328,53 @@ impl EventHookAsker for WorkspaceHookAsker {
     }
 }
 
+fn inspect_observing_hook(
+    workspace: &Path,
+    slug: &str,
+    expected_hash: &str,
+) -> Result<HookDefinition, Refusal> {
+    let changed = |why: String| {
+        Refusal::new(
+            RefusalCause::Changed,
+            format!("The hook '{slug}' {why} The owner arms it again or disarms it."),
+            None,
+        )
+    };
+    let root = crate::hooks_root(workspace).map_err(|why| {
+        Refusal::new(
+            RefusalCause::Changed,
+            format!("The hook '{slug}' could not be asked: {why}"),
+            None,
+        )
+    })?;
+    match crate::load(&root, slug.to_string()) {
+        HookListing::Valid {
+            definition,
+            content_hash,
+            ..
+        } if content_hash == expected_hash => Ok(definition),
+        HookListing::Valid { .. } => Err(changed("changed since the owner armed it.".to_string())),
+        HookListing::Invalid { problems, .. } => Err(changed(format!(
+            "is no longer valid: {}",
+            problems.join(" ")
+        ))),
+    }
+}
+
 fn checked_copy(
     workspace: &Path,
     armed: &ArmedHook,
 ) -> Result<(StagedHook, HookDefinition), Refusal> {
     let staged = StagedHook::stage(workspace, &armed.slug)?;
-    let changed = |why: String| Refusal {
-        cause: RefusalCause::Changed,
-        reason: format!(
-            "The hook '{}' {why} The owner arms it again or disarms it.",
-            armed.slug
-        ),
-        detail: None,
+    let changed = |why: String| {
+        Refusal::new(
+            RefusalCause::Changed,
+            format!(
+                "The hook '{}' {why} The owner arms it again or disarms it.",
+                armed.slug
+            ),
+            None,
+        )
     };
     match crate::load(staged.root(), armed.slug.clone()) {
         HookListing::Valid {
@@ -284,11 +409,11 @@ fn verdict_of(definition: &HookDefinition, answer: HookAnswer) -> HookVerdict {
                 choices_timeout_secs: effective_timeout(definition.timeout_secs).as_secs(),
                 choices: choices.unwrap_or_default(),
             },
-            None => HookVerdict::Refused(Refusal {
-                cause: RefusalCause::InvalidAnswer,
-                reason: format!("The hook asked for the undeclared argument '{argument}'."),
-                detail: None,
-            }),
+            None => HookVerdict::Refused(Refusal::new(
+                RefusalCause::InvalidAnswer,
+                format!("The hook asked for the undeclared argument '{argument}'."),
+                None,
+            )),
         },
         HookAnswer::Refuse(refusal) => HookVerdict::Refused(refusal),
     }

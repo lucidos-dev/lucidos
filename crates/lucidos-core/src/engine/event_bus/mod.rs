@@ -23,6 +23,7 @@ enum ThreadAppendEffect<'a> {
     },
     Mutation(ThreadMutation),
     TriggerWrite(Box<SystemEvent>),
+    QuestionOptionEvents(Vec<SystemEvent>),
     /// The domain events an allowing *event hook* returned (ADR 0746).
     HookReturned {
         events: Vec<SystemEvent>,
@@ -333,10 +334,11 @@ pub(crate) mod card_slot;
 pub use card_slot::{prompt_resolution_id, CardSlotTaken};
 mod diagnostic_bundles;
 mod domain_events;
+pub use domain_events::validate_question_option_events;
 mod draft_submission;
 mod hook_gate;
 mod parked_hook_start;
-pub use hook_gate::{Asked, HookRefusal};
+pub use hook_gate::{Asked, AskedLaneLanding, HookRefusal};
 pub use parked_hook_start::ParkHookStart;
 mod internal_faults;
 mod ordinary_submission;
@@ -1623,6 +1625,87 @@ impl EventBus {
         .await
     }
 
+    /// Persist an answer and the events bound to its concrete picks together.
+    pub async fn emit_card_answer(
+        &self,
+        thread_id: Uuid,
+        event: ThreadEvent,
+        meta: EventMeta,
+        placement: Option<(
+            Option<crate::engine::thread_events::input_order::InputPosition>,
+            Option<i64>,
+        )>,
+        option_events: Vec<crate::engine::thread_events::OptionDomainEvent>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let ThreadEvent::UserQuestionAnswered { answer, .. } = &event else {
+            return Err("question_answer_required".into());
+        };
+        let depth = thread_emit_depth(thread_id);
+        let effect = if option_events.is_empty() {
+            None
+        } else {
+            if !matches!(
+                answer,
+                AnswerKind::Selected { .. } | AnswerKind::MultiSelected { .. }
+            ) {
+                return Err("An option event requires a concrete pick.".into());
+            }
+            let Some(actor @ crate::engine::thread_events::MessageOrigin::Device { .. }) =
+                meta.actor.as_ref()
+            else {
+                return Err(
+                    "Only a verified device can pick an option that records an event.".into(),
+                );
+            };
+            let events = option_events
+                .into_iter()
+                .map(|event| domain_events::option_event(event, actor, depth))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(ThreadAppendEffect::QuestionOptionEvents(events))
+        };
+        Ok(self
+            .append_thread_events_with_question(
+                thread_id,
+                vec![(event, meta)],
+                depth,
+                current_trigger_id(),
+                placement,
+                effect,
+            )
+            .await?
+            .is_some())
+    }
+
+    pub async fn emit_question_with_permission_grant(
+        &self,
+        thread_id: Uuid,
+        answer: (ThreadEvent, EventMeta),
+        placement: Option<(
+            Option<crate::engine::thread_events::input_order::InputPosition>,
+            Option<i64>,
+        )>,
+        grant: ThreadEvent,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let (answer, meta) = answer;
+        if !matches!(answer, ThreadEvent::UserQuestionAnswered { .. })
+            || !matches!(grant, ThreadEvent::PermissionGranted { .. })
+        {
+            return Err("a permission grant requires a card answer".into());
+        }
+        let grant_meta = EventMeta::with_actor(meta.actor.clone());
+        Ok(self
+            .append_thread_events_with_question(
+                thread_id,
+                vec![(answer, meta), (grant, grant_meta)],
+                thread_emit_depth(thread_id),
+                current_trigger_id(),
+                placement,
+                None,
+            )
+            .await?
+            .is_some())
+    }
+
     /// Record a trigger write with the card that requests or authorizes it.
     /// Both events use the usual projection and broadcast paths after one commit.
     pub async fn emit_question_with_trigger_write(
@@ -2005,15 +2088,35 @@ impl EventBus {
             // cannot post records nothing.
             if let ThreadEvent::UserQuestionAsked {
                 tool_use_id,
+                options,
                 permission_request,
+                owner_approval,
+                hook_input,
+                prepared_card,
                 ..
             } = &te
             {
+                validate_question_option_events(options)?;
+                let emits = options.iter().any(|option| option.emits.is_some());
+                if emits
+                    && (permission_request.is_some()
+                        || owner_approval.is_some()
+                        || hook_input.is_some())
+                {
+                    return Err("Option events require an ordinary question card.".into());
+                }
                 let waits_for_turn_end = permission_request
                     .as_ref()
                     .is_some_and(|request| request.waits_for_turn_end());
-                match card_slot::admit_question(&mut tx, thread_id, tool_use_id, waits_for_turn_end)
-                    .await?
+                match card_slot::admit_question(
+                    &mut tx,
+                    thread_id,
+                    tool_use_id,
+                    waits_for_turn_end,
+                    emits,
+                    prepared_card.as_deref(),
+                )
+                .await?
                 {
                     card_slot::CardAdmission::Post => {}
                     card_slot::CardAdmission::Queue(card_slot::QueueReason::TurnRunning) => {
@@ -2056,6 +2159,11 @@ impl EventBus {
                 {
                     return Err("question_queued".into());
                 }
+                if matches!(&effect, Some(ThreadAppendEffect::QuestionOptionEvents(_)))
+                    && !card_slot::is_open_question(&mut tx, thread_id, tool_use_id).await?
+                {
+                    return Err("The question changed or is no longer open.".into());
+                }
                 // The owner answers open cards oldest first.
                 if answer.is_a_reply()
                     && crate::engine::question_park_sql::card_waits_behind_older(
@@ -2067,9 +2175,21 @@ impl EventBus {
                 {
                     return Err("card_waits_behind_older".into());
                 }
+                if answer.is_a_reply()
+                    && crate::engine::question_park_sql::trigger_start_overtaken(
+                        &mut tx,
+                        thread_id,
+                        tool_use_id,
+                    )
+                    .await?
+                {
+                    return Err("The coding-agent start has already moved on.".into());
+                }
             }
 
-            if let Some((position, expected_epoch)) = question {
+            if let Some((position, expected_epoch)) =
+                question.filter(|_| matches!(te, ThreadEvent::UserQuestionAnswered { .. }))
+            {
                 use crate::engine::thread_events::input_order::InputAdmission;
                 let ThreadEvent::UserQuestionAnswered {
                     answer, compose, ..
@@ -2143,6 +2263,15 @@ impl EventBus {
             } else {
                 load_archive_input_sample(&mut tx, thread_id).await?
             };
+            projection::project_open_cards(
+                &mut tx,
+                thread_id,
+                event_id,
+                seq,
+                &te,
+                &resolved_in_batch,
+            )
+            .await?;
             let (side_effects, affected_ancestors) = self
                 .update_thread_projection(&mut tx, thread_id, &te, &meta)
                 .await?;
@@ -2254,7 +2383,10 @@ impl EventBus {
                 system_events.push(*event);
                 None
             }
-            Some(ThreadAppendEffect::HookReturned { events, .. }) => {
+            Some(
+                ThreadAppendEffect::QuestionOptionEvents(events)
+                | ThreadAppendEffect::HookReturned { events, .. },
+            ) => {
                 system_events.extend(events);
                 None
             }
@@ -2808,4 +2940,4 @@ impl EventEmitter for MockEventBus {
 #[path = "../event_bus_projection.rs"]
 mod projection;
 #[doc(hidden)]
-pub use projection::write_thread_title;
+pub use projection::{project_open_cards, write_thread_title};

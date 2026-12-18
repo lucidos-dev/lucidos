@@ -15,7 +15,7 @@
 # NOTE (2026-06-24): the PRIMARY orphan-prevention is now graceful engine
 # teardown — on cancel/shutdown the engine SIGTERMs the CC process group and
 # waits before SIGKILL so the Playwright runner closes its own (detached)
-# browsers (see crates/lucidos-engine/src/runtime/spawn_env.rs ::
+# browsers (see crates/lucidos-agent-runtime/src/runtime/spawn_env.rs ::
 # graceful_kill_child_process_group, and ADR 0014's 2026-06-24 addendum). This
 # reaper is the macOS last-resort BACKSTOP for browsers that still slip through
 # (macOS has no PR_SET_PDEATHSIG / cgroup guarantee). It is deliberately NOT

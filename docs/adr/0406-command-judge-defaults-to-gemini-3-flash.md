@@ -2,6 +2,7 @@
 
 - **Status**: Accepted; its default clauses are superseded by [0515](0515-model-defaults-move-to-current-cheaper-models.md)
 - **Date**: 2026-10-09
+- **Amended by**: [0903](0903-promote-gemini-4-hydrogen.md), which promotes Gemini 4 Hydrogen at low and widens the short-call budget
 
 ## Context
 

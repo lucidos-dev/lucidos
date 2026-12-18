@@ -279,3 +279,36 @@ async fn a_page_carries_the_card_size_picked_behind_it() {
     let unpaged = snapshot(thread_id, &[]).await;
     assert!(unpaged.get("cardSizes").is_none(), "unpaged sends none");
 }
+
+#[tokio::test]
+async fn a_page_carries_the_last_coding_agent_started_behind_it() {
+    let pool = pool().await;
+    let thread_id = seed_thread(&pool, 12).await;
+    sqlx::query(
+        "UPDATE events SET event_type = 'SessionStarted', \
+         payload = '{\"coding_agent\":\"claude-code\"}'::jsonb \
+         WHERE thread_id = $1 AND payload->>'text' = 'message 0'",
+    )
+    .bind(thread_id)
+    .execute(&pool)
+    .await
+    .expect("first session");
+    sqlx::query(
+        "UPDATE events SET event_type = 'SessionStarted', \
+         payload = '{\"coding_agent\":\"pi\"}'::jsonb \
+         WHERE thread_id = $1 AND payload->>'text' = 'message 5'",
+    )
+    .bind(thread_id)
+    .execute(&pool)
+    .await
+    .expect("second session behind page");
+
+    let body = snapshot(thread_id, &[("limit", "4".into())]).await;
+    assert_eq!(body["priorCodingAgent"], "pi");
+
+    let unpaged = snapshot(thread_id, &[]).await;
+    assert!(
+        unpaged.get("priorCodingAgent").is_none(),
+        "unpaged sends none"
+    );
+}

@@ -50,13 +50,14 @@ const NO_MEMORY_FILES_RULE: &str = "NEVER WRITE A CODING-AGENT MEMORY FILE: Do n
     for agents goes in `CLAUDE.md` or `.claude/rules/`; a workspace fact goes in the \
     workspace's own knowhow, written with `lucidos data write knowhow/<topic>/<name>.md`.";
 
-const APPLY_RESTART_RULE: &str = "APPLY/RESTART: After your session ends, your commits sit \
-    as a pending change on this thread. The user explicitly clicks Apply to merge your branch into \
-    main — nothing happens automatically. The button label is \"Apply\" (no restart needed) or \
+const APPLY_RESTART_RULE: &str = "APPLY/RESTART: When your session ends, Lucidos proposes your \
+    commits as a pending change; the user clicks Apply to merge into main. While required \
+    hardening is incomplete or reviews/tasks run, Lucidos withholds it — never call it \"pending Apply\".\n\n\
+    The button label is \"Apply\" (no restart needed) or \
     \"Apply*\" (restart needed); the engine derives this from the touched files. ANY \
     of these triggers restart: a non-test `.rs` file, `Cargo.toml`, `Cargo.lock`, a `.sql` \
     migration under `migrations/`, an SDK bundle source under `packages/lucidos-sdk/`, any \
-    non-test, non-doc file in `crates/lucidos-engine/`, `crates/lucidos-gateway/` or `crates/lucidos-cli/` \
+    non-test, non-doc file in `crates/lucidos-engine/`, `crates/lucidos-gateway*/` or `crates/lucidos-cli/` \
     (e.g. `crates/lucidos-api/src/api/sdk_iframe.css`, `sdk_iframe_audio.js`), or a file a \
     binary embeds (`crates/lucidos-app/src/styles/global/shared-components.css`, `index.html`, \
     the fonts). Frontend-only edits (TypeScript/CSS outside those) do NOT trigger restart.\n\n\
@@ -138,8 +139,8 @@ const BACKGROUND_PROCESS_RULE: &str = "BACKGROUND PROCESSES DON'T SURVIVE A TURN
     FOREGROUND, for what surely finishes in about 3 minutes: set `timeout: 240000` EXPLICITLY \
     (the 120000 ms DEFAULT cuts a build at 2 minutes). Overrunning it kills the command. POLLED BACKGROUND TASK, for longer work: `lucidos background-task \
     run --poll --description \"<what it is>\" -- '<cmd>'` runs it in your worktree. Then \
-    `lucidos background-task wait <id>` (foreground, `timeout: 240000`) returns within 230 s \
-    with the new output; re-issue it until finished. If your turn ends first, its finish \
+    `lucidos background-task wait <id>` (foreground, `timeout: 240000`) returns within 230 s; \
+    emit ONE wait per assistant message until finished. If your turn ends first, its finish \
     re-opens the thread. WATCHED BACKGROUND TASK, for an open-ended \
     wait such as a held lock: the same `run` without `--poll` arms an event wait. Name the work in the \
     user's words (\"the full e2e suite\"): the waiting row shows it. On `watched`, say what you \
@@ -790,10 +791,9 @@ pub(super) fn worktree_system_prompt(workspace_name: &str) -> String {
          {raise_findings}\n\n\
          {apply_confirmation}\n\n\
          {background_process}\n\n\
-         SESSION SUMMARY: After hardening completes, output a structured summary of what \
-         was implemented in this session. List each change with its status (committed, applied, \
-         pending). Include file names and brief descriptions. This is the last thing you output \
-         before finishing.\n\n\
+         SESSION SUMMARY: Output this last, only when finished (after required hardening \
+         completes, not while waiting on reviews or background tasks). List each change with file \
+         names, brief descriptions, and status (committed, applied, pending).\n\n\
          CRITICAL: Never run `exit` as a bash command. If the user asks you to exit or stop, \
          simply say goodbye and finish your response — the Lucidos engine manages your lifecycle. \
          Running `exit` in bash can crash the host application.{process_safety}",
@@ -1110,9 +1110,6 @@ pub fn coding_agent_prompt_fixtures(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::merge_prompts::{
-        build_lane_catch_up_prompt, build_lane_thread_prompt, build_merge_prompt, LaneMemberBrief,
-    };
 
     fn stub_default_rules() -> crate::runtime::agent_driver::AgentPromptRules {
         crate::runtime::agent_driver::AgentPromptRules {
@@ -1515,55 +1512,6 @@ mod tests {
         }
     }
 
-    fn lane_member<'a>(title: &'a str, sha: &'a str) -> LaneMemberBrief<'a> {
-        LaneMemberBrief {
-            title,
-            summary: "Adds the thing.\n\nLonger notes nobody needs here.",
-            branch: "lucidos-claude-code-repo-lucidos-x",
-            snapshot_sha: sha,
-        }
-    }
-
-    #[test]
-    fn lane_prompt_merges_each_member_as_its_own_landing_merge_in_order() {
-        let prompt = build_lane_thread_prompt(&[
-            lane_member("First fix", "aaa111"),
-            lane_member("Owner's tweak", "bbb222"),
-        ]);
-        let first = prompt
-            .find("git merge --no-ff aaa111 -m 'Land: First fix'")
-            .expect("the first member merges its snapshot");
-        let second = prompt
-            .find(r"git merge --no-ff bbb222 -m 'Land: Owner'\''s tweak'")
-            .expect("a quote in a title stays one shell word");
-        assert!(first < second, "lane order: {prompt}");
-        assert!(prompt.contains("These 2 changes"));
-        assert!(prompt.contains("What it does: Adds the thing."));
-        assert!(!prompt.contains("Longer notes"), "only the first paragraph");
-        assert_eq!(prompt.matches("/harden").count(), 1, "{prompt}");
-        assert!(prompt.contains("question tool"));
-        assert!(prompt.contains("Never rebase"));
-        assert!(prompt.contains("never touch a source thread's worktree"));
-    }
-
-    #[test]
-    fn lane_prompt_for_one_member_reads_singular() {
-        let prompt = build_lane_thread_prompt(&[lane_member("Only fix", "ccc333")]);
-        assert!(prompt.starts_with("This change would not merge cleanly"));
-        assert!(prompt.contains("git merge --no-ff ccc333 -m 'Land: Only fix'"));
-    }
-
-    #[test]
-    fn lane_catch_up_prompt_names_main_and_its_new_commits() {
-        let commits: Vec<String> = (0..25).map(|n| format!("c{n} Land: change {n}")).collect();
-        let prompt = build_lane_catch_up_prompt("mainsha", &commits);
-        assert!(prompt.contains("- c0 Land: change 0"));
-        assert!(!prompt.contains("c24"), "the list is bounded");
-        assert!(prompt.contains("- and 5 more"));
-        assert!(prompt.contains("git merge --no-ff mainsha -m 'Catch up with main'"));
-        assert!(prompt.contains("end your turn"));
-    }
-
     #[test]
     fn lane_system_prompt_keeps_the_landing_merges_and_asks_for_judgment() {
         let prompt = lane_thread_system_prompt();
@@ -1571,47 +1519,6 @@ mod tests {
         assert!(prompt.contains("Never rebase"));
         assert!(prompt.contains("/harden"));
         assert!(prompt.contains("landing merge"));
-    }
-
-    #[test]
-    fn merge_prompt_lucidos_source_keeps_harden_without_fixed_suites() {
-        let prompt = build_merge_prompt("main", None, Some("desc"), false);
-        assert!(prompt.contains("git merge main"));
-        assert!(prompt.contains("/harden"));
-        assert!(prompt.contains("desc"));
-        assert!(
-            !prompt.contains("make test"),
-            "harden selects suites, the prompt must not; got: {prompt}",
-        );
-        assert!(
-            !prompt.contains("npm test"),
-            "harden selects suites, the prompt must not; got: {prompt}",
-        );
-    }
-
-    #[test]
-    fn merge_prompt_app_omits_harden_and_tests() {
-        let prompt = build_merge_prompt("main", None, Some("desc"), true);
-        assert!(
-            prompt.contains("git merge main"),
-            "still a real merge prompt"
-        );
-        assert!(
-            prompt.contains("desc"),
-            "still carries the change description"
-        );
-        assert!(
-            !prompt.contains("/harden"),
-            "app merge prompt must not mention /harden; got: {prompt}",
-        );
-        assert!(
-            !prompt.contains("make test"),
-            "app merge prompt must not mention make test; got: {prompt}",
-        );
-        assert!(
-            !prompt.contains("npm test"),
-            "app merge prompt must not mention npm test; got: {prompt}",
-        );
     }
 
     const LUCIDOS_ONLY_TOKENS: &[&str] = &[
@@ -1849,6 +1756,7 @@ mod tests {
                 "SESSION CONTEXT says how long it lives",
                 "lucidos background-task run --poll",
                 "lucidos background-task wait <id>",
+                "emit ONE wait per assistant message",
                 "WATCHED BACKGROUND TASK",
                 "END YOUR TURN",
                 "`unwatched`",
@@ -2551,7 +2459,7 @@ mod tests {
             "`packages/lucidos-sdk/`",
             "`crates/lucidos-api/src/api/sdk_iframe.css`",
             "sdk_iframe_audio.js",
-            "`crates/lucidos-gateway/`",
+            "`crates/lucidos-gateway*/`",
             "`crates/lucidos-app/src/styles/global/shared-components.css`",
         ];
         let banned_phrases = [
@@ -2700,8 +2608,12 @@ mod tests {
                 "crates/lucidos-engine/assets/x.txt",
             ),
             (
-                "`crates/lucidos-gateway/`",
+                "`crates/lucidos-gateway*/`",
                 "crates/lucidos-gateway/assets/x.txt",
+            ),
+            (
+                "`crates/lucidos-gateway*/`",
+                "crates/lucidos-gateway-storage/assets/x.txt",
             ),
             ("`crates/lucidos-cli/`", "crates/lucidos-cli/assets/x.txt"),
             (
@@ -2740,6 +2652,30 @@ mod tests {
             assert!(
                 !files_require_restart(&[file.to_string()]),
                 "the rule says frontend-only edits do not restart, but `{file}` does"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_restart_and_session_summary_forbid_premature_pending_apply_while_hardening() {
+        for (rules, backend_label) in all_backends() {
+            for base in [worktree_system_prompt("dev"), recovery_system_prompt("dev")] {
+                let full = append_driver_prompt_rules(base, rules.clone());
+                assert!(
+                    full.contains("While required hardening is incomplete or reviews/tasks run, Lucidos withholds it"),
+                    "{backend_label} prompt must state that proposals are withheld during required hardening"
+                );
+                assert!(
+                    full.contains("never call it \"pending Apply\""),
+                    "{backend_label} prompt must forbid saying pending Apply before required hardening finishes"
+                );
+            }
+            let worktree = append_driver_prompt_rules(worktree_system_prompt("dev"), rules);
+            assert!(
+                worktree.contains(
+                    "after required hardening completes, not while waiting on reviews or background tasks"
+                ),
+                "{backend_label} worktree prompt must forbid emitting SESSION SUMMARY when parking"
             );
         }
     }

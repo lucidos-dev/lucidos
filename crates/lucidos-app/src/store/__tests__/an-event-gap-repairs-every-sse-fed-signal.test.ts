@@ -55,6 +55,7 @@ const NOT_GAP_STATE: Record<string, string> = {
   serverComposeVersion: 'bumped by the compose store when its own report merge moves',
   appearanceVersion: 'bumped when this device applies a preference locally',
   codingAgentSessionVersion: 'bumped by loadAllThreads, which the gap reconcile already runs',
+  pendingUploadStorageVersion: 'bumped locally when pending-upload IndexedDB ownership changes, not by SSE frames',
 };
 
 const FACTORIES = new Set(['gapRefreshedVersion', 'gapClearedProgress']);

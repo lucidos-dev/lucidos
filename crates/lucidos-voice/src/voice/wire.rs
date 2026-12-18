@@ -44,10 +44,33 @@ mod tests {
                 vec!["transcript", "type"],
             ),
             (
-                ServerFrame::TalkerTranscript { text: "hi".into() },
+                ServerFrame::TalkerTranscript {
+                    text: "hi".into(),
+                    at_ms: None,
+                    reply_event_id: None,
+                },
                 vec!["text", "type"],
             ),
-            (ServerFrame::TalkerTurnEnded, vec!["type"]),
+            (
+                ServerFrame::TalkerTranscript {
+                    text: "hi".into(),
+                    at_ms: Some(0),
+                    reply_event_id: Some(uuid::Uuid::nil()),
+                },
+                vec!["at_ms", "reply_event_id", "text", "type"],
+            ),
+            (
+                ServerFrame::TalkerTurnEnded {
+                    split_after_ms: None,
+                },
+                vec!["type"],
+            ),
+            (
+                ServerFrame::TalkerTurnEnded {
+                    split_after_ms: Some(700),
+                },
+                vec!["split_after_ms", "type"],
+            ),
             (ServerFrame::Interrupted, vec!["type"]),
             (
                 ServerFrame::SessionEnded {
@@ -78,12 +101,23 @@ mod tests {
     }
 
     #[test]
-    fn the_client_can_only_say_three_things() {
+    fn the_client_can_cut_report_quiet_start_and_hang_up() {
         let barge: ClientControl = serde_json::from_str(r#"{"type":"barge_in"}"#).unwrap();
-        assert_eq!(barge, ClientControl::BargeIn);
+        assert_eq!(barge, ClientControl::BargeIn { reply: None });
         let started: ClientControl =
             serde_json::from_str(r#"{"type":"caller_started_speaking"}"#).unwrap();
-        assert_eq!(started, ClientControl::CallerStartedSpeaking);
+        assert_eq!(
+            started,
+            ClientControl::CallerStartedSpeaking { over_reply: None }
+        );
+        let over: ClientControl =
+            serde_json::from_str(r#"{"type":"caller_started_speaking","over_reply":3}"#).unwrap();
+        assert_eq!(
+            over,
+            ClientControl::CallerStartedSpeaking {
+                over_reply: Some(3)
+            }
+        );
         let hang: ClientControl = serde_json::from_str(r#"{"type":"hang_up"}"#).unwrap();
         assert_eq!(hang, ClientControl::HangUp);
         assert!(serde_json::from_str::<ClientControl>(r#"{"type":"open"}"#).is_err());

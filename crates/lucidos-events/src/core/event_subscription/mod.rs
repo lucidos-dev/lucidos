@@ -17,7 +17,9 @@ pub struct EventSubscription {
 
 impl EventSubscription {
     pub fn event_type_candidates(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.event_type.as_str()).chain(root_thread_alias(&self.event_type))
+        std::iter::once(self.event_type.as_str())
+            .chain(root_thread_alias(&self.event_type))
+            .chain(factory_main_check_event(&self.event_type))
     }
 
     pub fn matches_type(&self, event_type: &str) -> bool {
@@ -93,4 +95,13 @@ pub fn root_thread_alias(event_type: &str) -> Option<&'static str> {
             name if name == new => Some(old),
             _ => None,
         })
+}
+
+fn factory_main_check_event(event_type: &str) -> Option<&'static str> {
+    match event_type {
+        "MainCheckFailed" => Some("FactoryMainCheckFailed"),
+        "MainCheckPassed" => Some("FactoryMainCheckPassed"),
+        "MainCheckRedClosed" => Some("FactoryMainCheckRedClosed"),
+        _ => None,
+    }
 }

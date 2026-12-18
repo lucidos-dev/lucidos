@@ -58,7 +58,7 @@ See also: `system-knowhow/triggers.md`, `docs/taxonomy.md` § Triggers.
 <!--gloss-trigger-end-->
 
 ### Interrupted run
-A trigger run cut by an engine restart. Its thread stays failed in the inbox, with a notification and a notice explaining the retry decision. A qualifying run retries once in a new thread; its header links back to the interrupted run. A retry cannot retry again. A working automatic resume after a user-initiated switch does not count.
+A trigger run cut by an engine restart. Its thread stays unarchived and marked failed. Lucidos sends a notification and adds a notice to the thread explaining the retry decision. If the run qualifies, Lucidos retries it once in a new thread whose header links back to the interrupted run. A successful automatic resume after a user-initiated switch does not count as an interrupted run.
 See `system-knowhow/triggers/writing-cron-expressions.md` § "A fire due while the engine restarts" for eligibility and deadlines.
 
 ### Off-schedule run
@@ -99,7 +99,9 @@ See also: *event subscription*, *trigger*, `system-knowhow/triggers/writing-cron
 ### Continue key
 An opaque value that ties later *trigger* fires to the thread an earlier fire started. A trigger's key spec lists parts. Each part is a *field path*, or a list of field paths where the first with a value wins. The key is the JSON array of the resolved values. Keys are shared across triggers, so two triggers that build the same key reach the same thread.
 
-A fire whose key matches an open thread becomes a new message there. If that thread waits on a *gate*, the fire answers it as free text, and the agent asks again if it does not. Otherwise a new thread starts and keeps the key. One key maps to at most one open thread. The Archive action releases a thread's key, and unarchiving does not take it back. An unattended run that lands in Archive on its own keeps its key.
+A fire whose key matches an open thread becomes a new message there. If that thread waits on a *gate*, the fire answers it as free text, and the agent asks again if it does not. Otherwise a new thread starts and keeps the key. One key maps to at most one open thread.
+
+**Archive** releases a thread's key. **Move to Current** does not reclaim it. An unattended run that lands in Archive on its own keeps its key.
 
 The key is only for input. Lucidos compares it and never parses it, so it names no provider. Replies go out through workspace script triggers, addressed from the thread's first delivery.
 See also: *root thread*, *field path*, *actor*, `system-knowhow/triggers/writing-cron-expressions.md` § "Continue key".
@@ -119,10 +121,10 @@ A *script* Lucidos asks before it records an *event*, so a workspace can stop pr
 
 A hook is asked only where the act has not happened yet, so a refusal can stop it. Reacting after an event is a trigger's job. A transient event is never recorded, so no hook can name one.
 
-A hook runs only once the owner **arms** it, in Settings > Event Hooks or with `lucidos hooks arm`. Arming binds every file in the hook's folder. An edit leaves it **changed**: its events are refused until the owner arms the new content or disarms it. An agent arms, disarms or removes a hook only with the owner's Allow once.
+A hook runs only after the owner **arms** it in **Settings → Event Hooks** or with `lucidos hooks arm`. Arming picks a mode: **enforcing** (default, fails closed) or **observing** (dry-run in the background, via `--observe`). Arming binds every file in the hook's folder. An edit leaves it **changed** until the owner arms the new content or disarms it. A changed enforcing hook refuses its events, while a changed observing hook stops running without blocking and records `changed`. An agent arms, disarms or removes a hook only with the owner's Allow once.
 
-Lucidos asks hooks about four events: a thread's first `MessageReceived`, `TriggerStarted`, `ChangeProposed` and `ChangeApplyRequested`. Every refusal records `EventHookRefused`.
-See also: *hook definition*, *hook answer*, *trigger*, `system-knowhow/event-hooks`, `system-knowhow/lucidos-cli/subcommands-9.md` § `lucidos hooks list | arm | disarm | remove`.
+Lucidos asks hooks about four events: a thread's first `MessageReceived`, `TriggerStarted`, `ChangeProposed` and `ChangeApplyRequested`. Every enforcing refusal records `EventHookRefused`, and every non-skipped observing run records `EventHookObserved`.
+See also: *hook definition*, *hook answer*, *trigger*, `system-knowhow/event-hooks`, `system-knowhow/lucidos-cli/subcommands-9.md` § `lucidos hooks list | choices | arm | disarm | remove`.
 
 ### Hook definition
 The file `data/hooks/<slug>/hook.toml` that declares an *event hook*. You write it, and Lucidos never rewrites it, unlike a *trigger definition*. Its keys:

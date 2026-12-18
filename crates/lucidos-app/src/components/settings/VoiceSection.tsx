@@ -3,10 +3,14 @@ import { LUCIDOS_TIER_VOCABULARY } from '../../store/actions/models';
 import type { ModelChoice } from '../../store/modelSelection';
 import { preferences } from '../../store/store';
 import { Explainer } from '../shared/Explainer';
+import { COMMON_LANGUAGES } from './LocaleSection';
 import { Dropdown } from '../shared/Dropdown';
 import {
   DEFAULT_VOICE_TALKER_VOICE,
   VOICE_RESIDENT_SECTIONS,
+  DEFAULT_VOICE_LANGUAGE,
+  currentVoiceLanguage,
+  setVoiceLanguage,
   currentVoiceTalkerModel,
   currentVoiceTalkerVoice,
   currentVoiceTranscriberModel,
@@ -62,15 +66,16 @@ export function TalkerModelExplainer() {
     <Explainer title="Talker model">
       <p>Which model holds the spoken conversation. Two families, and they behave differently.</p>
       <p>
-        The <strong>Realtime</strong> models bill by the token. They can settle anything out
-        loud: say which option you want, allow or refuse a permission, or say goodbye to
-        ring off.
+        <strong>Realtime</strong> bills by the token and charges for transcription separately.
+        You can say goodbye to end the call.
       </p>
       <p>
-        <strong>GPT Live 1</strong> listens while it speaks, so it handles being interrupted
-        better. It holds no tools, so it settles less out loud: a question it asks you can
-        answer by just saying your answer, but a permission is a tap and so is ringing off.
-        It bills by the minute, and that spend does not reach the usage rollup.
+        <strong>GPT Live 1</strong> listens while it speaks and bills by the second.
+        It holds no tools. Tap the button to hang up.
+      </p>
+      <p>
+        On either call, say the exact option to answer a question or an eligible permission request.
+        Tap the card for screen-only permissions or if the choice is hard to pronounce.
       </p>
     </Explainer>
   );
@@ -115,8 +120,7 @@ export function VoiceSection() {
             <p>
               Two models share the thread. A rented speech-to-speech <strong>talker</strong>{' '}
               holds the conversation and can change nothing, and the ordinary Lucidos
-              Agent does the work behind it. So a spoken question costs a full agent
-              turn, and a short call can cost several.
+              Agent does the work behind it. Each request it handles costs an agent turn in addition to the voice charges.
             </p>
             <p>
               It needs the OpenAI provider configured.
@@ -161,8 +165,7 @@ export function VoiceSection() {
               Spoken voice
               <Explainer title="Spoken voice">
                 <p>
-                  Who the talker sounds like. It is not the language: Locale decides what
-                  a call is spoken in, and this decides the voice speaking it.
+                  Choose who the talker sounds like.
                 </p>
                 <p>
                   The names are the talker model's own, and it refuses a call for one it
@@ -176,6 +179,20 @@ export function VoiceSection() {
               freeText
               placeholder={DEFAULT_VOICE_TALKER_VOICE}
               onChange={(v) => void setVoiceTalkerVoice(v)}
+            />
+          </div>
+          <div class="settings-row" data-search-anchor="models:voice-language">
+            <span class="settings-row-label">
+              Voice language
+              <Explainer title="Voice language">
+                <p>Automatic follows the language you speak. Short replies keep the last clear language.</p>
+                <p>Choose a language to use it throughout your next call. This also guides transcription where supported.</p>
+              </Explainer>
+            </span>
+            <Dropdown
+              options={[DEFAULT_VOICE_LANGUAGE, ...COMMON_LANGUAGES].map(value => ({ value, label: value }))}
+              value={currentVoiceLanguage()}
+              onChange={(v) => void setVoiceLanguage(v)}
             />
           </div>
           <div class="settings-row" data-search-anchor="models:voice-resident-sections">

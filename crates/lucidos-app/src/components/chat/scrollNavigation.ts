@@ -406,8 +406,8 @@ export function isEventInViewport(eventId: string): boolean {
   return false;
 }
 
-export function isReplyEndInViewport(threadId: string): boolean {
-  const last = lastExchangeOf(threadId);
+export function isReplyEndInViewport(threadId: string, eventId?: string): boolean {
+  const last = lastExchangeOf(threadId, eventId);
   if (!last || !isElementVisible(last)) return false;
   const bounds = visibleBand();
   const r = last.getBoundingClientRect();
@@ -415,9 +415,12 @@ export function isReplyEndInViewport(threadId: string): boolean {
     && r.right > bounds.left && r.left < bounds.right;
 }
 
-export function lastExchangeOf(threadId: string): HTMLElement | null {
+export function lastExchangeOf(threadId: string, eventId?: string): HTMLElement | null {
   if (!threadId || typeof document === 'undefined' || !document.querySelectorAll) return null;
-  const all = document.querySelectorAll<HTMLElement>(`.chat-exchange[data-thread-id="${CSS.escape(threadId)}"]`);
+  const selector = eventId
+    ? `.chat-exchange[data-thread-id="${CSS.escape(threadId)}"][data-event-id="${CSS.escape(eventId)}"]`
+    : `.chat-exchange[data-thread-id="${CSS.escape(threadId)}"]`;
+  const all = document.querySelectorAll<HTMLElement>(selector);
   return all.length > 0 ? all[all.length - 1] : null;
 }
 

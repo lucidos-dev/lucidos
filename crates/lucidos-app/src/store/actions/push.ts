@@ -247,8 +247,20 @@ async function offerToSilenceOtherMobileDevices(currentDeviceId: string): Promis
 
 export async function setDevicePushEnabled(deviceId: string, enabled: boolean): Promise<void> {
   if (enabled && !(await initPushSubscription())) return;
-  await toggleDevicePush(deviceId, enabled);
+  if (!(await toggleDevicePush(deviceId, enabled))) return;
   if (enabled && deviceId === getDeviceId()) {
     await offerToSilenceOtherMobileDevices(deviceId);
+    await offerNotifyWhenNeededAfterPush();
   }
+}
+
+async function offerNotifyWhenNeededAfterPush(): Promise<void> {
+  let offer: typeof import('./notify-when-needed-offer');
+  try {
+    offer = await import('./notify-when-needed-offer');
+  } catch (err) {
+    showToast(`Push is on, but the Notify When Needed offer did not load: ${errorDetail(err)}`, 'error');
+    return;
+  }
+  await offer.offerNotifyWhenNeeded();
 }

@@ -14,10 +14,10 @@ fn spawn_consumer_continue_must_send_non_empty_user_message() {
         );
 
     let consumer_src =
-        include_str!("../../../lucidos-engine/src/engine/engine_impl/construction.rs");
+        include_str!("../../../lucidos-engine-boot/src/engine/spawn_request_consumer.rs");
     assert!(
         consumer_src.contains("continue_input_for_reason"),
-        "engine/engine_impl/construction.rs no longer routes its Continue input through \
+        "spawn_request_consumer.rs no longer routes its Continue input through \
              continue_input_for_reason, so the SpawnConsumer may have reverted to passing a \
              literal user_message and risks the empty-stdin zombie regression"
     );
@@ -50,7 +50,7 @@ async fn startup_proposes_held_back_change_for_eligible_thread() {
         &pool,
         &repo_root,
         branch,
-        "abc",
+        &crate::engine::git_ops::branch_head_sha(&repo_root, branch).await.unwrap(),
         crate::engine::git_ops::HardenTier::Full,
     )
     .await
@@ -247,7 +247,7 @@ async fn startup_withholds_a_held_back_change_a_hook_refuses() {
         &pool,
         &repo_root,
         branch,
-        "abc",
+        &crate::engine::git_ops::branch_head_sha(&repo_root, branch).await.unwrap(),
         crate::engine::git_ops::HardenTier::Full,
     )
     .await
@@ -310,7 +310,7 @@ async fn startup_skips_a_lane_threads_integration_branch() {
                 &pool,
                 &repo_root,
                 &branch,
-                "abc",
+                &crate::engine::git_ops::branch_head_sha(&repo_root, &branch).await.unwrap(),
                 crate::engine::git_ops::HardenTier::Full,
             )
             .await
@@ -754,21 +754,21 @@ async fn proposal_details_read_the_hardened_marker() {
     let (pool, db_name) = setup_test_db().await;
     let branch = "claude-code/details-hardened";
     let (_tmp, repo_root, _wt) = crate::test_support::make_repo_and_worktree(branch).await;
-    let changes = crate::core::changes_projection::ChangesProjection::new(pool.clone());
     let files: Vec<String> = Vec::new();
 
     let before =
-        branch_proposal_details(&pool, &changes, Uuid::new_v4(), branch, &repo_root, &files).await;
+        branch_proposal_details(&pool, Uuid::new_v4(), branch, &repo_root, &files).await;
     assert!(
         !before.hardened,
         "no marker and no change row: not hardened"
     );
 
-    record_hardened(&pool, &repo_root, branch, "abc", HardenTier::Full)
+    let head = before.head.expect("the branch head");
+    record_hardened(&pool, &repo_root, branch, &head, HardenTier::Full)
         .await
         .expect("record the harden marker");
     let after =
-        branch_proposal_details(&pool, &changes, Uuid::new_v4(), branch, &repo_root, &files).await;
+        branch_proposal_details(&pool, Uuid::new_v4(), branch, &repo_root, &files).await;
     assert!(
         after.hardened,
         "the marker survives the worktree, so the details must report hardened"

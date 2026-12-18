@@ -1,3 +1,5 @@
+#[path = "../src/wiring/agent_drivers.rs"]
+mod agent_drivers;
 #[allow(dead_code)]
 #[path = "../src/wiring/agent_host.rs"]
 mod agent_host_wiring;
@@ -152,6 +154,8 @@ async fn new_coding_test_engine(
     workspace: &std::path::Path,
     db: &str,
 ) -> Arc<lucidos_engine::engine::LucidosEngine> {
+    let model_registry = llm::model_registry::empty();
+    let drivers = agent_drivers::builtin_drivers(&model_registry);
     let engine = Arc::new(
         lucidos_engine_boot::construction::construct_engine(
             workspace.to_path_buf(),
@@ -162,7 +166,7 @@ async fn new_coding_test_engine(
                 vertex_project_id: String::new(),
                 vertex_location: llm::vertex_defaults::location_handle(String::new()),
                 vertex_token_cache: None,
-                model_registry: Default::default(),
+                model_registry,
                 not_served: Default::default(),
                 claude_gateway_access: None,
                 chatgpt_plan_access: None,
@@ -171,12 +175,7 @@ async fn new_coding_test_engine(
             Arc::new(agent_host_wiring::EngineAgentHost),
             Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default()),
             Arc::new(lucidos_runtime::LocalAgentBackend),
-            vec![
-                Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
-                Arc::new(lucidos_agent_codex::CodexDriver::new()),
-                Arc::new(lucidos_agent_pi::PiDriver::new()),
-                Arc::new(lucidos_agent_copilot::CopilotDriver::new()),
-            ],
+            drivers,
             None,
             None,
         )

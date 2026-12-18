@@ -22,12 +22,16 @@ use uuid::Uuid;
 
 use crate::setup_test_db;
 
+type DefaultTriggerConfigs =
+    std::sync::RwLock<std::collections::HashMap<String, lucidos_engine::triggers::TriggerConfig>>;
+
 struct Bench {
     pool: sqlx::PgPool,
     db: String,
     bus: EventBus,
     workspace: tempfile::TempDir,
     registry: ModelRegistry,
+    trigger_configs: DefaultTriggerConfigs,
 }
 
 impl Bench {
@@ -45,6 +49,7 @@ impl Bench {
             bus,
             workspace: tempfile::tempdir().unwrap(),
             registry,
+            trigger_configs: Default::default(),
         }
     }
 
@@ -52,6 +57,7 @@ impl Bench {
         DraftSubmissionService {
             bus: &self.bus,
             pool: &self.pool,
+            trigger_configs: &self.trigger_configs,
             workspace: self.workspace.path(),
             defaults: ModelDefaults {
                 registry: &self.registry,
@@ -137,7 +143,7 @@ impl Bench {
                     {"label":lucidos_engine::engine::permission::menu::ALLOW_ONCE_LABEL}, {"label":"Don't allow"}
                 ]}]
             }),
-        )
+        ).unwrap()
         .remove(0);
         let option_id = parsed.options[0].id.clone();
         let tool_use_id = format!("toolu-{}#q0", Uuid::new_v4());
@@ -159,6 +165,7 @@ impl Bench {
                         snapshot_handle: None,
                     }),
                     permission_request: None,
+                    prepared_card: None,
                     hook_input: None,
                 },
                 meta: EventMeta::NONE,

@@ -652,6 +652,94 @@ test_attach_takes_a_run_and_its_branch_for_the_main_check_only() {
     fi
 }
 
+test_dispatch_only_leaves_the_run_for_settlement() {
+    echo "test: dispatch-only pushes and links a run without settling or deleting it"
+    local box="$SANDBOX/dispatch" branch="e2e/20261007-120000-ab12" out rc
+    mkdir -p "$box/scripts/lib/bin"
+    cp "$SCRIPT_DIR/../e2e-github.sh" "$box/scripts/"
+    cp "$SCRIPT_DIR/"*.sh "$box/scripts/lib/"
+    cat >>"$box/scripts/lib/prune_old_entries.sh" <<'STUB'
+github_auth() { return 0; }
+e2e_github_preflight() { return 0; }
+e2e_github_split_specs() { echo 'remote fixture.spec.ts'; }
+e2e_github_build_commit() { echo 'stripped-source-commit'; }
+e2e_github_sweep() { :; }
+e2e_github_push() { echo "push $2 $3" >&2; }
+e2e_github_find_run() {
+    [[ "$1" == "e2e/20261007-120000-ab12" && "$2" == stripped-source-commit ]] || return 1
+    echo 4242
+}
+e2e_github_settle_run() { echo 'unexpected settle'; }
+e2e_github_delete_branch() { echo 'unexpected delete'; }
+STUB
+    out="$(bash "$box/scripts/e2e-github.sh" main-check --commit HEAD --dispatch-only --branch "$branch" 2>&1)"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [[ "$out" == *"push stripped-source-commit $branch"* ]] &&
+        [[ "$out" == *"$E2E_GITHUB_LINKED_MARK$(e2e_github_run_url 4242) $branch"* ]] &&
+        [[ "$out" != *unexpected* ]]; then
+        pass "the linked run and its branch survive dispatch"
+    else
+        fail "rc=$rc: $out"
+    fi
+}
+
+test_dispatch_only_succeeds_in_a_read_only_repo() {
+    echo "test: dispatch-only builds and pushes without writing to the repo or its .git/objects"
+    local box="$SANDBOX/ro:dispatch" mirror="$SANDBOX/ro-mirror.git"
+    local branch="e2e/20261007-120000-ab12" out rc
+    mkdir -p "$box/scripts/lib/bin" "$box/docs/plans" "$box/src"
+    git init -q "$box"
+    git -C "$box" config user.email "dev@example.com"
+    git -C "$box" config user.name "A Developer"
+    git init -q --bare "$mirror"
+    git -C "$box" remote add "$E2E_GITHUB_REMOTE" "$mirror"
+    cp "$SCRIPT_DIR/../e2e-github.sh" "$box/scripts/"
+    cp "$SCRIPT_DIR/"*.sh "$box/scripts/lib/"
+    rm -f "$box/scripts/lib/"*_test.sh
+    cat >>"$box/scripts/lib/prune_old_entries.sh" <<'STUB'
+github_auth() { return 0; }
+e2e_github_preflight() { return 0; }
+e2e_github_split_specs() { echo 'remote fixture.spec.ts'; }
+e2e_github_sweep() { :; }
+e2e_github_find_run() { echo 4242; }
+STUB
+    echo "plan notes" >"$box/docs/plans/a-plan.md"
+    echo "machine notes" >"$box/WORKSPACES.md"
+    echo "fn main() {}" >"$box/src/main.rs"
+    git -C "$box" add -A
+    git -C "$box" commit -qm "initial commit"
+
+    chmod -R a-w "$box"
+    out="$(bash "$box/scripts/e2e-github.sh" main-check --commit HEAD --dispatch-only --branch "$branch" 2>&1)"
+    rc=$?
+    chmod -R u+w "$box"
+
+    if [ "$rc" -ne 0 ] && ! git -C "$mirror" show-ref --verify --quiet "refs/heads/$branch"; then
+        pass "an ungated read-only repo refuses to push instead of leaving the mirror ungated"
+    else
+        fail "ungated read-only repo should fail closed: rc=$rc: $out"
+    fi
+
+    release_mirror_gate "$box" "$E2E_GITHUB_REMOTE"
+    chmod -R a-w "$box"
+    out="$(bash "$box/scripts/e2e-github.sh" main-check --commit HEAD --dispatch-only --branch "$branch" 2>&1)"
+    rc=$?
+    chmod -R u+w "$box"
+
+    if [ "$rc" -eq 0 ] &&
+        [[ "$out" == *"$E2E_GITHUB_LINKED_MARK$(e2e_github_run_url 4242) $branch"* ]] &&
+        [[ "$out" != *config.lock* ]] &&
+        [[ "$out" != *"Permission denied"* ]] &&
+        [[ "$out" != *"Operation not permitted"* ]] &&
+        [ ! -e "$box/test-results" ] &&
+        git -C "$mirror" cat-file -e "refs/heads/$branch:$E2E_GITHUB_REQUEST_PATH" 2>/dev/null &&
+        ! git -C "$mirror" cat-file -e "refs/heads/$branch:docs/plans/a-plan.md" 2>/dev/null; then
+        pass "gated read-only repo with colon path dispatched and pushed without touching .git or test-results"
+    else
+        fail "rc=$rc: $out"
+    fi
+}
+
 # A fake download: the plan, then one directory per shard.
 fake_shard() { # <dir> <id> <rc|-> <log text>
     mkdir -p "$1/e2e-out-$2"
@@ -2234,6 +2322,10 @@ test_the_preflight_offers_local_only_where_it_exists
 test_the_run_lookup_reports_what_gh_said
 test_the_main_check_selection_has_no_fallback
 test_attach_takes_a_run_and_its_branch_for_the_main_check_only
+test_dispatch_only_leaves_the_run_for_settlement
+if [ -n "$HAVE_RELEASE_TREE" ]; then
+    test_dispatch_only_succeeds_in_a_read_only_repo
+fi
 test_the_report_matches_the_local_tally_and_exit_codes
 test_the_report_counts_the_engine_suite
 test_a_refused_build_is_no_verdict_and_a_failure_outranks_it

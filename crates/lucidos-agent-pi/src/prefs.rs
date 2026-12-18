@@ -2,10 +2,6 @@ use lucidos_core::core::preference_catalog::{
     Optional, Pref, PrefAccess, PrefDefault, PrefScope, PrefSideEffect, PrefSpec, PrefValue, Text,
 };
 
-fn validate_pi_model(value: &str) -> Result<(), String> {
-    crate::models::validate_pi_model_id(value)
-}
-
 pub const CODING_AGENT_PI_PATH: Pref<Optional> = Pref::optional(PrefSpec {
     key: "coding_agent_pi_path",
     label: "Pi binary path",
@@ -21,11 +17,10 @@ pub const MODEL_PI: Pref<Text> = Pref::text(PrefSpec {
     key: "model_pi",
     label: "Pi default model",
     access: PrefAccess::Human {
-        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
+        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::AgentModel {
-        validate: validate_pi_model,
         allowed_hint: "a model id Pi offers",
     },
     default: PrefDefault::Value("gemini-4-neon"),
@@ -37,7 +32,7 @@ pub const REASONING_PI: Pref<Text> = Pref::text(PrefSpec {
     key: "reasoning_pi",
     label: "Pi default effort",
     access: PrefAccess::Human {
-        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
+        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::DynamicEnum(crate::models::pi_effort_vocabulary),
@@ -50,7 +45,7 @@ pub const INTELLIGENCE_LADDER_PI: Pref<Optional> = Pref::optional(PrefSpec {
     key: "intelligence_ladder_pi",
     label: "Pi intelligence ladder",
     access: PrefAccess::Human {
-        hint: "the intelligence ladder binds agents, so only the owner sets it, in Settings → Coding agents",
+        hint: "the intelligence ladder binds agents, so only the owner sets it, in Settings → Intelligence",
     },
     scope: PrefScope::Global,
     value: PrefValue::IntelligenceLadder(crate::models::pi_effort_vocabulary),
@@ -65,15 +60,3 @@ pub const ALL_SPECS: &[&PrefSpec] = &[
     &REASONING_PI.spec,
     &INTELLIGENCE_LADDER_PI.spec,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lucidos_core::core::preference_catalog::validate;
-
-    #[test]
-    fn pi_model_spec_validates_against_pi_catalog() {
-        assert!(validate(&MODEL_PI.spec, "neon").is_err());
-        assert!(validate(&MODEL_PI.spec, "gemini-4-neon").is_ok());
-    }
-}

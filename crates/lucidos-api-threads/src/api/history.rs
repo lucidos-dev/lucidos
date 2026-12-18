@@ -376,13 +376,13 @@ async fn respawn_this_engine(
     );
     let mut cmd = tokio::process::Command::new(&script);
     cmd.args(["-w", &ws, "--engine-only"]);
-    let exe = crate::engine::engine_version::published_engine_exe().ok_or_else(|| {
+    let exe = state.engine.published_engine_exe().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": "Cannot resolve the published engine path." })),
         )
     })?;
-    let dir = crate::engine::engine_version::published_launch_dir(&exe).ok_or_else(|| {
+    let dir = state.engine.published_launch_dir(&exe).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Launch the engine from the checkout's published .launch/<profile>/<variant>/ path before switching versions." })),
@@ -641,9 +641,9 @@ async fn fetch_gateway_diagnostic_log(
     Ok(result)
 }
 
-pub(super) async fn engine_changelog() -> Json<serde_json::Value> {
+pub(super) async fn engine_changelog(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
-        "releases": crate::engine::changelog::changelog_releases().await,
+        "releases": state.engine.changelog_releases().await,
     }))
 }
 
@@ -828,10 +828,14 @@ pub(super) struct EventsQueryParams {
     before_event_id: Option<uuid::Uuid>,
     #[serde(default)]
     after_event_id: Option<uuid::Uuid>,
+    after_sequence: Option<i64>,
+    through_sequence: Option<i64>,
     #[serde(default)]
     thread_id: Option<uuid::Uuid>,
     #[serde(default)]
     event_id: Option<String>,
+    #[serde(default)]
+    after_restore: bool,
     #[serde(default = "default_events_limit")]
     limit: i64,
 }
@@ -916,10 +920,93 @@ pub(super) async fn count_events(
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum EventsQueryResponse {
+    Sequence {
+        events: Vec<crate::core::EventRow>,
+        #[serde(flatten)]
+        stamp: crate::core::store::EventHistoryStamp,
+        through_sequence: i64,
+    },
+    All(Vec<crate::core::EventRow>),
+    AfterRestore {
+        events: Vec<crate::core::EventRow>,
+        restore_boundary_sequence: Option<i64>,
+    },
+}
+
+async fn query_sequence_page(
+    state: &AppState,
+    filters: crate::core::store::EventQueryFilters<'_>,
+    after: i64,
+    through: Option<i64>,
+    limit: i64,
+) -> Result<Json<EventsQueryResponse>, (StatusCode, String)> {
+    use crate::core::store::EventHistoryStamp;
+    let unavailable = |error: sqlx::Error| {
+        log_legacy!("[Events] Sequence query unavailable: {}", error);
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sequence query unavailable".into(),
+        )
+    };
+    let stamp = EventHistoryStamp::read(&state.pool)
+        .await
+        .map_err(unavailable)?;
+    let horizon = match through {
+        Some(through) if state.event_store.covers_committed_horizon(&stamp, through) => through,
+        _ => crate::engine::event_bus::committed_event_horizon(&state.pool)
+            .await
+            .map_err(unavailable)?,
+    };
+    let through = through.unwrap_or(horizon);
+    let stale = || {
+        (
+            StatusCode::CONFLICT,
+            "Event history changed during sequence query".into(),
+        )
+    };
+    if through > horizon || after > horizon {
+        return Err(stale());
+    }
+    let mut page = state
+        .event_store
+        .sequence_page(filters, after, through, limit)
+        .await
+        .map_err(unavailable)?;
+    if page.stamp != stamp {
+        return Err(stale());
+    }
+    crate::engine::mask_stored_events(&state.pool, &mut page.events)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("events withheld, since they could not be masked: {error}"),
+            )
+        })?;
+    if EventHistoryStamp::read(&state.pool)
+        .await
+        .map_err(unavailable)?
+        != stamp
+    {
+        return Err(stale());
+    }
+    state
+        .event_store
+        .remember_committed_horizon(stamp.clone(), horizon);
+    Ok(Json(EventsQueryResponse::Sequence {
+        events: page.events,
+        stamp,
+        through_sequence: through,
+    }))
+}
+
 pub(super) async fn query_events(
     State(state): State<AppState>,
     Query(q): Query<EventsQueryParams>,
-) -> Result<Json<Vec<crate::core::EventRow>>, (StatusCode, String)> {
+) -> Result<Json<EventsQueryResponse>, (StatusCode, String)> {
     let since = parse_optional_rfc3339("since", q.since.as_deref())
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     let until = parse_optional_rfc3339("until", q.until.as_deref())
@@ -966,19 +1053,53 @@ pub(super) async fn query_events(
             }
         },
     };
+    let filters = crate::core::store::EventQueryFilters {
+        event_type: q.event_type.as_deref(),
+        event_types: event_types.as_deref(),
+        thread_ids: thread_ids.as_deref(),
+        since,
+        until,
+        before_event_id: q.before_event_id,
+        after_event_id: q.after_event_id,
+        thread_id: q.thread_id,
+        event_id,
+        after_sequence: None,
+    };
+    if q.after_sequence.is_some() || q.through_sequence.is_some() {
+        let after = q.after_sequence.unwrap_or(0);
+        if !q.after_restore
+            || q.before_event_id.is_some()
+            || q.after_event_id.is_some()
+            || after < 0
+            || q.through_sequence.is_some_and(|through| through < after)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Sequence queries require --after-restore and ascending sequence bounds.".into(),
+            ));
+        }
+        return query_sequence_page(&state, filters, after, q.through_sequence, limit).await;
+    }
+    let restore_boundary_sequence = if q.after_restore {
+        crate::core::snapshot::boundary::read(&state.pool)
+            .await
+            .map_err(|e| {
+                log_legacy!("[Events] Could not read the restore boundary: {}", e);
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Could not read the restore boundary".to_string(),
+                )
+            })?
+            .map(|boundary| boundary.event_sequence)
+    } else {
+        None
+    };
     let result = state
         .event_store
         .query_events_paged(
             crate::core::store::EventQueryFilters {
-                event_type: q.event_type.as_deref(),
-                event_types: event_types.as_deref(),
-                thread_ids: thread_ids.as_deref(),
-                since,
-                until,
-                before_event_id: q.before_event_id,
-                after_event_id: q.after_event_id,
-                thread_id: q.thread_id,
-                event_id,
+                after_sequence: restore_boundary_sequence,
+                ..filters
             },
             limit,
         )
@@ -999,7 +1120,14 @@ pub(super) async fn query_events(
                         format!("events withheld, since they could not be masked: {e}"),
                     )
                 })?;
-            Ok(Json(events))
+            Ok(Json(if q.after_restore {
+                EventsQueryResponse::AfterRestore {
+                    events,
+                    restore_boundary_sequence,
+                }
+            } else {
+                EventsQueryResponse::All(events)
+            }))
         }
         crate::core::store::QueryEventsResult::CursorNotFound => Err((
             StatusCode::NOT_FOUND,
@@ -1137,6 +1265,123 @@ mod diagnostic_log_tests;
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[tokio::test]
+    async fn event_query_after_restore_filters_before_paging_and_fails_closed() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let state = crate::test_support::test_state(engine, workspace.path().to_path_buf()).await;
+        let query = |suffix: &str| {
+            let state = State(state.clone());
+            let uri = format!("/events/query?type=RestoreTestEvent&limit=1{suffix}");
+            async move {
+                query_events(state, Query::try_from_uri(&uri.parse().unwrap()).unwrap())
+                    .await
+                    .map(|Json(body)| serde_json::to_value(body).unwrap())
+            }
+        };
+        let restored = query("&after_restore=true").await.unwrap();
+        assert_eq!(
+            restored,
+            serde_json::json!({"events": [], "restore_boundary_sequence": null})
+        );
+
+        let mut ids = Vec::new();
+        let mut sequences = Vec::new();
+        let fixture_secret = "projection-masking-fixture-value";
+        for time_offset in [0, 1, -1] {
+            let id = uuid::Uuid::new_v4();
+            let sequence: i64 = sqlx::query_scalar(
+                "INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id) \
+                 VALUES ($1, 'RestoreTestEvent', $3, now() + make_interval(secs => $2), 'test', 'test') \
+                 RETURNING sequence",
+            )
+            .bind(id)
+            .bind(f64::from(time_offset))
+            .bind(serde_json::json!({"message": fixture_secret}))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            ids.push(serde_json::json!(id));
+            sequences.push(sequence);
+        }
+        sqlx::query(
+            "INSERT INTO snapshot_restore_boundary (restore_id, snapshot, restored_at, event_sequence) \
+             VALUES ($1, 'test', now(), $2)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(sequences[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let default = query("").await.unwrap();
+        assert_eq!(default[0]["id"], ids[1]);
+        let restored = query("&after_restore=true").await.unwrap();
+        assert_eq!(restored["restore_boundary_sequence"], sequences[1]);
+        assert_eq!(restored["events"][0]["id"], ids[2]);
+
+        let sequence = query("&after_restore=true&after_sequence=0").await.unwrap();
+        assert_eq!(sequence["events"][0]["id"], ids[2]);
+        assert_eq!(sequence["restore_boundary_sequence"], sequences[1]);
+        assert!(sequence["through_sequence"].as_i64().unwrap() >= sequences[2]);
+        assert!(sequence["restore_id"].is_string());
+        assert_eq!(sequence["events"][0]["payload"]["message"], fixture_secret);
+        let later_append = state
+            .engine
+            .event_bus
+            .begin_append_for_test()
+            .await
+            .unwrap();
+        let continuation = format!(
+            "&after_restore=true&after_sequence={}&through_sequence={}",
+            sequences[2], sequence["through_sequence"],
+        );
+        let continued =
+            tokio::time::timeout(std::time::Duration::from_secs(5), query(&continuation))
+                .await
+                .expect("a proved sequence horizon does not wait for later appends")
+                .unwrap();
+        assert_eq!(continued["events"], serde_json::json!([]));
+        later_append.rollback().await.unwrap();
+        assert_eq!(
+            query("&after_restore=true&after_sequence=0&through_sequence=0")
+                .await
+                .unwrap()["events"],
+            serde_json::json!([])
+        );
+
+        sqlx::query("INSERT INTO environment_variables (name, value) VALUES ('EXAMPLE_TOKEN', $1)")
+            .bind(fixture_secret)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let masked = query("&after_restore=true&after_sequence=0").await.unwrap();
+        assert_ne!(masked["generation"], sequence["generation"]);
+        assert!(!masked.to_string().contains(fixture_secret));
+
+        sqlx::query("UPDATE snapshot_restore_boundary SET restore_id = $1")
+            .bind(uuid::Uuid::new_v4())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let restored_again = query("&after_restore=true&after_sequence=0").await.unwrap();
+        assert_eq!(restored_again["restore_boundary_sequence"], sequences[1]);
+        assert_ne!(restored_again["restore_id"], sequence["restore_id"]);
+
+        sqlx::query("ALTER TABLE snapshot_restore_boundary RENAME TO hidden_boundary")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            query("&after_restore=true").await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(query("").await.unwrap()[0]["id"], default[0]["id"]);
+
+        drop(state);
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
+    }
 
     #[test]
     fn rebuild_query_defaults_to_restart_and_accepts_join() {

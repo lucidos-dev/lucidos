@@ -2811,9 +2811,14 @@ async fn record_copy_usage(
         thread_id,
         crate::engine::ContextPurpose::CacheKeepAlive,
     );
-    reply
-        .record_cost(&capture, model, KEEP_ALIVE_PROMPT.chars().count(), detail)
-        .await;
+    crate::engine::session_copy::record_session_copy_cost(
+        reply,
+        &capture,
+        model,
+        KEEP_ALIVE_PROMPT.chars().count(),
+        detail,
+    )
+    .await;
 }
 
 #[cfg(test)]

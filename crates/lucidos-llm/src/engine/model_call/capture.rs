@@ -153,11 +153,11 @@ impl AuxCapture {
     /// The home thread resolves at record time, and is created if boot has not
     /// made it yet. A failed lookup drops this one row with a log
     /// line: a bookkeeping row never fails the call it observes.
-    async fn emit(&self, event: ThreadEvent) {
+    async fn emit(&self, event: ThreadEvent) -> bool {
         let bus = match &self.sink {
             Sink::Bus(bus) => bus.clone(),
             #[cfg(any(test, feature = "test-support"))]
-            Sink::Discard => return,
+            Sink::Discard => return true,
         };
         let thread_id = self.thread_id;
         let trigger = self.emitting_trigger_id.clone();
@@ -168,24 +168,32 @@ impl AuxCapture {
                     Ok(id) => id,
                     Err(e) => {
                         crate::log_legacy!("[AuxCapture] No home thread to record on: {}", e);
-                        return;
+                        return false;
                     }
                 },
             };
-            bus.emit_or_log_as_trigger(
-                BusEvent::Thread {
-                    thread_id,
-                    event,
-                    meta: EventMeta::NONE,
-                },
-                "[AuxCapture] row",
-                trigger,
-            )
-            .await;
+            match bus
+                .emit_as_trigger(
+                    BusEvent::Thread {
+                        thread_id,
+                        event,
+                        meta: EventMeta::NONE,
+                    },
+                    trigger,
+                )
+                .await
+            {
+                Ok(_) => true,
+                Err(e) => {
+                    crate::log_legacy!("[AuxCapture] Could not record usage: {}", e);
+                    false
+                }
+            }
         });
-        if let Err(e) = task.await {
+        task.await.unwrap_or_else(|e| {
             crate::log_legacy!("[AuxCapture] The capture task failed: {}", e);
-        }
+            false
+        })
     }
 
     pub async fn record_usage_detailed(
@@ -194,7 +202,7 @@ impl AuxCapture {
         request_chars: usize,
         usage: Option<ApiUsage>,
         detail: CallDetail,
-    ) {
+    ) -> bool {
         self.emit(auxiliary_capture_detailed(
             self.purpose,
             model,
@@ -203,7 +211,7 @@ impl AuxCapture {
             false,
             detail,
         ))
-        .await;
+        .await
     }
 }
 

@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 import { navigateToApp, assertHealthy, openThreadDrawer, ensureOnThreadPane, waitForPaneAtRest, isMobileViewport } from './helpers';
-import { psql } from './db-helpers';
+import { projectOpenCard, psql } from './db-helpers';
 import { randomUUID } from 'crypto';
 
 
@@ -32,7 +32,7 @@ test.describe('Transcript scroll with a live multi-select card (mobile)', () => 
     psql([
       `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, is_coding_agent, active_children_count) VALUES ('${threadId}', 'Multi-select scroll ${suffix}', 'chat', '${now}', 1, false, true, 'waiting_for_user_answer', 'inbox', false, 0)`,
       `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'MessageReceived', '${message}'::jsonb, '${new Date(Date.now() - 5000).toISOString()}', 'thread', '${threadId}', '${threadId}')`,
-      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'UserQuestionAsked', '${question}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
+      projectOpenCard(`INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'UserQuestionAsked', '${question}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`),
     ].join(';\n'));
 
     try {

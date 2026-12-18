@@ -1,7 +1,12 @@
 pub use lucidos_store::core::changes::*;
 
+use crate::engine::git_ops::{
+    branch_changed_files_checked, branch_head_sha, canonical_repo_root, lands_plan_files_only,
+    HardenCertificate, HardenTier,
+};
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use uuid::Uuid;
 
 pub async fn enrich_thread_titles(
@@ -96,8 +101,7 @@ pub async fn sub_thread_pending_changes(
 /// endpoints 409 the unsettled half via `guard_change_action`, so the bulk
 /// paths cannot become the quiet way around it.
 ///
-/// It fills only the two facts `apply_ready` reads, so a bulk press waits on
-/// two queries and no merge probe.
+/// It reads thread state and hardening without probing for merge conflicts.
 pub async fn keep_apply_ready_changes(
     pool: &PgPool,
     mut changes: Vec<Change>,
@@ -109,16 +113,64 @@ pub async fn keep_apply_ready_changes(
         .collect();
     let unsettled = unsettled_thread_ids(pool, thread_ids.iter().copied()).await?;
     let apps = app_thread_ids(pool, thread_ids.into_iter()).await?;
+    let ready = hardening_satisfied_changes(pool, &changes, &apps).await?;
     for change in changes.iter_mut() {
-        let (Some(tid), ChangeStatusData::Pending { thread, .. }) =
-            (change.thread_id, &mut change.state)
-        else {
+        let ChangeStatusData::Pending { thread, apply, .. } = &mut change.state else {
             continue;
         };
-        *thread = PendingThreadState::new(unsettled.contains(&tid), false, false)
-            .owning_hardening(apps.contains(&tid));
+        apply.hardening_satisfied = ready.contains(&change.id);
+        if let Some(tid) = change.thread_id {
+            *thread = PendingThreadState::new(unsettled.contains(&tid), false, false)
+                .owning_hardening(apps.contains(&tid));
+        }
     }
     Ok(changes.into_iter().filter(Change::apply_ready).collect())
+}
+
+async fn hardening_satisfied_changes(
+    pool: &PgPool,
+    changes: &[Change],
+    apps: &HashSet<Uuid>,
+) -> Result<HashSet<Uuid>, sqlx::Error> {
+    use futures::StreamExt;
+    let targets: Vec<_> = changes
+        .iter()
+        .filter(|c| c.is_pending() && !c.thread_id.is_some_and(|tid| apps.contains(&tid)))
+        .map(|c| {
+            (
+                c.id,
+                (
+                    canonical_repo_root(Path::new(&c.repo_root)),
+                    c.branch_name.clone(),
+                ),
+            )
+        })
+        .collect();
+    let branches: Vec<_> = targets.iter().map(|(_, branch)| branch.clone()).collect();
+    let certificates = HardenCertificate::load_many(pool, &branches).await?;
+    Ok(futures::stream::iter(targets)
+        .map(|(id, branch)| {
+            let certificate = certificates.get(&branch);
+            async move {
+                let (repo, name) = branch;
+                let repo = Path::new(&repo);
+                let head = branch_head_sha(repo, &name).await?;
+                let certified = certificate.is_some_and(|c| c.covers(&head, HardenTier::Full));
+                if certified
+                    || branch_changed_files_checked(repo, &head)
+                        .await
+                        .is_ok_and(|files| lands_plan_files_only(&files))
+                {
+                    Some(id)
+                } else {
+                    None
+                }
+            }
+        })
+        .buffer_unordered(CHANGE_PROBE_CONCURRENCY)
+        .filter_map(futures::future::ready)
+        .collect()
+        .await)
 }
 
 async fn app_thread_ids(
@@ -219,14 +271,20 @@ pub async fn list_set_aside_for_readers(
 }
 
 /// INVARIANT: Fill the [`PendingThreadState`] and [`PendingApplyOutlook`] of each pending
-/// Change. Five batch queries, no N+1, and one cached git probe per change.
+/// Change. Batch the database reads and bound concurrent Git probes.
 ///
 /// Every query always runs, because `settling` is NOT a subset of
 /// `unsettled`. A `paused` coding-agent thread is settling, and its status is
 /// outside `LIVE_THREAD_STATUSES`. Skipping the second query on an empty
 /// `unsettled` hid the standing-apply control whenever no other change in the
 /// batch had a live thread.
-async fn enrich_pending_state(pool: &PgPool, changes: &mut [Change]) -> Result<(), sqlx::Error> {
+pub async fn enrich_pending_state(
+    pool: &PgPool,
+    changes: &mut [Change],
+) -> Result<(), sqlx::Error> {
+    if !changes.iter().any(Change::is_pending) {
+        return Ok(());
+    }
     let pending = || {
         changes
             .iter()
@@ -243,6 +301,7 @@ async fn enrich_pending_state(pool: &PgPool, changes: &mut [Change]) -> Result<(
     .await?;
     let hardenings = open_hardening_starts(pool, &thread_ids().collect::<Vec<_>>()).await?;
     let apps = app_thread_ids(pool, thread_ids()).await?;
+    let ready = hardening_satisfied_changes(pool, changes, &apps).await?;
     let predictions = predict_conflicts(changes).await;
     for change in changes.iter_mut() {
         let id = change.id;
@@ -250,6 +309,7 @@ async fn enrich_pending_state(pool: &PgPool, changes: &mut [Change]) -> Result<(
             continue;
         };
         apply.predicted_conflict = predictions.get(&id).copied().unwrap_or_default();
+        apply.hardening_satisfied = ready.contains(&id);
         let Some(tid) = change.thread_id else {
             continue;
         };
@@ -268,7 +328,7 @@ async fn enrich_pending_state(pool: &PgPool, changes: &mut [Change]) -> Result<(
     Ok(())
 }
 
-const CONFLICT_PROBE_CONCURRENCY: usize = 4;
+const CHANGE_PROBE_CONCURRENCY: usize = 4;
 
 async fn predict_conflicts(changes: &[Change]) -> HashMap<Uuid, ConflictPrediction> {
     use futures::StreamExt;
@@ -286,7 +346,7 @@ async fn predict_conflicts(changes: &[Change]) -> HashMap<Uuid, ConflictPredicti
             .await;
             (id, ConflictPrediction::from(&probe))
         })
-        .buffer_unordered(CONFLICT_PROBE_CONCURRENCY)
+        .buffer_unordered(CHANGE_PROBE_CONCURRENCY)
         .collect()
         .await
 }
@@ -451,13 +511,16 @@ mod tests {
 
     #[test]
     fn apply_ready_needs_a_settled_thread_and_nothing_to_harden() {
-        let with = |hardened: bool, files: &[&str], thread: PendingThreadState| Change {
-            hardened,
+        let with = |hardening_satisfied: bool, files: &[&str], thread: PendingThreadState| Change {
+            hardened: true,
             files: files.iter().map(|f| f.to_string()).collect(),
             state: ChangeStatusData::Pending {
                 merge: None,
                 thread,
-                apply: PendingApplyOutlook::default(),
+                apply: PendingApplyOutlook {
+                    hardening_satisfied,
+                    ..Default::default()
+                },
             },
             ..make_change(Some(Uuid::new_v4()))
         };
@@ -467,8 +530,6 @@ mod tests {
         let unhardened = with(false, &["src/a.rs"], settled);
         assert!(unhardened.needs_hardening() && !unhardened.apply_ready());
         assert!(with(true, &["src/a.rs"], settled).apply_ready());
-        let plan = with(false, &["docs/plans/2026-10-10-x.md"], settled);
-        assert!(!plan.needs_hardening() && plan.apply_ready());
         let app = with(
             false,
             &["apps/habit-tracker/index.html"],
@@ -499,6 +560,67 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert thread_summary with status");
+    }
+
+    #[tokio::test]
+    async fn bulk_and_display_check_the_live_snapshot_not_the_proposal() {
+        use crate::engine::git_ops::{git_ran_ok, record_hardened};
+        let (pool, db) = setup_test_db().await;
+        let tid = Uuid::new_v4();
+        insert_thread_summary_with_status(&pool, tid, "idle").await;
+        let branch = "bulk-readiness";
+        let (_tmp, repo, worktree) = crate::test_support::make_repo_and_worktree(branch).await;
+        let plan = "docs/plans/example.md";
+        std::fs::create_dir_all(worktree.join("docs/plans")).unwrap();
+        std::fs::write(worktree.join(plan), "plan").unwrap();
+        git_ran_ok(&["add", plan], &worktree).await.unwrap();
+        git_ran_ok(&["commit", "-m", "plan"], &worktree)
+            .await
+            .unwrap();
+        let mut row = make_change(Some(tid));
+        row.branch_name = branch.into();
+        row.repo_root = repo.to_string_lossy().into_owned();
+        row.files = vec![plan.into()];
+        assert_eq!(
+            keep_apply_ready_changes(&pool, vec![row.clone()])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let plan_sha = branch_head_sha(&repo, branch).await.unwrap();
+        record_hardened(&pool, &repo, branch, &plan_sha, HardenTier::Full)
+            .await
+            .unwrap();
+        std::fs::write(worktree.join("code.rs"), "fn work() {}\n").unwrap();
+        git_ran_ok(&["add", "code.rs"], &worktree).await.unwrap();
+        git_ran_ok(&["commit", "-m", "source"], &worktree)
+            .await
+            .unwrap();
+        assert!(row.hardened, "history stays stamped as hardened");
+        assert!(keep_apply_ready_changes(&pool, vec![row.clone()])
+            .await
+            .unwrap()
+            .is_empty());
+        enrich_pending_state(&pool, std::slice::from_mut(&mut row))
+            .await
+            .unwrap();
+        assert!(row.needs_hardening());
+        assert!(!row.apply_ready());
+
+        let head = branch_head_sha(&repo, branch).await.unwrap();
+        record_hardened(&pool, &repo, branch, &head, HardenTier::Full)
+            .await
+            .unwrap();
+        assert_eq!(
+            keep_apply_ready_changes(&pool, vec![row])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        teardown_test_db(&db).await;
     }
 
     #[tokio::test]
@@ -554,6 +676,13 @@ mod tests {
         let settled = Uuid::new_v4();
         for tid in [watching, with_child, settled] {
             insert_thread_summary_with_status(&pool, tid, "idle").await;
+            sqlx::query(
+                "UPDATE thread_summaries SET coding_agent_kind = 'app' WHERE thread_id = $1",
+            )
+            .bind(tid)
+            .execute(&pool)
+            .await
+            .unwrap();
         }
         sqlx::query("UPDATE thread_summaries SET live_event_wait_count = 1 WHERE thread_id = $1")
             .bind(watching)
@@ -996,6 +1125,7 @@ mod tests {
                         .with_timezone(&chrono::Utc),
                 ),
                 predicted_conflict: ConflictPrediction::Conflict,
+                hardening_satisfied: true,
             },
         });
         let expected = format!(

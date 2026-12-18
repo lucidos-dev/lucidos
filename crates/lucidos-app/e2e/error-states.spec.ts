@@ -1,7 +1,7 @@
 import { test, expect } from './fixtures';
 import { randomUUID } from 'crypto';
 import { apiRequest, assertHealthy, navigateToApp } from './helpers';
-import { psql } from './db-helpers';
+import { projectOpenCard, psql } from './db-helpers';
 
 test.describe('Error display states', () => {
   test.beforeEach(async ({ page }) => {
@@ -330,7 +330,7 @@ test.describe('Question-parked thread preserved across restart', () => {
       psql([
         `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, is_coding_agent, active_children_count, coding_agent_change_state, coding_agent_is_external_repo) VALUES ('${threadId}', 'Preserved question e2e', 'chat', '${t1}', 1, false, false, 'waiting_for_user_answer', 'inbox', false, 0, 'none', false)`,
         `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${userMsgId}', 'MessageReceived', '${userPayload}'::jsonb, '${t0}', 'thread', '${threadId}', '${threadId}')`,
-        `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${askId}', 'UserQuestionAsked', '${askPayload}'::jsonb, '${t1}', 'thread', '${threadId}', '${threadId}')`,
+        projectOpenCard(`INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${askId}', 'UserQuestionAsked', '${askPayload}'::jsonb, '${t1}', 'thread', '${threadId}', '${threadId}')`),
       ].join(';\n'));
 
       await page.addInitScript((tid: string) => {

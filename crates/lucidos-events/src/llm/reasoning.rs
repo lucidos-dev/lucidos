@@ -37,12 +37,14 @@ const OX_ALPHA_FREE: &str = "x-preview-f-free";
 const GPT_6_ASTRA: &str = "gpt-6-astra";
 
 const ALWAYS_REASONING: &[&str] = &[
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6.1-sol",
     "gemini-3.8-flash",
     "gemini-4-argon",
     "gemini-4-carbon",
+    "gemini-4-hydrogen",
     "gemini-4-neon",
 ];
 
@@ -57,7 +59,7 @@ pub fn supported_efforts(provider: ProviderKind, model: &str) -> &'static [&'sta
         ProviderKind::Vertex => {
             if is_vertex_claude_model(model) {
                 claude_tiers(model)
-            } else if model == "gemini-4-neon" {
+            } else if matches!(model, "gemini-4-neon" | "gemini-4-hydrogen") {
                 &["low", "medium", "high", "xhigh"]
             } else if always_reasons(model) {
                 LOW_THROUGH_HIGH
@@ -100,7 +102,7 @@ pub fn supported_efforts(provider: ProviderKind, model: &str) -> &'static [&'sta
                 } else {
                     THROUGH_XHIGH
                 }
-            } else if model == "gemini-4-neon" {
+            } else if matches!(model, "gemini-4-neon" | "gemini-4-hydrogen") {
                 &["low", "medium", "high", "xhigh"]
             } else if always_reasons(model) {
                 LOW_THROUGH_HIGH
@@ -139,19 +141,24 @@ fn claude_tiers(model: &str) -> &'static [&'static str] {
 /// do not, so an arbitrary string really does reach here. Dropping it lets the
 /// provider apply its own default, matching what `validate_codex_effort`
 /// (`crates/lucidos-agent-codex/src/codex.rs`) does with the same input on the coding-agent side.
-pub fn clamp_effort<'a>(effort: &'a str, provider: ProviderKind, model: &str) -> Option<&'a str> {
+/// Snap `effort` onto the closest tier in `supported` (which must be an
+/// ascending subset of [`EFFORT_LADDER`]), breaking ties toward the higher tier.
+pub fn clamp_effort_to_tiers(effort: &str, supported: &[&'static str]) -> Option<&'static str> {
     let target = rung(effort)?;
-    let supported = supported_efforts(provider, model);
-    if supported.contains(&effort) {
-        return Some(effort);
+    if let Some(&exact) = supported.iter().find(|&&t| t == effort) {
+        return Some(exact);
     }
     // INVARIANT: `supported` is ascending and the comparison is `<=`, so an equidistant
     // later (higher) tier replaces an earlier one.
     supported
         .iter()
-        .filter_map(|tier| rung(tier).map(|r| (tier, target.abs_diff(r))))
+        .filter_map(|tier| rung(tier).map(|r| (*tier, target.abs_diff(r))))
         .reduce(|best, cur| if cur.1 <= best.1 { cur } else { best })
-        .map(|(tier, _)| *tier)
+        .map(|(tier, _)| tier)
+}
+
+pub fn clamp_effort<'a>(effort: &'a str, provider: ProviderKind, model: &str) -> Option<&'a str> {
+    clamp_effort_to_tiers(effort, supported_efforts(provider, model))
 }
 
 pub fn tier(effort: &str) -> Option<&'static str> {
@@ -301,6 +308,13 @@ mod tests {
             (
                 ProviderKind::OpenRouter,
                 "google/gemini-3.8-flash",
+                LOW_THROUGH_HIGH,
+            ),
+            (ProviderKind::OpenAi, "gpt-6.3-astra", LOW_THROUGH_MAX),
+            (ProviderKind::ChatGptPlan, "gpt-6.3-astra", LOW_THROUGH_MAX),
+            (
+                ProviderKind::OpenRouter,
+                "openai/gpt-6.3-astra",
                 LOW_THROUGH_HIGH,
             ),
             (ProviderKind::OpenAi, "gpt-6.2-astra", LOW_THROUGH_MAX),
@@ -531,5 +545,39 @@ mod tests {
                 assert_eq!(clamp_effort(junk, provider, model), None);
             }
         }
+    }
+
+    #[test]
+    fn gemini_4_hydrogen_efforts_split_by_provider() {
+        assert!(always_reasons("gemini-4-hydrogen"));
+        assert!(always_reasons("google/gemini-4-hydrogen"));
+        assert_eq!(
+            supported_efforts(ProviderKind::Vertex, "gemini-4-hydrogen"),
+            &["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            supported_efforts(ProviderKind::GitHubCopilot, "gemini-4-hydrogen"),
+            &["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            supported_efforts(ProviderKind::OpenRouter, "google/gemini-4-hydrogen"),
+            LOW_THROUGH_HIGH
+        );
+        assert_eq!(
+            clamp_effort("none", ProviderKind::Vertex, "gemini-4-hydrogen"),
+            Some("low")
+        );
+        assert_eq!(
+            clamp_effort("max", ProviderKind::Vertex, "gemini-4-hydrogen"),
+            Some("xhigh")
+        );
+        assert_eq!(
+            clamp_effort(
+                "xhigh",
+                ProviderKind::OpenRouter,
+                "google/gemini-4-hydrogen"
+            ),
+            Some("high")
+        );
     }
 }

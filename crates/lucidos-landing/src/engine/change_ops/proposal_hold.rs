@@ -1,7 +1,9 @@
 use super::{change_plan_context, ApplyKindContext, PlanFloor};
 use crate::core::event_hooks::{PendingEvent, APPLY_CHECK_EVENT};
 use crate::engine::event_bus::EventBus;
-use crate::engine::git_ops::{plan_marker_snapshot, PlanMarkerSnapshot, PlanMarkerState};
+use crate::engine::git_ops::{
+    plan_marker_snapshot, plan_marker_snapshot_at_commit, PlanMarkerSnapshot, PlanMarkerState,
+};
 use crate::engine::thread_events::CodingAgentKind;
 use crate::engine::LandingServiceImpl;
 use serde_json::{json, Value};
@@ -39,6 +41,26 @@ impl LandingServiceImpl {
             PlanMarkerSnapshot {
                 state: PlanMarkerState::Missing,
                 file_bound: None,
+                verified_plan_path: None,
+            }
+        };
+        (PlanFloor::decide(kind, marker.state), marker)
+    }
+
+    pub async fn plan_floor_at_commit(
+        &self,
+        kind: &ApplyKindContext,
+        repo_root: &Path,
+        branch_name: &str,
+        commit_sha: &str,
+    ) -> (PlanFloor, PlanMarkerSnapshot) {
+        let marker = if kind.is_lucidos_source() {
+            plan_marker_snapshot_at_commit(&self.pool, repo_root, branch_name, commit_sha).await
+        } else {
+            PlanMarkerSnapshot {
+                state: PlanMarkerState::Missing,
+                file_bound: None,
+                verified_plan_path: None,
             }
         };
         (PlanFloor::decide(kind, marker.state), marker)
@@ -295,6 +317,7 @@ mod tests {
                 coding_agent_folder: "/home/u/ws/data/apps/habit-tracker".into(),
                 app_id: Some("habit-tracker".into()),
                 integrated: false,
+                fork_sha: None,
                 review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,

@@ -44,8 +44,8 @@
 #     the async-bootout rule further down).
 #
 # Pure shell. No dependence on the caller's `set -e`; helpers return explicit
-# status. Sourced by install.sh + uninstall.sh (locally from a checkout, else
-# fetched from the same ref as the installer).
+# status. install.sh and uninstall.sh inline this file
+# (scripts/sync-installer-libs.sh); the dev scripts and tests source it.
 
 # ════════════════════════════════════════════════════════════════════════════
 # PURE helpers — offline-testable; no side effects.
@@ -177,31 +177,9 @@ service_is_bind_value() {
 # it is the SAME knob the picker's Settings → Network access edits, so a later
 # UI change keeps working (unlike baking bind env into the unit, which would
 # permanently shadow the file: env > file in the resolution order).
-# It is a private entry (ADR 0645): the copy of lucidos_private_entry_in
-# below is byte-identical to scripts/lib/storage_root.sh's, because
-# uninstall.sh fetches this file alone.
+# It is a private entry (ADR 0645), resolved by storage_root.sh, which every
+# caller sources beside this file.
 service_network_toml_path() { lucidos_private_entry_in "${1%/}/.lucidos" network.toml; }
-
-lucidos_private_entry_in() {
-    local home="$1" name="$2" legacy
-    local names="network.toml network.toml.lock paired-devices.json webhook-token run secret-keys snapshots gateway local-token hook-socket-token pg-shared-password .local-token.lock .hook-socket-token.lock .pg-shared-password.lock"
-    case " $names " in
-        *" $name "*) ;;
-        *) printf '%s/private/%s\n' "$home" "$name"; return 0 ;;
-    esac
-    if [ -e "$home/$name" ] || [ -L "$home/$name" ]; then
-        printf '%s/%s\n' "$home" "$name"; return 0
-    fi
-    if [ -e "$home/private/$name" ] || [ -L "$home/private/$name" ]; then
-        printf '%s/private/%s\n' "$home" "$name"; return 0
-    fi
-    for legacy in $names; do
-        if [ -e "$home/$legacy" ] || [ -L "$home/$legacy" ]; then
-            printf '%s/%s\n' "$home" "$name"; return 0
-        fi
-    done
-    printf '%s/private/%s\n' "$home" "$name"
-}
 
 # service_network_toml_bind <contents> — extract the current [gateway] bind
 # value ("" when absent). Tolerant single-line parse, used for the
@@ -923,8 +901,8 @@ _service_write_network_toml_locked() {
 
 # _service_engine_live_pid <workspace> — the engine's pid to signal: printed only
 # while it holds <workspace>/.lucidos/engine.lock (ADR 0438) and still runs
-# lucidos-engine. uninstall.sh fetches this file alone, so it cannot source
-# flock.sh. service_test.sh checks it answers as flock.sh's owner check does.
+# lucidos-engine. uninstall.sh inlines this file, and an inlined lib cannot
+# source flock.sh. service_test.sh checks it answers as flock.sh's owner check does.
 # Returns 2, printing nothing, when perl is missing.
 #
 # No lock file means no lock-aware engine ever ran there, and the program check

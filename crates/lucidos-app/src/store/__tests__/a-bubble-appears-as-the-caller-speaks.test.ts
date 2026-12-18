@@ -524,6 +524,26 @@ describe('the talker is drawn while it speaks', () => {
     expect(isLiveReplyRow(rows[0].userEvent)).toBe(true);
   });
 
+  it.each([true, false])('never draws playback captions after the persisted reply claims them (already visible: %s)', visible => {
+    installLiveUtteranceRow();
+    const thread = withADoerWorking();
+    threadMap.value = new Map([[THREAD, thread]]);
+    const speaking = { ...CALL_IDLE, phase: 'speaking' as const, threadId: THREAD };
+    const caption = { ...speaking, replyCount: 1, replyEventId: 'e-9' };
+    voiceCall.value = visible ? { ...caption, said: 'On' } : speaking;
+    expect(thread.liveReply?.text).toBe(visible ? 'On' : undefined);
+
+    handleEvent(threadMap.value, THREAD, 9, {
+      type: 'SpokenReplyGenerated', session_id: 'sess-1', text: 'On it', interrupted: false,
+    } as StoredEvent, '2026-08-31T07:16:09Z', 'e-9');
+    voiceCall.value = { ...caption, phase: 'listening', said: 'On it' };
+    expect(thread.liveReply).toBeUndefined();
+
+    voiceCall.value = { ...speaking, replyCount: 2, replyEventId: 'e-10', said: 'On' };
+    expect(thread.liveReply?.text).toBe('On');
+    voiceCall.value = CALL_IDLE;
+  });
+
   it('keeps a reply in flight until the call itself ends', () => {
     installLiveUtteranceRow();
     const thread = withADoerWorking();

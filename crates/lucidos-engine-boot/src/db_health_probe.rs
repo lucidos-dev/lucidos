@@ -2,9 +2,38 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lucidos_core::core::migration_marker::{self, MigrationTable};
-use lucidos_engine::engine::db_health::{apply_probe, apply_schema_probe, DatabaseHealth};
+use lucidos_core::engine::boot_types::DatabaseHealth;
 use lucidos_engine::engine::LucidosEngine;
 use sqlx::{Connection, PgConnection, PgPool};
+
+/// INVARIANT: Consecutive failed probes before the engine reports its database unreachable.
+/// Two (so ~10s) rather than one. A single timed-out `SELECT 1` under a saturated host
+/// is not evidence of an outage. A false positive drops the whole client into its degraded surface.
+const FAILURES_BEFORE_UNREACHABLE: u32 = 2;
+
+pub fn apply_probe(reachable: bool, consecutive_failures: u32, probe_ok: bool) -> (bool, u32) {
+    if probe_ok {
+        return (true, 0);
+    }
+    let failures = consecutive_failures.saturating_add(1);
+    (
+        reachable && failures < FAILURES_BEFORE_UNREACHABLE,
+        failures,
+    )
+}
+
+/// INVARIANT: Consecutive confirmed misses of `_sqlx_migrations` before the engine treats
+/// its database as wiped. One miss could be a restore caught mid-flight.
+const MISSES_BEFORE_WIPED: u32 = 2;
+
+pub fn apply_schema_probe(misses: u32, table: MigrationTable) -> (u32, bool) {
+    let misses = match table {
+        MigrationTable::Present => 0,
+        MigrationTable::Missing => misses.saturating_add(1),
+        MigrationTable::Unknown => misses,
+    };
+    (misses, misses >= MISSES_BEFORE_WIPED)
+}
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 

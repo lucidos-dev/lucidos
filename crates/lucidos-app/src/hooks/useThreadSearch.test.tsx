@@ -15,11 +15,11 @@ vi.mock('../api/threads', async (importOriginal) => ({
 let typeQuery: (q: string) => void = () => {};
 
 function Probe() {
-  const { onSearchInput, openSearchHandlers, searchInputRef } = useThreadSearch();
+  const { searchOpen, onSearchInput, openSearchHandlers, searchInputRef } = useThreadSearch();
   typeQuery = (q) => onSearchInput({ target: { value: q } } as unknown as Event);
-  return <div class="mobile-threads-header">
+  return <div class="threads-header">
     <button {...openSearchHandlers}>Search</button>
-    <input ref={searchInputRef} />
+    <div class="thread-search-bar" inert={!searchOpen}><input ref={searchInputRef} /></div>
   </div>;
 }
 
@@ -43,11 +43,12 @@ afterEach(() => {
 
 describe('useThreadSearch', () => {
   it('expands the existing search field before focusing it within the gesture', () => {
-    closeThreadSearch();
+    act(() => closeThreadSearch());
     const input = host.querySelector('input')!;
+    expect(input.closest('[inert]')).not.toBeNull();
     const expandedAtFocus: boolean[] = [];
     vi.spyOn(input, 'focus').mockImplementation(() => {
-      expandedAtFocus.push(input.parentElement!.classList.contains('search-active'));
+      expandedAtFocus.push(!!input.closest('.search-active') && !input.closest('[inert]'));
     });
     host.querySelector('button')!.click();
     expect(expandedAtFocus).toEqual([true]);

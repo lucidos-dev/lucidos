@@ -270,8 +270,8 @@ mod tests {
     #[test]
     fn each_route_has_its_own_lane() {
         let lanes = Lanes::default();
-        let a = lanes.lane("openai/gpt-6.1-sol");
-        assert!(Arc::ptr_eq(&a, &lanes.lane("openai/gpt-6.1-sol")));
+        let a = lanes.lane("openai/gpt-6.2-sol");
+        assert!(Arc::ptr_eq(&a, &lanes.lane("openai/gpt-6.2-sol")));
         assert!(!Arc::ptr_eq(&a, &lanes.lane("vertex/gemini-3.8-flash")));
         assert_eq!(a.limit(), START_LIMIT);
     }

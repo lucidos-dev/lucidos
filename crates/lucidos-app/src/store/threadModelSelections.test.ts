@@ -65,11 +65,11 @@ describe('resolveActiveThreadModel: newest starter or pick ?? account default', 
 
   it("uses a trigger thread's TriggerStarted model, which is its only starter event", () => {
     seedThread('t-trigger', [
-      [1, { type: 'TriggerStarted', model: 'gemini-3.8-flash', reasoning_effort: 'low' }],
+      [1, { type: 'TriggerStarted', model: 'gemini-4-carbon', reasoning_effort: 'low' }],
       [2, { type: 'ResponseGenerated' }],
     ]);
-    expect(resolveActiveThreadModel('t-trigger')).toBe('gemini-3.8-flash');
-    expect(resolveActiveThreadReasoningEffort('t-trigger', 'gemini-3.8-flash')).toBe('low');
+    expect(resolveActiveThreadModel('t-trigger')).toBe('gemini-4-carbon');
+    expect(resolveActiveThreadReasoningEffort('t-trigger', 'gemini-4-carbon')).toBe('low');
   });
 
   it('a legacy TriggerStarted without a model still falls back to the account default', () => {

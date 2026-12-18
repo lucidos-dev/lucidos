@@ -98,7 +98,8 @@ export function renderExchanges(
   const threadIsCC = threadMeta?.channel === 'claude_code';
   const threadBackend = threadMeta?.codingAgent;
   const firstBackend = thread?.hasOlderEvents ? undefined : threadMeta?.codingAgents?.[0];
-  const sessionBackends = threadIsCC ? sessionCodingAgents(exchanges, threadBackend, firstBackend) : [];
+  const priorBackend = thread?.hasOlderEvents ? thread.priorCodingAgent : undefined;
+  const sessionBackends = threadIsCC ? sessionCodingAgents(exchanges, threadBackend, firstBackend, priorBackend) : [];
   const threadIdle = isRenderedThreadIdle(thread);
   const threadRunning = thread ? isThreadStreaming(thread) || thread.pendingUserMessages.length > 0 : false;
   const threadAwaitingAnswer = threadMeta?.status === 'waiting_for_user_answer';

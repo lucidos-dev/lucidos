@@ -14,7 +14,7 @@
 DEFAULT_DEV_GATEWAY_PORT="5251"
 
 # The shared Docker cluster: the PG_* and SHARED_DOCKER_* constants in
-# crates/lucidos-gateway/src/postgres.rs, which says why each value is what it is.
+# crates/lucidos-gateway-storage/src/postgres.rs, which says why each value is what it is.
 PG_IMAGE="pgvector/pgvector:pg18"
 PG_USER="lucidos"
 PG_SHM_SIZE="1g"

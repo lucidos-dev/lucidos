@@ -1,7 +1,7 @@
 use super::*;
-use crate::auth::{self, PairedDevice};
 use crate::relay::tests::{paired, Paired};
 use crate::relay::{sign, HEADER_RELAY_CLAIM, HEADER_RELAY_SIGNATURE};
+use lucidos_gateway_base::auth::{self, PairedDevice};
 use lucidos_local_token::test_support::serve_https;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
@@ -30,7 +30,7 @@ fn signed(prefix: &str, device: Option<AuthenticatedDevice>, key: &str) -> Heade
 
 #[test]
 fn hop_claims_use_distinct_prefixes_outside_the_workspace_namespace() {
-    assert!(!crate::registry::is_valid_id("~"));
+    assert!(!lucidos_gateway_base::registry::is_valid_id("~"));
     let hops = [&MANAGE, &CONTROL, &ADMIN];
     for hop in hops {
         assert!(hop.claim_prefix.starts_with("/~/"), "{}", hop.claim_prefix);

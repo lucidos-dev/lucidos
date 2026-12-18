@@ -463,7 +463,3 @@ impl LucidosEngine {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "thread_hold_tests.rs"]
-mod tests;

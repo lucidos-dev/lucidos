@@ -69,30 +69,6 @@ export interface LandingLane {
   arrival_hold?: { batch_id: string; arrivals: string[] };
 }
 
-export type MainCheckState = 'idle' | 'running' | 'passed' | 'red' | 'unavailable';
-
-export type MainCheckSetting = 'here' | 'another-host' | 'off';
-
-export interface MainCheck {
-  state: MainCheckState;
-  setting?: MainCheckSetting;
-  repair?: {
-    state: 'waiting' | 'running' | 'none';
-    fix_thread_id?: string;
-    started_by?: 'auto' | 'fix-now';
-    waiting_on: string[];
-  };
-  failures?: Array<{ suite: string; name: string; detail: string }>;
-  flaky?: Array<{ suite: string; name: string; detail: string }>;
-  check_id?: string;
-  from_sha?: string;
-  to_sha?: string;
-  run_url?: string;
-  fix_thread_id?: string;
-  flaky_fix_thread_id?: string;
-  summary?: string;
-}
-
 export interface ApiRestartGroup {
   thread_id: string | null;
   thread_title: string | null;
@@ -118,7 +94,6 @@ export interface ChangesState {
   standing_apply_thread_ids?: string[];
   apply_estimates?: ApplyEstimates;
   landing_lane?: LandingLane;
-  main_check?: MainCheck;
 }
 
 export async function fetchChanges(params?: {

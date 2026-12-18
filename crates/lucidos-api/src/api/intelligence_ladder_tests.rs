@@ -502,3 +502,253 @@ fn unknown_or_misspelt_ladder_surface_is_refused() {
         assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad}");
     }
 }
+
+#[test]
+fn a_routed_ladder_card_names_its_workspace_and_pays_only_for_it() {
+    let local = ladder_ask(None, "why").unwrap();
+    assert_eq!(local.breadth, LADDER_BREADTH);
+    assert!(local.question.contains("edit your intelligence ladders"));
+    let routed = ladder_ask(Some("desk"), "why").unwrap();
+    assert_eq!(routed.breadth, format!("{LADDER_BREADTH}:desk"));
+    assert!(
+        routed
+            .question
+            .contains("edit the intelligence ladders of workspace `desk`?"),
+        "{}",
+        routed.question
+    );
+    for bad in ["", "desk@cloud", "../desk", "a/b"] {
+        assert!(ladder_ask(Some(bad), "why").is_err(), "{bad}");
+    }
+}
+
+#[cfg(test)]
+async fn routed_request_id(state: &AppState, caller: uuid::Uuid, workspace: &str) -> String {
+    let RoutedLadderEdit::Asked(reply) =
+        routed_ladder_edit_grant(state, caller, workspace, "The stage.")
+            .await
+            .unwrap()
+    else {
+        panic!("no grant for {workspace}, so the owner is asked");
+    };
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    asked(&serde_json::from_slice(&bytes).unwrap())
+}
+
+#[cfg(test)]
+async fn routed_once(state: &AppState, caller: uuid::Uuid, workspace: &str) -> uuid::Uuid {
+    match routed_ladder_edit_grant(state, caller, workspace, "The stage.")
+        .await
+        .unwrap()
+    {
+        RoutedLadderEdit::Forward(Some(once)) => once,
+        RoutedLadderEdit::Forward(None) => panic!("an Allow once names its permission"),
+        RoutedLadderEdit::Asked(_) => panic!("the grant for {workspace} pays"),
+    }
+}
+
+#[tokio::test]
+async fn a_routed_ladder_edit_spends_only_a_grant_for_its_own_workspace() {
+    if !in_engine_child(
+        "api::intelligence_ladder::tests::a_routed_ladder_edit_spends_only_a_grant_for_its_own_workspace",
+    )
+    .await
+    {
+        return;
+    }
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let state = permission_test_state(engine, workspace.path().to_path_buf()).await;
+    let bus = state.engine.event_bus.clone();
+    let thread = agent_thread(&bus).await;
+
+    let (status, body) = call(
+        &state,
+        SORT,
+        agent_headers(Some(thread)),
+        sort_body("Mine."),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    allow_once(&bus, thread, &asked(&body)).await;
+    let request_id = routed_request_id(&state, thread, "desk").await;
+    let (status, body) = call(
+        &state,
+        SORT,
+        agent_headers(Some(thread)),
+        sort_body("Mine."),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the local grant stayed unspent: {body}"
+    );
+
+    allow_once(&bus, thread, &request_id).await;
+    routed_request_id(&state, thread, "other").await;
+    routed_once(&state, thread, "desk").await;
+    routed_request_id(&state, thread, "desk").await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_refused_routed_ladder_edit_gives_the_once_permission_back() {
+    if !in_engine_child(
+        "api::intelligence_ladder::tests::a_refused_routed_ladder_edit_gives_the_once_permission_back",
+    )
+    .await
+    {
+        return;
+    }
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let state = permission_test_state(engine, workspace.path().to_path_buf()).await;
+    let bus = state.engine.event_bus.clone();
+    let thread = agent_thread(&bus).await;
+    allow_once(
+        &bus,
+        thread,
+        &routed_request_id(&state, thread, "desk").await,
+    )
+    .await;
+
+    let refusals: [(StatusCode, &[u8]); 3] = [
+        (StatusCode::BAD_REQUEST, br#"{"error":"not offered"}"#),
+        (StatusCode::FORBIDDEN, br#"{"reason":"not_owning_agent"}"#),
+        (StatusCode::OK, br#"{"success":false,"error":"no"}"#),
+    ];
+    for (status, body) in refusals {
+        let once = routed_once(&state, thread, "desk").await;
+        settle_routed_ladder_edit(&state, thread, Some(once), status, body)
+            .await
+            .unwrap();
+    }
+    let unsent = [
+        ApiError::new(StatusCode::CONFLICT, "No signing key.").with_reason(OPERATION_NOT_SENT),
+        ApiError::new(StatusCode::BAD_GATEWAY, "Unreachable.").with_reason(OPERATION_NOT_SENT),
+    ];
+    for error in unsent {
+        let RoutedLadderEdit::Forward(Some(once)) =
+            routed_ladder_edit_grant(&state, thread, "desk", "")
+                .await
+                .unwrap()
+        else {
+            panic!("a held grant pays without a fresh reason");
+        };
+        restore_unsent_routed_ladder_edit(&state, thread, Some(once), &error)
+            .await
+            .unwrap();
+    }
+    let once = routed_once(&state, thread, "desk").await;
+    let uncertain = ApiError::new(StatusCode::CONFLICT, "Upgrade the gateway.");
+    restore_unsent_routed_ladder_edit(&state, thread, Some(once), &uncertain)
+        .await
+        .unwrap();
+    routed_request_id(&state, thread, "desk").await;
+    allow_once(
+        &bus,
+        thread,
+        &routed_request_id(&state, thread, "desk").await,
+    )
+    .await;
+    let once = routed_once(&state, thread, "desk").await;
+    settle_routed_ladder_edit(&state, thread, Some(once), StatusCode::BAD_GATEWAY, b"")
+        .await
+        .unwrap();
+    routed_request_id(&state, thread, "desk").await;
+    allow_once(
+        &bus,
+        thread,
+        &routed_request_id(&state, thread, "desk").await,
+    )
+    .await;
+    let once = routed_once(&state, thread, "desk").await;
+    settle_routed_ladder_edit(
+        &state,
+        thread,
+        Some(once),
+        StatusCode::OK,
+        br#"{"ok":true}"#,
+    )
+    .await
+    .unwrap();
+    routed_request_id(&state, thread, "desk").await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn an_owning_agent_act_passes_the_ladder_gate_and_is_recorded_as_itself() {
+    if !in_engine_child(
+        "api::intelligence_ladder::tests::an_owning_agent_act_passes_the_ladder_gate_and_is_recorded_as_itself",
+    )
+    .await
+    {
+        return;
+    }
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let state = permission_test_state(engine, workspace.path().to_path_buf()).await;
+    let bus = state.engine.event_bus.clone();
+    let thread = agent_thread(&bus).await;
+    let actor = MessageOrigin::OwningAgent {
+        workspace_id: "creator".into(),
+        thread_id: uuid::Uuid::new_v4(),
+    };
+
+    let other = removable_laddered_model(&state).await;
+    let rung = chat_ladder(&state)
+        .await
+        .pairs()
+        .into_iter()
+        .find(|r| r.model == other)
+        .unwrap();
+    let set_default = json!({
+        "surface": "chat",
+        "model": rung.model,
+        "effort": rung.effort,
+    });
+    let changes = || async {
+        sqlx::query_as::<_, (String, Option<Value>)>(
+            "SELECT payload->'data'->>'key', payload->'data'->'actor' FROM events \
+             WHERE event_type = 'PreferencesChanged' ORDER BY sequence",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap()
+    };
+    let before = changes().await.len();
+    let (status, body) = crate::api_shared::scope_owning_agent(
+        actor.clone(),
+        call(
+            &state,
+            "/intelligence-ladder/default",
+            HeaderMap::new(),
+            set_default,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let recorded = changes().await.split_off(before);
+    assert!(!recorded.is_empty(), "the edit changed a preference");
+    let expected = serde_json::to_value(&actor).unwrap();
+    for (key, recorded_actor) in &recorded {
+        assert_eq!(
+            recorded_actor.as_ref(),
+            Some(&expected),
+            "{key}: {recorded:?}"
+        );
+    }
+
+    let (status, body) = call(&state, SORT, agent_headers(Some(thread)), sort_body("Why.")).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a plain agent still asks: {body}"
+    );
+    asked(&body);
+    teardown_test_db(&db).await;
+}

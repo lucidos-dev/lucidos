@@ -7,7 +7,6 @@ use futures::TryStreamExt as _;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::auth::{self, AuthenticatedDevice};
 use crate::gateway_protocol::{
     AuthenticatedGateway, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL,
 };
@@ -19,6 +18,7 @@ use crate::remote_browser::{
     PeerContractMismatch, MAX_CLIENT_HEALTH_BYTES,
 };
 use crate::server::GatewayState;
+use lucidos_gateway_base::auth::{self, AuthenticatedDevice};
 
 pub const RELAY_PATH: &str = "/relay";
 
@@ -204,8 +204,9 @@ pub(crate) const CLAIM_MAX_SKEW_SECS: u64 = 300;
 
 pub fn remote_route(segment: &str) -> Option<(&str, &str)> {
     let (slug, name) = segment.split_once(lucidos_gateway_constants::REMOTE_ROUTE_SEPARATOR)?;
-    (crate::registry::is_valid_id(slug) && crate::registry::is_valid_id(name))
-        .then_some((slug, name))
+    (lucidos_gateway_base::registry::is_valid_id(slug)
+        && lucidos_gateway_base::registry::is_valid_id(name))
+    .then_some((slug, name))
 }
 
 pub fn carries_a_remote_frame_capability(req: &Request) -> bool {
@@ -443,7 +444,7 @@ async fn relay_timed(
     clock: &mut RelayClock,
 ) -> Response {
     let navigation = crate::auth_api::is_top_level_navigation(req.headers());
-    let to_the_list = || redirect(&format!("/{}/?pick", crate::registry::SIGIL));
+    let to_the_list = || redirect(&format!("/{}/?pick", lucidos_gateway_base::registry::SIGIL));
     let Some((remote, generation)) = state.remote_gateways().pairing_snapshot(name) else {
         if navigation {
             return to_the_list();
@@ -865,7 +866,10 @@ impl Peer<'_> {
         match result {
             Ok(Ok(response)) if response.status().is_success() => Ok(()),
             Ok(Err(refusal)) if refusal.status().is_redirection() => Err(refusal),
-            _ => Err(redirect(&format!("/{}/?pick", crate::registry::SIGIL))),
+            _ => Err(redirect(&format!(
+                "/{}/?pick",
+                lucidos_gateway_base::registry::SIGIL
+            ))),
         }
     }
 
@@ -921,7 +925,9 @@ impl Peer<'_> {
                     )
                     .await;
                 }
-                _ => crate::log_legacy!("[Gateway] relayed websocket upgrade never completed"),
+                _ => lucidos_gateway_base::log_legacy!(
+                    "[Gateway] relayed websocket upgrade never completed"
+                ),
             }
         });
         crate::proxy::track_websocket(
@@ -1062,7 +1068,7 @@ impl Peer<'_> {
         }
         let response = response.map_err(|e| {
             let e = e.without_url();
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] relay {} to remote gateway '{}' failed: {}",
                 crate::proxy::request_path_for_log(rest),
                 remote.name,
@@ -1224,7 +1230,7 @@ async fn read_peer_shell(
             .is_some_and(|v| v.starts_with("text/html"))
         && !response.headers().contains_key(header::CONTENT_ENCODING);
     if !html {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] remote gateway '{}' sent no client shell ({}); serving this gateway's",
             peer.remote.name,
             response.status()
@@ -1312,7 +1318,7 @@ async fn probe(
         open_device,
     } = browser;
     let client = state.peer_connection();
-    let to_the_list = || redirect(&format!("/{}/?pick", crate::registry::SIGIL));
+    let to_the_list = || redirect(&format!("/{}/?pick", lucidos_gateway_base::registry::SIGIL));
     let route = format!("/{slug}@{}", remote.name);
     let mismatch = |gateway, engine, binding_changed| {
         ContractMismatch {
@@ -1597,7 +1603,7 @@ pub async fn receive(
         Some((slug, rest)) => (slug, format!("/{rest}")),
         None => (target, String::new()),
     };
-    if !crate::registry::is_valid_id(slug) {
+    if !lucidos_gateway_base::registry::is_valid_id(slug) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let credential = req
@@ -1614,7 +1620,7 @@ pub async fn receive(
     ) {
         Ok(claim) => claim,
         Err(refusal) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] refused a request relayed by '{}': {}",
                 gateway.label,
                 refusal.message()
@@ -1734,7 +1740,7 @@ pub(crate) fn record_relayed_user(
     device: &AuthenticatedDevice,
     user: RelayedUser,
 ) {
-    let seen = crate::gateway_event_log::RelayedDevice {
+    let seen = lucidos_gateway_base::gateway_event_log::RelayedDevice {
         device_id: device.id.clone(),
         user_id: namespaced_device_id(&gateway.pairing_id, &user.id),
         name: user.name,
@@ -1759,7 +1765,9 @@ pub(crate) fn record_relayed_user(
             .collect())
     });
     if let Err(e) = recorded {
-        crate::log_legacy!("[Gateway] could not record a relayed device's user: {e}");
+        lucidos_gateway_base::log_legacy!(
+            "[Gateway] could not record a relayed device's user: {e}"
+        );
     }
 }
 

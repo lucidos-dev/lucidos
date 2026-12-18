@@ -41,6 +41,7 @@ async fn ask(bus: &EventBus, thread_id: Uuid, tool_use_id: &str) {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
     )

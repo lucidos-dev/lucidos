@@ -123,8 +123,8 @@ fn release_consumers_do_not_reintroduce_independent_comparators() {
         .parent()
         .unwrap();
     for path in [
-        "crates/lucidos-gateway/src/release_check.rs",
-        "crates/lucidos-gateway/src/update_relay.rs",
+        "crates/lucidos-gateway-releases/src/release_check.rs",
+        "crates/lucidos-gateway-releases/src/update_relay.rs",
         "crates/lucidos-app/src/updater.rs",
     ] {
         let source = std::fs::read_to_string(root.join(path)).unwrap();

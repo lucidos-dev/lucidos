@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::body::{Body, Bytes};
 use axum::http::header::{HeaderName, CONTENT_LENGTH, CONTENT_TYPE, ETAG};
 use axum::http::{HeaderValue, StatusCode};
@@ -7,16 +5,10 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use serde_json::Value;
 
-use crate::api::proxy_cost::{is_event_stream, ReportedCall};
-use crate::engine::ApiUsage;
-use crate::engine::LucidosEngine;
+use crate::engine::http_model_usage::{is_openai_speech, is_per_character_speech};
 
 const CONTENT_DIGEST: HeaderName = HeaderName::from_static("content-digest");
 const DIGEST: HeaderName = HeaderName::from_static("digest");
-
-const SPEECH_PATH: &str = "audio/speech";
-
-const PER_CHARACTER_MODEL_PREFIX: &str = "tts-1";
 
 const PCM_SAMPLE_RATE: u32 = 24_000;
 const PCM_BYTES_PER_SAMPLE: u16 = 2;
@@ -25,7 +17,6 @@ const PCM_BYTES_PER_SAMPLE: u16 = 2;
 pub(crate) enum SpeechPlan {
     Untouched,
     Streamed(Container),
-    PerCharacter { model: String, characters: usize },
 }
 
 #[derive(Debug, PartialEq)]
@@ -39,19 +30,17 @@ pub(crate) fn ask_for_usage(
     path: &str,
     body: Bytes,
 ) -> Result<(Bytes, SpeechPlan), (StatusCode, String)> {
-    let Some(mut request) = speech_request(base_url, path, &body) else {
+    if !is_openai_speech(base_url, path) {
+        return Ok((body, SpeechPlan::Untouched));
+    }
+    let Ok(mut request) = serde_json::from_slice::<serde_json::Map<String, Value>>(&body) else {
         return Ok((body, SpeechPlan::Untouched));
     };
     let Some(model) = request.get("model").and_then(Value::as_str) else {
         return Ok((body, SpeechPlan::Untouched));
     };
-    if model.starts_with(PER_CHARACTER_MODEL_PREFIX) {
-        let characters = request
-            .get("input")
-            .and_then(Value::as_str)
-            .map_or(0, |input| input.chars().count());
-        let model = model.to_string();
-        return Ok((body, SpeechPlan::PerCharacter { model, characters }));
+    if is_per_character_speech(model) {
+        return Ok((body, SpeechPlan::Untouched));
     }
     let stream_format = request.get("stream_format").map(Value::as_str);
     if !matches!(stream_format, None | Some(Some("audio"))) {
@@ -76,21 +65,6 @@ pub(crate) fn ask_for_usage(
     }
 }
 
-fn speech_request(
-    base_url: &str,
-    path: &str,
-    body: &[u8],
-) -> Option<serde_json::Map<String, Value>> {
-    use crate::api_shared::host_of;
-    let openai = host_of(crate::llm::openai_wire::OPENAI_DEFAULT_BASE_URL);
-    let path = path.trim_matches('/');
-    let speech = path == SPEECH_PATH || path.ends_with(&format!("/{SPEECH_PATH}"));
-    if host_of(base_url) != openai || !speech {
-        return None;
-    }
-    serde_json::from_slice(body).ok()
-}
-
 fn refusal(format: &str) -> (StatusCode, String) {
     (
         StatusCode::BAD_REQUEST,
@@ -101,43 +75,20 @@ fn refusal(format: &str) -> (StatusCode, String) {
     )
 }
 
-pub(crate) async fn finish(
-    engine: &Arc<LucidosEngine>,
-    owner: crate::api::proxy_cost::CostOwner,
-    plan: SpeechPlan,
-    request_body: &[u8],
-    response: Response,
-) -> Response {
+pub(crate) async fn finish(plan: SpeechPlan, response: Response) -> Response {
     match plan {
         SpeechPlan::Untouched => response,
         SpeechPlan::Streamed(container) => restore_audio(container, response).await,
-        SpeechPlan::PerCharacter { model, characters } => {
-            if response.status().is_success() {
-                let call = per_character_call(model, characters).answered_by(response.headers());
-                crate::api::proxy_cost::record(engine, owner, call, request_body);
-            }
-            response
-        }
-    }
-}
-
-/// INVARIANT: A per-character call, with the characters in the input count. Its price
-/// card is per 1M characters.
-fn per_character_call(model: String, characters: usize) -> ReportedCall {
-    ReportedCall {
-        provider: Some(crate::engine::thread_events::billing_provider::BillingProvider::Openai),
-        usage: ApiUsage {
-            input_tokens: u32::try_from(characters).unwrap_or(u32::MAX),
-            ..ApiUsage::default()
-        },
-        model,
-        served_model: None,
-        request_id: None,
     }
 }
 
 async fn restore_audio(container: Container, response: Response) -> Response {
-    if !response.status().is_success() || !is_event_stream(response.headers()) {
+    let is_event_stream = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if !response.status().is_success() || !is_event_stream {
         return response;
     }
     let (mut parts, body) = response.into_parts();

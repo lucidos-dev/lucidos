@@ -32,6 +32,24 @@ fn transcription_of(opening: &SessionOpening) -> serde_json::Value {
 }
 
 #[test]
+fn the_call_language_instruction_reaches_the_session() {
+    for (preference, expected) in [
+        ("", "last clear language"),
+        ("Norwegian", "Speak Norwegian."),
+        ("Klingon", "Speak Klingon."),
+    ] {
+        let mut config = opening();
+        config.language = crate::voice::SpokenLanguage::resolve(preference);
+        config.instructions = crate::voice::instructions_for(config.language.as_ref(), None);
+        let frame = session_update(&config);
+        assert!(frame["session"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(expected));
+    }
+}
+
+#[test]
 fn a_resolved_language_pins_the_transcriber() {
     assert_eq!(transcription_of(&speaking("Norwegian"))["language"], "no");
     assert_eq!(transcription_of(&speaking("Nynorsk"))["language"], "nn");
@@ -171,6 +189,7 @@ fn a_finished_tool_call_delegates_before_the_turn_ends() {
         vec![VoiceEvent::DelegationRequested {
             tool_call_id: "call_abc".to_string(),
             reason: "they want this week's calendar".to_string(),
+            finalized_timed_caller_turn: false,
         }]
     );
 }
@@ -668,6 +687,7 @@ fn an_unnamed_call_is_recovered_from_the_argument_it_carries() {
         vec![VoiceEvent::DelegationRequested {
             tool_call_id: "call_abc".to_string(),
             reason: "they want this week's calendar".to_string(),
+            finalized_timed_caller_turn: false,
         }]
     );
 
@@ -695,4 +715,779 @@ fn an_unnamed_call_with_nothing_readable_is_dropped_rather_than_read_as_a_hangup
         });
         assert!(map_event(&frame).is_empty(), "{}", arguments);
     }
+}
+
+async fn connected() -> (RealtimeSession, Socket) {
+    use tokio_tungstenite::{tungstenite::protocol::Role, MaybeTlsStream, WebSocketStream};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let client =
+        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None).await;
+    let server =
+        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(server), Role::Server, None).await;
+    let (writer, reader) = client.split();
+    (
+        RealtimeSession::start(writer, reader, transcriber(&opening()).into()),
+        server,
+    )
+}
+
+async fn written(server: &mut Socket) -> Value {
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), server.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(frame.to_text().unwrap()).unwrap()
+}
+
+async fn written_note(server: &mut Socket, text: &str) -> String {
+    let mut frame = written(server).await;
+    let id = frame["item"].as_object_mut().unwrap().remove("id").unwrap();
+    assert_eq!(frame, history_item(text));
+    id.as_str().unwrap().into()
+}
+
+#[tokio::test]
+async fn reserve_before_create_and_keep_the_second_context_with_its_reply() {
+    let (mut client, mut server) = connected().await;
+    client.speak("one").await.unwrap();
+    client.speak("two").await.unwrap();
+    client.push_audio(&[1, 2]).await.unwrap();
+    let note = written_note(&mut server, "one").await;
+    let create = written(&mut server).await;
+    assert_eq!(create["type"], "response.create");
+    assert_eq!(
+        create["response"]["input"],
+        json!([{"type":"item_reference","id":note}])
+    );
+    assert_eq!(
+        written(&mut server).await["type"],
+        "input_audio_buffer.append"
+    );
+    for frame in [
+        json!({"type":"response.created","response":{"id":"a","metadata":create["response"]["metadata"]}}),
+        json!({"type":"response.done","response":{"id":"a","status":"completed"}}),
+    ] {
+        server.send(Message::Text(frame.to_string())).await.unwrap();
+    }
+    assert!(matches!(
+        client.next().await,
+        Some(VoiceEvent::TalkerTurnEnded { .. })
+    ));
+    written_note(&mut server, "two").await;
+    assert_eq!(written(&mut server).await["type"], "response.create");
+}
+
+fn created(id: &str) -> Value {
+    json!({"type":"response.created","response":{"id":id}})
+}
+
+fn completed(id: &str) -> Value {
+    json!({"type":"response.done","response":{"id":id,"status":"completed"}})
+}
+
+fn conflict(request: &Value) -> Value {
+    json!({"type":"error","error":{"code":"conversation_already_has_active_response","event_id":request["event_id"]}})
+}
+
+#[tokio::test]
+async fn conflict_waits_for_matching_completion_and_retries_only_the_create_once() {
+    let (mut client, mut server) = connected().await;
+    client.speak("answer").await.unwrap();
+    written_note(&mut server, "answer").await;
+    let first = written(&mut server).await;
+    client.receive(&created("other")).unwrap();
+    client.receive(&conflict(&first)).unwrap();
+    client.receive(&completed("stale")).unwrap();
+    assert!(client.events.is_empty());
+    client.push_audio(&[1, 2]).await.unwrap();
+    assert_eq!(
+        written(&mut server).await["type"],
+        "input_audio_buffer.append"
+    );
+    client.receive(&completed("other")).unwrap();
+    assert!(matches!(
+        client.next().await,
+        Some(VoiceEvent::TalkerTurnEnded { .. })
+    ));
+    let retry = written(&mut server).await;
+    assert_eq!(retry["type"], "response.create");
+    assert_ne!(retry["event_id"], first["event_id"]);
+    client.receive(&created("third")).unwrap();
+    client.receive(&conflict(&retry)).unwrap();
+    assert!(matches!(
+        client.next().await,
+        Some(VoiceEvent::Failed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_stale_error_cannot_authorize_another_create() {
+    let (mut client, _server) = connected().await;
+    client.speak("answer").await.unwrap();
+    client.receive(&created("other")).unwrap();
+    client
+        .receive(&conflict(&json!({"event_id":"stale"})))
+        .unwrap();
+    assert!(matches!(
+        client.next().await,
+        Some(VoiceEvent::Failed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_cut_before_acknowledgement_targets_only_its_response() {
+    let (mut client, mut server) = connected().await;
+    client.speak("answer").await.unwrap();
+    client.cancel(1).await.unwrap();
+    written_note(&mut server, "answer").await;
+    let request = written(&mut server).await;
+    let mut ack = created("current");
+    ack["response"]["metadata"] = request["response"]["metadata"].clone();
+    client.receive(&ack).unwrap();
+    assert_eq!(
+        written(&mut server).await,
+        json!({"type":"response.cancel","response_id":"current"})
+    );
+    client.speak("after").await.unwrap();
+    client.receive(&completed("current")).unwrap();
+    written_note(&mut server, "after").await;
+    assert_eq!(written(&mut server).await["type"], "response.create");
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_completion_fails_without_an_unverified_retry() {
+    let (mut client, _server) = connected().await;
+    client.receive(&created("other")).unwrap();
+    client.speak("answer").await.unwrap();
+    tokio::time::advance(REPLY_TIMEOUT).await;
+    assert!(matches!(
+        client.next().await,
+        Some(VoiceEvent::Failed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_closed_socket_cannot_strand_a_request() {
+    let (mut client, server) = connected().await;
+    client.speak("answer").await.unwrap();
+    drop(server);
+    assert!(tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn manual_turns_for_every_transcriber() {
+    for model in LANGUAGES_ARRAY_TRANSCRIBERS
+        .iter()
+        .copied()
+        .chain(["gpt-realtime-whisper"])
+    {
+        assert_eq!(
+            session_update(&transcribing(model, ""))["session"]["audio"]["input"]["turn_detection"]
+                ["create_response"],
+            false
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_caller_final_precedes_the_wire_reply_request() {
+    let (mut client, mut server) = connected().await;
+    client
+        .receive(&json!({"type":"input_audio_buffer.committed","item_id":"i"}))
+        .unwrap();
+    client.receive(&json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"i","transcript":"Allow once"})).unwrap();
+    assert!(matches!(
+        client.next().await,
+        Some(VoiceEvent::InputCommitted)
+    ));
+    assert!(matches!(
+        client.next().await,
+        Some(VoiceEvent::Usage { .. })
+    ));
+    assert!(matches!(
+        client.next().await,
+        Some(VoiceEvent::UserTurnEnded { transcript }) if transcript == "Allow once"
+    ));
+    assert!(client.pending.is_none());
+    client
+        .receive(&json!({"type":"input_audio_buffer.committed","item_id":"later"}))
+        .unwrap();
+    client.receive(&json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"later","transcript":"What time is it?"})).unwrap();
+    client.finish_caller_reply(false).unwrap();
+    client.speak("Please repeat the option.").await.unwrap();
+    let note = written_note(&mut server, "Please repeat the option.").await;
+    let request = written(&mut server).await;
+    assert_eq!(request["type"], "response.create");
+    assert_eq!(
+        request["response"]["input"],
+        json!([{"type":"item_reference","id":note}])
+    );
+}
+
+#[tokio::test]
+async fn manual_turns_follow_commits_and_skip_noise() {
+    let (mut client, mut server) = connected().await;
+    for id in ["a", "b", "c", "d"] {
+        client
+            .receive(&json!({"type":"input_audio_buffer.committed","item_id":id}))
+            .unwrap();
+    }
+    for (id, text) in [
+        ("d", "<|x|>second"),
+        ("c", " "),
+        ("b", "<|stream Answering a user question"),
+        ("a", "first"),
+    ] {
+        client.receive(&json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":text})).unwrap();
+    }
+    client.finish_caller_reply(true).unwrap();
+    let create = written(&mut server).await;
+    assert_eq!(create["type"], "response.create");
+    assert!(!client
+        .events
+        .iter()
+        .any(|e| matches!(e, VoiceEvent::UserTurnEnded{transcript} if transcript=="second")));
+    assert_eq!(
+        create["response"]["input"],
+        json!([{"type":"item_reference","id":"a"}])
+    );
+    client.receive(&json!({"type":"response.created","response":{"id":"a","metadata":create["response"]["metadata"]}})).unwrap();
+    client.receive(&completed("a")).unwrap();
+    assert!(
+        matches!(client.events.back(),Some(VoiceEvent::UserTurnEnded{transcript}) if transcript=="second")
+    );
+    let finals: Vec<_> = client
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            VoiceEvent::UserTurnEnded { transcript } if !transcript.is_empty() => {
+                Some(transcript.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finals, ["first", "second"]);
+    client.finish_caller_reply(true).unwrap();
+    let second = written(&mut server).await;
+    assert_eq!(second["type"], "response.create");
+    assert_eq!(
+        second["response"]["input"],
+        json!([{"type":"item_reference","id":"a"}, {"type":"item_reference","id":"d"}])
+    );
+    assert!(client.waiting.is_empty());
+}
+
+#[tokio::test]
+async fn manual_turns_report_failed_transcription_without_creating() {
+    let (mut client, _server) = connected().await;
+    for kind in [
+        "input_audio_buffer.committed",
+        "conversation.item.input_audio_transcription.failed",
+    ] {
+        client.receive(&json!({"type":kind,"item_id":"a"})).unwrap();
+    }
+    assert!(client.pending.is_none());
+    assert!(!client.events.is_empty());
+}
+
+#[tokio::test]
+async fn caption_offsets_exclude_reply_leading_silence_but_keep_internal_pauses() {
+    let (mut client, _server) = connected().await;
+    let samples = (AudioFormat::default().sample_rate_hz / 10) as usize;
+    let audio = |reply: &str, value: i16| {
+        let delta =
+            base64::engine::general_purpose::STANDARD.encode(value.to_le_bytes().repeat(samples));
+        json!({"type":"response.output_audio.delta","response_id":reply,"item_id":"speech","delta":delta})
+    };
+    let caption = |reply: &str, text: &str| json!({"type":"response.output_audio_transcript.delta","response_id":reply,"delta":text});
+    for (reply, words) in [("one", ["One", " two"]), ("next", ["Next", " reply"])] {
+        for frame in [
+            created(reply),
+            audio(reply, 0),
+            audio(reply, 0),
+            audio(reply, 16_000),
+            caption(reply, words[0]),
+            audio(reply, 0),
+            caption(reply, words[1]),
+            completed(reply),
+        ] {
+            client.receive(&frame).unwrap();
+        }
+    }
+    let offsets: Vec<_> = client
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            VoiceEvent::TalkerTranscript { at_ms, .. } => Some(*at_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offsets, [Some(0), Some(200), Some(0), Some(200)]);
+}
+
+#[tokio::test]
+async fn manual_turns_truncate_a_finished_tail_without_cancelling_the_next() {
+    let (mut client, mut server) = connected().await;
+    client.receive(&created("one")).unwrap();
+    let pcm = vec![0; (AudioFormat::default().sample_rate_hz * 2) as usize];
+    let delta = base64::engine::general_purpose::STANDARD.encode(pcm);
+    for item in ["first", "second", "third"] {
+        client.receive(&json!({"type":"response.output_audio.delta","response_id":"one","item_id":item,"content_index":0,"delta":delta})).unwrap();
+    }
+    client.receive(&completed("one")).unwrap();
+    client.receive(&created("two")).unwrap();
+    client.cancel(1).await.unwrap();
+    client.playback_stopped(1, 1270).await.unwrap();
+    for (item, played) in [("second", 270), ("third", 0)] {
+        let frame = written(&mut server).await;
+        assert_eq!(frame["type"], "conversation.item.truncate");
+        assert_eq!(frame["item_id"], item);
+        assert_eq!(frame["audio_end_ms"], played);
+        client.receive(&json!({"type":"error","error":{"code":"invalid_value","event_id":frame["event_id"]}})).unwrap();
+    }
+    assert_eq!(client.active.as_deref(), Some("two"));
+    assert!(!client
+        .events
+        .iter()
+        .any(|e| matches!(e, VoiceEvent::Failed { .. })));
+}
+
+#[tokio::test]
+async fn playback_stop_reconciles_audio_received_before_cancel_completes() {
+    let (mut client, mut server) = connected().await;
+    client.receive(&created("one")).unwrap();
+    let pcm = vec![0; (AudioFormat::default().sample_rate_hz * 2) as usize];
+    let delta = base64::engine::general_purpose::STANDARD.encode(pcm);
+    client.receive(&json!({"type":"response.output_audio.delta","response_id":"one","item_id":"first","content_index":0,"delta":delta})).unwrap();
+    client.playback_stopped(1, 1000).await.unwrap();
+    client.cancel(1).await.unwrap();
+    assert_eq!(written(&mut server).await["type"], "response.cancel");
+    client.receive(&json!({"type":"response.output_audio.delta","response_id":"one","item_id":"late","content_index":0,"delta":delta})).unwrap();
+    client.receive(&completed("one")).unwrap();
+
+    let frame = tokio::time::timeout(Duration::from_secs(1), written(&mut server))
+        .await
+        .unwrap();
+    assert_eq!(frame["type"], "conversation.item.truncate");
+    assert_eq!(frame["item_id"], "late");
+    assert_eq!(frame["audio_end_ms"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_turns_abandon_missing_transcripts_once() {
+    let (mut client, _server) = connected().await;
+    client
+        .receive(&json!({"type":"input_audio_buffer.committed","item_id":"lost"}))
+        .unwrap();
+    assert!(matches!(
+        client.next().await,
+        Some(VoiceEvent::InputCommitted)
+    ));
+    assert!(matches!(client.next().await, Some(VoiceEvent::InputFailed)));
+    client.receive(&json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"lost","transcript":"late","usage":{"seconds":2}})).unwrap();
+    assert!(
+        matches!(client.events.pop_front(),Some(VoiceEvent::Usage{usage,..}) if usage.voice_ms==Some(2000))
+    );
+    assert!(client.events.is_empty() && client.pending.is_none());
+}
+
+#[tokio::test]
+async fn creation_alone_does_not_confirm_the_configuration() {
+    let (mut client, mut server) = connected().await;
+    for kind in ["session.created", "error"] {
+        server
+            .send(Message::Text(json!({"type":kind}).to_string()))
+            .await
+            .unwrap();
+    }
+    assert!(client.confirm_update().await.is_err());
+    server
+        .send(Message::Text(json!({"type":"session.updated"}).to_string()))
+        .await
+        .unwrap();
+    client.confirm_update().await.unwrap();
+}
+
+#[tokio::test]
+async fn voice_bill_owns_each_transcript_and_failed_reply_once() {
+    let (mut client, _server) = connected().await;
+    client
+        .receive(&json!({"type":"input_audio_buffer.committed","item_id":"i"}))
+        .unwrap();
+    let transcript = json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"i","transcript":" ","usage":{"type":"duration","seconds":1.25}});
+    client.receive(&transcript).unwrap();
+    client.receive(&transcript).unwrap();
+    client.receive(&created("r")).unwrap();
+    let failed = json!({"type":"response.done","response":{"id":"r","status":"failed","usage":{"input_tokens":42,"output_tokens":5}}});
+    client.receive(&failed).unwrap();
+    client.receive(&failed).unwrap();
+    let reports: Vec<_> = client
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            VoiceEvent::Usage { model, usage } => {
+                Some((model.as_deref(), usage.voice_ms, usage.input_tokens))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            (Some(transcriber(&opening())), Some(1250), 0),
+            (None, None, 42)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn voice_bill_drains_late_cancel_and_transcription_on_hangup() {
+    let (mut client, mut server) = connected().await;
+    client.receive(&created("r")).unwrap();
+    let replies = async {
+        assert_eq!(written(&mut server).await["type"], "response.cancel");
+        for frame in [
+            json!({"type":"input_audio_buffer.committed","item_id":"i"}),
+            json!({"type":"response.done","response":{"status":"cancelled","id":"r","usage":{"input_tokens":8,"output_tokens":4}}}),
+            completed("r"),
+            json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"i","usage":{"seconds":0.5},"transcript":"hello"}),
+        ] {
+            server.send(Message::Text(frame.to_string())).await.unwrap();
+        }
+        server.close(None).await.unwrap();
+    };
+    let (events, ()) = tokio::join!(client.close(), replies);
+    let reports: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            VoiceEvent::Usage { usage, .. } | VoiceEvent::TalkerTurnEnded { usage, .. } => {
+                Some((usage.output_tokens, usage.voice_ms))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports, [(4, None), (0, Some(500))]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        VoiceEvent::UserTurnEnded { transcript } if transcript == "hello"
+    )));
+}
+
+#[tokio::test]
+async fn malformed_text_frames_are_skipped_during_setup_and_during_a_call() {
+    let (mut client, mut server) = connected().await;
+    server
+        .send(Message::Text("not json at all".into()))
+        .await
+        .unwrap();
+    server
+        .send(Message::Text(json!({"type":"session.updated"}).to_string()))
+        .await
+        .unwrap();
+    client.confirm_update().await.unwrap();
+
+    server
+        .send(Message::Text("{truncated".into()))
+        .await
+        .unwrap();
+    server
+        .send(Message::Text(
+            json!({"type":"input_audio_buffer.speech_started"}).to_string(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(client.next().await, Some(VoiceEvent::CallerStartedSpeaking));
+    drop(server);
+    assert_eq!(client.next().await, None);
+}
+
+#[tokio::test]
+async fn closing_flushes_accumulated_preview_deltas_when_completion_never_arrives() {
+    let (mut client, mut server) = connected().await;
+    client
+        .receive(&json!({"type":"input_audio_buffer.committed","item_id":"i1"}))
+        .unwrap();
+    client
+        .receive(&json!({"type":"conversation.item.input_audio_transcription.delta","item_id":"i1","delta":"Check the "}))
+        .unwrap();
+    client
+        .receive(&json!({"type":"conversation.item.input_audio_transcription.delta","item_id":"i1","delta":"<|stream|>calen"}))
+        .unwrap();
+    assert_eq!(client.next().await, Some(VoiceEvent::InputCommitted));
+    assert_eq!(
+        client.next().await,
+        Some(VoiceEvent::Preview {
+            text: "Check the ".to_string()
+        })
+    );
+    assert_eq!(
+        client.next().await,
+        Some(VoiceEvent::Preview {
+            text: "calen".to_string()
+        })
+    );
+    let replies = async {
+        server
+            .send(Message::Text(
+                json!({"type":"conversation.item.input_audio_transcription.delta","item_id":"i1","delta":"dar"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        server.close(None).await.unwrap();
+    };
+    let (events, ()) = tokio::join!(client.close(), replies);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            VoiceEvent::UserTurnUnfinished { transcript } if transcript == "Check the calendar"
+        )),
+        "expected flushed preview deltas on close, got {:?}",
+        events
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, VoiceEvent::UserTurnEnded { .. })),
+        "unfinalized deltas should not claim a completed turn: {:?}",
+        events
+    );
+}
+
+#[tokio::test]
+async fn closing_keeps_only_the_final_transcript_when_completion_follows_deltas() {
+    let (mut client, mut server) = connected().await;
+    client
+        .receive(&json!({"type":"input_audio_buffer.committed","item_id":"i1"}))
+        .unwrap();
+    client
+        .receive(&json!({"type":"conversation.item.input_audio_transcription.delta","item_id":"i1","delta":"Check "}))
+        .unwrap();
+    let replies = async {
+        server
+            .send(Message::Text(
+                json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"i1","transcript":"Check the calendar"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        server.close(None).await.unwrap();
+    };
+    let (events, ()) = tokio::join!(client.close(), replies);
+    let finals: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            VoiceEvent::UserTurnEnded { transcript } => Some(transcript.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finals, ["Check the calendar"]);
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, VoiceEvent::UserTurnUnfinished { .. })));
+}
+
+#[tokio::test]
+async fn closing_drops_preview_deltas_when_transcription_fails_during_close() {
+    let (mut client, mut server) = connected().await;
+    client
+        .receive(&json!({"type":"input_audio_buffer.committed","item_id":"i1"}))
+        .unwrap();
+    client
+        .receive(&json!({"type":"conversation.item.input_audio_transcription.delta","item_id":"i1","delta":"Check "}))
+        .unwrap();
+    let replies = async {
+        server
+            .send(Message::Text(
+                json!({"type":"conversation.item.input_audio_transcription.failed","item_id":"i1"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        server.close(None).await.unwrap();
+    };
+    let (events, ()) = tokio::join!(client.close(), replies);
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        VoiceEvent::UserTurnUnfinished { .. } | VoiceEvent::UserTurnEnded { .. }
+    )));
+}
+
+#[tokio::test]
+async fn closing_flushes_queued_audio_frames_before_sending_websocket_close() {
+    let (mut client, mut server) = connected().await;
+    client.push_audio(&[1, 2]).await.unwrap();
+    client.push_audio(&[3, 4]).await.unwrap();
+    let observe = async {
+        let mut seen = Vec::new();
+        while let Some(Ok(message)) = server.next().await {
+            match message {
+                Message::Text(text) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    seen.push(frame["type"].as_str().unwrap().to_string());
+                }
+                Message::Close(_) => {
+                    seen.push("close".to_string());
+                    let _ = server.close(None).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        seen
+    };
+    let (_events, seen) = tokio::join!(client.close(), observe);
+    assert_eq!(
+        seen,
+        [
+            "input_audio_buffer.append",
+            "input_audio_buffer.append",
+            "close"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn closing_mid_utterance_commits_the_last_words_before_the_websocket_close() {
+    let (mut client, mut server) = connected().await;
+    client
+        .receive(&json!({"type":"input_audio_buffer.speech_started"}))
+        .unwrap();
+    client.push_audio(&[1, 2]).await.unwrap();
+    let observe = async {
+        let mut seen = Vec::new();
+        while let Some(Ok(message)) = server.next().await {
+            match message {
+                Message::Text(text) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    let kind = frame["type"].as_str().unwrap().to_string();
+                    if kind == "input_audio_buffer.commit" {
+                        for reply in [
+                            json!({"type":"input_audio_buffer.committed","item_id":"last"}),
+                            json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"last","transcript":"call me back"}),
+                        ] {
+                            server.send(Message::Text(reply.to_string())).await.unwrap();
+                        }
+                    }
+                    seen.push(kind);
+                }
+                Message::Close(_) => {
+                    seen.push("close".to_string());
+                    let _ = server.close(None).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        seen
+    };
+    let (events, seen) = tokio::join!(client.close(), observe);
+    assert_eq!(
+        seen,
+        [
+            "input_audio_buffer.append",
+            "input_audio_buffer.commit",
+            "close"
+        ]
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        VoiceEvent::UserTurnEnded { transcript } if transcript == "call me back"
+    )));
+}
+
+#[tokio::test]
+async fn closing_after_a_committed_utterance_sends_no_extra_commit() {
+    let (mut client, mut server) = connected().await;
+    for frame in [
+        json!({"type":"input_audio_buffer.speech_started"}),
+        json!({"type":"input_audio_buffer.committed","item_id":"done"}),
+        json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"done","transcript":"bye"}),
+    ] {
+        client.receive(&frame).unwrap();
+    }
+    let observe = async {
+        let mut seen = Vec::new();
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_secs(3), server.next()).await
+        {
+            match message {
+                Message::Text(text) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    seen.push(frame["type"].as_str().unwrap().to_string());
+                }
+                Message::Close(_) => {
+                    let _ = server.close(None).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        seen
+    };
+    let (_events, seen) = tokio::join!(client.close(), observe);
+    assert!(
+        !seen.iter().any(|kind| kind == "input_audio_buffer.commit"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_short_uplink_stall_does_not_fail_the_call_or_starve_control_frames() {
+    let (mut client, _server) = connected().await;
+    client.writer_task.abort();
+    let (control_tx, _control_rx) = mpsc::channel(EVENT_QUEUE);
+    let (audio_tx, _audio_rx) = mpsc::channel(AUDIO_QUEUE);
+    client.writer = control_tx;
+    client.audio = audio_tx;
+    for _ in 0..EVENT_QUEUE + 16 {
+        client.push_audio(&[1, 2]).await.unwrap();
+    }
+    client.speak("still connected").await.unwrap();
+    assert!(!client.failed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn push_audio_fails_immediately_without_blocking_when_the_audio_queue_fills() {
+    let (mut client, _server) = connected().await;
+    client.writer_task.abort();
+    let (control_tx, _control_rx) = mpsc::channel(EVENT_QUEUE);
+    let (audio_tx, _audio_rx) = mpsc::channel(2);
+    client.writer = control_tx;
+    client.audio = audio_tx;
+
+    client.push_audio(&[1, 2]).await.unwrap();
+    client.push_audio(&[3, 4]).await.unwrap();
+
+    let stalled = tokio::time::timeout(Duration::from_millis(1), client.push_audio(&[5, 6]))
+        .await
+        .expect("push_audio must not block when the audio queue is full");
+    assert!(stalled.is_err());
+    assert!(client.failed);
+}
+
+pub(crate) async fn card_exchange(words: &str, choice: &str) -> Vec<VoiceEvent> {
+    let (mut client, mut server) = connected().await;
+    client
+        .receive(&json!({"type":"input_audio_buffer.speech_started"}))
+        .unwrap();
+    client
+        .receive(&json!({"type":"input_audio_buffer.committed","item_id":"item"}))
+        .unwrap();
+    client.receive(&json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"item","transcript":words})).unwrap();
+    client.finish_caller_reply(true).unwrap();
+    let request = written(&mut server).await;
+    assert_eq!(request["type"], "response.create");
+    client.receive(&json!({"type":"response.created","response":{"id":"r","metadata":request["response"]["metadata"]}})).unwrap();
+    client.receive(&json!({"type":"response.function_call_arguments.done","response_id":"r","call_id":"c","name":"answer","arguments":json!({"choice":choice}).to_string()})).unwrap();
+    client.receive(&completed("r")).unwrap();
+    client.events.drain(..).collect()
 }

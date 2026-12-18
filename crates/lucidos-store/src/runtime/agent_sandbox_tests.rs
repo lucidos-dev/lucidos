@@ -27,7 +27,7 @@ fn enforced_for(workspace: &Path) -> Sandbox {
 #[test]
 fn refusal_names_the_positive_control_and_stored_opt_out() {
     let message = refusal("no sandbox available");
-    assert!(message.contains("turns off Settings → Permissions → Sandbox agents"));
+    assert!(message.contains("turns off Settings → Permissions → Agent sandbox → Sandbox agents"));
     assert!(message.contains("agents_unsandboxed=true"));
 }
 

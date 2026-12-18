@@ -1,6 +1,7 @@
 //! Service ports and shared value types for `lucidos-memory` (Wave C).
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
@@ -8,6 +9,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::core::prefs::{self, parse_model_caps, Number, Pref};
@@ -16,6 +18,7 @@ use crate::engine::event_bus::EventBus;
 use crate::engine::thread_events::{ActorMode, ContextPurpose, MessageOrigin};
 use crate::ports::notifications::Tap;
 use lucidos_events::core::artifacts::ArtifactChange;
+use lucidos_events::engine::cache_ttl::CacheTtl;
 use lucidos_events::llm::model_registry::{ModelRegistry, ProviderKind};
 use lucidos_events::llm::provider::{ContentBlock, LlmProvider};
 
@@ -905,6 +908,7 @@ pub trait MemoryHost: Send + Sync {
     fn rebuilding_memory(&self) -> &Arc<AtomicBool>;
     fn cancel_rebuild(&self) -> &Arc<AtomicBool>;
     fn notifications(&self) -> &Arc<dyn NotificationSink>;
+    async fn dashboard_tile_app_ids(&self) -> Result<Vec<String>, BoxError>;
 }
 
 #[async_trait]
@@ -1024,6 +1028,217 @@ pub trait MemoryService: Send + Sync {
     ) -> Result<String, BoxError>;
 }
 
+// ---------------------------------------------------------------------------
+// Text search and prompt footprint value types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextSearchMode {
+    Preview,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TextSearchHit {
+    pub path: String,
+    pub line: usize,
+    pub before: String,
+    pub matched: String,
+    pub after: String,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum TextSearchResponse {
+    QueryTooShort {
+        min_query_chars: usize,
+    },
+    #[serde(rename = "ok")]
+    Searched {
+        hits: Vec<TextSearchHit>,
+        truncated: bool,
+        skipped_large_files: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SectionWhen {
+    EveryTurn,
+    Gated,
+    OpenApp,
+    ToolsDropped,
+    McpEnabled,
+}
+
+impl SectionWhen {
+    pub fn counts_in_total(self) -> bool {
+        !matches!(self, Self::McpEnabled | Self::ToolsDropped)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ItemKind {
+    App,
+    ReusableWidget,
+    Knowhow,
+    Intent,
+    ResponseStyle,
+    UserProfile,
+    EmailAccount,
+    OauthAccount,
+    Credential,
+    McpServer,
+    AppKnowhow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UseVerdict {
+    Used,
+    Unused,
+    NotYetJudged,
+    /// INVARIANT: A knowhow doc with no read the engine saw in the window. A shell read
+    /// leaves no trace, so a doc is never proven unused, and nothing offers
+    /// to delete one on this verdict.
+    NotLoadedByName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ItemUsage {
+    pub last_used_days_ago: Option<i64>,
+    pub verdict: UseVerdict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FootprintItem {
+    pub kind: ItemKind,
+    pub id: String,
+    pub name: String,
+    pub chars: usize,
+    pub clipped_chars: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ItemUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_threads: Option<McpThreadUse>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct McpThreadUse {
+    pub enabled: i64,
+    pub called: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FootprintSection {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub when: SectionWhen,
+    pub chars: usize,
+    pub over_ceiling: bool,
+    pub items: Vec<FootprintItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SystemPromptArea {
+    pub label: &'static str,
+    pub chars: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorkspacePromptFootprint {
+    pub sections: Vec<FootprintSection>,
+    pub total_chars: usize,
+    pub over_total_ceiling: bool,
+    pub section_ceiling: usize,
+    pub total_ceiling: usize,
+    pub unused_days: u32,
+    pub system_prompt_chars: usize,
+    pub system_prompt_areas: Vec<SystemPromptArea>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FootprintLimits {
+    pub section_ceiling: usize,
+    pub total_ceiling: usize,
+    pub unused_days: u32,
+}
+
+impl FootprintLimits {
+    pub async fn read(pool: &PgPool) -> Self {
+        Self {
+            section_ceiling: prefs::WORKSPACE_PROMPT_FOOTPRINT_SECTION_CEILING
+                .read(pool)
+                .await
+                .round() as usize,
+            total_ceiling: prefs::WORKSPACE_PROMPT_FOOTPRINT_TOTAL_CEILING
+                .read(pool)
+                .await
+                .round() as usize,
+            unused_days: prefs::WORKSPACE_PROMPT_FOOTPRINT_UNUSED_DAYS
+                .read(pool)
+                .await
+                .round() as u32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastUse {
+    pub days_ago: i64,
+    pub in_window: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UseEvidence {
+    pub last_use: HashMap<String, LastUse>,
+    pub covers_window: bool,
+}
+
+impl UseEvidence {
+    pub fn usage_of(&self, id: &str, older_than_window: bool) -> ItemUsage {
+        let last_use = self.last_use.get(id).copied();
+        ItemUsage {
+            last_used_days_ago: last_use.map(|u| u.days_ago),
+            verdict: judge_use(
+                last_use.is_some_and(|u| u.in_window),
+                older_than_window,
+                self.covers_window,
+            ),
+        }
+    }
+}
+
+pub fn judge_use(
+    used_in_window: bool,
+    older_than_window: bool,
+    evidence_covers_window: bool,
+) -> UseVerdict {
+    if used_in_window {
+        UseVerdict::Used
+    } else if older_than_window && evidence_covers_window {
+        UseVerdict::Unused
+    } else {
+        UseVerdict::NotYetJudged
+    }
+}
+
+pub fn file_older_than(path: &Path, days: u32) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(made) = meta.created().or_else(|_| meta.modified()) else {
+        return false;
+    };
+    std::time::SystemTime::now()
+        .duration_since(made)
+        .is_ok_and(|age| age.as_secs() >= u64::from(days) * 86_400)
+}
+
 #[async_trait]
 pub trait ContextService: Send + Sync {
     async fn retrieve_context(
@@ -1031,6 +1246,24 @@ pub trait ContextService: Send + Sync {
         query: &str,
         classification: &QueryClassification,
     ) -> (String, Vec<RecalledMemory>);
+
+    fn search_workspace_text(
+        &self,
+        workspace_path: &Path,
+        query: &str,
+        mode: TextSearchMode,
+        cancelled: &CancellationToken,
+    ) -> Result<TextSearchResponse, BoxError>;
+
+    async fn repo_cache_ttl(&self, repo_id: Option<&str>) -> CacheTtl;
+
+    async fn app_open_evidence(&self, days: u32) -> Result<UseEvidence, BoxError>;
+
+    async fn widget_use_evidence(&self, days: u32) -> Result<UseEvidence, BoxError>;
+
+    async fn knowhow_load_evidence(&self, days: u32) -> Result<UseEvidence, BoxError>;
+
+    async fn mcp_thread_use(&self, days: u32) -> Result<HashMap<String, McpThreadUse>, BoxError>;
 }
 
 #[async_trait]

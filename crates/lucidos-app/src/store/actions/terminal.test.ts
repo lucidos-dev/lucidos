@@ -102,10 +102,9 @@ describe('opening the thread terminal', () => {
     expect(pushNavState).toHaveBeenCalledTimes(1);
   });
 
-  it('hands the pane a one-shot open intent for that thread only', () => {
+  it('hands the pane a one-shot open intent for that thread only without clearing another thread', () => {
     openThreadTerminal('t1');
     expect(takeTerminalOpenIntent('t2')).toBe(false);
-    openThreadTerminal('t1');
     expect(takeTerminalOpenIntent('t1')).toBe(true);
     expect(takeTerminalOpenIntent('t1')).toBe(false);
   });

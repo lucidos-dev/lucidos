@@ -1,15 +1,20 @@
 //! Concrete service implementations registered by `lucidos-engine-bin`.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use lucidos_core::ports::memory::{
     BackfillProgress, BackfillSpend, BoxError, ClassifyQueryRequest, ContextService,
-    CorrectionReply, MemoryHost, MemoryService, MemorySource, NodeAddr, NodeId,
+    CorrectionReply, McpThreadUse, MemoryHost, MemoryService, MemorySource, NodeAddr, NodeId,
     QueryClassification, RecallLine, RecalledMemory, SearchHit, SummaryScope, SummaryTreeService,
-    TreeBackfill, TreeBackfillEstimate, TreeThread, TreeTop, ViewBlocks, WorkspaceView,
+    TextSearchMode, TextSearchResponse, TreeBackfill, TreeBackfillEstimate, TreeThread, TreeTop,
+    UseEvidence, ViewBlocks, WorkspaceView,
 };
+use lucidos_events::engine::cache_ttl::CacheTtl;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::engine::event_bus::EventBus;
@@ -148,6 +153,42 @@ impl ContextService for MemoryServiceImpl {
         classification: &QueryClassification,
     ) -> (String, Vec<RecalledMemory>) {
         self.runtime.retrieve_context(query, classification).await
+    }
+
+    fn search_workspace_text(
+        &self,
+        workspace_path: &Path,
+        query: &str,
+        mode: TextSearchMode,
+        cancelled: &CancellationToken,
+    ) -> Result<TextSearchResponse, BoxError> {
+        crate::engine::text_search::search_workspace_text(workspace_path, query, mode, cancelled)
+    }
+
+    async fn repo_cache_ttl(&self, repo_id: Option<&str>) -> CacheTtl {
+        crate::engine::cache_ttl::repo_cache_ttl(self.runtime.host.pool(), repo_id).await
+    }
+
+    async fn app_open_evidence(&self, days: u32) -> Result<UseEvidence, BoxError> {
+        crate::engine::prompt_footprint::app_open_evidence(self.runtime.host.pool(), days).await
+    }
+
+    async fn widget_use_evidence(&self, days: u32) -> Result<UseEvidence, BoxError> {
+        let tile_ids = self.runtime.host.dashboard_tile_app_ids().await?;
+        crate::engine::prompt_footprint::widget_use_evidence(
+            self.runtime.host.pool(),
+            days,
+            &tile_ids,
+        )
+        .await
+    }
+
+    async fn knowhow_load_evidence(&self, days: u32) -> Result<UseEvidence, BoxError> {
+        crate::engine::prompt_footprint::knowhow_load_evidence(self.runtime.host.pool(), days).await
+    }
+
+    async fn mcp_thread_use(&self, days: u32) -> Result<HashMap<String, McpThreadUse>, BoxError> {
+        crate::engine::prompt_footprint::mcp_thread_use(self.runtime.host.pool(), days).await
     }
 }
 

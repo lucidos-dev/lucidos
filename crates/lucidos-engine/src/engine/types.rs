@@ -1,5 +1,5 @@
 use crate::core::Step;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use uuid::Uuid;
 
 pub use crate::core::{ConversationMessage, ConversationSnapshot, SessionMessage};
@@ -11,7 +11,7 @@ pub type SharedEngine = std::sync::Arc<super::LucidosEngine>;
 pub use super::thread_events::queue::{AppContext, UrlContext};
 pub use super::thread_events::{ContextProducer, ContextPurpose, ContextRole, ContextSection};
 pub use lucidos_content::engine::chat_image::{
-    ChatImage, ChatImageExt, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_DIMENSION,
+    encode_jpeg_under_limit, ChatImage, ChatImageExt, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_DIMENSION,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -34,76 +34,6 @@ pub struct ProcessResult {
 }
 
 pub type OrphanedInjection = super::InjectedPrompt;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_quiet_reply_replaces_the_agents_result_text() {
-        let pick = |reply: Option<&str>| {
-            Some(QuietPick {
-                reply: reply.map(str::to_string),
-            })
-        };
-        assert_eq!(
-            QuietPick::terminal_text(pick(Some("Done.")), "ok", true),
-            "Done."
-        );
-        assert_eq!(QuietPick::terminal_text(pick(None), "ok", true), "ok");
-        assert_eq!(QuietPick::terminal_text(None, "ok", true), "ok");
-    }
-
-    #[test]
-    fn a_stopped_or_aborted_turn_keeps_its_own_text_over_the_quiet_reply() {
-        let pick = Some(QuietPick {
-            reply: Some("Done.".to_string()),
-        });
-        assert_eq!(QuietPick::terminal_text(pick, "partial", false), "partial");
-    }
-
-    #[test]
-    fn session_with_running_loop_is_live() {
-        let (session, _msg_rx) = AgentSession::for_test();
-        assert!(session.is_live());
-    }
-
-    #[test]
-    fn session_whose_loop_was_dropped_is_not_live() {
-        let (session, msg_rx) = AgentSession::for_test();
-        drop(msg_rx);
-
-        assert!(
-            !session.process_exited,
-            "precondition: a dropped future never gets to set this flag"
-        );
-        assert!(
-            !session.is_live(),
-            "a session whose receiver is gone must not read as live — \
-             it fooled worktree cleanup, the chat fast path, and the resume guard"
-        );
-    }
-
-    #[test]
-    fn session_with_exited_process_is_not_live() {
-        let (mut session, _msg_rx) = AgentSession::for_test();
-        session.process_exited = true;
-        assert!(!session.is_live());
-    }
-
-    #[test]
-    fn phantom_mid_turn_session_is_not_in_flight() {
-        let (mut session, msg_rx) = AgentSession::for_test();
-        session.is_waiting = false;
-        assert!(session.is_in_flight(), "live mid-turn session is in flight");
-
-        drop(msg_rx);
-        assert!(
-            !session.is_in_flight(),
-            "a phantom must never report an in-flight response"
-        );
-    }
-}
 
 pub struct CaptureResult {
     pub screenshot: String,
@@ -208,11 +138,7 @@ impl RedeliveredInput {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct CcCommandsInfo {
-    pub builtin_commands: Vec<String>,
-    pub skill_commands: Vec<String>,
-}
+pub use lucidos_agent_runtime::runtime::agent_commands::CcCommandsInfo;
 
 pub struct CcCommandsResult {
     pub info: CcCommandsInfo,
@@ -464,6 +390,7 @@ pub struct AgentSession {
     /// watchdog.
     pub tools_in_flight: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pub question_flushes: std::sync::Arc<crate::engine::question_flushes::QuestionFlushes>,
+    pub background_wait_gate: std::sync::Arc<BackgroundWaitGate>,
     pub coding_agent: crate::runtime::CodingAgent,
     pub can_steer: bool,
     /// INVARIANT: Clone of `run_session`'s `agent_cancel` `CancellationToken` — the lever
@@ -492,6 +419,20 @@ impl AgentSession {
 
     pub fn is_in_flight(&self) -> bool {
         self.is_live() && !self.is_waiting
+    }
+
+    pub fn is_persistent_reasoning(&self) -> bool {
+        let persistent = crate::llm::coding_agent_models::CODEX_PERSISTENT;
+        let effort = self
+            .reasoning_effort_in_force
+            .as_deref()
+            .or(self.current_reasoning_effort.as_deref());
+        self.coding_agent == crate::runtime::CodingAgent::Codex
+            && effort == Some(persistent)
+            && self.current_model.as_deref().is_some_and(|model| {
+                crate::llm::coding_agent_models::CODEX_ADDITIONAL_MODEL_EFFORTS
+                    .contains(&(model.trim(), persistent))
+            })
     }
 
     /// INVARIANT: True when this entry still has a running session loop behind it.
@@ -540,8 +481,8 @@ impl AgentSession {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 impl AgentSession {
+    #[doc(hidden)]
     pub fn for_test() -> (Self, tokio::sync::mpsc::UnboundedReceiver<AgentUserInput>) {
         let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel::<AgentUserInput>();
         (Self::for_test_with_sender(msg_tx), msg_rx)
@@ -593,6 +534,7 @@ impl AgentSession {
             in_ceiling_reentry: false,
             tools_in_flight: Arc::new(AtomicI32::new(0)),
             question_flushes: Default::default(),
+            background_wait_gate: Default::default(),
             coding_agent: crate::runtime::CodingAgent::ClaudeCode,
             can_steer: true,
             agent_cancel: tokio_util::sync::CancellationToken::new(),
@@ -898,4 +840,365 @@ pub struct SpawnAgentThreadParams {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub origin: Option<crate::engine::thread_events::MessageOrigin>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentSession;
+    use crate::llm::coding_agent_models::{CODEX_PERSISTENT, CODEX_PERSISTENT_MODEL};
+    use crate::runtime::CodingAgent;
+
+    #[test]
+    fn is_persistent_reasoning_requires_codex_and_supported_model() {
+        let (mut session, _rx) = AgentSession::for_test();
+        session.coding_agent = CodingAgent::Codex;
+        session.current_model = Some(CODEX_PERSISTENT_MODEL.to_string());
+        session.current_reasoning_effort = Some(CODEX_PERSISTENT.to_string());
+        session.reasoning_effort_in_force = Some(CODEX_PERSISTENT.to_string());
+        assert!(session.is_persistent_reasoning());
+
+        // Follow-up switching to a non-Astra Codex model drops persistent in Codex.
+        session.current_model = Some("gpt-6.2-sol".to_string());
+        assert!(!session.is_persistent_reasoning());
+
+        // Unknown/default model also drops persistent in Codex.
+        session.current_model = None;
+        assert!(!session.is_persistent_reasoning());
+
+        // Non-Codex agent never uses persistent reasoning.
+        session.current_model = Some(CODEX_PERSISTENT_MODEL.to_string());
+        session.coding_agent = CodingAgent::ClaudeCode;
+        assert!(!session.is_persistent_reasoning());
+
+        // Effective effort in force overrides stale current_reasoning_effort.
+        session.coding_agent = CodingAgent::Codex;
+        session.reasoning_effort_in_force = Some("high".to_string());
+        assert!(!session.is_persistent_reasoning());
+    }
+}
+
+/// INVARIANT: At most one blocking `lucidos background-task wait` may run per
+/// main-agent API call (ADR 0470). Batching or chaining waits blocks past the
+/// prompt cache window.
+///
+/// `step` advances on each new main-agent `api_call_id` or `Usage` event, and
+/// on turn end. Unidentified `ToolUse` events do not advance `step`, except in
+/// legacy `CodexProtocol::Exec` mode when a new tool batch starts. Sub-agent
+/// events (`parent_tool_use_id.is_some()`) never advance `step`: they do not
+/// refresh the main agent's prompt cache. Chaining 230 s waits inside a
+/// blocking sub-agent would expire that cache. A wait racing the next step
+/// awaits a brief grace window on `step_tx`.
+#[derive(Debug)]
+pub struct BackgroundWaitGate {
+    state: std::sync::Mutex<BackgroundWaitGateState>,
+    step_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for BackgroundWaitGate {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(BackgroundWaitGateState::default()),
+            step_tx: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BackgroundWaitGateState {
+    step: u64,
+    seen_api_call_ids: std::collections::HashSet<String>,
+    in_flight: bool,
+    last_waited_step: Option<u64>,
+    open_main_tools: std::collections::HashSet<String>,
+    advance_on_unidentified_tool_batch: bool,
+}
+
+#[derive(Debug)]
+pub struct BackgroundWaitGuard {
+    gate: std::sync::Arc<BackgroundWaitGate>,
+}
+
+impl BackgroundWaitGate {
+    fn advance_step_locked(&self, state: &mut BackgroundWaitGateState) {
+        state.step = state.step.saturating_add(1);
+        let _ = self.step_tx.send(state.step);
+    }
+
+    pub fn set_advance_on_unidentified_tool_batch(&self, enabled: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.advance_on_unidentified_tool_batch = enabled;
+    }
+
+    pub fn observe_tool_use(
+        &self,
+        tool_use_id: &str,
+        parent_tool_use_id: Option<&str>,
+        api_call_id: Option<&str>,
+    ) {
+        if parent_tool_use_id.is_some() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = state.open_main_tools.is_empty();
+        match api_call_id {
+            Some(id) if state.seen_api_call_ids.insert(id.to_string()) => {
+                self.advance_step_locked(&mut state);
+            }
+            Some(_) => {}
+            None if state.advance_on_unidentified_tool_batch && was_empty => {
+                self.advance_step_locked(&mut state);
+            }
+            None => {}
+        }
+        state.open_main_tools.insert(tool_use_id.to_string());
+    }
+
+    pub fn observe_tool_result(&self, tool_use_id: &str, parent_tool_use_id: Option<&str>) {
+        if parent_tool_use_id.is_none() {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.open_main_tools.remove(tool_use_id);
+        }
+    }
+
+    pub fn observe_usage(&self, parent_tool_use_id: Option<&str>, api_call_id: Option<&str>) {
+        if parent_tool_use_id.is_some() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match api_call_id {
+            Some(id) => {
+                if state.seen_api_call_ids.insert(id.to_string()) {
+                    self.advance_step_locked(&mut state);
+                }
+            }
+            None => {
+                self.advance_step_locked(&mut state);
+            }
+        }
+    }
+
+    pub fn observe_turn_end(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.open_main_tools.clear();
+        state.seen_api_call_ids.clear();
+        self.advance_step_locked(&mut state);
+    }
+
+    pub fn try_enter_wait(self: &std::sync::Arc<Self>) -> Option<BackgroundWaitGuard> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.in_flight || state.last_waited_step == Some(state.step) {
+            return None;
+        }
+        state.in_flight = true;
+        Some(BackgroundWaitGuard {
+            gate: std::sync::Arc::clone(self),
+        })
+    }
+
+    pub async fn enter_wait_or_await_step(
+        self: &std::sync::Arc<Self>,
+        grace: std::time::Duration,
+    ) -> Option<BackgroundWaitGuard> {
+        let mut step_rx = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.in_flight {
+                return None;
+            }
+            if state.last_waited_step != Some(state.step) {
+                state.in_flight = true;
+                return Some(BackgroundWaitGuard {
+                    gate: std::sync::Arc::clone(self),
+                });
+            }
+            if grace.is_zero() {
+                return None;
+            }
+            let mut rx = self.step_tx.subscribe();
+            let _ = rx.borrow_and_update();
+            rx
+        };
+
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            match tokio::time::timeout_at(deadline, step_rx.changed()).await {
+                Ok(Ok(())) => {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.in_flight {
+                        return None;
+                    }
+                    if state.last_waited_step != Some(state.step) {
+                        state.in_flight = true;
+                        return Some(BackgroundWaitGuard {
+                            gate: std::sync::Arc::clone(self),
+                        });
+                    }
+                }
+                Ok(Err(_)) | Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for BackgroundWaitGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight = false;
+        state.last_waited_step = Some(state.step);
+    }
+}
+
+#[cfg(test)]
+mod background_wait_gate_tests {
+    use super::BackgroundWaitGate;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn blocks_duplicate_waits_within_one_api_call_and_allows_the_next_turn() {
+        let gate = Arc::new(BackgroundWaitGate::default());
+        // Model emits 3 tool calls and a Usage event for msg_1.
+        gate.observe_tool_use("t1", None, Some("msg_1"));
+        gate.observe_tool_use("t2", None, Some("msg_1"));
+        gate.observe_tool_use("t3", None, Some("msg_1"));
+
+        let first = gate.try_enter_wait().expect("first wait in msg_1 allowed");
+        assert!(
+            gate.try_enter_wait().is_none(),
+            "concurrent wait in the same turn must be refused"
+        );
+        drop(first);
+
+        assert!(
+            gate.try_enter_wait().is_none(),
+            "sequential second wait in msg_1 must be refused"
+        );
+        // A late Usage event for the same api_call_id does not open a new slot.
+        gate.observe_usage(None, Some("msg_1"));
+        assert!(gate.try_enter_wait().is_none());
+
+        // Next assistant turn opens a fresh wait slot.
+        gate.observe_tool_use("t4", None, Some("msg_2"));
+        let second = gate.try_enter_wait().expect("first wait in msg_2 allowed");
+        drop(second);
+    }
+
+    #[test]
+    fn unidentified_tool_use_does_not_reopen_slot_until_next_usage() {
+        let gate = Arc::new(BackgroundWaitGate::default());
+        // Codex app-server and Copilot emit ToolUse without api_call_id.
+        gate.observe_tool_use("t1", None, None);
+        let first = gate.try_enter_wait().expect("first wait allowed");
+        drop(first);
+        gate.observe_tool_result("t1", None);
+
+        // Second shell call in the same response must NOT reopen the slot.
+        gate.observe_tool_use("t2", None, None);
+        assert!(gate.try_enter_wait().is_none());
+
+        // Next model response emits Usage(None) and opens a fresh slot.
+        gate.observe_usage(None, None);
+        assert!(gate.try_enter_wait().is_some());
+    }
+
+    #[test]
+    fn codex_exec_tool_batches_advance_only_after_previous_tools_finish() {
+        let gate = Arc::new(BackgroundWaitGate::default());
+        gate.set_advance_on_unidentified_tool_batch(true);
+
+        gate.observe_tool_use("item_1", None, None);
+        let first = gate.try_enter_wait().expect("first wait allowed");
+        // Parallel tool call in the same batch does not advance the step.
+        gate.observe_tool_use("item_2", None, None);
+        drop(first);
+        assert!(
+            gate.try_enter_wait().is_none(),
+            "parallel or chained wait in same batch must be refused"
+        );
+
+        gate.observe_tool_result("item_1", None);
+        gate.observe_tool_result("item_2", None);
+
+        // Next model response starts a fresh batch after prior tools completed.
+        gate.observe_tool_use("item_3", None, None);
+        assert!(
+            gate.try_enter_wait().is_some(),
+            "follow-up wait in next codex exec model response must be allowed"
+        );
+    }
+
+    #[test]
+    fn subagent_events_never_reopen_main_agent_wait_slot() {
+        let gate = Arc::new(BackgroundWaitGate::default());
+        gate.observe_tool_use("main_bash", None, Some("m1"));
+        gate.observe_tool_use("main_agent_1", None, Some("m1"));
+        gate.observe_tool_use("main_agent_2", None, Some("m1"));
+        let first = gate.try_enter_wait().expect("first main wait allowed");
+        drop(first);
+
+        // Sub-agent ToolUse and Usage never advance step while main tools run.
+        gate.observe_tool_use("sub_t1", Some("main_agent_1"), Some("s1"));
+        gate.observe_usage(Some("main_agent_1"), Some("s1"));
+        gate.observe_usage(Some("codex_sub_thread"), None);
+        assert!(
+            gate.try_enter_wait().is_none(),
+            "sub-agent activity must not reopen main wait slot"
+        );
+
+        // Even after main_bash finishes, sub-agent turns still do not refresh
+        // the main agent's prompt cache and must not open extra wait slots.
+        gate.observe_tool_result("main_bash", None);
+        gate.observe_tool_use("sub_t2", Some("main_agent_1"), Some("s2"));
+        gate.observe_tool_use("sub_t3", Some("main_agent_2"), Some("s3"));
+        gate.observe_usage(Some("codex_sub_thread"), None);
+        assert!(
+            gate.try_enter_wait().is_none(),
+            "sub-agent events must not reopen slot before main agent makes a new API call"
+        );
+
+        // Only a main-agent API call or Usage opens the next wait slot.
+        gate.observe_tool_use("main_next", None, Some("m2"));
+        let second = gate.try_enter_wait().expect("next main turn wait allowed");
+        drop(second);
+
+        gate.observe_usage(None, None);
+        assert!(
+            gate.try_enter_wait().is_some(),
+            "main-agent Usage opens a fresh wait slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn enter_wait_or_await_step_waits_for_delayed_step_observation() {
+        let gate = Arc::new(BackgroundWaitGate::default());
+        gate.observe_tool_use("t1", None, Some("msg_1"));
+        let first = gate.try_enter_wait().expect("turn 1 wait");
+        drop(first);
+
+        let gate_bg = Arc::clone(&gate);
+        let producer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            gate_bg.observe_tool_use("t2", None, Some("msg_2"));
+        });
+
+        let second = gate
+            .enter_wait_or_await_step(Duration::from_millis(500))
+            .await;
+        producer.await.expect("producer");
+        assert!(
+            second.is_some(),
+            "legitimate next-turn wait racing run_session must succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn enter_wait_or_await_step_rejects_immediately_while_wait_in_flight() {
+        let gate = Arc::new(BackgroundWaitGate::default());
+        gate.observe_tool_use("t1", None, Some("msg_1"));
+        let _first = gate.try_enter_wait().expect("turn 1 wait");
+
+        let started = tokio::time::Instant::now();
+        let dup = gate.enter_wait_or_await_step(Duration::from_secs(5)).await;
+        assert!(dup.is_none());
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
 }

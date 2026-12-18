@@ -57,9 +57,12 @@ describe('describeEngineReason', () => {
     expect(describeEngineReason({ kind: 'stale_session' }))
       .toMatch(/stopped running.*offered its work/i);
   });
-  it('returns explainer for archived_branch_work', () => {
-    expect(describeEngineReason({ kind: 'archived_branch_work' }))
-      .toMatch(/kept it on the thread’s branch.*unarchive/i);
+  it.each([
+    'archived_branch_work',
+    'unmerged_integrated_work',
+    'successor_residue',
+  ] as const)('explains how to offer set-aside work again (%s)', (kind) => {
+    expect(describeEngineReason({ kind })).toMatch(/kept .*on the thread’s branch.*move (the thread|it) to Current/i);
   });
   it('returns explainer for merge_conflict', () => {
     expect(describeEngineReason({ kind: 'merge_conflict' }))

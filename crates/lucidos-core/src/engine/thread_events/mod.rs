@@ -7,9 +7,9 @@ pub use lucidos_events::engine::thread_events::{
     landing_lane, liveness, main_check, not_an_engine_turn_idle_sql, notification, queue,
     resolve_thread_id_arg, tool_failure_summary, tree_backfill, with_image_note, AbortCause,
     ActorMode, AgentDraft, AgentParticipant, AgentPauseCause, AgentSignInTarget, AllowScope,
-    AnswerKind, ApplyNowOutcome, ArrangedTile, AutomationUnpauseCause, BackgroundWaitTiming,
-    CacheKeepAliveNotKeptReason, CacheKeepAliveStatus, CancelCause, CapOdds, CapSource,
-    CaptureFormat, CeilingCrossing, CeilingSource, ChangeContent, ChildCompletionStatus,
+    AnswerKind, ApplyAnswerStatus, ApplyNowOutcome, ArrangedTile, AutomationUnpauseCause,
+    BackgroundWaitTiming, CacheKeepAliveNotKeptReason, CacheKeepAliveStatus, CancelCause, CapOdds,
+    CapSource, CaptureFormat, CeilingCrossing, CeilingSource, ChangeContent, ChildCompletionStatus,
     CodingAgent, CodingAgentCommand, CodingAgentExit, CodingAgentExitStage, CodingAgentKind,
     CodingAgentMcpServerStatus, ContextCeiling, ContextProducer, ContextPurpose, ContextRole,
     ContextSection, CorrectedMemory, Dashboard, EmbeddingModelLoadState, EmbeddingModelStatus,
@@ -17,19 +17,19 @@ pub use lucidos_events::engine::thread_events::{
     FormRequestOutcome, FreshSessionReason, GrantOffer, HandoffCause, HandoffConsent,
     HandoffOpening, HandoffRequest, HoldLiftCause, IntegratedBranch, LegacyArrangedTile,
     McpEnablementSource, McpTool, MemoryEntry, MemorySource, MessageOrigin, OfferWithheld,
-    OwnerApproval, PlanApprovalKind, PlanKind, PlanScope, PlannedWake, PluginSetupCause,
-    PluginSetupOccasion, ProviderError, ProviderErrorCode, QuestionBatch, QuestionOption,
-    RecalledMemory, RecoveredCompose, RemoteStartAsk, RetryOf, RetrySkipReason, ReviewRange,
-    SandboxMode, SessionContinuity, SessionEndReason, SessionReading, SessionStart, SpawnVerdict,
-    SubThreadPendingChange, TerminalExitCause, ThreadDirection, ThreadEvent, TodoItem, TodoStatus,
-    ToolFailureKind, ToolResultOutcome, TriageProposalEntry, TriggerInvocation, TurnEndFacts,
-    TurnEndStatus, UnproposedReason, UnqueueReason, VoiceSessionEndReason, WakeBucket, WakeMode,
-    WakeSource, WidgetEmbed, WidgetParams, ALL_PURPOSES, AUXILIARY_CAPTURE_SQL,
-    CACHE_KEEP_ALIVE_REASON_KIND, CC_ORIGINATING_EVENT_TYPES, CEILING_REENTRY_IDLE_REASON,
-    CHAT_ORIGINATING_EVENT_TYPES, EVENT_WAIT_REASON_KIND, HANDOFF_FLOOR_TOKENS, HOME_THREAD_TITLE,
-    HUMAN_MESSAGE_SQL, KEEP_ALIVE_ENDING_EVENT_TYPES, KEEP_ALIVE_IDLE_REASON,
-    START_HOOK_KNOWHOW_KEY, TOOL_EVIDENCE_GAP_INSTRUCTION, TURN_FINISHED_EVENT,
-    UNPROVEN_WORKSPACE_DESTRUCTION_NOTE,
+    OptionDomainEvent, OwnerApproval, PlanApprovalKind, PlanKind, PlanScope, PlannedWake,
+    PluginSetupCause, PluginSetupOccasion, ProviderError, ProviderErrorCode, QuestionBatch,
+    QuestionOption, RecalledMemory, RecoveredCompose, RemoteStartAsk, RetryOf, RetrySkipReason,
+    ReviewRange, SandboxMode, ScriptTriggerRetryOutcome, SessionContinuity, SessionEndReason,
+    SessionReading, SessionStart, SpawnVerdict, SubThreadPendingChange, TerminalExitCause,
+    ThreadDirection, ThreadEvent, TodoItem, TodoStatus, ToolFailureKind, ToolResultOutcome,
+    TriageProposalEntry, TriggerInvocation, TurnEndFacts, TurnEndStatus, UnproposedReason,
+    UnqueueReason, VoiceSessionEndReason, WakeBucket, WakeMode, WakeSource, WidgetEmbed,
+    WidgetParams, ALL_PURPOSES, AUXILIARY_CAPTURE_SQL, CACHE_KEEP_ALIVE_REASON_KIND,
+    CC_ORIGINATING_EVENT_TYPES, CEILING_REENTRY_IDLE_REASON, CHAT_ORIGINATING_EVENT_TYPES,
+    EVENT_WAIT_REASON_KIND, HANDOFF_FLOOR_TOKENS, HOME_THREAD_TITLE, HUMAN_MESSAGE_SQL,
+    KEEP_ALIVE_ENDING_EVENT_TYPES, KEEP_ALIVE_IDLE_REASON, START_HOOK_KNOWHOW_KEY,
+    TOOL_EVIDENCE_GAP_INSTRUCTION, TURN_FINISHED_EVENT, UNPROVEN_WORKSPACE_DESTRUCTION_NOTE,
 };
 pub use lucidos_store::engine::thread_events::sanitize_tool_summary;
 
@@ -41,8 +41,10 @@ pub mod permission {
 }
 
 pub use emit::{
-    emit_change_apply_requested, emit_continuation_requested_or_log, emit_response_aborted,
-    emit_response_canceled, has_terminator_for,
+    emit_apply_request, emit_apply_request_with_built_in_refused, emit_change_apply_answered,
+    emit_change_apply_requested, emit_change_apply_requested_at,
+    emit_change_apply_requested_with_batch, emit_continuation_requested_or_log,
+    emit_response_aborted, emit_response_canceled, has_terminator_for, ApplyRequestError,
 };
 
 #[cfg(test)]

@@ -188,6 +188,24 @@ async fn the_call_carries_the_calling_threads_verdict() {
         verdict_seen(&seen)
     );
 
+    for (source, body) in [
+        (Some(triggered), &br#"{"use_coding_agent": true}"#[..]),
+        (None, &br#"{"coding_agent": "codex"}"#[..]),
+    ] {
+        let (port, seen) = stand_in_gateway().await;
+        let response = outbound_call(
+            &pool,
+            &no_triggers(),
+            Some(&port),
+            "work2",
+            &token_headers(source, None),
+            body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(seen.lock().unwrap().is_none());
+    }
+
     pool.close().await;
     teardown_test_db(&db).await;
 }

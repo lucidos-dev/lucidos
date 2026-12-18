@@ -10,7 +10,9 @@ use crate::engine::event_bus::EventBus;
 use crate::engine::thread_events::MessageOrigin;
 use crate::engine::types::AgentSession;
 
-use super::lifecycle::{watchdog_gate, WatchdogGate, WATCHDOG_HUNG_TOOL_CEILING_MS};
+use super::lifecycle::{
+    watchdog_gate, watchdog_limits_for_session, WatchdogGate, WATCHDOG_HUNG_TOOL_CEILING_MS,
+};
 use crate::engine::thread_lifecycle::ThreadStatus;
 
 pub const EXTERNAL_WATCHDOG_LIMIT_MS: i64 = 12 * 60 * 1000;
@@ -167,14 +169,20 @@ impl ExternalWatchdog {
                     }
                     let last_ms = s.last_event_at.load(std::sync::atomic::Ordering::Relaxed);
                     let tif = s.tools_in_flight.load(std::sync::atomic::Ordering::Relaxed);
+                    let loop_ended = !s.is_live();
+                    let (limit_ms, ceiling_ms) = watchdog_limits_for_session(
+                        self.limit_ms,
+                        self.ceiling_ms,
+                        !loop_ended && s.is_persistent_reasoning(),
+                    );
                     let decision = external_watchdog_decision(ExternalWatchdogInput {
                         is_waiting: s.is_waiting,
                         last_event_at_ms: last_ms,
                         tools_in_flight: tif,
-                        loop_ended: !s.is_live(),
+                        loop_ended,
                         now_ms,
-                        limit_ms: self.limit_ms,
-                        ceiling_ms: self.ceiling_ms,
+                        limit_ms,
+                        ceiling_ms,
                     });
                     let needs_running_check = match decision {
                         ExternalWatchdogDecision::Resume => false,
@@ -252,7 +260,7 @@ impl ExternalWatchdog {
         ))
         .bind(quiet_window_secs(self.limit_ms))
         .bind(AGENT_PRODUCED_OUTPUT_EVENT_TYPES)
-        .bind(crate::engine::thread_events::ThreadEvent::SIDE_QUESTION_EVENT_TYPES)
+        .bind(crate::engine::thread_events::ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES)
         .fetch_all(&self.pool)
         .await
         {
@@ -543,5 +551,34 @@ mod tests {
         let within_ceiling = NOW - CEILING + 60 * 1000;
         let out = external_watchdog_decision(input(NOW, within_ceiling, false, 3, false));
         assert_eq!(out, ExternalWatchdogDecision::Skip);
+    }
+
+    #[test]
+    fn persistent_reasoning_live_session_extends_external_watchdog_by_24h() {
+        let (limit_ms, ceiling_ms) =
+            watchdog_limits_for_session(EXTERNAL_WATCHDOG_LIMIT_MS, CEILING, true);
+        let quiet_two_hours = NOW - 2 * 60 * 60 * 1000;
+        let out = external_watchdog_decision(ExternalWatchdogInput {
+            is_waiting: false,
+            last_event_at_ms: quiet_two_hours,
+            tools_in_flight: 0,
+            loop_ended: false,
+            now_ms: NOW,
+            limit_ms,
+            ceiling_ms,
+        });
+        assert_eq!(out, ExternalWatchdogDecision::Skip);
+
+        let past_budget = NOW - limit_ms - 1;
+        let expired = external_watchdog_decision(ExternalWatchdogInput {
+            is_waiting: false,
+            last_event_at_ms: past_budget,
+            tools_in_flight: 0,
+            loop_ended: false,
+            now_ms: NOW,
+            limit_ms,
+            ceiling_ms,
+        });
+        assert_eq!(expired, ExternalWatchdogDecision::Resume);
     }
 }

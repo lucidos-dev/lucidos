@@ -1,6 +1,6 @@
 # 0623: A team workspace is one factory; an operator is identity without authority, and a work item is a root thread with an opaque continue key
 
-- **Status**: Accepted
+- **Status**: Accepted, amended by [0891](0891-native-change-review-not-ofs-or-prs.md) (clauses 2 and 8)
 - **Date**: 2026-11-07
 
 Builds on [ADR 0014](0014-multi-workspace-redesign.md) (no auth in our code),

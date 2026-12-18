@@ -7,6 +7,7 @@ use super::super::pi_gate::PROOF_KEY;
 use super::super::pi_parse::NO_GATE_ERROR;
 use super::*;
 use crate::engine::thread_events::TurnEndStatus;
+use crate::llm::usage_wire::CallUsage;
 use crate::runtime::CodingAgentDriver;
 
 const NONCE: &str = "nonce-1";
@@ -28,11 +29,18 @@ struct Stub {
     keys: PiSessionKeys,
     key: PiSessionKey,
     _control_tx: mpsc::UnboundedSender<ControlRequest>,
-    _withdraw_tx: mpsc::UnboundedSender<WithdrawRequest>,
+    withdraw_tx: mpsc::UnboundedSender<WithdrawRequest>,
 }
 
 /// Run `script` under `sh` in place of pi, with the real driver around it.
 fn stub(script: &str) -> Stub {
+    stub_with_context(script, None)
+}
+
+fn stub_with_context(
+    script: &str,
+    session_context: Option<crate::runtime::agent_runtime::SessionContextBlock>,
+) -> Stub {
     let mut cmd = Sandbox::unsandboxed().command("sh").unwrap();
     cmd.arg("-c")
         .arg(script)
@@ -50,7 +58,7 @@ fn stub(script: &str) -> Stub {
         gate_path: PathBuf::from(GATE_PATH),
         worktree: PathBuf::from("/worktree"),
         resume_session_id: None,
-        session_context: None,
+        session_context,
         agent_version: None,
         read_only_review: false,
     };
@@ -64,6 +72,8 @@ fn stub(script: &str) -> Stub {
         recorder: CallRecorder {
             calls,
             reasoning_effort: Some(effort().to_string()),
+            model_registry: crate::llm::model_registry::empty(),
+            configured_providers: Vec::new(),
             last_provider: None,
         },
     };
@@ -81,13 +91,22 @@ fn stub(script: &str) -> Stub {
         keys,
         key,
         _control_tx: control_tx,
-        _withdraw_tx: withdraw_tx,
+        withdraw_tx,
     }
 }
 
 impl Stub {
     /// Report one model call, as the route does when an answer ends.
     fn route_reports(&self, input_tokens: u32, cache_read_tokens: u32, output_tokens: u32) {
+        self.route_reports_usage(CallUsage::Known(crate::engine::ApiUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            ..Default::default()
+        }));
+    }
+
+    fn route_reports_usage(&self, usage: CallUsage) {
         let capture = self
             .keys
             .admit(self.key.value())
@@ -95,12 +114,8 @@ impl Stub {
             .report(RouteCall {
                 model: "gemini-4-neon".to_string(),
                 provider: crate::llm::ProviderKind::Vertex.into(),
-                usage: crate::llm::api_usage::ApiUsage {
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    ..Default::default()
-                },
+                usage,
+                served_model: None,
                 duration_ms: 5,
             });
         assert!(capture.is_none(), "the driver holds the calls");
@@ -237,12 +252,23 @@ async fn a_turn_runs_through_the_real_pipes() {
         STATE.to_string(),
         commands(),
         r#"read c; echo '{"type":"response","id":"l3","success":true,"data":{"disposition":"started"}}'"#.to_string(),
-        r#"case "$c" in *'"message":"do the work"'*) echo '{"type":"agent_settled","aborted":false}';; esac"#.to_string(),
+        r#"case "$c" in *'"images"'*) exit 8;; *'omitted'*) echo '{"type":"agent_settled","aborted":false}';; *) exit 9;; esac"#.to_string(),
         "read d".to_string(),
     ]
     .join("; ");
     let mut pi = stub(&script);
-    let input = pi.send("do the work");
+    let input = uuid::Uuid::new_v4();
+    pi.input_tx
+        .send(AgentInput {
+            uuid: input,
+            text: String::new(),
+            images: vec![crate::engine::types::ChatImage {
+                base64: "AAAA".into(),
+                mime_type: "image/heic".into(),
+            }],
+            defer_on_steer_failure: false,
+        })
+        .unwrap();
 
     assert!(matches!(
         pi.next().await,
@@ -281,9 +307,11 @@ async fn a_turn_records_what_the_route_saw_and_nothing_pi_says_it_used() {
     let mut pi = stub(&script);
     pi.route_reports(1000, 300, 25);
     pi.route_reports(8, 0, 2);
+    pi.route_reports_usage(CallUsage::CostUnknown);
     pi.send("do the work");
 
     let mut usage = Vec::new();
+    let mut unknown_calls = 0;
     let mut billing = None;
     loop {
         match pi.next().await {
@@ -308,6 +336,23 @@ async fn a_turn_records_what_the_route_saw_and_nothing_pi_says_it_used() {
                 assert!(api_call_id.is_some());
                 usage.push((input_tokens, cache_read_tokens, output_tokens));
             }
+            AgentEvent::UsageUnknown {
+                model,
+                api_call_id,
+                duration_ms,
+                reasoning_effort,
+                ..
+            } => {
+                assert_eq!(model, "gemini-4-neon");
+                assert_eq!(
+                    billing.as_ref().map(|value| value.provider_id()),
+                    Some("vertex")
+                );
+                assert_eq!(duration_ms, 5);
+                assert_eq!(reasoning_effort.as_deref(), Some(effort()));
+                assert!(uuid::Uuid::parse_str(&api_call_id).is_ok());
+                unknown_calls += 1;
+            }
             AgentEvent::Result { .. } => break,
             _ => {}
         }
@@ -317,6 +362,8 @@ async fn a_turn_records_what_the_route_saw_and_nothing_pi_says_it_used() {
         [(700, 300, 25), (8, 0, 2)],
         "cached input is counted apart, and each call the route saw is recorded before the Result"
     );
+
+    assert_eq!(unknown_calls, 1);
 
     pi.route_reports(5, 0, 1);
     pi.cancel.cancel();
@@ -361,7 +408,9 @@ async fn a_pi_that_dies_with_no_input_waiting_reports_only_its_exit() {
 
 #[test]
 fn the_picker_offers_every_pi_model_with_its_efforts() {
-    let definitions = crate::PiDriver::new().command_definitions();
+    let registry = crate::llm::model_registry_db::migrated_test_registry();
+    let driver = crate::PiDriver::new().with_model_registry(registry);
+    let definitions = driver.command_definitions();
     let commands = definitions.as_array().expect("array");
     let subtypes: Vec<&str> = commands
         .iter()
@@ -375,10 +424,8 @@ fn the_picker_offers_every_pi_model_with_its_efforts() {
         .iter()
         .map(|row| row["value"].as_str().unwrap())
         .collect();
-    let menu: Vec<&str> = pi_model_options()
-        .iter()
-        .map(|row| row.value.as_str())
-        .collect();
+    let options = driver.model_options();
+    let menu: Vec<&str> = options.iter().map(|row| row.value.as_str()).collect();
     assert_eq!(offered, menu);
     for row in rows {
         let efforts = row["reasoning_efforts"].as_array().expect("efforts");
@@ -399,4 +446,449 @@ fn pi_skill_discovery_uses_the_repo_layout() {
     assert_eq!(skills_dir(worktree.path(), Lucidos), Some(agents));
     assert_eq!(skills_dir(worktree.path(), External), Some(claude.clone()));
     assert_eq!(skills_dir(worktree.path(), App), Some(claude));
+}
+
+#[test]
+fn usage_event_preserves_served_model_when_upstream_reports_one() {
+    use crate::engine::thread_events::billing_provider::BillingProvider;
+    use crate::engine::ApiUsage;
+    use crate::llm::usage_wire::CallUsage;
+    use crate::pi_session_keys::RouteCall;
+
+    let call = RouteCall {
+        model: "requested-model".to_string(),
+        provider: BillingProvider::Openai,
+        usage: CallUsage::Known(ApiUsage {
+            input_tokens: 10,
+            output_tokens: 4,
+            ..ApiUsage::default()
+        }),
+        served_model: Some("served-model".to_string()),
+        duration_ms: 42,
+    };
+    let AgentEvent::Usage { model, .. } =
+        crate::pi::usage_event(call, "call-1".to_string(), None, None)
+    else {
+        panic!("expected AgentEvent::Usage");
+    };
+    assert_eq!(model.as_deref(), Some("served-model"));
+}
+
+#[test]
+fn call_recorder_preserves_registered_context_window_when_upstream_echoes_wire_model() {
+    use crate::engine::thread_events::billing_provider::BillingProvider;
+    use crate::engine::ApiUsage;
+    use crate::llm::model_registry::{self, ModelRouting, ProviderKind, RouteEntry};
+    use crate::llm::usage_wire::CallUsage;
+    use crate::pi_session_keys::RouteCall;
+
+    let mut route = RouteEntry::new(ProviderKind::OpenRouter, "google/gemini-3.8-flash");
+    route.context_window = Some(1_048_576);
+    let registry = model_registry::empty();
+    registry.write().unwrap().insert(
+        "gemini-3.8-flash".to_string(),
+        ModelRouting {
+            routes: vec![route],
+            ..ModelRouting::default()
+        },
+    );
+    let keys = PiSessionKeys::default();
+    let (_key, calls) = keys.mint(uuid::Uuid::new_v4());
+    let mut recorder = CallRecorder {
+        calls,
+        reasoning_effort: None,
+        model_registry: registry,
+        configured_providers: vec![ProviderKind::OpenRouter],
+        last_provider: None,
+    };
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    recorder.emit(
+        vec![
+            RouteCall {
+                model: "gemini-3.8-flash".to_string(),
+                provider: BillingProvider::OpenRouter,
+                usage: CallUsage::Known(ApiUsage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    ..ApiUsage::default()
+                }),
+                served_model: Some("google/gemini-3.8-flash".to_string()),
+                duration_ms: 50,
+            },
+            RouteCall {
+                model: "gemini-3.8-flash".to_string(),
+                provider: BillingProvider::OpenRouter,
+                usage: CallUsage::CostUnknown,
+                served_model: Some("google/gemini-3.8-flash".to_string()),
+                duration_ms: 50,
+            },
+        ],
+        Some("call-or".to_string()),
+        &events_tx,
+    );
+    let _billing = events_rx.try_recv().unwrap();
+    let AgentEvent::Usage {
+        model,
+        context_window,
+        ..
+    } = events_rx.try_recv().unwrap()
+    else {
+        panic!("expected AgentEvent::Usage");
+    };
+    assert_eq!(model.as_deref(), Some("google/gemini-3.8-flash"));
+    assert_eq!(context_window, Some(1_048_576));
+
+    let AgentEvent::UsageUnknown {
+        model: unknown_model,
+        context_window: unknown_window,
+        ..
+    } = events_rx.try_recv().unwrap()
+    else {
+        panic!("expected AgentEvent::UsageUnknown");
+    };
+    assert_eq!(unknown_model, "google/gemini-3.8-flash");
+    assert_eq!(unknown_window, Some(1_048_576));
+}
+
+#[test]
+fn call_recorder_uses_serving_route_context_window_not_default_route() {
+    use crate::engine::thread_events::billing_provider::BillingProvider;
+    use crate::engine::ApiUsage;
+    use crate::llm::model_registry::{self, ModelRouting, ProviderKind, RouteEntry};
+    use crate::llm::usage_wire::CallUsage;
+    use crate::pi_session_keys::RouteCall;
+
+    let mut copilot = RouteEntry::new(ProviderKind::GitHubCopilot, "gemini-4-neon");
+    copilot.context_window = Some(1_048_576);
+    let mut vertex = RouteEntry::new(ProviderKind::Vertex, "gemini-4-neon");
+    vertex.context_window = Some(500_000);
+    let registry = model_registry::empty();
+    registry.write().unwrap().insert(
+        "gemini-4-neon".to_string(),
+        ModelRouting {
+            routes: vec![copilot, vertex],
+            ..ModelRouting::default()
+        },
+    );
+    let keys = PiSessionKeys::default();
+    let (_key, calls) = keys.mint(uuid::Uuid::new_v4());
+    let mut recorder = CallRecorder {
+        calls,
+        reasoning_effort: None,
+        model_registry: registry,
+        configured_providers: vec![ProviderKind::GitHubCopilot, ProviderKind::Vertex],
+        last_provider: None,
+    };
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    recorder.emit(
+        vec![RouteCall {
+            model: "gemini-4-neon".to_string(),
+            provider: BillingProvider::Vertex,
+            usage: CallUsage::Known(ApiUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                ..ApiUsage::default()
+            }),
+            served_model: Some("gemini-4-neon".to_string()),
+            duration_ms: 50,
+        }],
+        Some("call-vtx".to_string()),
+        &events_tx,
+    );
+    let _billing = events_rx.try_recv().unwrap();
+    let AgentEvent::Usage { context_window, .. } = events_rx.try_recv().unwrap() else {
+        panic!("expected AgentEvent::Usage");
+    };
+    assert_eq!(context_window, Some(500_000));
+}
+
+#[test]
+fn call_recorder_resolves_anthropic_subscription_and_newly_configured_serving_provider() {
+    use crate::engine::thread_events::billing_provider::BillingProvider;
+    use crate::engine::ApiUsage;
+    use crate::llm::model_registry::{self, ModelRouting, ProviderKind, RouteEntry};
+    use crate::llm::usage_wire::CallUsage;
+    use crate::pi_session_keys::RouteCall;
+
+    let mut openrouter_claude = RouteEntry::new(ProviderKind::OpenRouter, "anthropic/claude-opus");
+    openrouter_claude.context_window = Some(200_000);
+    let mut anthropic_claude = RouteEntry::new(ProviderKind::Anthropic, "claude-opus");
+    anthropic_claude.context_window = Some(1_000_000);
+
+    let mut openrouter_gemini =
+        RouteEntry::new(ProviderKind::OpenRouter, "google/gemini-3.8-flash");
+    openrouter_gemini.context_window = Some(500_000);
+    let mut copilot_gemini = RouteEntry::new(ProviderKind::GitHubCopilot, "gemini-3.8-flash");
+    copilot_gemini.context_window = Some(1_048_576);
+
+    let registry = model_registry::empty();
+    {
+        let mut guard = registry.write().unwrap();
+        guard.insert(
+            "claude-opus".to_string(),
+            ModelRouting {
+                preferred: Some(ProviderKind::OpenRouter),
+                routes: vec![openrouter_claude, anthropic_claude],
+                ..ModelRouting::default()
+            },
+        );
+        guard.insert(
+            "gemini-3.8-flash".to_string(),
+            ModelRouting {
+                routes: vec![openrouter_gemini, copilot_gemini],
+                ..ModelRouting::default()
+            },
+        );
+    }
+
+    let keys = PiSessionKeys::default();
+    let (_key, calls) = keys.mint(uuid::Uuid::new_v4());
+    let mut recorder = CallRecorder {
+        calls,
+        reasoning_effort: None,
+        model_registry: registry,
+        configured_providers: vec![ProviderKind::OpenRouter],
+        last_provider: None,
+    };
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    recorder.emit(
+        vec![
+            RouteCall {
+                model: "claude-opus".to_string(),
+                provider: BillingProvider::AnthropicSubscription,
+                usage: CallUsage::Known(ApiUsage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    ..ApiUsage::default()
+                }),
+                served_model: Some("claude-opus".to_string()),
+                duration_ms: 50,
+            },
+            RouteCall {
+                model: "gemini-3.8-flash".to_string(),
+                provider: BillingProvider::GithubCopilot,
+                usage: CallUsage::Known(ApiUsage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    ..ApiUsage::default()
+                }),
+                served_model: Some("gemini-3.8-flash-001".to_string()),
+                duration_ms: 50,
+            },
+        ],
+        None,
+        &events_tx,
+    );
+
+    let _billing1 = events_rx.try_recv().unwrap();
+    let AgentEvent::Usage {
+        context_window: claude_window,
+        ..
+    } = events_rx.try_recv().unwrap()
+    else {
+        panic!("expected AgentEvent::Usage");
+    };
+    assert_eq!(claude_window, Some(1_000_000));
+
+    let _billing2 = events_rx.try_recv().unwrap();
+    let AgentEvent::Usage {
+        context_window: gemini_window,
+        ..
+    } = events_rx.try_recv().unwrap()
+    else {
+        panic!("expected AgentEvent::Usage");
+    };
+    assert_eq!(gemini_window, Some(1_048_576));
+}
+
+#[tokio::test]
+async fn session_context_images_are_fitted_before_sending_to_pi() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("prompt.jsonl");
+    let script = [
+        proof(),
+        STATE.to_string(),
+        commands(),
+        format!(
+            r#"read c; printf '%s\n' "$c" > '{}'; echo '{{"type":"response","id":"l3","success":true,"data":{{"disposition":"started"}}}}'; echo '{{"type":"agent_settled","aborted":false}}'"#,
+            log.display()
+        ),
+        "read d".to_string(),
+    ]
+    .join("; ");
+    let context = crate::runtime::agent_runtime::SessionContextBlock {
+        text: "Earlier message".into(),
+        images: vec![
+            crate::engine::types::ChatImage {
+                base64:
+                    "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA/wAAAA=="
+                        .into(),
+                mime_type: "image/bmp".into(),
+            },
+            crate::engine::types::ChatImage {
+                base64: "AAAA".into(),
+                mime_type: "image/heic".into(),
+            },
+        ],
+    };
+    let mut pi = stub_with_context(&script, Some(context));
+    pi.send("follow-up");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let event = tokio::time::timeout_at(deadline, pi.events_rx.recv())
+            .await
+            .expect("timed out waiting for Result")
+            .expect("channel closed");
+        if matches!(event, AgentEvent::Result { .. }) {
+            break;
+        }
+    }
+    pi.cancel.cancel();
+    let _ = pi.until_exit().await;
+
+    let prompt_line = std::fs::read_to_string(&log).expect("prompt was recorded");
+    let parsed: serde_json::Value = serde_json::from_str(prompt_line.trim()).unwrap();
+    let images = parsed["images"].as_array().expect("fitted images array");
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0]["mimeType"], "image/jpeg");
+    let message = parsed["message"].as_str().unwrap();
+    assert!(message.contains("Earlier message"), "{message}");
+    assert!(
+        message.contains("[1 unreadable image attachment(s) omitted.]"),
+        "{message}"
+    );
+    assert!(message.contains("follow-up"), "{message}");
+}
+
+#[tokio::test]
+async fn pending_withdraw_drops_image_input_before_pi_receives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("prompts.jsonl");
+    let script = [
+        proof(),
+        STATE.to_string(),
+        commands(),
+        format!(
+            r#"read c; printf '%s\n' "$c" >> '{}'; echo '{{"type":"response","id":"l3","success":true,"data":{{"disposition":"started"}}}}'; echo '{{"type":"agent_settled","aborted":false}}'"#,
+            log.display()
+        ),
+        "read d".to_string(),
+    ]
+    .join("; ");
+    let mut pi = stub(&script);
+
+    let withdrawn = AgentInput {
+        uuid: uuid::Uuid::new_v4(),
+        text: "drop-me".into(),
+        images: vec![crate::engine::types::ChatImage {
+            base64:
+                "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA/wAAAA=="
+                    .into(),
+            mime_type: "image/bmp".into(),
+        }],
+        defer_on_steer_failure: false,
+    };
+    let withdrawn_uuid = withdrawn.uuid;
+    pi.input_tx.send(withdrawn).unwrap();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    pi.withdraw_tx
+        .send(WithdrawRequest {
+            input_uuid: withdrawn_uuid,
+            reply: reply_tx,
+        })
+        .unwrap();
+    pi.send("keep-me");
+
+    let outcome = tokio::time::timeout(WAIT, reply_rx)
+        .await
+        .expect("withdraw reply")
+        .expect("channel open");
+    assert_eq!(
+        outcome,
+        crate::runtime::agent_runtime::InputWithdrawal::Withdrawn
+    );
+
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let event = tokio::time::timeout_at(deadline, pi.events_rx.recv())
+            .await
+            .expect("timed out waiting for Result")
+            .expect("channel closed");
+        if matches!(event, AgentEvent::Result { .. }) {
+            break;
+        }
+    }
+    pi.cancel.cancel();
+    let _ = pi.until_exit().await;
+
+    let prompt_line = std::fs::read_to_string(&log).expect("kept prompt recorded");
+    assert!(prompt_line.contains("keep-me"), "{prompt_line}");
+    assert!(!prompt_line.contains("drop-me"), "{prompt_line}");
+}
+
+#[tokio::test]
+async fn live_route_fingerprint_detects_cross_family_and_same_family_provider_drift() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    let registry = crate::llm::model_registry_db::migrated_test_registry();
+    let driver = crate::driver::PiDriver::new().with_model_registry(registry.clone());
+
+    let openai_routes = crate::runtime::intelligence_ladder::ModelRoutes {
+        registry: registry.clone(),
+        configured: vec![crate::llm::ProviderKind::OpenAi],
+        provider: None,
+    };
+    let openrouter_routes = crate::runtime::intelligence_ladder::ModelRoutes {
+        registry: registry.clone(),
+        configured: vec![crate::llm::ProviderKind::OpenRouter],
+        provider: None,
+    };
+    let fp_openai = driver
+        .live_route_fingerprint(&pool, &openai_routes, Some("gpt-6.2-sol"), Some("xhigh"))
+        .await;
+    let fp_openrouter = driver
+        .live_route_fingerprint(
+            &pool,
+            &openrouter_routes,
+            Some("gpt-6.2-sol"),
+            Some("xhigh"),
+        )
+        .await;
+    assert_ne!(
+        fp_openai, fp_openrouter,
+        "OpenAI -> OpenRouter drift must change the live route fingerprint"
+    );
+
+    // Same-family drift: ClaudeGateway vs GitHubCopilot on claude-opus-5-5 (both Anthropic wire family).
+    let gateway_routes = crate::runtime::intelligence_ladder::ModelRoutes {
+        registry: registry.clone(),
+        configured: vec![crate::llm::ProviderKind::ClaudeGateway],
+        provider: None,
+    };
+    let copilot_routes = crate::runtime::intelligence_ladder::ModelRoutes {
+        registry,
+        configured: vec![crate::llm::ProviderKind::GitHubCopilot],
+        provider: None,
+    };
+    let fp_gateway = driver
+        .live_route_fingerprint(
+            &pool,
+            &gateway_routes,
+            Some("claude-opus-5-5"),
+            Some("high"),
+        )
+        .await;
+    let fp_copilot = driver
+        .live_route_fingerprint(
+            &pool,
+            &copilot_routes,
+            Some("claude-opus-5-5"),
+            Some("high"),
+        )
+        .await;
+    assert_ne!(
+        fp_gateway, fp_copilot,
+        "same-family ClaudeGateway -> GitHubCopilot drift must change the live route fingerprint"
+    );
 }

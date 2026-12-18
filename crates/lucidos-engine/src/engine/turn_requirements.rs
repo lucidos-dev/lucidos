@@ -10,6 +10,7 @@ pub enum TurnEndRequirement {
     CeilingHandoff(CeilingCrossing),
     StartApprovedPlan,
     Reentry(ProposalHold),
+    ProposalHook,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,13 @@ pub struct TurnEndState {
     pub read_decided: bool,
     pub session: Option<SessionFacts>,
     pub ceiling: Option<CeilingCrossing>,
+    proposal_hook: Option<ProposalHookReentry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalHookReentry {
+    pub slug: String,
+    pub prompt: String,
 }
 
 impl TurnEndState {
@@ -53,7 +61,20 @@ impl TurnEndState {
             read_decided,
             session: completed.then_some(facts),
             ceiling,
+            proposal_hook: None,
         }
+    }
+
+    pub fn with_proposal_hook(mut self, hook: Option<ProposalHookReentry>) -> Self {
+        if self
+            .session
+            .as_ref()
+            .and_then(|s| s.head.as_deref())
+            .is_some_and(|head| !head.is_empty())
+        {
+            self.proposal_hook = hook;
+        }
+        self
     }
 
     pub fn unmet(&self) -> Vec<TurnEndRequirement> {
@@ -74,15 +95,22 @@ impl TurnEndState {
         if let Some(hold) = self.session.as_ref().and_then(|s| s.held) {
             unmet.push(TurnEndRequirement::Reentry(hold));
         }
+        if self.proposal_hook.is_some() {
+            unmet.push(TurnEndRequirement::ProposalHook);
+        }
         unmet
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DueReentry {
     Ceiling(CeilingCrossing),
     ApprovedPlan,
     Hold(ProposalHold),
+    ProposalHook {
+        hook: ProposalHookReentry,
+        head: String,
+    },
 }
 
 /// INVARIANT: What each re-entry last sent the agent back for.
@@ -99,6 +127,7 @@ pub struct ReentryLedger {
     approved_plan_sent: bool,
     plan: Option<String>,
     hardening: Option<String>,
+    proposal_hooks: std::collections::HashSet<(String, String)>,
 }
 
 impl ReentryLedger {
@@ -160,6 +189,15 @@ impl ReentryLedger {
                     *self.slot(hold).expect("a due hold has a slot") = Some(head.clone());
                     DueReentry::Hold(hold)
                 }),
+                TurnEndRequirement::ProposalHook => {
+                    let hook = state.proposal_hook.as_ref()?;
+                    self.proposal_hooks
+                        .insert((hook.slug.clone(), head.clone()))
+                        .then(|| DueReentry::ProposalHook {
+                            hook: hook.clone(),
+                            head: head.clone(),
+                        })
+                }
             })
     }
 
@@ -167,6 +205,9 @@ impl ReentryLedger {
         match due {
             DueReentry::Ceiling(_) => self.ceiling_sent = false,
             DueReentry::ApprovedPlan => self.approved_plan_sent = false,
+            DueReentry::ProposalHook { hook, head } => {
+                self.proposal_hooks.remove(&(hook.slug, head));
+            }
             DueReentry::Hold(hold) => {
                 if let Some(slot) = self.slot(hold) {
                     *slot = None;

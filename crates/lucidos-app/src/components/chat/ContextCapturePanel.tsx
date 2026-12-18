@@ -219,11 +219,10 @@ function ContextSectionsArea({ snap }: { snap: ContextCapture }) {
 export function ContextCapturePanel({ snap }: { snap: ContextCapture }) {
   const used = headlineTokens(snap);
   const pct = contextPercent(used, snap.context_window);
-  const cacheRead = snap.usage?.cache_read_tokens ?? 0;
-  const cacheWrite = snap.usage?.cache_creation_tokens ?? 0;
-  const cacheMiss = snap.usage
-    ? Math.max(0, snap.usage.input_tokens - cacheRead - cacheWrite)
-    : 0;
+  const usage = snap.cost_unknown ? undefined : snap.usage;
+  const cacheRead = usage?.cache_read_tokens ?? 0;
+  const cacheWrite = usage?.cache_creation_tokens ?? 0;
+  const cacheMiss = usage ? Math.max(0, usage.input_tokens - cacheRead - cacheWrite) : 0;
   return (
     <div class="step-detail-context">
       <div class="context-budget" data-role="budget-bar">
@@ -239,13 +238,15 @@ export function ContextCapturePanel({ snap }: { snap: ContextCapture }) {
         </div>
       </div>
       <ContextSectionsArea snap={snap} />
-      {snap.usage && (
-        <div class="context-usage" data-role="usage-row">
-          <span>input <strong>{formatTokens(snap.usage.input_tokens)}</strong></span>
-          <span>output <strong>{formatTokens(snap.usage.output_tokens)}</strong></span>
-          <span>cache: read <strong>{formatTokens(cacheRead)}</strong> · write <strong>{formatTokens(cacheWrite)}</strong> · miss <strong>{formatTokens(cacheMiss)}</strong></span>
-        </div>
-      )}
+      <div class="context-usage" data-role="usage-row">
+        {usage ? (
+          <>
+            <span>input <strong>{formatTokens(usage.input_tokens)}</strong></span>
+            <span>output <strong>{formatTokens(usage.output_tokens)}</strong></span>
+            <span>cache: read <strong>{formatTokens(cacheRead)}</strong> · write <strong>{formatTokens(cacheWrite)}</strong> · miss <strong>{formatTokens(cacheMiss)}</strong></span>
+          </>
+        ) : <span>cost unknown</span>}
+      </div>
     </div>
   );
 }

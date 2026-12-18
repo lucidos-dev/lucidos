@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-10-14
 - **Amends**: [0472](0472-trigger-runs-decide-their-read.md)
+- **Amended by**: [0903](0903-promote-gemini-4-hydrogen.md), which promotes Gemini 4 Hydrogen at low and widens the short-call budget
 
 Record: `docs/plans/2026-10-14-read-decision-split-predicates.md`.
 

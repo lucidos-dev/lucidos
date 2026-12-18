@@ -89,9 +89,10 @@ describe('an unread coding-agent message', () => {
       expect(first.steps.filter(s => s.event.type === 'CodingAgentPromptSent')).toHaveLength(1);
     });
 
-    it('shows the agent thinking about it once read', () => {
+    it('shows the agent thinking once read without carrying the old turn’s work', () => {
       const exchanges = groupIntoExchanges(new Map(handedOver));
       const second = byMessage(exchanges, 'also check the totals');
+      expect(second.turnWorking).toBeUndefined();
       expect(exchangeSteps(second, true).map(s => [s.description, s.outcome]))
         .toEqual([['Thinking', 'pending']]);
     });

@@ -300,8 +300,8 @@ A finished child is not gone. `follow_up_child_thread` into an idle or completed
 child starts a fresh turn with its context intact, so a ruling still lands after
 the child reported done. Expect four things:
 
-- **A finished child stays where it ran**, in the inbox, until you or the user
-  archive it. A family routes as one unit, so it stays listed under its parent
+- **A finished child stays unarchived** until you or the user archive it.
+  A family routes as one unit, so it stays listed under its parent
   as ordinary finished work. Only a real archive dims it, through the *archived
   sub-thread cue*, and archiving the parent cascades to every descendant.
 - The child reports again. A report fires once per completed turn, as a
@@ -310,8 +310,8 @@ the child reported done. Expect four things:
 - A follow-up into a coding-agent child with a pending permission card is
   held until a human acts on the card. The result says `held`, and the card
   stays open.
-- A follow-up into an **archived** coding-agent child resurfaces it in the
-  user's Inbox at its next idle.
+- A follow-up into an **archived** coding-agent child makes it unarchived
+  when it next goes idle.
 
 ## Archiving a child
 
@@ -393,7 +393,7 @@ decision.
 
 Say what is true, and do not lean on what is not.
 
-- **Enforced.** No thread can deliver a message into a sibling's inbox. The
+- **Enforced.** No thread can deliver a message to a sibling thread. The
   check is unforgeable and no surface skips it.
 - **Convention.** That a payload states a fact rather than an order. Nothing
   inspects payloads: you are the check, and so is your parent.

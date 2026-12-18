@@ -57,6 +57,7 @@ function makeThreadState(info: ThreadSummary, saved: boolean, batch?: DraftBatch
       applyInFlight: info.apply_in_flight === true,
       liveEventWaitCount: info.live_event_wait_count || 0,
       codingAgentChangeState: info.coding_agent_change_state,
+      proposalHookRefusal: info.proposal_hook_refusal,
       codingAgentIsExternalRepo: info.coding_agent_is_external_repo || false,
       codingAgentIntegrated: info.coding_agent_integrated,
       lastRevivedAt: info.last_revived_at || '',
@@ -134,6 +135,7 @@ export function upsertThread(
       existing.meta.pinFolder = info.pin_folder ?? null;
       if (info.section) existing.meta.section = info.section as ThreadMeta['section'];
       existing.meta.codingAgentChangeState = info.coding_agent_change_state;
+      existing.meta.proposalHookRefusal = info.proposal_hook_refusal;
       existing.meta.activeChildrenCount = info.active_children_count || 0;
       existing.meta.awaitedChildrenCount = info.awaited_children_count || 0;
       existing.meta.awaitedByParent = !!info.awaited_by_parent;
@@ -808,6 +810,7 @@ function noteHistoryFloor(thread: ThreadState, snapshot: ThreadEventsSnapshot): 
   const oldest = snapshot.events[0];
   if (oldest) thread.historyFloor = { created: oldest.created, sequence: oldest.sequence };
   thread.hasOlderEvents = snapshot.hasMore === true;
+  thread.priorCodingAgent = snapshot.hasMore ? snapshot.priorCodingAgent : undefined;
   if (snapshot.pairStamps) thread.pairStamps = snapshot.pairStamps;
   if (snapshot.cardSizes) thread.cardSizes = snapshot.cardSizes;
 }

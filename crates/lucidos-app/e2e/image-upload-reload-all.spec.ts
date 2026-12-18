@@ -13,7 +13,7 @@ const PNG = Buffer.from(
 );
 
 async function attachImage(page: Page): Promise<void> {
-  await page.locator('.prompt-input-container input[type="file"][accept="image/*"]').first()
+  await page.locator('.prompt-input-container input[type="file"][accept^="image/*"]').first()
     .setInputFiles({ name: 'photo.png', mimeType: 'image/png', buffer: PNG });
 }
 

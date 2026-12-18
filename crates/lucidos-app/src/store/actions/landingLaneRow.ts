@@ -1,11 +1,10 @@
 
-import type { Change, LandingLane, LaneStep, MainCheck } from '../../api/client';
-import { changes, landingLane, landingLaneCanceling, mainCheck, mainCheckClosing } from '../store';
+import type { Change, LandingLane, LaneStep } from '../../api/client';
+import { changes, landingLane, landingLaneCanceling } from '../store';
 import { UNTITLED_THREAD } from './activityRows';
 import { threadTitle } from './applyProgress';
 
 const LANE_THREAD_FALLBACK_TITLE = 'Lane thread';
-const FIX_THREAD_FALLBACK_TITLE = 'Fix thread';
 
 export const LANE_STEP_LABEL: Record<LaneStep, string> = {
   resolving: 'Resolving merge conflicts',
@@ -29,19 +28,6 @@ export interface LaneBatchView {
   members: LaneEntry[];
 }
 
-export type MainCheckLine =
-  | { kind: 'passing' }
-  | { kind: 'running'; runUrl: string | null }
-  | {
-      kind: 'red';
-      repair?: MainCheck['repair'];
-      flakyOnly?: boolean;
-      checkId: string;
-      summary: string;
-      fixThread: { threadId: string; title: string } | null;
-      closing: boolean;
-    };
-
 export interface LaneView {
   batch: LaneBatchView | null;
   waiting: LaneEntry[];
@@ -50,51 +36,15 @@ export interface LaneView {
   waitingForOrigin?: string;
   waitingForLander?: boolean;
   multipleLanders?: boolean;
-  mainCheck: MainCheckLine | null;
 }
 
 export interface LaneViewInput {
   lane: LandingLane;
   laneCanceling: string | null;
   pending: readonly Change[] | null;
-  mainCheck: MainCheck;
-  mainCheckClosing: string | null;
 }
 
-function mainCheckLine(check: MainCheck, closing: string | null): MainCheckLine | null {
-  if (check.repair && (check.state === 'red' || check.repair.state !== 'none')) {
-    const threadId = check.repair.state === 'running' ? check.repair.fix_thread_id : undefined;
-    return {
-      kind: 'red', repair: check.repair, flakyOnly: check.state !== 'red',
-      checkId: check.check_id ?? '',
-      summary: check.summary ?? 'flaky tests',
-      fixThread: threadId ? { threadId, title: threadTitle(threadId, undefined) ?? FIX_THREAD_FALLBACK_TITLE } : null,
-      closing: !!check.check_id && closing === check.check_id,
-    };
-  }
-  switch (check.state) {
-    case 'passed':
-      return { kind: 'passing' };
-    case 'running':
-      return { kind: 'running', runUrl: check.run_url ?? null };
-    case 'red': {
-      const threadId = check.fix_thread_id;
-      return {
-        kind: 'red',
-        checkId: check.check_id ?? '',
-        summary: check.summary ?? 'the main check failed',
-        fixThread: threadId
-          ? { threadId, title: threadTitle(threadId, undefined) ?? FIX_THREAD_FALLBACK_TITLE }
-          : null,
-        closing: !!check.check_id && closing === check.check_id,
-      };
-    }
-    default:
-      return null;
-  }
-}
-
-export function landingLaneView({ lane, laneCanceling, pending, mainCheck, mainCheckClosing }: LaneViewInput): LaneView {
+export function landingLaneView({ lane, laneCanceling, pending }: LaneViewInput): LaneView {
   const entry = (changeId: string): LaneEntry => {
     const remote = lane.remote_members?.find((member) => member.change_id === changeId);
     if (remote) {
@@ -124,7 +74,6 @@ export function landingLaneView({ lane, laneCanceling, pending, mainCheck, mainC
     ...(lane.setting === 'another-host' ? { waitingForLander: true } : {}),
     ...(lane.waiting_for_origin ? { waitingForOrigin: lane.waiting_for_origin } : {}),
     ...(lane.multiple_landers ? { multipleLanders: true } : {}),
-    mainCheck: mainCheckLine(mainCheck, mainCheckClosing),
   };
 }
 
@@ -134,7 +83,5 @@ export function liveLandingLaneView(): LaneView {
     lane: landingLane.value,
     laneCanceling: landingLaneCanceling.value,
     pending: loaded.status === 'loaded' ? loaded.data : null,
-    mainCheck: mainCheck.value,
-    mainCheckClosing: mainCheckClosing.value,
   });
 }

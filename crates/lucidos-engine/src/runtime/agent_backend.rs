@@ -110,11 +110,10 @@ pub trait AgentBackend: Send + Sync {
 
 /// Test-only backend stub used by engine/API fixtures that do not spawn real
 /// local runtime drivers.
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StubAgentBackend;
 
-#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl AgentBackend for StubAgentBackend {
     fn new_python(&self, workspace_path: PathBuf) -> Result<Arc<dyn PythonBackend>, String> {
@@ -128,12 +127,10 @@ impl AgentBackend for StubAgentBackend {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 struct StubPythonBackend {
     python_bin: PathBuf,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl PythonBackend for StubPythonBackend {
     fn python_bin(&self) -> &Path {
@@ -168,10 +165,8 @@ impl PythonBackend for StubPythonBackend {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 struct StubBrowserBackend;
 
-#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl BrowserBackend for StubBrowserBackend {
     async fn open(

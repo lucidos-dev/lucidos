@@ -53,7 +53,8 @@ A card:
   `"inclusive": true` only when the provider bills "at or over" the threshold.
 - `flex` is OpenAI's Flex tier, with its own rates. Add it for every OpenAI
   model the Flex table lists.
-- `per_minute` prices a model billed by time, such as a realtime model.
+- Shipped `voice_models` cards price provider duration with `per_minute` or split tokens by text, audio and image.
+  Check cached input separately for each modality. Workspace token overrides do not replace these cards.
 - `source` is required: the URL, the quoted sentence, and "checked <date>".
 
 An override card replaces the shipped card from the same day, and joins the

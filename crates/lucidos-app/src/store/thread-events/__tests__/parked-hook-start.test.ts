@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { computeExchanges, groupIntoExchanges, handleEvent } from '../exchange-grouping';
 import type { StoredEvent } from '../thread-event-types';
-import type { ThreadState } from '../../thread-events';
+import type { ThreadAggregate, ThreadState } from '../../thread-events';
 
 const starter = { type: 'MessageReceived', text: 'Fix the header', user_image_hashes: ['image'] } as const;
 const parked: StoredEvent = {
@@ -66,5 +66,76 @@ describe('parked hook starts', () => {
     expect(exchange.userEvent).toMatchObject(starter);
     expect(exchange.steps).toEqual([]);
     expect(question.steps.map(step => step.event)).toContain(failed);
+  });
+
+  it('clears Requesting and returns to composing when a first message is refused by a hook', () => {
+    const thread = {
+      meta: {
+        id: 'thread',
+        title: 'New',
+        channel: 'claude_code',
+        initiator: 'user',
+        saved: false,
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+        status: 'running',
+        summaryVersion: 0,
+        messageCount: 0,
+        section: 'inbox',
+        activeChildrenCount: 0,
+        totalChildrenCount: 0,
+        blockingDescendantCount: 0,
+        attentionDescendantCount: 0,
+        archivableSubThreadCount: 0,
+        liveEventWaitCount: 0,
+        codingAgentChangeState: { kind: 'none' },
+        codingAgentIsExternalRepo: false,
+        lastRevivedAt: '2026-01-01T00:00:00Z',
+        state: 'active',
+        latestTodoList: null,
+        liveEventWaits: [],
+      },
+      events: new Map(),
+      streamingBuffer: '',
+      pendingUserMessages: [{ eventId: 'starter', text: starter.text, created: '2026-01-01T00:00:00Z' }],
+    } as unknown as ThreadState;
+    const threads = new Map([['thread', thread]]);
+
+    const removed = {
+      type: 'QueuedMessageRemoved' as const,
+      removed_message_id: 'starter',
+      restore_to_compose: true,
+    };
+    const aggregate = {
+      threadId: 'thread',
+      title: 'New',
+      channel: 'claude_code',
+      initiator: 'user',
+      createdAt: '2026-01-01T00:00:00Z',
+      hasResponse: false,
+      status: 'idle',
+      summaryVersion: 1,
+      messageCount: 0,
+      section: 'inbox',
+      isSaved: false,
+      lastActivity: '2026-01-01T00:00:01Z',
+      activeChildrenCount: 0,
+      totalChildrenCount: 0,
+      blockingDescendantCount: 0,
+      attentionDescendantCount: 0,
+      archivableSubThreadCount: 0,
+      liveEventWaitCount: 0,
+      codingAgentChangeState: { kind: 'none' },
+      codingAgentIsExternalRepo: false,
+      state: 'composing',
+    } as unknown as ThreadAggregate;
+
+    const result = handleEvent(threads, 'thread', 2, removed, '2026-01-01T00:00:01Z', 'take-back-id', aggregate);
+
+    expect(result.clearedPendingUserMessage).toBe(true);
+    expect(thread.pendingUserMessages).toEqual([]);
+    expect(thread.meta.status).toBe('idle');
+    expect(thread.meta.state).toBe('composing');
+    expect(computeExchanges(thread)).toEqual([]);
   });
 });

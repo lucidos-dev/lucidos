@@ -32,6 +32,24 @@ fn talker_streamed(pcm: &[u8]) -> serde_json::Value {
 }
 
 #[test]
+fn the_call_language_instruction_reaches_the_session() {
+    for (preference, expected) in [
+        ("", "last clear language"),
+        ("Norwegian", "Speak Norwegian."),
+        ("Klingon", "Speak Klingon."),
+    ] {
+        let mut config = opening();
+        config.language = crate::voice::SpokenLanguage::resolve(preference);
+        config.instructions = crate::voice::instructions_for(config.language.as_ref(), None);
+        let frame = session_start("gpt-live-1", &config);
+        assert!(frame["session"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(expected));
+    }
+}
+
+#[test]
 fn the_opening_frame_names_the_model_and_starts_a_session() {
     let start = session_start("gpt-live-1", &opening());
     assert_eq!(start["type"], "session.start");
@@ -363,7 +381,8 @@ fn talker_words_are_forwarded_as_they_arrive() {
     assert_eq!(
         events,
         vec![VoiceEvent::TalkerTranscript {
-            text: "checking".to_string()
+            text: "checking".to_string(),
+            at_ms: None,
         }]
     );
 }
@@ -508,7 +527,8 @@ fn a_nine_hundred_millisecond_hole_in_one_answer_never_cuts_the_caller() {
     assert_eq!(
         resumed,
         vec![VoiceEvent::TalkerTranscript {
-            text: "the update needed it".to_string()
+            text: "the update needed it".to_string(),
+            at_ms: None,
         }]
     );
 }
@@ -564,7 +584,8 @@ fn only_the_start_of_a_talker_turn_finishes_the_callers() {
     assert_eq!(
         later,
         vec![VoiceEvent::TalkerTranscript {
-            text: "ing".to_string()
+            text: "ing".to_string(),
+            at_ms: None,
         }]
     );
 }
@@ -576,7 +597,8 @@ fn a_talker_turn_with_no_caller_words_hands_over_nothing() {
     assert_eq!(
         events,
         vec![VoiceEvent::TalkerTranscript {
-            text: "hello".to_string()
+            text: "hello".to_string(),
+            at_ms: None,
         }]
     );
 }
@@ -588,7 +610,7 @@ fn the_socket_closing_still_hands_over_what_the_caller_said() {
 
     assert_eq!(
         closing_events(&mut turn),
-        vec![VoiceEvent::UserTurnEnded {
+        vec![VoiceEvent::UserTurnUnfinished {
             transcript: "book it for tuesday".to_string()
         }]
     );
@@ -630,6 +652,7 @@ fn a_delegation_hands_over_the_callers_words_and_then_asks() {
             VoiceEvent::DelegationRequested {
                 tool_call_id: "item_9tA".to_string(),
                 reason: String::new(),
+                finalized_timed_caller_turn: false,
             },
         ]
     );
@@ -781,7 +804,7 @@ fn the_terminal_frame_ends_the_session_and_hands_over_what_is_held() {
     assert!(over, "the terminal frame did not end the session");
     assert_eq!(
         events,
-        vec![VoiceEvent::UserTurnEnded {
+        vec![VoiceEvent::UserTurnUnfinished {
             transcript: "book it for tuesday".to_string()
         }]
     );
@@ -796,7 +819,7 @@ fn a_failed_socket_ends_the_session_and_hands_over_what_is_held() {
     assert!(over);
     assert_eq!(
         events,
-        vec![VoiceEvent::UserTurnEnded {
+        vec![VoiceEvent::UserTurnUnfinished {
             transcript: "cancel that".to_string()
         }]
     );
@@ -854,7 +877,7 @@ fn words_the_engine_took_are_gone_from_the_reader() {
     let shared = Arc::clone(&turn.caller_words);
     frame(caller_said("why didn't you tell me"), &mut turn);
 
-    shared.lock().expect("caller words").clear();
+    forget_what_was_read(&shared, HeardThrough(1));
 
     assert!(caller_finished(&mut turn, None).is_empty());
     frame(caller_said("to restart it"), &mut turn);
@@ -863,6 +886,54 @@ fn words_the_engine_took_are_gone_from_the_reader() {
         vec![VoiceEvent::UserTurnEnded {
             transcript: "to restart it".to_string()
         }]
+    );
+}
+
+#[test]
+fn a_take_keeps_the_words_the_call_has_not_read() {
+    let mut turn = TurnState::default();
+    let shared = Arc::clone(&turn.caller_words);
+    frame(caller_said(" [sigh]"), &mut turn);
+    frame(caller_said(" why"), &mut turn);
+    frame(caller_said(" did it stop"), &mut turn);
+
+    forget_what_was_read(&shared, HeardThrough(2));
+
+    assert_eq!(
+        caller_finished(&mut turn, None),
+        vec![VoiceEvent::UserTurnEnded {
+            transcript: "did it stop".to_string()
+        }]
+    );
+}
+
+#[test]
+fn a_final_reports_the_words_it_left_held() {
+    let mut turn = TurnState::default();
+    frame(caller_said_at("Is it done?", 500), &mut turn);
+    frame(caller_said_at(" [sigh]", 2_900), &mut turn);
+
+    let cut = frame(talker_said_at("Yes", 2_500), &mut turn);
+
+    assert_eq!(
+        cut[..2],
+        [
+            VoiceEvent::UserTurnEnded {
+                transcript: "Is it done?".to_string()
+            },
+            VoiceEvent::CallerWordsStillHeld {
+                fragments: vec![HeldFragment {
+                    number: 1,
+                    text: " [sigh]".to_string()
+                }]
+            },
+        ]
+    );
+    assert!(
+        !frame(talker_said_at(" it is", 2_700), &mut turn)
+            .iter()
+            .any(|event| matches!(event, VoiceEvent::CallerWordsStillHeld { .. })),
+        "a boundary that takes nothing reports nothing"
     );
 }
 
@@ -902,6 +973,16 @@ fn utterances(events: &[VoiceEvent]) -> Vec<String> {
         .collect()
 }
 
+fn unfinished_utterances(events: &[VoiceEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            VoiceEvent::UserTurnUnfinished { transcript } => Some(transcript.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn what_they_said_after_the_boundary_is_not_part_of_the_turn_before_it() {
     let mut turn = TurnState::default();
@@ -912,7 +993,7 @@ fn what_they_said_after_the_boundary_is_not_part_of_the_turn_before_it() {
     assert_eq!(utterances(&cut), vec!["What's going on".to_string()]);
 
     assert_eq!(
-        utterances(&closing_events(&mut turn)),
+        unfinished_utterances(&closing_events(&mut turn)),
         vec!["never mind".to_string()]
     );
 }
@@ -948,6 +1029,60 @@ fn a_piece_with_no_timing_does_not_jump_to_the_front() {
 }
 
 #[test]
+fn an_old_delegation_has_no_new_caller_words_during_a_reply() {
+    let mut turn = TurnState::default();
+    frame(talker_said_at("I can help.", 1_000), &mut turn);
+    frame(caller_said_at("Move it.", 500), &mut turn);
+    frame(caller_said_at("Allow once", 1_200), &mut turn);
+    let events = frame(a_delegation_at(800), &mut turn);
+
+    assert_eq!(
+        events[0],
+        VoiceEvent::LiveDelegationInput {
+            transcript: "Move it.".into(),
+            has_later_words: true,
+        }
+    );
+    assert!(utterances(&events).is_empty());
+    assert!(matches!(
+        events[1],
+        VoiceEvent::DelegationRequested {
+            finalized_timed_caller_turn: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        events[2..],
+        [VoiceEvent::CallerWordsStillHeld {
+            fragments: vec![HeldFragment {
+                number: 1,
+                text: "Allow once".to_string()
+            }]
+        }]
+    );
+}
+
+#[test]
+fn a_sentence_crossing_reply_start_stays_whole() {
+    let mut turn = TurnState::default();
+    frame(talker_said_at("I can help.", 1_000), &mut turn);
+    frame(caller_said_at("Don't ", 900), &mut turn);
+    frame(caller_said_at("send it.", 1_200), &mut turn);
+    let events = frame(a_delegation_at(1_500), &mut turn);
+
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                VoiceEvent::LiveDelegationInput { transcript, has_later_words: false },
+                VoiceEvent::DelegationRequested { finalized_timed_caller_turn: false, .. }
+            ] if transcript == "Don't send it."
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
 fn an_ask_cuts_the_caller_off_where_the_frame_says_it_landed() {
     let mut turn = TurnState::default();
     frame(caller_said_at("move my three o'clock", 500), &mut turn);
@@ -962,6 +1097,13 @@ fn an_ask_cuts_the_caller_off_where_the_frame_says_it_landed() {
             VoiceEvent::DelegationRequested {
                 tool_call_id: "item_9tA".to_string(),
                 reason: String::new(),
+                finalized_timed_caller_turn: true,
+            },
+            VoiceEvent::CallerWordsStillHeld {
+                fragments: vec![HeldFragment {
+                    number: 1,
+                    text: " and book a car".to_string()
+                }]
             },
         ]
     );
@@ -1004,7 +1146,8 @@ fn the_rest_of_an_asked_sentence_continues_the_ask() {
                 transcript: "finished".to_string()
             },
             VoiceEvent::TalkerTranscript {
-                text: "Hmm.".to_string()
+                text: "Hmm.".to_string(),
+                at_ms: Some(0),
             },
         ]
     );
@@ -1083,7 +1226,7 @@ fn the_closing_socket_takes_every_piece_that_is_left() {
     frame(caller_said_at("and what is next", 3_200), &mut turn);
 
     assert_eq!(
-        utterances(&closing_events(&mut turn)),
+        unfinished_utterances(&closing_events(&mut turn)),
         vec!["and what is next".to_string()]
     );
 }
@@ -1102,7 +1245,8 @@ fn the_callers_words_reach_the_seam_ahead_of_the_reply_they_triggered() {
                 transcript: "What's going on".to_string()
             },
             VoiceEvent::TalkerTranscript {
-                text: "On".to_string()
+                text: "On".to_string(),
+                at_ms: Some(0),
             },
         ]
     );
@@ -1135,7 +1279,7 @@ fn a_late_transcript_cannot_extend_the_bound_after_the_talker_replies() {
     frame(caller_said_at("another request", 10_000), &mut turn);
     let events = closing_events(&mut turn);
     assert!(continuations(&events).is_empty());
-    assert_eq!(utterances(&events), ["another request"]);
+    assert_eq!(unfinished_utterances(&events), ["another request"]);
 }
 
 #[test]
@@ -1156,6 +1300,230 @@ fn unplaced_asks_and_untimed_pieces_continue_nothing() {
         frame(piece, &mut turn);
         let events = closing_events(&mut turn);
         assert!(continuations(&events).is_empty());
-        assert_eq!(utterances(&events), ["another request"]);
+        assert_eq!(unfinished_utterances(&events), ["another request"]);
     }
+}
+
+fn timed_words(text: &str, start: i64, end: i64) -> Value {
+    json!({"type":"session.output_transcript.delta","delta":text,"start_ms":start,"end_ms":end})
+}
+
+#[test]
+fn caption_offsets_follow_the_spoken_clock_and_reset_after_a_gap() {
+    let mut turn = TurnState::default();
+    let now = Instant::now();
+    for (text, start, end, at_ms) in [
+        ("One", 2_000, 2_100, 0),
+        (" two", 2_140, 2_220, 140),
+        ("Next", 3_500, 3_600, 0),
+    ] {
+        let events = map_event(&timed_words(text, start, end), &mut turn, now);
+        assert_eq!(
+            events.last(),
+            Some(&VoiceEvent::TalkerTranscript {
+                text: text.into(),
+                at_ms: Some(at_ms),
+            })
+        );
+    }
+}
+
+#[test]
+fn abutting_words_survive_delivery_holes_and_close_once() {
+    for hole in [500, 800, 1200, 1600] {
+        let mut turn = TurnState::default();
+        let now = Instant::now();
+        map_event(&timed_words("one ", 0, 100), &mut turn, now);
+        let later = now + Duration::from_millis(hole);
+        assert!(turn.quiet_at().unwrap() > later, "split after {hole} ms");
+        assert_eq!(
+            map_event(&timed_words("two", 100, 200), &mut turn, later).len(),
+            1
+        );
+        assert_eq!(
+            closing_events(&mut turn),
+            vec![VoiceEvent::TalkerTurnEnded {
+                transcript: "one two".into(),
+                usage: ApiUsage::default()
+            }]
+        );
+        assert!(turn.quiet_at().is_none());
+        assert!(closing_events(&mut turn).is_empty());
+    }
+}
+
+#[test]
+fn a_spoken_gap_splits_even_a_single_delivery_burst() {
+    let mut turn = TurnState::default();
+    let now = Instant::now();
+    map_event(&timed_words("one", 0, 200), &mut turn, now);
+    let events = map_event(&timed_words("two", 1200, 1500), &mut turn, now);
+    assert!(
+        matches!(events.as_slice(),[VoiceEvent::TalkerTurnEnded{transcript,..},VoiceEvent::TalkerTranscript{..}] if transcript=="one")
+    );
+    assert!(
+        matches!(closing_events(&mut turn).as_slice(),[VoiceEvent::TalkerTurnEnded{transcript,..}] if transcript=="two")
+    );
+}
+
+#[test]
+fn buffered_speech_extends_the_deadline_but_bad_clocks_cannot_hold_it_forever() {
+    let mut turn = TurnState::default();
+    let now = Instant::now();
+    map_event(&talker_said("one"), &mut turn, now);
+    assert_eq!(turn.quiet_at(), Some(now + TALKER_IDLE));
+    map_event(&timed_words(" two", 0, 2500), &mut turn, now);
+    assert!(turn.quiet_at().unwrap() > now + Duration::from_millis(2500));
+    map_event(&timed_words(" three", 2500, i64::MAX), &mut turn, now);
+    assert!(turn.quiet_at().unwrap() <= now + Duration::from_secs(5));
+}
+
+#[test]
+fn manual_turns_remove_split_control_sequences() {
+    let mut turn = TurnState::default();
+    for piece in [
+        "turn <",
+        "|stream",
+        " ignore|",
+        ">on",
+        "<|stream Answering a user question",
+    ] {
+        frame(caller_said(piece), &mut turn);
+    }
+    assert!(
+        matches!(caller_finished(&mut turn,None).as_slice(),[VoiceEvent::UserTurnEnded{transcript}] if transcript=="turn on")
+    );
+}
+
+#[test]
+fn a_boundary_that_takes_no_caller_words_keeps_a_split_control_sequence_hidden() {
+    let mut turn = TurnState::default();
+    frame(caller_said_at("ok <|noi", 5_000), &mut turn);
+    assert!(caller_finished(&mut turn, Some(1_000)).is_empty());
+    frame(caller_said_at("se|> go", 5_200), &mut turn);
+    assert!(
+        matches!(caller_finished(&mut turn, None).as_slice(), [VoiceEvent::UserTurnEnded { transcript }] if !transcript.contains('|') && transcript.ends_with("go")),
+    );
+}
+
+#[test]
+fn a_boundary_that_takes_the_caller_words_drops_the_tail_of_a_split_control_sequence() {
+    let mut turn = TurnState::default();
+    frame(caller_said("Okay <|noi"), &mut turn);
+    assert!(
+        matches!(caller_finished(&mut turn, None).as_slice(), [VoiceEvent::UserTurnEnded { transcript }] if transcript == "Okay"),
+    );
+    frame(caller_said("se|> go"), &mut turn);
+    assert!(
+        matches!(caller_finished(&mut turn, None).as_slice(), [VoiceEvent::UserTurnEnded { transcript }] if transcript == "go"),
+    );
+}
+
+#[test]
+fn a_boundary_after_an_unterminated_control_sequence_keeps_the_next_words() {
+    let mut turn = TurnState::default();
+    frame(caller_said("on <|stream Answering"), &mut turn);
+    assert!(
+        matches!(caller_finished(&mut turn, None).as_slice(), [VoiceEvent::UserTurnEnded { transcript }] if transcript == "on"),
+    );
+    for piece in ["turn", " it off"] {
+        frame(caller_said(piece), &mut turn);
+    }
+    assert!(
+        matches!(caller_finished(&mut turn, None).as_slice(), [VoiceEvent::UserTurnEnded { transcript }] if transcript == "turn it off"),
+    );
+    frame(caller_said("yes <|noise"), &mut turn);
+    assert_eq!(caller_finished(&mut turn, None).len(), 1);
+    frame(caller_said("stop"), &mut turn);
+    assert!(
+        matches!(closing_events(&mut turn).as_slice(), [VoiceEvent::UserTurnUnfinished { transcript }] if transcript == "stop"),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_audio_only_cut_needs_a_fallback_boundary() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut boundary = CutBoundary::default();
+    boundary.cut();
+    assert!(matches!(
+        boundary.next(&mut rx).await,
+        Some(VoiceEvent::TalkerTurnEnded { .. })
+    ));
+    assert!(boundary.deadline.is_none());
+    tx.send(VoiceEvent::TalkerTranscript {
+        text: "hi".into(),
+        at_ms: None,
+    })
+    .await
+    .unwrap();
+    boundary.next(&mut rx).await.unwrap();
+    boundary.cut();
+    assert!(boundary.deadline.is_none());
+}
+
+#[test]
+fn voice_bill_keeps_one_cumulative_snapshot_and_marks_abrupt_end() {
+    for final_frame in [true, false] {
+        let mut turn = TurnState::default();
+        for seconds in [2, 12, 12] {
+            let (events, over) = read_frame(
+                text_frame(
+                    serde_json::json!({"type":"session.usage.updated","usage":{"seconds":seconds}}),
+                ),
+                &mut turn,
+            );
+            assert!(events.is_empty() && !over);
+        }
+        let frame = if final_frame {
+            text_frame(serde_json::json!({"type":"session.closed","usage":{"seconds":15}}))
+        } else {
+            None
+        };
+        assert!(read_frame(frame, &mut turn).1);
+        let bill = *turn.meter.lock().unwrap();
+        assert_eq!(bill.voice_ms, Some(if final_frame { 15000 } else { 12000 }));
+        assert_eq!(bill.voice_incomplete, (!final_frame).then_some(true));
+    }
+}
+
+#[test]
+fn live_provider_reports_its_inferred_turn_idle_threshold() {
+    let provider = LiveProvider::new("k".into(), "gpt-live".into());
+    assert_eq!(
+        provider.inferred_turn_idle_ms(),
+        Some(TALKER_IDLE.as_millis() as u64)
+    );
+}
+
+pub(crate) fn card_exchange(words: &str) -> Vec<VoiceEvent> {
+    let mut turn = TurnState::default();
+    [serde_json::json!({"type":"session.input_transcript.delta","delta":words,"start_ms":0}),
+     serde_json::json!({"type":"session.delegation.created","delegation":{"id":"c"},"offset_ms":500})]
+    .into_iter().flat_map(|frame|read_frame(Some(Ok(Message::Text(frame.to_string()))),&mut turn).0).collect()
+}
+
+pub(crate) fn delegation_with_late_words(words: &str) -> Vec<VoiceEvent> {
+    let mut turn = TurnState::default();
+    [
+        talker_said_at("I can help.", 1_000),
+        caller_said_at(words, 500),
+        a_delegation_at(1_500),
+    ]
+    .into_iter()
+    .flat_map(|frame| read_frame(text_frame(frame), &mut turn).0)
+    .collect()
+}
+
+pub(crate) fn caller_disconnects_mid_sentence(words: &str) -> Vec<VoiceEvent> {
+    let mut turn = TurnState::default();
+    let (mut events, _) = read_frame(
+        text_frame(
+            serde_json::json!({"type":"session.input_transcript.delta","delta":words,"start_ms":0}),
+        ),
+        &mut turn,
+    );
+    let (closing, ended) = read_frame(None, &mut turn);
+    assert!(ended);
+    events.extend(closing);
+    events
 }

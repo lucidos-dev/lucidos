@@ -1,11 +1,12 @@
 use uuid::Uuid;
 
 use super::permission::PermissionRequest;
-use super::question_park_sql::open_posted_card_sql;
+use super::question_park_sql::{open_cards, OpenCard, OpenCardKind};
 use super::thread_events::QuestionOption;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenQuestion {
+    pub sequence: i64,
     pub tool_use_id: String,
     pub question: String,
     pub options: Vec<QuestionOption>,
@@ -27,6 +28,8 @@ impl OpenRequest {
             awaited: has("prepared"),
             words_answer: !has("prepared")
                 && !has("unattested_act")
+                && request["action"] != "use-raw-credential"
+                && request["action"] != "continue-on-metered-billing"
                 && request["choices"]
                     .as_object()
                     .is_some_and(|choices| !choices.is_empty()),
@@ -44,41 +47,40 @@ impl From<&PermissionRequest> for OpenRequest {
 }
 
 pub async fn open_question(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<OpenQuestion> {
-    let sql = format!(
-        "SELECT uqa.payload FROM events uqa WHERE {} \
-         ORDER BY uqa.sequence LIMIT 1",
-        open_posted_card_sql("uqa", "$1"),
-    );
-    let payload = match sqlx::query_scalar::<_, serde_json::Value>(&sql)
-        .bind(thread_id.to_string())
-        .fetch_optional(pool)
+    try_open_question(pool, thread_id)
         .await
-    {
-        Ok(payload) => payload?,
-        Err(e) => {
-            log_legacy!(
-                "[Recovery] Could not read {}'s open question: {}",
-                thread_id,
-                e
-            );
-            return None;
-        }
-    };
+        .unwrap_or_else(|e| {
+            log_legacy!("[Recovery] Could not read {thread_id}'s open question: {e}");
+            None
+        })
+}
 
-    let question = payload.get("question")?.as_str()?.trim();
-    if question.is_empty() {
-        return None;
-    }
-    let tool_use_id = payload.get("tool_use_id")?.as_str()?.trim();
-    if tool_use_id.is_empty() {
-        return None;
-    }
+pub async fn try_open_question(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+) -> Result<Option<OpenQuestion>, sqlx::Error> {
+    let cards = open_cards(pool, thread_id).await?;
+    Ok(question_from_open_cards(&cards))
+}
+
+pub fn question_from_open_cards(cards: &[OpenCard]) -> Option<OpenQuestion> {
+    let card = cards
+        .iter()
+        .find(|card| !matches!(card.kind, OpenCardKind::PermissionPrompt { .. }))?;
+    parse_question(card.sequence, &card.payload)
+}
+
+fn parse_question(sequence: i64, payload: &serde_json::Value) -> Option<OpenQuestion> {
+    let text = |key: &str| Some(payload.get(key)?.as_str()?.trim()).filter(|s| !s.is_empty());
+    let question = text("question")?;
+    let tool_use_id = text("tool_use_id")?;
     let options = payload
         .get("options")
         .cloned()
         .and_then(|v| serde_json::from_value::<Vec<QuestionOption>>(v).ok())
         .unwrap_or_default();
     Some(OpenQuestion {
+        sequence,
         tool_use_id: tool_use_id.to_string(),
         question: question.to_string(),
         options,
@@ -86,6 +88,6 @@ pub async fn open_question(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<OpenQ
             .get("multi_select")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
-        permission_request: OpenRequest::of(&payload),
+        permission_request: OpenRequest::of(payload),
     })
 }

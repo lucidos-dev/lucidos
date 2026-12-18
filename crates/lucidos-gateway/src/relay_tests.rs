@@ -1,7 +1,7 @@
 use super::*;
-use crate::engine_hop::test_engine;
 use crate::gateway_protocol::GatewayRedemption;
 use crate::remote_gateways::RemoteGateway;
+use lucidos_gateway_base::engine_hop::test_engine;
 use lucidos_local_token::test_support::serve_https;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -202,17 +202,25 @@ fn engine(seen: Seen, held: tokio::sync::oneshot::Receiver<()>) -> axum::Router 
             }
             match req.uri().path() {
                 "/" => ([(header::CONTENT_TYPE, "text/html")], PAGE).into_response(),
+                "/api/v1/voice/ticket" => {
+                    let body = axum::body::to_bytes(req.into_body(), 1024).await.unwrap();
+                    assert_eq!(body.as_ref(), br#"{"thread_id":"t"}"#);
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    static NEXT: AtomicUsize = AtomicUsize::new(1);
+                    axum::Json(serde_json::json!({"ticket":NEXT.fetch_add(1, Ordering::Relaxed).to_string()})).into_response()
+                }
                 "/api/v1/voice" | "/api/v1/threads/t/terminal/s/socket" => {
                     let mut req = req;
                     let upgrade = hyper::upgrade::on(&mut req);
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut stream = hyper_util::rt::TokioIo::new(upgrade.await.unwrap());
-                        let mut bytes = [0; 4];
-                        if stream.read_exact(&mut bytes).await.is_ok() {
-                            stream.write_all(&bytes).await.unwrap();
+                        let mut bytes = [0; 1024];
+                        while let Ok(n) = stream.read(&mut bytes).await {
+                            if n == 0 || stream.write_all(&bytes[..n]).await.is_err() {
+                                break;
+                            }
                         }
-                        let _ = stream.read(&mut bytes).await;
                     });
                     Response::builder()
                         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -434,16 +442,51 @@ async fn terminal_and_voice_upgrades_cross_both_gateways_and_close_on_revoke() {
         .unwrap();
     let origin = format!("https://localhost:{}", a.port());
     let mut sockets = Vec::new();
-    for path in ["/api/v1/voice", "/api/v1/threads/t/terminal/s/socket"] {
+    let mut previous = None;
+    for attempt in 0..3 {
+        let path = if attempt < 2 {
+            let response = client
+                .post(format!("{origin}/dev@cloud/api/v1/voice/ticket"))
+                .header(header::COOKIE, p.cookie())
+                .header(header::ORIGIN, &origin)
+                .header(header::REFERER, format!("{origin}/dev@cloud/"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(r#"{"thread_id":"t"}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let seen = p.last_seen().unwrap();
+            let device = namespaced_device_id(&p.pairing_id, "device-1");
+            assert!(
+                seen.contains(&format!(
+                    "{}: {device}",
+                    lucidos_gateway_base::auth::HEADER_DEVICE_ID
+                )),
+                "{seen}"
+            );
+            assert!(
+                seen.contains(&format!("referer: {origin}/dev@cloud/")),
+                "{seen}"
+            );
+            let json: serde_json::Value =
+                serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            let ticket = json["ticket"].as_str().unwrap();
+            assert_ne!(previous.as_deref(), Some(ticket));
+            previous = Some(ticket.to_owned());
+            format!("/api/v1/voice?thread_id=t&ticket={ticket}")
+        } else {
+            "/api/v1/threads/t/terminal/s/socket?ticket=fixture".to_string()
+        };
         let response = client
-            .get(format!("{origin}/dev@cloud{path}?ticket=fixture"))
+            .get(format!("{origin}/dev@cloud{path}"))
             .header(header::COOKIE, p.cookie())
             .header(header::ORIGIN, &origin)
             .header(header::CONNECTION, "keep-alive, Upgrade")
             .header(header::UPGRADE, "websocket")
             .header("sec-websocket-version", "13")
             .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .header(crate::stack::HEADER_DEVICE_ID, "spoofed")
+            .header(lucidos_gateway_base::auth::HEADER_DEVICE_ID, "spoofed")
             .header("x-forwarded-prefix", "/spoofed/")
             .send()
             .await
@@ -464,19 +507,40 @@ async fn terminal_and_voice_upgrades_cross_both_gateways_and_close_on_revoke() {
         .unwrap()
         .unwrap();
         assert_eq!(&echoed, b"echo");
-        sockets.push(stream);
+        if path.starts_with("/api/v1/voice?") {
+            let burst: Vec<u8> = (0..=255).cycle().take(48_000).collect();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                for chunk in burst.chunks(9600) {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    stream.write_all(chunk).await.unwrap();
+                    let mut received = vec![0; chunk.len()];
+                    stream.read_exact(&mut received).await.unwrap();
+                    assert_eq!(received, chunk);
+                }
+            })
+            .await
+            .expect("paired voice relay stalled");
+        }
+        if attempt == 0 {
+            stream.shutdown().await.unwrap();
+        } else {
+            sockets.push(stream);
+        }
 
         let seen = p.last_seen().unwrap();
         let device = namespaced_device_id(&p.pairing_id, "device-1");
         assert!(
             seen.starts_with(&format!(
-                "get {path}?ticket=fixture
+                "get {path}
 "
             )),
             "{seen}"
         );
         assert!(
-            seen.contains(&format!("{}: {device}", crate::stack::HEADER_DEVICE_ID)),
+            seen.contains(&format!(
+                "{}: {device}",
+                lucidos_gateway_base::auth::HEADER_DEVICE_ID
+            )),
             "{seen}"
         );
         assert!(seen.contains("x-forwarded-prefix: /dev@cloud/"), "{seen}");
@@ -868,8 +932,9 @@ fn fresh(device: Option<AuthenticatedDevice>) -> RelayClaim {
 }
 
 #[tokio::test]
-async fn a_contract_three_gateway_can_probe_and_relay_to_an_updated_peer() {
+async fn a_minimum_supported_contract_gateway_can_probe_and_relay_to_an_updated_peer() {
     use crate::remote_browser::{advertised_contract, contract_binding, ClientContract};
+    use lucidos_gateway_stamp::workspace_client::MIN_SUPPORTED_VERSION;
 
     let p = paired().await;
     let client = lucidos_local_token::client::client_builder()
@@ -918,7 +983,8 @@ async fn a_contract_three_gateway_can_probe_and_relay_to_an_updated_peer() {
     let engine: ClientContract = serde_json::from_slice(&engine).unwrap();
 
     for contract in [&gateway, &engine] {
-        assert!((contract.min..=contract.max).contains(&3));
+        assert!((contract.min..=contract.max).contains(&MIN_SUPPORTED_VERSION));
+        assert!(!(contract.min..=contract.max).contains(&(MIN_SUPPORTED_VERSION - 1)));
     }
     let binding = contract_binding(&gateway, &engine);
     let signature = sign_contract(&p.credential, &claim, &binding);
@@ -1198,7 +1264,10 @@ async fn a_relayed_device_arrives_with_as_user() {
     assert_eq!(response.status(), StatusCode::OK);
     let relayed = p.b.directory().relayed;
     assert_eq!(relayed.len(), 1, "{relayed:?}");
-    assert_eq!(relayed[0].name, crate::gateway_event_log::FIRST_USER_NAME);
+    assert_eq!(
+        relayed[0].name,
+        lucidos_gateway_base::gateway_event_log::FIRST_USER_NAME
+    );
     assert_eq!(
         relayed[0].device_id,
         namespaced_device_id(&p.pairing_id, "device-1")
@@ -1286,7 +1355,7 @@ async fn a_new_a_also_signs_the_operator_header_for_an_older_b() {
     let older_b_reads = signed_user(&headers, &p.credential).unwrap();
     assert_eq!(
         older_b_reads.name,
-        crate::gateway_event_log::FIRST_USER_NAME
+        lucidos_gateway_base::gateway_event_log::FIRST_USER_NAME
     );
 }
 
@@ -1712,11 +1781,13 @@ async fn slow_preflight_resumes_without_probing_again_and_keeps_binding_refusals
 #[tokio::test]
 async fn a_plain_preflight_read_does_not_start_a_stopped_workspace() {
     let p = paired().await;
-    p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
-        "dev".into(),
-        "Dev".into(),
-        51996,
-    ));
+    p.b.register_for_test(
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "dev".into(),
+            "Dev".into(),
+            51996,
+        ),
+    );
     p.b.stop_workspace("dev", None).await.unwrap();
     let response = p.device_get("/dev@cloud/api/v1/health", &[]).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1740,11 +1811,13 @@ async fn b_refuses_a_cached_verdict_once_its_engine_changes_or_stops() {
     assert_eq!(body["error"], "workspace_client_mismatch");
     assert_eq!(body["binding_changed"], true);
     assert_eq!(p.device_get(path, &[]).await.status(), StatusCode::OK);
-    p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
-        "dev".into(),
-        "Dev".into(),
-        51996,
-    ));
+    p.b.register_for_test(
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "dev".into(),
+            "Dev".into(),
+            51996,
+        ),
+    );
     p.b.stop_workspace("dev", None).await.unwrap();
     let response = p.device_get(path, &[]).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

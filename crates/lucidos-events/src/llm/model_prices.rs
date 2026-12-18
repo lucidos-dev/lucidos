@@ -86,6 +86,7 @@ pub struct PriceTable {
     pub unpriced_cache_shares: CacheShares,
     /// INVARIANT: Each model's cards, oldest first.
     pub models: BTreeMap<String, Vec<TableCard>>,
+    pub voice_models: BTreeMap<String, Vec<VoiceCard>>,
     #[serde(rename = "override")]
     pub override_state: OverrideState,
 }
@@ -105,8 +106,84 @@ pub struct LongTier {
     pub factor: f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VoiceCard {
+    pub from: NaiveDate,
+    pub source: String,
+    #[serde(flatten)]
+    pub rates: VoiceRates,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VoiceRates {
+    Duration {
+        per_minute: f64,
+    },
+    Tokens {
+        text: ModalityRates,
+        audio: ModalityRates,
+        image: ModalityRates,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModalityRates {
+    input: f64,
+    cached: f64,
+    output: f64,
+}
+
+impl ModalityRates {
+    fn micro_usd(&self, input: u32, cached: u32, output: u32) -> Option<f64> {
+        Some(
+            f64::from(input.checked_sub(cached)?) * self.input
+                + f64::from(cached) * self.cached
+                + f64::from(output) * self.output,
+        )
+    }
+}
+
+impl VoiceRates {
+    pub fn usd(&self, usage: &super::api_usage::ApiUsage) -> Option<f64> {
+        match self {
+            Self::Duration { per_minute } => Some(usage.voice_ms? as f64 / 60000.0 * per_minute),
+            Self::Tokens { text, audio, image } => {
+                let m = usage.modality?;
+                if usage.voice_ms.is_some()
+                    || usage.cache_creation_tokens != 0
+                    || m.input_text_tokens
+                        .checked_add(m.input_audio_tokens)?
+                        .checked_add(m.input_image_tokens)?
+                        != usage.input_tokens
+                    || m.cache_read_text_tokens
+                        .checked_add(m.cache_read_audio_tokens)?
+                        .checked_add(m.cache_read_image_tokens)?
+                        != usage.cache_read_tokens
+                    || m.output_audio_tokens.checked_add(m.output_text_tokens)?
+                        != usage.output_tokens
+                {
+                    return None;
+                }
+                let cost =
+                    text.micro_usd(
+                        m.input_text_tokens,
+                        m.cache_read_text_tokens,
+                        m.output_text_tokens,
+                    )? + audio.micro_usd(
+                        m.input_audio_tokens,
+                        m.cache_read_audio_tokens,
+                        m.output_audio_tokens,
+                    )? + image.micro_usd(m.input_image_tokens, m.cache_read_image_tokens, 0)?;
+                Some(cost / 1e6)
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ShippedFile {
+    voice_models: BTreeMap<String, Vec<VoiceCard>>,
     checked: NaiveDate,
     currency: String,
     unpriced_cache_shares: CacheShares,
@@ -175,6 +252,7 @@ fn merge(shipped: ShippedFile, overlay: Option<Result<OverrideFile, String>>) ->
             .map_or(shipped.checked, |day| day.max(shipped.checked)),
         currency: shipped.currency,
         unpriced_cache_shares: shipped.unpriced_cache_shares,
+        voice_models: shipped.voice_models,
         models,
         override_state,
     }

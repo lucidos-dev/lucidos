@@ -8,7 +8,7 @@ import {
 } from '../../store/actions/preferences';
 import { Explainer } from '../shared/Explainer';
 
-const COMMON_LANGUAGES = [
+export const COMMON_LANGUAGES = [
   'English',
   'Norwegian',
   'Swedish',
@@ -79,9 +79,7 @@ export function LocaleSection() {
               here, or match yours when left on Auto.
             </p>
             <p>
-              A voice call speaks this language too, and listens for it. Leave it
-              on Auto and a call guesses per sentence, which is how Norwegian
-              drifts between Bokmål and Nynorsk.
+              Set Voice language separately in Settings → Models → Voice.
             </p>
           </Explainer>
         </span>

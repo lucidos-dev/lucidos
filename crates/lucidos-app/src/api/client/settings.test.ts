@@ -9,6 +9,7 @@ import {
   getCredentialValue,
   handOverDevice,
   listResolvedFormRequests,
+  setDevicePush,
 } from './settings';
 import { DEVICE_ID_KEY } from '../../utils/deviceIdHeader';
 
@@ -26,6 +27,15 @@ describe('listResolvedFormRequests', () => {
     expect(await listResolvedFormRequests(ids)).toEqual(['resolved-first', 'resolved-last']);
     expect(fetch.mock.calls.map(([url]) => new URL(url, 'https://example.com').searchParams.get('request_ids')?.split(',')))
       .toEqual([ids.slice(0, 100), ids.slice(100)]);
+  });
+});
+
+describe('setDevicePush', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('rejects a refused write even when the response is HTTP 200', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ success: false, error: 'Device not found' })));
+    await expect(setDevicePush('missing-device', true)).rejects.toThrow('Device not found');
   });
 });
 

@@ -381,10 +381,10 @@ fn masked_answer(slug: &str, answer: HookAnswer, secrets: &[String]) -> HookAnsw
                 Err(problem) => invalid(slug, problem, None),
             }
         }
-        HookAnswer::Refuse(refusal) => HookAnswer::Refuse(Refusal {
-            reason: mask(&refusal.reason),
-            ..refusal
-        }),
+        HookAnswer::Refuse(mut refusal) => {
+            refusal.mask_text(mask);
+            HookAnswer::Refuse(refusal)
+        }
     }
 }
 
@@ -394,11 +394,7 @@ fn masked_text(bytes: &[u8], secrets: &[String]) -> String {
 }
 
 fn refuse(cause: RefusalCause, reason: String, detail: Option<String>) -> HookAnswer {
-    HookAnswer::Refuse(Refusal {
-        cause,
-        reason,
-        detail,
-    })
+    HookAnswer::Refuse(Refusal::new(cause, reason, detail))
 }
 
 fn crashed(slug: &str, what_went_wrong: String) -> HookAnswer {

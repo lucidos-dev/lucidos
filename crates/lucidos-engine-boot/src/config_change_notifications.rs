@@ -1,5 +1,5 @@
+use crate::engine::config_change::{change_of, notice, CONFIG_CHANGE_EVENTS};
 use lucidos_core::log_legacy;
-use lucidos_engine::engine::config_change::{change_of, notice, CONFIG_CHANGE_EVENTS};
 use lucidos_engine::engine::event_bus::{
     BusEvent, EmittedEvent, EventBus, LagReplay, ReplayScope, SystemEvent,
 };
@@ -59,7 +59,7 @@ async fn announce(bus: &EventBus, frame: &EmittedEvent) -> Result<(), BoxError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lucidos_engine::engine::config_change::ConfigChange;
+    use crate::engine::config_change::ConfigChange;
     use lucidos_engine::engine::thread_events::{agent_tool_actor, MessageOrigin};
     use lucidos_engine::gateway_users::{User, UserSnapshot};
     use lucidos_engine::scheduler::notifications::Tap;

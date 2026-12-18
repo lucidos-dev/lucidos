@@ -39,6 +39,7 @@ async fn emit_question(bus: &EventBus, thread_id: Uuid) {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: EventMeta {

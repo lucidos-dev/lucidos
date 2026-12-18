@@ -7,7 +7,7 @@ import {
   waitForResponse, waitForVisibleInput, waitForStreamingToStart, isMobileViewport,
   openThreadDrawer, ensureOnThreadPane, waitForPaneAtRest, composerControl,
 } from './helpers';
-import { psql, createCCThreadWithChange, cleanupCCThread } from './db-helpers';
+import { projectOpenCard, psql, createCCThreadWithChange, cleanupCCThread } from './db-helpers';
 import { waitForComposePut } from './compose-put';
 
 test.use({ serviceWorkers: 'block' });
@@ -29,7 +29,7 @@ function seedWaitingCard(name: string, multiSelect = false) {
   }).replace(/'/g, "''");
   psql([
     `UPDATE thread_summaries SET status = 'waiting_for_user_answer' WHERE thread_id = '${threadId}'`,
-    `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'UserQuestionAsked', '${question}'::jsonb, '${new Date().toISOString()}', 'thread', '${threadId}', '${threadId}')`,
+    projectOpenCard(`INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'UserQuestionAsked', '${question}'::jsonb, '${new Date().toISOString()}', 'thread', '${threadId}', '${threadId}')`),
   ].join(';\n'));
   return { threadId, changeId, branch, file, toolUseId, title: `${name} ${suffix}` };
 }

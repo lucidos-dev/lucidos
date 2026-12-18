@@ -49,10 +49,8 @@ const HARDEN: ProposalHold = ProposalHold::HardeningMissing;
 fn an_undecided_turn_owes_a_read_decision_and_a_decided_one_does_not() {
     let undecided = TurnEndState::default();
     assert_eq!(undecided.unmet(), vec![TurnEndRequirement::ReadDecision]);
-    let decided = TurnEndState {
-        read_decided: true,
-        ..TurnEndState::default()
-    };
+    let mut decided = TurnEndState::default();
+    decided.read_decided = true;
     assert!(decided.unmet().is_empty());
 }
 
@@ -81,6 +79,27 @@ fn a_held_proposal_nudges_once_per_branch_head() {
         ledger.take_due(&held("b2")).is_some(),
         "new commits earn a new nudge"
     );
+}
+
+#[test]
+fn hook_refusal_reentry_is_once_per_exact_head_and_hook() {
+    use crate::engine::turn_requirements::ProposalHookReentry;
+    let mut ledger = ReentryLedger::default();
+    let at = |slug: &str, head: &str, completed| {
+        TurnEndState::at_session_idle(true, completed, session(head, None), None)
+            .with_proposal_hook(Some(ProposalHookReentry {
+                slug: slug.into(),
+                prompt: "Run checks.".into(),
+            }))
+    };
+    assert!(ledger.take_due(&at("checks", "a1", false)).is_none());
+    let due = ledger.take_due(&at("checks", "a1", true)).unwrap();
+    ledger.forget(due);
+    assert!(ledger.take_due(&at("checks", "", true)).is_none());
+    assert!(ledger.take_due(&at("checks", "a1", true)).is_some());
+    assert!(ledger.take_due(&at("plan", "a1", true)).is_some());
+    assert!(ledger.take_due(&at("checks", "b2", true)).is_some());
+    assert!(ledger.take_due(&at("checks", "a1", true)).is_none());
 }
 
 #[test]
@@ -268,13 +287,13 @@ fn a_withheld_reentry_comes_due_again() {
     let external = TurnEndState::at_session_idle(true, false, SessionFacts::default(), crossing);
     let mut ledger = ReentryLedger::default();
     let withheld = ledger.take_due(&external).unwrap();
-    ledger.forget(withheld);
+    ledger.forget(withheld.clone());
     assert_eq!(ledger.take_due(&external), Some(withheld));
 
     let held = idle(session("a1", Some(HARDEN)));
     let mut ledger = ReentryLedger::default();
     let withheld = ledger.take_due(&held).unwrap();
-    ledger.forget(withheld);
+    ledger.forget(withheld.clone());
     assert_eq!(ledger.take_due(&held), Some(withheld));
     assert_eq!(ledger.take_due(&held), None, "a sent one still sends once");
 }
@@ -1206,12 +1225,14 @@ fn asked(tool_use_id: &str, question: &str, options: &[(&str, &str)]) -> ThreadE
                 widget: None,
                 quiet: false,
                 quiet_reply: None,
+                emits: None,
             })
             .collect(),
         worktree_path: None,
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        prepared_card: None,
         hook_input: None,
     }
 }

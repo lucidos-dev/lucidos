@@ -55,7 +55,13 @@ fn copilot_driver_preserves_registry_metadata_and_its_managed_binary() {
         driver.protected_path_markers(),
         stub.protected_path_markers()
     );
+    assert_eq!(
+        driver.canonicalize_tool_name("apply_patch"),
+        crate::runtime::agent_driver::CanonicalTool::MultiFilePatch
+    );
+    assert!(!driver.allows_broad_grant("apply_patch"));
     for tool in [
+        "apply_patch",
         "bash",
         "shell",
         "command_execution",

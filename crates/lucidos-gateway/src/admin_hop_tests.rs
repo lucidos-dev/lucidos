@@ -1,7 +1,7 @@
 use super::*;
-use crate::auth;
 use crate::gateway_protocol::{HopGrant, PairedGateway};
 use crate::relay::tests::{paired, Paired};
+use lucidos_gateway_base::auth;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
@@ -336,11 +336,13 @@ async fn a_hop_caller_names_the_device_as_the_relay_does() {
 #[tokio::test]
 async fn diagnostic_admin_hop_enforces_grant_agent_send_and_owner_headers() {
     let p = paired().await;
-    p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
-        "broken".into(),
-        "Broken".into(),
-        17180,
-    ));
+    p.b.register_for_test(
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "broken".into(),
+            "Broken".into(),
+            17180,
+        ),
+    );
 
     // Without may_admin (even with manage + control), diagnostic routes are refused.
     grant(&p, HopGrant::Manage, true);
@@ -481,25 +483,30 @@ async fn protocol_7_remote_allows_admin_status_but_refuses_remote_diagnostics() 
 
 #[tokio::test]
 async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
-    use crate::engine_hop::test_engine;
     use crate::gateway_protocol::{ADMIN_PATH, GATEWAY_API_PREFIX, GATEWAY_PROTOCOL};
     use lucidos_diagnostic_log::sent::SentReports;
+    use lucidos_gateway_base::engine_hop::test_engine;
     use lucidos_gateway_stamp::StampKey;
 
     let _serial = crate::diagnostic_report::ENABLED_REPORT_TESTS.lock().await;
 
     let b_dir = tempfile::tempdir().unwrap();
     let b_state = GatewayState::for_tests_with_static_dir(Some(b_dir.path().into()));
-    let source =
-        crate::registry::Workspace::gateway_provisioned("broken".into(), "Broken".into(), 17180);
+    let source = lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+        "broken".into(),
+        "Broken".into(),
+        17180,
+    );
     let workspace_path = source.resolve_dir(b_state.app_data());
     std::fs::create_dir_all(&workspace_path).unwrap();
     b_state.register_for_test(source);
-    b_state.register_for_test(crate::registry::Workspace::gateway_provisioned(
-        "inbox".into(),
-        "Inbox".into(),
-        17181,
-    ));
+    b_state.register_for_test(
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "inbox".into(),
+            "Inbox".into(),
+            17181,
+        ),
+    );
 
     let key = StampKey::generate().unwrap();
     b_state.set_stamp_key_for_test(
@@ -745,11 +752,13 @@ async fn diagnostic_admin_hop_refuses_claims_without_owner_attestation() {
 
     let b_dir = tempfile::tempdir().unwrap();
     let b_state = GatewayState::for_tests_with_static_dir(Some(b_dir.path().into()));
-    b_state.register_for_test(crate::registry::Workspace::gateway_provisioned(
-        "broken".into(),
-        "Broken".into(),
-        17180,
-    ));
+    b_state.register_for_test(
+        lucidos_gateway_base::registry::Workspace::gateway_provisioned(
+            "broken".into(),
+            "Broken".into(),
+            17180,
+        ),
+    );
 
     let b_router = Router::new()
         .nest(

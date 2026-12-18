@@ -1,7 +1,8 @@
 mod question_reask_tests {
     use super::super::{
-        question_reask_cause, reply_ends_in_a_question, QuestionReaskCause, QuestionReaskInputs,
-        MAX_PROSE_QUESTION_NUDGE, MAX_QUESTION_REASK,
+        can_run_another_round, question_reask_at_turn_end, question_reask_cause,
+        reply_ends_in_a_question, until_interrupted, QuestionReaskCause, QuestionReaskInputs,
+        MAX_PROSE_QUESTION_NUDGE, MAX_QUESTION_REASK, NON_TOOL_ROUND_SLACK,
     };
 
     fn clean() -> QuestionReaskInputs {
@@ -103,85 +104,26 @@ mod question_reask_tests {
         assert_eq!(forced, MAX_QUESTION_REASK);
     }
 
-    #[test]
-    fn a_reply_ending_on_a_question_is_nudged() {
-        assert_eq!(
-            question_reask_cause(QuestionReaskInputs {
+    #[tokio::test]
+    async fn a_broken_call_outranks_prose_and_does_not_lead_to_a_second_diagnosis() {
+        for (reask_forced, expected) in [(0, Some(QuestionReaskCause::CallRejected)), (1, None)] {
+            let inputs = QuestionReaskInputs {
                 ends_in_a_question: true,
+                ask_failed_last_iter: reask_forced == 0,
+                reask_forced,
                 ..clean()
-            }),
-            Some(QuestionReaskCause::AskedInProse)
-        );
-    }
-
-    #[test]
-    fn a_reply_ending_on_a_statement_is_not_nudged() {
-        assert_eq!(question_reask_cause(clean()), None);
-    }
-
-    #[test]
-    fn the_prose_nudge_has_its_own_budget_and_stops_at_it() {
-        assert_eq!(
-            question_reask_cause(QuestionReaskInputs {
-                ends_in_a_question: true,
-                prose_nudges_forced: MAX_PROSE_QUESTION_NUDGE,
-                ..clean()
-            }),
-            None
-        );
-    }
-
-    #[test]
-    fn one_diagnosis_per_turn() {
-        assert_eq!(
-            question_reask_cause(QuestionReaskInputs {
-                ends_in_a_question: true,
-                reask_forced: 1,
-                ..clean()
-            }),
-            None
-        );
-        assert_eq!(
-            question_reask_cause(QuestionReaskInputs {
-                ends_in_a_question: true,
-                ask_failed_last_iter: true,
-                reask_forced: MAX_QUESTION_REASK,
-                ..clean()
-            }),
-            None
-        );
-    }
-
-    #[test]
-    fn a_broken_call_outranks_a_trailing_question() {
-        assert_eq!(
-            question_reask_cause(QuestionReaskInputs {
-                ask_failed_last_iter: true,
-                ends_in_a_question: true,
-                ..clean()
-            }),
-            Some(QuestionReaskCause::CallRejected)
-        );
-        assert_eq!(
-            question_reask_cause(QuestionReaskInputs {
-                leaked_as_text: true,
-                ends_in_a_question: true,
-                ..clean()
-            }),
-            Some(QuestionReaskCause::LeakedAsText)
-        );
-    }
-
-    #[test]
-    fn a_turn_nobody_can_answer_is_never_nudged() {
-        assert_eq!(
-            question_reask_cause(QuestionReaskInputs {
-                ends_in_a_question: true,
-                human_can_answer: false,
-                ..clean()
-            }),
-            None
-        );
+            };
+            assert_eq!(
+                question_reask_at_turn_end(
+                    inputs,
+                    || false,
+                    async { panic!("malformed-card handling requires no wake probe") },
+                    async { panic!("malformed-card handling requires no judge") },
+                )
+                .await,
+                expected
+            );
+        }
     }
 
     #[test]
@@ -207,6 +149,147 @@ mod question_reask_tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_judged_handoff_and_punctuation_share_one_nudge() {
+        let judged = std::cell::Cell::new(false);
+        assert_eq!(
+            question_reask_at_turn_end(clean(), || false, async { false }, async {
+                judged.set(true);
+                true
+            })
+            .await,
+            Some(QuestionReaskCause::AskedInProse)
+        );
+        assert!(judged.get());
+
+        for ends_in_a_question in [true, false] {
+            let used = QuestionReaskInputs {
+                ends_in_a_question,
+                prose_nudges_forced: MAX_PROSE_QUESTION_NUDGE,
+                ..clean()
+            };
+            assert_eq!(
+                question_reask_at_turn_end(used, || false, async { false }, async {
+                    panic!("a used nudge must not ask the judge again")
+                })
+                .await,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn punctuation_does_not_call_the_judge() {
+        let input = QuestionReaskInputs {
+            ends_in_a_question: true,
+            ..clean()
+        };
+        assert_eq!(
+            question_reask_at_turn_end(input, || false, async { false }, async {
+                panic!("punctuation is the fast path")
+            })
+            .await,
+            Some(QuestionReaskCause::AskedInProse)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unanswerable_interrupted_or_covered_turn_does_not_call_the_judge() {
+        for (interactive, stopped, injected, covered) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
+            for ends_in_a_question in [true, false] {
+                let input = QuestionReaskInputs {
+                    human_can_answer: interactive,
+                    ends_in_a_question,
+                    ..clean()
+                };
+                assert_eq!(
+                    question_reask_at_turn_end(
+                        input,
+                        || stopped || injected,
+                        async { covered },
+                        async { panic!("an excluded turn must not call the judge") },
+                    )
+                    .await,
+                    None
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_or_failed_judgment_does_not_nudge() {
+        assert_eq!(
+            question_reask_at_turn_end(clean(), || false, async { false }, async { false }).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interruption_during_judgment_wins_over_a_yes() {
+        let interrupted = std::cell::Cell::new(false);
+        assert_eq!(
+            question_reask_at_turn_end(clean(), || interrupted.get(), async { false }, async {
+                interrupted.set(true);
+                true
+            })
+            .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_followup_wakeup_aborts_an_inflight_judgment_immediately() {
+        use crate::tokio_util::sync::CancellationToken;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let cancel = CancellationToken::new();
+        let notify = Arc::new(Notify::new());
+        let pending = Arc::new(AtomicUsize::new(0));
+        let notify_bg = notify.clone();
+        let pending_bg = pending.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            pending_bg.fetch_add(1, Ordering::Release);
+            notify_bg.notify_waiters();
+        });
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            until_interrupted(
+                &cancel,
+                Some((notify.clone(), pending.clone())),
+                || false,
+                std::future::pending::<bool>(),
+            ),
+        )
+        .await
+        .expect("follow-up must interrupt a hung judgment without waiting");
+        assert_eq!(outcome, None);
+
+        // Already-pending count short-circuits before polling the future.
+        let outcome = until_interrupted(&cancel, Some((notify, pending)), || false, async {
+            panic!("pending follow-up must skip polling the judgment")
+        })
+        .await;
+        assert_eq!(outcome, None);
+    }
+
+    #[test]
+    fn another_round_requires_both_tool_and_round_budget() {
+        assert!(can_run_another_round(1, 0, 2));
+        assert!(can_run_another_round(2, 1, 2));
+        assert!(!can_run_another_round(2, 2, 2));
+        assert!(!can_run_another_round(2, 3, 2));
+        assert!(can_run_another_round(1 + NON_TOOL_ROUND_SLACK, 0, 2));
+        assert!(!can_run_another_round(2 + NON_TOOL_ROUND_SLACK, 0, 2));
+    }
+
     #[test]
     fn each_cause_names_its_own_problem() {
         let rejected = QuestionReaskCause::CallRejected.instruction();
@@ -216,7 +299,9 @@ mod question_reask_tests {
         assert!(!rejected.contains("`<ask_user_question>` tag"));
         assert!(leaked.contains("typed an `<ask_user_question>` tag"));
         assert!(!leaked.contains("rejected"));
-        assert!(prose.contains("question typed as prose"));
+        assert!(prose.contains("wait for the user without a card"));
+        assert!(prose.contains("confirmation"));
+        assert!(prose.contains("one card per step"));
         assert!(!prose.contains("rejected"));
         assert!(!prose.contains("`<ask_user_question>` tag"));
         for text in [rejected, leaked, prose] {

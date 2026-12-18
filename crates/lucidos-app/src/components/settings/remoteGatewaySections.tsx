@@ -1,8 +1,11 @@
 
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { GatewaySwitcher } from '../picker/GatewaySwitcher';
+import { ArrivalList } from '../shared/ArrivalList';
+import { useArrivals } from '../shared/arrivals';
 import { Disclosure } from '../shared/Disclosure';
-import { confirmApprovalOobCode } from '../../store/approvalKey';
+import { confirmApprovalOobCode, subscribePendingOob, type PendingOobRow } from '../../store/approvalKey';
+import type { Loadable } from '../../store/types';
 import { GatewayError, revokePairedDevice, type PairedDevice } from '../../api/client/control';
 import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
@@ -214,9 +217,24 @@ export function RemoteGatewayPageNotice({ gateway, page }: { gateway: string; pa
   );
 }
 
-function ConfirmApprovalCodeSection() {
+export function PendingApprovalSection() {
+  const [sessions, setSessions] = useState<Loadable<PendingOobRow[]>>({ status: 'loading' });
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const subscription = useRef<ReturnType<typeof subscribePendingOob>>();
+  const refresh = async () => subscription.current?.refresh();
+  useEffect(() => {
+    const current = subscribePendingOob((next) => {
+      if (next.status === 'loaded' && next.data.length === 0) setCode('');
+      setSessions(next);
+    });
+    subscription.current = current;
+    return () => {
+      subscription.current = undefined;
+      current.dispose();
+    };
+  }, []);
+  usePanelRefresh('pending approval sessions', refresh);
 
   const onConfirm = async () => {
     const digits = code.replace(/\D/g, '');
@@ -233,14 +251,50 @@ function ConfirmApprovalCodeSection() {
     }
   };
 
+  const rows = sessions.status === 'loaded' ? sessions.data : [];
+  return (
+    <>
+      {sessions.status === 'failed' && (
+        <LoadableError
+          noun="pending approval sessions"
+          error={sessions.error}
+          onRetry={() => void refresh().catch(() => {})}
+        />
+      )}
+      <Disclosure open={rows.length > 0} appear>
+        <ConfirmApprovalCodeSection rows={rows} code={code} busy={busy} setCode={setCode} onConfirm={onConfirm} />
+      </Disclosure>
+    </>
+  );
+}
+
+function ConfirmApprovalCodeSection({ rows, code, busy, setCode, onConfirm }: {
+  rows: PendingOobRow[];
+  code: string;
+  busy: boolean;
+  setCode: (code: string) => void;
+  onConfirm: () => Promise<void>;
+}) {
+  const arrived = useArrivals(rows.map((row) => row.device_id));
   return (
     <div class="settings-section">
       <div class="settings-section-title">Confirm another device&apos;s approval session</div>
       <div class="list-rows">
+        <ArrivalList items={rows} keyOf={(row) => row.device_id} arrived={arrived}>
+          {(row, markerClass) => (
+            <div class={markerClass ? `list-row ${markerClass}` : 'list-row'}>
+              <div class="list-row-info">
+                <div class="list-row-details list-row-details-prose">
+                  {row.device_label} is waiting · expires in {row.expires_in_mins} min
+                </div>
+              </div>
+            </div>
+          )}
+        </ArrivalList>
         <div class="list-row">
           <div class="list-row-info">
             <div class="list-row-details list-row-details-prose">
-              Enter the 8-digit code shown on another paired browser to let it answer permission
+              Enter the 8-digit code shown on the waiting device to let it answer permission
               requests.
             </div>
           </div>
@@ -275,6 +329,7 @@ export function ThisGatewayDevicesSection() {
   const data = pairedRows(list);
   return (
     <>
+      {selfId !== null && <PendingApprovalSection key={selfId} />}
       <div class="settings-section">
         <div class="settings-section-title">On this gateway</div>
         <div class="list-rows">
@@ -296,7 +351,6 @@ export function ThisGatewayDevicesSection() {
           </LoadingFade>
         </div>
       </div>
-      <ConfirmApprovalCodeSection />
     </>
   );
 }

@@ -51,7 +51,7 @@ event, and the rung logic is written once per host family:
   two independent fetches of `install.sh` to one release (see below).
 - **`payload`**: rung 1 only, then stop green. Auto-runs on every push to
   `rc/**` against the **RC front door** (`https://rc.lucidos.dev`, its own Pages
-  project, libs at `/scripts/lib/` on that host), so the soft-404 class is
+  project), so the soft-404 class is
   caught before anything reaches the real path. Also selectable on a dispatch.
   Rung 1 sniffs the served **uninstaller** too, so an RC is gated on both halves
   of the advertised experience being real shell, not just its installer.
@@ -185,22 +185,20 @@ catch is the soft-404, and rung 1 catches it entirely by fetching and sniffing
 payloads. Rung 2 cannot substitute, because it asserts over the *log of a real install*,
 so it needs exactly the tarball that does not exist.
 
-Four properties keep a payload-mode green honest, and all four are load-bearing:
+Five properties keep a payload-mode green honest, and all five are load-bearing:
 
-- the lib base derived from the served installer must equal **exactly**
-  `$FRONT_DOOR/scripts/lib` (a prefix match let the apex vacuously satisfy an
-  `/rc` base), and a mismatch is **fatal** in payload mode (where rung 1 is the
-  only rung) while staying a warning in full mode (where rungs 2-8 still drive
-  the origin);
-- the served **uninstaller** must pin its own two URLs at the same origin, with
-  the same fatal/warning asymmetry, through the shared `pin_mismatch` helper:
-  `LUCIDOS_UNINSTALL_SELF_URL` (where a piped run re-fetches itself, since
-  `curl … | sh` leaves no readable `$0` to re-exec) and the lib base derived
-  from its own baked `LUCIDOS_INSTALL_URL` (where its `service.sh` comes from).
-  Both matter because `install.sh` does **not** export its copy of
-  `LUCIDOS_INSTALL_URL` before `exec bash -c "$payload"`, so even the *delegated*
-  uninstaller re-resolves these defaults: an unpinned copy runs GitHub main's
-  script, and the rung would pass having touched nothing at this origin;
+- the served installer's `LUCIDOS_INSTALL_URL` must equal **exactly**
+  `$FRONT_DOOR/install.sh`. A prefix match let the apex vacuously satisfy an
+  `/rc` pin. A mismatch is **fatal** in payload mode, where rung 1 is the only
+  rung. It is a warning in full mode, where rungs 2-8 still drive the origin.
+  An unpinned copy runs GitHub main's script, and the rung would pass having
+  touched nothing at this origin;
+- the served **uninstaller** pins `LUCIDOS_UNINSTALL_SELF_URL` the same way,
+  through the shared `pin_mismatch` helper. A piped run has no readable `$0`,
+  so it re-fetches itself from there;
+- both served front doors must fetch **no helper code** (ADR 0889). A code
+  line that sources a file or names `scripts/lib` fails the rung in both modes.
+  So a piped run executes only what its reader read;
 - on an `rc/**` push the served installer's baked `LUCIDOS_DEFAULT_VERSION` must
   equal the version in `rc/<version>`, so the previous RC's copy sitting at the
   same URL cannot pass the gate. **A mismatch is re-read before it is believed
@@ -221,9 +219,9 @@ Four properties keep a payload-mode green honest, and all four are load-bearing:
   shadowed by the stale first read. Converging late emits a `::warning::` naming
   the elapsed seconds; expiry is still a hard failure, worded so the exhausted
   budget rules propagation lag out;
-- the lib-name scrape, the `LUCIDOS_INSTALL_URL` parse, the version parse and
-  both uninstaller-pin parses all **fail closed**. A parser that finds nothing
-  must never report green.
+- the `LUCIDOS_INSTALL_URL` parse, the version parse and the uninstaller-pin
+  parse all **fail closed**. A parser that finds nothing must never report
+  green.
 
 **The arm now needs two vantages, and two vantages are still not two POPs.**
 `rc_front_door_confirms_version` reads the plain URL, which is what a stranger
@@ -288,8 +286,8 @@ until 06:21. Three faults in one shape, and all three are now covered:
   version comes from rung 1's parse of the **served** installer's baked
   `LUCIDOS_DEFAULT_VERSION` (what a piped run resolves, since no checkout means
   no adjacent `RELEASE`), the base URL is **derived** from the served
-  `install_common.sh`, the stem is drift-guarded against the served
-  `headless_tarball.sh`, and the triple uses install.sh's own `uname` map (the
+  installer's inlined `install_default_base_url`, the stem is drift-guarded
+  against its inlined `headless_tarball_stem`, and the triple uses install.sh's own `uname` map (the
   matrix `TRIPLE` on macOS). Every parse fails closed. Rung 1 therefore writes
   its payloads to a stable `$RUNNER_TEMP/front-door-payloads` instead of a
   `mktemp -d`, so the preflight consumes what it already fetched rather than
@@ -395,8 +393,7 @@ that keeps the "no nonce here" assertion from being satisfied by the rc loop's
 nonce sitting a few lines above. It strips comment lines first, so a job's prose about a rule (the macOS
 job documents the ABSENCE of a `kill -0` fast-fail in words) can neither satisfy
 nor violate one, and it re-checks the preflight's URL construction against the
-tree's real `install_common.sh` + `headless_tarball.sh` and its download-failure
-pattern against the real `install.sh`.
+tree's real `install.sh`, and its download-failure pattern too.
 
 **A Cloudflare Access login page is not a soft 404.** The RC origin sits behind
 Access; an unauthorized fetch 302s to a login page that `curl -L` follows and
@@ -426,10 +423,11 @@ a separate release-candidate one, and the two can drift. On 2026-07-30
 about it; nothing noticed until the `rc/0.18.0` push the next morning red all
 three payload legs at once.
 
-`front-door-parity` closes that. It runs `scripts/lib/front_door_parity.sh`,
-which derives each origin's route set from **that origin's own** served
-`install.sh` and `uninstall.sh` (never from a list, never from the checkout),
-probes the union at both, and reports per route which origin serves shell.
+`front-door-parity` closes that. It runs `scripts/lib/front_door_parity.sh`.
+The publish routes are the two front doors, `/install.sh` and `/uninstall.sh`,
+since each carries its helper libs inline (ADR 0889). **Each origin's own**
+served copies must pin that origin and fetch no helper code. It then probes
+both routes at both origins and reports per route which origin serves shell.
 
 - **Daily cron and dispatch, never the `rc/**` push.** The divergence exists
   from the moment the publisher's two paths differ, so the daily cron names it
@@ -449,12 +447,12 @@ probes the union at both, and reports per route which origin serves shell.
   hermetic offline test, and one definition of the derivation instead of a third
   copy of bash in a YAML string.
 - Offline-tested by `scripts/lib/front_door_parity_test.sh` (two `file://`
-  origins). It pins the three severities, every fail-closed parse, the lib-base
-  **equality**, that the scrape still matches the **real** `install.sh` +
-  `uninstall.sh` (a partial-miss guard the `fewer than 2 libs` floor cannot
-  give), and that `FDP_RC_URL_DEFAULT` equals `rc_front_door_url`.
+  origins). It pins the three severities, every fail-closed parse and the pin
+  **equality**. It refuses a served copy that fetches helper code, passes the
+  **real** `install.sh` + `uninstall.sh`, and keeps `FDP_RC_URL_DEFAULT` equal
+  to `rc_front_door_url`.
 
 **The repo side can only DETECT this.** The two discovery paths live in the site
-publisher, on the maintainer's machine. Both parse the libs out of the
-published `install.sh`, but each adds the top-level scripts by hand.
+publisher, on the maintainer's machine, and each lists the two front doors by
+hand.
 

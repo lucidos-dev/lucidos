@@ -15,6 +15,7 @@ export interface PendingUpload {
   localId: string;
   threadId: string;
   previewUrl: string;
+  localPreviewUsable?: boolean;
   mime: string;
   state: PendingUploadState;
   file: File;
@@ -53,10 +54,30 @@ export function setPendingUploadContentHash(threadId: string, localId: string, c
   patchPendingUpload(threadId, localId, { contentHash });
 }
 
+export function replacePendingUploadFile(
+  threadId: string,
+  localId: string,
+  file: File,
+  localPreviewUsable: boolean,
+): boolean {
+  const current = getPendingUpload(threadId, localId);
+  if (!current) return false;
+  const previewUrl = localPreviewUsable ? URL.createObjectURL(file) : '';
+  if (current.previewUrl) safeRevokeObjectUrl(current.previewUrl);
+  patchPendingUpload(threadId, localId, {
+    file,
+    mime: file.type,
+    previewUrl,
+    localPreviewUsable,
+    state: { kind: 'uploading', sentBytes: 0, totalBytes: file.size },
+  });
+  return true;
+}
+
 function patchPendingUpload(
   threadId: string,
   localId: string,
-  patch: Partial<Pick<PendingUpload, 'state' | 'contentHash'>>,
+  patch: Partial<Omit<PendingUpload, 'threadId' | 'localId'>>,
 ): void {
   const list = pendingUploads.value.get(threadId);
   if (!list) return;
@@ -73,7 +94,7 @@ export function removePendingUpload(threadId: string, localId: string): void {
   const list = pendingUploads.value.get(threadId);
   if (!list) return;
   const entry = list.find((u) => u.localId === localId);
-  if (entry) safeRevokeObjectUrl(entry.previewUrl);
+  if (entry?.previewUrl) safeRevokeObjectUrl(entry.previewUrl);
   writeWithoutEntry(threadId, localId, list);
 }
 
@@ -109,7 +130,7 @@ export function hasPendingUpload(threadId: string, localId: string): boolean {
 
 export function _resetPendingUploadsForTesting(): void {
   for (const list of pendingUploads.value.values()) {
-    for (const entry of list) safeRevokeObjectUrl(entry.previewUrl);
+    for (const entry of list) if (entry.previewUrl) safeRevokeObjectUrl(entry.previewUrl);
   }
   pendingUploads.value = new Map();
 }

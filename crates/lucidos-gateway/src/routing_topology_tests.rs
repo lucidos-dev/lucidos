@@ -332,15 +332,15 @@ async fn node(
     let mut state = GatewayState::for_tests_with(Some(fixture), token).with_live_engine_sockets();
     let inner = Arc::get_mut(&mut state.inner).ok_or("state shared too soon")?;
     inner.app_data = app_data.into();
-    inner.registry_path = app_data.join(format!("config/workspaces-{suffix}.json"));
-    inner.snapshot_home = home.join(".lucidos");
+    inner.storage.registry_path = app_data.join(format!("config/workspaces-{suffix}.json"));
+    inner.storage.snapshot_home = home.join(".lucidos");
     inner.gateway_port = port;
     inner.engine_bin = PathBuf::from(std::env::var("E2E_SNAPSHOT_ENGINE_BIN")?);
     inner.static_dir = None;
     inner.peer_connection = crate::peer_connection::PeerConnection::trusting_loopback_root(
         &lucidos_local_token::loopback_cert::read()?,
     )?;
-    inner.pg_backend = postgres::PgBackend::from_env()?;
+    inner.storage.pg_backend = postgres::PgBackend::from_env()?;
     let reserved = std::net::TcpListener::bind("127.0.0.1:0")?;
     let mut workspace = Workspace::gateway_provisioned(
         format!("{stem}-{suffix}"),
@@ -362,7 +362,7 @@ async fn node(
         .registry
         .lock()
         .unwrap()
-        .save(&state.inner.registry_path)?;
+        .save(&state.inner.storage.registry_path)?;
     drop(reserved);
     state.seed_device_for_test(auth::PairedDevice {
         id: DEVICE.into(),
@@ -794,7 +794,7 @@ async fn exercise(a: &Node, b: &Node, c: &Node) -> Result<(), BoxError> {
         link.starts_with(&format!("thread:{}/", c.workspace.id)),
         "{direct}"
     );
-    crate::log!("Verified real A/B/C engines, target records and ladder, spawn provenance, revoke/unpair, engine restarts and routing-gateway process restart");
+    lucidos_gateway_base::log!("Verified real A/B/C engines, target records and ladder, spawn provenance, revoke/unpair, engine restarts and routing-gateway process restart");
     Ok(())
 }
 

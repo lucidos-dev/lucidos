@@ -913,6 +913,41 @@ html[data-theme-mode="dark"] .thread-skeleton-block {
     color: var(--text-secondary);
 }
 
+.judge-fail-notice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-sm) var(--space-md);
+    padding: var(--space-sm) var(--space-md);
+    border-radius: var(--radius-surface);
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    line-height: 1.5;
+}
+
+.judge-fail-notice-copy {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: var(--space-sm);
+    flex: 1 1 16rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.judge-fail-notice-icon {
+    grid-row: span 2;
+    width: var(--icon-size-md);
+    height: var(--icon-size-md);
+    margin-block-start: 0.2em;
+    color: var(--accent-yellow);
+}
+
+.judge-fail-notice-copy p {
+    margin: var(--space-xs) 0 0;
+    color: var(--text-secondary);
+}
+
 .permission-actions {
     display: flex;
     gap: 0.5rem;

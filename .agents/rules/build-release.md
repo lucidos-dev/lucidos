@@ -9,8 +9,8 @@ paths:
   - "scripts/engine-module-graph.py"
   - "scripts/measure-engine-build.sh"
   - "scripts/lib/lab_slot.sh"
-  - "scripts/lib/measure_probe*.sh"
-  - "scripts/lib/measure_rustc.sh"
+  - "scripts/lib/measure_*.sh"
+  - "scripts/lib/gateway_build_id_check.sh"
   - "scripts/release*.sh"
   - "scripts/lib/build_*.sh"
   - "scripts/lib/dmg_*.sh"
@@ -20,6 +20,8 @@ paths:
   - "scripts/lib/resource_contract*.sh"
   - "scripts/lib/headless_tarball*.sh"
   - "scripts/lib/install*.sh"
+  - "scripts/sync-installer-libs.sh"
+  - "scripts/lib/sync_installer_libs_test.sh"
   - "scripts/lib/service*.sh"
   - "scripts/lib/release_*.sh"
   - "scripts/lib/release_rc.sh"
@@ -69,9 +71,9 @@ See `docs/release-pipeline-notes.md`.
   `scripts/lib/harden_suites.sh`. Do not add push or PR checks.
 - **Nothing in a workflow deploys.** Deploys run on the maintainer's machine
   (ADR 0031).
-- **The main check gates nothing.** `scripts/main-check.sh <sha>` runs after a
-  landing, and a red one opens one fix thread. `/harden` reads it with
-  `lucidos main-check status`.
+- **The main check gates nothing.** Software Factory's trigger dispatches
+  after landing and owns red-main repair. `/harden` reads it via
+  `scripts/main-check-factory/status.py`.
 - **Each `install-smoke.yml` cron verifies something external.** Every job guards
   on `github.event.schedule`, or the file's other jobs multiply their frequency.
 
@@ -81,7 +83,7 @@ See `docs/release-pipeline-notes.md`.
   It fixes clippy's lint set and rustfmt's output (ADR 0030), and declares the
   wasm32 target `signers/build-all.sh` needs.
 - **Bumping the pin is its own commit.** Run `make lint` and the engine suite, fix
-  what the new lint set surfaces, and run `make fmt` in the same change.
+  the new lints, and run `make fmt` in the same change.
 - **Never install a toolchain ahead of the pin in CI.** Containers install rustup
   with `--default-toolchain none`.
 
@@ -102,8 +104,8 @@ separate. `release_tarballs_gate_test.sh` enforces this contract.
 ### Shared staging and the resource contract (ADR 0121)
 
 - **`scripts/lib/stage_runtime.sh` stages the runtime for both build paths.** It
-  takes `<name>=<path>` pairs and does not source the contract lib, since a piped
-  `install.sh` fetches it over the network.
+  takes `<name>=<path>` pairs and does not source the contract lib:
+  `install.sh` inlines it, and an inlined lib may not source.
 - **`scripts/lib/resource_contract.sh` is the one list.** Never restate
   `RESOURCE_NAMES`, `BUNDLED_EXECUTABLES` or the Tauri resource map.
   `resource_contract_check` asserts a three-way set equality against both runtime
@@ -243,9 +245,11 @@ to `main`, creates a `v*` tag or publishes a Release. Preserve that.
 - **Every DMG discovery excludes `.rw.dmg` and `.zlib.dmg`.**
 - **`latest.json` is attached last**, and its platform key comes from
   `lipo -archs` at build time, recorded as `platform_key`.
+- **`release_sums.sh` signs `SHA256SUMS` before publish (ADR 0889).** The
+  private key never reaches CI. Never change `LUCIDOS_FIRST_SIGNED_VERSION`.
+  `check_signing_policy` blocks it.
 - **Banner and changelog text come from `scripts/lib/release_notes.sh`.**
-- **Ask once per release whether it needs a release notice.** See
-  `docs/release-pipeline-notes.md`.
+- **Ask once per release whether it needs a release notice.**
 
 ### Named update channels (ADR 0715)
 
@@ -270,8 +274,11 @@ Commands and retries: `docs/release-pipeline-notes.md`; tester flow: `docs/deskt
 
 - **The default path verifies the checksum, fail-closed.** `--dev` compiles from
   source in the foreground. `--from-tarball` installs offline.
-- **Both front doors stay inside the bash-3.2 POSIX subset.** Only
-  `scripts/lib/install_test.sh` enforces it.
+- **The signed `SHA256SUMS` adds to the checksum, never replaces it (ADR 0889).**
+  The trusted keys live only in `install.sh`; no variable or flag changes them.
+- **Both front doors inline libs and stay bash-3.2 POSIX (ADR 0889).**
+  Edit a lib, then run `scripts/sync-installer-libs.sh`.
+  `scripts/lib/install_test.sh` enforces the subset.
 - **The service is the gateway only (ADR 0014).** It stops on SIGUSR1, not SIGTERM.
 - **Instances are slug-keyed**, and the port is a mutable property. A pinned
   `--port` fails closed on a foreign holder. `<prefix>/<slug>/port` is the
@@ -284,15 +291,14 @@ Commands and retries: `docs/release-pipeline-notes.md`; tester flow: `docs/deskt
 - **Uninstall keeps data unless purged.** Neither uninstaller removes the other
   vehicle (ADR 0189).
 - **A fetched payload is content-sniffed before it reaches a shell, fail-closed.**
-  Five sites do it (`docs/release-pipeline-notes.md`). A new site gets a sniff and
+  Three sites do it (`docs/release-pipeline-notes.md`). A new site gets a sniff and
   a test.
 - **`service.sh` splits pure helpers from effectful wrappers.** The launchd
   wrappers decide by observing `service_launchd_wait_gone`, never launchctl's exit
   code.
 - **A piped one-liner installs the baked `LUCIDOS_DEFAULT_VERSION`**, since it has
   no `RELEASE` file.
-- **A new served lib needs no publisher change:** it parses `install.sh`. An
-  `uninstall.sh`-only lib still does.
+- **The publisher serves only `install.sh` and `uninstall.sh`.**
 
 ### One source of truth for the version
 

@@ -192,6 +192,16 @@ pub(crate) fn model_source(purpose: ContextPurpose) -> AuxModelSource {
             reasoning: Some(&prefs::REASONING_READ_DECISION),
             needs_vision: false,
         },
+        ContextPurpose::ProseHandoff => AuxModelPrefs {
+            model: &prefs::MODEL_PROSE_HANDOFF,
+            reasoning: Some(&prefs::REASONING_PROSE_HANDOFF),
+            needs_vision: false,
+        },
+        ContextPurpose::VoiceAnswerCheck => AuxModelPrefs {
+            model: &prefs::MODEL_VOICE_ANSWER_CHECK,
+            reasoning: Some(&prefs::REASONING_VOICE_ANSWER_CHECK),
+            needs_vision: false,
+        },
         ContextPurpose::WakeDecision => AuxModelPrefs {
             model: &prefs::MODEL_WAKE_DECISION,
             reasoning: Some(&prefs::REASONING_WAKE_DECISION),
@@ -342,6 +352,8 @@ pub const BACKGROUND_ROWS: &[ContextPurpose] = &[
     ContextPurpose::MemoryFind,
     ContextPurpose::CommandJudge,
     ContextPurpose::ReadDecision,
+    ContextPurpose::ProseHandoff,
+    ContextPurpose::VoiceAnswerCheck,
     ContextPurpose::WakeDecision,
     ContextPurpose::ExpectedWakeDecision,
     ContextPurpose::PermissionAnswer,
@@ -370,8 +382,13 @@ const SUMMARY_BUDGET: AuxBudget = AuxBudget {
 };
 
 const SHORT_CALL_BUDGET: AuxBudget = AuxBudget {
-    deadline: Duration::from_secs(30),
-    attempt_timeout: Duration::from_secs(20),
+    deadline: Duration::from_secs(45),
+    attempt_timeout: Duration::from_secs(30),
+};
+
+const PROSE_HANDOFF_BUDGET: AuxBudget = AuxBudget {
+    deadline: Duration::from_secs(12),
+    attempt_timeout: Duration::from_secs(4),
 };
 
 const JUDGE_TOOL_BUDGET: AuxBudget = AuxBudget {
@@ -393,6 +410,7 @@ pub fn budget_for(purpose: ContextPurpose) -> AuxBudget {
     match purpose {
         ContextPurpose::ConversationSummary => SUMMARY_BUDGET,
         ContextPurpose::JudgeTool => JUDGE_TOOL_BUDGET,
+        ContextPurpose::ProseHandoff | ContextPurpose::VoiceAnswerCheck => PROSE_HANDOFF_BUDGET,
         ContextPurpose::SummaryCompaction => COMPACTION_BUDGET,
         ContextPurpose::MemoryFind => MEMORY_FIND_BUDGET,
         ContextPurpose::Title
@@ -561,6 +579,8 @@ mod tests {
                 | ContextPurpose::WebSearch
                 | ContextPurpose::Proxy
                 | ContextPurpose::ReadDecision
+                | ContextPurpose::ProseHandoff
+                | ContextPurpose::VoiceAnswerCheck
                 | ContextPurpose::WakeDecision
                 | ContextPurpose::ExpectedWakeDecision
                 | ContextPurpose::PermissionAnswer
@@ -568,7 +588,7 @@ mod tests {
                 | ContextPurpose::PrefillProbe => {}
             }
         }
-        assert_eq!(ALL_PURPOSES.len(), 25);
+        assert_eq!(ALL_PURPOSES.len(), 27);
     }
 
     fn inherited_key(handle: &Pref<Text>) -> Option<&'static str> {

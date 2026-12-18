@@ -5,6 +5,7 @@ paths:
   - "crates/lucidos-content/**/*.rs"
   - "crates/lucidos-snapshot/**/*.rs"
   - "crates/lucidos-llm/**/*.rs"
+  - "crates/lucidos-agent-runtime/**/*.rs"
   - "crates/lucidos-core/**/*.rs"
   - "crates/lucidos-engine/**/*.rs"
   - "crates/lucidos-api/**/*.rs"
@@ -41,7 +42,7 @@ paths:
   - `core::snapshot::store::DiskFloorRefused`: the snapshot capture job reads its `needed_bytes` to fail with the space to free. Every other caller sees the `snapshot_disk_floor` slug.
   - `core::store::ComposeRestoreRefusal`: a hook can settle a canceled starter when the compose slot cannot hold it. Database errors still propagate.
   - `api::error::ApiError` is not an error type in this sense. It is the `/api/v1` response shape (`status` plus `{"error": msg}`), and handlers return `Result<_, ApiError>`. Internal code keeps the boxed trait object. `ApiError::with_reason` adds a `reason` slug for a refusal a client must tell apart.
-  - A new custom type needs the same structural reason. "I want a typed error for this layer" is not one. If the caller only formats the error into a string, use the boxed trait object.
+  - A new custom type needs a structural reason. If the caller only formats it to a string, use the boxed trait object.
 - **Shared state:** `Arc<Mutex<T>>` for exclusive access, `Arc<RwLock<T>>` for read-heavy.
 - **Logging:** use `log!("[Module] message", args)` from `crate::lib`, never raw `println!`/`eprintln!`. Raw output is reserved for the `log!` definition itself and for user-facing CLI output that tooling parses (`--version`, `--help`). A new exception needs the same justification, in an `INVARIANT:` comment at the call site (a kept class, so the comment strip leaves it).
 - **Path validation:** check user-provided paths for `..`, a leading `/` and a leading `\`.
@@ -80,7 +81,7 @@ paths:
 
 ## Database
 
-Lucidos uses **event sourcing**: the `events` table is the source of truth, with projections (`thread_summaries`, `notifications`) maintained by EventBus. The schema reference lives in `.claude/rules/db.md`.
+EventBus projects `events` into current state. Follow [the thread query rules](db.md#querying-threads) on hot paths.
 
 - **"The last N seconds" over a DB timestamp is resolved in SQL, never from `Utc::now()` (ADR 0053).** Pass a duration (`window_secs: i64`) and write `created >= now() - make_interval(secs => $n)`. An age is `EXTRACT(EPOCH FROM now() - created)::bigint`.
 

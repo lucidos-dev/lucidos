@@ -2,6 +2,7 @@ use crate::engine::thread_events::queue::ThreadQueueRequest;
 use crate::engine::thread_events::{
     AnswerKind, EngineReason, EventChannel, MessageOrigin, RetryOf, TriggerInvocation,
 };
+use crate::ports::notifications::{NavigateTarget, NavigateUi, Tap};
 use crate::ports::scheduler::trigger_registry_writer;
 use crate::scheduler::cron_rules::TriggerCronExt;
 use crate::scheduler::trigger_id_to_uuid;
@@ -13,6 +14,7 @@ use sqlx::PgPool;
 
 const ERROR_DEDUP_MINUTES: i64 = 30;
 const ERROR_TITLE_SUFFIX: &str = " failed";
+const REMOVE_DENY_HINT: &str = "Remove the deny in the trigger's details to be asked again.";
 const VOLUME_DOWNGRADE_REASON: &str = "This trigger already holds a volume-bound grant for that \
     folder, and the current mount reports no volume ID. Revoke the existing grant first to \
     replace it.";
@@ -106,7 +108,7 @@ pub async fn notify_trigger_grants_cleared(host: &SharedHost, config: &TriggerCo
     let message = "An agent or app changed what this trigger runs, so Lucidos removed its \
                    coding-agent grant and its allowed side-effects. A run that needs one \
                    fails until you open the trigger and tick them again.";
-    emit_failure_notification(host, config, title, message.to_string()).await;
+    emit_failure_notification(host, config, title, message.to_string(), Tap::Modal).await;
 }
 
 async fn emit_failure_notification(
@@ -114,16 +116,11 @@ async fn emit_failure_notification(
     config: &TriggerConfig,
     title: String,
     message: String,
+    tap: Tap,
 ) {
     let notice = TriggerNotification::new(&title, &message);
-    if let Err(error) = emit_trigger_notification(
-        host.event_bus(),
-        &config.id,
-        &notice,
-        None,
-        crate::ports::notifications::Tap::Modal,
-    )
-    .await
+    if let Err(error) =
+        emit_trigger_notification(host.event_bus(), &config.id, &notice, None, tap.clone()).await
     {
         log_legacy!(
             "[Scheduler] Failed to emit failure notification for '{}': {}",
@@ -131,7 +128,64 @@ async fn emit_failure_notification(
             error
         );
     }
-    send_trigger_notification_push(&notice, host);
+    crate::scheduler::push::send_push_to_all_with_app(
+        host,
+        &notice.title,
+        &notice.message,
+        Some(notice.id),
+        None,
+        None,
+        None,
+        tap,
+    );
+}
+
+#[doc(hidden)]
+pub async fn notify_blocked_trigger_failure(
+    host: &SharedHost,
+    config: &TriggerConfig,
+    blocked: &TriggerCommandBlocked,
+) {
+    let (message, tap) = match &blocked.judge_failure {
+        Some(failure) => {
+            let mut message = format!(
+                "The command judge failed. The command did not run.\n\n{}",
+                failure.reason
+            );
+            if let Some(deny) = &blocked.saved_deny_reason {
+                message.push_str("\n\n");
+                if message.chars().count() + deny.chars().count() <= RESULT_SUMMARY_MAX_CHARS {
+                    message.push_str(deny);
+                } else {
+                    message.push_str("You chose Always deny for this trigger. ");
+                    message.push_str(REMOVE_DENY_HINT);
+                }
+            }
+            (
+                message,
+                Tap::Navigate {
+                    to: Box::new(NavigateUi {
+                        target: NavigateTarget::Settings,
+                        settings_view: Some("models".into()),
+                        fragment: Some("models:command-judge".into()),
+                        ..Default::default()
+                    }),
+                },
+            )
+        }
+        None => (
+            "The command guard blocked a command this trigger tried to run.".into(),
+            Tap::Modal,
+        ),
+    };
+    emit_failure_notification(
+        host,
+        config,
+        trigger_failure_title(&config.name),
+        message,
+        tap,
+    )
+    .await;
 }
 
 pub fn run_awaits_owner(
@@ -159,7 +213,7 @@ fn denied_block_reason(
     };
     Some(format!(
         "You chose Always deny for \u{201c}{}\u{201d} to {what}, so this run ended without \
-         asking. Remove the deny in the trigger's details to be asked again.",
+         asking. {REMOVE_DENY_HINT}",
         one_line(&config.name)
     ))
 }
@@ -199,6 +253,7 @@ pub async fn park_blocked_run(
         host.permission_bridge().one_line(s)
     }) {
         blocked.reason = format!("{denied}\n\n{}", blocked.reason);
+        blocked.saved_deny_reason = Some(denied);
         blocked.pattern = None;
         blocked.folder = None;
         return Ok(false);
@@ -237,7 +292,7 @@ pub async fn notify_blocked_trigger(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use crate::engine::thread_events::permission::batch::{items_digest, Batch, BatchItem};
     use crate::engine::thread_events::permission::request::{
-        inline_code, raise_turn_holding_request, RequestCard,
+        inline_code, raise_turn_holding_request_with_judge_failure, RequestCard,
     };
     use crate::engine::thread_events::permission::Action;
 
@@ -291,7 +346,7 @@ pub async fn notify_blocked_trigger(
         digest: items_digest(std::slice::from_ref(&item))?,
         items: vec![item],
     };
-    let card_id = raise_turn_holding_request(
+    let card_id = raise_turn_holding_request_with_judge_failure(
         host.event_bus(),
         thread_id,
         RequestCard {
@@ -303,6 +358,7 @@ pub async fn notify_blocked_trigger(
             batch: Some(batch),
         },
         EventChannel::Trigger,
+        blocked.judge_failure.clone(),
     )
     .await?;
     let event_id: Option<uuid::Uuid> = sqlx::query_scalar(
@@ -728,9 +784,6 @@ pub async fn execute_user_task(
         .scope(config.definition_digest(), async {
             match &config.run {
                 TriggerRun::Script { path } => {
-                    if crate::core::is_path_traversal(path) {
-                        return Err(format!("Invalid script path: {}", path).into());
-                    }
                     execute_script_task(
                         host,
                         config,
@@ -738,6 +791,7 @@ pub async fn execute_user_task(
                         &invocation,
                         event_payload,
                         queue_entry_id,
+                        retry_of.as_ref(),
                     )
                     .await
                 }
@@ -766,7 +820,13 @@ async fn execute_script_task(
     invocation: &TriggerInvocation,
     event_payload: Option<&serde_json::Value>,
     queue_entry_id: uuid::Uuid,
+    retry_of: Option<&RetryOf>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if crate::core::is_path_traversal(script_path) {
+        let error = format!("Invalid script path: {script_path}");
+        report_script_retry_outcome(&host, config, queue_entry_id, retry_of, Err(&error)).await;
+        return Err(error.into());
+    }
     log_legacy!(
         "[Scheduler] Running script trigger '{}': {}",
         config.name,
@@ -809,6 +869,8 @@ async fn execute_script_task(
             } else {
                 clamp_result_summary(&output)
             };
+            report_script_retry_outcome(&host, config, queue_entry_id, retry_of, Ok(&summary))
+                .await;
             record_trigger_completed(host.event_bus(), &config.id, &config.name, &summary, None)
                 .await?;
             log_legacy!("[Scheduler] Script trigger '{}' completed", config.name);
@@ -831,13 +893,27 @@ async fn execute_script_task(
         }
         Err(mut e) => {
             let current = current_trigger_config(&host, config);
+            let refusal = script_refusal(&current, e.as_ref(), |s| {
+                host.permission_bridge().one_line(s)
+            });
+            let error_text = refusal
+                .as_ref()
+                .map_or_else(|| e.to_string(), |refusal| refusal.reason.clone());
+            let failure_reason = crate::triggers::ensure_non_empty_error(&error_text, &config.name);
+            report_script_retry_outcome(
+                &host,
+                config,
+                queue_entry_id,
+                retry_of,
+                Err(&failure_reason),
+            )
+            .await;
             if let Some(ScriptRefusal {
                 grant,
                 denied,
                 reason,
-            }) = script_refusal(&current, e.as_ref(), |s| {
-                host.permission_bridge().one_line(s)
-            }) {
+            }) = refusal
+            {
                 let use_reason = denied.is_some() || grant.would_downgrade(&current.folder_grants);
                 let title = trigger_failure_title(&current.name);
                 match open_script_refusal_thread(&host, &current, invocation, title, &reason).await
@@ -845,6 +921,8 @@ async fn execute_script_task(
                     Ok(_) if denied.is_some() => {}
                     Ok(thread_id) => {
                         let blocked = TriggerCommandBlocked {
+                            judge_failure: None,
+                            saved_deny_reason: None,
                             reason: crate::triggers::folder_grant::folder_refusal_reason(&grant),
                             pattern: None,
                             folder: Some(grant),
@@ -871,11 +949,56 @@ async fn execute_script_task(
             }
 
             let title = trigger_failure_title(&config.name);
-            let reason = crate::triggers::ensure_non_empty_error(&e.to_string(), &config.name);
-            let message = script_failure_message(&config.id, &reason);
-            emit_failure_notification(&host, config, title, message).await;
+            let message = script_failure_message(&config.id, &failure_reason);
+            emit_failure_notification(&host, config, title, message, Tap::Modal).await;
             Err(e)
         }
+    }
+}
+
+async fn report_script_retry_outcome(
+    host: &SharedHost,
+    config: &TriggerConfig,
+    queue_entry_id: uuid::Uuid,
+    retry_of: Option<&RetryOf>,
+    outcome: Result<&str, &str>,
+) {
+    use crate::engine::event_bus::BusEvent;
+    use crate::engine::thread_events::{EventMeta, ScriptTriggerRetryOutcome, ThreadEvent};
+
+    let Some(retry) = retry_of else { return };
+    let outcome = match outcome {
+        Ok(summary) => ScriptTriggerRetryOutcome::Success {
+            summary: summary.into(),
+        },
+        Err(reason) => ScriptTriggerRetryOutcome::Failure {
+            reason: reason.into(),
+        },
+    };
+    let result = host
+        .event_bus()
+        .emit(BusEvent::Thread {
+            thread_id: retry.thread_id,
+            event: ThreadEvent::ScriptTriggerRetryFinished {
+                trigger_id: config.id.clone(),
+                queue_entry_id,
+                outcome,
+            },
+            meta: EventMeta {
+                channel: Some(EventChannel::Trigger),
+                ..EventMeta::NONE
+            },
+        })
+        .await
+        .and_then(|emitted| {
+            emitted.ok_or_else(|| "The event bus suppressed the retry outcome".into())
+        });
+    // INVARIANT: Reporting must not change the script result used by the scheduler.
+    if let Err(error) = result {
+        log_legacy!(
+            "[Scheduler] Could not report script retry in thread {}: {error}",
+            retry.thread_id
+        );
     }
 }
 
@@ -941,6 +1064,8 @@ pub async fn raise_finished_script_refusal(
     let title = format!("{} was refused a write", config.name);
     let thread_id = open_script_refusal_thread(host, config, invocation, title, &reason).await?;
     let blocked = TriggerCommandBlocked {
+        judge_failure: None,
+        saved_deny_reason: None,
         reason: refusal,
         pattern: None,
         folder: Some(grant),
@@ -1085,14 +1210,8 @@ async fn execute_llm_task(
             if run_awaits_owner(&host, e.as_ref()) {
                 return Err(e);
             }
-            if e.is::<TriggerCommandBlocked>() {
-                emit_failure_notification(
-                    &host,
-                    config,
-                    trigger_failure_title(&config.name),
-                    "The command guard blocked a command this trigger tried to run.".into(),
-                )
-                .await;
+            if let Some(blocked) = e.downcast_ref::<TriggerCommandBlocked>() {
+                notify_blocked_trigger_failure(&host, config, blocked).await;
                 return Err(e);
             }
             let err_str = e.to_string();
@@ -1121,7 +1240,7 @@ async fn execute_llm_task(
             } else {
                 reason
             };
-            emit_failure_notification(&host, config, title, message).await;
+            emit_failure_notification(&host, config, title, message, Tap::Modal).await;
             return Err(e);
         }
     };

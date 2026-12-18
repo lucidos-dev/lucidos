@@ -13,10 +13,11 @@ use super::pi_session_keys::{
     PiWireFamily, ANTHROPIC_ROUTE, OPENAI_COMPLETIONS_ROUTE, OPENAI_RESPONSES_ROUTE, VERTEX_ROUTE,
 };
 use crate::llm::claude_model::{self, ThinkingMode};
-use crate::llm::model_registry::{self, ModelRegistry};
+use crate::llm::model_registry::{self, ModelRegistry, RouteEntry};
+use crate::llm::reasoning::supported_efforts;
 use crate::llm::ProviderKind;
 use crate::managed::PROFILES_DIR;
-use crate::models::pi_model_options;
+use crate::models::{pi_model_options_for, pi_pinned_model_option_for};
 use crate::paths::PI_SESSIONS_SUBPATH;
 use lucidos_local_token::client::LOOPBACK_HOST;
 
@@ -83,6 +84,7 @@ pub(super) struct ProfileInputs<'a> {
     /// its real `contextWindow` instead of falling back to a hardcoded default.
     pub model_registry: &'a ModelRegistry,
     pub configured_providers: &'a [ProviderKind],
+    pub pinned_model: Option<&'a str>,
 }
 
 pub(super) struct PiProfile {
@@ -111,11 +113,30 @@ pub(super) fn write_profile(inputs: &ProfileInputs<'_>) -> io::Result<PiProfile>
     std::fs::create_dir_all(&agent_dir)?;
 
     let base = inputs.api_v1_origin.trim_end_matches('/');
+    let mut options =
+        pi_model_options_for(inputs.model_registry, inputs.configured_providers).to_vec();
+    if let Some(id) = inputs
+        .pinned_model
+        .filter(|id| !options.iter().any(|row| row.value == *id))
+    {
+        if let Some(row) =
+            pi_pinned_model_option_for(inputs.model_registry, inputs.configured_providers, id)
+        {
+            options.push(row);
+        }
+    }
     let models = json!({
         "providers": {
             PiWireFamily::Vertex.pi_provider_id(): {
                 "baseUrl": format!("{base}{VERTEX_ROUTE}"),
+                "api": "google-vertex",
                 "apiKey": inputs.key,
+                "models": custom_models_for(
+                    PiWireFamily::Vertex,
+                    inputs.model_registry,
+                    inputs.configured_providers,
+                    &options,
+                ),
             },
             PiWireFamily::Anthropic.pi_provider_id(): {
                 "baseUrl": format!("{base}{ANTHROPIC_ROUTE}"),
@@ -125,6 +146,7 @@ pub(super) fn write_profile(inputs: &ProfileInputs<'_>) -> io::Result<PiProfile>
                     PiWireFamily::Anthropic,
                     inputs.model_registry,
                     inputs.configured_providers,
+                    &options,
                 ),
             },
             PiWireFamily::OpenAiResponses.pi_provider_id(): {
@@ -135,6 +157,7 @@ pub(super) fn write_profile(inputs: &ProfileInputs<'_>) -> io::Result<PiProfile>
                     PiWireFamily::OpenAiResponses,
                     inputs.model_registry,
                     inputs.configured_providers,
+                    &options,
                 ),
             },
             PiWireFamily::OpenAiCompletions.pi_provider_id(): {
@@ -145,6 +168,7 @@ pub(super) fn write_profile(inputs: &ProfileInputs<'_>) -> io::Result<PiProfile>
                     PiWireFamily::OpenAiCompletions,
                     inputs.model_registry,
                     inputs.configured_providers,
+                    &options,
                 ),
             },
         }
@@ -198,14 +222,38 @@ pub(super) fn write_profile(inputs: &ProfileInputs<'_>) -> io::Result<PiProfile>
     })
 }
 
+/// The configured route that serves `model` in `family`: the primary route when
+/// it is in that family, else the first configured route that is.
+fn resolved_family_route(
+    family: PiWireFamily,
+    model_registry: &ModelRegistry,
+    configured_providers: &[ProviderKind],
+    model: &str,
+) -> Option<RouteEntry> {
+    if let Ok(primary) = model_registry::resolve_route(model_registry, model, None, |p| {
+        configured_providers.contains(&p)
+    }) {
+        if PiWireFamily::for_provider_model(primary.provider, &primary.wire_id) == family {
+            return Some(primary);
+        }
+    }
+    model_registry::routing_for(model_registry, model).and_then(|entry| {
+        entry.routes.into_iter().find(|candidate| {
+            configured_providers.contains(&candidate.provider)
+                && PiWireFamily::for_provider_model(candidate.provider, &candidate.wire_id)
+                    == family
+        })
+    })
+}
+
 /// Build the `models` array written to `models.json` for a custom loopback provider.
 ///
 /// INVARIANT: Adaptive-thinking Claude models (`claude_model::ADAPTIVE_THINKING_MODELS`)
 /// reject `thinking: { type: "enabled", budget_tokens }` on Anthropic Messages.
 /// pi defaults custom `anthropic-messages` models to that legacy format unless
 /// `compat.forceAdaptiveThinking` is set. `xhigh` is opt-in in pi and is clamped
-/// to `high` unless declared in `thinkingLevelMap`; only wire families whose
-/// upstream routes accept `xhigh` opt it in.
+/// to `high` unless declared in `thinkingLevelMap`; only routes whose active
+/// `(family, model)` route supports `xhigh` opt it in.
 /// INVARIANT: `contextWindow` must come from [`model_registry::context_window_for`]
 /// (or an explicit per-option override), never a hardcoded fallback. Pi auto-compacts
 /// at `contextWindow - reserveTokens` (default 16,384), so a hardcoded 200k default
@@ -214,13 +262,22 @@ fn custom_models_for(
     family: PiWireFamily,
     model_registry: &ModelRegistry,
     configured_providers: &[ProviderKind],
+    options: &[crate::llm::coding_agent_models::CcMenuOption],
 ) -> Vec<Value> {
-    let family_supports_xhigh = matches!(
-        family,
-        PiWireFamily::Anthropic | PiWireFamily::OpenAiResponses
-    );
-    pi_model_options()
+    options
         .iter()
+        .filter(|opt| {
+            if family != PiWireFamily::Vertex {
+                return true;
+            }
+            model_registry::routing_for(model_registry, &opt.value).is_some_and(|routing| {
+                routing.routes.iter().any(|r| {
+                    r.provider == ProviderKind::Vertex
+                        && PiWireFamily::for_provider_model(r.provider, &r.wire_id)
+                            == PiWireFamily::Vertex
+                })
+            })
+        })
         .map(|opt| {
             let adaptive_mode = if family == PiWireFamily::Anthropic {
                 claude_model::thinking_mode(&opt.value)
@@ -248,17 +305,21 @@ fn custom_models_for(
             entry.insert("contextWindow".into(), json!(context_window));
             entry.insert("maxTokens".into(), json!(max_tokens));
 
+            let route_supports_xhigh =
+                resolved_family_route(family, model_registry, configured_providers, &opt.value)
+                    .is_some_and(|route| {
+                        supported_efforts(route.provider, &route.wire_id).contains(&"xhigh")
+                    });
+
             let mut thinking_map = Map::new();
-            if adaptive_mode == Some(ThinkingMode::AlwaysOn) {
+            if adaptive_mode == Some(ThinkingMode::AlwaysOn)
+                || (family == PiWireFamily::Vertex
+                    && crate::llm::reasoning::always_reasons(&opt.value))
+            {
                 thinking_map.insert("off".into(), Value::Null);
                 thinking_map.insert("minimal".into(), Value::Null);
             }
-            if family_supports_xhigh
-                && opt
-                    .reasoning_efforts
-                    .as_deref()
-                    .is_some_and(|efforts| efforts.iter().any(|e| e == "xhigh"))
-            {
+            if route_supports_xhigh {
                 thinking_map.insert("xhigh".into(), Value::String("xhigh".into()));
             }
             if !thinking_map.is_empty() {

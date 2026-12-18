@@ -246,6 +246,16 @@ fn expected_tier(body: &serde_json::Value) -> &str {
     non_empty_str(body, "expected_tier").unwrap_or(Tier::Full.as_wire())
 }
 
+pub(crate) fn cmd_base(ws: &Workspace) -> Result<(), BoxError> {
+    let (_url, _branch, body) = fetch_marker(ws)?;
+    println!("{}", review_base(&body));
+    Ok(())
+}
+
+fn review_base(body: &serde_json::Value) -> &str {
+    non_empty_str(body, "fork_sha").unwrap_or("main")
+}
+
 pub(crate) fn cmd_reviewed_heads(ws: &Workspace) -> Result<(), BoxError> {
     let (url, _branch, body) = fetch_for_branch(ws, "reviewed-heads")?;
     let heads = body
@@ -330,6 +340,22 @@ mod tests {
             let arm = format!("Self::{name} => \"{}\"", tier.as_wire());
             assert!(ENGINE.contains(&arm), "the engine spells {name} otherwise");
         }
+    }
+
+    #[test]
+    fn review_base_returns_fork_sha_when_present_and_main_otherwise() {
+        assert_eq!(
+            review_base(&serde_json::json!({ "state": "MISSING", "fork_sha": "abc1234" })),
+            "abc1234"
+        );
+        assert_eq!(
+            review_base(&serde_json::json!({ "state": "MISSING" })),
+            "main"
+        );
+        assert_eq!(
+            review_base(&serde_json::json!({ "state": "MISSING", "fork_sha": "" })),
+            "main"
+        );
     }
 
     #[test]

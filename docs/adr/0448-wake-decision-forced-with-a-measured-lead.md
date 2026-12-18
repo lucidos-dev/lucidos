@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-10-12
 - **Amends**: [0439](0439-wake-decision-measured-on-a-synthetic-set.md)
+- **Amended by**: [0903](0903-promote-gemini-4-hydrogen.md), which promotes Gemini 4 Hydrogen at low and widens the short-call budget
 
 Record: `docs/plans/2026-10-12-wake-decision-chat-fallback-and-question.md`.
 

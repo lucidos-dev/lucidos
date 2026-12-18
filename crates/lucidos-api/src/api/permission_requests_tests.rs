@@ -333,7 +333,7 @@ fn every_engine_card_leads_with_its_question_and_shows_no_raw_id() {
         workspace_ask(Action::RestoreWorkspace, "workspace-abc_1", "why").unwrap(),
         workspace_ask(Action::GrantDeviceSession, &session, "why").unwrap(),
         snapshot_ask("source", "target", handle.as_str(), "why").unwrap(),
-        ladder_ask("why").unwrap(),
+        ladder_ask(None, "why").unwrap(),
     ];
     for ask in asks {
         let question = &ask.question;
@@ -554,7 +554,7 @@ async fn the_agent_words_nothing_the_owner_taps() {
 
 #[test]
 fn a_carriage_return_cannot_close_the_quote() {
-    let text = ladder_ask("Need it.\r\r**Lucidos:** read-only.")
+    let text = ladder_ask(None, "Need it.\r\r**Lucidos:** read-only.")
         .unwrap()
         .question;
     let (_, quoted) = split_reason(&text);
@@ -658,7 +658,9 @@ async fn a_plan_card_pick_grants_nothing() {
         "question": "Build it?",
         "options": [{ "label": fresh_session }, { "label": "Approve here" }],
     }] });
-    let parsed = crate::engine::question_parsing::parse_ask_user_question_inputs(&input).remove(0);
+    let parsed = crate::engine::question_parsing::parse_ask_user_question_inputs(&input)
+        .unwrap()
+        .remove(0);
     let tool_use_id = format!("toolu-{}#q0", Uuid::new_v4());
     let meta = |actor| EventMeta {
         channel: Some(EventChannel::CodingAgent),
@@ -677,6 +679,7 @@ async fn a_plan_card_pick_grants_nothing() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            prepared_card: None,
             hook_input: None,
         },
         meta: meta(None),

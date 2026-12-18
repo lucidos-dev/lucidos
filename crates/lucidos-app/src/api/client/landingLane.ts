@@ -12,11 +12,3 @@ export async function cancelLaneBatch(batchId: string): Promise<{ canceled: stri
     body: JSON.stringify({ batch_id: batchId }),
   });
 }
-
-export async function closeMainCheckRed(): Promise<{ message: string }> {
-  return json(`${API}/main-check/close`, { method: 'POST' });
-}
-
-export async function fixMainNow(): Promise<{ message: string }> {
-  return json(`${API}/main-check/fix-now`, { method: 'POST' });
-}

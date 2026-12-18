@@ -67,6 +67,12 @@ describe('the Voice settings section', () => {
     expect(rendered).toContain('Resident context');
   });
 
+  it('keeps voice language independent of Locale', () => {
+    const stored = { voice_enabled: 'true', language: 'English' };
+    expect(render(stored)).toMatch(/models:voice-language[\s\S]*value="Automatic"/);
+    expect(render({ ...stored, voice_language: 'Norwegian' })).toMatch(/models:voice-language[\s\S]*value="Norwegian"/);
+  });
+
   it('shows the engine defaults for the transcriber and the spoken voice', () => {
     const rendered = render({ voice_enabled: 'true' });
     expect(rendered).toContain(`model="${DEFAULT_VOICE_TRANSCRIBER_MODEL}"`);
@@ -100,14 +106,14 @@ describe('the Voice settings section', () => {
     const rendered = vnodeToText(TalkerModelExplainer());
     expect(rendered).toContain('title="Talker model"');
     expect(rendered).toContain('It holds no tools');
-    expect(rendered).toContain('bills by the minute');
-    expect(rendered).toContain('does not reach the usage rollup');
+    expect(rendered).toContain('bills by the second');
+    expect(rendered).toContain('transcription separately');
   });
 
-  it('says which half of a card a Live call settles out loud', () => {
+  it('explains the screen fallback on both transports', () => {
     const rendered = vnodeToText(TalkerModelExplainer());
-    expect(rendered).toContain('a question it asks you can answer by just saying your answer');
-    expect(rendered).toContain('a permission is a tap');
+    expect(rendered).toContain('say the exact option');
+    expect(rendered).toContain('screen-only permissions');
   });
 
   it('says the transcriber row does nothing on a Live call', () => {

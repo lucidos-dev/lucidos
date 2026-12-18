@@ -34,5 +34,4 @@ pub mod context;
 #[cfg(test)]
 pub mod event_bus;
 
-#[cfg(test)]
 pub mod todo_consumer;

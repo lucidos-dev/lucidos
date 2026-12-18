@@ -24,7 +24,7 @@ Select **New shell** to start a fresh shell and clear the old output.
   types the command at the prompt. It never presses Enter: the user reads the
   line and runs it.
 - **You cannot turn the terminal on.** The `terminal_enabled` preference is off
-  by default, and only the user sets it, in Settings > System > Developer >
+  by default, and only the user sets it, in Settings → System → Developer →
   Terminal. Read `terminal_enabled` in the user preferences context for the
   current state. A suggestion links to the setting while the switch is off.
 

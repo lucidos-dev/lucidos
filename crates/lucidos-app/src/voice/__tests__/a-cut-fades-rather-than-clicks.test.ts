@@ -7,7 +7,7 @@ vi.mock('../captureWorklet', async (importOriginal) => ({
 }));
 
 const NOTHING = (): void => undefined;
-const A_LITTLE_AUDIO = new ArrayBuffer(4);
+const A_LITTLE_AUDIO = new Int16Array([2_000, 2_000]).buffer;
 
 interface GainLog {
   ramps: { to: number; at: number }[];
@@ -121,8 +121,8 @@ describe('cutting a reply off', () => {
 
   it('ramps the speaker down instead of chopping it', async () => {
     const device = await ports.openAudio(NOTHING, null);
-    device.play(A_LITTLE_AUDIO);
-    device.play(A_LITTLE_AUDIO);
+    device.play(A_LITTLE_AUDIO, 0);
+    device.play(A_LITTLE_AUDIO, 0);
     context.currentTime = 5;
 
     device.stopPlayback();
@@ -135,8 +135,8 @@ describe('cutting a reply off', () => {
 
   it('stops every queued chunk at the end of the fade, never before it', async () => {
     const device = await ports.openAudio(NOTHING, null);
-    device.play(A_LITTLE_AUDIO);
-    device.play(A_LITTLE_AUDIO);
+    device.play(A_LITTLE_AUDIO, 0);
+    device.play(A_LITTLE_AUDIO, 0);
     context.currentTime = 5;
 
     device.stopPlayback();
@@ -147,7 +147,7 @@ describe('cutting a reply off', () => {
 
   it('puts the speaker back to full as the fade lands', async () => {
     const device = await ports.openAudio(NOTHING, null);
-    device.play(A_LITTLE_AUDIO);
+    device.play(A_LITTLE_AUDIO, 0);
     context.currentTime = 5;
 
     device.stopPlayback();
@@ -159,7 +159,7 @@ describe('cutting a reply off', () => {
   it('fades well inside the lead the next chunk will take', async () => {
     const { PLAYBACK_LEAD_SECONDS } = await import('../schedule');
     const device = await ports.openAudio(NOTHING, null);
-    device.play(A_LITTLE_AUDIO);
+    device.play(A_LITTLE_AUDIO, 0);
     context.currentTime = 5;
 
     device.stopPlayback();
@@ -169,7 +169,7 @@ describe('cutting a reply off', () => {
 
   it('forgets a cut chunk rather than waiting on an ended it may never get', async () => {
     const device = await ports.openAudio(NOTHING, null);
-    device.play(A_LITTLE_AUDIO);
+    device.play(A_LITTLE_AUDIO, 0);
     context.currentTime = 5;
     device.stopPlayback();
     stops = [];

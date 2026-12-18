@@ -4,31 +4,34 @@
 //! A workspace slug can never start with the sigil (slugs are `[a-z0-9-]`), so
 //! the first path segment is unambiguous with no reserved-word list.
 
-use crate::auth;
-use crate::boot_failure::BootFailure;
-use crate::boot_phase::{self, BootPhase};
-use crate::engine_hop::EngineAddress;
-use crate::error::ApiError;
-use crate::gateway_event_log::{GatewayEvent, LoggedEvent};
 use crate::hook_socket;
 use crate::net_config;
-use crate::next_boot;
 use crate::pairing;
 use crate::pairing_qr;
-use crate::postgres::{self, PgBackend, PgHandle, ProvisionError, ProvisionErrorKind};
 use crate::proxy;
-use crate::registry::{self, Registry, Workspace, REGISTRY_VERSION, SIGIL};
-use crate::release_check;
-use crate::slowness;
-use crate::stack::{self, EngineKeeper, Health, ProbeOutcome, StackRuntime, WorkspaceStatus};
-use crate::BoxError;
+use crate::stack::{self, EngineKeeper, Health, StackRuntime, WorkspaceStatus};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use lucidos_gateway_base::auth;
+use lucidos_gateway_base::boot_failure::BootFailure;
+use lucidos_gateway_base::boot_phase::{self, BootPhase};
+use lucidos_gateway_base::engine_hop::EngineAddress;
+use lucidos_gateway_base::error::ApiError;
+use lucidos_gateway_base::gateway_event_log::{GatewayEvent, LoggedEvent};
+use lucidos_gateway_base::next_boot;
+use lucidos_gateway_base::operation_lock::OperationGuard;
+use lucidos_gateway_base::registry::{self, Registry, Workspace, REGISTRY_VERSION, SIGIL};
+use lucidos_gateway_base::BoxError;
+use lucidos_gateway_diagnostics::slowness::{self, ProbeOutcome};
+use lucidos_gateway_releases::release_check;
 use lucidos_gateway_stamp::{restart_span::GatewayRestartSpan, StampKey};
+use lucidos_gateway_storage::postgres::{
+    self, PgBackend, PgHandle, ProvisionError, ProvisionErrorKind,
+};
 use lucidos_gateway_tls as tls;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -41,18 +44,11 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
-#[path = "cleanup_actions.rs"]
-pub(crate) mod cleanup_actions;
 #[path = "finish_delete.rs"]
 mod finish_delete;
 #[path = "snapshot_restore.rs"]
 mod snapshot_restore;
-#[path = "trash_actions.rs"]
-pub(crate) mod trash_actions;
-#[path = "workspace_native_resume.rs"]
-mod workspace_native_resume;
-#[path = "workspace_relocation.rs"]
-pub(crate) mod workspace_relocation;
+use lucidos_gateway_storage::{cleanup_actions, workspace_native_resume, workspace_relocation};
 
 /// Build id baked in by `build.rs`: git short SHA plus a hash of any
 /// uncommitted gateway-source diff. Deterministic for identical source, so a
@@ -159,7 +155,7 @@ impl PickerRestore {
 
     fn save(app_data: &Path, unread: &[RestoreResult]) -> Result<(), ApiError> {
         let result = (|| -> Result<(), BoxError> {
-            crate::atomic_file::write_owner_only(
+            lucidos_gateway_base::atomic_file::write_owner_only(
                 &app_data.join(Self::FILE_NAME),
                 &serde_json::to_vec(unread)?,
             )
@@ -343,7 +339,9 @@ mod restore_result_tests {
 
 fn remove_claimed_restore_archive(path: &Path) {
     if let Err(error) = std::fs::remove_file(path) {
-        crate::log_legacy!("[Gateway] could not remove claimed restore archive: {error}");
+        lucidos_gateway_base::log_legacy!(
+            "[Gateway] could not remove claimed restore archive: {error}"
+        );
     }
 }
 
@@ -402,9 +400,9 @@ enum EngineStart {
     ReplaceDraining,
 }
 
-enum RespawnWindow {
-    Fresh,
-    AlreadyDraining,
+enum RespawnWindow<'a> {
+    Fresh(&'a OperationGuard),
+    AlreadyDraining(&'a OperationGuard),
     /// The supervisor replaces an idle engine. It holds the stack lock and no
     /// operation lock, so it never waits for the old engine to move the
     /// workspace: a requested restart moves it.
@@ -412,9 +410,13 @@ enum RespawnWindow {
     Preserve,
 }
 
-impl RespawnWindow {
-    fn moves_legacy_workspace(&self) -> bool {
-        matches!(self, Self::Fresh | Self::AlreadyDraining)
+impl<'a> RespawnWindow<'a> {
+    /// The operation lock a move needs, held only by a requested respawn.
+    fn moves_legacy_workspace(&self) -> Option<&'a OperationGuard> {
+        match self {
+            Self::Fresh(operation) | Self::AlreadyDraining(operation) => Some(operation),
+            Self::Refresh | Self::Preserve => None,
+        }
     }
 }
 
@@ -441,7 +443,7 @@ pub(crate) struct CleanupReviewMutation(GatewayState);
 
 impl Drop for CleanupReviewMutation {
     fn drop(&mut self) {
-        let mut cache = self.0.inner.cleanup_review.lock().unwrap();
+        let mut cache = self.0.inner.storage.cleanup_review.lock().unwrap();
         cache.mutations -= 1;
         cache.invalidate();
     }
@@ -470,29 +472,23 @@ pub enum PairingOutcome {
 }
 
 struct GatewayInner {
+    storage: lucidos_gateway_storage::storage_state::StorageState,
     disposable: Option<lucidos_home::disposable::Scope>,
     /// Per-state socket resolution for live tests, without changing HOME or
     /// the isolated socket root used by ordinary unit tests.
     #[cfg(test)]
     engine_address_factory: fn(&std::path::Path, u16) -> EngineAddress,
-    #[cfg(test)]
-    relocation_query: Mutex<Option<workspace_native_resume::TestQuery>>,
-    /// Why each workspace's last move attempt was skipped. A cache: every
-    /// attempt rewrites it and a finished move clears it.
-    relocation_skips: Mutex<HashMap<String, String>>,
     /// Base dir for relative workspace dirs, `deleted/`, and `config/`.
     app_data: PathBuf,
-    workspaces_root: PathBuf,
     /// The packaged desktop service launched this gateway in its own data dir.
     has_desktop_client: bool,
     /// Stable per data directory; disclosed only on authenticated pairing routes.
     gateway_id: String,
-    registry_path: PathBuf,
     gateway_port: u16,
     /// The interfaces this gateway listens on, as resolved at boot.
     bind_choice: net_config::BindChoice,
     /// The machine-local token proving a caller is a process on this machine
-    /// (`crate::auth`). Minted at startup, never logged.
+    /// (`lucidos_gateway_base::auth`). Minted at startup, never logged.
     ///
     /// Sent on exactly one hop, the proxy's upstream request, so a wide-bound
     /// engine can tell the gateway from the network. See [`crate::proxy`].
@@ -513,10 +509,10 @@ struct GatewayInner {
     /// `authorize` takes this lock on EVERY request, so nothing may hold it
     /// across a file write. [`GatewayState::record`] holds it only to decide
     /// and to apply.
-    directory: Mutex<crate::gateway_event_log::Directory>,
+    directory: Mutex<lucidos_gateway_base::gateway_event_log::Directory>,
     /// This gateway's own event log, under its data dir. Holding this lock
     /// serializes writers, so the file and the projection see one order.
-    event_log: Mutex<crate::gateway_event_log::EventLog>,
+    event_log: Mutex<lucidos_gateway_base::gateway_event_log::EventLog>,
     /// Device pairings minted and not yet redeemed. Never persisted: a pairing
     /// lives five minutes, so surviving a restart would buy nothing.
     pending_pairings: Mutex<pairing::PendingPairings>,
@@ -556,17 +552,11 @@ struct GatewayInner {
     /// The built frontend dir (`dist/`) the gateway serves the picker from, and
     /// passes to engines via the inherited env so they serve it too.
     static_dir: Option<PathBuf>,
-    pg_backend: PgBackend,
     /// True under the packaged desktop runtime. Reported in
     /// `GET /~/api/v1/control/gateway/status` so the picker hides the dev-only
     /// self-reload control: a packaged binary swap goes through the app updater
     /// and a full service restart.
     packaged: bool,
-    /// Shared-cluster provisioning is serialized across workspaces. Docker
-    /// container creation and embedded `pg_ctl` startup are cluster-level, so
-    /// concurrent per-workspace starts queue here, then create their own
-    /// databases.
-    pg_lock: AsyncMutex<()>,
     /// On-disk registry, source of truth. Mutated under a short lock (never held
     /// across an await / provisioning).
     registry: Mutex<Registry>,
@@ -593,12 +583,12 @@ struct GatewayInner {
     /// without a key, which then reads every device as unattested.
     stamp_keys: RwLock<crate::stamp_handover::StampKeys>,
     /// id to current cold-boot phase, rendered as the boot-splash label
-    /// ([`crate::boot_phase`]). Written by the gateway as it provisions and
+    /// ([`lucidos_gateway_base::boot_phase`]). Written by the gateway as it provisions and
     /// spawns, and by the `boot-phase` control endpoint when the engine reports.
     /// Entries are removed once the workspace is healthy or stopped, so a later
     /// cold open never shows a stale phase.
     boot_phases: RwLock<HashMap<String, BootProgress>>,
-    /// id to why this workspace's boot attempt failed ([`crate::boot_failure`]).
+    /// id to why this workspace's boot attempt failed ([`lucidos_gateway_base::boot_failure`]).
     /// A TERMINAL entry means this boot cannot succeed: the splash renders the
     /// message with no refresh and the supervisor stops respawning. A RETRYING
     /// one is the splash label while the gateway works through its budget.
@@ -614,11 +604,7 @@ struct GatewayInner {
     control_jobs: crate::control_jobs::ControlJobs,
     #[cfg(test)]
     snapshot_test: Mutex<Option<Arc<snapshot_restore::OrderingProbe>>>,
-    workspace_operations: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    snapshot_home: PathBuf,
-    /// `LUCIDOS_PRIVATE_DIR`, read once. When set, the engines keep their
-    /// snapshots there rather than under `snapshot_home`.
-    relocated_private: Option<PathBuf>,
+    operation_locks: lucidos_gateway_base::operation_lock::OperationLocks,
     /// Where the install inventory looks: the machine's roots, or a scratch
     /// home in a test state. `None` when `HOME` is unset.
     install_roots: Option<lucidos_installs::ScanRoots>,
@@ -649,9 +635,8 @@ struct GatewayInner {
     release_check: release_check::ReleaseCheck,
     /// The machine's one slowness watch (ADRs 0274, 0283).
     slowness: slowness::Slowness,
-    cleanup_review: Mutex<crate::cleanup::ReviewCache>,
     /// The update relay to the desktop client (ADR 0338).
-    update_relay: crate::update_relay::UpdateRelay,
+    update_relay: lucidos_gateway_releases::update_relay::UpdateRelay,
     /// Staged restore uploads (ADR 0810).
     restore_uploads: crate::restore_upload::RestoreUploads,
 }
@@ -741,30 +726,35 @@ impl GatewayState {
         let snapshot_home = scratch.join("snapshot-home");
         let badge_events = crate::badge_events::BadgeEvents::new();
         let remote_gateways = crate::remote_gateways::RemoteGatewayStore::load(
-            crate::remote_gateways::remote_gateways_path(&scratch),
+            lucidos_gateway_base::auth::remote_gateways_path(&scratch),
         )
         .unwrap();
         remote_gateways.attach_badge_events(badge_events.clone());
+        let storage = lucidos_gateway_storage::storage_state::StorageState::new(
+            PgBackend::Docker,
+            scratch.join("workspaces.json"),
+            lucidos_home::workspaces_dir_in(&fixture),
+            snapshot_home,
+            None,
+        );
+        *storage.relocation_query.lock().unwrap() = Some(Arc::new(|_, _| Ok("[]".into())));
         GatewayState {
             inner: Arc::new(GatewayInner {
+                storage,
                 #[cfg(test)]
                 engine_address_factory: EngineAddress::for_workspace,
-                #[cfg(test)]
-                relocation_query: Mutex::new(Some(Arc::new(|_, _| Ok("[]".into())))),
-                relocation_skips: Mutex::default(),
-                gateway_id: crate::gateway_identity::load_or_create(&scratch).unwrap(),
+                gateway_id: lucidos_gateway_base::gateway_identity::load_or_create(&scratch)
+                    .unwrap(),
                 app_data: scratch.clone(),
-                workspaces_root: lucidos_home::workspaces_dir_in(&fixture),
                 has_desktop_client: false,
-                registry_path: scratch.join("workspaces.json"),
                 gateway_port: 5251,
                 bind_choice: net_config::BindChoice::Loopback,
                 local_token: local_token.to_string(),
                 hook_socket_token: "test-hook-socket-token".to_string(),
                 device_cookie_name: auth::device_cookie_name(&scratch),
-                directory: Mutex::new(crate::gateway_event_log::Directory::default()),
+                directory: Mutex::new(lucidos_gateway_base::gateway_event_log::Directory::default()),
                 event_log: Mutex::new(
-                    crate::gateway_event_log::open(&scratch, None)
+                    lucidos_gateway_base::gateway_event_log::open(&scratch, None)
                         .expect("a scratch dir opens an empty log")
                         .0,
                 ),
@@ -790,9 +780,7 @@ impl GatewayState {
                 certs: Arc::default(),
                 engine_bin: scratch.join("lucidos-engine"),
                 static_dir,
-                pg_backend: PgBackend::Docker,
                 packaged: false,
-                pg_lock: AsyncMutex::new(()),
                 registry: Mutex::new(Registry::default()),
                 disposable: None,
                 stacks: AsyncMutex::new(HashMap::new()),
@@ -808,12 +796,10 @@ impl GatewayState {
                 control_jobs: Default::default(),
                 #[cfg(test)]
                 snapshot_test: Mutex::new(None),
-                workspace_operations: Mutex::new(HashMap::new()),
+                operation_locks: Default::default(),
                 install_roots: Some(lucidos_installs::ScanRoots::under(
                     &scratch.join("install-home"),
                 )),
-                snapshot_home,
-                relocated_private: None,
                 pending_binds: RwLock::new(BTreeSet::new()),
                 public_port: std::sync::OnceLock::new(),
                 exe_path: None,
@@ -831,13 +817,29 @@ impl GatewayState {
                     config_path: Some(scratch.join("updates.toml")),
                 }),
                 slowness: slowness::Slowness::default(),
-                cleanup_review: Mutex::new(crate::cleanup::ReviewCache::default()),
-                update_relay: crate::update_relay::UpdateRelay::default(),
+                update_relay: lucidos_gateway_releases::update_relay::UpdateRelay::default(),
                 restore_uploads: crate::restore_upload::RestoreUploads::new(
                     crate::restore_upload::restore_uploads_path(&scratch),
                 ),
             }),
         }
+    }
+
+    pub(crate) fn storage(&self) -> &lucidos_gateway_storage::storage_state::StorageState {
+        &self.inner.storage
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_mut(
+        &mut self,
+    ) -> &mut lucidos_gateway_storage::storage_state::StorageState {
+        &mut Arc::get_mut(&mut self.inner)
+            .expect("only an unshared test state is reconfigured")
+            .storage
+    }
+
+    pub(crate) fn registry_mutex(&self) -> &Mutex<Registry> {
+        &self.inner.registry
     }
 
     pub(crate) fn app_data(&self) -> &PathBuf {
@@ -1022,14 +1024,16 @@ impl GatewayState {
             .find(|ws| ws.id == id)
             .ok_or("workspace disappeared")?;
         workspace.cleanup.last_opened_at = Some(now);
-        updated.save(&self.inner.registry_path)?;
+        updated.save(&self.inner.storage.registry_path)?;
         *registry = updated;
         Ok(())
     }
 
-    pub(crate) async fn list_trash(&self) -> Result<Vec<crate::trash::Listing>, ApiError> {
+    pub(crate) async fn list_trash(
+        &self,
+    ) -> Result<Vec<lucidos_gateway_storage::trash::Listing>, ApiError> {
         let app_data = self.app_data().to_owned();
-        tokio::task::spawn_blocking(move || crate::trash::list(&app_data))
+        tokio::task::spawn_blocking(move || lucidos_gateway_storage::trash::list(&app_data))
             .await
             .map_err(|_| ApiError::conflict("Trash listing failed"))?
             .map_err(|e| ApiError::conflict(e.to_string()))
@@ -1042,7 +1046,7 @@ impl GatewayState {
         if id.starts_with("database-") {
             return self.restore_database_trash(id).await;
         }
-        let backend = self.inner.pg_backend.clone();
+        let backend = self.inner.storage.pg_backend.clone();
         let app_data = self.app_data().to_owned();
         self.restore_trash_with(id, move |entry, dump| {
             let operation = &entry
@@ -1073,7 +1077,7 @@ impl GatewayState {
         let workspace = if id.starts_with("database-") {
             None
         } else {
-            crate::trash::Entry::load(&parent, id)
+            lucidos_gateway_storage::trash::Entry::load(&parent, id)
                 .map_err(|e| ApiError::conflict(e.to_string()).unchanged())?
                 .0
                 .workspace
@@ -1113,7 +1117,7 @@ impl GatewayState {
             }
             entry.cleanup.origin = origin;
             updated
-                .save(&self.inner.registry_path)
+                .save(&self.inner.storage.registry_path)
                 .map_err(|e| ApiError::internal(e.to_string()))?;
             *reg = updated;
         }
@@ -1121,14 +1125,14 @@ impl GatewayState {
         if let Some(stack) = stack {
             stack.lock().await.ws.cleanup.origin = origin;
         }
-        crate::log_legacy!("[Gateway] '{}' classified as {:?}", id, origin);
+        lucidos_gateway_base::log_legacy!("[Gateway] '{}' classified as {:?}", id, origin);
         Ok(())
     }
 
     async fn restore_trash_with(
         &self,
         id: &str,
-        restore: impl FnOnce(&crate::trash::Entry, &std::path::Path) -> Result<(), BoxError>
+        restore: impl FnOnce(&lucidos_gateway_storage::trash::Entry, &std::path::Path) -> Result<(), BoxError>
             + Send
             + 'static,
     ) -> Result<(), ApiError> {
@@ -1142,13 +1146,14 @@ impl GatewayState {
         &self,
         id: &str,
         peers: &[PathBuf],
-        restore: impl FnOnce(&crate::trash::Entry, &std::path::Path) -> Result<(), BoxError>
+        restore: impl FnOnce(&lucidos_gateway_storage::trash::Entry, &std::path::Path) -> Result<(), BoxError>
             + Send
             + 'static,
     ) -> Result<(), ApiError> {
         let failure = |e: BoxError| ApiError::conflict(e.to_string());
-        let (entry, _) = crate::trash::Entry::load(&self.app_data().join("deleted"), id)
-            .map_err(|e| failure(e).unchanged())?;
+        let (entry, _) =
+            lucidos_gateway_storage::trash::Entry::load(&self.app_data().join("deleted"), id)
+                .map_err(|e| failure(e).unchanged())?;
         if entry.workspace.is_none() {
             return self.restore_folder_trash(id, &entry.original_dir).await;
         }
@@ -1163,7 +1168,7 @@ impl GatewayState {
         if let Some(message) = workspace_relocation::blocked(self.app_data(), &workspace.id) {
             return Err(ApiError::conflict(message).unchanged());
         }
-        crate::workspace_storage::require_unreserved_archive_address(
+        lucidos_gateway_storage::workspace_storage::require_unreserved_archive_address(
             self.app_data(),
             &workspace.id,
             None,
@@ -1179,8 +1184,9 @@ impl GatewayState {
             .filter(|other| other.id != workspace.id)
             .cloned()
             .collect::<Vec<_>>();
-        let resources = crate::cleanup::registered_resources(&others, self.app_data(), peers)
-            .map_err(|e| failure(e).unchanged())?;
+        let resources =
+            lucidos_gateway_storage::cleanup::registered_resources(&others, self.app_data(), peers)
+                .map_err(|e| failure(e).unchanged())?;
         resources
             .require_unowned_database(
                 &postgres::database_name(&workspace.id).map_err(|e| failure(e).unchanged())?,
@@ -1189,14 +1195,15 @@ impl GatewayState {
         resources
             .require_unowned_destination(&entry.original_dir)
             .map_err(|e| failure(e).unchanged())?;
-        let (mut entry, root) = crate::trash::Entry::load(&self.app_data().join("deleted"), id)
-            .map_err(|e| failure(e).unchanged())?;
+        let (mut entry, root) =
+            lucidos_gateway_storage::trash::Entry::load(&self.app_data().join("deleted"), id)
+                .map_err(|e| failure(e).unchanged())?;
         if entry.workspace.as_ref() != Some(&workspace)
             || workspace.resolve_dir(self.app_data()) != entry.original_dir
         {
             return Err(ApiError::conflict("Trash workspace identity changed").unchanged());
         }
-        if entry.phase == crate::trash::Phase::Prepared {
+        if entry.phase == lucidos_gateway_storage::trash::Phase::Prepared {
             // Before the move the database was never touched. Require the
             // original registration and inode; no dump, database restore or
             // provisioning is appropriate for canceling this preparation.
@@ -1216,15 +1223,22 @@ impl GatewayState {
         }
         if !matches!(
             entry.phase,
-            crate::trash::Phase::Completed
-                | crate::trash::Phase::Restoring
-                | crate::trash::Phase::DatabaseDropped
-                | crate::trash::Phase::Moved
+            lucidos_gateway_storage::trash::Phase::Completed
+                | lucidos_gateway_storage::trash::Phase::Restoring
+                | lucidos_gateway_storage::trash::Phase::DatabaseDropped
+                | lucidos_gateway_storage::trash::Phase::Moved
         ) {
             return Err(ApiError::conflict("Trash entry is not awaiting recovery").unchanged());
         }
         let destination = self
-            .trash_relocation(&workspace, &entry, &root, &resources)
+            .storage()
+            .trash_relocation(
+                &self.storage_context(),
+                &workspace,
+                &entry,
+                &root,
+                &resources,
+            )
             .map_err(|e| failure(e).unchanged())?;
         let mut restored = workspace.clone();
         if let Some(destination) = &destination {
@@ -1242,7 +1256,7 @@ impl GatewayState {
             .unwrap()
             .get(&workspace.id)
             .is_some_and(|existing| {
-                entry.phase == crate::trash::Phase::Completed
+                entry.phase == lucidos_gateway_storage::trash::Phase::Completed
                     || (existing != &workspace && existing != &restored)
             })
         {
@@ -1265,8 +1279,9 @@ impl GatewayState {
                 let owners = destination
                     .as_ref()
                     .map(|_| {
-                        crate::workspace_storage::lock_stopped_workspace(
+                        lucidos_gateway_storage::workspace_storage::lock_stopped_workspace(
                             &entry.recovery_location(&root)?,
+                            &stack::ProcessEngines,
                         )
                     })
                     .transpose()?;
@@ -1281,11 +1296,12 @@ impl GatewayState {
                         target: &destination.target,
                     };
                     if let Err(error) = state
-                        .native_resume_bindings(&original)
+                        .storage()
+                        .native_resume_bindings(state.app_data(), &original)
                         .and_then(|rows| workspace_native_resume::preserve(&rows, &paths))
                     {
                         entry.retain_original_recovery(&root)?;
-                        crate::log_legacy!(
+                        lucidos_gateway_base::log_legacy!(
                             "[Gateway] restoring '{}' to its original path: {error}",
                             original.id
                         );
@@ -1315,13 +1331,21 @@ impl GatewayState {
             } else {
                 updated.add(restored).map_err(failure)?;
             }
-            updated.save(&self.inner.registry_path).map_err(failure)?;
+            updated
+                .save(&self.inner.storage.registry_path)
+                .map_err(failure)?;
             *registry = updated;
-            std::fs::File::open(self.inner.registry_path.parent().expect("registry parent"))
-                .and_then(|file| file.sync_all())
-                .map_err(|e| failure(e.into()))?;
+            std::fs::File::open(
+                self.inner
+                    .storage
+                    .registry_path
+                    .parent()
+                    .expect("registry parent"),
+            )
+            .and_then(|file| file.sync_all())
+            .map_err(|e| failure(e.into()))?;
         }
-        entry.phase = crate::trash::Phase::Restored;
+        entry.phase = lucidos_gateway_storage::trash::Phase::Restored;
         entry.save(&root).map_err(failure)?;
         self.clear_runtime_state(&workspace.id);
         self.clear_stop(&workspace.id);
@@ -1347,15 +1371,15 @@ impl GatewayState {
     }
 
     pub(crate) fn cleanup_review_mutation(&self) -> CleanupReviewMutation {
-        let mut cache = self.inner.cleanup_review.lock().unwrap();
+        let mut cache = self.inner.storage.cleanup_review.lock().unwrap();
         cache.mutations += 1;
         cache.invalidate();
         CleanupReviewMutation(self.clone())
     }
 
     /// Return the last scan immediately; expensive walks belong to a gateway job.
-    pub fn cleanup_review(&self) -> crate::cleanup::Review {
-        let mut cache = self.inner.cleanup_review.lock().unwrap();
+    pub fn cleanup_review(&self) -> lucidos_gateway_storage::cleanup::Review {
+        let mut cache = self.inner.storage.cleanup_review.lock().unwrap();
         let stale = cache
             .report
             .scanned_at
@@ -1367,12 +1391,16 @@ impl GatewayState {
             tokio::spawn(async move {
                 let own = state.inner.registry.lock().unwrap().workspaces.clone();
                 let app_data = state.app_data().clone();
-                let backend = state.inner.pg_backend.clone();
+                let backend = state.inner.storage.pg_backend.clone();
                 let peers = state.cleanup_peer_paths();
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut report = crate::cleanup::scan(own.clone(), &app_data, peers);
+                    let mut report =
+                        lucidos_gateway_storage::cleanup::scan(own.clone(), &app_data, peers);
                     match postgres::cleanup_observations(&backend, &app_data) {
-                        Ok(databases) => crate::cleanup::merge_databases(&mut report, databases),
+                        Ok(databases) => lucidos_gateway_storage::cleanup::merge_databases(
+                            &mut report,
+                            databases,
+                        ),
                         Err(e) => report
                             .warnings
                             .push(format!("Database discovery unavailable: {e}")),
@@ -1383,19 +1411,20 @@ impl GatewayState {
                             .as_ref()
                             .and_then(|w| own.iter().find(|ws| ws.id == w.id))
                         {
-                            row.fingerprint = crate::cleanup::observed_workspace_fingerprint(
-                                ws,
-                                &row.directory,
-                                row.database.as_ref(),
-                                row.running,
-                                row.folder_bytes,
-                            );
+                            row.fingerprint =
+                                lucidos_gateway_storage::cleanup::observed_workspace_fingerprint(
+                                    ws,
+                                    &row.directory,
+                                    row.database.as_ref(),
+                                    row.running,
+                                    row.folder_bytes,
+                                );
                         }
                     }
                     report
                 })
                 .await;
-                let mut cache = state.inner.cleanup_review.lock().unwrap();
+                let mut cache = state.inner.storage.cleanup_review.lock().unwrap();
                 match result {
                     Ok(report) => cache.publish(generation, report),
                     Err(e) => cache
@@ -1411,7 +1440,7 @@ impl GatewayState {
         report
     }
 
-    /// What this request proved about itself (`crate::auth`).
+    /// What this request proved about itself (`lucidos_gateway_base::auth`).
     ///
     /// A poisoned paired-device lock resolves to `Unauthorized`. Failing closed
     /// is right here: the alternative is admitting an unauthenticated caller
@@ -1475,7 +1504,7 @@ impl GatewayState {
         if !allowed {
             return;
         }
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "{}",
             auth::refusal_line(
                 audit,
@@ -1509,9 +1538,11 @@ impl GatewayState {
 
     /// Drop a deleted local workspace's key. A failure leaves a stale key,
     /// which the list ignores, so it is logged rather than failing the delete.
-    fn forget_workspace_order(&self, id: &str) {
+    pub(crate) fn forget_workspace_order(&self, id: &str) {
         if let Err(e) = self.inner.workspace_order.forget(id) {
-            crate::log_legacy!("[Gateway] could not drop {id} from the workspace order: {e}");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] could not drop {id} from the workspace order: {e}"
+            );
         }
     }
 
@@ -1556,7 +1587,7 @@ impl GatewayState {
     }
 
     /// A snapshot of the devices and users.
-    pub fn directory(&self) -> crate::gateway_event_log::Directory {
+    pub fn directory(&self) -> lucidos_gateway_base::gateway_event_log::Directory {
         self.inner
             .directory
             .lock()
@@ -1658,10 +1689,10 @@ impl GatewayState {
             Ok(events)
         })?;
         if let Err(refusal) = recorded {
-            crate::log_legacy!("[Gateway] refused a pairing: {refusal}");
+            lucidos_gateway_base::log_legacy!("[Gateway] refused a pairing: {refusal}");
             return Ok(PairingOutcome::Rejected);
         }
-        crate::log_legacy!("[Gateway] paired a new device: {label}");
+        lucidos_gateway_base::log_legacy!("[Gateway] paired a new device: {label}");
         Ok(PairingOutcome::Paired(credential))
     }
 
@@ -1731,7 +1762,7 @@ impl GatewayState {
         let recorded = self.record(|directory| Ok(directory.revoke(id)))?;
         let removed = recorded.is_ok_and(|events| !events.is_empty());
         if removed {
-            crate::log_legacy!("[Gateway] revoked a paired device");
+            lucidos_gateway_base::log_legacy!("[Gateway] revoked a paired device");
         }
         Ok(removed)
     }
@@ -1784,7 +1815,9 @@ impl GatewayState {
                     .map_err(|_| "the gateway event log is unavailable".to_string())
                     .and_then(|log| log.append(&[seen]).map_err(|e| e.to_string()));
                 if let Err(e) = appended {
-                    crate::log_legacy!("[Gateway] could not record a device's last-seen time: {e}");
+                    lucidos_gateway_base::log_legacy!(
+                        "[Gateway] could not record a device's last-seen time: {e}"
+                    );
                 }
             });
         }
@@ -1801,9 +1834,13 @@ impl GatewayState {
     pub fn record(
         &self,
         decide: impl FnOnce(
-            &crate::gateway_event_log::Directory,
-        ) -> Result<Vec<GatewayEvent>, crate::gateway_event_log::Refusal>,
-    ) -> Result<Result<Vec<LoggedEvent>, crate::gateway_event_log::Refusal>, String> {
+            &lucidos_gateway_base::gateway_event_log::Directory,
+        ) -> Result<
+            Vec<GatewayEvent>,
+            lucidos_gateway_base::gateway_event_log::Refusal,
+        >,
+    ) -> Result<Result<Vec<LoggedEvent>, lucidos_gateway_base::gateway_event_log::Refusal>, String>
+    {
         let log = self
             .inner
             .event_log
@@ -1825,9 +1862,15 @@ impl GatewayState {
         self.append_and_apply(&log, &logged)?;
         drop(log);
         for event in &logged {
-            if let GatewayEvent::DeviceRevoked { device_id } = &event.event {
-                self.inner.device_splices.abort_device(device_id);
-                self.inner.approval_keys.revoke_device(device_id);
+            match &event.event {
+                GatewayEvent::DeviceRevoked { device_id } => {
+                    self.inner.device_splices.abort_device(device_id);
+                    self.inner.approval_keys.revoke_device(device_id);
+                }
+                GatewayEvent::DeviceNamed { .. } => {
+                    self.inner.approval_keys.notify_pending_oob_changed()
+                }
+                _ => {}
             }
         }
         if logged.iter().any(|e| e.event.changes_identity()) {
@@ -1838,7 +1881,7 @@ impl GatewayState {
 
     fn append_and_apply(
         &self,
-        log: &crate::gateway_event_log::EventLog,
+        log: &lucidos_gateway_base::gateway_event_log::EventLog,
         logged: &[LoggedEvent],
     ) -> Result<(), String> {
         log.append(logged)
@@ -1861,9 +1904,9 @@ impl GatewayState {
 
     /// The directory a restart would rebuild from the log.
     #[cfg(test)]
-    pub fn replayed_for_test(&self) -> crate::gateway_event_log::Directory {
+    pub fn replayed_for_test(&self) -> lucidos_gateway_base::gateway_event_log::Directory {
         let path = self.log_path_for_test();
-        crate::gateway_event_log::open(path.parent().unwrap(), None)
+        lucidos_gateway_base::gateway_event_log::open(path.parent().unwrap(), None)
             .unwrap()
             .1
     }
@@ -1883,7 +1926,7 @@ impl GatewayState {
                     at: device.paired_at.clone(),
                     event: GatewayEvent::UserAdded {
                         user_id: id.clone(),
-                        name: crate::gateway_event_log::FIRST_USER_NAME.to_string(),
+                        name: lucidos_gateway_base::gateway_event_log::FIRST_USER_NAME.to_string(),
                     },
                 });
                 id
@@ -2110,6 +2153,10 @@ impl GatewayState {
         }
     }
 
+    pub(crate) async fn has_stack(&self, id: &str) -> bool {
+        self.inner.stacks.lock().await.contains_key(id)
+    }
+
     #[cfg(test)]
     pub(crate) async fn stack_for_test(&self, id: &str) -> Arc<AsyncMutex<StackRuntime>> {
         self.inner.stacks.lock().await[id].clone()
@@ -2165,7 +2212,8 @@ impl GatewayState {
 
     #[cfg(test)]
     pub async fn forget_device_unread_for_test(&self, id: &str) {
-        if let Some(stack) = self.inner.stacks.lock().await.get(id).cloned() {
+        let stack = self.inner.stacks.lock().await.get(id).cloned();
+        if let Some(stack) = stack {
             stack.lock().await.row_subscription.forget_devices();
         }
     }
@@ -2295,7 +2343,7 @@ impl GatewayState {
 
     #[cfg(test)]
     pub(crate) fn registry_path_for_test(&self) -> PathBuf {
-        self.inner.registry_path.clone()
+        self.inner.storage.registry_path.clone()
     }
 
     /// Point `id` at an engine socket a test controls. That lets a hop run end
@@ -2329,7 +2377,7 @@ impl GatewayState {
     /// has a running engine. What every teardown owes, whether a person asked
     /// for it ([`Self::stop_workspace`]) or an external engine simply exited
     /// ([`SuperviseAction::Release`]).
-    fn clear_runtime_state(&self, id: &str) {
+    pub(crate) fn clear_runtime_state(&self, id: &str) {
         self.clear_route(id);
         self.forget_stamp_key(id);
         // No live route means the next open lazy-starts fresh. Drop any stale
@@ -2352,7 +2400,7 @@ impl GatewayState {
 
     /// Forget `id`'s stop: it has a stack again, or it is gone from the
     /// registry. Either way the record no longer describes anything.
-    fn clear_stop(&self, id: &str) {
+    pub(crate) fn clear_stop(&self, id: &str) {
         if let Ok(mut stops) = self.inner.stopped_at.write() {
             stops.remove(id);
         }
@@ -2407,7 +2455,7 @@ impl GatewayState {
     }
 
     /// Record a boot failure for `id` (see [`GatewayInner::boot_failures`]).
-    /// Producers are listed in [`crate::boot_failure`]: the `boot-failure`
+    /// Producers are listed in [`lucidos_gateway_base::boot_failure`]: the `boot-failure`
     /// control endpoint, provisioning and spawn, offline restore, and the
     /// supervisor's give-up.
     pub fn set_boot_failure(&self, id: &str, failure: BootFailure) {
@@ -2421,11 +2469,14 @@ impl GatewayState {
                 if let Err(e) = lucidos_diagnostic_log::fault::Inbox::new(&dir)
                     .record(lucidos_diagnostic_log::fault::FaultKind::BootFailure)
                 {
-                    crate::log_legacy!("[InternalFault] could not queue boot failure: {}", e);
+                    lucidos_gateway_base::log_legacy!(
+                        "[InternalFault] could not queue boot failure: {}",
+                        e
+                    );
                 }
             }
         }
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] '{}' boot failure ({}): {}",
             id,
             if failure.is_terminal() {
@@ -2454,7 +2505,7 @@ impl GatewayState {
         }
         failures.insert(id.to_string(), give_up.clone());
         drop(failures);
-        crate::log_legacy!("[Gateway] '{}' gave up: {}", id, give_up.message());
+        lucidos_gateway_base::log_legacy!("[Gateway] '{}' gave up: {}", id, give_up.message());
         give_up
     }
 
@@ -2682,7 +2733,7 @@ impl GatewayState {
     /// on the steady path: it forks `current_exe --build-id` only when the
     /// binary's mtime has moved, and the direction probe rides the same cache.
     ///
-    /// **Newer, not merely different** ([`crate::build_id::disk_id_is_upgrade`]).
+    /// **Newer, not merely different** ([`lucidos_gateway_base::build_id::disk_id_is_upgrade`]).
     /// `reload_gateway` re-execs onto whatever is on disk, so a bare
     /// `disk != running` would walk the machine's only gateway BACKWARDS onto an
     /// older binary another build left in `target/`. Anything indeterminate
@@ -2714,7 +2765,8 @@ impl GatewayState {
             _ => return false,
         };
         let update_available =
-            crate::build_id::disk_id_is_upgrade(&exe, &disk_id, GATEWAY_BUILD_ID).await;
+            lucidos_gateway_base::build_id::disk_id_is_upgrade(&exe, &disk_id, GATEWAY_BUILD_ID)
+                .await;
         let mut cache = self.inner.binary_check.lock().unwrap();
         cache.last_mtime = mtime;
         cache.disk_id = Some(disk_id);
@@ -2735,7 +2787,7 @@ impl GatewayState {
     }
 
     /// The update relay to the desktop client (ADR 0338).
-    pub fn update_relay(&self) -> &crate::update_relay::UpdateRelay {
+    pub fn update_relay(&self) -> &lucidos_gateway_releases::update_relay::UpdateRelay {
         &self.inner.update_relay
     }
 
@@ -2768,7 +2820,7 @@ impl GatewayState {
             RunningEngine::Child(pid) => Some(pid),
             RunningEngine::Adopted(dir) => stack::live_engine_pid(&dir),
         });
-        let postmaster = match self.inner.pg_backend {
+        let postmaster = match self.inner.storage.pg_backend {
             PgBackend::Embedded { .. } => {
                 postgres::read_postmaster_pid(&postgres::embedded_data_dir(self.app_data()))
             }
@@ -2800,7 +2852,7 @@ impl GatewayState {
     /// every two seconds. This walks directories and reads a plist, and its one
     /// reader is a Settings page somebody opened.
     pub fn install_inventory(&self) -> lucidos_installs::Inventory {
-        crate::installs::inventory(
+        lucidos_gateway_base::installs::inventory(
             self.inner.install_roots.as_ref(),
             self.inner.exe_path.clone(),
             self.app_data(),
@@ -2852,7 +2904,7 @@ impl GatewayState {
         // Unlike the shell entry points there is no operator here to read an
         // error, so keep the CURRENT image and log loudly.
         if crate::stack::path_is_in_cc_worktree(&exe) {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] refusing to reload onto a coding-agent worktree binary: {} \
                  — staying on the current image. Relaunch the stack from the real \
                  checkout (./scripts/web-dev.sh -w <workspace> -b).",
@@ -2866,7 +2918,7 @@ impl GatewayState {
         prepare(&mut first);
         *scheduled = Some(first);
         drop(scheduled);
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] reload requested — re-exec {} (build id {})",
             exe.display(),
             GATEWAY_BUILD_ID
@@ -2902,7 +2954,9 @@ impl GatewayState {
                 let key_pipe = match crate::stamp_handover::pipe_for_exec(&keys) {
                     Ok(pipe) => Some(pipe),
                     Err(e) => {
-                        crate::log_legacy!("[Gateway] reload hands over no stamp keys: {e}");
+                        lucidos_gateway_base::log_legacy!(
+                            "[Gateway] reload hands over no stamp keys: {e}"
+                        );
                         None
                     }
                 };
@@ -2971,7 +3025,9 @@ impl GatewayState {
                 *scheduled = None;
                 (err, handover)
             };
-            crate::log_legacy!("[Gateway] reload re-exec failed, staying on current image: {err}");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] reload re-exec failed, staying on current image: {err}"
+            );
             me.finish_on_this_image(handover).await;
         });
         Ok(())
@@ -2988,7 +3044,7 @@ impl GatewayState {
         scheduled.handover.contains_key(id)
     }
 
-    fn hand_over_scheduled(&self, id: &str) -> bool {
+    pub(crate) fn hand_over_scheduled(&self, id: &str) -> bool {
         let scheduled = self.inner.scheduled_reload.lock().unwrap();
         scheduled.as_ref().is_some_and(|request| {
             request.handover.contains_key(id) || request.drains.contains_key(id)
@@ -3034,17 +3090,18 @@ impl GatewayState {
 
     /// Respawn `id` on this image, for a hand-over whose re-exec failed.
     async fn respawn_on_this_image(&self, id: &str) {
-        let _operation = self.workspace_operation(id).await;
+        let operation = self.workspace_operation(id).await;
         let Some(stack) = self.inner.stacks.lock().await.get(id).cloned() else {
             return;
         };
-        self.respawn_requested(&mut *stack.lock().await).await;
+        self.respawn_requested(&mut *stack.lock().await, &operation)
+            .await;
     }
 
     /// A respawn somebody asked for, as opposed to the supervisor's retries,
     /// so its attempt count starts over.
-    async fn respawn_requested(&self, s: &mut StackRuntime) {
-        self.respawn_stack(s, RespawnWindow::Fresh).await;
+    async fn respawn_requested(&self, s: &mut StackRuntime, operation: &OperationGuard) {
+        self.respawn_stack(s, RespawnWindow::Fresh(operation)).await;
     }
 
     /// Restart a workspace the previous image handed over. Its engine kept
@@ -3072,7 +3129,9 @@ impl GatewayState {
             .restart_running(&[id], None, |_| std::future::ready(true))
             .await;
         if let [(_, Err(e))] = restarted.as_slice() {
-            crate::log_legacy!("[Gateway] restart of '{id}' handed over by the reload failed: {e}");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] restart of '{id}' handed over by the reload failed: {e}"
+            );
         }
     }
 
@@ -3089,7 +3148,7 @@ impl GatewayState {
 
     /// A replacement uses the same port and starts behind the owner lock.
     async fn respawn_handed_over(&self, id: &str) {
-        let _operation = self.workspace_operation(id).await;
+        let operation = self.workspace_operation(id).await;
         let stack = self.inner.stacks.lock().await.get(id).cloned();
         let mut runtime = match &stack {
             Some(stack) => Some(stack.lock().await),
@@ -3105,12 +3164,13 @@ impl GatewayState {
         }
         if let Some(s) = runtime.as_deref_mut() {
             self.clear_stop(id);
-            self.respawn_stack(s, RespawnWindow::AlreadyDraining).await;
+            self.respawn_stack(s, RespawnWindow::AlreadyDraining(&operation))
+                .await;
         } else {
             let ws = self.inner.registry.lock().unwrap().get(id).cloned();
             if let Some(ws) = ws {
                 let dir = ws.resolve_dir(self.app_data());
-                let ws = self.relocate_once_stopped(ws, &dir).await;
+                let ws = self.relocate_once_stopped(&operation, ws, &dir).await;
                 self.bring_up_engine(ws, EngineStart::ReplaceDraining).await;
             }
         }
@@ -3150,7 +3210,9 @@ impl GatewayState {
     fn still_handed_over(&self, id: &str) -> bool {
         let waiting = self.inner.handed_over.lock().unwrap().contains(id);
         if !waiting {
-            crate::log_legacy!("[Gateway] '{id}' was stopped during the reload; not restarting it");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] '{id}' was stopped during the reload; not restarting it"
+            );
         }
         waiting
     }
@@ -3159,7 +3221,9 @@ impl GatewayState {
     fn take_handed_over(&self, id: &str) -> bool {
         let taken = self.inner.handed_over.lock().unwrap().remove(id);
         if !taken {
-            crate::log_legacy!("[Gateway] '{id}' was stopped during the reload; not restarting it");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] '{id}' was stopped during the reload; not restarting it"
+            );
         }
         taken
     }
@@ -3173,11 +3237,13 @@ impl GatewayState {
             self.take_handed_over(id);
             return;
         }
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] '{id}' was not adopted within {HANDOVER_ADOPT_WAIT:?}; replacing its engine"
         );
         let Some(ws) = self.inner.registry.lock().unwrap().get(id).cloned() else {
-            crate::log_legacy!("[Gateway] handed-over workspace '{id}' is no longer registered");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] handed-over workspace '{id}' is no longer registered"
+            );
             return;
         };
         let dir = ws.resolve_dir(self.app_data());
@@ -3209,7 +3275,9 @@ impl GatewayState {
         drains: BTreeMap<String, stack::EngineDrain>,
     ) -> HashSet<String> {
         if let Err(error) = self.recover_archive_storage() {
-            crate::log_legacy!("[Gateway] archive restore recovery needs attention: {error}");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] archive restore recovery needs attention: {error}"
+            );
         }
         self.relocate_legacy_workspaces().await;
         let snapshot_recovery = self.recover_snapshot_restores().await;
@@ -3230,7 +3298,7 @@ impl GatewayState {
         if !restore.is_empty() {
             let mut ids: Vec<&str> = restore.iter().map(String::as_str).collect();
             ids.sort_unstable();
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] restoring {} workspace(s) the last shutdown stopped: {}",
                 ids.len(),
                 ids.join(", ")
@@ -3255,7 +3323,7 @@ impl GatewayState {
                         _ => FoundEngine::None,
                     };
                     if keyless_until_respawned(found, probe.calls_gateway_over_tls) {
-                        crate::log_legacy!(
+                        lucidos_gateway_base::log_legacy!(
                             "[Gateway] '{}' runs an engine older than the https loopback, so it \
                          is respawned once idle",
                             ws.id
@@ -3283,7 +3351,7 @@ impl GatewayState {
         self.start_holding_operation(id, operation).await;
     }
 
-    async fn start_holding_operation(&self, id: &str, operation: tokio::sync::OwnedMutexGuard<()>) {
+    async fn start_holding_operation(&self, id: &str, operation: OperationGuard) {
         if self.snapshot_restore_blocks(id) {
             return;
         }
@@ -3291,30 +3359,13 @@ impl GatewayState {
             return;
         }
         if self.defer_start_to_reload(id) || self.inner.handed_over.lock().unwrap().contains(id) {
-            crate::log_legacy!("[Gateway] '{id}' starts on the new gateway image, not this one");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] '{id}' starts on the new gateway image, not this one"
+            );
             return;
         }
-        let ws = self.inner.registry.lock().unwrap().get(id).cloned();
-        let _operation = if let Some(ws) =
-            ws.filter(|ws| crate::workspace_storage::legacy_relative_dir(ws).is_some())
-        {
-            self.start_cluster_for_relocation().await;
-            let state = self.clone();
-            match tokio::task::spawn_blocking(move || {
-                // A skip is logged and reported; the start goes ahead in place.
-                let _ = state.retry_relocation(&ws);
-                operation
-            })
-            .await
-            {
-                Ok(operation) => operation,
-                Err(error) => {
-                    crate::log_legacy!("[Gateway] '{id}' relocation worker failed: {error}");
-                    return;
-                }
-            }
-        } else {
-            operation
+        let Some(_operation) = self.relocate_before_start(id, operation).await else {
+            return;
         };
         {
             let mut starting = self.inner.starting.lock().await;
@@ -3324,7 +3375,7 @@ impl GatewayState {
         }
         let ws = self.inner.registry.lock().unwrap().get(id).cloned();
         if let Some(ws) = ws {
-            crate::log_legacy!("[Gateway] lazy-starting '{}' on demand", id);
+            lucidos_gateway_base::log_legacy!("[Gateway] lazy-starting '{}' on demand", id);
             self.bring_up(ws).await;
         }
         self.inner.starting.lock().await.remove(id);
@@ -3422,11 +3473,7 @@ impl GatewayState {
         self.adopt_holding_operation(ws, operation).await;
     }
 
-    async fn adopt_holding_operation(
-        &self,
-        ws: Workspace,
-        _operation: tokio::sync::OwnedMutexGuard<()>,
-    ) {
+    async fn adopt_holding_operation(&self, ws: Workspace, _operation: OperationGuard) {
         if self.snapshot_restore_blocks(&ws.id) {
             return;
         }
@@ -3451,12 +3498,12 @@ impl GatewayState {
             return;
         }
         {
-            let _guard = self.inner.pg_lock.lock().await;
+            let _guard = self.inner.storage.pg_lock.lock().await;
             if let Err(error) =
-                postgres::secure_running_cluster(&self.inner.pg_backend, self.app_data())
+                postgres::secure_running_cluster(&self.inner.storage.pg_backend, self.app_data())
             {
                 let reason = format!("Could not secure database authentication: {}. Retry or use Switch to new version for this workspace.", error.message);
-                crate::log_legacy!("[Gateway] {}", reason);
+                lucidos_gateway_base::log_legacy!("[Gateway] {}", reason);
                 self.set_boot_failure(&ws.id, BootFailure::retrying(&reason, 1, RESTART_CAP));
                 self.inner.starting.lock().await.remove(&ws.id);
                 return;
@@ -3486,13 +3533,16 @@ impl GatewayState {
         // Already up, so there is no boot window to narrate and nothing failed.
         self.clear_boot_phase(&ws.id);
         self.clear_boot_failure(&ws.id);
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] adopted the engine already running for '{}' on :{}",
             ws.id,
             ws.port
         );
-        if matches!(self.inner.pg_backend, postgres::PgBackend::Embedded { .. }) {
-            crate::log_legacy!(
+        if matches!(
+            self.inner.storage.pg_backend,
+            postgres::PgBackend::Embedded { .. }
+        ) {
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] embedded Postgres requires passwords. If an older adopted engine loses database access, use Switch to new version for that workspace."
             );
         }
@@ -3556,7 +3606,7 @@ impl GatewayState {
             .iter()
             .find(|w| w.id != ws.id && w.port == port)
         {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] '{}' stays on its old port {}: port {port} belongs to '{}'",
                 ws.id,
                 ws.port,
@@ -3566,7 +3616,7 @@ impl GatewayState {
         }
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         if let Err(e) = lucidos_loopback_listener::bind(&[target]) {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] '{}' stays on its old port {}: port {port} is not free ({e})",
                 ws.id,
                 ws.port
@@ -3577,8 +3627,8 @@ impl GatewayState {
             return ws;
         };
         let old = std::mem::replace(&mut entry.port, port);
-        if let Err(e) = reg.save(&self.inner.registry_path) {
-            crate::log_legacy!(
+        if let Err(e) = reg.save(&self.inner.storage.registry_path) {
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] could not save the move of '{}' to port {port}: {e}",
                 ws.id
             );
@@ -3587,7 +3637,7 @@ impl GatewayState {
             }
             return ws;
         }
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] moved '{}' from its old dev port {old} to {port} (ADR 0821)",
             ws.id
         );
@@ -3620,7 +3670,7 @@ impl GatewayState {
         let created = lucidos_home::ensure_storage_root(&resolved_dir)
             .and_then(|()| std::fs::create_dir_all(resolved_dir.join("data")));
         if let Err(e) = created {
-            crate::log_legacy!("[Gateway] {} create dir failed: {}", ws.id, e);
+            lucidos_gateway_base::log_legacy!("[Gateway] {} create dir failed: {}", ws.id, e);
         }
 
         let stack = match self.provision_and_start(&ws, &resolved_dir, start).await {
@@ -3643,7 +3693,11 @@ impl GatewayState {
                 row_subscription: Default::default(),
             },
             Err(e) => {
-                crate::log_legacy!("[Gateway] workspace '{}' failed to start: {}", ws.id, e);
+                lucidos_gateway_base::log_legacy!(
+                    "[Gateway] workspace '{}' failed to start: {}",
+                    ws.id,
+                    e
+                );
                 // This was attempt 1 of the budget.
                 let attempts = 1;
                 let latch = self.record_provision_failure(&ws.id, &e, attempts)
@@ -3677,7 +3731,7 @@ impl GatewayState {
 
         self.set_route(&ws.id, self.engine_address_of(&ws));
         self.install_stack(&ws.id, stack).await;
-        crate::log_legacy!("[Gateway] workspace '{}' engine on :{}", ws.id, ws.port);
+        lucidos_gateway_base::log_legacy!("[Gateway] workspace '{}' engine on :{}", ws.id, ws.port);
     }
 
     /// Put a stack in the map under `id`, tearing down whatever engine that slot
@@ -3701,7 +3755,7 @@ impl GatewayState {
             .await
             .insert(id.to_string(), Arc::new(AsyncMutex::new(stack)));
         if let Some(old) = displaced {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] '{}' already had a running stack, stopping the displaced engine",
                 id
             );
@@ -3790,7 +3844,10 @@ impl GatewayState {
             .await
                 == ProbeOutcome::Healthy
         {
-            crate::log_legacy!("[Gateway] re-adopting healthy engine for '{}'", ws.id);
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] re-adopting healthy engine for '{}'",
+                ws.id
+            );
             // Already up — no boot window to narrate, and nothing failed.
             self.clear_boot_phase(&ws.id);
             self.clear_boot_failure(&ws.id);
@@ -3913,8 +3970,12 @@ impl GatewayState {
         if let Some(message) = self.cleanup_failure(&id) {
             return Err(ApiError::conflict(message).unchanged());
         }
-        crate::workspace_storage::require_unreserved_archive_address(self.app_data(), &id, None)
-            .map_err(|e| ApiError::conflict(e.to_string()).unchanged())?;
+        lucidos_gateway_storage::workspace_storage::require_unreserved_archive_address(
+            self.app_data(),
+            &id,
+            None,
+        )
+        .map_err(|e| ApiError::conflict(e.to_string()).unchanged())?;
         let port = reg
             .allocate_port()
             .map_err(|e| ApiError::internal(e.to_string()).unchanged())?;
@@ -3924,7 +3985,7 @@ impl GatewayState {
             .map_err(|e| ApiError::internal(e.to_string()).unchanged())?;
         if let Err(e) = directory
             .record(&mut ws, &self.inner.gateway_id)
-            .and_then(|()| reg.add_and_save(ws.clone(), &self.inner.registry_path))
+            .and_then(|()| reg.add_and_save(ws.clone(), &self.inner.storage.registry_path))
         {
             directory.cleanup();
             return Err(ApiError::internal(e.to_string()).unchanged());
@@ -3936,33 +3997,41 @@ impl GatewayState {
         &self,
         id: &str,
         registry: &Registry,
-    ) -> Result<crate::workspace_storage::AllocatedDirectory, BoxError> {
-        let root = crate::workspace_storage::prepare_root(
-            &self.inner.workspaces_root,
+    ) -> Result<lucidos_gateway_storage::workspace_storage::AllocatedDirectory, BoxError> {
+        let root = lucidos_gateway_storage::workspace_storage::prepare_root(
+            &self.inner.storage.workspaces_root,
             self.app_data(),
-            self.inner.relocated_private.as_deref(),
+            self.inner.storage.relocated_private.as_deref(),
         )?;
-        if !self.inner.registry_path.try_exists()? {
-            registry.save(&self.inner.registry_path)?;
+        if !self.inner.storage.registry_path.try_exists()? {
+            registry.save(&self.inner.storage.registry_path)?;
         }
         let peers = self.storage_peer_paths()?;
-        let resources =
-            crate::cleanup::registered_resources(&registry.workspaces, self.app_data(), &peers)?;
+        let resources = lucidos_gateway_storage::cleanup::registered_resources(
+            &registry.workspaces,
+            self.app_data(),
+            &peers,
+        )?;
         let reserved = resources.reserved_children(&root)?;
-        crate::workspace_storage::mark_install(self.app_data())?;
-        crate::workspace_storage::AllocatedDirectory::allocate(&root, id, &reserved)
+        lucidos_gateway_storage::workspace_storage::mark_install(self.app_data())?;
+        lucidos_gateway_storage::workspace_storage::AllocatedDirectory::allocate(
+            &root, id, &reserved,
+        )
     }
 
-    fn storage_peer_paths(&self) -> Result<Vec<PathBuf>, BoxError> {
-        crate::workspace_storage::peer_registry_paths(self.app_data(), self.install_inventory())
+    pub(crate) fn storage_peer_paths(&self) -> Result<Vec<PathBuf>, BoxError> {
+        lucidos_gateway_storage::workspace_storage::peer_registry_paths(
+            self.app_data(),
+            self.install_inventory(),
+        )
     }
 
     fn recover_archive_storage(&self) -> Result<(), BoxError> {
         let _publication =
-            cleanup_actions::ResourcePublicationLock::acquire(&self.inner.snapshot_home)?;
-        crate::workspace_storage::recover_archive_restore(
+            cleanup_actions::ResourcePublicationLock::acquire(&self.inner.storage.snapshot_home)?;
+        lucidos_gateway_storage::workspace_storage::recover_archive_restore(
             self.app_data(),
-            &self.inner.workspaces_root,
+            &self.inner.storage.workspaces_root,
             &self.inner.registry.lock().unwrap(),
             &self.inner.gateway_id,
         )
@@ -4052,7 +4121,7 @@ impl GatewayState {
         if let Some(message) = workspace_relocation::blocked(self.app_data(), &id) {
             return Err(ApiError::conflict(message));
         }
-        crate::workspace_storage::require_unreserved_archive_address(
+        lucidos_gateway_storage::workspace_storage::require_unreserved_archive_address(
             self.app_data(),
             &id,
             Some(dir),
@@ -4199,7 +4268,7 @@ impl GatewayState {
             // autostart all do. Release it first and a concurrent delete lands
             // between the two. This call would then persist a registry without
             // the entry it is about to report as adopted.
-            reg.save(&self.inner.registry_path)
+            reg.save(&self.inner.storage.registry_path)
                 .map_err(|e| ApiError::internal(e.to_string()))?;
             entry
         };
@@ -4212,7 +4281,7 @@ impl GatewayState {
             s.ws.autostart = ws.autostart;
             s.ws.cleanup = ws.cleanup.clone();
         }
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] adopted '{}' at {} on port {} (autostart {}, no engine started)",
             ws.id,
             dir.display(),
@@ -4306,7 +4375,7 @@ impl GatewayState {
             return;
         };
         if let Err(error) = &outcome {
-            crate::log_legacy!("[Gateway] restore '{id}' failed: {error}");
+            lucidos_gateway_base::log_legacy!("[Gateway] restore '{id}' failed: {error}");
         }
         st.unread.push(RestoreResult {
             result_id,
@@ -4315,7 +4384,7 @@ impl GatewayState {
             outcome,
         });
         if let Err(error) = PickerRestore::save(self.app_data(), &st.unread) {
-            crate::log_legacy!("[Gateway] {error:?}");
+            lucidos_gateway_base::log_legacy!("[Gateway] {error:?}");
             let warning = "The gateway could not save this restore result for its next launch.";
             if let Some(result) = st.unread.last_mut() {
                 match &mut result.outcome {
@@ -4455,7 +4524,7 @@ impl GatewayState {
         let _publication = self
             .resource_publication_lock()
             .map_err(|e| format!("{e:?}"))?;
-        use crate::workspace_storage as storage;
+        use lucidos_gateway_storage::workspace_storage as storage;
         storage::require_no_pending_archive_restore(self.app_data()).map_err(|e| e.to_string())?;
         if let Some(message) = self.cleanup_failure(&ws.id) {
             return Err(message.into());
@@ -4466,7 +4535,7 @@ impl GatewayState {
         let cleanup = || {
             if directory.cleanup() {
                 if let Err(error) = storage::clear_archive_restore(self.app_data()) {
-                    crate::log_legacy!(
+                    lucidos_gateway_base::log_legacy!(
                         "[Gateway] could not clear archive restore journal: {error}"
                     );
                 }
@@ -4487,9 +4556,9 @@ impl GatewayState {
         // backend, restart the cluster on a new port between the two steps.
         // So spawn the engine directly here rather than calling `bring_up`.
         let provisioned = {
-            let _guard = self.inner.pg_lock.lock().await;
+            let _guard = self.inner.storage.pg_lock.lock().await;
             postgres::ensure(
-                &self.inner.pg_backend,
+                &self.inner.storage.pg_backend,
                 &ws.id,
                 self.app_data(),
                 postgres::DatabaseStartup::Restore,
@@ -4524,20 +4593,27 @@ impl GatewayState {
                     .registry
                     .lock()
                     .unwrap()
-                    .add_and_save(ws.clone(), &self.inner.registry_path)
+                    .add_and_save(ws.clone(), &self.inner.storage.registry_path)
             });
         if let Err(e) = published {
             prov.handle.teardown();
             cleanup();
             return Err(format!("register workspace: {e}"));
         }
-        if let Err(error) =
-            std::fs::File::open(self.inner.registry_path.parent().expect("registry parent"))
-                .and_then(|file| file.sync_all())
-                .map_err(BoxError::from)
-                .and_then(|()| storage::clear_archive_restore(self.app_data()))
+        if let Err(error) = std::fs::File::open(
+            self.inner
+                .storage
+                .registry_path
+                .parent()
+                .expect("registry parent"),
+        )
+        .and_then(|file| file.sync_all())
+        .map_err(BoxError::from)
+        .and_then(|()| storage::clear_archive_restore(self.app_data()))
         {
-            crate::log_legacy!("[Gateway] could not finish archive restore publication: {error}");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] could not finish archive restore publication: {error}"
+            );
         }
 
         // Spawn the engine on the already-restored database. Its construction
@@ -4566,11 +4642,15 @@ impl GatewayState {
                 };
                 self.set_route(&ws.id, self.engine_address_of(&ws));
                 self.install_stack(&ws.id, stack).await;
-                crate::log_legacy!("[Gateway] restored '{}' engine on :{}", ws.id, ws.port);
+                lucidos_gateway_base::log_legacy!(
+                    "[Gateway] restored '{}' engine on :{}",
+                    ws.id,
+                    ws.port
+                );
             }
             Err(e) => {
                 self.clear_boot_phase(&ws.id);
-                crate::log_legacy!(
+                lucidos_gateway_base::log_legacy!(
                     "[Gateway] restored '{}' but engine spawn failed ({}) — left registered (stopped)",
                     ws.id,
                     e
@@ -4663,9 +4743,9 @@ impl GatewayState {
         if self.inner.snapshot_test.lock().unwrap().is_some() {
             return Err(ProvisionError::transient("fixture provisioning failed"));
         }
-        let _guard = self.inner.pg_lock.lock().await;
+        let _guard = self.inner.storage.pg_lock.lock().await;
         postgres::ensure(
-            &self.inner.pg_backend,
+            &self.inner.storage.pg_backend,
             &ws.id,
             self.app_data(),
             postgres::DatabaseStartup::Open {
@@ -4676,8 +4756,8 @@ impl GatewayState {
     }
 
     async fn teardown_postgres(&self, ws: &Workspace) -> Result<(), BoxError> {
-        let _guard = self.inner.pg_lock.lock().await;
-        postgres::teardown_workspace(&self.inner.pg_backend, &ws.id, self.app_data()).await
+        let _guard = self.inner.storage.pg_lock.lock().await;
+        postgres::teardown_workspace(&self.inner.storage.pg_backend, &ws.id, self.app_data()).await
     }
 
     /// Rename edits the display name only, in the registry and the runtime. No
@@ -4700,7 +4780,7 @@ impl GatewayState {
                 ApiError::bad_request(format!("workspace '{id}' not found")).unchanged()
             })?;
             ws.name = name.to_string();
-            reg.save(&self.inner.registry_path)
+            reg.save(&self.inner.storage.registry_path)
                 .map_err(|e| ApiError::internal(e.to_string()))?;
         }
         // Map lock released before the stack lock, as everywhere else here.
@@ -4708,7 +4788,7 @@ impl GatewayState {
         if let Some(stack) = stack {
             stack.lock().await.ws.name = name.to_string();
         }
-        crate::log_legacy!("[Gateway] renamed '{}' -> '{}'", id, name);
+        lucidos_gateway_base::log_legacy!("[Gateway] renamed '{}' -> '{}'", id, name);
         Ok(())
     }
 
@@ -4749,7 +4829,9 @@ impl GatewayState {
                 scheduled.merge([(id.to_string(), Handover::Start)]);
             }) {
                 Ok(()) => return,
-                Err(e) => crate::log_legacy!("[Gateway] starting on the current image: {e}"),
+                Err(e) => lucidos_gateway_base::log_legacy!(
+                    "[Gateway] starting on the current image: {e}"
+                ),
             }
         }
         // Route through the guarded `lazy_start` so a concurrent
@@ -4819,7 +4901,7 @@ impl GatewayState {
             if moves_first {
                 handover.push((id.to_string(), operation, s));
             } else {
-                self.respawn_requested(&mut s).await;
+                self.respawn_requested(&mut s, &operation).await;
                 outcomes.push((id.to_string(), Ok(true)));
             }
         }
@@ -4839,9 +4921,9 @@ impl GatewayState {
         }) {
             Ok(()) => outcomes.extend(handover.into_iter().map(|(id, ..)| (id, Ok(true)))),
             Err(e) => {
-                crate::log_legacy!("[Gateway] restarting on the current image: {e}");
-                for (id, _operation, mut s) in handover {
-                    self.respawn_requested(&mut s).await;
+                lucidos_gateway_base::log_legacy!("[Gateway] restarting on the current image: {e}");
+                for (id, operation, mut s) in handover {
+                    self.respawn_requested(&mut s, &operation).await;
                     outcomes.push((id, Ok(true)));
                 }
             }
@@ -4956,7 +5038,7 @@ impl GatewayState {
         }
         self.clear_runtime_state(id);
         self.badge_events().notify_local();
-        crate::log_legacy!("[Gateway] stopped '{}' (kept in registry)", id);
+        lucidos_gateway_base::log_legacy!("[Gateway] stopped '{}' (kept in registry)", id);
         Ok(())
     }
 
@@ -4969,7 +5051,7 @@ impl GatewayState {
                 ApiError::not_found(format!("workspace '{id}' not found")).unchanged()
             })?;
             ws.autostart = enabled;
-            reg.save(&self.inner.registry_path)
+            reg.save(&self.inner.storage.registry_path)
                 .map_err(|e| ApiError::internal(e.to_string()))?;
         }
         // Keep a running stack's copy in sync so a later respawn carries it.
@@ -4979,7 +5061,7 @@ impl GatewayState {
         if let Some(stack) = stack {
             stack.lock().await.ws.autostart = enabled;
         }
-        crate::log_legacy!("[Gateway] '{}' autostart = {}", id, enabled);
+        lucidos_gateway_base::log_legacy!("[Gateway] '{}' autostart = {}", id, enabled);
         Ok(())
     }
 
@@ -5017,7 +5099,7 @@ impl GatewayState {
         authority: DeleteAuthority<'_>,
     ) -> Result<(), ApiError> {
         self.delete_workspace_authorized_with_observation(id, authority, |database| async move {
-            let backend = self.inner.pg_backend.clone();
+            let backend = self.inner.storage.pg_backend.clone();
             let home = self.app_data().to_owned();
             tokio::task::spawn_blocking(move || {
                 postgres::cleanup_database_exists(&backend, &home, &database)
@@ -5027,7 +5109,7 @@ impl GatewayState {
         .await
     }
 
-    async fn delete_workspace_authorized_with_observation<F, Fut>(
+    pub(crate) async fn delete_workspace_authorized_with_observation<F, Fut>(
         &self,
         id: &str,
         authority: DeleteAuthority<'_>,
@@ -5049,9 +5131,11 @@ impl GatewayState {
         let _publication = self
             .resource_publication_lock()
             .map_err(ApiError::unchanged)?;
-        if let Some((mut entry, root)) =
-            crate::trash::Entry::find_workspace(&self.app_data().join("deleted"), &ws)
-                .map_err(|e| ApiError::conflict(e.to_string()).unchanged())?
+        if let Some((mut entry, root)) = lucidos_gateway_storage::trash::Entry::find_workspace(
+            &self.app_data().join("deleted"),
+            &ws,
+        )
+        .map_err(|e| ApiError::conflict(e.to_string()).unchanged())?
         {
             let audit = entry.audit.clone().ok_or_else(|| {
                 ApiError::conflict(
@@ -5074,7 +5158,7 @@ impl GatewayState {
                 .completed(self.app_data())
                 .map_err(|e| ApiError::conflict(e.to_string()));
         }
-        let audit = crate::cleanup_audit::Audit::begin(self.app_data(), id, actor)
+        let audit = lucidos_gateway_base::cleanup_audit::Audit::begin(self.app_data(), id, actor)
             .map_err(|e| ApiError::conflict(e.to_string()))?;
         self.delete_confirmed_workspace(&ws, &audit)
             .await
@@ -5084,10 +5168,10 @@ impl GatewayState {
             .map_err(|e| ApiError::conflict(e.to_string()))
     }
 
-    async fn delete_confirmed_workspace(
+    pub(crate) async fn delete_confirmed_workspace(
         &self,
         ws: &Workspace,
-        audit: &crate::cleanup_audit::Audit,
+        audit: &lucidos_gateway_base::cleanup_audit::Audit,
     ) -> Result<(), BoxError> {
         self.delete_confirmed_workspace_with_peers(ws, audit, &self.cleanup_peer_paths())
             .await
@@ -5096,7 +5180,7 @@ impl GatewayState {
     async fn delete_confirmed_workspace_with_peers(
         &self,
         ws: &Workspace,
-        audit: &crate::cleanup_audit::Audit,
+        audit: &lucidos_gateway_base::cleanup_audit::Audit,
         peers: &[PathBuf],
     ) -> Result<(), BoxError> {
         let id = ws.id.as_str();
@@ -5106,16 +5190,21 @@ impl GatewayState {
         let dir = ws.resolve_dir(self.app_data());
         self.require_unowned_by_others(ws, &dir, peers)?;
         let _owner = self.stop_for_deletion(id, &dir).await?;
-        let backend = self.inner.pg_backend.clone();
+        let backend = self.inner.storage.pg_backend.clone();
         let app_data = self.app_data().to_owned();
         let workspace = ws.clone();
         let (mut entry, root) = tokio::task::spawn_blocking(move || {
-            crate::trash::Entry::prepare(&app_data.join("deleted"), &workspace, dir, |path| {
-                if workspace.cleanup.backs_up_database_on_delete() {
-                    postgres::cleanup_dump(&backend, &app_data, &workspace.id, path)?;
-                }
-                Ok(())
-            })
+            lucidos_gateway_storage::trash::Entry::prepare(
+                &app_data.join("deleted"),
+                &workspace,
+                dir,
+                |path| {
+                    if workspace.cleanup.backs_up_database_on_delete() {
+                        postgres::cleanup_dump(&backend, &app_data, &workspace.id, path)?;
+                    }
+                    Ok(())
+                },
+            )
         })
         .await??;
         entry.audit = Some(audit.clone());
@@ -5131,9 +5220,9 @@ impl GatewayState {
 
     /// A requested restart is a legacy workspace's chance to move: the old
     /// engine exits first, then the new one starts at the moved path.
-    async fn move_stack_once_stopped(&self, s: &mut StackRuntime) {
+    async fn move_stack_once_stopped(&self, s: &mut StackRuntime, operation: &OperationGuard) {
         let moved = self
-            .relocate_once_stopped(s.ws.clone(), &s.resolved_dir)
+            .relocate_once_stopped(operation, s.ws.clone(), &s.resolved_dir)
             .await;
         let dir = moved.resolve_dir(self.app_data());
         if dir != s.resolved_dir {
@@ -5145,15 +5234,17 @@ impl GatewayState {
 
     /// Replace an engine after a restart request or a supervisor-observed exit.
     /// Ensure the database again and record provisioning or spawn failures.
-    async fn respawn_stack(&self, s: &mut StackRuntime, window: RespawnWindow) {
+    async fn respawn_stack(&self, s: &mut StackRuntime, window: RespawnWindow<'_>) {
         let first_boot = matches!(window, RespawnWindow::Preserve)
             && self.retryable_snapshot_first_boot(&s.ws.id).is_some();
         if !first_boot && self.snapshot_restore_blocks(&s.ws.id) {
             return;
         }
         match window {
-            RespawnWindow::Fresh | RespawnWindow::AlreadyDraining | RespawnWindow::Refresh => {
-                if !matches!(window, RespawnWindow::AlreadyDraining) {
+            RespawnWindow::Fresh(_)
+            | RespawnWindow::AlreadyDraining(_)
+            | RespawnWindow::Refresh => {
+                if !matches!(window, RespawnWindow::AlreadyDraining(_)) {
                     let sigusr1_at_ms = stop_engine_process(s).sigusr1_at_ms;
                     if let Some(span) = self.inner.restart_spans.lock().unwrap().get_mut(&s.ws.id) {
                         span.sigusr1_at_ms = sigusr1_at_ms;
@@ -5169,8 +5260,8 @@ impl GatewayState {
                 self.set_boot_phase(&s.ws.id, BootPhase::ProvisioningDatabase);
             }
         }
-        if window.moves_legacy_workspace() {
-            self.move_stack_once_stopped(s).await;
+        if let Some(operation) = window.moves_legacy_workspace() {
+            self.move_stack_once_stopped(s, operation).await;
         }
         s.stop_row_subscription();
         s.last_spawn = Some(Instant::now());
@@ -5205,14 +5296,18 @@ impl GatewayState {
                 s.keeper = EngineKeeper::Gateway;
                 s.health = Health::Booting;
                 s.last_error = None;
-                crate::log_legacy!(
+                lucidos_gateway_base::log_legacy!(
                     "[Gateway] respawned '{}' (attempt {})",
                     s.ws.id,
                     s.restart_attempts
                 );
             }
             Err(e) => {
-                crate::log_legacy!("[Gateway] respawn of '{}' failed: {}", s.ws.id, e);
+                lucidos_gateway_base::log_legacy!(
+                    "[Gateway] respawn of '{}' failed: {}",
+                    s.ws.id,
+                    e
+                );
                 // Recorded like the first attempt's, so the splash names the
                 // cause and the give-up restates it.
                 let e = spawn_failure(e);
@@ -5329,7 +5424,7 @@ impl GatewayState {
                 self.clear_boot_phase(&t.id);
                 self.clear_boot_failure(&t.id);
                 if rekey_due(t.awaits_rekey, idle) {
-                    crate::log_legacy!(
+                    lucidos_gateway_base::log_legacy!(
                         "[Gateway] re-keying '{}': it was adopted with no stamp key, so its \
                          devices read as unattested, and it runs no turn",
                         t.id
@@ -5338,7 +5433,7 @@ impl GatewayState {
                 } else if stream_respawn_due(t.may_respawn_for_stream, probe.event_filter, idle)
                     && !self.snapshot_restore_blocks(&t.id)
                 {
-                    crate::log_legacy!(
+                    lucidos_gateway_base::log_legacy!(
                         "[Gateway] respawning '{}': its engine is older than the row stream, \
                          and it runs no turn",
                         t.id
@@ -5402,7 +5497,7 @@ impl GatewayState {
                     );
                     // It doubles as the picker's health-dot tooltip.
                     s.last_error = Some(kept.message());
-                    crate::log_legacy!(
+                    lucidos_gateway_base::log_legacy!(
                         "[Gateway] '{}' marked unhealthy after {} attempts{}",
                         t.id,
                         s.restart_attempts,
@@ -5429,13 +5524,13 @@ impl GatewayState {
                         if let Err(e) = lucidos_diagnostic_log::fault::Inbox::new(&t.dir)
                             .record(lucidos_diagnostic_log::fault::FaultKind::EngineCrash)
                         {
-                            crate::log_legacy!(
+                            lucidos_gateway_base::log_legacy!(
                                 "[InternalFault] could not queue engine crash: {}",
                                 e
                             );
                         }
                     }
-                    crate::log_legacy!(
+                    lucidos_gateway_base::log_legacy!(
                         "[Gateway] respawning '{}' after {} missed probe(s) (outcome={:?}, alive={})",
                         t.id,
                         s.health_misses,
@@ -5452,7 +5547,7 @@ impl GatewayState {
                     // order this loop already uses above.
                     self.inner.stacks.lock().await.remove(&t.id);
                     self.clear_runtime_state(&t.id);
-                    crate::log_legacy!(
+                    lucidos_gateway_base::log_legacy!(
                         "[Gateway] released '{}': the engine it was adopted with is gone, \
                          and the gateway does not replace one it did not start",
                         t.id
@@ -5779,7 +5874,7 @@ fn resolve_static_dir(dir: Option<PathBuf>, packaged: bool) -> Result<Option<Pat
                     )
                     .into());
                 }
-                crate::log_legacy!(
+                lucidos_gateway_base::log_legacy!(
                     "[Gateway] LUCIDOS_STATIC_DIR {} has no index.html yet — picker unavailable \
                      until the frontend build completes",
                     dir.display()
@@ -5834,13 +5929,13 @@ pub async fn run(
     // Held as a `run()` local for this gateway's whole life. First, so a loser
     // never loads the registry, probes an engine or reclaims one (ADR 0438).
     let Some(_owner_lock) = claim_data_dir(&app_data, inherited_lock_fd.as_deref())? else {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] another gateway already owns {}, so this one exits",
             app_data.display()
         );
         return Ok(RunOutcome::AlreadyRunning);
     };
-    crate::diagnostic_log::start(&app_data)?;
+    lucidos_gateway_base::diagnostic_log::start(&app_data)?;
     let registry_path = registry::registry_path(&app_data);
     // The dev default, and only the no-env fallback: both real launch paths
     // pass `LUCIDOS_API_PORT`. Dev injects 5251 and the packaged app 5252, so
@@ -5859,7 +5954,7 @@ pub async fn run(
     let has_desktop_client = cfg!(target_os = "macos")
         && packaged
         && disposable.is_none()
-        && crate::diagnostic_log::owns_client_data(
+        && lucidos_gateway_base::diagnostic_log::owns_client_data(
             &app_data,
             desktop_data.as_deref().map(Path::new),
         );
@@ -5892,22 +5987,22 @@ pub async fn run(
         network.gateway_bind.as_deref(),
     );
     let pg_backend = PgBackend::from_env()?;
-    crate::log!("[Gateway] Lucidos workspace gateway starting...");
-    crate::log_legacy!("[Gateway] app-data: {}", app_data.display());
-    crate::log_legacy!("[Gateway] registry: {}", registry_path.display());
-    crate::log_legacy!("[Gateway] engine binary: {}", engine_bin.display());
-    crate::log_legacy!(
+    lucidos_gateway_base::log!("[Gateway] Lucidos workspace gateway starting...");
+    lucidos_gateway_base::log_legacy!("[Gateway] app-data: {}", app_data.display());
+    lucidos_gateway_base::log_legacy!("[Gateway] registry: {}", registry_path.display());
+    lucidos_gateway_base::log_legacy!("[Gateway] engine binary: {}", engine_bin.display());
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] static dir: {}",
         static_dir
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(none — picker unavailable)".to_string())
     );
-    crate::log_legacy!(
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] gateway bind: {}",
         net_config::bind_scope_label(&gateway_bind_choice)
     );
-    crate::log_legacy!("[Gateway] postgres backend: {:?}", pg_backend);
+    lucidos_gateway_base::log_legacy!("[Gateway] postgres backend: {:?}", pg_backend);
 
     let mut registry = Registry::load(&registry_path)?;
     // Packaged only. Dev seeds `autostart: false` deliberately, so migrating
@@ -5915,12 +6010,14 @@ pub async fn run(
     // failed save is logged rather than fatal, and retries next boot.
     if packaged {
         if let Some(changed) = registry.migrate_to_current() {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] registry migrated to v{REGISTRY_VERSION}: {changed} workspace(s) now \
                  start with the background service (change it per workspace in the picker)"
             );
             if let Err(e) = registry.save(&registry_path) {
-                crate::log_legacy!("[Gateway] could not save the migrated registry: {e}");
+                lucidos_gateway_base::log_legacy!(
+                    "[Gateway] could not save the migrated registry: {e}"
+                );
             }
         }
     }
@@ -5938,27 +6035,32 @@ pub async fn run(
     // the log once, and the device cut below then revokes what it carried.
     let legacy_devices = auth::legacy_paired_devices_path();
     let (event_log, mut directory, opened) =
-        crate::gateway_event_log::open(&app_data, legacy_devices.as_deref())?;
+        lucidos_gateway_base::gateway_event_log::open(&app_data, legacy_devices.as_deref())?;
     match opened {
-        crate::gateway_event_log::Opened::Migrated(count) => crate::log_legacy!(
-            "[Gateway] moved {} paired device(s) into the gateway event log at {}",
-            count,
-            event_log.path().display()
-        ),
-        crate::gateway_event_log::Opened::RepairedTornTail => crate::log_legacy!(
-            "[Gateway] cut a torn last line off the gateway event log at {}",
-            event_log.path().display()
-        ),
-        crate::gateway_event_log::Opened::Replayed | crate::gateway_event_log::Opened::Fresh => {}
+        lucidos_gateway_base::gateway_event_log::Opened::Migrated(count) => {
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] moved {} paired device(s) into the gateway event log at {}",
+                count,
+                event_log.path().display()
+            )
+        }
+        lucidos_gateway_base::gateway_event_log::Opened::RepairedTornTail => {
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] cut a torn last line off the gateway event log at {}",
+                event_log.path().display()
+            )
+        }
+        lucidos_gateway_base::gateway_event_log::Opened::Replayed
+        | lucidos_gateway_base::gateway_event_log::Opened::Fresh => {}
     }
     // Before serving, so no pre-https device credential is honoured even once.
-    if let Some(count) = crate::gateway_event_log::cut_devices_once(
+    if let Some(count) = lucidos_gateway_base::gateway_event_log::cut_devices_once(
         &event_log,
         &mut directory,
         &app_data,
         legacy_devices.as_deref(),
     )? {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] loopback moved to https: revoked {count} paired device(s), \
              each pairs again once"
         );
@@ -5967,12 +6069,12 @@ pub async fn run(
         crate::gateway_protocol::paired_gateways_path(&app_data),
     )?;
     let remote_gateways = crate::remote_gateways::RemoteGatewayStore::load(
-        crate::remote_gateways::remote_gateways_path(&app_data),
+        lucidos_gateway_base::auth::remote_gateways_path(&app_data),
     )?;
     let workspace_order = crate::workspace_order::WorkspaceOrderStore::load(
         crate::workspace_order::workspace_order_path(&app_data),
     );
-    crate::log_legacy!(
+    lucidos_gateway_base::log_legacy!(
         "[Gateway] inbound auth ready: {} paired device(s), local token at {}",
         directory.devices.devices.len(),
         auth::local_token_path()
@@ -6002,21 +6104,23 @@ pub async fn run(
     let state =
         GatewayState {
             inner: Arc::new(GatewayInner {
+                storage: lucidos_gateway_storage::storage_state::StorageState::new(
+                    pg_backend,
+                    registry_path,
+                    workspaces_root,
+                    lucidos_home::path().ok_or("Lucidos home unavailable")?,
+                    lucidos_home::private::relocated(),
+                ),
                 #[cfg(test)]
                 engine_address_factory: EngineAddress::for_workspace,
                 device_cookie_name: auth::device_cookie_name(&app_data),
-                #[cfg(test)]
-                relocation_query: Mutex::new(None),
-                relocation_skips: Mutex::default(),
-                gateway_id: crate::gateway_identity::load_or_create(&app_data)?,
+                gateway_id: lucidos_gateway_base::gateway_identity::load_or_create(&app_data)?,
                 restore_uploads: crate::restore_upload::RestoreUploads::new(
                     crate::restore_upload::restore_uploads_path(&app_data),
                 ),
                 restore: RwLock::new(PickerRestore::load(&app_data)?),
                 app_data,
-                workspaces_root,
                 has_desktop_client,
-                registry_path,
                 gateway_port,
                 bind_choice: gateway_bind_choice,
                 local_token,
@@ -6040,9 +6144,7 @@ pub async fn run(
                 certs: Arc::default(),
                 engine_bin,
                 static_dir,
-                pg_backend,
                 packaged,
-                pg_lock: AsyncMutex::new(()),
                 registry: Mutex::new(registry),
                 disposable,
                 stacks: AsyncMutex::new(HashMap::new()),
@@ -6057,10 +6159,8 @@ pub async fn run(
                 control_jobs: Default::default(),
                 #[cfg(test)]
                 snapshot_test: Mutex::new(None),
-                workspace_operations: Mutex::new(HashMap::new()),
+                operation_locks: Default::default(),
                 install_roots,
-                snapshot_home: lucidos_home::path().ok_or("Lucidos home unavailable")?,
-                relocated_private: lucidos_home::private::relocated(),
                 pending_binds: RwLock::new(BTreeSet::new()),
                 public_port: std::sync::OnceLock::new(),
                 exe_path: exe_path.clone(),
@@ -6080,11 +6180,10 @@ pub async fn run(
                     &release_check::Deployment::from_env(packaged, exe_path, release_app_data),
                 ),
                 slowness: slowness::Slowness::default(),
-                cleanup_review: Mutex::new(crate::cleanup::ReviewCache::default()),
-                update_relay: crate::update_relay::UpdateRelay::default(),
+                update_relay: lucidos_gateway_releases::update_relay::UpdateRelay::default(),
             }),
         };
-    crate::log_legacy!("[Gateway] build id: {}", GATEWAY_BUILD_ID);
+    lucidos_gateway_base::log_legacy!("[Gateway] build id: {}", GATEWAY_BUILD_ID);
     state
         .release_check()
         .set_local_origin(lucidos_local_token::client::origin(gateway_port));
@@ -6093,7 +6192,7 @@ pub async fn run(
     // pass at boot, so a support log carries the answer without anybody asking
     // for it. The loud arm fires only on contention, never on coexistence.
     if state.inner.disposable.is_none() {
-        crate::installs::log_boot_summary(&state.install_inventory());
+        lucidos_gateway_base::installs::log_boot_summary(&state.install_inventory());
     }
 
     let handed_over = handover_after_reload(std::env::args().skip(1));
@@ -6237,7 +6336,9 @@ fn loopback_tls() -> Result<tls::LoopbackTls, BoxError> {
         .ok_or("no home directory, so no loopback CA. Set HOME and start again.")?;
     let ca = lucidos_loopback_ca::LoopbackCa::ensure(&dir)?;
     let resolver = lucidos_loopback_ca::LeafResolver::new(ca, |e| {
-        crate::log_legacy!("[Gateway] could not renew the loopback certificate: {e}");
+        lucidos_gateway_base::log_legacy!(
+            "[Gateway] could not renew the loopback certificate: {e}"
+        );
     })?;
     Ok(resolver.into_server_config()?)
 }
@@ -6278,7 +6379,7 @@ fn start_managed_tls(state: &GatewayState, port: u16, bind_choice: &net_config::
         certs.clone(),
         Arc::new(tls::managed::Tailscaled),
         dir,
-        crate::diagnostic_log::legacy,
+        lucidos_gateway_base::diagnostic_log::legacy,
     );
 }
 
@@ -6346,7 +6447,9 @@ pub(crate) fn gateway_router(state: GatewayState) -> Router {
         ))
         .with_state(state);
     let router = if permissive_cors_enabled() {
-        crate::log_legacy!("[Gateway] permissive CORS enabled by LUCIDOS_PERMISSIVE_CORS");
+        lucidos_gateway_base::log_legacy!(
+            "[Gateway] permissive CORS enabled by LUCIDOS_PERMISSIVE_CORS"
+        );
         router.layer(CorsLayer::permissive())
     } else {
         router
@@ -6365,7 +6468,10 @@ async fn disposable_boundary(
     next: axum::middleware::Next,
 ) -> Response {
     if state.inner.disposable.is_some()
-        && !crate::disposable::request_allowed(request.method().as_str(), request.uri().path())
+        && !lucidos_gateway_base::disposable::request_allowed(
+            request.method().as_str(),
+            request.uri().path(),
+        )
     {
         return (StatusCode::FORBIDDEN, "unavailable in disposable mode").into_response();
     }
@@ -6438,7 +6544,9 @@ async fn serve(
         let addr = hook_socket::resolved_bind_addr(hook);
         match std::net::TcpListener::bind(addr) {
             Ok(listener) => {
-                crate::log_legacy!("[Gateway] hook socket listening on http://{addr}");
+                lucidos_gateway_base::log_legacy!(
+                    "[Gateway] hook socket listening on http://{addr}"
+                );
                 let hook_serving = serve_listener(
                     listener,
                     hook_socket::router(state.clone()),
@@ -6447,7 +6555,7 @@ async fn serve(
                 );
                 serving.push(Box::pin(async move {
                     if let Err(e) = hook_serving.await {
-                        crate::log_legacy!(
+                        lucidos_gateway_base::log_legacy!(
                             "[Gateway] the hook socket stopped serving ({e}); \
                              workspaces are unaffected"
                         );
@@ -6455,7 +6563,7 @@ async fn serve(
                     Ok(())
                 }));
             }
-            Err(e) => crate::log_legacy!(
+            Err(e) => lucidos_gateway_base::log_legacy!(
                 "[Gateway] could not bind the hook socket on {addr} ({e}); \
                  webhook deliveries will not be accepted"
             ),
@@ -6484,7 +6592,7 @@ async fn serve(
         let addr = pairing::resolved_public_bind_addr(public);
         match std::net::TcpListener::bind(addr) {
             Ok(listener) => {
-                crate::log_legacy!("[Gateway] public listener on http://{addr}");
+                lucidos_gateway_base::log_legacy!("[Gateway] public listener on http://{addr}");
                 let _ = state.inner.public_port.set(public);
                 let public_serving = Box::pin(
                     axum_server::from_tcp(listener)
@@ -6494,12 +6602,14 @@ async fn serve(
                 );
                 serving.push(Box::pin(async move {
                     if let Err(e) = public_serving.await {
-                        crate::log_legacy!("[Gateway] the public listener stopped serving ({e})");
+                        lucidos_gateway_base::log_legacy!(
+                            "[Gateway] the public listener stopped serving ({e})"
+                        );
                     }
                     Ok(())
                 }));
             }
-            Err(e) => crate::log_legacy!(
+            Err(e) => lucidos_gateway_base::log_legacy!(
                 "[Gateway] could not bind the public listener on {addr} ({e}); \
                  a tunnel on the main port is still judged by its forwarding headers"
             ),
@@ -6540,14 +6650,17 @@ fn bind_required_and_log(
 ) -> std::io::Result<Vec<std::net::TcpListener>> {
     let bound = lucidos_loopback_listener::bind(required)?;
     if let Some(e) = &bound.ipv6_loopback_unavailable {
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] {}",
             lucidos_loopback_listener::describe_unavailable(bound.port().unwrap_or(port), e)
         );
     }
     for listener in &bound.listeners {
         let addr = listener.local_addr()?;
-        crate::log_legacy!("[Gateway] listening on {addr} ({})", tls.scheme_label(addr));
+        lucidos_gateway_base::log_legacy!(
+            "[Gateway] listening on {addr} ({})",
+            tls.scheme_label(addr)
+        );
     }
     Ok(bound.listeners)
 }
@@ -6560,7 +6673,7 @@ fn bind_and_log(
     tls: &tls::ListenerTls,
 ) -> std::io::Result<std::net::TcpListener> {
     let listener = std::net::TcpListener::bind(addr)?;
-    crate::log_legacy!("[Gateway] listening on {addr} ({})", tls.scheme_label(addr));
+    lucidos_gateway_base::log_legacy!("[Gateway] listening on {addr} ({})", tls.scheme_label(addr));
     Ok(listener)
 }
 
@@ -6628,7 +6741,7 @@ async fn serve_optional_address(
                 match serve_listener(listener, router.clone(), handle.clone(), tls.clone()).await {
                     Ok(()) => return,
                     Err(e) => {
-                        crate::log_legacy!(
+                        lucidos_gateway_base::log_legacy!(
                             "[Gateway] stopped listening on {addr} ({e}); re-binding"
                         );
                         if let Ok(mut pending) = state.inner.pending_binds.write() {
@@ -6648,7 +6761,7 @@ async fn serve_optional_address(
             Err(e) => {
                 if reported != Some(e.kind()) {
                     reported = Some(e.kind());
-                    crate::log_legacy!(
+                    lucidos_gateway_base::log_legacy!(
                         "[Gateway] cannot bind {addr} yet ({e}); serving loopback meanwhile and \
                          retrying every {}s at most until it appears",
                         OPTIONAL_BIND_RETRY_MAX.as_secs()
@@ -6708,7 +6821,7 @@ async fn gateway_health(
             .read()
             .map(|p| p.iter().map(|a| a.to_string()).collect())
             .unwrap_or_default();
-        body["release"] = crate::LUCIDOS_RELEASE.into();
+        body["release"] = lucidos_gateway_base::LUCIDOS_RELEASE.into();
         body["workspaces"] = count.into();
         body["pending_binds"] = pending.into();
     }
@@ -6818,7 +6931,9 @@ pub(crate) async fn serve_workspace(
             .is_some()
     {
         if let Err(error) = state.record_workspace_navigation(slug).await {
-            crate::log_legacy!("[Gateway] could not persist workspace open: {error}");
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] could not persist workspace open: {error}"
+            );
         }
     }
     if state.snapshot_restore_blocks(slug) {
@@ -6860,7 +6975,8 @@ pub(crate) async fn serve_workspace(
         )
             .into_response();
     }
-    let terminal_page = |failure: crate::boot_failure::BootFailure, nav: Navigation| {
+    let terminal_page = |failure: lucidos_gateway_base::boot_failure::BootFailure,
+                         nav: Navigation| {
         if nav == Navigation::Frame {
             proxy::frame_failed_page()
         } else if req
@@ -7018,7 +7134,10 @@ pub(crate) enum DeleteAuthority<'a> {
 
 impl DeleteAuthority<'_> {
     /// Checked against the entry read under the workspace lock.
-    pub(crate) fn authorize(self, ws: &Workspace) -> Result<crate::cleanup_audit::Actor, ApiError> {
+    pub(crate) fn authorize(
+        self,
+        ws: &Workspace,
+    ) -> Result<lucidos_gateway_base::cleanup_audit::Actor, ApiError> {
         match self {
             Self::OwnerToken {
                 confirm,
@@ -7034,7 +7153,7 @@ impl DeleteAuthority<'_> {
                         "confirmation does not match the workspace name",
                     ));
                 }
-                Ok(crate::cleanup_audit::Actor::Owner {
+                Ok(lucidos_gateway_base::cleanup_audit::Actor::Owner {
                     workspace_id: ws.id.clone(),
                 })
             }
@@ -7045,7 +7164,7 @@ impl DeleteAuthority<'_> {
                     ));
                 }
                 refuse_unless_machine_made(ws, "delete")?;
-                Ok(crate::cleanup_audit::Actor::Agent {
+                Ok(lucidos_gateway_base::cleanup_audit::Actor::Agent {
                     workspace_id: caller.workspace_id,
                     thread_id: caller.thread_id,
                 })
@@ -7084,7 +7203,7 @@ fn name_taken_message(existing_name: &str) -> String {
 /// Refuse a NEW workspace id whose database name Postgres would cut. Create,
 /// restore and a first adopt mint ids, so all three call this before `reg.add`.
 fn refuse_an_id_postgres_would_truncate(name: &str, id: &str) -> Result<(), ApiError> {
-    let limit = crate::postgres::MAX_NEW_WORKSPACE_ID_BYTES;
+    let limit = lucidos_gateway_storage::postgres::MAX_NEW_WORKSPACE_ID_BYTES;
     if id.len() <= limit {
         return Ok(());
     }
@@ -7159,7 +7278,7 @@ enum BootAction {
 /// Which of the three [`GatewayState::boot_all`] owes this workspace.
 ///
 /// The two asks are different questions. `restore` is a workspace the last
-/// teardown stopped (see [`crate::next_boot`]), and `autostart` is the user's
+/// teardown stopped (see [`lucidos_gateway_base::next_boot`]), and `autostart` is the user's
 /// boot posture. A restore does NOT consult `autostart`: a restart must return
 /// what it took, whatever the flag says.
 ///
@@ -7490,10 +7609,13 @@ async fn engine_contract(
             .uri("/api/v1/health")
             .body(Body::empty())
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let response =
-            crate::engine_hop::send(&engine, request, crate::engine_hop::Credential::None)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let response = lucidos_gateway_base::engine_hop::send(
+            &engine,
+            request,
+            lucidos_gateway_base::engine_hop::Credential::None,
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if !response.status().is_success() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -7551,7 +7673,7 @@ pub(crate) fn remote_shell_response(html: &str, tags: &str) -> Response {
 /// A page load that has not retired the old trusted remote client goes
 /// through `/~/remote-client` first.
 pub(crate) fn remote_client_migration(req: &axum::extract::Request) -> Option<Response> {
-    let migrated = crate::auth::cookie_pairs(req.headers())
+    let migrated = lucidos_gateway_base::auth::cookie_pairs(req.headers())
         .any(|(name, value)| name == "lucidos-remote-client" && value == "1");
     (crate::auth_api::is_top_level_navigation(req.headers()) && !migrated).then(|| {
         redirect(&format!(
@@ -7711,7 +7833,7 @@ fn serve_stamped_picker_shell(state: &GatewayState, pairing: bool) -> Response {
     let html = match std::fs::read_to_string(&index) {
         Ok(h) => h,
         Err(e) => {
-            crate::log_legacy!(
+            lucidos_gateway_base::log_legacy!(
                 "[Gateway] picker index read failed ({}): {}",
                 index.display(),
                 e
@@ -7863,7 +7985,11 @@ fn read_gateway_manifest(dir: &std::path::Path) -> String {
         Err(e) => {
             // Degrade to a minimal valid manifest carrying the gateway scope,
             // so a missing one does not lose in-app navigation.
-            crate::log_legacy!("[Gateway] manifest read failed ({}): {}", path.display(), e);
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] manifest read failed ({}): {}",
+                path.display(),
+                e
+            );
             String::new()
         }
     }
@@ -8158,7 +8284,9 @@ fn install_shutdown(handle: axum_server::Handle) {
             {
                 loop {
                     sigterm.recv().await;
-                    crate::log_legacy!("[Gateway] SIGTERM ignored — use SIGUSR1 to stop");
+                    lucidos_gateway_base::log_legacy!(
+                        "[Gateway] SIGTERM ignored — use SIGUSR1 to stop"
+                    );
                 }
             }
         });
@@ -8167,7 +8295,7 @@ fn install_shutdown(handle: axum_server::Handle) {
             _ = ctrl_c => {},
             _ = usr1 => {},
         }
-        crate::log_legacy!(
+        lucidos_gateway_base::log_legacy!(
             "[Gateway] shutting down (workspace engines left running for re-adoption)"
         );
         handle.graceful_shutdown(Some(Duration::from_secs(3)));
@@ -8205,6 +8333,10 @@ mod snapshot_roundtrip_tests;
 #[cfg(test)]
 #[path = "routing_topology_tests.rs"]
 mod routing_topology_tests;
+
+#[cfg(test)]
+#[path = "workspace_relocation_wiring_tests.rs"]
+mod workspace_relocation_wiring_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8821,7 +8953,7 @@ mod tests {
 
         let _publication = state.resource_publication_lock().unwrap();
         let created = state.reserve_new_workspace("Myws", None, |ws| ws).unwrap();
-        let saved = Registry::load(&state.inner.registry_path).unwrap();
+        let saved = Registry::load(&state.inner.storage.registry_path).unwrap();
         assert_eq!(saved.get("myws"), Some(&created));
         let dir = created.resolve_dir(state.app_data());
         assert_eq!(dir, workspaces.canonicalize().unwrap().join("myws-2"));
@@ -8836,7 +8968,7 @@ mod tests {
     fn managed_create_rolls_back_a_registry_write_failure() {
         let root = tempfile::tempdir().unwrap();
         let state = GatewayState::for_tests_with_static_dir(Some(root.path().to_path_buf()));
-        std::fs::create_dir_all(&state.inner.registry_path).unwrap();
+        std::fs::create_dir_all(&state.inner.storage.registry_path).unwrap();
         let workspaces = root.path().join(lucidos_home::WORKSPACES_DIR_NAME);
         let occupied = workspaces.join("myws");
         std::fs::create_dir_all(&occupied).unwrap();
@@ -8860,7 +8992,7 @@ mod tests {
         let ws = Workspace::gateway_provisioned("myws".into(), "myws".into(), 5000);
         let archive = root.path().join("archive.enc");
 
-        let _postgres = state.inner.pg_lock.lock().await;
+        let _postgres = state.inner.storage.pg_lock.lock().await;
         let mut restore = std::pin::pin!(state.run_restore(ws, &archive, "unused"));
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(restore.as_mut(), cx).is_pending());
@@ -8870,7 +9002,10 @@ mod tests {
 
         assert!(workspaces.join("myws-2/data").is_dir());
         assert!(
-            crate::workspace_storage::require_no_pending_archive_restore(state.app_data()).is_err()
+            lucidos_gateway_storage::workspace_storage::require_no_pending_archive_restore(
+                state.app_data()
+            )
+            .is_err()
         );
         assert!(!state
             .app_data()
@@ -9286,7 +9421,7 @@ mod tests {
             .find("self.reload_gateway_for(|scheduled|")
             .expect("restart_running can move the gateway first");
         let respawned = restart
-            .find("self.respawn_requested(&mut s)")
+            .find("self.respawn_requested(&mut s, &operation)")
             .expect("restart_running respawns");
         assert!(notified < reloaded && notified < respawned);
     }
@@ -9414,7 +9549,7 @@ mod tests {
             .insert(id.clone(), runtime.clone());
         let handover = vec![(id.clone(), Handover::Respawn)];
         state.keep_fallbacks_handed_over(&handover);
-        let _provision = state.inner.pg_lock.lock().await;
+        let _provision = state.inner.storage.pg_lock.lock().await;
         let mut fallback = std::pin::pin!(state.finish_on_this_image(handover));
 
         assert!(futures::poll!(&mut fallback).is_pending());
@@ -10136,9 +10271,12 @@ mod tests {
     /// widget frame asking it for its document.
     fn routed_but_unreachable() -> (GatewayState, tempfile::TempDir, axum::extract::Request) {
         // Short, under /tmp, so the engine socket path fits.
-        let dir = crate::engine_hop::test_engine::scratch();
+        let dir = lucidos_gateway_base::engine_hop::test_engine::scratch();
         let state = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()));
-        state.set_route_for_test("dev", crate::engine_hop::test_engine::unreachable(&dir));
+        state.set_route_for_test(
+            "dev",
+            lucidos_gateway_base::engine_hop::test_engine::unreachable(&dir),
+        );
         let request = axum::extract::Request::builder()
             .method("GET")
             .uri("/dev/app/clock/")
@@ -10270,7 +10408,9 @@ mod tests {
     #[test]
     fn a_spent_budget_latches_on_the_give_up_message() {
         let state = GatewayState::for_tests();
-        let e = crate::postgres::ProvisionError::transient("The Docker daemon is not running yet.");
+        let e = lucidos_gateway_storage::postgres::ProvisionError::transient(
+            "The Docker daemon is not running yet.",
+        );
         let action = state.record_provision_failure("dev", &e, RESTART_CAP);
         assert_eq!(action, ProvisionFailureAction::Latch);
         let expected =
@@ -10278,7 +10418,7 @@ mod tests {
         assert_eq!(state.boot_failure("dev"), Some(expected));
 
         // A failure no retry can fix keeps its own words.
-        let e = crate::postgres::ProvisionError::terminal("No docker on PATH.");
+        let e = lucidos_gateway_storage::postgres::ProvisionError::terminal("No docker on PATH.");
         state.record_provision_failure("ws", &e, 1);
         assert_eq!(
             state.boot_failure("ws"),
@@ -10497,7 +10637,7 @@ mod tests {
         // Fail validation when provisioning resumes, before touching Postgres.
         let ws = Workspace::gateway_provisioned("invalid id".into(), "Sample".into(), 51999);
         seed_expired_boot_window(&state, &ws.id);
-        let lock = state.inner.pg_lock.lock().await;
+        let lock = state.inner.storage.pg_lock.lock().await;
         let mut start =
             std::pin::pin!(state.provision_and_start(&ws, root.path(), EngineStart::AdoptOrStart));
         assert!(futures::poll!(&mut start).is_pending());
@@ -10515,8 +10655,9 @@ mod tests {
         // Pause provisioning long enough to inspect the window.
         let id = stack.ws.id.clone();
         seed_expired_boot_window(&state, &id);
-        let _lock = state.inner.pg_lock.lock().await;
-        let mut restart = std::pin::pin!(state.respawn_requested(&mut stack));
+        let operation = state.workspace_operation(&id).await;
+        let _lock = state.inner.storage.pg_lock.lock().await;
+        let mut restart = std::pin::pin!(state.respawn_requested(&mut stack, &operation));
         assert!(futures::poll!(&mut restart).is_pending());
         assert!(state.boot_elapsed(&id).unwrap() < BOOT_ESCAPE_BUDGET);
     }
@@ -10539,7 +10680,7 @@ mod tests {
         let mut stack = reap_test_stack(None, dir);
         let id = stack.ws.id.clone();
         let since = seed_expired_boot_window(&state, &id);
-        let _lock = state.inner.pg_lock.lock().await;
+        let _lock = state.inner.storage.pg_lock.lock().await;
         let mut retry = std::pin::pin!(state.respawn_stack(&mut stack, RespawnWindow::Preserve));
         assert!(futures::poll!(&mut retry).is_pending());
 
@@ -11307,32 +11448,15 @@ mod tests {
             std::env::var_os("LUCIDOS_PG_BIN_DIR"),
             std::env::var_os("LUCIDOS_PG_LIB_DIR"),
         ) else {
-            crate::diagnostic_log::test_notice(format_args!(
+            lucidos_gateway_base::diagnostic_log::test_notice(format_args!(
                 "Native adoption regression needs LUCIDOS_PG_BIN_DIR and LUCIDOS_PG_LIB_DIR"
             ));
             return;
         };
-        const CHILD: &str = "LUCIDOS_TEST_NATIVE_ADOPTION_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let root = tempfile::Builder::new()
-                .prefix("adopt-")
-                .tempdir_in("/tmp")
-                .unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "native_adoption_secures_auth_before_installing_routes_and_aborts_on_failure",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("LUCIDOS_PRIVATE_DIR", root.path().join("private"))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !crate::private_child::in_private_child(
+            module_path!(),
+            "native_adoption_secures_auth_before_installing_routes_and_aborts_on_failure",
+        ) {
             return;
         }
         struct Cluster {
@@ -11372,7 +11496,7 @@ mod tests {
         }
         for fail in [false, true] {
             let (mut state, root) = adopting_state();
-            Arc::get_mut(&mut state.inner).unwrap().pg_backend = PgBackend::Embedded {
+            state.storage_mut().pg_backend = PgBackend::Embedded {
                 bin: bin.clone().into(),
                 lib: lib.clone().into(),
             };
@@ -11458,7 +11582,7 @@ mod tests {
             .adopt_workspace_with_cleanup(&dir, None, None, None, &Default::default(), false)
             .await
             .unwrap();
-        let (mut entry, trash) = crate::trash::Entry::prepare(
+        let (mut entry, trash) = lucidos_gateway_storage::trash::Entry::prepare(
             &state.app_data().join("deleted"),
             &ws,
             dir.clone(),
@@ -11474,7 +11598,7 @@ mod tests {
         // the same journal and must not provision an empty replacement.
         let reloaded = GatewayState::for_tests_with_static_dir(Some(root.path().to_owned()));
         *reloaded.inner.registry.lock().unwrap() =
-            Registry::load(&state.inner.registry_path).unwrap();
+            Registry::load(&state.inner.storage.registry_path).unwrap();
         assert!(reloaded.snapshot_restore_blocks(&ws.id));
         let statuses = reloaded.list_status().await;
         let status = statuses.iter().find(|status| status.id == ws.id).unwrap();
@@ -11572,8 +11696,8 @@ mod tests {
             .adopt_workspace_with_cleanup(&dir, None, None, None, &Default::default(), false)
             .await
             .unwrap();
-        let registry_before = std::fs::read(&state.inner.registry_path).unwrap();
-        assert!(crate::trash::Entry::prepare(
+        let registry_before = std::fs::read(&state.inner.storage.registry_path).unwrap();
+        assert!(lucidos_gateway_storage::trash::Entry::prepare(
             &state.app_data().join("deleted"),
             &workspace,
             dir.clone(),
@@ -11600,7 +11724,7 @@ mod tests {
         assert!(dir.exists());
         assert!(!state.snapshot_restore_blocks(&workspace.id));
         assert_eq!(
-            std::fs::read(&state.inner.registry_path).unwrap(),
+            std::fs::read(&state.inner.storage.registry_path).unwrap(),
             registry_before
         );
         assert_eq!(
@@ -11611,13 +11735,13 @@ mod tests {
 
     #[tokio::test]
     async fn trash_recovery_retries_after_database_failure_and_folder_publication() {
-        trash_recovery_with_phase(crate::trash::Phase::Completed).await;
-        trash_recovery_with_phase(crate::trash::Phase::DatabaseDropped).await;
+        trash_recovery_with_phase(lucidos_gateway_storage::trash::Phase::Completed).await;
+        trash_recovery_with_phase(lucidos_gateway_storage::trash::Phase::DatabaseDropped).await;
     }
 
     #[tokio::test]
     async fn trash_recovery_reconciles_moved_with_original_registration() {
-        trash_recovery_with_phase(crate::trash::Phase::Moved).await;
+        trash_recovery_with_phase(lucidos_gateway_storage::trash::Phase::Moved).await;
     }
 
     #[tokio::test]
@@ -11646,10 +11770,10 @@ mod tests {
             let mut registry = Registry::default();
             registry.add(other).unwrap();
             registry.save(&peer_path).unwrap();
-            let audit = crate::cleanup_audit::Audit::begin(
+            let audit = lucidos_gateway_base::cleanup_audit::Audit::begin(
                 state.app_data(),
                 "owned",
-                crate::cleanup_audit::Actor::Owner {
+                lucidos_gateway_base::cleanup_audit::Actor::Owner {
                     workspace_id: "owned".into(),
                 },
             )
@@ -11677,7 +11801,7 @@ mod tests {
             let mut workspace =
                 Workspace::gateway_provisioned("recovered".into(), "Recovered".into(), 9100);
             workspace.dir = dir.to_string_lossy().into_owned();
-            let (mut entry, root) = crate::trash::Entry::prepare(
+            let (mut entry, root) = lucidos_gateway_storage::trash::Entry::prepare(
                 &state.app_data().join("deleted"),
                 &workspace,
                 dir.clone(),
@@ -11688,7 +11812,7 @@ mod tests {
             )
             .unwrap();
             entry.move_folder(&root).unwrap();
-            entry.phase = crate::trash::Phase::Completed;
+            entry.phase = lucidos_gateway_storage::trash::Phase::Completed;
             entry.save(&root).unwrap();
             let mut other = Workspace::gateway_provisioned(
                 if same_database { "recovered" } else { "other" }.into(),
@@ -11720,7 +11844,7 @@ mod tests {
         }
     }
 
-    async fn trash_recovery_with_phase(phase: crate::trash::Phase) {
+    async fn trash_recovery_with_phase(phase: lucidos_gateway_storage::trash::Phase) {
         let (state, temp) = adopting_state();
         let dir = a_directory(temp.path(), "recovered");
         state
@@ -11742,7 +11866,7 @@ mod tests {
             .get("recovered")
             .unwrap()
             .clone();
-        let (mut entry, root) = crate::trash::Entry::prepare(
+        let (mut entry, root) = lucidos_gateway_storage::trash::Entry::prepare(
             &state.app_data().join("deleted"),
             &workspace,
             dir.clone(),
@@ -11755,10 +11879,10 @@ mod tests {
         entry.move_folder(&root).unwrap();
         entry.phase = phase;
         entry.save(&root).unwrap();
-        if entry.phase == crate::trash::Phase::Completed {
+        if entry.phase == lucidos_gateway_storage::trash::Phase::Completed {
             let mut registry = state.inner.registry.lock().unwrap();
             registry.remove("recovered").unwrap();
-            registry.save(&state.inner.registry_path).unwrap();
+            registry.save(&state.inner.storage.registry_path).unwrap();
         }
         let id = root.file_name().unwrap().to_str().unwrap();
         assert!(state
@@ -11767,12 +11891,13 @@ mod tests {
             .is_err());
         assert!(!dir.exists());
         assert!(state.snapshot_restore_blocks("recovered"));
-        let operation = crate::trash::Entry::load(&state.app_data().join("deleted"), id)
-            .unwrap()
-            .0
-            .recovery
-            .unwrap()
-            .operation;
+        let operation =
+            lucidos_gateway_storage::trash::Entry::load(&state.app_data().join("deleted"), id)
+                .unwrap()
+                .0
+                .recovery
+                .unwrap()
+                .operation;
         let crash_root = root.clone();
         assert!(state
             .restore_trash_with(id, move |entry, _| {
@@ -11792,18 +11917,18 @@ mod tests {
             .unwrap();
         assert!(!state.snapshot_restore_blocks("recovered"));
         assert_eq!(
-            Registry::load(&state.inner.registry_path)
+            Registry::load(&state.inner.storage.registry_path)
                 .unwrap()
                 .get("recovered"),
             Some(&workspace)
         );
         assert!(root.join("database.dump").exists());
         assert_eq!(
-            crate::trash::Entry::load(&state.app_data().join("deleted"), id)
+            lucidos_gateway_storage::trash::Entry::load(&state.app_data().join("deleted"), id)
                 .unwrap()
                 .0
                 .phase,
-            crate::trash::Phase::Restored
+            lucidos_gateway_storage::trash::Phase::Restored
         );
     }
 
@@ -11842,7 +11967,7 @@ mod tests {
     async fn cleanup_review_mutation_clears_cached_resources_and_suppresses_scans() {
         let (state, _) = adopting_state();
         {
-            let mut cache = state.inner.cleanup_review.lock().unwrap();
+            let mut cache = state.inner.storage.cleanup_review.lock().unwrap();
             cache.report.scanned_at = Some(chrono::Utc::now());
             cache.report.warnings.push("old resource".into());
         }
@@ -11852,11 +11977,11 @@ mod tests {
         assert!(review.refreshing);
         assert!(review.scanned_at.is_none());
         assert!(review.warnings.is_empty());
-        assert!(!state.inner.cleanup_review.lock().unwrap().running);
+        assert!(!state.inner.storage.cleanup_review.lock().unwrap().running);
         drop(first);
         assert!(state.cleanup_review().refreshing);
         drop(second);
-        let cache = state.inner.cleanup_review.lock().unwrap();
+        let cache = state.inner.storage.cleanup_review.lock().unwrap();
         assert_eq!(cache.mutations, 0);
         assert!(cache.report.scanned_at.is_none());
     }
@@ -11870,9 +11995,9 @@ mod tests {
             .adopt_workspace_with_cleanup(&dir, None, None, None, &Default::default(), false)
             .await
             .unwrap();
-        let before = std::fs::read(&state.inner.registry_path).unwrap();
-        let report = crate::cleanup::scan(vec![ws], state.app_data(), vec![]);
-        state.inner.cleanup_review.lock().unwrap().report = report;
+        let before = std::fs::read(&state.inner.storage.registry_path).unwrap();
+        let report = lucidos_gateway_storage::cleanup::scan(vec![ws], state.app_data(), vec![]);
+        state.inner.storage.cleanup_review.lock().unwrap().report = report;
         let response = crate::control::router()
             .with_state(state.clone())
             .oneshot(
@@ -11890,7 +12015,10 @@ mod tests {
         let review: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(review["rows"][0]["workspace"]["id"], "sample");
         assert_eq!(review["refreshing"], false);
-        assert_eq!(std::fs::read(&state.inner.registry_path).unwrap(), before);
+        assert_eq!(
+            std::fs::read(&state.inner.storage.registry_path).unwrap(),
+            before
+        );
         assert!(dir.exists());
     }
 
@@ -11994,7 +12122,7 @@ mod tests {
             .unwrap()
             .workspaces
             .push(ws.clone());
-        let (mut entry, root) = crate::trash::Entry::prepare(
+        let (mut entry, root) = lucidos_gateway_storage::trash::Entry::prepare(
             &state.app_data().join("deleted"),
             &ws,
             source,
@@ -12007,11 +12135,12 @@ mod tests {
             state.inner.registry.lock().unwrap().get("sample"),
             Some(&ws)
         );
-        assert!(
-            crate::trash::Entry::find_workspace(&state.app_data().join("deleted"), &ws)
-                .unwrap()
-                .is_some()
-        );
+        assert!(lucidos_gateway_storage::trash::Entry::find_workspace(
+            &state.app_data().join("deleted"),
+            &ws
+        )
+        .unwrap()
+        .is_some());
     }
 
     #[test]
@@ -12022,7 +12151,7 @@ mod tests {
         state.inner.registry.lock().unwrap().workspaces.push(ws);
         let now = chrono::Utc::now();
         state.record_workspace_open("sample", now).unwrap();
-        let saved = Registry::load(&state.inner.registry_path).unwrap();
+        let saved = Registry::load(&state.inner.storage.registry_path).unwrap();
         assert_eq!(
             saved.get("sample").unwrap().cleanup.last_opened_at,
             Some(now)
@@ -12045,7 +12174,7 @@ mod tests {
         let later = now + chrono::Duration::minutes(2);
         state.record_workspace_open("sample", later).unwrap();
         assert_eq!(
-            Registry::load(&state.inner.registry_path)
+            Registry::load(&state.inner.storage.registry_path)
                 .unwrap()
                 .get("sample")
                 .unwrap()
@@ -12222,7 +12351,7 @@ mod tests {
         assert_eq!(listed[0].port, ws.port);
 
         // And on disk, so a later gateway boot finds it too.
-        let saved = Registry::load(&state.inner.registry_path).unwrap();
+        let saved = Registry::load(&state.inner.storage.registry_path).unwrap();
         assert_eq!(saved.get("eval-lean-1"), Some(&ws));
     }
 
@@ -12275,7 +12404,7 @@ mod tests {
 
         assert_eq!(ws.port, 45173);
         assert!(!ws.autostart, "a launcher's workspace starts when launched");
-        let saved = Registry::load(&state.inner.registry_path).unwrap();
+        let saved = Registry::load(&state.inner.storage.registry_path).unwrap();
         assert_eq!(saved.get("dev").unwrap().port, 45173);
     }
 
@@ -12292,7 +12421,7 @@ mod tests {
 
         assert_eq!(moved.port, 17175);
         assert_eq!(registered(&state)[0].port, 17175);
-        let saved = Registry::load(&state.inner.registry_path).unwrap();
+        let saved = Registry::load(&state.inner.storage.registry_path).unwrap();
         assert_eq!(saved.get("dev").unwrap().port, 17175);
     }
 
@@ -12327,7 +12456,7 @@ mod tests {
         let ws = adopted(&state, json!({ "dir": dir, "port": 5173 })).await;
 
         assert_eq!(state.move_off_legacy_dev_port(ws).await.port, 5173);
-        let saved = Registry::load(&state.inner.registry_path).unwrap();
+        let saved = Registry::load(&state.inner.storage.registry_path).unwrap();
         assert_eq!(saved.get("dev").unwrap().port, 5173);
     }
 
@@ -12437,7 +12566,7 @@ mod tests {
         let (state, root) = adopting_state();
         let dir = a_directory(root.path(), "eval-lean-1");
         let ws = adopted(&state, json!({ "dir": dir })).await;
-        std::fs::write(&state.inner.registry_path, "").unwrap();
+        std::fs::write(&state.inner.storage.registry_path, "").unwrap();
 
         assert_eq!(stop_call(&state, "eval-lean-1").await, StatusCode::ACCEPTED);
         assert_eq!(registered(&state), vec![ws]);
@@ -12518,7 +12647,7 @@ mod tests {
     #[tokio::test]
     async fn create_refuses_a_name_whose_database_postgres_would_truncate() {
         let (state, _root) = adopting_state();
-        let name = "w".repeat(crate::postgres::MAX_NEW_WORKSPACE_ID_BYTES + 1);
+        let name = "w".repeat(lucidos_gateway_storage::postgres::MAX_NEW_WORKSPACE_ID_BYTES + 1);
 
         let Err(refusal) = state.create_workspace(&name).await else {
             panic!("a {}-byte workspace id was minted", name.len());
@@ -12532,7 +12661,8 @@ mod tests {
     #[tokio::test]
     async fn a_first_adopt_refuses_a_basename_whose_database_postgres_would_truncate() {
         let (state, root) = adopting_state();
-        let too_long = "a".repeat(crate::postgres::MAX_NEW_WORKSPACE_ID_BYTES + 1);
+        let too_long =
+            "a".repeat(lucidos_gateway_storage::postgres::MAX_NEW_WORKSPACE_ID_BYTES + 1);
         let dir = a_directory(root.path(), &too_long);
 
         let (status, body) = adopt(&state, json!({ "dir": dir })).await;
@@ -12543,7 +12673,7 @@ mod tests {
 
     #[test]
     fn the_truncation_check_measures_the_suffixed_address() {
-        let limit = crate::postgres::MAX_NEW_WORKSPACE_ID_BYTES;
+        let limit = lucidos_gateway_storage::postgres::MAX_NEW_WORKSPACE_ID_BYTES;
         let at_limit = "a".repeat(limit);
         assert!(refuse_an_id_postgres_would_truncate("x", &at_limit).is_ok());
 
@@ -12595,7 +12725,7 @@ mod tests {
             started_at: chrono::DateTime<chrono::Utc>,
         ) -> StubEngine {
             let workspace = named.to_string_lossy().into_owned();
-            let listener = crate::engine_hop::test_engine::bind_for_workspace(
+            let listener = lucidos_gateway_base::engine_hop::test_engine::bind_for_workspace(
                 &ws.resolve_dir(state.app_data()),
             );
             let started_at = Arc::new(Mutex::new(started_at));

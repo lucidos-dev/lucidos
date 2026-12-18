@@ -78,11 +78,10 @@ The next wake resumes there, and the turn-gap note tells the agent its work was
 discarded. The reason does not hold, so the pair keeps moving together.
 
 **The markers had to move to the shared emit.** The branch outlives the apply,
-and a stale harden marker still counts as hardened. Only Apply Now cleared the
-markers. So after a Tier-2 apply, the parent's next change rode the previous
-change's plan approval and `/harden` run. That was already true for any
-follow-up after an apply, and the narrowed gate makes it the ordinary path for
-a Lucidos-source delegating thread.
+and at the time a stale harden marker counted as hardened. Only Apply Now cleared
+both markers. After a Tier-2 apply, the parent's next change reused the previous
+plan approval and `/harden` run. [ADR 0890](0890-hardening-certifies-the-commit-that-lands.md)
+now binds hardening to the commit Apply lands.
 
 `emit_change_applied` is the one emit every merge path performs once, so the
 clear lives there. It is gated on the accepted emit, so a suppressed duplicate

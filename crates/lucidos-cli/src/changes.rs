@@ -19,6 +19,25 @@ fn apply_url(ws: &Workspace, change_id: &str) -> String {
     format!("{}/api/v1/changes/{}/apply", ws.base_url(), change_id)
 }
 
+pub(crate) fn cmd_arm_standing_apply(
+    ws: &Workspace,
+    thread_id: uuid::Uuid,
+) -> Result<(), BoxError> {
+    let (url, req) = arm_standing_apply_request(&http_client()?, ws, thread_id);
+    send_and_print("POST", &url, req)
+}
+
+fn arm_standing_apply_request(
+    client: &crate::http::EngineClient,
+    ws: &Workspace,
+    thread_id: uuid::Uuid,
+) -> (String, reqwest::blocking::RequestBuilder) {
+    let url = format!("{}/api/v1/standing-applies", ws.base_url());
+    let body = serde_json::json!({ "thread_id": thread_id.to_string() });
+    let request = client.post(&url).json(&body);
+    (url, request)
+}
+
 pub(crate) fn cmd_list(ws: &Workspace, sub_threads_of: Option<&str>) -> Result<(), BoxError> {
     let url = list_url(ws);
     let mut req = http_client()?.get(&url);
@@ -90,6 +109,25 @@ mod tests {
     fn list_url_targets_changes_endpoint() {
         let url = list_url(&workspace(5173));
         assert_eq!(url, "https://127.0.0.1:5173/api/v1/changes");
+    }
+
+    #[test]
+    fn arm_standing_apply_posts_the_thread_id_to_the_collection() {
+        let id = uuid::Uuid::from_u128(1);
+        let client =
+            crate::http::EngineClient::without_generation(reqwest::blocking::Client::new());
+        let (_, request) = arm_standing_apply_request(&client, &workspace(5173), id);
+        let request = request.build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().path(), "/api/v1/standing-applies");
+        let body = request
+            .body()
+            .and_then(reqwest::blocking::Body::as_bytes)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({"thread_id": id.to_string()})
+        );
     }
 
     #[test]

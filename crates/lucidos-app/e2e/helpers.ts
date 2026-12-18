@@ -889,6 +889,14 @@ export async function ensureSlashCommandsReported(page: Page): Promise<void> {
   await expect.poll(reported).toBeGreaterThan(0);
 }
 
+export async function waitForModelDiscovery(page: Page): Promise<void> {
+  await expect.poll(async () => {
+    const res = await page.request.get('/api/v1/claude-code/commands?repo_id=');
+    const provenance = (await res.json()).models_provenance;
+    return provenance?.source === 'discovered' || !!provenance?.error;
+  }, { timeout: 60_000, message: 'the engine finished probing the coding agent for its model list' }).toBe(true);
+}
+
 export async function pickComposeDestination(page: Page, optionLabel = 'Lucidos source'): Promise<void> {
   await ensureOnThreadPane(page);
   await pickDropdownOption(page, '.compose-destination-picker', optionLabel);

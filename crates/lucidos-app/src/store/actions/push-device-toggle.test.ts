@@ -6,6 +6,11 @@ const setPreference = vi.fn();
 const listDevices = vi.fn();
 const showToast = vi.fn();
 const showConfirm = vi.fn();
+const offerNotifyWhenNeeded = vi.fn();
+
+vi.mock('./notify-when-needed-offer', () => ({
+  offerNotifyWhenNeeded: () => offerNotifyWhenNeeded(),
+}));
 
 vi.mock('../../utils/devServerBundle', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../utils/devServerBundle')>()),
@@ -103,6 +108,7 @@ describe('setDevicePushEnabled', () => {
     listDevices.mockReset();
     showToast.mockReset();
     showConfirm.mockReset();
+    offerNotifyWhenNeeded.mockClear();
     showConfirm.mockResolvedValue(false);
     localStorage.setItem('lucidos-device-id', THIS_DEVICE);
     Object.defineProperty(window, 'location', {
@@ -135,6 +141,9 @@ describe('setDevicePushEnabled', () => {
     expect(rows.find((d) => d.id === 'dev-laptop')!.push_enabled).toBe(true);
     expect(rows.find((d) => d.id === THIS_DEVICE)!.push_enabled).toBe(true);
     expect(setPreference).toHaveBeenCalledWith('push_notifications', 'declined', 'dev-old-phone');
+    expect(offerNotifyWhenNeeded).toHaveBeenCalledOnce();
+    expect(Math.max(...setPreference.mock.invocationCallOrder))
+      .toBeLessThan(offerNotifyWhenNeeded.mock.invocationCallOrder[0]);
   });
 
   it('reloads only after every disable has settled, so a partial failure cannot be read mid-batch', async () => {
@@ -238,6 +247,7 @@ describe('setDevicePushEnabled', () => {
     await setDevicePushEnabled(THIS_DEVICE, true);
 
     expect(showConfirm).not.toHaveBeenCalled();
+    expect(offerNotifyWhenNeeded).not.toHaveBeenCalled();
     expect(showToast).toHaveBeenCalledWith(
       expect.stringContaining('Failed to update push setting'),
       'error',
@@ -282,6 +292,7 @@ describe('setDevicePushEnabled', () => {
 
     expect(showConfirm).not.toHaveBeenCalled();
     expect(switchedOff()).toEqual([THIS_DEVICE]);
+    expect(offerNotifyWhenNeeded).not.toHaveBeenCalled();
   });
 
   it('writes no device flag at all when the browser refuses permission', async () => {
@@ -292,6 +303,7 @@ describe('setDevicePushEnabled', () => {
     await setDevicePushEnabled(THIS_DEVICE, true);
 
     expect(setDevicePush).not.toHaveBeenCalled();
+    expect(offerNotifyWhenNeeded).not.toHaveBeenCalled();
     expect(showToast).toHaveBeenCalledWith(expect.stringContaining('denied'), 'error');
   });
 
@@ -306,6 +318,7 @@ describe('setDevicePushEnabled', () => {
     await setDevicePushEnabled('dev-other', true);
 
     expect(showConfirm).not.toHaveBeenCalled();
+    expect(offerNotifyWhenNeeded).not.toHaveBeenCalled();
   });
 });
 

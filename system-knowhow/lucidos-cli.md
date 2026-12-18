@@ -1,6 +1,6 @@
 ---
 name: Lucidos CLI (`lucidos`)
-description: The `lucidos` shell command, on PATH in every subprocess Lucidos spawns (Python, bash, Claude Code, Codex, Pi). It writes files under data/, emits and queries domain events, and awaits an event instead of polling. It applies pending changes and calls an external API through the engine proxy. It spawns threads, in this workspace or another (`spawn-thread --to <ws>`).
+description: The `lucidos` shell command, on PATH in every subprocess Lucidos spawns (Python, Bash and coding agents). It writes files under data/, emits and queries domain events, and awaits an event instead of polling. It applies pending changes and calls an external API through the engine proxy. It spawns threads, in this workspace or another (`spawn-thread --to <ws>`).
 ---
 
 <!-- domain-event: BuildSlotAcquired: The CLI emits this domain event when a contended host build acquires a slot. -->
@@ -16,17 +16,17 @@ description: The `lucidos` shell command, on PATH in every subprocess Lucidos sp
 
 # `lucidos` CLI
 
-A shell command on the `PATH` of every subprocess Lucidos spawns: Python scripts, bash scripts, and coding-agent sessions (Claude Code, Codex or Pi). Use it when a script needs to:
+A shell command on the `PATH` of every subprocess Lucidos spawns: Python scripts, bash scripts, and coding-agent sessions (Claude Code, Codex, Pi or Copilot). Use it when a script needs to:
 
 - write files into the workspace's `data/` directory
+- page through an event sequence or seal a local trigger's projection checkpoint
 - emit a domain event, or query the event store (`events query` returns engine thread and system events as well as domain events)
 - list or count *thread summaries*, for "is anything still running?" gates in triggers
-- spawn a new *thread* with `lucidos spawn-thread`: a chat thread, or a *coding-agent thread* on a repo or an app folder. `--coding-agent claude-code|codex|pi` picks the backend, `--folder data/apps/<id>` targets an app worktree
+- spawn a new *thread* with `lucidos spawn-thread`: a chat thread, or a *coding-agent thread* on a repo or an app folder. `--coding-agent <backend>` picks the backend, `--folder data/apps/<id>` targets an app worktree
 - subscribe the calling thread to an event instead of polling, and finish. The engine re-opens the thread when the event lands: `lucidos await-event`
 - read what this thread is subscribed to, and stop watching: `lucidos event-waits list` / `lucidos event-waits cancel`
 - run work longer than one foreground call, and poll it (`lucidos background-task run --poll`, then `wait <id>`) or be re-opened when it finishes (`run` alone)
 - list pending and applied *changes* (`lucidos changes list`), and apply a pending one: `lucidos changes apply <id>`
-- read whether main is red, and by what: `lucidos main-check status`
 - read system-knowhow and user knowhow: `lucidos knowhow list` / `lucidos knowhow read <id>`. An *app coding-agent thread* cannot see `system-knowhow/`, so this is how it pulls app-building guides
 - call an external API configured in `data/config/apis.json`. The engine injects the auth header, so the credential never appears in the script
 - send a push notification to the user without an LLM thread
@@ -34,6 +34,44 @@ A shell command on the `PATH` of every subprocess Lucidos spawns: Python scripts
 The CLI is a thin Rust wrapper around the engine's HTTP API and filesystem conventions. For app UIs, see the JS [`lucidos.data.*`](./js-sdk.md) reference. Scripts always prefer the CLI over hand-rolled HTTP calls to the engine.
 
 Free-text options accept values that start with a hyphen, for example `--message "- bullet"` for `lucidos notify`. The option consumes the next token as its value even when that token spells a flag. Supply the value before passing another option.
+
+## `lucidos prepare-question`
+
+Use this in an agent thread to bind domain events to a question card. Pass a JSON
+object on stdin with `question`, two to four `options`, and optional `multi_select`.
+The command records the card and prints a `qcard-…` id. It does not show the card
+or wait for an answer.
+
+<!-- domain-event: RepositoryDecisionRecorded: Example of an event bound to a repository-script question option. -->
+
+```sh
+lucidos prepare-question <<'JSON'
+{
+  "question": "Approve the repository decision for revision abc123?",
+  "options": [
+    {
+      "label": "Approve",
+      "emits": {
+        "event_type": "RepositoryDecisionRecorded",
+        "payload": {"revision": "abc123"},
+        "digest": "abc123"
+      }
+    },
+    "Request changes"
+  ]
+}
+JSON
+```
+
+Ask your question tool with the printed id as the only question text. On Claude
+Code, give the tool two placeholder options with labels and descriptions.
+Lucidos swaps in the stored card and the tool waits for the answer. Ask each
+prepared card once, from the thread that prepared it.
+
+`emits` takes a domain event name and JSON object payload. Optional `digest`
+and UUID `ref_event_id` go in the recorded payload. A verified device pick
+commits the event with the answer. Free text and cancellation emit no option
+event. Use `lucidos ask-permission` when the operation needs a permission request.
 
 ## Parts
 
@@ -52,7 +90,7 @@ This doc is split into parts so each one fits a coding agent's tool output. Load
 | `system-knowhow/lucidos-cli/subcommands-7` | Subcommands (continued) (`lucidos request-read yes\|no`; `lucidos expect-wake <duration> --reason <R>`; `lucidos wake-parent yes\|no`; `lucidos notify --title <T> --message <M> [--app-id <APP>] [--tap <T>] [--thread-id <UUID>] [--event-id <UUID>] [--fragment <FRAG>]`; `lucidos notifications list \| read --id <uuid> \| read-all`; `lucidos preferences get \| set --key <K> --value <V> \| reset --key <K>`; `lucidos triggers list \| create \| update \| delete \| run`; `lucidos trigger-groups list \| create \| rename \| reorder \| delete`; `lucidos apps list \| get --id <id> \| update \| delete`; `lucidos thread-queue list \| run-now --entry-id <uuid> \| drop --entry-id <uuid>`) |
 | `system-knowhow/lucidos-cli/subcommands-8` | Subcommands (continued) (`lucidos memory stats \| entries [...] \| search --q <Q> [--limit N] \| source [--source-id UUID] [--source-type T] [--path P] [--commit C] \| correct-by-id --id <UUID> [--correction <TEXT>]`; `lucidos recall zoom --id <ID> [--n N] [--thread T] \| find --query <Q> [--limit N] [--thread T] \| search --text <WORDS> [--limit N] \| date --id <ID> [--thread T]`; `lucidos widgets list \| size --app-id <ID> --size S [--thread-id T] [--params JSON] \| fit --app-id <ID> [--thread-id T] \| make-reusable --app-id <ID> \| stop-reusing --app-id <ID> \| dashboard [--dashboard D] \| dashboard-add --app-id <ID> [--dashboard D] [--params JSON] [--label L] [--size S] \| dashboard-remove --app-id <ID> [--dashboard D] [--params JSON] \| arrange [--dashboard D] --tiles JSON`; `lucidos env-vars list \| set --name <NAME> --value <V> \| delete --name <NAME>`; `lucidos models list \| add --id <id> (--provider <p> \| --routes <JSON>) [--label L] [--sort-order N] [--context-window N] [--vision true\|false] \| update --id <id> [...] [--reason R] \| delete --id <id> [--reason R]`; `lucidos repositories list`; `lucidos permissions list [--all] \| revoke --permission-id <uuid>`) |
 | `system-knowhow/lucidos-cli/subcommands-9` | Subcommands (continued) (`lucidos permissions batch --items '<json>'`; `lucidos pinned-apps list --device-id <ID> \| pin \| unpin --app-id <ID> --device-id <ID>`; `lucidos browser forget-login --domain <DOMAIN>`; `lucidos hooks list \| choices \| arm \| disarm \| remove`; `lucidos mcp list \| enable \| disable \| start \| stop \| remove`; `lucidos changes list [--sub-threads-of <uuid> \| --my-sub-threads]`) |
-| `system-knowhow/lucidos-cli/subcommands-10` | Subcommands (continued) (`lucidos changes apply <change-id>`; `lucidos landing`; `lucidos landing setting`; `lucidos main-check status [--json]`; `lucidos main-check setting`; `lucidos hardened mark [--tier fast\|full]` / `query` / `sha` / `tier` / `expected-tier` / `reviewed-heads`; `lucidos planned start [--kind design\|implementation]`) |
+| `system-knowhow/lucidos-cli/subcommands-10` | Subcommands (continued) (`lucidos changes apply <change-id>`; `lucidos landing`; `lucidos landing setting`; reading the Software Factory main check; `lucidos hardened mark [--tier fast\|full]` / `query` / `sha` / `tier` / `expected-tier` / `base` / `reviewed-heads`; `lucidos planned start [--kind design\|implementation]`) |
 | `system-knowhow/lucidos-cli/subcommands-11` | Subcommands (continued) (`lucidos planned mark (--plan <path> \| --simple "<reason>" \| --security-fix "<reason>" --files <csv>)` / `lucidos planned approve [--plan-only]` / `lucidos planned state`; `lucidos successor offer --at <name> [--progress <done>/<total>] [--ask \| --default-floor]`) |
 | `system-knowhow/lucidos-cli/subcommands-12` | Subcommands (continued) (`lucidos successor start --narrative <file>`; `lucidos frontend-preview start [--thread-id <uuid>]` / `lucidos frontend-preview stop` / `lucidos frontend-preview status`; `lucidos knowhow list`; `lucidos knowhow read <id>`) |
 | `system-knowhow/lucidos-cli/subcommands-13` | Subcommands (continued) (`lucidos proxy <name> [path] [-X METHOD] [-H "Hdr: val"] [-d body \| --data-stdin] [-i] [--fail]`; `lucidos handshake list` / `lucidos handshake approve <path>`; `lucidos credentials list [--name <N>] [--json]` / `lucidos credentials set-base-urls --name <N> [--auth-type <T>] --url <U> ...`; `lucidos credentials raw-uses [--json]`; `lucidos claude-gateway status [--json]` / `sign-in [--url <U>]` / `sign-out`; `lucidos migrate-claude-profile`) |

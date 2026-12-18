@@ -79,6 +79,7 @@ pub trait AgentHost: Send + Sync {
         actor: Option<MessageOrigin>,
     );
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_hardening(
         &self,
         engine: &LucidosEngine,
@@ -86,6 +87,7 @@ pub trait AgentHost: Send + Sync {
         worktree_path: PathBuf,
         branch_name: String,
         auto_apply_change_id: Option<Uuid>,
+        batch_id: Option<Uuid>,
         actor: Option<MessageOrigin>,
     );
 
@@ -209,6 +211,7 @@ pub trait AgentHost: Send + Sync {
         engine: &LucidosEngine,
         thread_id: Uuid,
         change_id: Uuid,
+        batch_id: Option<Uuid>,
         answered: oneshot::Receiver<InputAnswered>,
         actor: Option<MessageOrigin>,
     );
@@ -365,17 +368,28 @@ pub trait AgentHost: Send + Sync {
     >;
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub type RecordedProcessMessage = (Option<Uuid>, Option<PreEmittedOrigin>, String);
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct RecordedDirectRun {
+    pub thread_id: Uuid,
+    pub origin_event_id: Uuid,
+    pub input: String,
+    pub session: tokio::sync::mpsc::UnboundedSender<super::AgentUserInput>,
+}
+
+#[doc(hidden)]
 #[derive(Default)]
 pub struct NoAgentHost {
     pub held_message_release_thread: Option<Uuid>,
     pub process_message_tx: Option<tokio::sync::mpsc::UnboundedSender<RecordedProcessMessage>>,
+    pub direct_run_tx: Option<tokio::sync::mpsc::UnboundedSender<RecordedDirectRun>>,
+    pub hardening_tx: Option<tokio::sync::mpsc::UnboundedSender<Option<Uuid>>>,
+    pub merge_session_tx: Option<tokio::sync::mpsc::UnboundedSender<Uuid>>,
+    pub redecide_tx: Option<tokio::sync::mpsc::UnboundedSender<(Uuid, String)>>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl AgentHost for NoAgentHost {
     async fn answer_coding_agent_command(
@@ -389,20 +403,30 @@ impl AgentHost for NoAgentHost {
         Err("coding agent commands are unavailable".into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_hardening(
         &self,
         _: &LucidosEngine,
         _: Uuid,
         _: PathBuf,
         _: String,
+        auto_apply_change_id: Option<Uuid>,
         _: Option<Uuid>,
         _: Option<MessageOrigin>,
     ) {
-        panic!("move this test to the agent crate");
+        self.hardening_tx
+            .as_ref()
+            .expect("test must expect hardening")
+            .send(auto_apply_change_id)
+            .expect("record hardening request");
     }
 
-    fn spawn_merge_session(&self, _: &LucidosEngine, _: Uuid, _: ApplyClaim, _: &str) {
-        panic!("move this test to the agent crate");
+    fn spawn_merge_session(&self, _: &LucidosEngine, _: Uuid, claim: ApplyClaim, _: &str) {
+        self.merge_session_tx
+            .as_ref()
+            .expect("move this test to the agent crate")
+            .send(claim.change_id())
+            .expect("record merge session request");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -589,6 +613,7 @@ impl AgentHost for NoAgentHost {
         _: &LucidosEngine,
         _: Uuid,
         _: Uuid,
+        _: Option<Uuid>,
         _: oneshot::Receiver<InputAnswered>,
         _: Option<MessageOrigin>,
     ) {
@@ -598,12 +623,17 @@ impl AgentHost for NoAgentHost {
     async fn redecide_branch_work(
         &self,
         _: &LucidosEngine,
-        _: Uuid,
-        _: &str,
+        thread_id: Uuid,
+        branch_name: &str,
         _: &Path,
         _: Option<MessageOrigin>,
         _: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(tx) = &self.redecide_tx {
+            tx.send((thread_id, branch_name.to_string()))
+                .expect("record redecide_branch_work call");
+            return Ok(());
+        }
         panic!("move this test to the agent crate");
     }
 
@@ -717,11 +747,11 @@ impl AgentHost for NoAgentHost {
     async fn run_direct_agent(
         &self,
         _: &LucidosEngine,
-        _: &mut SpawnClaim,
-        _: Uuid,
-        _: &str,
+        claim: &mut SpawnClaim,
+        request_id: Uuid,
+        input: &str,
         _: Option<&[ChatImage]>,
-        _: Uuid,
+        origin_event_id: Uuid,
         _: &[Uuid],
         _: Option<Uuid>,
         _: &CancellationToken,
@@ -734,7 +764,26 @@ impl AgentHost for NoAgentHost {
         _: Option<String>,
         _: Option<PathBuf>,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>> {
-        panic!("move this test to the agent crate");
+        self.direct_run_tx
+            .as_ref()
+            .expect("test must expect a direct run")
+            .send(RecordedDirectRun {
+                thread_id: claim.thread_id,
+                origin_event_id,
+                input: input.to_owned(),
+                session: claim.entry.msg_tx.clone(),
+            })
+            .expect("test must observe the direct run");
+        Ok(ProcessResult {
+            response: String::new(),
+            steps: Vec::new(),
+            images: Vec::new(),
+            request_id,
+            thread_id: claim.thread_id,
+            proposed_change: false,
+            auto_apply: false,
+            orphaned_injections: Vec::new(),
+        })
     }
 
     async fn continue_input_for_reason(
@@ -743,7 +792,11 @@ impl AgentHost for NoAgentHost {
         _: Uuid,
         _: Option<&str>,
     ) -> String {
-        panic!("move this test to the agent crate");
+        assert!(
+            self.direct_run_tx.is_some(),
+            "test must expect a direct run"
+        );
+        crate::engine::ports::agent_loop::CONTINUE_RESUME_USER_MESSAGE.to_owned()
     }
 
     async fn continue_retry_input(&self, _: &LucidosEngine, _: Uuid, _: Option<&str>) -> String {

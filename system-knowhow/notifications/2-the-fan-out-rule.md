@@ -11,7 +11,7 @@ One part of `system-knowhow/notifications`, which lists every part.
 
 - It is the whole team, as everywhere else, when the gateway knows fewer than two people. It is the whole team too when the root thread has no driver, has an escalated gate, or names nobody who holds a device. So a gate always reaches someone, and a personal workspace pushes exactly as before.
 - Web push skips subscriptions outside the audience. `PresenceCheck` and `NativePushRequested` carry `audience` (device ids), and a page outside it shows nothing and pongs `not_shown`.
-- The inbox still lists every notification, but one outside your audience reads as read: it never lights your bell badge or your app badge.
+- The Notifications panel lists every notification. One outside your audience appears as read, so it never adds to either badge.
 - A lookup that fails reaches the whole team.
 
 **Read state is per user on a team gateway.** With two or more users, a read from a device a user holds is that user's: it clears the notification on their other devices and leaves everyone else's unread. Mark all read works the same way, and so does clearing the in-app toast and the desktop banner: `NativePushDismissRequested` carries the reader's devices as `audience`. A caller no user holds reads and writes the team's shared flag, and so does the agent's `notifications` tool. With one user, everything reads the shared flag, as before. Each device's push badge counts what its own user has not read.
@@ -30,7 +30,7 @@ A user-only message's notification records a *push group* on `NotificationCreate
 
 Each opens the root thread. Nobody hears one on a gateway with fewer than two users, and nobody whose user holds no device.
 
-**Config change notices (team workspaces only).** A *config change* posts a notification naming who made it: a repository, trigger, MCP server or credential added, changed or removed (`engine/config_change.rs`). It reaches everyone but the user who made it. A change by an agent, or by a device no user holds, reaches the whole team. A change nobody made posts nothing: an engine write, an identity collapse, a one-shot trigger deleting itself.
+**Config change notices (team workspaces only).** A *config change* posts a notification naming who made it: a repository, trigger, MCP server or credential added, changed or removed (`crates/lucidos-engine-boot/src/engine/config_change.rs`). It reaches everyone but the user who made it. A change by an agent, or by a device no user holds, reaches the whole team. A change nobody made posts nothing: an engine write, an identity collapse, a one-shot trigger deleting itself.
 
 Where the event recorded enough to invert it, the tap is `{"kind": "undo-config-change", "event_id": "<uuid>"}`. Tapping it, or **Undo** in the detail, asks to confirm and then calls `POST /api/v1/config-changes/:event_id/undo`. The engine writes the inverse through the same store, as the tapping device, so an undo is a config change of its own. It answers 409 `moved_on` when a later change touched the same thing, or the thing is already gone or already back. So an undo never overwrites someone's later edit. It answers 409 `not_undoable` for:
 

@@ -22,20 +22,81 @@
     white-space: nowrap;
 }
 
-.ladder-show-off {
-    display: flex;
-    align-items: center;
-    gap: var(--space-xs);
-    margin-right: var(--space-xs);
-    font-size: var(--font-size-sm);
-    font-weight: 400;
-    text-transform: none;
-    letter-spacing: 0;
-    color: var(--text-secondary);
+.ladder-filters,
+.ladder-groups {
+    display: grid;
+    gap: var(--space-sm);
 }
 
-.ladder-show-off input {
-    accent-color: var(--accent);
+.ladder-filters {
+    margin-block: var(--space-md);
+}
+
+.ladder-facets,
+.ladder-model-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-sm);
+}
+
+.ladder-model {
+    min-width: 0;
+    padding: var(--space-sm) var(--space-md);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-surface);
+    background: var(--bg-secondary);
+}
+
+.ladder-model-head {
+    justify-content: space-between;
+    margin-bottom: var(--space-xs);
+}
+
+.ladder-model-head .title {
+    overflow-wrap: anywhere;
+}
+
+.ladder-model .ladder-row {
+    margin-inline: 0;
+    padding-inline: 0;
+}
+
+.ladder-model .ladder-row + .ladder-row {
+    border-top: 1px solid var(--border-color);
+}
+
+.ladder-model .ladder-cell {
+    display: flex;
+    flex-direction: column;
+}
+
+.ladder-model .ladder-cell-label {
+    display: block;
+    font-size: var(--font-size-2xs);
+    color: var(--text-muted);
+}
+
+.ladder-row-compact .ladder-grid,
+.ladder-row-compact .ladder-actions,
+.ladder-compact-effort {
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm);
+}
+
+.ladder-row-compact .ladder-grid {
+    justify-content: space-between;
+    min-height: 2rem;
+}
+
+.ladder-row-compact .ladder-actions {
+    justify-content: flex-end;
+}
+
+.ladder-compact-effort {
+    flex-wrap: wrap;
+    font-size: var(--font-size-md);
 }
 
 .ladder-small-btn {

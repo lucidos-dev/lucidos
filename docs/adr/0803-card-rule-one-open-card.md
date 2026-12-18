@@ -24,9 +24,10 @@ hold still counted open.
 
 ## Decision
 
-The engine holds one definition of an open card,
-`question_park_sql::open_posted_card_sql`, read through the typed `OpenCard`
-reader. The app draws the same rule.
+Current cards are read through the typed `OpenCard` reader from
+`thread_summaries.open_cards`. EventBus maintains the projection in the append
+transaction. Historical reads use `question_park_sql::open_posted_card_before_sql`.
+The app draws the same rule.
 
 - **A card Lucidos raised** (a permission request no agent prepared) is open
   until its own answer. A retirement is an answer of kind `Superseded`. A

@@ -34,8 +34,8 @@ Provider spend-cap holds gate model sends, separately from Thread Queue admissio
 A refused turn still ends with `ResponseFailed` and releases its running occupancy.
 Optional spend-cap details on that event do not keep a queue slot occupied.
 
-A red main starts its repair at once under the `here` main-check setting (ADR 0682).
-The repair reads none of this queue's occupancy and changes neither its capacity nor its priority policy.
+The owner-authorized Software Factory trigger starts a main repair (ADR 0464).
+The repair does not read this queue's occupancy or change its capacity or priority policy.
 Its builds use the background build class, which yields to chosen work (ADR 0683).
 
 ## What shares the pool
@@ -45,8 +45,8 @@ Its builds use the background build class, which yields to chosen work (ADR 0683
 | An event trigger matching a domain/thread event | `event-trigger` | background, via `submit` |
 | A trigger's cron schedule firing (incl. missed-grace catch-up) | `cron` | background, via `submit` |
 | `run_thread` LLM tool (agent-driven sub-thread) | `sub-thread` | background, via `submit` |
-| `run_coding_agent` LLM tool (agent-driven coding-agent thread; `coding_agent` preserves Claude Code, Codex or Pi) | `coding-agent` | background, via `submit` |
-| Agent/Engine-mode `POST /api/v1/chat/stream` that starts a NEW thread (cross-workspace task POSTs, `lucidos spawn-thread`) | `sub-thread` or `coding-agent`, by `use_coding_agent`; `coding_agent` preserves Claude Code, Codex or Pi for coding-agent rows | background, via `submit` |
+| `run_coding_agent` LLM tool (agent-driven coding-agent thread; `coding_agent` preserves the backend) | `coding-agent` | background, via `submit` |
+| Agent/Engine-mode `POST /api/v1/chat/stream` that starts a NEW thread (cross-workspace task POSTs, `lucidos spawn-thread`) | `sub-thread` or `coding-agent`, by `use_coding_agent`; `coding_agent` preserves the backend for coding-agent rows | background, via `submit` |
 | User-initiated chat / user-typed coding-agent threads (a person typing, any workspace; follow-ups on existing threads; child→parent callbacks) | `user-chat` | user, via `acquire_user_slot` |
 | Waking a thread parked on an *event wait* (a matching event arrived, or the wait timed out) | none | not gated; a user thread counts while it runs |
 
@@ -220,7 +220,7 @@ The persisted lane and admission types live with core thread events.
 `ThreadQueued` / `ThreadQueueAdmitted` / `ThreadQueueDropped` /
 `ThreadQueueCompleted`). Rows also persist:
 
-- **The coding-agent backend** (`claude-code` default, `codex` or `pi` when requested),
+- **The coding-agent backend** (one of `claude-code`, `codex`, `pi` or `copilot`),
   so queue drain and restart requeue never silently fall back to Claude Code.
 - **First-message event hook arguments** (`hook_args`) travel with the request,
   including ordinary and saved-draft submissions. Admission and recovery use

@@ -15,8 +15,8 @@
 //! expression at all. ADR 0170's three tools scope to a Realtime talker.
 //!
 //! **A question card is still settled out loud** (ADR 0205). The delegation
-//! frame carries the caller's answer, and `Call::settle_or_refuse` reads it as
-//! one. A permission card and ringing off stay on the screen.
+//! frame pairs with a separate caller transcript. Eligible permissions use
+//! owner words independently (ADR 0894). Ringing off stays on screen.
 //!
 //! **It has no turns either.** There is no user-turn-end frame and no
 //! output-done frame, which the provider's own guide says outright. The seam
@@ -38,12 +38,12 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::provider::{
-    drain_held, wait_until, SessionOpening, VoiceEvent, VoiceProvider, VoiceSession,
+    drain_held, wait_until, HeardThrough, HeldFragment, SessionOpening, VoiceEvent, VoiceProvider,
+    VoiceSession,
 };
 use super::{DELEGATION_POLICY, EARLIER_TAG, WORKING_NOTE_TAG};
 use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::engine::ApiUsage;
-use timing_log::TimingLog;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -64,19 +64,11 @@ const EVENT_QUEUE: usize = 64;
 /// socket that connects and then says nothing would hang the caller forever.
 const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long the talker's own WORDS may go quiet before its turn is over.
-///
-/// **Words, never the output stream carrying them.** The stream runs when
-/// nothing is being said: audio arrives with silence in it, and a transcript
-/// delta arrives blank. Read off the stream, this bound never expired at all,
-/// so one call's two replies landed as a single row at hangup. See
-/// `docs/plans/2026-09-15-a-talker-turn-ends-when-its-words-do.md`.
-///
-/// **This is not the forbidden silence timer.** That rule is about the CALLER:
-/// a timer cannot tell a person's pause from their full stop, so it must never
-/// decide one. This measures our own received words instead, which is a
-/// mechanical fact rather than a judgment about anybody.
+/// Spoken silence between phrases, also the fallback when timestamps are absent.
 const TALKER_IDLE: Duration = Duration::from_millis(700);
+/// Timed words can arrive 1.6 seconds apart even when spoken back to back.
+const DELIVERY_GRACE: Duration = Duration::from_secs(2);
+const MAX_WORD_WAIT: Duration = Duration::from_secs(5);
 
 /// The most characters one append may carry.
 ///
@@ -137,6 +129,10 @@ impl VoiceProvider for LiveProvider {
         false
     }
 
+    fn inferred_turn_idle_ms(&self) -> Option<u64> {
+        Some(TALKER_IDLE.as_millis() as u64)
+    }
+
     async fn open(&self, opening: SessionOpening) -> Result<Box<dyn VoiceSession>, BoxError> {
         let mut request = LIVE_URL.into_client_request()?;
         request
@@ -160,14 +156,21 @@ impl VoiceProvider for LiveProvider {
         let (tx, rx) = mpsc::channel(EVENT_QUEUE);
         let caller_words = Arc::new(Mutex::new(Vec::new()));
         let held = Arc::clone(&caller_words);
+        let bill = Arc::new(Mutex::new(ApiUsage {
+            voice_incomplete: Some(true),
+            ..Default::default()
+        }));
+        let meter = bill.clone();
         tokio::spawn(async move {
             let mut turn = TurnState {
                 caller_words: held,
+                meter,
                 ..TurnState::default()
             };
             loop {
-                let quiet_at = turn.last_words.map(|at| at + TALKER_IDLE);
+                let quiet_at = turn.quiet_at();
                 let (events, over) = tokio::select! {
+                    _ = tx.closed() => return,
                     message = reader.next() => read_frame(message, &mut turn),
                     _ = wait_until(quiet_at) => (talker_went_quiet(&mut turn), false),
                 };
@@ -186,13 +189,51 @@ impl VoiceProvider for LiveProvider {
             writer,
             rx,
             sent: 0,
+            boundary: CutBoundary::default(),
+            bill,
             caller_words,
         }))
     }
 }
 
+#[derive(Default)]
+struct CutBoundary {
+    deadline: Option<Instant>,
+    has_words: bool,
+}
+
+impl CutBoundary {
+    fn cut(&mut self) {
+        if !self.has_words {
+            self.deadline = Some(Instant::now() + MAX_WORD_WAIT);
+        }
+    }
+
+    async fn next(&mut self, rx: &mut mpsc::Receiver<VoiceEvent>) -> Option<VoiceEvent> {
+        tokio::select! {
+            event = rx.recv() => {
+                match &event {
+                    Some(VoiceEvent::TalkerTurnEnded {..}) => *self=Self::default(),
+                    Some(VoiceEvent::TalkerTranscript {text, ..}) if !text.trim().is_empty() => {
+                        self.deadline=None;
+                        self.has_words=true;
+                    }
+                    _ => {}
+                }
+                event
+            },
+            _ = wait_until(self.deadline) => {
+                self.deadline = None;
+                Some(VoiceEvent::TalkerTurnEnded{transcript:String::new(),usage:ApiUsage::default()})
+            }
+        }
+    }
+}
+
 struct LiveSession {
+    bill: Arc<Mutex<ApiUsage>>,
     writer: Writer,
+    boundary: CutBoundary,
     rx: mpsc::Receiver<VoiceEvent>,
     /// The reader's own copy of what the caller has said, so the engine can say
     /// it took those words. See [`TurnState::caller_words`].
@@ -255,7 +296,15 @@ fn read_frame(
                 log_legacy!("[Voice] The talker sent something that is not JSON");
                 return (vec![], false);
             };
-            if value.get("type").and_then(Value::as_str) == Some(SESSION_CLOSED) {
+            let terminal = value["type"] == SESSION_CLOSED;
+            if terminal || value["type"] == "session.usage.updated" {
+                if let Some(ms) = super::provider::provider_ms(&value["usage"]["seconds"]) {
+                    let mut bill = turn.meter.lock().expect("voice meter");
+                    bill.voice_ms = Some(ms);
+                    bill.voice_incomplete = (!terminal).then_some(true);
+                }
+            }
+            if terminal {
                 return (closing_events(turn), true);
             }
             (map_event(&value, turn, Instant::now()), false)
@@ -294,7 +343,7 @@ impl VoiceSession for LiveSession {
     }
 
     async fn next(&mut self) -> Option<VoiceEvent> {
-        self.rx.recv().await
+        self.boundary.next(&mut self.rx).await
     }
 
     /// Nothing to send, and that is the correct behaviour rather than a gap.
@@ -302,13 +351,14 @@ impl VoiceSession for LiveSession {
     /// A Live talker listens while it speaks, so it hears the caller cut in and
     /// stops on its own. The API documents no cancel, and inventing one would
     /// mean muting the caller or closing the line.
-    async fn cancel(&mut self) -> Result<(), BoxError> {
+    async fn cancel(&mut self, _reply: u64) -> Result<(), BoxError> {
+        self.boundary.cut();
         Ok(())
     }
 
-    /// Drop the reader's copy, because the engine wrote those words down.
-    async fn caller_words_were_taken(&mut self) {
-        self.caller_words.lock().expect("caller words").clear();
+    /// Drop the reader's copy of what the engine read, because it took those words.
+    async fn caller_words_were_taken(&mut self, heard: HeardThrough) {
+        forget_what_was_read(&self.caller_words, heard);
     }
 
     /// Close the line, then drain what the reader was still holding.
@@ -322,9 +372,17 @@ impl VoiceSession for LiveSession {
     /// closed socket, which drops the sender. The bound is a backstop for a
     /// server that accepts the close and then says nothing.
     async fn close(&mut self) -> Vec<VoiceEvent> {
-        let _ = self.send(json!({ "type": "session.close" })).await;
-        let _ = self.writer.close().await;
-        drain_held(&mut self.rx).await
+        let _ = tokio::time::timeout(super::provider::CLOSING_DRAIN, async {
+            self.send(json!({ "type": "session.close" })).await?;
+            Ok::<_, BoxError>(())
+        })
+        .await;
+        let mut events = drain_held(&mut self.rx).await;
+        events.push(VoiceEvent::Usage {
+            model: None,
+            usage: *self.bill.lock().expect("voice meter"),
+        });
+        events
     }
 }
 
@@ -505,16 +563,17 @@ pub struct Fragment {
     /// is being cut now: one that will not say when it was said cannot be held
     /// back for a later one, and dropping it would lose the words outright.
     start_ms: Option<i64>,
+    /// The emit order of its [`VoiceEvent::UserTranscript`]. See [`HeardThrough`].
+    number: u64,
     text: String,
 }
 
 /// What the reader knows between frames.
 ///
-/// Two accumulators and one clock reading. Together they are the whole of the
-/// turn synthesis, and they live below the seam because they are one provider's
-/// problem.
 #[derive(Default)]
 pub struct TurnState {
+    meter: Arc<Mutex<ApiUsage>>,
+    caller_text: super::provider::CallerText,
     /// What the caller has said since their words were last handed over.
     ///
     /// Shared with the session, which is the only way the ENGINE can say it
@@ -522,6 +581,8 @@ pub struct TurnState {
     /// doer was woken with them. Left here, the next boundary would hand the
     /// same sentence over again.
     caller_words: Arc<Mutex<Vec<Fragment>>>,
+    /// How many caller transcript events this reader has emitted.
+    caller_events: u64,
     /// What the talker has said in the turn it is speaking now.
     talker_words: String,
     /// When the talker last said a WORD. `None` between turns.
@@ -540,8 +601,79 @@ pub struct TurnState {
     reply_began_ms: Option<i64>,
     /// Where the sentence the talker last asked about ends.
     asked: AskedSentence,
-    /// Temporary: `docs/temporary-measures.md` § Live output timing log.
-    timing: TimingLog,
+    spoken_end: Option<SpokenEnd>,
+}
+
+struct SpokenEnd {
+    ms: i64,
+    playback: Instant,
+}
+
+impl TurnState {
+    /// Hold one piece of caller text, numbered as the next caller event.
+    fn hold_caller_words(&mut self, start_ms: Option<i64>, text: String) {
+        let number = self.caller_events;
+        self.caller_events += 1;
+        self.caller_words
+            .lock()
+            .expect("caller words")
+            .push(Fragment {
+                start_ms,
+                number,
+                text,
+            });
+    }
+
+    fn quiet_at(&self) -> Option<Instant> {
+        let last = self.last_words?;
+        Some(match &self.spoken_end {
+            None => last + TALKER_IDLE,
+            Some(end) => (end.playback + TALKER_IDLE)
+                .max(last + DELIVERY_GRACE)
+                .min(last + MAX_WORD_WAIT),
+        })
+    }
+
+    fn word(&mut self, value: &Value, now: Instant) -> Vec<VoiceEvent> {
+        let start = started_at(value).filter(|ms| *ms >= 0);
+        let gap = self
+            .spoken_end
+            .as_ref()
+            .zip(start)
+            .is_some_and(|(previous, start)| {
+                start.saturating_sub(previous.ms) >= TALKER_IDLE.as_millis() as i64
+            });
+        let mut events = if gap { talker_went_quiet(self) } else { vec![] };
+        if self.last_words.replace(now).is_none() {
+            self.reply_began_ms = start;
+        }
+        self.spoken_end = start
+            .zip(value["end_ms"].as_i64())
+            .and_then(|(start, end)| {
+                if end < start {
+                    return None;
+                }
+                let (origin, playback) = self
+                    .spoken_end
+                    .as_ref()
+                    .map_or((start, now), |previous| (previous.ms, previous.playback));
+                let duration = Duration::from_millis(end.saturating_sub(origin).max(0) as u64);
+                let remaining = Duration::from_millis((end - start) as u64);
+                Some(SpokenEnd {
+                    ms: end,
+                    playback: (playback + duration.min(MAX_WORD_WAIT))
+                        .max(now + remaining.min(MAX_WORD_WAIT))
+                        .min(now + MAX_WORD_WAIT),
+                })
+            });
+        events.extend(caller_finished(self, start));
+        if let AskedSentence::Open { by } = self.asked {
+            self.asked = start.map_or(AskedSentence::Unplaced, |start| {
+                AskedSentence::EndsAt(start.min(by))
+            });
+        }
+        events
+    }
 }
 
 /// Maximum continuation window after an ask, on the provider's session clock.
@@ -589,10 +721,7 @@ pub fn map_event(value: &Value, turn: &mut TurnState, now: Instant) -> Vec<Voice
         // talker is speaking, because this provider streams it either way. See
         // [`TurnState::last_words`].
         "session.output_audio.delta" => match decoded_audio(value) {
-            Some(pcm) => {
-                turn.timing.audio(pcm.len(), now);
-                vec![VoiceEvent::Audio(pcm)]
-            }
+            Some(pcm) => vec![VoiceEvent::Audio(pcm)],
             None => vec![],
         },
         "session.output_transcript.delta" => {
@@ -602,29 +731,20 @@ pub fn map_event(value: &Value, turn: &mut TurnState, now: Instant) -> Vec<Voice
             // The talker composing words IS its judgment that the caller
             // finished, which is ADR 0181's rule. A blank delta composes none,
             // so it neither ends the caller's turn nor arms the talker's own.
-            let mut events = if text.trim().is_empty() {
-                vec![]
+            let (mut events, at_ms) = if text.trim().is_empty() {
+                (vec![], None)
             } else {
-                turn.timing.worded_delta(value, now);
-                let started = started_at(value);
-                if turn.last_words.replace(now).is_none() {
-                    turn.reply_began_ms = started;
-                }
-                // The caller's turn ends where this word STARTED, on the
-                // provider's own clock. Anything they said after that point is
-                // them talking over the reply, and belongs to the next turn.
-                let finished = caller_finished(turn, started);
-                // The first word can shorten the asked sentence's existing bound.
-                if let AskedSentence::Open { by } = turn.asked {
-                    turn.asked = started.map_or(AskedSentence::Unplaced, |start| {
-                        AskedSentence::EndsAt(start.min(by))
-                    });
-                }
-                finished
+                let events = turn.word(value, now);
+                let at_ms = started_at(value)
+                    .filter(|ms| *ms >= 0)
+                    .zip(turn.reply_began_ms)
+                    .map(|(start, began)| start.saturating_sub(began).max(0) as u64);
+                (events, at_ms)
             };
             turn.talker_words.push_str(text);
             events.push(VoiceEvent::TalkerTranscript {
                 text: text.to_string(),
+                at_ms,
             });
             events
         }
@@ -632,13 +752,11 @@ pub fn map_event(value: &Value, turn: &mut TurnState, now: Instant) -> Vec<Voice
         // they speak, and the accumulator is what a delegation hands over.
         "session.input_transcript.delta" => match value.get("delta").and_then(Value::as_str) {
             Some(text) if !text.is_empty() => {
-                turn.caller_words
-                    .lock()
-                    .expect("caller words")
-                    .push(Fragment {
-                        start_ms: started_at(value),
-                        text: text.to_string(),
-                    });
+                let text = turn.caller_text.push(text);
+                if text.is_empty() {
+                    return vec![];
+                }
+                turn.hold_caller_words(started_at(value), text.to_string());
                 vec![VoiceEvent::UserTranscript {
                     text: text.to_string(),
                 }]
@@ -666,14 +784,18 @@ pub fn map_event(value: &Value, turn: &mut TurnState, now: Instant) -> Vec<Voice
 /// means the format is wrong, which no later frame recovers from, and a
 /// refused close is the line going anyway.
 fn error_events(value: &Value) -> Vec<VoiceEvent> {
+    log_legacy!(
+        "[Voice] live error code={}",
+        super::provider::diagnostic_code(value.pointer("/error/code").and_then(Value::as_str))
+    );
     let message = error_message(value);
     let refused = value
         .pointer("/error/client_event_id")
         .or_else(|| value.pointer("/client_event_id"))
         .and_then(Value::as_str);
     match refused {
-        Some(id) => {
-            log_legacy!("[Voice] The talker refused {}: {}", id, message);
+        Some(_) => {
+            log_legacy!("[Voice] The talker refused a client event");
             vec![]
         }
         None => vec![VoiceEvent::Failed { message }],
@@ -701,17 +823,10 @@ fn delegation(value: &Value, turn: &mut TurnState) -> Vec<VoiceEvent> {
     }
     // Asking for help is the talker's own judgment that the caller finished,
     // and this frame says where on the clock that was.
-    let mut events = caller_finished(turn, offset_of(value));
-    log_legacy!(
-        "[Voice] The talker asked for the doer on: {}",
-        match events.last() {
-            Some(VoiceEvent::UserTurnEnded { transcript }) =>
-                super::clip(transcript, super::READ_ALOUD_CHARS),
-            _ => String::new(),
-        }
-    );
+    let offset = offset_of(value);
+    let (mut events, finalized_timed_caller_turn, still_held) = finish_caller(turn, offset, true);
     // The first reply word can shorten the window, but never extend it.
-    turn.asked = match (offset_of(value), turn.last_words, turn.reply_began_ms) {
+    turn.asked = match (offset, turn.last_words, turn.reply_began_ms) {
         (Some(offset), None, _) => AskedSentence::Open {
             by: offset.saturating_add(ASKED_SENTENCE_GRACE_MS),
         },
@@ -723,7 +838,9 @@ fn delegation(value: &Value, turn: &mut TurnState) -> Vec<VoiceEvent> {
     events.push(VoiceEvent::DelegationRequested {
         tool_call_id: id.to_string(),
         reason: String::new(),
+        finalized_timed_caller_turn,
     });
+    events.extend(still_held);
     events
 }
 
@@ -751,14 +868,12 @@ fn offset_of(value: &Value) -> Option<i64> {
 /// the honest reading: with no words there is no reply to write down, and
 /// `call.rs` hands no floor back for one either.
 ///
-/// Usage is all zeros, and that is what this provider reports. It bills by the
-/// second, not by the token. Its duration figures are cumulative snapshots, and
-/// summing them per turn would overstate every call. What prices a Live call is
-/// `VoiceSessionEnded.duration_secs`, which the call already writes.
+/// INVARIANT: Only close reports the session total. A spoken boundary carries no charge.
 fn talker_went_quiet(turn: &mut TurnState) -> Vec<VoiceEvent> {
     if turn.last_words.take().is_none() {
         return vec![];
     }
+    turn.spoken_end = None;
     vec![VoiceEvent::TalkerTurnEnded {
         transcript: std::mem::take(&mut turn.talker_words).trim().to_string(),
         usage: ApiUsage::default(),
@@ -772,7 +887,18 @@ fn talker_went_quiet(turn: &mut TurnState) -> Vec<VoiceEvent> {
 fn closing_events(turn: &mut TurnState) -> Vec<VoiceEvent> {
     // Everything, boundary or not. Nothing is coming after the socket, so a
     // piece held back for a later turn would be held for good.
+    let held = turn.caller_text.flush();
+    if !held.is_empty() {
+        turn.hold_caller_words(None, held);
+    }
     let mut events = caller_finished(turn, None);
+    for event in &mut events {
+        if let VoiceEvent::UserTurnEnded { transcript } = event {
+            *event = VoiceEvent::UserTurnUnfinished {
+                transcript: std::mem::take(transcript),
+            };
+        }
+    }
     events.extend(talker_went_quiet(turn));
     events
 }
@@ -799,7 +925,27 @@ fn closing_events(turn: &mut TurnState) -> Vec<VoiceEvent> {
 /// went out on the words held at the time, so the turn it started is running
 /// short of these. [`AskedSentence`] places them on the clock.
 fn caller_finished(turn: &mut TurnState, before_ms: Option<i64>) -> Vec<VoiceEvent> {
-    let taken = what_the_caller_said(turn, before_ms);
+    let (mut events, _, still_held) = finish_caller(turn, before_ms, false);
+    events.extend(still_held);
+    events
+}
+
+/// The final's events, whether it was timed, and the report of what stays held.
+///
+/// The report goes last, after any ask this final belongs to. The call
+/// settles that ask on the final's words, and only then takes up the rest.
+fn finish_caller(
+    turn: &mut TurnState,
+    before_ms: Option<i64>,
+    at_delegation: bool,
+) -> (Vec<VoiceEvent>, bool, Option<VoiceEvent>) {
+    let (taken, still_held) = what_the_caller_said(turn, before_ms);
+    let has_later_words = !still_held.is_empty();
+    // A control sequence can span deltas, so only a boundary that closes all
+    // held caller words may forget an unterminated one.
+    if !taken.is_empty() && !has_later_words {
+        turn.caller_text.forget_open_sequence();
+    }
     let (rest_of_the_ask, new_turn): (Vec<_>, Vec<_>) = taken
         .into_iter()
         .partition(|piece| turn.asked.continues(piece));
@@ -810,29 +956,70 @@ fn caller_finished(turn: &mut TurnState, before_ms: Option<i64>) -> Vec<VoiceEve
             transcript: continued,
         });
     }
+    let earliest = if turn.last_words.is_some() {
+        turn.reply_began_ms
+    } else {
+        Some(0)
+    };
+    let timed = before_ms.zip(earliest).is_some_and(|(offset, earliest)| {
+        offset > earliest
+            && new_turn
+                .iter()
+                .all(|piece| piece.start_ms.is_some_and(|start| start >= earliest))
+    });
     let spoken = joined(new_turn);
+    let finalized_timed_caller_turn = timed && !spoken.is_empty();
     if !spoken.is_empty() {
-        events.push(VoiceEvent::UserTurnEnded { transcript: spoken });
+        // Keep the whole sentence. A talker's preamble can precede delayed
+        // transcription in an uncut turn, and can land mid-sentence in a cut.
+        events.push(if at_delegation && turn.last_words.is_some() && !timed {
+            VoiceEvent::LiveDelegationInput {
+                transcript: spoken,
+                has_later_words,
+            }
+        } else {
+            VoiceEvent::UserTurnEnded { transcript: spoken }
+        });
     }
-    events
+    let still_held =
+        (!events.is_empty() && has_later_words).then_some(VoiceEvent::CallerWordsStillHeld {
+            fragments: still_held,
+        });
+    (events, finalized_timed_caller_turn, still_held)
 }
 
-/// Take the caller's words up to `before_ms`, leaving anything later held.
+/// Drop the fragments the call has read. Ones still queued stay held.
+fn forget_what_was_read(caller_words: &Mutex<Vec<Fragment>>, heard: HeardThrough) {
+    caller_words
+        .lock()
+        .expect("caller words")
+        .retain(|piece| piece.number >= heard.0);
+}
+
+/// Take the caller's words up to `before_ms`, and report what stays held.
 ///
 /// `None` takes the lot, which is what a frame with no timing and the closing
 /// socket both want.
-fn what_the_caller_said(turn: &mut TurnState, before_ms: Option<i64>) -> Vec<Fragment> {
+fn what_the_caller_said(
+    turn: &mut TurnState,
+    before_ms: Option<i64>,
+) -> (Vec<Fragment>, Vec<HeldFragment>) {
     let mut held = turn.caller_words.lock().expect("caller words");
-    match before_ms {
-        None => std::mem::take(&mut *held),
-        Some(at) => {
-            let (theirs, later) = held
-                .drain(..)
-                .partition(|piece| piece.start_ms.is_none_or(|started| started < at));
-            *held = later;
-            theirs
-        }
-    }
+    let Some(at) = before_ms else {
+        return (std::mem::take(&mut *held), Vec::new());
+    };
+    let (theirs, later): (Vec<_>, Vec<_>) = held
+        .drain(..)
+        .partition(|piece| piece.start_ms.is_none_or(|started| started < at));
+    *held = later;
+    let still_held = held
+        .iter()
+        .map(|piece| HeldFragment {
+            number: piece.number,
+            text: piece.text.clone(),
+        })
+        .collect();
+    (theirs, still_held)
 }
 
 /// Join pieces of the caller's words into what they said.
@@ -890,7 +1077,13 @@ async fn await_session_started(reader: &mut Reader) -> Result<(), BoxError> {
                 };
                 match value.get("type").and_then(Value::as_str) {
                     Some("session.started") => return Ok(()),
-                    Some("error") => return Err(error_message(&value).into()),
+                    Some("error") => {
+                        return Err(super::provider::diagnostic_code(
+                            value.pointer("/error/code").and_then(Value::as_str),
+                        )
+                        .to_owned()
+                        .into())
+                    }
                     _ => {}
                 }
             }
@@ -901,9 +1094,6 @@ async fn await_session_started(reader: &mut Reader) -> Result<(), BoxError> {
     }
 }
 
-#[path = "live_timing_log.rs"]
-mod timing_log;
-
 #[cfg(test)]
 #[path = "live_tests.rs"]
-mod tests;
+pub(crate) mod tests;

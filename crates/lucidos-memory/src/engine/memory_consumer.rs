@@ -312,6 +312,11 @@ mod tests {
                     grant_offer: None,
                 }
             } else {
+                sqlx::query("INSERT INTO thread_summaries (thread_id) VALUES ($1)")
+                    .bind(thread_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
                 ThreadEvent::CommandPermissionRequested {
                     request_id: card.clone(),
                     tool_use_id: "permission-tool".into(),
@@ -319,6 +324,7 @@ mod tests {
                     command: "pwd".into(),
                     summary: "Read the working directory".into(),
                     decision_trace: None,
+                    judge_failure: None,
                     grant_head: None,
                     grant_offer: None,
                 }

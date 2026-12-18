@@ -101,11 +101,11 @@ export function describeEngineReason(reason: EngineReason): string {
     case 'stale_session':
       return 'The agent behind this thread had stopped running. Lucidos tidied up after it and offered its work as a change.';
     case 'archived_branch_work':
-      return 'This thread was archived with work that was never offered as a change. Lucidos kept it on the thread’s branch so it is not lost. Unarchive the thread to offer it again as a change.';
+      return 'This thread was archived with work that was never offered as a change. Lucidos kept it on the thread’s branch so it is not lost. Move the thread to Current to offer it again as a change.';
     case 'unmerged_integrated_work':
-      return 'This thread’s work was meant to reach the project inside its parent’s change. That change was applied without it. Lucidos kept the work on the thread’s branch. Resume the thread, or unarchive it, to offer the work again as a change.';
+      return 'This thread’s work was meant to reach the project inside its parent’s change. That change was applied without it. Lucidos kept the work on the thread’s branch. Resume the thread, or move it to Current, to offer the work again as a change.';
     case 'successor_residue':
-      return 'This thread kept working after it continued in a legacy successor thread. You applied or discarded the successor’s change without that later work, so Lucidos kept the work on the thread’s branch. Resume the thread, or unarchive it, to offer the work again as a change.';
+      return 'This thread kept working after it continued in a legacy successor thread. You applied or discarded the successor’s change without that later work, so Lucidos kept the work on the thread’s branch. Resume the thread, or move it to Current, to offer the work again as a change.';
     case 'successor_session':
       return 'The previous session in this thread handed off, so Lucidos started a fresh one to carry on with a clean context. Its first message is the handoff.';
     case 'merge_conflict':

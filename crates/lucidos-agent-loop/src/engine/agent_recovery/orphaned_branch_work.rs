@@ -251,7 +251,6 @@ impl BranchWorkScope<'_> {
         }
         let details = branch_proposal_details(
             self.pool,
-            changes,
             thread_id,
             &work.branch_name,
             &work.repo_root,
@@ -268,7 +267,7 @@ impl BranchWorkScope<'_> {
                     requires_restart: details.requires_restart,
                     files: work.files,
                     origin: Some(MessageOrigin::engine(reason.clone())),
-                    commit_sha: None,
+                    commit_sha: details.head,
                     branch_name: work.branch_name.clone(),
                     repo_root: work.repo_root.to_string_lossy().to_string(),
                     hardened: details.hardened,

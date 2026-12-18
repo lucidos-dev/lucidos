@@ -16,7 +16,7 @@ impl LandingServiceImpl {
         // INVARIANT: Held across the read and the emit, so an apply cannot start between.
         let _claim = self
             .apply_claims
-            .try_claim(change_id)
+            .try_claim_as(change_id, super::apply_claim::ApplyClaimKind::SetAside)
             .ok_or(super::apply_claim::APPLY_IN_PROGRESS_MESSAGE)?;
         if crate::engine::landing_lane::handoff_started(self.pool(), change_id).await? {
             return Err(crate::engine::landing_lane::HELD_BY_LANDER.into());

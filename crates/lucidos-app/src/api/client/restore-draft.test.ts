@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRecoveredDraft } from './threads';
 import { sha256Hex } from '../../utils/sha256Hex';
+import * as imageTranscode from '../../utils/imageTranscode';
 vi.mock('../../utils/sha256Hex', () => ({ sha256Hex: vi.fn(async () => 'b'.repeat(64)) }));
 
 const originalFetch = globalThis.fetch;
@@ -47,6 +48,41 @@ it('transports photo-sized pending bytes and deduplicates landed hashes in the a
   const decoded = Uint8Array.from(atob(body.recovered_images[0].base64), char => char.charCodeAt(0));
   expect(decoded.length === bytes.length && decoded.every((byte, index) => byte === bytes[index])).toBe(true);
   expect(body.recovered_compose.image_hashes).toEqual(['b'.repeat(64)]);
+});
+
+it('rasterizes an unlanded SVG captured before its upload finished preparing', async () => {
+  const rendered = new File([new Uint8Array([137, 80, 78, 71])], 'image.png', { type: 'image/png' });
+  const prepare = vi.spyOn(imageTranscode, 'prepareImageForUpload')
+    .mockResolvedValueOnce({ file: rendered, localPreviewUsable: true });
+  const original = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>');
+  const fetch = vi.fn().mockResolvedValue(new Response('{}'));
+  globalThis.fetch = fetch;
+  await createRecoveredDraft('fresh', 'generation', {
+    threadId: 'archived', draft: { text: 'with image', image_hashes: [], mode: null }, selection: {},
+    uploads: [{ localId: 'image', threadId: 'archived', name: 'image.svg', mime: '',
+      bytes: original.buffer, size: original.length, createdAt: 0, ownerId: 'old-page' }],
+  });
+  expect(prepare.mock.calls[0]?.[0].type).toBe(imageTranscode.SVG_MIME);
+  expect(JSON.parse(fetch.mock.calls[0][1].body).recovered_images)
+    .toEqual([{ hash: 'b'.repeat(64), base64: 'iVBORw==' }]);
+});
+
+it('rasterizes an unlanded SVG with a leading comment identified by MIME or .svg name', async () => {
+  const rendered = new File([new Uint8Array([137, 80, 78, 71])], 'icon.png', { type: 'image/png' });
+  const prepare = vi.spyOn(imageTranscode, 'prepareImageForUpload')
+    .mockResolvedValue({ file: rendered, localPreviewUsable: true });
+  const original = new TextEncoder().encode('<!-- comment --><svg xmlns="http://www.w3.org/2000/svg"/>');
+  const fetch = vi.fn().mockResolvedValue(new Response('{}'));
+  globalThis.fetch = fetch;
+  await createRecoveredDraft('fresh', 'generation', {
+    threadId: 'archived', draft: { text: 'with comment svg', image_hashes: [], mode: null }, selection: {},
+    uploads: [{ localId: 'image', threadId: 'archived', name: 'icon.svg', mime: '',
+      bytes: original.buffer, size: original.length, createdAt: 0, ownerId: 'old-page' }],
+  });
+  expect(prepare).toHaveBeenCalledTimes(1);
+  expect(prepare.mock.calls[0]?.[0].type).toBe(imageTranscode.SVG_MIME);
+  expect(JSON.parse(fetch.mock.calls[0][1].body).recovered_images)
+    .toEqual([{ hash: 'b'.repeat(64), base64: 'iVBORw==' }]);
 });
 
 it('refuses corrupt retained bytes before posting or acknowledging a draft', async () => {

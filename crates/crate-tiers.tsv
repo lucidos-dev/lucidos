@@ -5,6 +5,7 @@ lucidos-agent-codex	7	leaf
 lucidos-agent-copilot	7	leaf
 lucidos-agent-loop	6	engine
 lucidos-agent-pi	7	leaf
+lucidos-agent-runtime	2	engine
 lucidos-agent-sandbox	-3
 lucidos-agent-session	6	engine
 lucidos-api	7	leaf
@@ -35,8 +36,12 @@ lucidos-event-wait	5	engine
 lucidos-file-backup-exclusion	-3
 lucidos-frame-capability	-1
 lucidos-gateway	4
+lucidos-gateway-base	1
 lucidos-gateway-constants	-3
+lucidos-gateway-diagnostics	2
+lucidos-gateway-releases	2
 lucidos-gateway-stamp	-1
+lucidos-gateway-storage	2
 lucidos-gateway-tls	-1
 lucidos-git	3	engine
 lucidos-guard	3	engine
