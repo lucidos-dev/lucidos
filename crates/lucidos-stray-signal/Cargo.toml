@@ -1,0 +1,25 @@
+[package]
+name = "lucidos-stray-signal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Names the sender of every SIGTERM the engine and the gateway ignore. Both
+# binaries depend on it, and neither may depend on the other, hence a leaf
+# crate of its own.
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+signal-hook-registry = "1"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+# One process per scenario run, with the signal mask under the test's
+# control. The default harness spreads tests over threads that would take
+# a process-directed SIGTERM out from under the scenario.
+[[test]]
+name = "signal_delivery"
+harness = false

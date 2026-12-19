@@ -1,0 +1,71 @@
+use std::sync::Arc;
+
+use lucidos_engine::llm::model_registry::{self, ProviderKind};
+use lucidos_engine::llm::provider_factory::{ProviderBuildOutcome, ProviderFactory};
+use lucidos_engine::llm::LlmProvider;
+use lucidos_llm_providers::engine::provider_adapters::ProviderAdapters;
+
+pub(crate) use crate::judge::pinned_provider;
+use crate::judge::{judge_context, resolve_provider, route_to};
+use crate::Fallible;
+
+pub(crate) struct Candidate<'a> {
+    pub(crate) spec: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) effort: Option<&'a str>,
+}
+
+pub(crate) fn candidate(spec: &str) -> Candidate<'_> {
+    match spec.split_once('@') {
+        Some((model, effort)) => Candidate {
+            spec,
+            model,
+            effort: Some(effort),
+        },
+        None => Candidate {
+            spec,
+            model: spec,
+            effort: None,
+        },
+    }
+}
+
+pub(crate) async fn provider_for(
+    candidate: &Candidate<'_>,
+    pinned: Option<ProviderKind>,
+) -> Fallible<Arc<dyn LlmProvider>> {
+    let registry = model_registry::empty();
+    if let Some(provider) = pinned {
+        route_to(&registry, candidate.model, provider)?;
+    }
+    let context = judge_context(candidate.model, &registry);
+    let ProviderBuildOutcome { llm: provider, .. } = ProviderAdapters::default()
+        .build_active(None, &context)
+        .await?;
+    if !provider.is_configured() {
+        return Err("no provider is configured here".into());
+    }
+    let configured = provider.configured_providers().unwrap_or_default();
+    let served_by = resolve_provider(&registry, candidate.model, pinned, &configured)?;
+    eprintln!("[eval] {} on {}", candidate.spec, served_by.as_str());
+    Ok(provider)
+}
+
+pub(crate) fn percentile(sorted: &[u128], p: f64) -> u128 {
+    sorted
+        .get(((sorted.len() as f64 - 1.0) * p).round() as usize)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_candidate_names_its_tier_after_the_at() {
+        let c = candidate("claude-haiku-5-5@none");
+        assert_eq!((c.model, c.effort), ("claude-haiku-5-5", Some("none")));
+        assert_eq!(candidate("gemini-3-flash-preview").effort, None);
+    }
+}

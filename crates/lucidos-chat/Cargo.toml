@@ -1,0 +1,52 @@
+[package]
+name = "lucidos-chat"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = ["lucidos-core/test-support", "lucidos-engine/test-support"]
+e2e-test-hooks = ["lucidos-engine/e2e-test-hooks"]
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cron = "0.15"
+easy-ext = "1.0.3"
+futures = "0.3"
+glob = "0.3"
+image = "0.25"
+lucidos-build-slot = { path = "../lucidos-build-slot" }
+lucidos-capabilities = { path = "../lucidos-capabilities" }
+lucidos-core = { path = "../lucidos-core" }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-engine = { path = "../lucidos-engine" }
+lucidos-gateway-constants = { path = "../lucidos-gateway-constants" }
+lucidos-gateway-stamp = { path = "../lucidos-gateway-stamp" }
+lucidos-home = { path = "../lucidos-home" }
+lucidos-local-token = { path = "../lucidos-local-token", features = ["client"] }
+lucidos-tailscale = { path = "../lucidos-tailscale" }
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+urlencoding = "2.1.3"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
+lucidos-engine = { path = "../lucidos-engine", features = ["test-support"] }
+lucidos-local-token = { path = "../lucidos-local-token", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }
