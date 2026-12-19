@@ -1,0 +1,29 @@
+[package]
+name = "lucidos-llm-providers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lucidos-claude-code-managed = { path = "../lucidos-claude-code-managed" }
+lucidos-core = { path = "../lucidos-core" }
+lucidos-engine = { path = "../lucidos-engine" }
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+jwt-simple = { version = "0.12", default-features = false, features = ["pure-rust"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json"] }
+tokio = { version = "1", features = ["full"] }
+urlencoding = "2.1.3"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
+lucidos-engine = { path = "../lucidos-engine", features = ["test-support"] }
+axum = "0.7"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

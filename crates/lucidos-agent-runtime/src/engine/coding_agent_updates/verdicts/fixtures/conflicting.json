@@ -1,0 +1,1 @@
+{"schema":1,"serial":2,"issued_at":"2026-01-01T00:00:00Z","agents":{"pi":{"latest_upstream":"4.0.0","verified":[{"version":"1.0.0","protocol_revision":1,"artifacts":{"test-platform":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":123}}}],"withdrawn":[{"version":"2.0.0","reason":"Session output missing"}]}}}
