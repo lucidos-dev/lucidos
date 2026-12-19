@@ -1,0 +1,154 @@
+[
+  {
+    "title": "Settings",
+    "query": "settings",
+    "expected": {
+      "level": "exact",
+      "coverage": 1.0
+    }
+  },
+  {
+    "title": "Fix  Search",
+    "query": " fix search ",
+    "expected": {
+      "level": "exact",
+      "coverage": 1.0
+    }
+  },
+  {
+    "title": "Open settings (⌘,)",
+    "query": "settings",
+    "expected": {
+      "level": "word-start",
+      "coverage": 0.4444444444444444
+    }
+  },
+  {
+    "title": "settings-system-v2.png",
+    "query": "settings",
+    "expected": {
+      "level": "word-start",
+      "coverage": 0.36363636363636365
+    }
+  },
+  {
+    "title": "test_capture_settings.py",
+    "query": "settings",
+    "expected": {
+      "level": "word-start",
+      "coverage": 0.3333333333333333
+    }
+  },
+  {
+    "title": "TimeoutSettings.d.ts",
+    "query": "settings",
+    "expected": {
+      "level": "phrase",
+      "coverage": 0.4
+    }
+  },
+  {
+    "title": "Thread search ranking",
+    "query": "SEARCH",
+    "expected": {
+      "level": "word-start",
+      "coverage": 0.2857142857142857
+    }
+  },
+  {
+    "title": "Research notes",
+    "query": "search",
+    "expected": {
+      "level": "phrase",
+      "coverage": 0.42857142857142855
+    }
+  },
+  {
+    "title": "Research and search",
+    "query": "search",
+    "expected": {
+      "level": "word-start",
+      "coverage": 0.3157894736842105
+    }
+  },
+  {
+    "title": "Ranking for search",
+    "query": "search ranking",
+    "expected": {
+      "level": "none",
+      "coverage": 0.0
+    }
+  },
+  {
+    "title": "Habit Tracker",
+    "query": "settings",
+    "expected": {
+      "level": "none",
+      "coverage": 0.0
+    }
+  },
+  {
+    "title": "Anything",
+    "query": "   ",
+    "expected": {
+      "level": "none",
+      "coverage": 0.0
+    }
+  },
+  {
+    "title": "Ümlaut über alles",
+    "query": "über",
+    "expected": {
+      "level": "word-start",
+      "coverage": 0.23529411764705882
+    }
+  },
+  {
+    "title": "naïveÜber",
+    "query": "über",
+    "expected": {
+      "level": "phrase",
+      "coverage": 0.4444444444444444
+    }
+  },
+  {
+    "title": "Café 2",
+    "query": "2",
+    "expected": {
+      "level": "word-start",
+      "coverage": 0.16666666666666666
+    }
+  },
+  {
+    "title": "xa-a-a",
+    "query": "a-a",
+    "expected": {
+      "level": "phrase",
+      "coverage": 0.5
+    }
+  },
+  {
+    "title": "राम",
+    "query": "म",
+    "expected": {
+      "level": "phrase",
+      "coverage": 0.3333333333333333
+    }
+  },
+  {
+    "title": "ab",
+    "query": "a b",
+    "expected": {
+      "level": "exact",
+      "coverage": 1.0
+    }
+  },
+  {
+    "title": "a﻿b",
+    "query": "a b",
+    "expected": {
+      "level": "none",
+      "coverage": 0.0
+    }
+  }
+]

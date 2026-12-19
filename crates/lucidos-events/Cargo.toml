@@ -1,0 +1,31 @@
+[package]
+name = "lucidos-events"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+lucidos-capabilities = { path = "../lucidos-capabilities" }
+lucidos-gateway-constants = { path = "../lucidos-gateway-constants" }
+lucidos-home = { path = "../lucidos-home" }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cron = "0.15"
+libc = "0.2"
+regex = "1"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+tokio = { version = "1", features = ["full"] }
+unicode-normalization = "0.1"
+urlencoding = "2.1.3"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
