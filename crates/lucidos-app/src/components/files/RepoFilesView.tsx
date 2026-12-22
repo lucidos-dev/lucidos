@@ -1,3 +1,6 @@
+import type { VNode } from 'preact';
+import { useRef } from 'preact/hooks';
+import { ChangeSelector } from './ChangeSelector';
 import {
   repoFiles, repoDiff, repoViewMode, repoExpandedFolders,
   repoPending, repoSelectedChangeId, repoSource,
@@ -10,7 +13,7 @@ import { buildFolderTree } from '../../store/actions/artifacts';
 import type { FolderNode } from '../../store/actions/artifacts';
 import { useDelayedLoading, useDelayedFlag } from '../../hooks/useDelayedLoading';
 import { loadedOr, type Loadable } from '../../store/types';
-import { ListSkeletonOf, SkBlock, SkText } from '../shared/Skeleton';
+import { SkeletonProvider, ListSkeletonOf, SkBlock, SkText } from '../shared/Skeleton';
 import { LoadingFade } from '../shared/LoadingFade';
 import { FileTypeIcon } from '../../utils/fileIcons';
 import { TreeNode, folderTreeSkeletonRow, useRevealedFolderScroll } from './FolderTree';
@@ -225,5 +228,58 @@ function RepoFolderTree({ changedMap }: { changedMap: Map<string, DiffFile> }) {
         }}
       />
     </div>
+  );
+}
+
+export function RepoContentView({
+  hasSwitcher,
+  sourceDropdown,
+  showChangeSelector,
+}: {
+  hasSwitcher: boolean;
+  sourceDropdown: VNode | null;
+  showChangeSelector: boolean;
+}) {
+  const contentReady = repoFilesContentReady({
+    filesStatus: repoFiles.value.status,
+    diffStatus: repoDiff.value.status,
+    mode: repoViewMode.value,
+  });
+  const loadFailed = repoDiff.value.status === 'failed' || repoFiles.value.status === 'failed';
+  const settled = contentReady || loadFailed;
+  const everShown = useRef(false);
+  if (settled) everShown.current = true;
+  const showSkeleton = useDelayedFlag(!everShown.current);
+
+  return (
+    <div class="content-view active content-view-full-bleed">
+      <LoadingFade showSkeleton={showSkeleton} skeleton={<RepoViewSkeleton hasSwitcher={hasSwitcher} />}>
+        {everShown.current ? (
+          <>
+            {hasSwitcher && (
+              <div class="files-source-switcher">
+                {sourceDropdown}
+                {showChangeSelector && <ChangeSelector />}
+              </div>
+            )}
+            <RepoFilesView />
+          </>
+        ) : null}
+      </LoadingFade>
+    </div>
+  );
+}
+
+function RepoViewSkeleton({ hasSwitcher }: { hasSwitcher: boolean }) {
+  return (
+    <SkeletonProvider>
+      {hasSwitcher && (
+        <div class="files-source-switcher" aria-hidden="true">
+          <SkBlock w="12rem" h="1.75rem" round />
+          <SkBlock w="10rem" h="1.75rem" round />
+        </div>
+      )}
+      <ListSkeletonOf fill containerClass="folder-tree" row={folderTreeSkeletonRow} />
+    </SkeletonProvider>
   );
 }

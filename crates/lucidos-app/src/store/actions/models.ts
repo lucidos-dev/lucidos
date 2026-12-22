@@ -8,7 +8,7 @@ import {
   clampToOffered, lucidosTiers, tierOptions,
   type ModelChoice, type ProviderChoice, type TierChoice,
 } from '../modelSelection';
-import { displayModelName } from '../thread-events';
+import { displayModelName } from '../thread-events/exchange';
 import {
   getChatLadder, listModels, createModel, updateModel, deleteModelApi, type RouteInput,
 } from '../../api/client';

@@ -198,7 +198,7 @@ fn command_recheck(
     })
 }
 
-fn blocking_guard_refusal(step: &str, err: &tokio::task::JoinError) -> GuardDecision {
+pub(crate) fn blocking_guard_refusal(step: &str, err: &tokio::task::JoinError) -> GuardDecision {
     crate::log_legacy!("[CommandGuard] blocking guard step '{step}' failed: {err}");
     GuardDecision::Refuse(format!(
         "Refused by the command guard: safety check failed ({step})."

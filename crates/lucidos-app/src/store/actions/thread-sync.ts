@@ -31,6 +31,7 @@ import {
   handleNativePushDismiss,
   type NativePushDismissRequestedPayload,
 } from './native-push';
+export { setupNativePushTapRouting } from './native-push';
 import { addRestartGroup, applyChangeSummarized, STANDING_APPLY_CANCELED } from './chat-changes';
 import { noteSliceStreamUpdate } from '../bootstrapSliceLoads';
 import {

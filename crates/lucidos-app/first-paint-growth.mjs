@@ -2,7 +2,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -141,19 +141,24 @@ function measureKey(repoRoot) {
   return hash.digest('hex').slice(0, 12);
 }
 
-export function rulerConfigSource(appConfig, ruler = RULER) {
+export function rulerConfigSource(appConfig, ruler = RULER, historical = false) {
   return [
     `import base from ${JSON.stringify(appConfig)};`,
-    `import { chunkBudget } from ${JSON.stringify(ruler)};`,
+    `import { CHUNK_BUDGET_PLUGIN, chunkBudget } from ${JSON.stringify(ruler)};`,
     'export default async (env) => {',
     "  const config = typeof base === 'function' ? await base(env) : base;",
-    '  return { ...config, plugins: [...(config.plugins ?? []), chunkBudget(false, true)] };',
+    ...(historical ? [
+      '  const plugins = (config.plugins ?? []).flat(Infinity).filter((p) => p?.name !== CHUNK_BUDGET_PLUGIN);',
+      '  return { ...config, plugins: [...plugins, chunkBudget(true, true)] };',
+    ] : [
+      '  return { ...config, plugins: [...(config.plugins ?? []), chunkBudget(false, true)] };',
+    ]),
     '};',
     '',
   ].join('\n');
 }
 
-export function viteBuild({ appDir, outDir }) {
+export function viteBuild({ appDir, outDir, historical = false }) {
   const appConfig = join(appDir, 'vite.config.ts');
   if (!existsSync(appConfig)) throw new Error(`no vite.config.ts in ${appDir}`);
   const vitePackage = createRequire(join(appDir, 'package.json')).resolve('vite/package.json');
@@ -161,7 +166,7 @@ export function viteBuild({ appDir, outDir }) {
   try {
     symlinkSync(dirname(dirname(vitePackage)), join(configDir, 'node_modules'));
     const wrapper = join(configDir, 'first-paint.config.mjs');
-    writeFileSync(wrapper, rulerConfigSource(appConfig));
+    writeFileSync(wrapper, rulerConfigSource(appConfig, RULER, historical));
     const env = { ...process.env };
     delete env.LUCIDOS_ATOMIC_DIST;
     delete env.LUCIDOS_DEV_BUILD_WATCH;
@@ -178,10 +183,10 @@ export function viteBuild({ appDir, outDir }) {
   }
 }
 
-function measureInto(appDir, build) {
+function measureInto(appDir, build, historical = false) {
   const outDir = mkdtempSync(join(tmpdir(), 'first-paint-out-'));
   try {
-    build({ appDir, outDir, reportPath: join(outDir, FIRST_PAINT_REPORT_FILE) });
+    build({ appDir, outDir, historical, reportPath: join(outDir, FIRST_PAINT_REPORT_FILE) });
     const path = join(outDir, FIRST_PAINT_REPORT_FILE);
     return existsSync(path) ? parseReport(readFileSync(path, 'utf8')) : null;
   } finally {
@@ -189,12 +194,13 @@ function measureInto(appDir, build) {
   }
 }
 
-export function prepareGenerated({ repoRoot, sha, tree }) {
+export function prepareGenerated({ repoRoot, sha, tree, exact = false }) {
   const codegen = join(repoRoot, 'scripts/codegen.sh');
   if (existsSync(codegen)) {
     for (const step of ['wire', 'engine']) {
       const cacheDir = (...rev) => spawnSync('bash', [codegen, '--cache-dir', '--step', step, ...rev], { cwd: repoRoot, encoding: 'utf8' });
       let found = cacheDir(sha);
+      if (found.status !== 0 && exact) throw new Error(`no ${step} rendering of ${sha.slice(0, 7)} in the codegen cache.`);
       if (found.status !== 0) found = cacheDir();
       if (found.status !== 0) throw new Error(`no ${step} rendering of ${sha.slice(0, 7)} or of this tree in the codegen cache. Run: ./scripts/codegen.sh`);
       cpSync(found.stdout.trim(), tree, { recursive: true, force: false });
@@ -283,7 +289,7 @@ export function measureCommit({ repoRoot, sha, cacheDir, build = viteBuild, inst
     }
     let report;
     try {
-      report = measureInto(join(tree, APP_DIR), build);
+      report = measureInto(join(tree, APP_DIR), build, true);
     } catch (err) {
       return { error: `the build of ${sha.slice(0, 7)} failed: ${err.message}` };
     }
@@ -341,6 +347,109 @@ export function runCheck({
     exitCode: verdict.kind === 'fail' ? 1 : 0,
     text: `Against the merge base ${base.slice(0, 7)} with ${baseRef}.\n${verdict.message}`,
   };
+}
+
+const CODEGEN_LIB = 'scripts/lib/codegen.sh';
+
+export const LANDING_CHECK_SCRATCH_ENV = 'LUCIDOS_LANDING_CHECK_SCRATCH';
+
+function must(out, what) {
+  if (!out.ok) throw new Error(`${what} failed`);
+  return out.stdout;
+}
+
+export function codegenFingerprinter({ repoRoot, candidate, scratch }) {
+  if (!must(git(repoRoot, ['ls-tree', candidate, '--', CODEGEN_LIB]), `reading ${candidate.slice(0, 7)}`)) {
+    return () => 'no codegen';
+  }
+  const lib = join(scratch, 'codegen-lib.sh');
+  const blob = spawnSync('git', ['show', `${candidate}:${CODEGEN_LIB}`], { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 });
+  if (blob.status !== 0) throw new Error(`reading ${CODEGEN_LIB} from ${candidate.slice(0, 7)} failed`);
+  writeFileSync(lib, blob.stdout);
+  return (rev) => {
+    const out = spawnSync('bash', ['-c', 'set -o pipefail && source "$1" && codegen_fingerprint "$2" "$3"', 'fingerprint', lib, repoRoot, rev], {
+      encoding: 'utf8',
+    });
+    if (out.status !== 0) throw new Error(`the codegen fingerprint of ${rev.slice(0, 7)} failed: ${(out.stderr ?? '').trim()}`);
+    return out.stdout.trim();
+  };
+}
+
+export function landingVerdict({ sides, candidate, changedPaths, fingerprint, buildCandidate }) {
+  const candidatePrint = fingerprint(candidate);
+  for (const side of sides) {
+    if (!changedPaths(side.sha, candidate).some(isFirstPaintInput) && fingerprint(side.sha) === candidatePrint) {
+      return {
+        exitCode: 0,
+        text: `Landing check: the frontend build inputs match the ${side.name} commit ${side.sha.slice(0, 7)}, so nothing to build.`,
+      };
+    }
+  }
+  try {
+    buildCandidate();
+  } catch (err) {
+    return { exitCode: 1, text: `Landing check: the merged frontend build failed.\n${err.message}` };
+  }
+  return { exitCode: 0, text: 'Landing check: the merged frontend builds within its budgets.' };
+}
+
+export function ancestorNodeModules(dir) {
+  for (let at = dirname(resolve(dir)); ; at = dirname(at)) {
+    if (existsSync(join(at, 'node_modules'))) return join(at, 'node_modules');
+    if (dirname(at) === at) return null;
+  }
+}
+
+function buildInWorktree({ repoRoot, candidate, scratch }) {
+  const tree = join(scratch, 'candidate');
+  const leak = ancestorNodeModules(tree);
+  if (leak) throw new Error(`${leak} sits above the scratch checkout, so the build could resolve packages the candidate does not declare.`);
+  must(git(repoRoot, ['worktree', 'add', '--detach', tree, candidate]), `checking out ${candidate.slice(0, 7)}`);
+  const out = spawnSync(process.execPath, [join(tree, APP_DIR, 'first-paint-growth.mjs'), 'landing-build', '--source', repoRoot], {
+    cwd: tree, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+  });
+  if (out.status !== 0) {
+    throw new Error(`${out.stdout ?? ''}\n${out.stderr ?? ''}`.trim().split('\n').slice(-20).join('\n'));
+  }
+}
+
+export function revisionChangedPaths(repoRoot, from, to) {
+  const out = spawnSync('git', ['diff', '--name-only', '--no-renames', '-z', from, to], {
+    cwd: repoRoot, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+  });
+  if (out.status !== 0) throw new Error(`diffing ${from.slice(0, 7)} failed`);
+  return out.stdout.split('\0').filter(Boolean);
+}
+
+export function runLanding({ repoRoot, mainSide, certified, candidate, scratch }) {
+  try {
+    if (!scratch) throw new Error(`${LANDING_CHECK_SCRATCH_ENV} is not set`);
+    return landingVerdict({
+      sides: [{ name: 'certified', sha: certified }, { name: 'main', sha: mainSide }],
+      candidate,
+      changedPaths: (from, to) => revisionChangedPaths(repoRoot, from, to),
+      fingerprint: codegenFingerprinter({ repoRoot, candidate, scratch }),
+      buildCandidate: () => buildInWorktree({ repoRoot, candidate, scratch }),
+    });
+  } catch (err) {
+    return { exitCode: 1, text: `Landing check: could not check the merge.\n${err.message}` };
+  }
+}
+
+export function runLandingBuild({
+  tree, source, build = viteBuild, install = npmCi, render = () => prepareGenerated({ repoRoot: tree, sha: 'HEAD', tree, exact: true }),
+}) {
+  const ownLock = readBytes(join(tree, 'package-lock.json'));
+  const sourceLock = readBytes(join(source, 'package-lock.json'));
+  if (ownLock && !(sourceLock && ownLock.equals(sourceLock))) {
+    install(tree);
+  } else if (existsSync(join(source, 'node_modules')) && !existsSync(join(tree, 'node_modules'))) {
+    symlinkSync(join(source, 'node_modules'), join(tree, 'node_modules'));
+  }
+  render();
+  const report = measureWorktree(tree, build);
+  if (!report) throw new Error('the merged tree wrote no first-paint report.');
+  return { exitCode: 0, text: `First-paint set ${kb(report.setBytes)} of ${kb(report.budgetBytes)}.` };
 }
 
 function reflogTips(repoRoot, ref, hours) {
@@ -405,14 +514,32 @@ function main(argv) {
   let result;
   if (command === 'check') {
     result = runCheck({ repoRoot, baseRef: option(args, '--base', 'main') });
+  } else if (command === 'landing') {
+    result = runLanding({
+      repoRoot,
+      mainSide: option(args, '--main-side'),
+      certified: option(args, '--certified'),
+      candidate: option(args, '--candidate'),
+      scratch: process.env[LANDING_CHECK_SCRATCH_ENV],
+    });
+  } else if (command === 'landing-build') {
+    try {
+      result = runLandingBuild({ tree: repoRoot, source: option(args, '--source') });
+    } catch (err) {
+      result = { exitCode: 1, text: err.message };
+    }
   } else if (command === 'report') {
     result = runReport({ repoRoot, hours: Number(option(args, '--hours', '24')), top: Number(option(args, '--top', String(TOP_ADDERS))) });
   } else {
-    result = { exitCode: 2, text: 'usage: first-paint-growth.mjs check [--base <ref>] | report [--hours <n>] [--top <n>]' };
+    result = {
+      exitCode: 2,
+      text: 'usage: first-paint-growth.mjs check [--base <ref>] | report [--hours <n>] [--top <n>]\n'
+        + '       | landing --main-side <sha> --certified <sha> --candidate <sha> | landing-build --source <checkout>',
+    };
   }
   console.log(result.text);
   process.exitCode = result.exitCode;
 }
 
-const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const invokedDirectly = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly) main(process.argv.slice(2));

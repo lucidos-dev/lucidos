@@ -1,4 +1,4 @@
-import type * as ScrollStateModule from './scrollState';
+import type * as ScrollStateModule from './shellScrollState';
 import type { DeepLinkOptions, EventDeepLinkOptions } from './scrollState';
 
 type ScrollState = typeof ScrollStateModule;
@@ -46,4 +46,9 @@ export function isReplyEndInViewport(threadId: string, eventId?: string): boolea
 
 export function lastExchangeOf(threadId: string, eventId?: string): HTMLElement | null {
   return scrollState?.lastExchangeOf(threadId, eventId) ?? null;
+}
+
+export function deepLinkAnchorInThread(...args: Parameters<ScrollState['deepLinkAnchorInThread']>): string | null {
+  if (!scrollState) throw new Error('Cannot resolve an event anchor before scroll state is ready');
+  return scrollState.deepLinkAnchorInThread(...args);
 }

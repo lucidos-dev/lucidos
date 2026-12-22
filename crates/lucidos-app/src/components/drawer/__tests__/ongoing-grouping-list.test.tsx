@@ -181,6 +181,8 @@ describe('the Ongoing grouping', () => {
             expect(rowIds()).toEqual(['parked']);
             expect(listed()).toEqual([]);
             expect(tile('In flight').getAttribute('aria-label')).toBe('In flight, 1');
+            expect(tile('In flight').querySelector('.ongoing-tile-glint')).toBeNull();
+            expect(tile('In flight').querySelector('.ongoing-tile-label-running')).toBeNull();
         });
 
         it('lists the whole group again once another group is selected', () => {
@@ -695,12 +697,19 @@ describe('the Ongoing grouping', () => {
         expect(orderedVisibleThreadIds()).toEqual(rowIds());
     });
 
-    it('names the In flight split in words on its tile, and shimmers only while a row runs', () => {
+    it('names the In flight split in words on its tile, and sweeps only while a row runs', () => {
         mount();
         const inFlight = tile('In flight');
         expect(inFlight.querySelector('.ongoing-tile-breakdown')?.textContent).toBe('1 running');
-        expect(inFlight.querySelector('.ongoing-tile-label')!.classList.contains('running-shimmer')).toBe(true);
-        expect(tile('Blocked').querySelector('.ongoing-tile-label')!.classList.contains('running-shimmer')).toBe(false);
+        const inFlightLabel = inFlight.querySelector('.ongoing-tile-label')!;
+        expect(inFlightLabel.classList.contains('ongoing-tile-label-running')).toBe(true);
+        expect(inFlightLabel.classList.contains('running-shimmer')).toBe(false);
+        const glint = inFlightLabel.querySelector('.ongoing-tile-glint');
+        expect(glint?.getAttribute('data-label')).toBe(inFlightLabel.textContent);
+        expect(glint?.getAttribute('aria-hidden')).toBe('true');
+        expect(host.querySelectorAll('.ongoing-tile-glint')).toHaveLength(1);
+        act(() => { inFlight.click(); });
+        expect(tile('In flight').querySelector('.ongoing-tile-glint')).toBe(glint);
     });
 
     it('labels each tile with its name and count for assistive tech', () => {

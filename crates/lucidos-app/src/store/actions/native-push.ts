@@ -17,6 +17,89 @@ import { sourceGeneration } from '../../utils/restoreSourceGeneration';
 import { isInAudience } from './push-audience';
 
 export const NATIVE_PUSH_STALE_AFTER_MS = 5000;
+export const NATIVE_PUSH_CLAIM_TTL_MS = 10_000;
+const NATIVE_PUSH_CLAIMS_KEY = 'lucidos-native-push-claims';
+
+function readNativePushClaims(now: number): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(NATIVE_PUSH_CLAIMS_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const fresh: Record<string, number> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'number' && now - value < NATIVE_PUSH_CLAIM_TTL_MS) {
+        fresh[key] = value;
+      }
+    }
+    return fresh;
+  } catch {
+    return {};
+  }
+}
+
+function writeNativePushClaims(claims: Record<string, number>): void {
+  try {
+    if (Object.keys(claims).length === 0) {
+      localStorage.removeItem(NATIVE_PUSH_CLAIMS_KEY);
+    } else {
+      localStorage.setItem(NATIVE_PUSH_CLAIMS_KEY, JSON.stringify(claims));
+    }
+  } catch {
+  }
+}
+
+function tryClaimInStorage(claimKey: string): boolean {
+  const now = Date.now();
+  const claims = readNativePushClaims(now);
+  if (claimKey in claims) return false;
+  claims[claimKey] = now;
+  writeNativePushClaims(claims);
+  return true;
+}
+
+function releaseClaimInStorage(claimKey: string): void {
+  const claims = readNativePushClaims(Date.now());
+  if (!(claimKey in claims)) return;
+  delete claims[claimKey];
+  writeNativePushClaims(claims);
+}
+
+async function claimAndShowNativeBanner(payload: NativePushRequestedPayload): Promise<void> {
+  if (!payload.notification_id) {
+    const accepted = await showNativeBanner(payload);
+    if (accepted) void acknowledgeNativePush(payload.notification_id);
+    return;
+  }
+
+  const claimKey = `${WORKSPACE_ID ?? ''}|${payload.notification_id}`;
+  const run = async (): Promise<void> => {
+    if (!tryClaimInStorage(claimKey)) return;
+    const accepted = await showNativeBanner(payload);
+    if (accepted) {
+      void acknowledgeNativePush(payload.notification_id);
+    } else {
+      releaseClaimInStorage(claimKey);
+    }
+  };
+
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  if (locks && typeof locks.request === 'function') {
+    try {
+      await locks.request(
+        `lucidos-native-push:${claimKey}`,
+        { ifAvailable: true },
+        async (lock) => {
+          if (!lock) return;
+          await run();
+        },
+      );
+      return;
+    } catch {
+    }
+  }
+  await run();
+}
 
 export interface NativePushRequestedPayload {
   notification_id: string;
@@ -45,7 +128,7 @@ export function handleNativePushRequested(payload: NativePushRequestedPayload): 
     },
   });
   if (outcome === 'not_shown') {
-    void showNativeBanner(payload).then((accepted) => { if (accepted) void acknowledgeNativePush(payload.notification_id); });
+    void claimAndShowNativeBanner(payload);
   } else {
     void acknowledgeNativePush(payload.notification_id);
   }

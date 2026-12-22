@@ -2212,7 +2212,9 @@ pub(crate) impl LucidosEngine {
                     sandbox_ref,
                     &tool_call.name,
                     &tool_call.arguments,
-                ) {
+                )
+                .await
+                {
                     result.push_str("\n\n");
                     result.push_str(crate::engine::command_guard::SECRET_READ_STEER);
                 }

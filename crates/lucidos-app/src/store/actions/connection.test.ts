@@ -42,7 +42,7 @@ vi.mock('./thread-loading', () => ({
   clearThreadFetchGuards: vi.fn(),
   markLoadedThreadsStale: vi.fn(),
 }));
-vi.mock('./chat-changes', () => ({
+vi.mock('./restartState', () => ({
   clearRestartInFlight: vi.fn(),
   RESTART_LS_KEY: 'lucidos-restart-required',
   RESTART_FAILURE_TOAST_KEY: 'restart-required',

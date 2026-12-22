@@ -5,99 +5,47 @@ import { firstPaintChunks } from './chunkBudget';
 const SHELL_MODULES = [
   '/packages/lucidos-sdk/src/find.ts',
   '/src/App.tsx',
+  '/src/components/search/SearchEverywhere.css',
+  '/src/components/search/SearchEverywhere.tsx',
+  '/src/components/chat/StepRecallList.tsx',
+  '/src/components/chat/StepDetailModal.tsx',
+  '/src/utils/fileIcons.tsx',
+  '/src/components/files/FolderTree.tsx',
+  '/src/components/files/FilesView.tsx',
   '/src/api/client/bootstrap.ts',
   '/src/api/client/chatgptPlan.ts',
   '/src/api/client/claudeGateway.ts',
   '/src/api/client/frontendPreview.ts',
   '/src/api/client/gatewayUsersCompat.ts',
   '/src/api/client/landingLane.ts',
-  '/src/components/apps/AppCard.tsx',
-  '/src/components/apps/AppSearchBar.tsx',
-  '/src/components/apps/AppUiEditModal.tsx',
-  '/src/components/apps/AppUiInline.tsx',
-  '/src/components/apps/AppsView.tsx',
-  '/src/components/apps/NewAppModal.tsx',
-  '/src/components/apps/ReusableWidgetsSection.tsx',
-  '/src/components/changes/ChangesView.tsx',
-  '/src/components/chat/CheckpointDiffModal.tsx',
   '/src/components/chat/CodingAgentControlMenu.tsx',
-  '/src/components/chat/ContextCapturePanel.tsx',
-  '/src/components/chat/ContextViewerModal.tsx',
-  '/src/components/chat/EventConditionPopover.tsx',
-  '/src/components/chat/FrontendPreviewSection.tsx',
   '/src/components/chat/HandedOffCard.tsx',
   '/src/components/chat/HookQuestionBody.tsx',
   '/src/components/chat/MentionSuggestions.tsx',
-  '/src/components/chat/MessageRoutePanel.tsx',
   '/src/components/chat/MicrophonePicker.tsx',
   '/src/components/chat/RungControl.tsx',
-  '/src/components/chat/RungPicker.tsx',
   '/src/components/chat/SearchableChoiceBody.tsx',
-  '/src/components/chat/StepDetailModal.tsx',
-  '/src/components/chat/StepRecallList.tsx',
   '/src/components/chat/SuccessorCard.tsx',
   '/src/components/chat/ThreadUsers.tsx',
-  '/src/components/chat/TodoListPanel.tsx',
-  '/src/components/chat/contextGrouping.ts',
-  '/src/components/chat/controlMenuPanelParts.ts',
+  '/src/components/chat/codingAgentCommandsErrors.ts',
   '/src/components/chat/controlMenuParts.ts',
   '/src/components/chat/deadPressProbe.ts',
-  '/src/components/chat/loadStrippedSections.ts',
-  '/src/components/chat/missingBodyReason.ts',
   '/src/components/chat/rungControlParts.ts',
   '/src/components/chat/rungRows.ts',
-  '/src/components/chat/sectionTokens.ts',
-  '/src/components/chat/toolCountBySource.ts',
+  '/src/components/chat/slashCommandFilter.ts',
   '/src/components/chat/useChatRungState.ts',
   '/src/components/chat/useRungState.ts',
-  '/src/components/credentials/CredentialModal.tsx',
-  '/src/components/credentials/SecretField.tsx',
-  '/src/components/credentials/credentialAutofocus.ts',
-  '/src/components/credentials/credentialScopes.ts',
-  '/src/components/credentials/credentialSecret.ts',
-  '/src/components/credentials/oauthClientForm.ts',
-  '/src/components/credentials/providerConsoleHint.tsx',
   '/src/components/dashboard/Dashboard.tsx',
   '/src/components/dashboard/DashboardTile.tsx',
   '/src/components/dashboard/dashboardArrangement.ts',
   '/src/components/dashboard/useDashboardDrag.ts',
   '/src/components/dashboard/useDashboardSettled.ts',
-  '/src/components/email/EmailConfirmModal.tsx',
-  '/src/components/files/ChangeSelector.tsx',
-  '/src/components/files/DiffView.tsx',
-  '/src/components/files/FilePreviewModal.tsx',
-  '/src/components/files/FileSearchModal.tsx',
-  '/src/components/files/FilesView.tsx',
-  '/src/components/files/FolderTree.tsx',
-  '/src/components/files/LineNumberedCode.tsx',
-  '/src/components/files/MarkdownDocument.tsx',
-  '/src/components/files/PreviewImage.tsx',
-  '/src/components/files/RenderedDiff.tsx',
-  '/src/components/files/RepoFilePreview.tsx',
-  '/src/components/files/RepoFilesView.tsx',
-  '/src/components/files/RepoPreviewSplit.tsx',
-  '/src/components/files/UrlPreviewInline.tsx',
-  '/src/components/files/changeBadge.ts',
-  '/src/components/files/diffStats.ts',
-  '/src/components/files/fileSearch.ts',
-  '/src/components/files/previewIframeLinks.ts',
-  '/src/components/files/previewIframeShortcuts.ts',
-  '/src/components/files/previewRevision.ts',
-  '/src/components/files/previewSkeletons.tsx',
-  '/src/components/files/repoPreviewSidebarWidth.ts',
-  '/src/components/files/sideBySideDiff.tsx',
-  '/src/components/layout/Drawer.tsx',
   '/src/components/layout/BuildLogModal.tsx',
+  '/src/components/layout/Drawer.tsx',
   '/src/components/layout/InlineForm.tsx',
   '/src/components/picker/GatewaySwitcher.tsx',
   '/src/components/picker/PairingGate.tsx',
   '/src/components/picker/PairingScanner.tsx',
-  '/src/components/search/SearchEverywhere.css',
-  '/src/components/search/SearchEverywhere.tsx',
-  '/src/components/search/menuIndex.ts',
-  '/src/components/search/searchIndex.ts',
-  '/src/components/search/searchSections.ts',
-  '/src/components/search/titleMatch.ts',
   '/src/components/settings/BackgroundModelRow.tsx',
   '/src/components/settings/MemoryChoice.tsx',
   '/src/components/settings/ModelSelectionRow.tsx',
@@ -108,6 +56,7 @@ const SHELL_MODULES = [
   '/src/components/settings/providerCredential.ts',
   '/src/components/settings/remoteGatewayForm.ts',
   '/src/components/settings/usageProfiles.ts',
+  '/src/components/shared/AllowlistRow.tsx',
   '/src/components/shared/ArrivalList.tsx',
   '/src/components/shared/AutoTextarea.tsx',
   '/src/components/shared/ConfirmAndPromptDialogs.tsx',
@@ -115,24 +64,16 @@ const SHELL_MODULES = [
   '/src/components/shared/ControlOptionList.tsx',
   '/src/components/shared/FormSkeleton.tsx',
   '/src/components/shared/HiddenFileInput.tsx',
-  '/src/components/shared/ImagePopup.tsx',
   '/src/components/shared/ListRowAddCard.tsx',
   '/src/components/shared/ModelSelectionField.tsx',
   '/src/components/shared/ModelSelectionPicker.tsx',
   '/src/components/shared/PromptDialog.tsx',
   '/src/components/shared/ReleaseNoticeModal.tsx',
   '/src/components/shared/ScaleModal.tsx',
-  '/src/components/shared/SecretInput.tsx',
-  '/src/components/shared/ThreadOverflowItems.tsx',
   '/src/components/shared/arrivals.ts',
   '/src/components/shared/dialogKeyScope.ts',
   '/src/components/shared/mermaidBlocks.ts',
   '/src/components/shared/scaleSlider.ts',
-  '/src/components/triggers/TriggerDetails.tsx',
-  '/src/components/triggers/TriggerGroupHeader.tsx',
-  '/src/components/triggers/TriggerItem.tsx',
-  '/src/components/triggers/TriggersView.tsx',
-  '/src/components/triggers/triggerScrollStep.ts',
   '/src/components/widgets/DashboardItem.tsx',
   '/src/components/widgets/WidgetFitCheck.tsx',
   '/src/components/widgets/WidgetMenu.tsx',
@@ -153,17 +94,16 @@ const SHELL_MODULES = [
   '/src/store/actions/claudeGateway.ts',
   '/src/store/actions/dashboards.ts',
   '/src/store/actions/engine-update.ts',
-  '/src/store/actions/find-targets.ts',
   '/src/store/actions/frontend-preview.ts',
   '/src/store/actions/interactive-delivery.ts',
   '/src/store/actions/laneControls.ts',
+  '/src/store/actions/menuReads.ts',
+  '/src/store/actions/plugin-uninstall.ts',
   '/src/store/actions/remoteGatewayManage.ts',
   '/src/store/actions/themes.ts',
   '/src/store/actions/threads-delete.ts',
   '/src/store/actions/threads-detach.ts',
   '/src/store/actions/threads-drop.ts',
-  '/src/store/actions/transcript-find.ts',
-  '/src/store/actions/transcript-passages.ts',
   '/src/store/actions/update-relay.ts',
   '/src/store/actions/widget-actions.ts',
   '/src/store/actions/widgets.ts',
@@ -182,9 +122,7 @@ const SHELL_MODULES = [
   '/src/styles/chat/mermaid.css',
   '/src/utils/bindMode.ts',
   '/src/utils/csv.ts',
-  '/src/utils/describeCron.ts',
   '/src/utils/exportThread.ts',
-  '/src/utils/fileIcons.tsx',
   '/src/utils/frontmatter.ts',
   '/src/utils/headingSlug.ts',
   '/src/utils/lucidosVersion.ts',
@@ -197,7 +135,6 @@ const SHELL_MODULES = [
   '/src/utils/mermaidLibrary.ts',
   '/src/utils/pairingCodeText.ts',
   '/src/utils/perfProbe.ts',
-  '/src/utils/pinchGesture.ts',
   '/src/utils/recommendedCleanup.ts',
   '/src/utils/remoteContent.ts',
   '/src/utils/syntaxHighlight.ts',
@@ -208,12 +145,112 @@ const SHELL_MODULES = [
   '/src/utils/workspaceOrder.ts',
 ];
 
-export function smallLazyChunk(id: string): 'shell' | undefined {
+const FILE_VIEWS = [
+  '/src/components/changes/ChangesView.tsx',
+  '/src/components/chat/CheckpointDiffModal.tsx',
+  '/src/components/files/ChangeSelector.tsx',
+  '/src/components/files/DiffView.tsx',
+  '/src/components/files/FilePreviewModal.tsx',
+  '/src/components/files/FileSearchModal.tsx',
+  '/src/components/files/LineNumberedCode.tsx',
+  '/src/components/files/MarkdownDocument.tsx',
+  '/src/components/files/PreviewImage.tsx',
+  '/src/components/files/RenderedDiff.tsx',
+  '/src/components/files/RepoFilePreview.tsx',
+  '/src/components/files/RepoFilesView.tsx',
+  '/src/components/files/RepoPreviewSplit.tsx',
+  '/src/components/files/UrlPreviewInline.tsx',
+  '/src/components/files/changeBadge.ts',
+  '/src/components/files/diffStats.ts',
+  '/src/components/files/fileSearch.ts',
+  '/src/components/files/previewIframeLinks.ts',
+  '/src/components/files/previewIframeShortcuts.ts',
+  '/src/components/files/previewRevision.ts',
+  '/src/components/files/previewSkeletons.tsx',
+  '/src/components/files/repoPreviewSidebarWidth.ts',
+  '/src/components/files/sideBySideDiff.tsx',
+  '/src/components/shared/ImagePopup.tsx',
+  '/src/store/actions/changeHistoryPagination.ts',
+  '/src/store/actions/changesViewBulkActions.ts',
+  '/src/utils/pinchGesture.ts',
+];
+
+const WORKSPACE_VIEWS = [
+  '/src/components/apps/AppCard.tsx',
+  '/src/components/apps/AppSearchBar.tsx',
+  '/src/components/apps/AppUiEditModal.tsx',
+  '/src/components/apps/AppUiInline.tsx',
+  '/src/components/apps/AppsView.tsx',
+  '/src/components/apps/NewAppModal.tsx',
+  '/src/components/apps/ReusableWidgetsSection.tsx',
+  '/src/components/triggers/TriggerDetails.tsx',
+  '/src/components/triggers/TriggerGroupHeader.tsx',
+  '/src/components/triggers/TriggerItem.tsx',
+  '/src/components/triggers/TriggersView.tsx',
+  '/src/components/triggers/triggerScrollStep.ts',
+  '/src/utils/describeCron.ts',
+];
+
+const WORKSPACE_SEARCH = [
+  '/src/components/search/SearchResults.tsx',
+  '/src/components/search/menuIndex.ts',
+  '/src/components/search/searchIndex.ts',
+  '/src/components/search/searchSections.ts',
+  '/src/components/search/titleMatch.ts',
+  '/src/store/actions/find-targets.ts',
+  '/src/store/actions/transcript-find.ts',
+  '/src/store/actions/transcript-passages.ts',
+];
+
+const CREDENTIAL_EDITOR = [
+  '/src/components/credentials/CredentialModal.tsx',
+  '/src/components/credentials/SecretField.tsx',
+  '/src/components/credentials/credentialAutofocus.ts',
+  '/src/components/credentials/credentialScopes.ts',
+  '/src/components/credentials/credentialSecret.ts',
+  '/src/components/credentials/oauthClientForm.ts',
+  '/src/components/credentials/providerConsoleHint.tsx',
+  '/src/components/email/EmailConfirmModal.tsx',
+  '/src/components/shared/SecretInput.tsx',
+];
+
+const THREAD_INSPECTION = [
+  '/src/components/chat/ContextCapturePanel.tsx',
+  '/src/components/chat/ContextViewerModal.tsx',
+  '/src/components/chat/EventConditionPopover.tsx',
+  '/src/components/chat/FrontendPreviewSection.tsx',
+  '/src/components/chat/MessageRoutePanel.tsx',
+  '/src/components/chat/RungPicker.tsx',
+  '/src/components/chat/TodoListPanel.tsx',
+  '/src/components/chat/contextGrouping.ts',
+  '/src/components/chat/controlMenuPanelParts.ts',
+  '/src/components/chat/loadStrippedSections.ts',
+  '/src/components/chat/missingBodyReason.ts',
+  '/src/components/chat/sectionTokens.ts',
+  '/src/components/chat/toolCountBySource.ts',
+  '/src/components/shared/ThreadOverflowItems.tsx',
+];
+
+const deferredGroups = {
+  'file-views': FILE_VIEWS,
+  'workspace-views': WORKSPACE_VIEWS,
+  'workspace-search': WORKSPACE_SEARCH,
+  'credential-editor': CREDENTIAL_EDITOR,
+  'thread-inspection': THREAD_INSPECTION,
+};
+
+export const deferredGroupNames = Object.keys(deferredGroups);
+const assignments = Object.entries(deferredGroups);
+
+export function smallLazyChunk(id: string): string | undefined {
   const normalized = id.replace(/\\/g, '/');
+  for (const [name, paths] of assignments) {
+    if (paths.some(path => normalized.endsWith(path))) return name;
+  }
   return SHELL_MODULES.some(path => normalized.endsWith(path)) ? 'shell' : undefined;
 }
 
-type Chunk = BundleChunk & { code: string };
+type Chunk = BundleChunk & { code: string; name?: string };
 export function assertSmallLazyChunks(bundle: Record<string, Chunk | { type: 'asset' }>): void {
   const chunks = bundleChunks(bundle);
   const shell = findShellChunk(chunks);
@@ -231,8 +268,15 @@ export function assertSmallLazyChunks(bundle: Record<string, Chunk | { type: 'as
   if (entryFiles.has(shell.fileName)) throw new Error('App shell is statically reachable from entry');
   const firstPaint = new Set(firstPaintChunks(bundle).map(c => c.fileName));
   for (const chunk of chunks) {
-    if (chunk !== shell && chunk.moduleIds.some(id => smallLazyChunk(id))) {
-      throw new Error(`Audited module escaped App shell: ${chunk.fileName}`);
+    for (const id of chunk.moduleIds) {
+      const expected = smallLazyChunk(id);
+      if (!expected) continue;
+      if (expected === 'shell' ? chunk !== shell : chunk.name !== expected) {
+        throw new Error(`Expected ${id} in ${expected}, found ${chunk.fileName}`);
+      }
+      if (expected !== 'shell' && firstPaint.has(chunk.fileName)) {
+        throw new Error(`Deferred group promoted into first paint: ${chunk.fileName}`);
+      }
     }
     if (firstPaint.has(chunk.fileName)) {
       const heavy = chunk.moduleIds.filter(id => !id.endsWith('?url')

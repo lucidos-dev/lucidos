@@ -1,4 +1,5 @@
-import { activeExchanges, showToast } from '../../store/store';
+import { showToast } from '../../store/store';
+import { activeExchanges } from '../../store/activeExchanges';
 import { exchangeResponseText, type Exchange } from '../../store/thread-events';
 import { copyToClipboard } from '../../utils/clipboard';
 

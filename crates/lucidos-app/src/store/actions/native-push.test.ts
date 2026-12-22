@@ -61,6 +61,7 @@ import {
   handleNativePushDismiss,
   setupNativePushTapRouting,
   NATIVE_PUSH_STALE_AFTER_MS,
+  NATIVE_PUSH_CLAIM_TTL_MS,
   type NativePushRequestedPayload,
   type NativePushDismissRequestedPayload,
 } from './native-push';
@@ -83,6 +84,7 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 
 describe('NativePushRequested → native desktop banner', () => {
   beforeEach(() => {
+    localStorage.clear();
     isTauri.mockReturnValue(true);
     presentInAppNotification.mockReset().mockReturnValue('not_shown');
     showNativeNotification.mockClear();
@@ -222,6 +224,90 @@ describe('NativePushRequested → native desktop banner', () => {
     expect(showNativeNotification).toHaveBeenCalledWith(
       expect.objectContaining({ title: 'Lucidos', body: 'body only' }),
     );
+  });
+
+  it('deduplicates a second window delivering the same notification within the claim TTL', async () => {
+    emit({ notification_id: 'n-dup' });
+    await flush();
+    emit({ notification_id: 'n-dup' });
+    await flush();
+    expect(showNativeNotification).toHaveBeenCalledTimes(1);
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  it('suppresses a concurrent window when navigator.locks reports the claim lock is held', async () => {
+    const held = new Set<string>();
+    const request = vi.fn(
+      async (
+        name: string,
+        opts: { ifAvailable?: boolean },
+        cb: (lock: { name: string } | null) => Promise<void>,
+      ) => {
+        if (opts.ifAvailable && held.has(name)) {
+          await cb(null);
+          return;
+        }
+        held.add(name);
+        try {
+          await cb({ name });
+        } finally {
+          held.delete(name);
+        }
+      },
+    );
+    const originalLocks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', { value: { request }, configurable: true });
+    let finishFirst!: () => void;
+    showNativeNotification.mockImplementationOnce(
+      () => new Promise<boolean | null>((resolve) => { finishFirst = () => resolve(true); }),
+    );
+
+    try {
+      emit({ notification_id: 'n-race' });
+      emit({ notification_id: 'n-race' });
+      await flush();
+      expect(showNativeNotification).toHaveBeenCalledTimes(1);
+      expect(request).toHaveBeenCalledTimes(2);
+      finishFirst();
+      await flush();
+      expect(acknowledge).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalLocks) {
+        Object.defineProperty(navigator, 'locks', originalLocks);
+      } else {
+        delete (navigator as unknown as { locks?: unknown }).locks;
+      }
+    }
+  });
+
+  it('releases the claim when native delivery is rejected so a retry can still fire', async () => {
+    showNativeNotification.mockResolvedValueOnce(false);
+    emit({ notification_id: 'n-retry' });
+    await flush();
+    expect(showNativeNotification).toHaveBeenCalledTimes(1);
+    expect(acknowledge).not.toHaveBeenCalled();
+
+    emit({ notification_id: 'n-retry' });
+    await flush();
+    expect(showNativeNotification).toHaveBeenCalledTimes(2);
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows the same notification id again once the claim TTL expires', async () => {
+    const now = Date.now();
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      emit({ notification_id: 'n-ttl', sent_at_ms: now });
+      await flush();
+      expect(showNativeNotification).toHaveBeenCalledTimes(1);
+
+      dateNow.mockReturnValue(now + NATIVE_PUSH_CLAIM_TTL_MS + 1);
+      emit({ notification_id: 'n-ttl', sent_at_ms: now + NATIVE_PUSH_CLAIM_TTL_MS + 1 });
+      await flush();
+      expect(showNativeNotification).toHaveBeenCalledTimes(2);
+    } finally {
+      dateNow.mockRestore();
+    }
   });
 });
 

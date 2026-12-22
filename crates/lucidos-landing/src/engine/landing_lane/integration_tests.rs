@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::change_ops::revert_landing_merge;
 use crate::engine::landing_lane::landing::{publish_clean_pass, LandingInput, LandingStep};
+use crate::engine::landing_lane::landing_check::test_scope;
 use std::path::PathBuf;
 
 async fn git(dir: &Path, args: &[&str]) -> String {
@@ -199,6 +200,7 @@ async fn a_pass_through_lands_mid_resolution_and_the_batch_catches_up() {
         &[],
         MainLocks::private_for_test(),
         &fx.repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[LandingInput {
             change_id: Uuid::new_v4(),
@@ -289,6 +291,7 @@ async fn a_catch_up_conflict_goes_back_to_the_lane_thread_and_never_fails() {
         &[],
         MainLocks::private_for_test(),
         &fx.repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[LandingInput {
             change_id: Uuid::new_v4(),
@@ -830,6 +833,88 @@ async fn uncovered_catch_up_requires_hardening() {
     assert_catch_up_certificate(false, false).await;
 }
 
+#[tokio::test]
+async fn a_disjoint_catch_up_the_landing_check_fails_requires_hardening() {
+    use crate::engine::event_bus::EventBus;
+    use crate::engine::git_ops::{record_hardened, HardenTier};
+    use crate::engine::landing_lane::landing_check::{LandingCheckScope, LANDING_CHECK_PATH};
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture().await;
+    let record = fx.workspace.join("check-args");
+    let check = fx.repo.join(LANDING_CHECK_PATH);
+    std::fs::create_dir_all(check.parent().unwrap()).unwrap();
+    std::fs::write(
+        &check,
+        format!(
+            "#!/bin/sh\nprintf '%s %s %s' \"$1\" \"$2\" \"$3\" > '{}'\necho over budget\nexit 1\n",
+            record.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&check, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&fx.repo, &["add", LANDING_CHECK_PATH]).await;
+    git(&fx.repo, &["commit", "-m", "add a landing check"]).await;
+    let snapshot = fx.member("source", "a.txt", "source\n").await;
+    let (lane, base) = fx.lane().await;
+    git(
+        &lane.path,
+        &["merge", "--no-ff", &snapshot, "-m", "Land: source"],
+    )
+    .await;
+    let merges = verify_integration(&lane.path, &base, &[member(1, &snapshot)])
+        .await
+        .unwrap();
+    let before = git(&lane.path, &["rev-parse", "HEAD"]).await;
+    let main = fx.main_writes(&["b.txt"], "main\n").await;
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _callbacks) = EventBus::new(pool.clone());
+    record_hardened(&pool, &fx.repo, &lane.branch, &before, HardenTier::Full)
+        .await
+        .unwrap();
+    let certification = HardenCertificate::load(&pool, &fx.repo, &lane.branch).await;
+    let member_snapshots = vec![snapshot.clone()];
+    let scope = LandingCheckScope::of_workspace(&fx.workspace);
+    let outcome = land_integration(
+        &[],
+        MainLocks::private_for_test(),
+        &fx.repo,
+        &LandingOrder::LocalFirst,
+        &lane.path,
+        certification,
+        Some(LaneLandingContext {
+            landing_check: &scope,
+            bus: &bus,
+            batch_id: Uuid::new_v4(),
+            lane_thread_id: Uuid::new_v4(),
+            branch: &lane.branch,
+            member_snapshots: &member_snapshots,
+            merges: &merges,
+            covered: true,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let head = git(&lane.path, &["rev-parse", "HEAD"]).await;
+    assert_eq!(
+        outcome,
+        IntegrationLanding::NeedsHardening {
+            caught_up: true,
+            head: head.clone(),
+        }
+    );
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, main);
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("{main} {before} {head}"),
+        "main side, certified head, caught-up head"
+    );
+    teardown_test_db(&db).await;
+}
+
 async fn assert_catch_up_certificate(covered: bool, overlapping: bool) {
     use crate::engine::event_bus::EventBus;
     use crate::engine::git_ops::{harden_marker, record_hardened, HardenMarker, HardenTier};
@@ -869,6 +954,7 @@ async fn assert_catch_up_certificate(covered: bool, overlapping: bool) {
         &lane.path,
         certification,
         Some(LaneLandingContext {
+            landing_check: test_scope(),
             bus: &bus,
             batch_id: Uuid::new_v4(),
             lane_thread_id: Uuid::new_v4(),
@@ -1025,6 +1111,7 @@ mod lane_landing_hook_tests {
                 &lane.path,
                 cert,
                 Some(LaneLandingContext {
+                    landing_check: test_scope(),
                     bus: &bus,
                     batch_id: Uuid::new_v4(),
                     lane_thread_id: Uuid::new_v4(),
@@ -1140,6 +1227,7 @@ mod lane_landing_hook_tests {
             &lane.path,
             cert,
             Some(LaneLandingContext {
+                landing_check: test_scope(),
                 bus: &bus,
                 batch_id,
                 lane_thread_id: Uuid::new_v4(),
@@ -1233,6 +1321,7 @@ mod lane_landing_hook_tests {
 
         let member_snapshots = vec![s1.clone()];
         let ctx = || LaneLandingContext {
+            landing_check: test_scope(),
             bus: &bus,
             batch_id: Uuid::new_v4(),
             lane_thread_id: Uuid::new_v4(),
@@ -1344,6 +1433,7 @@ mod lane_landing_hook_tests {
             &lane.path,
             None,
             Some(LaneLandingContext {
+                landing_check: test_scope(),
                 bus: &bus,
                 batch_id: Uuid::new_v4(),
                 lane_thread_id: Uuid::new_v4(),
@@ -1419,6 +1509,7 @@ mod lane_landing_hook_tests {
             &lane.path,
             cert,
             Some(LaneLandingContext {
+                landing_check: test_scope(),
                 bus: &bus,
                 batch_id: Uuid::new_v4(),
                 lane_thread_id: Uuid::new_v4(),
@@ -1523,6 +1614,7 @@ mod lane_landing_hook_tests {
             &lane.path,
             cert,
             Some(LaneLandingContext {
+                landing_check: test_scope(),
                 bus: &bus,
                 batch_id: Uuid::new_v4(),
                 lane_thread_id: Uuid::new_v4(),
@@ -1621,6 +1713,7 @@ mod lane_landing_hook_tests {
             &lane.path,
             cert,
             Some(LaneLandingContext {
+                landing_check: test_scope(),
                 bus: &bus,
                 batch_id: Uuid::new_v4(),
                 lane_thread_id: Uuid::new_v4(),
@@ -1654,6 +1747,7 @@ mod lane_landing_hook_tests {
             &lane.path,
             cert,
             Some(LaneLandingContext {
+                landing_check: test_scope(),
                 bus: &bus,
                 batch_id: Uuid::new_v4(),
                 lane_thread_id: Uuid::new_v4(),

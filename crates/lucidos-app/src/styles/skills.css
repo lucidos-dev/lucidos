@@ -327,7 +327,7 @@
 .removable-input-row {
     display: flex;
     gap: 0.5rem;
-    align-items: stretch;
+    align-items: center;
 }
 
 .removable-input-row .dropdown {

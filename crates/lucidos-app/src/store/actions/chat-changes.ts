@@ -1,11 +1,12 @@
-import { activeMenuItem, applyPhases, focusedThreadId, threadMap, showToast, showConfirm, dismissToast, removeToast, changes, appliedChanges, setAsideChanges, lazyChanges, findChangeById, changesHasMore, restartRequired, restartGroups, applyingChangeIds, applyAllInProgress, applyAllBatch, applyAllCanceling, applyEstimates, standingApplyThreadIds, armingStandingApplyThreadIds, engineRestarting, engineRestartNewVersion, engineStartedAt, engineVersion, latestEngineVersion, engineNewVersionReady, enginePendingCommits, NEW_VERSION_TOAST_KEY, FRONTEND_UPDATE_DEFERRED_TOAST_KEY } from '../store';
+import { activeMenuItem, applyPhases, focusedThreadId, threadMap, showToast, showConfirm, removeToast, changes, appliedChanges, setAsideChanges, lazyChanges, findChangeById, changesHasMore, restartRequired, restartGroups, applyingChangeIds, applyAllInProgress, applyAllBatch, applyAllCanceling, applyEstimates, standingApplyThreadIds, armingStandingApplyThreadIds, engineRestarting, engineRestartNewVersion, engineVersion, latestEngineVersion, engineNewVersionReady, enginePendingCommits, NEW_VERSION_TOAST_KEY, FRONTEND_UPDATE_DEFERRED_TOAST_KEY } from '../store';
 import { changeToastMessage } from './changeToast';
 import { engineVersionStatusVersion } from '../engineVersionStatus';
 import { restartConfirmCopy } from '../restartConfirmCopy';
 import { failedIfFresh, loadedOr, toFailed } from '../types';
 import { loadSlice, sharedSliceLoader, sliceStreamRevision, type SliceOf } from '../bootstrapSliceLoads';
 import type { Loadable } from '../types';
-import type { RestartGroup } from '../store';
+import { clearRestartInFlight, markRestartInFlight, RESTART_FAILURE_TOAST_KEY, syncRestartState } from './restartState';
+export { addRestartGroup, clearRestartInFlight, RESTART_FAILURE_TOAST_KEY, RESTART_GROUPS_LS_KEY, RESTART_IN_FLIGHT_LS_KEY, RESTART_LS_KEY, restoreRestartState, syncRestartState } from './restartState';
 import { applyChange as apiApply, discardChange as apiDiscard, setAsideChange as apiSetAside, bringBackChange as apiBringBack, cancelApplyAllChanges as apiCancelApplyAll, revertChange as apiRevert, fetchChanges as apiFetchChanges, getChangeById as apiGetChangeById, armStandingApply as apiArmStandingApply, disarmStandingApply as apiDisarmStandingApply, restartEngine, ApiError, isTransportError } from '../../api/client';
 import { isTauri } from '../../utils/platform';
 import { restartRestartsGateway } from '../enginePackaging';
@@ -16,90 +17,8 @@ import { reconcileApplyProgress, settledApplyPhases } from './applyProgress';
 import { setLandingLaneFromServer } from './landingLane';
 import type { Change } from '../../api/client';
 
-export const RESTART_FAILURE_TOAST_KEY = 'restart-required';
-export const RESTART_LS_KEY = 'lucidos-restart-required';
-
 export const APPLY_NEW_VERSION_TOOLTIP =
   'Applies now (non-disruptive). A new engine version builds in the background; you’ll be prompted to switch to it when ready.';
-
-export const RESTART_GROUPS_LS_KEY = 'lucidos-restart-groups';
-const LEGACY_RESTART_REASONS_LS_KEY = 'lucidos-restart-reasons';
-
-export const RESTART_IN_FLIGHT_LS_KEY = 'lucidos-restart-in-flight';
-
-interface RestartInFlight {
-  startedAt: string | null;
-  newVersion: boolean;
-}
-
-function markRestartInFlight(newVersion: boolean): void {
-  const payload: RestartInFlight = {
-    startedAt: engineStartedAt.value,
-    newVersion,
-  };
-  localStorage.setItem(RESTART_IN_FLIGHT_LS_KEY, JSON.stringify(payload));
-}
-
-export function clearRestartInFlight(): void {
-  localStorage.removeItem(RESTART_IN_FLIGHT_LS_KEY);
-}
-
-function readRestartInFlight(): RestartInFlight | null {
-  const raw = localStorage.getItem(RESTART_IN_FLIGHT_LS_KEY);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<RestartInFlight>;
-    return {
-      startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : null,
-      newVersion: parsed.newVersion === true,
-    };
-  } catch {
-    localStorage.removeItem(RESTART_IN_FLIGHT_LS_KEY);
-    return null;
-  }
-}
-
-export function addRestartGroup(group: RestartGroup): void {
-  const existing = restartGroups.value;
-  const idx = existing.findIndex(g => g.threadId === group.threadId);
-  if (idx === -1) {
-    restartGroups.value = [...existing, group];
-  } else {
-    const merged: RestartGroup = {
-      threadId: group.threadId,
-      threadTitle: group.threadTitle,
-      commits: dedupePreservingOrder([...existing[idx].commits, ...group.commits]),
-    };
-    const next = existing.slice();
-    next[idx] = merged;
-    restartGroups.value = next;
-  }
-  persistRestartGroups();
-  restartRequired.value = true;
-  syncRestartState();
-}
-
-function dedupePreservingOrder(items: string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of items) {
-    if (!seen.has(item)) {
-      seen.add(item);
-      out.push(item);
-    }
-  }
-  return out;
-}
-
-function persistRestartGroups(): void {
-  const groups = restartGroups.value;
-  if (groups.length > 0) {
-    localStorage.setItem(RESTART_GROUPS_LS_KEY, JSON.stringify(groups));
-    localStorage.removeItem(LEGACY_RESTART_REASONS_LS_KEY);
-  } else {
-    localStorage.removeItem(RESTART_GROUPS_LS_KEY);
-  }
-}
 
 export async function initiateEngineRestart(): Promise<void> {
   removeToast(NEW_VERSION_TOAST_KEY);
@@ -165,50 +84,6 @@ function isEngineOutdated(): boolean {
   const ev = engineVersion.value;
   const lev = latestEngineVersion.value;
   return !!(ev && lev && isNewerBuildId(lev, ev));
-}
-
-export function syncRestartState(): void {
-  if (engineRestarting.value) {
-    if (restartRequired.value) localStorage.setItem(RESTART_LS_KEY, 'true');
-    return;
-  }
-  if (restartRequired.value) {
-    localStorage.setItem(RESTART_LS_KEY, 'true');
-  } else {
-    localStorage.removeItem(RESTART_LS_KEY);
-    restartGroups.value = [];
-    persistRestartGroups();
-    dismissToast(RESTART_FAILURE_TOAST_KEY);
-  }
-}
-
-function restoreRestartGroupsFromStorage(): void {
-  try {
-    const saved = localStorage.getItem(RESTART_GROUPS_LS_KEY);
-    if (saved) restartGroups.value = JSON.parse(saved) as RestartGroup[];
-  } catch {
-    localStorage.removeItem(RESTART_GROUPS_LS_KEY);
-  }
-}
-
-export function restoreRestartState(): void {
-  localStorage.removeItem(LEGACY_RESTART_REASONS_LS_KEY);
-
-  const inFlight = readRestartInFlight();
-  if (inFlight) {
-    restoreRestartGroupsFromStorage();
-    restartRequired.value = true;
-    engineRestartNewVersion.value = inFlight.newVersion;
-    engineRestarting.value = true;
-    engineStartedAt.value = inFlight.startedAt;
-    return;
-  }
-
-  if (localStorage.getItem(RESTART_LS_KEY) === 'true') {
-    restoreRestartGroupsFromStorage();
-    restartRequired.value = true;
-    syncRestartState();
-  }
 }
 
 export function isPageHidden(): boolean {

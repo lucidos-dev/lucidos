@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { promptAnimating, focusedThreadId, threadMap } from '../../../store/store';
-import { activeExchanges } from '../../../store/store';
+import { activeExchanges } from '../../../store/activeExchanges';
 import { hasContentEvents, type ThreadState, type StoredEvent } from '../../../store/thread-events';
 import { emptyReason } from '../ThreadView';
 

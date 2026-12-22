@@ -28,11 +28,11 @@ import { reopenDashboardPanelFromHistory } from './actions/thread-navigation';
 import { preferencesSettled, flushPendingPreferenceWrites } from './actions/preferences';
 import { loadWorkspaceDisplayName } from './actions/workspace-label';
 import { connectThreadEvents, disconnectThreadEvents } from './actions/thread-stream';
+import { loadThreadSync } from './actions/thread-sync-module';
 import { loadAllThreads } from './actions/thread-loading';
 import { refreshPushSubscription, recoverServiceWorker, unregisterServiceWorker } from './actions/push';
 import { createSwLivenessProbe } from '../utils/swLivenessProbe';
 import { createSwFetchPathProbe } from '../utils/swFetchPathProbe';
-import { setupNativePushTapRouting } from './actions/native-push';
 import { startDevicePresenceTracking } from './actions/device-presence';
 import {
   subscribeToTailscaleServeProgress,
@@ -40,11 +40,12 @@ import {
 } from './actions/backgroundActivity';
 import { isTauri } from '../utils/platform';
 import { startPageHeartbeat } from '../utils/heartbeat';
-import { restoreRestartState } from './actions/chat-changes';
+import { restoreRestartState } from './actions/restartState';
 import { offerWithheldThread, openHomeOnColdStart, releaseWithheldToLiveWindow, windowHadStoredFocus } from './actions/coldStartHome';
 import { announceWindow, installWindowPeers } from './windowPeers';
 import { oauthAuthFlow } from './actions/oauth';
 import { installRestoreGuard, takeWithheldThread } from './restoreGuard';
+import { pendingPersistedPanelDrain, waitToRestorePanelsUntil } from './persistedPanelRestore';
 import { installDevWindowFollow } from './actions/dev-window';
 import { restoreRepoSelectionFromStorage } from './actions/repoSelectionRestore';
 import { effect, untracked } from '@preact/signals';
@@ -155,12 +156,16 @@ export function startClient(): () => void {
   restoreRestartState();
 
   let stopNativeTap: (() => void) | null = null;
-  setupNativePushTapRouting()
-    .then((un) => {
-      if (stopped) un();
-      else stopNativeTap = un;
-    })
-    .catch(() => {  });
+  if (isTauri()) {
+    const tapSetup = loadThreadSync().then(({ setupNativePushTapRouting }) => setupNativePushTapRouting());
+    waitToRestorePanelsUntil(tapSetup.then(() => pendingPersistedPanelDrain() ?? undefined).catch(() => undefined));
+    tapSetup
+      .then((un) => {
+        if (stopped) un();
+        else stopNativeTap = un;
+      })
+      .catch(() => {  });
+  }
 
   connectThreadEvents();
   checkConnection().then((connected) => {

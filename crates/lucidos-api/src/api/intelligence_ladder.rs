@@ -199,15 +199,23 @@ where
     Fut: std::future::Future<Output = Result<T, String>>,
 {
     match ladder_edit_gate(state, headers).await? {
-        LadderEditGate::Act { actor, spent } => match edit(actor).await {
-            Ok(done) => Ok(Json(done).into_response()),
-            Err(refusal) => {
-                if let Some(spent) = spent {
-                    spent.restore(state).await?;
+        LadderEditGate::Act { actor, spent } => {
+            // Local and routed edits share one engine. Serialize their read, validation and save.
+            static EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let result = {
+                let _guard = EDIT.lock().await;
+                edit(actor).await
+            };
+            match result {
+                Ok(done) => Ok(Json(done).into_response()),
+                Err(refusal) => {
+                    if let Some(spent) = spent {
+                        spent.restore(state).await?;
+                    }
+                    Err(ApiError::bad_request(refusal))
                 }
-                Err(ApiError::bad_request(refusal))
             }
-        },
+        }
         LadderEditGate::NeedsPermission(caller) => ask_to_edit_ladder(state, caller, reason).await,
     }
 }
@@ -298,7 +306,7 @@ impl From<Vec<IntelligenceRung>> for IntelligenceRungsNowOn {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct CopyFromChatRequest {
+pub(super) struct SurfaceEditRequest {
     surface: LadderSurface,
     #[serde(default)]
     reason: String,
@@ -307,7 +315,7 @@ pub(super) struct CopyFromChatRequest {
 async fn copy_from_chat_route(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<CopyFromChatRequest>,
+    Json(request): Json<SurfaceEditRequest>,
 ) -> Result<Response, ApiError> {
     let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
     gated_edit(&state, &headers, &request.reason, |actor| async {
@@ -325,17 +333,30 @@ async fn copy_from_chat_route(
     .await
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct SortRequest {
-    surface: LadderSurface,
-    #[serde(default)]
-    reason: String,
+async fn reset_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SurfaceEditRequest>,
+) -> Result<Response, ApiError> {
+    let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
+    gated_edit(&state, &headers, &request.reason, |actor| async {
+        chat_ladder::reset_ladder(
+            &state.pool,
+            &state.engine.event_bus,
+            state.engine.agent_registry(),
+            surface,
+            actor,
+        )
+        .await
+        .map(|()| ApiResult::ok().0)
+    })
+    .await
 }
 
 async fn sort_route(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<SortRequest>,
+    Json(request): Json<SurfaceEditRequest>,
 ) -> Result<Response, ApiError> {
     let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
     gated_edit(&state, &headers, &request.reason, |actor| async {
@@ -354,7 +375,7 @@ async fn sort_route(
 }
 
 #[derive(Debug, Deserialize)]
-struct SetDefaultRequest {
+struct IntelligenceRungEditRequest {
     surface: LadderSurface,
     #[serde(flatten)]
     intelligence_rung: IntelligenceRung,
@@ -365,7 +386,7 @@ struct SetDefaultRequest {
 async fn set_default_route(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<SetDefaultRequest>,
+    Json(request): Json<IntelligenceRungEditRequest>,
 ) -> Result<Response, ApiError> {
     let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
     gated_edit(&state, &headers, &request.reason, |actor| async {
@@ -380,6 +401,32 @@ async fn set_default_route(
         )
         .await
         .map(|()| ApiResult::ok().0)
+    })
+    .await
+}
+
+async fn toggle_route<const ON: bool>(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<IntelligenceRungEditRequest>,
+) -> Result<Response, ApiError> {
+    let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
+    gated_edit(&state, &headers, &request.reason, |actor| async {
+        chat_ladder::set_intelligence_rungs(
+            &state.pool,
+            &state.engine.event_bus,
+            state.engine.agent_registry(),
+            &state.engine.model_routes(),
+            surface,
+            if ON {
+                chat_ladder::IntelligenceRungChange::On(request.intelligence_rung)
+            } else {
+                chat_ladder::IntelligenceRungChange::Off(request.intelligence_rung)
+            },
+            Some(actor),
+        )
+        .await
+        .map(IntelligenceRungsNowOn::from)
     })
     .await
 }
@@ -406,7 +453,7 @@ async fn set_intelligence_rungs_route(
             state.engine.agent_registry(),
             &state.engine.model_routes(),
             surface,
-            &request.intelligence_rungs,
+            chat_ladder::IntelligenceRungChange::Set(request.intelligence_rungs),
             Some(actor),
         )
         .await
@@ -452,6 +499,9 @@ pub(super) fn router() -> Router<AppState> {
             "/intelligence-ladder/copy-from-chat",
             post(copy_from_chat_route),
         )
+        .route("/intelligence-ladder/reset", post(reset_route))
+        .route("/intelligence-ladder/turn-on", post(toggle_route::<true>))
+        .route("/intelligence-ladder/turn-off", post(toggle_route::<false>))
         .route("/intelligence-ladder/sort", post(sort_route))
         .route("/intelligence-ladder/default", post(set_default_route))
         .route(

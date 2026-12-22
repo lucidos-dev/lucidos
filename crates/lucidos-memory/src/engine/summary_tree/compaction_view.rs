@@ -76,8 +76,16 @@ fn line(text: &str) -> String {
     flatten(text) + "\n"
 }
 
+/// `line(text).len()` without building the line: the words, one space
+/// between each pair, and the newline. A drain sizes every node of a tree, so
+/// this runs over the whole tree at once.
 pub(crate) fn line_bytes(text: &str) -> usize {
-    line(text).len()
+    let (words, word_bytes) = text
+        .split_whitespace()
+        .fold((0usize, 0usize), |(words, bytes), word| {
+            (words + 1, bytes + word.len())
+        });
+    word_bytes + words.saturating_sub(1) + 1
 }
 
 pub(crate) fn render<'a>(

@@ -487,8 +487,8 @@ enum Command {
     /// Print an intelligence ladder: the rungs an agent may pick, least to
     /// most intelligent. Each rung shows its intelligence, cost and time per
     /// task as a rough multiple of a reference rung. Inside a coding-agent
-    /// thread it marks the thread's own rung. Its subcommands edit a ladder:
-    /// set-rungs, remove-model, sort and set-default.
+    /// thread it marks the thread's own rung. Its subcommands edit a ladder.
+    /// See system-knowhow/intelligence-ladders for examples and permissions.
     #[command(name = "intelligence-ladder", args_conflicts_with_subcommands = true)]
     IntelligenceLadder {
         #[command(subcommand)]

@@ -1678,7 +1678,10 @@ function OngoingTile({ group, rows, hydrated, selected }: {
                 </span>
                 <span class="ongoing-tile-icon"><Icon size="var(--icon-size-sm)" /></span>
             </span>
-            <span class={`ongoing-tile-label${running ? ' running-shimmer' : ''}`}>{title}</span>
+            <span class={`ongoing-tile-label${running ? ' ongoing-tile-label-running' : ''}`}>
+                {title}
+                {running && <span class="ongoing-tile-glint" aria-hidden="true" data-label={title} />}
+            </span>
         </div>
     );
 }

@@ -1,7 +1,6 @@
 import type { VNode } from 'preact';
 import { useRef, useEffect, useLayoutEffect, useState } from 'preact/hooks';
 import {
-  activeExchanges,
   activeStreamingBuffer,
   threadsLoaded,
   focusedThreadId,
@@ -13,6 +12,7 @@ import {
   queuedMessageRemovalKey,
   promptAnimating,
 } from '../../store/store';
+import { activeExchanges } from '../../store/activeExchanges';
 import { welcomeSuggestionsDismissed } from '../../store/actions/preferences';
 import { homeThreadId } from '../../store/actions/homeThread';
 import { onClassifiedScrollAsEngine } from './classifiedScroll';

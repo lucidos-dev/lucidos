@@ -37,7 +37,7 @@ vi.mock('../../utils/tauri', () => ({
 }));
 vi.mock('../../utils/liveness', () => ({ postClientLog: vi.fn() }));
 
-import * as scrollState from '../../components/chat/scrollState';
+import * as scrollState from '../../components/chat/shellScrollState';
 import { provideScrollState } from '../../components/chat/scrollStateHandle';
 import { handleGlobalEvent } from '../actions/thread-sync';
 import { setEventStream } from '../actions/event-stream';

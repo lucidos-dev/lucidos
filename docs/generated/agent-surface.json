@@ -3051,7 +3051,21 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "copy-from-chat"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "remove-model"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "reset"
               },
               {
                 "aliases": [],
@@ -3073,6 +3087,20 @@
                 "flags": [],
                 "hidden": false,
                 "name": "sort"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "turn-off"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "turn-on"
               }
             ],
             "flags": [],
@@ -4524,7 +4552,28 @@
         "commands": [
           {
             "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "reason",
+              "surface",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "copy-from-chat"
+          },
+          {
+            "aliases": [],
             "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "copy-from-chat"
+              },
               {
                 "aliases": [],
                 "commands": [],
@@ -4538,6 +4587,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "remove-model"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "reset"
               },
               {
                 "aliases": [],
@@ -4559,6 +4615,20 @@
                 "flags": [],
                 "hidden": false,
                 "name": "sort"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "turn-off"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "turn-on"
               }
             ],
             "flags": [],
@@ -4578,6 +4648,20 @@
             ],
             "hidden": false,
             "name": "remove-model"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "reason",
+              "surface",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "reset"
           },
           {
             "aliases": [],
@@ -4620,6 +4704,34 @@
             ],
             "hidden": false,
             "name": "sort"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "reason",
+              "surface",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "turn-off"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "reason",
+              "surface",
+              "to",
+              "via",
+              "workspace"
+            ],
+            "hidden": false,
+            "name": "turn-on"
           }
         ],
         "flags": [

@@ -1,11 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  composeViewActive,
-  focusedThreadId,
-  homeWelcomeActive,
-  preferences,
-  threadMap,
-} from '../store';
+import { focusedThreadId, preferences, threadMap } from '../store';
+import { composeViewActive, homeWelcomeActive } from '../activeExchanges';
 import type { StoredEvent } from '../thread-events';
 import { makeThreadState } from '../actions/threads-test-helpers';
 

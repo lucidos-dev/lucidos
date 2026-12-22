@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use lucidos_agent_claude_code::ClaudeCodeDriver;
@@ -40,6 +40,19 @@ enum CheckStatus {
     Drift,
     Unknown,
     MacosSmokeFailed,
+}
+
+impl CheckStatus {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            CheckStatus::Verified | CheckStatus::AlreadyVerified | CheckStatus::Withdrawn => {
+                ExitCode::SUCCESS
+            }
+            CheckStatus::Drift => ExitCode::from(1),
+            CheckStatus::Unknown => ExitCode::from(2),
+            CheckStatus::MacosSmokeFailed => ExitCode::from(3),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -191,7 +204,7 @@ fn combine_output(stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
-fn resolve_github_token() -> Result<String, Error> {
+fn resolve_github_token(smoke: &Smoke<'_>) -> Result<String, Error> {
     if let Ok(token) = std::env::var("GH_TOKEN") {
         if !token.trim().is_empty() {
             return Ok(token);
@@ -203,18 +216,10 @@ fn resolve_github_token() -> Result<String, Error> {
     if account.trim().is_empty() {
         return Err("GH_ACCOUNT_GITHUB_COM is empty".into());
     }
-    let output = Command::new("gh")
-        .args(["auth", "token", "-h", "github.com", "-u", account.trim()])
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "gh auth token failed for {}: {}",
-            account.trim(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token", "-h", "github.com", "-u", account.trim()]);
+    let bytes = smoke.call(cmd, "auth token")?;
+    let token = String::from_utf8_lossy(&bytes).trim().to_owned();
     if token.is_empty() {
         return Err("gh auth token returned an empty token".into());
     }
@@ -271,93 +276,275 @@ enum LookupError {
     Fatal(Error),
 }
 
-fn run_macos_smoke_on_github(
-    gh_repo: &str,
-    agent: &str,
-    version: &Version,
-    artifact_url: &str,
-    sha256: &str,
-) -> Result<(), Error> {
-    let token = resolve_github_token()?;
-    let correlation_id = uuid::Uuid::new_v4().to_string();
-    let expected_title = expected_smoke_run_title(agent, version, &correlation_id);
-    let started_at = Utc::now() - chrono::Duration::seconds(5);
-    let mut dispatch = Command::new("gh");
-    dispatch.env("GH_TOKEN", &token).args([
-        "workflow",
-        "run",
-        SMOKE_WORKFLOW,
-        "--repo",
-        gh_repo,
-        "--ref",
-        "main",
-        "-f",
-        &format!("agent={agent}"),
-        "-f",
-        &format!("version={version}"),
-        "-f",
-        &format!("artifact_url={artifact_url}"),
-        "-f",
-        &format!("sha256={sha256}"),
-        "-f",
-        &format!("correlation_id={correlation_id}"),
-    ]);
-    let mut list_cmd = Command::new("gh");
-    list_cmd.env("GH_TOKEN", &token).args([
-        "run",
-        "list",
-        "--repo",
-        gh_repo,
-        "--workflow",
-        SMOKE_WORKFLOW,
-        "--event",
-        "workflow_dispatch",
-        "--limit",
-        "20",
-        "--json",
-        "databaseId,displayTitle,createdAt,status,conclusion",
-    ]);
-    let mut lookup_run = || -> Result<Option<u64>, LookupError> {
-        let stdout = gh_output(&mut list_cmd, "run list").map_err(LookupError::Transient)?;
-        let runs: Vec<GhRun> =
-            serde_json::from_slice(&stdout).map_err(|error| LookupError::Fatal(error.into()))?;
-        Ok(find_dispatched_run(&runs, &expected_title, started_at))
-    };
-    let run_id = match dispatch_smoke(
-        || gh_output(&mut dispatch, "workflow run").map(|_| ()),
-        &mut lookup_run,
-        std::thread::sleep,
-    )? {
-        Some(run_id) => run_id,
-        None => poll_for_dispatched_run(&mut lookup_run, std::thread::sleep)?,
-    };
+const MIN_DISPATCH_TIME: Duration = Duration::from_secs(60);
+const SMOKE_LIMIT: Duration = Duration::from_secs(25 * 60);
+const NO_RUNNER: &str =
+    "The job was not acquired by Runner of type hosted even after multiple attempts";
 
-    let mut view = Command::new("gh");
-    view.env("GH_TOKEN", &token).args([
-        "run",
-        "view",
-        &run_id.to_string(),
-        "--repo",
-        gh_repo,
-        "--json",
-        "databaseId,displayTitle,createdAt,status,conclusion",
-    ]);
-    let label = format!("run view {run_id}");
-    wait_for_smoke_run(run_id, || gh_output(&mut view, &label), std::thread::sleep)
+struct SmokeRequest<'a> {
+    repo: &'a str,
+    agent: &'a str,
+    version: &'a Version,
+    url: &'a str,
+    digest: &'a str,
 }
 
-fn gh_output(command: &mut Command, label: &str) -> Result<Vec<u8>, Error> {
-    let output = command
-        .output()
-        .map_err(|error| format!("gh {label} failed: {error}"))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(format!(
-            "gh {label} failed: {}",
-            combine_output(&output.stdout, &output.stderr)
-        )
-        .into())
+type Execute<'a> = dyn Fn(Command, Duration) -> Result<Vec<u8>, Error> + 'a;
+
+struct Smoke<'a> {
+    deadline: Instant,
+    now: &'a dyn Fn() -> Instant,
+    sleep: &'a dyn Fn(Duration),
+    execute: &'a Execute<'a>,
+}
+
+fn batch_deadline(raw: &str, now: Instant, wall: SystemTime) -> Result<Instant, Error> {
+    let end = SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_secs(raw.parse()?))
+        .ok_or("invalid smoke deadline")?;
+    now.checked_add(end.duration_since(wall).unwrap_or_default())
+        .ok_or_else(|| "invalid smoke deadline".into())
+}
+
+fn bounded_output(command: Command, limit: Duration) -> Result<Vec<u8>, Error> {
+    let output = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async {
+            let mut child = tokio::process::Command::from(command);
+            child.kill_on_drop(true);
+            tokio::time::timeout(limit, child.output()).await
+        })
+    })
+    .map_err(|_| "GitHub command timed out")??;
+    if !output.status.success() {
+        return Err(combine_output(&output.stdout, &output.stderr).into());
+    }
+    Ok(output.stdout)
+}
+
+impl Smoke<'_> {
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since((self.now)())
+    }
+
+    fn pause(&self, delay: Duration) {
+        (self.sleep)(delay.min(self.remaining()));
+    }
+
+    fn call(&self, cmd: Command, label: &str) -> Result<Vec<u8>, Error> {
+        let limit = self.remaining().min(Duration::from_secs(30));
+        if limit.is_zero() {
+            return Err(format!("GitHub API deadline expired before {label}").into());
+        }
+        let result = (self.execute)(cmd, limit);
+        if self.remaining().is_zero() {
+            return Err(format!("GitHub API deadline expired during {label}").into());
+        }
+        result.map_err(|error| format!("GitHub API {label} failed: {error}").into())
+    }
+
+    fn run(&self, request: &SmokeRequest<'_>, token: &str) -> Result<(), Error> {
+        for recovery in [false, true] {
+            if self.remaining() < MIN_DISPATCH_TIME {
+                return Err(if recovery {
+                    "capacity loss: insufficient time for recovery"
+                } else {
+                    "queue budget insufficient for dispatch"
+                }
+                .into());
+            }
+            let correlation = uuid::Uuid::new_v4().to_string();
+            let title = expected_smoke_run_title(request.agent, request.version, &correlation);
+            let started = Utc::now() - chrono::Duration::seconds(5);
+            let gh = |args: &[&str], label: &str| {
+                let mut cmd = Command::new("gh");
+                cmd.env("GH_TOKEN", token).args(args);
+                self.call(cmd, label)
+            };
+            let fields = "databaseId,displayTitle,createdAt,status,conclusion";
+            let mut lookup = || {
+                let bytes = gh(
+                    &[
+                        "run",
+                        "list",
+                        "--repo",
+                        request.repo,
+                        "--workflow",
+                        SMOKE_WORKFLOW,
+                        "--event",
+                        "workflow_dispatch",
+                        "--limit",
+                        "20",
+                        "--json",
+                        fields,
+                    ],
+                    "run list",
+                )
+                .map_err(LookupError::Transient)?;
+                let runs: Vec<GhRun> =
+                    serde_json::from_slice(&bytes).map_err(|e| LookupError::Fatal(e.into()))?;
+                Ok(find_dispatched_run(&runs, &title, started))
+            };
+            let dispatch = || {
+                if self.remaining() < MIN_DISPATCH_TIME {
+                    return Err("queue budget insufficient for dispatch".into());
+                }
+                gh(
+                    &[
+                        "workflow",
+                        "run",
+                        SMOKE_WORKFLOW,
+                        "--repo",
+                        request.repo,
+                        "--ref",
+                        "main",
+                        "-f",
+                        &format!("agent={}", request.agent),
+                        "-f",
+                        &format!("version={}", request.version),
+                        "-f",
+                        &format!("artifact_url={}", request.url),
+                        "-f",
+                        &format!("sha256={}", request.digest),
+                        "-f",
+                        &format!("correlation_id={correlation}"),
+                    ],
+                    "workflow run",
+                )
+                .map(|_| ())
+            };
+            let pause = |delay| self.pause(delay);
+            let id = match dispatch_smoke(dispatch, &mut lookup, pause)? {
+                Some(id) => id,
+                None => poll_for_dispatched_run(lookup, pause)?,
+            };
+            let view = || {
+                gh(
+                    &[
+                        "run",
+                        "view",
+                        &id.to_string(),
+                        "--repo",
+                        request.repo,
+                        "--json",
+                        &format!("{fields},attempt"),
+                    ],
+                    "run view",
+                )
+            };
+            let conclusion = self.wait(id, &title, started, view)?;
+            if conclusion == "success" {
+                return Ok(());
+            }
+            if conclusion != "failure"
+                || !Self::capacity_loss(request, id, |path| {
+                    gh(&["api", path], "capacity evidence")
+                })?
+            {
+                return Err(format!(
+                    "macOS launch check run {id} finished with conclusion {conclusion}"
+                )
+                .into());
+            }
+            if recovery {
+                return Err(
+                    format!("macOS runner capacity exhausted on run {id} after recovery").into(),
+                );
+            }
+            eprintln!("macOS runner capacity unavailable for run {id}");
+        }
+        unreachable!()
+    }
+
+    fn capacity_loss(
+        request: &SmokeRequest<'_>,
+        id: u64,
+        api: impl Fn(&str) -> Result<Vec<u8>, Error>,
+    ) -> Result<bool, Error> {
+        let base = format!("repos/{}", request.repo);
+        let bytes = api(&format!("{base}/actions/runs/{id}/attempts/1/jobs"))?;
+        let response: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("GitHub API invalid jobs for run {id}: {e}"))?;
+        let Some([job]) = response["jobs"].as_array().map(Vec::as_slice) else {
+            return Ok(false);
+        };
+        let Some(job_id) = job["id"].as_u64().filter(|v| *v > 0) else {
+            return Ok(false);
+        };
+        if response["total_count"] != 1
+            || job["run_id"] != id
+            || job["run_attempt"] != 1
+            || job["name"]
+                != format!(
+                    "macOS arm64 launch check ({} {})",
+                    request.agent, request.version
+                )
+            || job["status"] != "completed"
+            || job["conclusion"] != "cancelled"
+            || job["runner_id"] != 0
+            || job["runner_name"] != ""
+            || !job["steps"].as_array().is_some_and(Vec::is_empty)
+        {
+            return Ok(false);
+        }
+        let bytes = api(&format!("{base}/check-runs/{job_id}/annotations"))?;
+        let annotations: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("GitHub API invalid annotations for job {job_id}: {e}"))?;
+        Ok(annotations.iter().any(|a| a["message"] == NO_RUNNER))
+    }
+
+    fn wait(
+        &self,
+        id: u64,
+        title: &str,
+        started: chrono::DateTime<Utc>,
+        mut view: impl FnMut() -> Result<Vec<u8>, Error>,
+    ) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Viewed {
+            #[serde(flatten)]
+            run: GhRun,
+            attempt: u32,
+        }
+        let mut failures = 0;
+        let mut phase = "queue";
+        while !self.remaining().is_zero() {
+            match view() {
+                Err(error) => {
+                    failures += 1;
+                    if failures > 5 || self.remaining() <= Duration::from_secs(10) {
+                        return Err(error);
+                    }
+                }
+                Ok(bytes) => {
+                    failures = 0;
+                    let Viewed { run, attempt } = serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("GitHub API invalid run {id}: {e}"))?;
+                    if run.database_id != id
+                        || run.display_title != title
+                        || run.created_at < started
+                        || attempt != 1
+                    {
+                        return Err(format!(
+                            "GitHub API returned unexpected identity for run {id}"
+                        )
+                        .into());
+                    }
+                    if self.remaining().is_zero() {
+                        break;
+                    }
+                    if run.status == "completed" {
+                        return run
+                            .conclusion
+                            .ok_or_else(|| "GitHub API omitted completed run conclusion".into());
+                    }
+                    if run.status == "in_progress" {
+                        phase = "execution";
+                    }
+                }
+            }
+            self.pause(Duration::from_secs(10));
+        }
+        Err(format!("macOS launch check {phase} deadline expired for run {id}").into())
     }
 }
 
@@ -410,47 +597,6 @@ fn poll_for_dispatched_run(
     }
     Err(last_error
         .unwrap_or_else(|| "dispatched macOS launch check run did not appear on GitHub".into()))
-}
-
-fn wait_for_smoke_run(
-    run_id: u64,
-    mut view: impl FnMut() -> Result<Vec<u8>, Error>,
-    mut sleep: impl FnMut(Duration),
-) -> Result<(), Error> {
-    let mut consecutive_failures = 0;
-    let mut last_error = None;
-    for _ in 0..72 {
-        let bytes = match view() {
-            Ok(bytes) => {
-                consecutive_failures = 0;
-                last_error = None;
-                bytes
-            }
-            Err(error) => {
-                consecutive_failures += 1;
-                if consecutive_failures > 5 {
-                    return Err(error);
-                }
-                last_error = Some(error);
-                sleep(Duration::from_secs(10));
-                continue;
-            }
-        };
-        let run: GhRun = serde_json::from_slice(&bytes)?;
-        if run.status == "completed" {
-            if run.conclusion.as_deref() == Some("success") {
-                return Ok(());
-            }
-            return Err(format!(
-                "macOS launch check run {run_id} finished with conclusion {:?}",
-                run.conclusion
-            )
-            .into());
-        }
-        sleep(Duration::from_secs(10));
-    }
-    Err(last_error
-        .unwrap_or_else(|| format!("timed out waiting for macOS launch check run {run_id}").into()))
 }
 
 #[derive(Clone, Debug)]
@@ -886,7 +1032,7 @@ async fn run_check_command(
     version_arg: Option<Version>,
     feed_path: &Path,
     repo: &Path,
-    gh_repo: &str,
+    github: (&str, Option<Instant>),
     force: bool,
     offline: bool,
 ) -> Result<CheckReport, Error> {
@@ -985,7 +1131,26 @@ async fn run_check_command(
         },
         force,
         || run_verification(&target, repo, &binary),
-        || run_macos_smoke_on_github(gh_repo, &target.id, &version, &macos_url, &macos_sha),
+        || {
+            let ceiling = Instant::now() + SMOKE_LIMIT;
+            let smoke = Smoke {
+                deadline: github.1.unwrap_or(ceiling).min(ceiling),
+                now: &Instant::now,
+                sleep: &std::thread::sleep,
+                execute: &bounded_output,
+            };
+            let token = resolve_github_token(&smoke)?;
+            smoke.run(
+                &SmokeRequest {
+                    repo: github.0,
+                    agent: &target.id,
+                    version: &version,
+                    url: &macos_url,
+                    digest: &macos_sha,
+                },
+                &token,
+            )
+        },
     )
 }
 
@@ -1034,6 +1199,7 @@ async fn run() -> Result<ExitCode, Error> {
             let mut version = None;
             let mut feed = None;
             let mut repo = PathBuf::from(".");
+            let mut deadline = None;
             let mut gh_repo = DEFAULT_GH_REPO.to_owned();
             let mut force = false;
             let mut offline = false;
@@ -1047,6 +1213,20 @@ async fn run() -> Result<ExitCode, Error> {
                     }
                     "--feed" => feed = Some(PathBuf::from(parse_flag(&args, &mut i, "--feed")?)),
                     "--repo" => repo = PathBuf::from(parse_flag(&args, &mut i, "--repo")?),
+                    "--help" => {
+                        println!("check --agent ID --feed PATH [--version VERSION] [--repo PATH] [--gh-repo OWNER/REPO] [--force] [--offline] [--smoke-deadline-unix SECONDS]\nPass the same absolute Unix cutoff to every check in a batch. Allow separate time for publication.");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--smoke-deadline-unix" => {
+                        if deadline.is_some() {
+                            return Err("duplicate smoke deadline".into());
+                        }
+                        deadline = Some(batch_deadline(
+                            &parse_flag(&args, &mut i, "--smoke-deadline-unix")?,
+                            Instant::now(),
+                            SystemTime::now(),
+                        )?);
+                    }
                     "--gh-repo" => gh_repo = parse_flag(&args, &mut i, "--gh-repo")?,
                     "--force" => force = true,
                     "--offline" => offline = true,
@@ -1056,18 +1236,19 @@ async fn run() -> Result<ExitCode, Error> {
             }
             let agent = agent.ok_or("--agent is required")?;
             let feed = feed.ok_or("--feed is required")?;
-            let report =
-                run_check_command(&agent, version, &feed, &repo, &gh_repo, force, offline).await?;
+            let report = run_check_command(
+                &agent,
+                version,
+                &feed,
+                &repo,
+                (&gh_repo, deadline),
+                force,
+                offline,
+            )
+            .await?;
             // INVARIANT: Structured JSON output parsed by the cloud verdict trigger.
             println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(match report.status {
-                CheckStatus::Verified | CheckStatus::AlreadyVerified | CheckStatus::Withdrawn => {
-                    ExitCode::SUCCESS
-                }
-                CheckStatus::Drift => ExitCode::from(1),
-                CheckStatus::Unknown => ExitCode::from(2),
-                CheckStatus::MacosSmokeFailed => ExitCode::from(3),
-            })
+            Ok(report.status.exit_code())
         }
         "withdraw" => {
             let mut agent = None;
@@ -1422,21 +1603,31 @@ mod tests {
         assert_eq!(synced.serial, 10);
         assert!(synced.agents.is_empty());
 
-        let smoke_fail = evaluate_and_record(
-            &repo,
-            file,
-            VerdictCandidate {
-                agent: "claude-code".into(),
-                version: Version::new(2, 0, 0),
-                protocol_revision: 1,
-                artifacts: sample_artifacts(),
-            },
-            false,
-            || Ok((DriftOutcome::InStep, "IN STEP".into())),
-            || Err("macos runner failed".into()),
-        )
-        .unwrap();
-        assert_eq!(smoke_fail.status, CheckStatus::MacosSmokeFailed);
+        for detail in [
+            "queue deadline",
+            "execution deadline",
+            "capacity exhausted",
+            "GitHub API",
+        ] {
+            let smoke_fail = evaluate_and_record(
+                &repo,
+                file,
+                VerdictCandidate {
+                    agent: "claude-code".into(),
+                    version: Version::new(2, 0, 0),
+                    protocol_revision: 1,
+                    artifacts: sample_artifacts(),
+                },
+                false,
+                || Ok((DriftOutcome::InStep, "IN STEP".into())),
+                || Err(detail.into()),
+            )
+            .unwrap();
+            assert_eq!(smoke_fail.status.exit_code(), ExitCode::from(3));
+            let json = serde_json::to_value(smoke_fail).unwrap();
+            assert_eq!(json["status"], "macos-smoke-failed");
+            assert_eq!(json["detail"], detail);
+        }
         let synced = read_feed(&feed_path);
         assert_eq!(synced.serial, 10);
         assert!(synced.agents.is_empty());
@@ -1697,7 +1888,7 @@ mod tests {
 
     fn smoke_run_json(status: &str, conclusion: Option<&str>) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
-            "databaseId": 42,
+            "databaseId": 42, "attempt":1, "displayTitle":"expected",
             "createdAt": Utc::now(),
             "status": status,
             "conclusion": conclusion,
@@ -1705,38 +1896,306 @@ mod tests {
         .unwrap()
     }
 
+    fn fake_smoke<'a>(clock: &'a dyn Fn() -> Instant, sleep: &'a dyn Fn(Duration)) -> Smoke<'a> {
+        Smoke {
+            deadline: clock() + SMOKE_LIMIT,
+            now: clock,
+            sleep,
+            execute: &|_, _| unreachable!(),
+        }
+    }
+
+    #[test]
+    fn delayed_runner_can_still_pass() {
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let sleep = |delay| clock.set(clock.get() + delay);
+        let now = || clock.get();
+        let smoke = fake_smoke(&now, &sleep);
+        assert_eq!(
+            smoke
+                .wait(42, "expected", Utc::now(), || Ok(
+                    match (clock.get() - start).as_secs() {
+                        0..=952 => smoke_run_json("queued", None),
+                        953..=997 => smoke_run_json("in_progress", None),
+                        _ => smoke_run_json("completed", Some("success")),
+                    }
+                ))
+                .unwrap(),
+            "success"
+        );
+        assert_eq!((clock.get() - start).as_secs(), 1000);
+    }
+
+    #[test]
+    fn stale_or_late_success_is_never_proof() {
+        let clock = std::cell::Cell::new(Instant::now());
+        let now = || clock.get();
+        let smoke = fake_smoke(&now, &|_| unreachable!());
+        for (key, value) in [
+            ("attempt", serde_json::json!(2)),
+            ("databaseId", 43.into()),
+            ("displayTitle", "old".into()),
+            ("createdAt", "2000-01-01T00:00:00Z".into()),
+        ] {
+            let mut run: serde_json::Value =
+                serde_json::from_slice(&smoke_run_json("completed", Some("success"))).unwrap();
+            run[key] = value;
+            assert!(smoke
+                .wait(
+                    42,
+                    "expected",
+                    Utc::now() - chrono::Duration::seconds(5),
+                    || Ok(serde_json::to_vec(&run).unwrap())
+                )
+                .is_err());
+        }
+        assert!(smoke
+            .wait(42, "expected", Utc::now(), || {
+                clock.set(smoke.deadline);
+                Ok(smoke_run_json("completed", Some("success")))
+            })
+            .is_err());
+    }
+
+    fn capacity_job() -> serde_json::Value {
+        serde_json::json!({"total_count":1,"jobs":[{"id":9,"run_id":42,"run_attempt":1,
+            "name":"macOS arm64 launch check (pi 1.11.0)","status":"completed","conclusion":"cancelled",
+            "runner_id":0,"runner_name":"","steps":[]}]})
+    }
+
+    #[test]
+    fn incomplete_capacity_evidence_never_allows_retry() {
+        let request = SmokeRequest {
+            repo: "owner/repo",
+            agent: "pi",
+            version: &Version::new(1, 11, 0),
+            url: "url",
+            digest: "digest",
+        };
+        for (field, value) in [
+            ("steps", serde_json::json!([{"name":"Launch"}])),
+            ("steps", serde_json::Value::Null),
+            ("runner_id", 1.into()),
+            ("runner_name", "runner".into()),
+            ("run_attempt", 2.into()),
+            ("run_id", 43.into()),
+            ("conclusion", "failure".into()),
+            ("name", "other".into()),
+        ] {
+            let mut jobs = capacity_job();
+            jobs["jobs"][0][field] = value;
+            assert!(!Smoke::capacity_loss(&request, 42, |path| {
+                assert!(path.ends_with("/jobs"));
+                Ok(serde_json::to_vec(&jobs).unwrap())
+            })
+            .unwrap());
+        }
+        for annotations in [
+            b"[]".as_slice(),
+            br#"[{"message":"cancelled"}]"#,
+            b"invalid",
+        ] {
+            let result = Smoke::capacity_loss(&request, 42, |path| {
+                Ok(if path.ends_with("/jobs") {
+                    serde_json::to_vec(&capacity_job()).unwrap()
+                } else {
+                    annotations.to_vec()
+                })
+            });
+            assert!(!matches!(result, Ok(true)));
+        }
+    }
+
+    #[test]
+    fn capacity_recovery_uses_fresh_proof_and_one_budget() {
+        use std::cell::{Cell, RefCell};
+        for scenario in [
+            "success",
+            "long queue",
+            "capacity",
+            "stale",
+            "launch failure",
+            "api error",
+            "execution",
+            "cancelled",
+        ] {
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let titles = RefCell::new(Vec::<String>::new());
+            let execute = |cmd: Command, _limit: Duration| -> Result<Vec<u8>, Error> {
+                let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+                let mut titles = titles.borrow_mut();
+                let second = titles.len() == 2;
+                let elapsed = (clock.get() - start).as_secs();
+                let id = if second { 43 } else { 42 };
+                let mut run = serde_json::json!({
+                    "databaseId":id, "attempt":1, "displayTitle":titles.last(),
+                    "createdAt":Utc::now(), "status":"queued", "conclusion":null
+                });
+                let response = match args[..2] {
+                    ["workflow", "run"] => {
+                        assert!(
+                            args.contains(&"sha256=digest") && args.contains(&"artifact_url=url")
+                        );
+                        let uuid = args
+                            .last()
+                            .unwrap()
+                            .strip_prefix("correlation_id=")
+                            .unwrap();
+                        let title = format!("macOS launch check (pi 1.11.0) [{uuid}]");
+                        assert!(!titles.contains(&title));
+                        titles.push(title);
+                        return Ok(vec![]);
+                    }
+                    ["run", "list"] => serde_json::json!([run]),
+                    ["run", "view"] => {
+                        assert_eq!(args[2], id.to_string());
+                        if elapsed >= 901 {
+                            run["status"] = "completed".into();
+                            run["conclusion"] = "failure".into();
+                            match scenario {
+                                "cancelled" => run["conclusion"] = "cancelled".into(),
+                                "execution" => run["status"] = "in_progress".into(),
+                                "long queue" if second => run["status"] = "queued".into(),
+                                "success" | "stale" if second => {
+                                    run["conclusion"] = "success".into();
+                                    if scenario == "stale" {
+                                        run["displayTitle"] = titles[0].clone().into();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        run
+                    }
+                    ["api", path] if path.ends_with("/jobs") => {
+                        if scenario == "api error" {
+                            return Err("unavailable".into());
+                        }
+                        let mut jobs = capacity_job();
+                        jobs["jobs"][0]["run_id"] = id.into();
+                        if scenario == "launch failure" {
+                            jobs["jobs"][0]["steps"] = serde_json::json!([{"name":"launch"}]);
+                        }
+                        jobs
+                    }
+                    ["api", "repos/owner/repo/check-runs/9/annotations"] => {
+                        serde_json::json!([{"message":NO_RUNNER}])
+                    }
+                    _ => panic!("{args:?}"),
+                };
+                Ok(serde_json::to_vec(&response).unwrap())
+            };
+            let sleep = |delay| clock.set(clock.get() + delay);
+            let now = || clock.get();
+            let smoke = Smoke {
+                execute: &execute,
+                ..fake_smoke(&now, &sleep)
+            };
+            let result = smoke.run(
+                &SmokeRequest {
+                    repo: "owner/repo",
+                    agent: "pi",
+                    version: &Version::new(1, 11, 0),
+                    url: "url",
+                    digest: "digest",
+                },
+                "test",
+            );
+            assert_eq!(
+                titles.borrow().len(),
+                if matches!(scenario, "success" | "long queue" | "capacity" | "stale") {
+                    2
+                } else {
+                    1
+                }
+            );
+            let reason = match scenario {
+                "success" => {
+                    result.unwrap();
+                    continue;
+                }
+                "long queue" => "queue deadline",
+                "execution" => "execution deadline",
+                "capacity" => "capacity exhausted",
+                "stale" => "unexpected identity",
+                "api error" => "GitHub API",
+                _ => "finished with conclusion",
+            };
+            assert!(result.unwrap_err().to_string().contains(reason));
+            assert!(clock.get() <= smoke.deadline);
+        }
+    }
+
+    #[test]
+    fn checks_share_the_batch_cutoff() {
+        let start = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH;
+        let elapsed = Duration::from_secs(2041);
+        let end = batch_deadline("2100", start, wall).unwrap();
+        assert_eq!(
+            end,
+            batch_deadline("2100", start + elapsed, wall + elapsed).unwrap()
+        );
+        assert!(batch_deadline("bad", start, wall).is_err());
+        let clock = std::cell::Cell::new(start + elapsed);
+        let now = || clock.get();
+        let smoke = Smoke {
+            deadline: end,
+            ..fake_smoke(&now, &|_| unreachable!())
+        };
+        assert!(smoke
+            .run(
+                &SmokeRequest {
+                    repo: "owner/repo",
+                    agent: "pi",
+                    version: &Version::new(1, 11, 0),
+                    url: "url",
+                    digest: "digest"
+                },
+                "test"
+            )
+            .is_err());
+        assert_eq!(batch_deadline("1", start, wall + elapsed).unwrap(), start);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hung_command_is_bounded() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        assert!(bounded_output(cmd, Duration::from_millis(50))
+            .unwrap_err()
+            .to_string()
+            .contains("timed out"));
+    }
+
     #[test]
     fn smoke_poll_resets_error_streak_but_does_not_retry_a_failed_conclusion() {
         let mut views = 0;
-        let error = wait_for_smoke_run(
-            42,
-            || {
+        let error = fake_smoke(&Instant::now, &|_| {})
+            .wait(42, "expected", Utc::now(), || {
                 views += 1;
                 match views {
                     6 => Ok(smoke_run_json("in_progress", None)),
                     12 => Ok(smoke_run_json("completed", Some("failure"))),
                     _ => Err("temporary GitHub error".into()),
                 }
-            },
-            |_| {},
-        )
-        .unwrap_err();
+            })
+            .unwrap();
         assert_eq!(views, 12);
-        assert!(error.to_string().contains("finished with conclusion"));
+        assert_eq!(error, "failure");
     }
 
     #[test]
     fn smoke_poll_stops_after_too_many_consecutive_errors() {
         let mut views = 0;
-        let error = wait_for_smoke_run(
-            42,
-            || {
+        let error = fake_smoke(&Instant::now, &|_| {})
+            .wait(42, "expected", Utc::now(), || {
                 views += 1;
                 Err(format!("GitHub view error {views}").into())
-            },
-            |_| {},
-        )
-        .unwrap_err();
+            })
+            .unwrap_err();
         assert_eq!(views, 6);
         assert_eq!(error.to_string(), "GitHub view error 6");
     }

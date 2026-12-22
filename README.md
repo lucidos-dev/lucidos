@@ -88,8 +88,8 @@ lucidos.dev's copy against the tagged file on GitHub. From the version named by
 `SHA256SUMS`. The installer verifies it with `openssl` against public keys baked
 into the script, and refuses the release if the check fails. Without `openssl`, it
 warns and uses the checksum alone. The key fingerprints are in
-[`SECURITY.md`](SECURITY.md), and the design and its limits in
-[ADR 0889](docs/adr/0889-self-contained-installer-signed-checksums.md).
+[`SECURITY.md`](https://github.com/lucidos-dev/lucidos/blob/main/SECURITY.md), and the design and its limits in
+[ADR 0889](https://github.com/lucidos-dev/lucidos/blob/main/docs/adr/0889-self-contained-installer-signed-checksums.md).
 
 One more way to get the headless runtime:
 

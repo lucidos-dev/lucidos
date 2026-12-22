@@ -1,20 +1,20 @@
-import type { VNode } from 'preact';
-import { useEffect, useRef } from 'preact/hooks';
-import { artifacts, repositories, repoSource, repoFiles, repoDiff, repoViewMode, revealedFolder, visibleWorkspaceName } from '../../store/store';
+import { lazyComponent } from '../../utils/lazyComponent';
+import { useEffect } from 'preact/hooks';
+import { artifacts, repositories, repoSource, repoDiff, repoViewMode, revealedFolder, visibleWorkspaceName } from '../../store/store';
 import { ensureArtifactsLoaded, loadArtifacts, uploadFiles } from '../../store/actions/artifacts';
 import { loadRepositories } from '../../store/actions/chat';
 import { refreshRepositories } from '../../store/actions/repositoriesLoader';
 import { refreshRepoView, switchRepoSource } from '../../store/actions/repositories';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
-import { useDelayedLoading, useDelayedFlag } from '../../hooks/useDelayedLoading';
+import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { FolderTree, folderTreeSkeletonRow } from './FolderTree';
-import { RepoFilesView, repoFilesContentReady } from './RepoFilesView';
-import { ChangeSelector } from './ChangeSelector';
 import { Dropdown } from '../shared/Dropdown';
 import { HiddenFileInput } from '../shared/HiddenFileInput';
-import { ListSkeletonOf, SkeletonProvider, SkBlock } from '../shared/Skeleton';
+import { ListSkeletonOf } from '../shared/Skeleton';
 import { LoadingFade } from '../shared/LoadingFade';
 import { loadedOr } from '../../store/types';
+
+const RepoContentView = lazyComponent(() => import('./RepoFilesView').then(m => m.RepoContentView));
 
 function refreshFilesPanel(): Promise<unknown> {
   const repoId = repoSource.peek();
@@ -70,59 +70,6 @@ export function FilesView() {
         <WorkspaceFilesView />
       </div>
     </div>
-  );
-}
-
-function RepoContentView({
-  hasSwitcher,
-  sourceDropdown,
-  showChangeSelector,
-}: {
-  hasSwitcher: boolean;
-  sourceDropdown: VNode | null;
-  showChangeSelector: boolean;
-}) {
-  const contentReady = repoFilesContentReady({
-    filesStatus: repoFiles.value.status,
-    diffStatus: repoDiff.value.status,
-    mode: repoViewMode.value,
-  });
-  const loadFailed = repoDiff.value.status === 'failed' || repoFiles.value.status === 'failed';
-  const settled = contentReady || loadFailed;
-  const everShown = useRef(false);
-  if (settled) everShown.current = true;
-  const showSkeleton = useDelayedFlag(!everShown.current);
-
-  return (
-    <div class="content-view active content-view-full-bleed">
-      <LoadingFade showSkeleton={showSkeleton} skeleton={<RepoViewSkeleton hasSwitcher={hasSwitcher} />}>
-        {everShown.current ? (
-          <>
-            {hasSwitcher && (
-              <div class="files-source-switcher">
-                {sourceDropdown}
-                {showChangeSelector && <ChangeSelector />}
-              </div>
-            )}
-            <RepoFilesView />
-          </>
-        ) : null}
-      </LoadingFade>
-    </div>
-  );
-}
-
-function RepoViewSkeleton({ hasSwitcher }: { hasSwitcher: boolean }) {
-  return (
-    <SkeletonProvider>
-      {hasSwitcher && (
-        <div class="files-source-switcher" aria-hidden="true">
-          <SkBlock w="12rem" h="1.75rem" round />
-          <SkBlock w="10rem" h="1.75rem" round />
-        </div>
-      )}
-      <ListSkeletonOf fill containerClass="folder-tree" row={folderTreeSkeletonRow} />
-    </SkeletonProvider>
   );
 }
 

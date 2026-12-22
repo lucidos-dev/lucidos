@@ -139,12 +139,16 @@ Take another backend only when the user, plan or approval pick named it.
 
 The shipped ladder is Lucidos's own estimate. The owner edits the chat ladder in Settings → Intelligence. Backend ladders are under Settings → Coding Agents. The preferences are `intelligence_ladder_chat`, `intelligence_ladder_claude_code`, `intelligence_ladder_codex`, `intelligence_ladder_copilot` and `intelligence_ladder_pi`. A pair with no estimate prints `not estimated`.
 
-#### Editing a ladder: `lucidos intelligence-ladder set-rungs` / `remove-model` / `sort` / `set-default`
+#### Editing a ladder: `lucidos intelligence-ladder set-rungs` / `remove-model` / `sort` / `set-default` / `turn-on` / `turn-off` / `reset` / `copy-from-chat`
 
 Each verb takes `--surface chat|claude-code|codex|copilot|pi` and `--reason <R>`:
 
 | Verb | What it does | Route |
 |---|---|---|
+| `turn-on <model=effort>` | Enables one rung at its listed position. | `POST /api/v1/intelligence-ladder/turn-on` |
+| `turn-off <model=effort>` | Disables one rung unless it is the default or the last. | `POST /api/v1/intelligence-ladder/turn-off` |
+| `reset` | Restores the shipped ladder and keeps the default preferences. | `POST /api/v1/intelligence-ladder/reset` |
+| `copy-from-chat` | Copies compatible Lucidos Agent rungs to a coding agent once. | `POST /api/v1/intelligence-ladder/copy-from-chat` |
 | `set-rungs <model=effort>...` | Turns on exactly these rungs, in this order. The default rung must stay on. | `POST /api/v1/intelligence-ladder/rungs` |
 | `remove-model <model>` | Turns off every rung that runs the model. Refused for the default's model and the last model. | `POST /api/v1/intelligence-ladder/remove-model` |
 | `sort` | Sorts the rungs that are on, least to most intelligent. | `POST /api/v1/intelligence-ladder/sort` |

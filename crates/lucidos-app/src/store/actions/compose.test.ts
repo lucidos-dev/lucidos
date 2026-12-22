@@ -35,7 +35,7 @@ import { _resetComposeDraftsForTesting, getDraft, setDraft, type ComposeDraft } 
 import { retryUnsentMessage } from './chat';
 import { upsertThread } from './thread-loading';
 import { handleThreadEvent } from './thread-sync';
-import { composeViewActive } from '../store';
+import { composeViewActive } from '../activeExchanges';
 import { unsentMessages } from '../unsentMessages';
 import type { ThreadSummary } from '../../api/threads';
 

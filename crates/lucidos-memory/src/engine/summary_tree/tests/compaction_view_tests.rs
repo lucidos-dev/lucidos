@@ -250,3 +250,46 @@ fn the_tail_never_rewrites_the_prefix() {
 fn bytes_of(tiles: &[NodeAddr], size: &impl Fn(NodeAddr) -> Option<usize>) -> usize {
     tiles.iter().filter_map(|t| size(*t)).sum()
 }
+
+/// What `compaction_view::line` builds, so `line_bytes` can be checked
+/// against the allocating form.
+fn reference_line_bytes(text: &str) -> usize {
+    (crate::engine::summary_tree::prompt::flatten(text) + "\n").len()
+}
+
+#[test]
+fn line_bytes_matches_the_built_line_on_edge_cases() {
+    use crate::engine::summary_tree::compaction_view::line_bytes;
+    for text in [
+        "",
+        " ",
+        "\n\t \r",
+        "word",
+        "  leading",
+        "trailing  ",
+        "two  spaced\twords\n",
+        "nbsp\u{a0}separated\u{2003}em\u{3000}ideographic",
+        "\u{a0}only\u{a0}",
+        "émoji 🦀 and ünïcode",
+        "a\u{85}b\u{2028}c\u{2029}d",
+    ] {
+        assert_eq!(line_bytes(text), reference_line_bytes(text), "{text:?}");
+    }
+}
+
+#[test]
+fn line_bytes_matches_the_built_line_on_random_text() {
+    use crate::engine::summary_tree::compaction_view::line_bytes;
+    use rand::{Rng, SeedableRng};
+    const ALPHABET: &[char] = &[
+        'a', 'Z', '7', 'é', '🦀', ' ', '\t', '\n', '\r', '\u{a0}', '\u{2003}', '\u{3000}', '\u{85}',
+    ];
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x11e5);
+    for _ in 0..2_000 {
+        let len = rng.gen_range(0..40);
+        let text: String = (0..len)
+            .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())])
+            .collect();
+        assert_eq!(line_bytes(&text), reference_line_bytes(&text), "{text:?}");
+    }
+}

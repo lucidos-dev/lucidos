@@ -75,7 +75,7 @@ export function budgetVerdict(measured: Measurement, budget: Budget, reportOnly:
   if (!reportOnly) return { kind: 'fail', message };
   return {
     kind: 'report',
-    message: `${budget.label.toUpperCase()} OVER BUDGET, served anyway by the dev build-watch. ${message}`,
+    message: `${budget.label.toUpperCase()} OVER BUDGET, reported but not failed by this build. ${message}`,
   };
 }
 
@@ -137,9 +137,11 @@ async function firstPaintReport(
   }, null, 2)}\n`;
 }
 
-export function chunkBudget(devBuildWatch: boolean, report = false): Plugin {
+export const CHUNK_BUDGET_PLUGIN = 'lucidos-chunk-budget';
+
+export function chunkBudget(devBuildWatch: boolean, ruler = false): Plugin {
   return {
-    name: 'lucidos-chunk-budget',
+    name: CHUNK_BUDGET_PLUGIN,
     apply: 'build',
     generateBundle: {
       order: 'post',
@@ -174,7 +176,7 @@ export function chunkBudget(devBuildWatch: boolean, report = false): Plugin {
         }
 
         if (failures.length > 0) this.error(failures.join('\n\n'));
-        if (!report) return;
+        if (!ruler) return;
         return firstPaintReport(entry, firstPaint, bytes).then((source) => {
           this.emitFile({ type: 'asset', fileName: FIRST_PAINT_REPORT_FILE, source });
         });

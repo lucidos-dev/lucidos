@@ -7,6 +7,7 @@
 //! meanwhile and fast-forwards `main` to the result, under the merge lock.
 
 use super::landing::{landing_merge_of, move_local_main, LandingMerge, MAX_PUSH_ATTEMPTS};
+use super::landing_check::LandingCheckScope;
 use super::LaneMember;
 use crate::core::event_hooks::{
     PendingEvent, LANE_CATCH_UP_COVERED_KEY, LANE_LANDING_REQUESTED_EVENT,
@@ -33,7 +34,7 @@ pub(crate) const CATCH_UP_SUBJECT: &str = "Catch up with main";
 pub use crate::engine::ports::landing::LaneWorktree;
 
 /// `git <args>` in `dir`, its trimmed stdout, or why it failed.
-async fn git_stdout(args: &[&str], dir: &Path) -> Result<String, String> {
+pub(super) async fn git_stdout(args: &[&str], dir: &Path) -> Result<String, String> {
     let out = git_cmd(args, dir).await?;
     if !out.status.success() {
         return Err(format!(
@@ -188,6 +189,8 @@ pub(crate) struct CatchUpFacts {
     pub(crate) before_sha: String,
     pub(crate) base_sha: String,
     pub(crate) disjoint_paths: bool,
+    /// The main check covers the landing, and a disjoint catch-up passed the
+    /// repository's landing check.
     pub(crate) covered: bool,
 }
 
@@ -201,6 +204,7 @@ pub(crate) struct LaneLandingContext<'a> {
     pub(crate) member_snapshots: &'a [String],
     pub(crate) merges: &'a [(Uuid, LandingMerge)],
     pub(crate) covered: bool,
+    pub(crate) landing_check: &'a LandingCheckScope,
 }
 
 pub(crate) fn lane_batch_pending_event(
@@ -288,6 +292,35 @@ async fn disjoint_catch_up(
         batch.extend(changed_paths(worktree, &merge.first_parent, &merge.merge_sha).await?);
     }
     Ok(batch.iter().all(|path| !incoming.contains(path)))
+}
+
+/// INVARIANT: A disjoint catch-up carries the certificate only once the repository's
+/// landing check passes the caught-up head: disjoint paths can still break a
+/// whole-tree invariant. `main` is the main side, the pre-catch-up head is
+/// what the certificate covers.
+async fn passes_landing_check(
+    ctx: &LaneLandingContext<'_>,
+    repo_root: &Path,
+    main: &str,
+    certified: &str,
+    head: &str,
+) -> bool {
+    match ctx
+        .landing_check
+        .check(repo_root, main, certified, head)
+        .await
+        .failure()
+    {
+        None => true,
+        Some(reason) => {
+            log_legacy!(
+                "[LandingLane] batch {} needs hardening again: {}",
+                ctx.batch_id,
+                reason
+            );
+            false
+        }
+    }
 }
 
 /// What landing the integration branch did.
@@ -445,7 +478,13 @@ pub(crate) async fn land_integration(
                     .unwrap_or(false),
                 None => false,
             };
-            let covered = context.as_ref().is_some_and(|ctx| ctx.covered);
+            let covered = match context.as_ref() {
+                Some(ctx) if ctx.covered => {
+                    !disjoint
+                        || passes_landing_check(ctx, repo_root, &base.base, &before, &head).await
+                }
+                _ => false,
+            };
             Some(CatchUpFacts {
                 before_sha: before.clone(),
                 base_sha: base.base.clone(),

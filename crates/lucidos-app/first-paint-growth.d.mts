@@ -22,7 +22,7 @@ export interface ReportedChange {
   reasons: string[];
 }
 
-export type Build = (args: { appDir: string; outDir: string; reportPath: string }) => void;
+export type Build = (args: { appDir: string; outDir: string; reportPath: string; historical?: boolean }) => void;
 export type Install = (tree: string) => void;
 
 export interface CommandResult {
@@ -34,6 +34,7 @@ export const FIRST_PAINT_REPORT_FILE: string;
 export const GROWTH_THRESHOLD_BYTES: number;
 export const GROWTH_TRAILER: string;
 export const ARCHIVE_PATHS: string[];
+export const LANDING_CHECK_SCRATCH_ENV: string;
 
 export function signedKb(bytes: number): string;
 export function isFirstPaintInput(path: string): boolean;
@@ -48,9 +49,9 @@ export function formatReport(args: {
   top?: number;
 }): string;
 export function resolveMergeBase(repoRoot: string, baseRef: string): string | null;
-export function rulerConfigSource(appConfig: string, ruler?: string): string;
-export function viteBuild(args: { appDir: string; outDir: string }): void;
-export function prepareGenerated(args: { repoRoot: string; sha: string; tree: string }): void;
+export function rulerConfigSource(appConfig: string, ruler?: string, historical?: boolean): string;
+export function viteBuild(args: { appDir: string; outDir: string; historical?: boolean }): void;
+export function prepareGenerated(args: { repoRoot: string; sha: string; tree: string; exact?: boolean }): void;
 export function treeNpm(tree: string, args: string[], env?: Record<string, string | undefined>): string;
 export function npmCi(tree: string): void;
 export function measureWorktree(repoRoot: string, build?: Build): FirstPaintReport | null;
@@ -77,4 +78,34 @@ export function runReport(args: {
   cacheDir?: string;
   build?: Build;
   install?: Install;
+}): CommandResult;
+
+export interface LandingSide {
+  name: string;
+  sha: string;
+}
+
+export function revisionChangedPaths(repoRoot: string, from: string, to: string): string[];
+export function ancestorNodeModules(dir: string): string | null;
+export function codegenFingerprinter(args: { repoRoot: string; candidate: string; scratch: string }): (rev: string) => string;
+export function landingVerdict(args: {
+  sides: LandingSide[];
+  candidate: string;
+  changedPaths: (from: string, to: string) => string[];
+  fingerprint: (rev: string) => string;
+  buildCandidate: () => void;
+}): CommandResult;
+export function runLanding(args: {
+  repoRoot: string;
+  mainSide: string;
+  certified: string;
+  candidate: string;
+  scratch: string | undefined;
+}): CommandResult;
+export function runLandingBuild(args: {
+  tree: string;
+  source: string;
+  build?: Build;
+  install?: Install;
+  render?: () => void;
 }): CommandResult;

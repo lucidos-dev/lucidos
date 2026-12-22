@@ -1427,9 +1427,11 @@ pub trait GuardService: Send + Sync {
         cwd: Option<&Path>,
     ) -> Option<Catastrophe>;
 
-    fn command_reads_secret(&self, command: &str) -> bool;
+    /// INVARIANT: A check that cannot run counts as a secret read.
+    async fn command_reads_secret(&self, command: &str) -> bool;
 
-    fn tool_reads_secret(
+    /// INVARIANT: A check that cannot run counts as a secret read.
+    async fn tool_reads_secret(
         &self,
         sandbox: Option<&Sandbox>,
         workspace: &Path,

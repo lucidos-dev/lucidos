@@ -33,3 +33,5 @@ export function activeViewKey(): string {
   if (query.length > 0) return `search:${query}`;
   return drawerGrouping.value === 'ongoing' ? `ongoing:${selectedOngoingGroup.value}:${ongoingFilter.value}` : 'folders';
 }
+
+export { openListedThread } from '../../store/actions/event-navigation';

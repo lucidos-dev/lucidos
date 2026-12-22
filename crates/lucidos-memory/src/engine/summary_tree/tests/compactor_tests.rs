@@ -27,7 +27,7 @@ const MARKER: &str = "zebraquilt";
 const SHORT_USER_TEXT: &str = "remember the zebraquilt blue door";
 
 pub(super) struct Fixture {
-    chat: Uuid,
+    pub(super) chat: Uuid,
     coding: Uuid,
     quiet_trigger: Uuid,
     home: Uuid,
@@ -129,9 +129,9 @@ pub(super) fn compactor_with_waits(
     Compactor::with_breaker_waits(pool.clone(), bus.clone(), deps, waits)
 }
 
-type Snapshot = BTreeSet<(String, i64, i64, Option<Uuid>, String)>;
+pub(super) type Snapshot = BTreeSet<(String, i64, i64, Option<Uuid>, String)>;
 
-async fn snapshot(pool: &PgPool) -> Snapshot {
+pub(super) async fn snapshot(pool: &PgPool) -> Snapshot {
     let rows: Vec<(String, i64, i64, Option<Uuid>, String)> =
         sqlx::query_as("SELECT scope, start, span, source_event_id, text FROM summary_tree_nodes")
             .fetch_all(pool)

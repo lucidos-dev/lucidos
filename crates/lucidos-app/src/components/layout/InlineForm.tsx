@@ -1,5 +1,6 @@
 import { useEffect } from 'preact/hooks';
 import { activeInlineForm, closeInlineForm } from '../../store/store';
+import { prefetchWhenIdle } from '../../utils/idlePrefetch';
 import { lazyComponent } from '../../utils/lazyComponent';
 
 const CredentialModal = lazyComponent(() => import('../credentials/CredentialModal').then(m => m.CredentialModal));
@@ -9,6 +10,8 @@ const TriggerDetails = lazyComponent(() => import('../triggers/TriggerDetails').
 const EmailConfirmModal = lazyComponent(() => import('../email/EmailConfirmModal').then(m => m.EmailConfirmModal));
 const PluginInstallPanel = lazyComponent(() => import('../plugins/PluginInstallPanel').then(m => m.PluginInstallPanel));
 const PluginUninstallPanel = lazyComponent(() => import('../plugins/PluginUninstallPanel').then(m => m.PluginUninstallPanel));
+
+prefetchWhenIdle(CredentialModal);
 
 export function closeInlineFormOnEscape(e: Pick<KeyboardEvent, 'key' | 'defaultPrevented'>): void {
   if (e.key === 'Escape' && !e.defaultPrevented && activeInlineForm.value) {

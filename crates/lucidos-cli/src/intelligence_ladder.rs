@@ -280,6 +280,30 @@ pub(crate) enum EditCmd {
         edit: EditArgs,
         model: String,
     },
+    /// Restore the shipped ladder and keep the default.
+    Reset {
+        #[command(flatten)]
+        edit: EditArgs,
+    },
+    /// Copy the Lucidos Agent ladder to a coding agent.
+    CopyFromChat {
+        #[command(flatten)]
+        edit: EditArgs,
+    },
+    /// Turn on one model=effort at its position in Settings.
+    TurnOn {
+        #[command(flatten)]
+        edit: EditArgs,
+        #[arg(value_name = "RUNG", value_parser = parse_intelligence_rung)]
+        intelligence_rung: (String, String),
+    },
+    /// Turn off one model=effort. The default stays on.
+    TurnOff {
+        #[command(flatten)]
+        edit: EditArgs,
+        #[arg(value_name = "RUNG", value_parser = parse_intelligence_rung)]
+        intelligence_rung: (String, String),
+    },
     /// Sort the rungs that are on, least to most intelligent.
     Sort {
         #[command(flatten)]
@@ -297,7 +321,7 @@ pub(crate) enum EditCmd {
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct EditArgs {
-    /// The ladder to edit: chat, claude-code, codex or pi.
+    /// The ladder to edit.
     #[arg(long, value_enum)]
     surface: crate::CliLadderSurface,
     /// Why you edit it. An agent's permission card quotes it to the owner.
@@ -339,6 +363,22 @@ fn edit_request(edit: &EditCmd) -> ActRequest {
             },
         ),
         EditCmd::Sort { edit } => (edit, LadderEdit::Sort),
+        EditCmd::Reset { edit } => (edit, LadderEdit::Reset),
+        EditCmd::CopyFromChat { edit } => (edit, LadderEdit::CopyFromChat),
+        EditCmd::TurnOn {
+            edit,
+            intelligence_rung,
+        } => {
+            let IntelligenceRungPair { model, effort } = intelligence_rung_of(intelligence_rung);
+            (edit, LadderEdit::TurnOn { model, effort })
+        }
+        EditCmd::TurnOff {
+            edit,
+            intelligence_rung,
+        } => {
+            let IntelligenceRungPair { model, effort } = intelligence_rung_of(intelligence_rung);
+            (edit, LadderEdit::TurnOff { model, effort })
+        }
         EditCmd::SetDefault {
             edit,
             intelligence_rung,
@@ -434,6 +474,21 @@ mod tests {
             body["rungs"][1],
             serde_json::json!({"model": "b", "effort": "high"})
         );
+        for verb in ["reset", "copy-from-chat", "turn-on", "turn-off"] {
+            let mut args = vec!["x", verb, "--surface", "pi", "--reason", "why"];
+            let toggle = verb.starts_with("turn-");
+            if toggle {
+                args.push("m=low");
+            }
+            let (path, body) = parse(&args).unwrap();
+            assert_eq!(path, verb);
+            assert_eq!(body["surface"], "pi");
+            assert_eq!(body["reason"], "why");
+            if toggle {
+                assert_eq!(body["model"], "m");
+                assert_eq!(body["effort"], "low");
+            }
+        }
         let (path, body) = parse(&["x", "remove-model", "--surface", "chat", "m"]).unwrap();
         assert_eq!(
             (path.as_str(), &body["model"]),

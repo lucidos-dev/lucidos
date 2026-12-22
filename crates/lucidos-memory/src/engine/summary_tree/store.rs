@@ -4,6 +4,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::log::{self, StoredEvent, ThreadKind, ThreadLog};
+use super::off_worker::off_worker;
 use super::{NodeAddr, SummaryScope, HORIZON_SECS};
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 
@@ -333,9 +334,9 @@ pub(crate) async fn load_thread_log(
     .bind(HORIZON_SECS as f64)
     .fetch_one(pool)
     .await?;
-    let events = thread_events(pool, id, through.unwrap_or(0)).await?;
+    let log = thread_log(pool, id, kind, through.unwrap_or(0)).await?;
     Ok(LoadedThreadLog {
-        log: log::project(kind, &events),
+        log,
         through,
         has_newer: newest > through,
     })
@@ -346,11 +347,17 @@ pub(crate) async fn load_thread_log_now(
     id: Uuid,
     kind: ThreadKind,
 ) -> StoreResult<ThreadLog> {
-    let events = thread_events(pool, id, i64::MAX).await?;
-    Ok(log::project(kind, &events))
+    thread_log(pool, id, kind, i64::MAX).await
 }
 
-async fn thread_events(pool: &PgPool, id: Uuid, through: i64) -> StoreResult<Vec<StoredEvent>> {
+/// Fetch a thread's log rows through `through`, then parse and project them
+/// off the runtime worker. A long thread holds thousands of rows.
+async fn thread_log(
+    pool: &PgPool,
+    id: Uuid,
+    kind: ThreadKind,
+    through: i64,
+) -> StoreResult<ThreadLog> {
     let types: Vec<&str> = log::ENTRY_EVENT_TYPES
         .iter()
         .chain(log::TURN_END_EVENT_TYPES)
@@ -358,17 +365,21 @@ async fn thread_events(pool: &PgPool, id: Uuid, through: i64) -> StoreResult<Vec
         .collect();
     let rows =
         crate::core::store::EventStore::model_thread_events(pool, id, &types, through).await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| {
-            let actor = EventMeta::from_payload(&row.payload).actor;
-            parse_event(row.id, &row.event_type, row.payload).map(|event| StoredEvent {
-                id: row.id,
-                event,
-                actor,
+    Ok(off_worker(move || {
+        let events: Vec<StoredEvent> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let actor = EventMeta::from_payload(&row.payload).actor;
+                parse_event(row.id, &row.event_type, row.payload).map(|event| StoredEvent {
+                    id: row.id,
+                    event,
+                    actor,
+                })
             })
-        })
-        .collect())
+            .collect();
+        log::project(kind, &events)
+    })
+    .await)
 }
 
 pub(crate) async fn thread_info(pool: &PgPool, id: Uuid) -> StoreResult<Option<ThreadInfo>> {

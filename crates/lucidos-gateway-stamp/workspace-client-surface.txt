@@ -141,8 +141,11 @@ route /intelligence-ladder get
 route /intelligence-ladder/copy-from-chat post
 route /intelligence-ladder/default post
 route /intelligence-ladder/remove-model post
+route /intelligence-ladder/reset post
 route /intelligence-ladder/rungs post
 route /intelligence-ladder/sort post
+route /intelligence-ladder/turn-off post
+route /intelligence-ladder/turn-on post
 route /internal/approve-plan post
 route /internal/ask-user-question post
 route /internal/client-log post

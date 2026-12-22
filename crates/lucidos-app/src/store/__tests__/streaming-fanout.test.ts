@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { effect } from '@preact/signals';
-import { threadMap, focusedThreadId, blockedThreadCount, activeExchanges } from '../store';
+import { threadMap, focusedThreadId, blockedThreadCount } from '../store';
+import { activeExchanges } from '../activeExchanges';
 import { handleThreadEvent } from '../actions/thread-sync';
 import { bumpThreadEvents } from '../threadActivity';
 import {

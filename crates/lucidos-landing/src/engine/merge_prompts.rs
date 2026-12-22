@@ -46,17 +46,19 @@ pub struct LaneMemberBrief<'a> {
     pub summary: &'a str,
     pub branch: &'a str,
     pub snapshot_sha: &'a str,
+    /// Why the repository's landing check failed this change's clean merge.
+    pub landing_check_failure: Option<&'a str>,
 }
 
 const LANE_SUMMARY_CHARS: usize = 400;
 
 pub fn build_lane_thread_prompt(members: &[LaneMemberBrief<'_>]) -> String {
     let mut prompt = match members.len() {
-        1 => "This change would not merge cleanly onto main, so it lands through a lane \
+        1 => "This change would not land cleanly onto main, so it lands through a lane \
               batch. The integration branch starts at main. Merge it:\n"
             .to_string(),
         n => format!(
-            "These {n} changes would not merge cleanly onto main, so they land together as \
+            "These {n} changes would not land cleanly onto main, so they land together as \
              one lane batch. The integration branch starts at main. Merge them in this order:\n"
         ),
     };
@@ -74,6 +76,13 @@ pub fn build_lane_thread_prompt(members: &[LaneMemberBrief<'_>]) -> String {
         if !summary.is_empty() {
             let cut = summary.floor_char_boundary(LANE_SUMMARY_CHARS);
             prompt.push_str(&format!("   What it does: {}\n", &summary[..cut]));
+        }
+        if let Some(failure) = member.landing_check_failure {
+            prompt.push_str(&format!(
+                "   It merged cleanly, but the repository's landing check failed the merge \
+                 with main. Fix what it reports inside this merge:\n{}\n",
+                indent(failure)
+            ));
         }
     }
     prompt.push_str(
@@ -111,6 +120,13 @@ pub fn build_lane_catch_up_prompt(main_sha: &str, commits: &[String]) -> String 
     prompt
 }
 
+fn indent(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("      {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn shell_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
@@ -125,7 +141,27 @@ mod tests {
             summary: "Adds the thing.\n\nLonger notes nobody needs here.",
             branch: "lucidos-claude-code-repo-lucidos-x",
             snapshot_sha: sha,
+            landing_check_failure: None,
         }
+    }
+
+    #[test]
+    fn lane_prompt_quotes_a_failed_landing_check() {
+        let failed = LaneMemberBrief {
+            landing_check_failure: Some("first-paint set 1950.01 kB\nover its 1950 kB budget"),
+            ..lane_member("Shimmer label", "ddd444")
+        };
+        let prompt = build_lane_thread_prompt(&[failed, lane_member("Clean one", "eee555")]);
+        assert!(
+            prompt.contains("landing check failed the merge"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("      first-paint set 1950.01 kB\n      over its"));
+        assert_eq!(
+            prompt.matches("landing check failed").count(),
+            1,
+            "{prompt}"
+        );
     }
 
     #[test]
@@ -153,7 +189,7 @@ mod tests {
     #[test]
     fn lane_prompt_for_one_member_reads_singular() {
         let prompt = build_lane_thread_prompt(&[lane_member("Only fix", "ccc333")]);
-        assert!(prompt.starts_with("This change would not merge cleanly"));
+        assert!(prompt.starts_with("This change would not land cleanly"));
         assert!(prompt.contains("git merge --no-ff ccc333 -m 'Land: Only fix'"));
     }
 

@@ -614,6 +614,56 @@ impl IntelligenceLadder {
         asked: &[IntelligenceRung],
         default_model: Option<&str>,
     ) -> Result<Vec<IntelligenceRung>, String> {
+        self.validate_selection(
+            asked,
+            default_model,
+            self.default_intelligence_rung.as_ref(),
+        )
+    }
+
+    pub(super) fn validate_switch(
+        &self,
+        asked: &[IntelligenceRung],
+        default_model: Option<&str>,
+    ) -> Result<Vec<IntelligenceRung>, String> {
+        let enabled = self
+            .default_intelligence_rung
+            .as_ref()
+            .filter(|pair| self.on_position_of(pair).is_some());
+        self.validate_selection(
+            asked,
+            default_model.filter(|_| self.default_intelligence_rung.is_none()),
+            enabled,
+        )
+    }
+
+    pub(super) fn update_saved_switch(
+        &self,
+        saved: &mut Vec<IntelligenceRung>,
+        pick: &IntelligenceRung,
+        on: bool,
+    ) -> Result<(), String> {
+        let at = self
+            .position_of(pick)
+            .ok_or_else(|| format!("{pick} is no longer offered."))?;
+        saved.retain(|pair| self.position_of(pair) != Some(at));
+        if on {
+            let insert_at = saved
+                .iter()
+                .position(|pair| self.position_of(pair).is_some_and(|position| position > at))
+                .unwrap_or(saved.len());
+            let row = &self.intelligence_rungs[at];
+            saved.insert(insert_at, IntelligenceRung::new(&row.model, &row.effort));
+        }
+        Ok(())
+    }
+
+    fn validate_selection(
+        &self,
+        asked: &[IntelligenceRung],
+        default_model: Option<&str>,
+        default: Option<&IntelligenceRung>,
+    ) -> Result<Vec<IntelligenceRung>, String> {
         let ladder = self.ladder_name();
         if asked.is_empty() {
             return Err(format!("Name at least one rung for {ladder}."));
@@ -628,7 +678,7 @@ impl IntelligenceLadder {
             }
             positions.push(at);
         }
-        if let Some(default) = &self.default_intelligence_rung {
+        if let Some(default) = default {
             if self
                 .position_of(default)
                 .is_some_and(|at| !positions.contains(&at))

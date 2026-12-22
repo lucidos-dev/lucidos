@@ -49,7 +49,6 @@ import {
 } from '../../api/client';
 import { pushNavState, replaceNavState } from './navigation';
 import { setAppFrameHash } from '../../components/apps/iframeNav';
-import { openPluginUninstallRequest } from './plugin-uninstall';
 import { isElementVisible } from '../../utils/elementVisibility';
 import { errorDetail } from '../../utils/errorDetail';
 import { openExternal } from '../../utils/tauri';
@@ -245,6 +244,7 @@ export async function confirmDeleteApp(
       const body = error.body as { plugin_id?: string; plugin_name?: string } | undefined;
       if (body?.plugin_id) {
         try {
+          const { openPluginUninstallRequest } = await import('./plugin-uninstall');
           const request = await stagePluginUninstall(body.plugin_id);
           openPluginUninstallRequest(request);
         } catch (e) {

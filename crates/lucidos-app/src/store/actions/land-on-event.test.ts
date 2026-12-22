@@ -9,7 +9,7 @@ vi.mock('../../components/chat/scrollState', async (importOriginal) => ({
 }));
 
 const { provideScrollState } = await import('../../components/chat/scrollStateHandle');
-provideScrollState(await import('../../components/chat/scrollState'));
+provideScrollState(await import('../../components/chat/shellScrollState'));
 const { threadMap } = await import('../store');
 const { landOnEvent } = await import('./threads');
 

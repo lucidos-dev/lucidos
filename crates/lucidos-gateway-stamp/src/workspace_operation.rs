@@ -391,10 +391,20 @@ pub enum ActRequest {
     },
 }
 
-/// The four ladder edits, each one existing `/api/v1/intelligence-ladder` POST.
+/// Each ladder edit resolves to one `/api/v1/intelligence-ladder` POST.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum LadderEdit {
+    Reset,
+    CopyFromChat,
+    TurnOn {
+        model: String,
+        effort: String,
+    },
+    TurnOff {
+        model: String,
+        effort: String,
+    },
     #[serde(rename = "set-rungs")]
     SetIntelligenceRungs {
         #[serde(rename = "rungs")]
@@ -770,6 +780,10 @@ impl ActRequest {
                         bounded_text(model, false)?;
                         ("remove-model", json!({ "model": model }))
                     }
+                    LadderEdit::Reset => ("reset", json!({})),
+                    LadderEdit::CopyFromChat => ("copy-from-chat", json!({})),
+                    LadderEdit::TurnOn { model, effort } => ("turn-on", rung(model, effort)?),
+                    LadderEdit::TurnOff { model, effort } => ("turn-off", rung(model, effort)?),
                     LadderEdit::Sort => ("sort", json!({})),
                     LadderEdit::SetDefault { model, effort } => ("default", rung(model, effort)?),
                 };

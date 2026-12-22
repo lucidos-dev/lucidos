@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type * as ScrollStateModule from './scrollState';
+import type * as ScrollStateModule from './shellScrollState';
 
 type Handle = typeof import('./scrollStateHandle');
 

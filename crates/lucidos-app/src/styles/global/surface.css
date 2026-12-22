@@ -84,6 +84,20 @@
     font-variant-numeric: tabular-nums;
 }
 
+.surface-head:has(> .surface-actions > .action-btn) {
+    flex-wrap: wrap;
+}
+
+.surface-head:has(> .surface-actions > .action-btn) > .surface-title {
+    flex-basis: auto;
+}
+
+.surface-actions:has(> .action-btn) {
+    flex: auto;
+    max-width: 100%;
+    flex-wrap: wrap;
+}
+
 .surface-actions {
     flex: none;
     display: flex;

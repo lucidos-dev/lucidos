@@ -653,6 +653,28 @@ fn a_ladder_edit_resolves_only_to_its_own_ladder_post() {
             "remove-model",
             serde_json::json!({"model": "m"}),
         ),
+        (edit(LadderEdit::Reset), "reset", serde_json::json!({})),
+        (
+            edit(LadderEdit::CopyFromChat),
+            "copy-from-chat",
+            serde_json::json!({}),
+        ),
+        (
+            edit(LadderEdit::TurnOn {
+                model: "m".into(),
+                effort: "high".into(),
+            }),
+            "turn-on",
+            serde_json::json!({"model": "m", "effort": "high"}),
+        ),
+        (
+            edit(LadderEdit::TurnOff {
+                model: "m".into(),
+                effort: "high".into(),
+            }),
+            "turn-off",
+            serde_json::json!({"model": "m", "effort": "high"}),
+        ),
         (edit(LadderEdit::Sort), "sort", serde_json::json!({})),
         (
             edit(LadderEdit::SetDefault {
@@ -682,6 +704,14 @@ fn a_ladder_edit_resolves_only_to_its_own_ladder_post() {
         assert!(request.resolve().is_err(), "{surface:?}");
     }
     for bad in [
+        edit(LadderEdit::TurnOn {
+            model: " ".into(),
+            effort: "high".into(),
+        }),
+        edit(LadderEdit::TurnOff {
+            model: "m".into(),
+            effort: "x".repeat(64 * 1024 + 1),
+        }),
         edit(LadderEdit::RemoveModel { model: " ".into() }),
         edit(LadderEdit::SetDefault {
             model: "m".into(),

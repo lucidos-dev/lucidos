@@ -140,7 +140,7 @@ pub(crate) impl LucidosEngine {
         {
             return Err(refusal);
         }
-        if guard.command_reads_secret(command) {
+        if guard.command_reads_secret(command).await {
             return Err("Refused: background tasks cannot read Lucidos secrets.".to_string());
         }
         let timeout_secs = agent_task_timeout_secs(timeout_secs);

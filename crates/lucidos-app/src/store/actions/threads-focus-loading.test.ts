@@ -28,7 +28,7 @@ vi.hoisted(() => {
 import { makeThreadState } from './threads-test-helpers';
 import { type ThreadState } from '../thread-events';
 import { fetchThreads, type CodingAgentChangeState } from '../../api/threads';
-import * as scrollState from '../../components/chat/scrollState';
+import * as scrollState from '../../components/chat/shellScrollState';
 import { awayFromBottom, classifyScroll, notAtTop, setActiveScrollElement, setFollowLiveEdge, stopFollowingBottom } from '../../components/chat/scrollState';
 import { provideScrollState } from '../../components/chat/scrollStateHandle';
 import { drawerOpen } from '../../components/layout/drawerState';

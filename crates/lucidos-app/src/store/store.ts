@@ -54,8 +54,9 @@ import { holdSoftwareKeyboard } from '../utils/softwareKeyboard';
 import { restartDialogState, appUpdateDialogState, restartTakesPageDown } from './progressDialogCopy';
 import type { ConnectionNoticeStatus } from '../utils/connectionNotice';
 import { clampToastText } from '../components/shared/toastMessage';
-import type { SubscriptionGroup, ThreadMeta, ThreadState, ThreadStatus, Exchange } from './thread-events';
-import { changeReadyToReview, computeExchanges, isExcludedFromSections, plainEventName } from './thread-events';
+import type { SubscriptionGroup, ThreadMeta, ThreadState, ThreadStatus } from './thread-events';
+import { changeReadyToReview, isExcludedFromSections } from './thread-events/thread-meta';
+import { plainEventName } from './thread-events/event-waits';
 import { getThreadEventsBump } from './threadActivity';
 import { DEFAULT_CHAT_MODEL } from './models';
 import { type PreferenceValues } from '@lucidos/preference-catalog';
@@ -755,15 +756,6 @@ export const blockedThreadIds = computed<ReadonlySet<string>>(() => {
 
 export const blockedThreadCount = computed(() => blockedThreadIds.value.size);
 
-export const activeExchanges = computed<Exchange[]>(() => {
-  const id = focusedThreadId.value;
-  if (!id) return [];
-  getThreadEventsBump(id);
-  const thread = threadMap.peek().get(id);
-  if (!thread) return [];
-  return computeExchanges(thread);
-});
-
 export const activeStreamingBuffer = computed(() => {
   const id = focusedThreadId.value;
   if (!id) return '';
@@ -779,25 +771,9 @@ export const activeThreadIsComposing = computed(() => {
   return threadMap.value.get(id)?.meta.state === 'composing';
 });
 
-export const composeViewActive = computed(() => {
-  const id = focusedThreadId.value;
-  const isEmpty = activeExchanges.value.length === 0;
-  return (!id && isEmpty) || activeThreadIsComposing.value || homeWelcomeActive.value;
-});
-
 export const welcomeDismissed = computed(() => {
   const prefs = preferences.value;
   return prefs.status !== 'loaded' || prefs.data['welcome_suggestions_dismissed'] === 'true';
-});
-
-export const homeWelcomeActive = computed(() => {
-  const id = focusedThreadId.value;
-  if (!id) return false;
-  const thread = threadMap.value.get(id);
-  return !!thread?.meta.home
-    && thread.eventsLoaded
-    && activeExchanges.value.length === 0
-    && !welcomeDismissed.value;
 });
 
 export const SPLIT_RATIO_KEY = 'lucidos-split-ratio';

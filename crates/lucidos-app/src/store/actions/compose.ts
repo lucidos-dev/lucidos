@@ -26,7 +26,7 @@ import {
   type ComposeSelectionOverride,
 } from '../composeSelections';
 import { scopeRepoName, threadScope, type ComposeDestination } from '../composeDestination';
-import { makeOptimisticThreadState, type ThreadMeta } from '../thread-events';
+import { makeOptimisticThreadState, type ThreadMeta } from '../thread-events/thread-meta';
 import { clearDraft, composeDrafts, draftIsEmpty, getDraft, patchDraft, setDraft, type ComposeDraft } from '../composeDrafts';
 import { API, ApiError, ensureThreadStarted, putComposeOnThread, deleteThread, isTransientFetchError, type ComposePutResult } from '../../api/client';
 import {

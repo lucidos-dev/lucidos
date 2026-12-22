@@ -3,7 +3,8 @@ import { useRef, useEffect, useLayoutEffect, useState, useMemo } from 'preact/ho
 import { Overlay } from '../shared/Overlay';
 import { Disclosure } from '../shared/Disclosure';
 import { effect, signal, untracked, useComputed, useSignalEffect } from '@preact/signals';
-import { pendingChatMessage, showToast, openImagePopupFromGroup, focusedThreadId, threadMap, panelUrl, panelTitle, cancelingThreadIds, answeringThreadIds, clearThreadAnswering, effectiveThreadStatus, promptSendCollapsing, composeViewActive, scaledDurationMs } from '../../store/store';
+import { pendingChatMessage, showToast, openImagePopupFromGroup, focusedThreadId, threadMap, panelUrl, panelTitle, cancelingThreadIds, answeringThreadIds, clearThreadAnswering, effectiveThreadStatus, promptSendCollapsing, scaledDurationMs } from '../../store/store';
+import { composeViewActive } from '../../store/activeExchanges';
 import { resolveCodingAgent } from '../../store/composeSelections';
 import { chatTurnSelection, isActiveTurnStatus } from '../../store/threadModelSelections';
 import { discardUnsentAnswers, sendMessage, handleCancelExchange } from '../../store/actions/chat';

@@ -4,23 +4,17 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import type { SearchResultItem } from '../../../api/client';
 
-const engine = vi.hoisted(() => ({ hasThread: true, listArtifacts: vi.fn() }));
+const engine = vi.hoisted(() => ({ listArtifacts: vi.fn() }));
 
 vi.mock('../../../api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../api/client')>()),
   listArtifacts: engine.listArtifacts,
 }));
 
-vi.mock('../../../store/actions/thread-loading', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../../store/actions/thread-loading')>()),
-  ensureThreadByIdInMap: async () => engine.hasThread,
-}));
-vi.mock('../../../store/actions/threadQueue', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../../store/actions/threadQueue')>()),
-  threadQueueHolds: async () => false,
-}));
+import * as threadLoading from '../../../store/actions/thread-loading';
+import * as queue from '../../../store/actions/threadQueue';
 
-import { SearchEverywhere } from '../SearchEverywhere';
+import { SearchEverywhere, searchResults } from '../SearchEverywhere';
 import { artifacts, searchEverywhereOpen, threadMap, threadsLoaded } from '../../../store/store';
 import { RECENTS_KEY } from '../../../store/actions/entityReferences';
 import { dropDeletedThreads } from '../../../store/actions/threads-drop';
@@ -48,7 +42,8 @@ function shownTitles(): string[] {
     .map(el => el.textContent ?? '');
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  await searchResults.preload();
   localStorage.setItem(RECENTS_KEY, JSON.stringify([THREAD_RECENT]));
   threadMap.value = new Map();
   artifacts.value = { status: 'not-loaded' };
@@ -63,7 +58,7 @@ afterEach(() => {
   host.remove();
   searchEverywhereOpen.value = false;
   threadsLoaded.value = false;
-  engine.hasThread = true;
+  vi.restoreAllMocks();
   localStorage.removeItem(RECENTS_KEY);
 });
 
@@ -110,11 +105,13 @@ describe('thread recents', () => {
   });
 
   it('drops the recent when a tap finds the engine no longer has the thread', async () => {
-    engine.hasThread = false;
+    const lookup = vi.spyOn(threadLoading, 'ensureThreadByIdInMap').mockResolvedValue(false);
+    vi.spyOn(queue, 'threadQueueHolds').mockResolvedValue(false);
     openPalette();
     const row = document.querySelector<HTMLElement>('[data-role="search-result"]')!;
     await act(async () => {
       row.click();
+      expect(lookup).toHaveBeenCalledWith(THREAD_RECENT.id);
       await vi.waitFor(() => expect(savedRecents()).toEqual([]));
     });
   });

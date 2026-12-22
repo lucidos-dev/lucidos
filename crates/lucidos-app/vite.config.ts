@@ -192,8 +192,8 @@ export default defineConfig({
       output: {
         onlyExplicitManualChunks: true,
         manualChunks(id) {
-          const shell = smallLazyChunk(id);
-          if (shell) return shell;
+          const assigned = smallLazyChunk(id);
+          if (assigned) return assigned;
           if (id.includes('/src/components/plugins/')) return 'plugins';
           if (id.endsWith('/src/components/settings/SettingsView.tsx')
             || id.endsWith('/src/components/settings/NotifyWhenNeededRow.tsx')

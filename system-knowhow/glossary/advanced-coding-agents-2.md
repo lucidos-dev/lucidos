@@ -71,6 +71,8 @@ The model and effort a coding-agent thread runs on when nobody picked one. The o
 | Copilot | Copilot Fusion at Standard | `model_copilot`, `reasoning_copilot` |
 
 ### Intelligence ladder
+For an explanation and the edit steps, load `system-knowhow/intelligence-ladders`.
+
 One *ladder surface*'s model options, ordered from least to most intelligent, each an *intelligence rung*.
 There is one for the Lucidos Agent and one for each coding agent.
 The shipped ladder uses Lucidos's estimates, weighted toward Artificial Analysis, to compare intelligence and cost.

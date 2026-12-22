@@ -187,6 +187,16 @@ async fn a_refused_edit_gives_the_once_permission_back() {
         LadderSurface::CodingAgent(crate::runtime::AgentId::new("claude-code").unwrap()),
     )
     .await;
+    let pair = ladder.default_intelligence_rung.as_ref().unwrap();
+    let toggle = json!({"surface":"claude-code","model":pair.model,"effort":pair.effort,"reason":"The swap."});
+    let (status, body) = call(
+        &state,
+        "/intelligence-ladder/turn-off",
+        agent(),
+        toggle.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let default = ladder.default_intelligence_rung.clone().unwrap().model;
     let remove = json!({ "surface": "claude-code", "model": default, "reason": "The swap." });
     let (status, body) = call(&state, "/intelligence-ladder/remove-model", agent(), remove).await;
@@ -196,6 +206,16 @@ async fn a_refused_edit_gives_the_once_permission_back() {
     assert_eq!(status, StatusCode::OK, "the grant came back: {body}");
     let (status, body) = call(&state, SORT, agent(), sort_body("The swap.")).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "and is spent once: {body}");
+    for verb in ["turn-on", "turn-off", "reset"] {
+        let (status, body) = call(
+            &state,
+            &format!("/intelligence-ladder/{verb}"),
+            agent(),
+            toggle.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
     teardown_test_db(&db).await;
 }
 
@@ -234,6 +254,67 @@ async fn the_owner_sets_the_rungs_and_removes_a_model() {
         .expect("a rung runs another model than the default");
     let mut kept = on.clone();
     let gone = kept.remove(dropped);
+
+    let toggle = json!({"surface":"claude-code","model":gone["model"],"effort":gone["effort"]});
+    for (verb, expected) in [("turn-off", &kept), ("turn-on", &on), ("turn-off", &kept)] {
+        let path = format!("/intelligence-ladder/{verb}");
+        let (status, body) = call(&state, &path, owner(), toggle.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rungs"], json!(expected));
+        assert_eq!(
+            call(&state, &path, owner(), toggle.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        call(
+            &state,
+            "/intelligence-ladder/reset",
+            owner(),
+            json!({"surface":"claude-code"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, reset) = call(
+        &state,
+        "/intelligence-ladder?surface=claude-code",
+        owner(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(reset["customised"], false);
+    assert_eq!(reset["default_rung"], ladder["default_rung"]);
+
+    let second = kept
+        .iter()
+        .find(|pair| pair["model"] != default_model.as_str())
+        .unwrap();
+    let other = json!({"surface":"claude-code","model":second["model"],"effort":second["effort"]});
+    let path = "/intelligence-ladder/turn-off";
+    let (first, second_result) = tokio::join!(
+        call(&state, path, owner(), toggle),
+        call(&state, path, owner(), other)
+    );
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(second_result.0, StatusCode::OK);
+    let (_, after) = call(
+        &state,
+        "/intelligence-ladder?surface=claude-code",
+        owner(),
+        Value::Null,
+    )
+    .await;
+    for removed in [&gone, second] {
+        assert!(after["rungs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["model"] == removed["model"]
+                && r["effort"] == removed["effort"]
+                && r["on"] == false));
+    }
 
     let set = json!({ "surface": "claude-code", "rungs": kept });
     let (status, body) = call(&state, "/intelligence-ladder/rungs", owner(), set).await;

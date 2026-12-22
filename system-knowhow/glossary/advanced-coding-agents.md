@@ -16,7 +16,7 @@ The call a gateway makes to each *remote gateway* after it pushes a new `main`, 
 See also: *follow main*, *gateway pairing*.
 
 ### Lane batch
-The changes a *landing lane* pass could not merge cleanly onto `main`, resolving together in one *lane thread*. At most one resolves at a time. The batch lands whole, one merge commit per change, or fails whole. A failed batch leaves every member pending and *apply-ready*, and nothing queues it again until Apply is pressed. Announced by `LaneBatchStarted`, and ended by `LaneBatchLanded` or `LaneBatchFailed`. Cancel one with `POST /api/v1/changes/lane/cancel`.
+The changes a *landing lane* pass could not land cleanly onto `main`, resolving together in one *lane thread*. At most one resolves at a time. The batch lands whole, one merge commit per change, or fails whole. A failed batch leaves every member pending and *apply-ready*, and nothing queues it again until Apply is pressed. Announced by `LaneBatchStarted`, and ended by `LaneBatchLanded` or `LaneBatchFailed`. Cancel one with `POST /api/v1/changes/lane/cancel`.
 
 An *Apply All* press's conflicts form one batch, since the lane waits until the press has handed over every change.
 

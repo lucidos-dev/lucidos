@@ -32,6 +32,7 @@ function subject(selector: string): string {
 
 const FULL_BLEED: Record<string, string> = {
   'components/files/FilesView.tsx': 'the whole pane is the import drop zone',
+  'components/files/RepoFilesView.tsx': 'the repository tree and diff use the full pane',
   'components/apps/AppUiInline.tsx': 'the app iframe fills the pane',
   'components/files/UrlPreviewInline.tsx': 'the page iframe fills the pane',
   'components/layout/ContentPane.tsx': 'a file preview scrolls inside itself (a phone opts it back in)',

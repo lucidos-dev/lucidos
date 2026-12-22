@@ -1,5 +1,6 @@
 import { useRef, useLayoutEffect } from 'preact/hooks';
-import { focusedThreadId, promptAnimating, promptSendCollapsing, activeThreadIsComposing, composeViewActive, homeWelcomeActive, scaledDurationMs } from '../../store/store';
+import { focusedThreadId, promptAnimating, promptSendCollapsing, activeThreadIsComposing, scaledDurationMs } from '../../store/store';
+import { composeViewActive, homeWelcomeActive } from '../../store/activeExchanges';
 import { PromptInput } from '../chat/PromptInput';
 import { FollowLiveEdgeToggle } from '../chat/FollowToggle';
 import { CreateThreadView } from '../chat/CreateThreadView';

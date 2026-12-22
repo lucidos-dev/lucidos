@@ -1393,6 +1393,34 @@ fn the_switch_suggestion_prefers_the_failing_models_own_provider() {
 }
 
 #[test]
+fn switches_keep_hidden_pairs_and_do_not_require_an_unavailable_default() {
+    let mut ladder = served(
+        cc_surface(),
+        Some("claude-sonnet-5-5=low,claude-opus-5-5=high"),
+        "medium",
+        0.0,
+    );
+    let at = ladder.position_of(&opus_at("medium")).unwrap();
+    ladder.intelligence_rungs[at].on = false;
+    let low = IntelligenceRung::new("claude-sonnet-5-5", "low");
+    let hidden = IntelligenceRung::new("unlisted", "max");
+    let mut saved = vec![hidden.clone(), low.clone(), opus_at("high")];
+    let kept = ladder
+        .validate_switch(std::slice::from_ref(&low), None)
+        .unwrap();
+    assert_eq!(kept, vec![low.clone()]);
+    assert!(ladder.validate_switch(&[], None).is_err());
+    ladder
+        .update_saved_switch(&mut saved, &opus_at("high"), false)
+        .unwrap();
+    assert_eq!(saved, vec![hidden.clone(), low.clone()]);
+    ladder
+        .update_saved_switch(&mut saved, &opus_at("high"), true)
+        .unwrap();
+    assert_eq!(saved, vec![hidden, low, opus_at("high")]);
+}
+
+#[test]
 fn setting_the_intelligence_rungs_keeps_the_asked_order_and_refuses_a_bad_list() {
     let ladder = served(cc_surface(), None, "medium", 0.0);
     let haiku = IntelligenceRung::new("claude-haiku-5-5", "low");

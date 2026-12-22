@@ -44,7 +44,7 @@
 # copy the user actually piped in (see the piped branch below). release.sh
 # rewrites this line in the same step that bumps RELEASE; install_test.sh and
 # version_sources_test.sh assert the two match.
-LUCIDOS_DEFAULT_VERSION="0.70.0"
+LUCIDOS_DEFAULT_VERSION="0.70.1"
 # Where a PIPED dash run re-fetches itself from. Pin to the release tag matching
 # LUCIDOS_DEFAULT_VERSION so a piped tag run cannot re-fetch an older copy from
 # main before main advances. A mirror serving this script under its own domain
@@ -400,8 +400,8 @@ install_stem_version() {
 }
 
 # install_version_lt <a> <b>: true when release <a> sorts before <b>. Compares
-# the dotted numbers and ignores a pre-release suffix, so 0.70.0-rc.1 is not
-# before 0.70.0. Returns 2 for a part that is not a number.
+# the dotted numbers and ignores a pre-release suffix, so 0.43.76-rc.1 is not
+# before 0.43.76. Returns 2 for a part that is not a number.
 install_version_lt() {
     local a="${1%%-*}" b="${2%%-*}" x y
     while [ -n "$a" ] || [ -n "$b" ]; do

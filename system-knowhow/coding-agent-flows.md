@@ -1,6 +1,6 @@
 ---
 name: Coding Agent Flows
-description: Wiring handoff checkpoints into a repository's coding-agent flows, and the default plan and hardening flows.
+description: Handoff checkpoints in a repository's coding-agent flows, the default plan and hardening flows, and the landing check.
 ---
 
 # Coding Agent Flows
@@ -107,3 +107,38 @@ Copy a default only when the user asks for it. Read it with
 `lucidos knowhow read <id>` and copy its marked block verbatim, markers
 included. Write the repository's own steps outside the block. Then a later
 default can replace the block whole, and a check script can compare the copy.
+
+## Adding a landing check
+
+A *landing check* lets a repository judge a merge no harden certificate
+covers. The landing lane runs it before `main` moves. The certificate covers
+one snapshot, but the lane lands a merge of it onto the current `main`. Two
+clean merges can still break a whole-tree rule together, such as a size
+budget. ADR 0922 records why.
+
+- **Opt in.** Commit an executable `scripts/landing-check.sh`, mode
+  `100755`. With no such file, the lane lands as before.
+- **Only an applied check runs.** The check runs outside the agent sandbox,
+  so the lane runs it only when `main` holds the same file. A change that adds
+  or edits it fails the check. It then lands on a fresh `main` or through a
+  hardened lane batch.
+- **When it runs.** Only when the merge's tree differs from the certified
+  commit's tree. A change on a fresh `main` runs nothing.
+- **Arguments.** `<main side> <certified> <candidate>`: the `main` it merges
+  onto, the commit the certificate covers, and the merge that would land. The
+  working directory is the repository root.
+- **Scratch.** `LUCIDOS_LANDING_CHECK_SCRATCH` names an empty directory. Put
+  checkouts and temporary files there. The engine removes it afterwards and
+  prunes worktrees.
+- **Exit.** Zero passes. Any other exit, a crash or the 300 s timeout fails.
+  The timeout stops the whole process group.
+- **On failure.** The change moves to a lane batch, and the lane thread's
+  prompt quotes the end of the check's output. Write that output for the
+  lane thread to act on.
+
+Load every helper from the candidate, for example with
+`git show "$3:path/to/helper"`. Never run the lander's working-tree copy. Then a
+change that edits a helper is judged by its new version.
+
+Keep the check fast. It runs under the merge lock, so every other landing
+waits. Skip expensive work when the two sides cannot interact.

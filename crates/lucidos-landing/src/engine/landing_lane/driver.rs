@@ -25,6 +25,7 @@ use super::lander_lock::{LanderLock, LanderLockAttempt, ANOTHER_LANDER};
 use super::landing::{
     find_landing_merge, publish_clean_pass, CleanPass, LandingInput, LandingMerge, LandingStep,
 };
+use super::landing_check::LandingCheckScope;
 use super::lane_thread::{
     lane_thread_closures, lane_thread_state, lane_thread_still_works, lane_thread_title,
     lane_turn_reason, LaneThreadEnd, LANE_THREAD_CLOSED, LANE_THREAD_CLOSING_EVENT_TYPES,
@@ -145,11 +146,11 @@ impl LaneMsg {
 
 const ARRIVAL_HOLD_CAP: Duration = Duration::from_secs(15 * 60);
 
-const QUEUED_BEHIND_BATCH: &str = "Queued in the landing lane. It would not merge cleanly onto \
+const QUEUED_BEHIND_BATCH: &str = "Queued in the landing lane. It would not land cleanly onto \
      main while a batch resolves, so it resolves in the next batch.";
-const GATHERING_FOR_PRESS: &str = "Queued in the landing lane. It would not merge cleanly onto \
+const GATHERING_FOR_PRESS: &str = "Queued in the landing lane. It would not land cleanly onto \
      main, so it resolves in one batch with the rest of the Apply All.";
-const RESOLVING_IN_BATCH: &str = "It would not merge cleanly onto main, so it resolves in a \
+const RESOLVING_IN_BATCH: &str = "It would not land cleanly onto main, so it resolves in a \
      lane batch. It lands when the batch does.";
 const HELD_FOR_BATCH: &str = "Queued in the landing lane. A lane batch is hardening again \
      after catching up with main, so it lands after that batch, in arrival order.";
@@ -166,6 +167,8 @@ struct PassMember {
     member: LaneMember,
     local: Option<LocalPassMember>,
     actor: Option<MessageOrigin>,
+    /// Why the repository's landing check set this member aside, if it did.
+    landing_check_failure: Option<String>,
 }
 
 struct LocalPassMember {
@@ -200,6 +203,7 @@ struct Driver {
     engine: Arc<LandingServiceImpl>,
     repo_root: PathBuf,
     workspace: PathBuf,
+    landing_check: LandingCheckScope,
     lane: Lane,
     actors: HashMap<Uuid, Option<MessageOrigin>>,
     // INVARIANT: Keep the submitting batch's identity while the lane owns the change.
@@ -401,6 +405,7 @@ impl LandingServiceImpl {
             engine: self.clone(),
             repo_root: self.repo_root().to_path_buf(),
             workspace: self.workspace_path().to_path_buf(),
+            landing_check: LandingCheckScope::of_workspace(self.workspace_path()),
             lane: Lane::default(),
             actors: HashMap::new(),
             apply_all_owners: HashMap::new(),
@@ -846,6 +851,7 @@ impl Driver {
                     .and_then(|b| b.members().find(|m| m.change_id == change_id).cloned());
                 if let Some(member) = member.filter(|member| member.remote.is_none()) {
                     self.held.entry(change_id).or_insert(PassMember {
+                        landing_check_failure: None,
                         member,
                         local: Some(LocalPassMember {
                             change: sub.change,
@@ -892,6 +898,7 @@ impl Driver {
                 let mut members = self.claim_waiting(Some(change_id)).await;
                 let thread = sub.change_thread();
                 members.push(PassMember {
+                    landing_check_failure: None,
                     member: LaneMember {
                         change_id,
                         snapshot_sha: sub.snapshot_sha,
@@ -949,6 +956,7 @@ impl Driver {
         }
         let mut members = self.claim_waiting(None).await;
         members.push(PassMember {
+            landing_check_failure: None,
             member,
             local: Some(LocalPassMember {
                 change: sub.change,
@@ -1000,6 +1008,7 @@ impl Driver {
             }
             if member.remote.is_some() {
                 members.push(PassMember {
+                    landing_check_failure: None,
                     member,
                     local: None,
                     actor: None,
@@ -1020,6 +1029,7 @@ impl Driver {
                 Ok(Some(change)) if change.is_pending() => {
                     let actor = self.actors.remove(&member.change_id).flatten();
                     members.push(PassMember {
+                        landing_check_failure: None,
                         member,
                         local: Some(LocalPassMember { change, claim }),
                         actor,
@@ -1508,8 +1518,15 @@ impl Driver {
         } else {
             LandingOrder::OriginFirst
         };
-        let published =
-            publish_clean_pass(&remote, &MAIN_LOCKS, &self.repo_root, &order, &inputs).await;
+        let published = publish_clean_pass(
+            &remote,
+            &MAIN_LOCKS,
+            &self.repo_root,
+            &self.landing_check,
+            &order,
+            &inputs,
+        )
+        .await;
         if published
             .as_ref()
             .is_ok_and(|pass| matches!(pass, CleanPass::Published(p) if p.moved_main()))
@@ -1570,7 +1587,9 @@ impl Driver {
                 PassOutcome::Lands(merge) => self.announce_landing(m, Some(merge)).await,
                 PassOutcome::AlreadyOnMain => self.announce_landing(m, None).await,
                 PassOutcome::Fails(e) => Err(self.fail_member(m, e).await),
-                PassOutcome::SetAside => {
+                PassOutcome::SetAside(check_failure) => {
+                    let mut m = m;
+                    m.landing_check_failure = check_failure.map(str::to_string);
                     set_aside.push(m);
                     continue;
                 }
@@ -1871,6 +1890,7 @@ impl Driver {
                 member_snapshots: &member_snapshots,
                 merges: &merges,
                 covered,
+                landing_check: &self.landing_check,
             }),
         )
         .await;
@@ -2012,6 +2032,7 @@ impl Driver {
                 self.held.insert(
                     member.change_id,
                     PassMember {
+                        landing_check_failure: None,
                         member: member.clone(),
                         local: None,
                         actor: None,
@@ -2035,6 +2056,7 @@ impl Driver {
             self.held.insert(
                 member.change_id,
                 PassMember {
+                    landing_check_failure: None,
                     member: member.clone(),
                     local: Some(LocalPassMember { change, claim }),
                     actor: None,
@@ -2699,6 +2721,7 @@ impl Driver {
         self.origin_landed_handoffs.clear();
         self.remove_closed_lane_worktrees(&restore.opened_here)
             .await;
+        self.landing_check.sweep(&self.repo_root).await;
         for change_id in restore.stranded {
             self.unqueue_failed_member(change_id, BATCH_FAILED_BEFORE_RESTART)
                 .await;
@@ -2975,6 +2998,7 @@ impl Driver {
         let claim =
             claim.with_apply_all_batch(self.apply_all_owners.get(&member.change_id).copied());
         let m = PassMember {
+            landing_check_failure: None,
             member,
             local: Some(LocalPassMember {
                 change: change.clone(),
@@ -3104,6 +3128,7 @@ impl Driver {
             let claim =
                 claim.with_apply_all_batch(self.apply_all_owners.get(&member.change_id).copied());
             let m = PassMember {
+                landing_check_failure: None,
                 member,
                 local: Some(LocalPassMember {
                     change: change.clone(),
@@ -3305,6 +3330,7 @@ struct OwnedBrief {
     summary: String,
     branch: String,
     snapshot_sha: String,
+    landing_check_failure: Option<String>,
 }
 
 impl OwnedBrief {
@@ -3332,6 +3358,7 @@ impl OwnedBrief {
             summary,
             branch,
             snapshot_sha: m.member.snapshot_sha.clone(),
+            landing_check_failure: m.landing_check_failure.clone(),
         }
     }
 
@@ -3341,6 +3368,7 @@ impl OwnedBrief {
             summary: &self.summary,
             branch: &self.branch,
             snapshot_sha: &self.snapshot_sha,
+            landing_check_failure: self.landing_check_failure.as_deref(),
         }
     }
 }
@@ -3520,7 +3548,9 @@ pub(super) enum PassOutcome<'a> {
     Lands(&'a LandingMerge),
     AlreadyOnMain,
     Fails(&'a str),
-    SetAside,
+    /// INVARIANT: Carries the landing check's reason when the check, not a conflict,
+    /// set it aside.
+    SetAside(Option<&'a str>),
 }
 
 impl<'a> PassOutcome<'a> {
@@ -3530,7 +3560,8 @@ impl<'a> PassOutcome<'a> {
             (LandingStep::Landed(_), Some(e)) => Self::Fails(e),
             (LandingStep::AlreadyOnMain(Some(merge)), _) => Self::Lands(merge),
             (LandingStep::AlreadyOnMain(None), _) => Self::AlreadyOnMain,
-            (LandingStep::SetAside, _) => Self::SetAside,
+            (LandingStep::SetAside, _) => Self::SetAside(None),
+            (LandingStep::CheckFailed(reason), _) => Self::SetAside(Some(reason)),
         }
     }
 
@@ -3538,7 +3569,7 @@ impl<'a> PassOutcome<'a> {
         match self {
             Self::Lands(_) | Self::AlreadyOnMain => Some(true),
             Self::Fails(_) => Some(false),
-            Self::SetAside => None,
+            Self::SetAside(_) => None,
         }
     }
 }
@@ -3679,6 +3710,7 @@ async fn deferred_uncertified_restored_member_does_not_land_locally_in_run_pass(
         engine: service.clone(),
         repo_root: repo.clone(),
         workspace: service.workspace_path().to_path_buf(),
+        landing_check: LandingCheckScope::of_workspace(service.workspace_path()),
         lane: Lane::default(),
         actors: HashMap::new(),
         apply_all_owners: HashMap::new(),
@@ -3703,6 +3735,7 @@ async fn deferred_uncertified_restored_member_does_not_land_locally_in_run_pass(
     };
 
     let member = PassMember {
+        landing_check_failure: None,
         member: LaneMember {
             change_id,
             snapshot_sha: uncertified_b,
@@ -3933,6 +3966,7 @@ async fn failed_origin_landing_settlement_retries_applied_instead_of_local_refus
         engine: service.clone(),
         repo_root: repo.clone(),
         workspace: service.workspace_path().to_path_buf(),
+        landing_check: LandingCheckScope::of_workspace(service.workspace_path()),
         lane: Lane::default(),
         actors: HashMap::new(),
         apply_all_owners: HashMap::new(),
@@ -3957,6 +3991,7 @@ async fn failed_origin_landing_settlement_retries_applied_instead_of_local_refus
     };
 
     let member = PassMember {
+        landing_check_failure: None,
         member: LaneMember {
             change_id,
             snapshot_sha: uncertified_b.clone(),
@@ -4114,6 +4149,7 @@ async fn withdrawn_or_newer_snapshot_does_not_reuse_origin_landed_retry() {
         engine: service.clone(),
         repo_root: repo.clone(),
         workspace: service.workspace_path().to_path_buf(),
+        landing_check: LandingCheckScope::of_workspace(service.workspace_path()),
         lane: Lane::default(),
         actors: HashMap::new(),
         apply_all_owners: HashMap::new(),
@@ -4162,6 +4198,7 @@ async fn withdrawn_or_newer_snapshot_does_not_reuse_origin_landed_retry() {
         .expect("change row");
     let claim = service.apply_claims.try_claim(change_id).expect("claim");
     let member = PassMember {
+        landing_check_failure: None,
         member: LaneMember {
             change_id,
             snapshot_sha: snapshot_b.clone(),
@@ -4261,6 +4298,7 @@ mod lane_landing_restored_hook_tests {
             engine: service.clone(),
             repo_root: repo,
             workspace: service.workspace_path().to_path_buf(),
+            landing_check: LandingCheckScope::of_workspace(service.workspace_path()),
             lane: Lane::default(),
             actors: HashMap::new(),
             apply_all_owners: HashMap::new(),

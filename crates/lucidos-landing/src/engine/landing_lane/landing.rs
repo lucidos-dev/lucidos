@@ -1,3 +1,4 @@
+use super::landing_check::LandingCheckScope;
 use crate::engine::git_ops::{
     branch_head_sha, ff_main_to_locked, git_answer, git_cmd, landing_base, push_to_origin_main,
     BaseRefusal, GitAnswer, LandingBase, LandingOrder, MainLocks, PushOutcome, ORIGIN_MAIN,
@@ -27,6 +28,9 @@ pub(crate) enum LandingStep {
     /// can land on `origin` and still report a failure.
     AlreadyOnMain(Option<LandingMerge>),
     SetAside,
+    /// INVARIANT: It merged cleanly, but the repository's landing check failed the
+    /// merge, so it resolves in a lane batch like a conflict.
+    CheckFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,13 +49,14 @@ impl LandingChain {
 
 pub(crate) async fn build_landing_chain(
     repo_root: &Path,
+    check: &LandingCheckScope,
     base: &str,
     inputs: &[LandingInput],
 ) -> LandingChain {
     let mut tip = base.to_string();
     let mut steps = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let step = land_one(repo_root, &tip, input).await;
+        let step = land_one(repo_root, check, &tip, input).await;
         if let LandingStep::Landed(merge) = &step {
             tip = merge.merge_sha.clone();
         }
@@ -60,7 +65,12 @@ pub(crate) async fn build_landing_chain(
     LandingChain { tip, steps }
 }
 
-async fn land_one(repo_root: &Path, tip: &str, input: &LandingInput) -> LandingStep {
+async fn land_one(
+    repo_root: &Path,
+    check: &LandingCheckScope,
+    tip: &str,
+    input: &LandingInput,
+) -> LandingStep {
     let snapshot = input.snapshot_sha.as_str();
     match git_answer(&["merge-base", "--is-ancestor", snapshot, tip], repo_root).await {
         GitAnswer::Yes => {
@@ -93,6 +103,13 @@ async fn land_one(repo_root: &Path, tip: &str, input: &LandingInput) -> LandingS
             let merge_sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
             if merge_sha.is_empty() {
                 return LandingStep::SetAside;
+            }
+            if let Some(reason) = check
+                .check(repo_root, tip, snapshot, &merge_sha)
+                .await
+                .failure()
+            {
+                return LandingStep::CheckFailed(reason);
             }
             LandingStep::Landed(LandingMerge {
                 first_parent: tip.to_string(),
@@ -182,6 +199,7 @@ pub(crate) async fn publish_clean_pass(
     remote: &[&super::LaneMember],
     locks: &MainLocks,
     repo_root: &Path,
+    check: &LandingCheckScope,
     order: &LandingOrder,
     inputs: &[LandingInput],
 ) -> Result<CleanPass, String> {
@@ -200,7 +218,7 @@ pub(crate) async fn publish_clean_pass(
             Err(BaseRefusal::MainUnreadable(e)) => return Err(e),
             Err(BaseRefusal::Origin(why)) => return Ok(CleanPass::WaitingForOrigin(why)),
         };
-        let chain = build_landing_chain(repo_root, &base.base, inputs).await;
+        let chain = build_landing_chain(repo_root, check, &base.base, inputs).await;
         let landed: Vec<_> = remote
             .iter()
             .copied()

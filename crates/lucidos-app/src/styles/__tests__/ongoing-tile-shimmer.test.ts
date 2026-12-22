@@ -5,32 +5,49 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 // @ts-expect-error: same
 import { fileURLToPath } from 'node:url';
-import { cssRules } from './css-rule-helpers';
+import postcss, { type AtRule } from 'postcss';
+import { cssRules, selectorList } from './css-rule-helpers';
 
 const here: string = dirname(fileURLToPath(import.meta.url));
-const drawer = cssRules(readFileSync(resolve(here, '..', 'drawer.css'), 'utf-8'));
+const drawerCss = readFileSync(resolve(here, '..', 'drawer.css'), 'utf-8');
+const drawer = cssRules(drawerCss);
 
-const rule = (selector: string) => drawer.find(r => r.selector === selector);
+const rule = (selector: string) => drawer.find(r => selectorList(r.selector).includes(selector));
 
-describe('selected ongoing tile shimmer stays visible across themes', () => {
-  it('fits the label box to its text width so the shimmer does not sweep across empty space', () => {
+describe('running ongoing tile label sweeps on the compositor', () => {
+  it('fits the label box to its text width', () => {
     const label = rule('.ongoing-tile-label');
     expect(label?.props.get('align-self')).toBe('flex-start');
     expect(label?.props.get('max-width')).toBe('100%');
   });
 
-  it('sweeps a bright --text-primary glint across a dimmed --text-primary base rather than --accent', () => {
-    const shimmer = rule('.ongoing-tile-selected .ongoing-tile-label.running-shimmer');
-    const bg = shimmer?.props.get('background-image') ?? '';
-    expect(bg).toContain('color-mix(in srgb, var(--text-primary) 42%, transparent)');
-    expect(bg).toContain('var(--text-primary) 50%');
-    expect(bg).not.toContain('var(--accent)');
-    expect(shimmer?.props.get('color')).toBe('var(--text-primary)');
+  it('moves a mask and counter-translates its text over a static label', () => {
+    const running = rule('.ongoing-tile-label-running');
+    expect(running?.props.get('color')).toBe('var(--text-muted)');
+    expect(running?.props.has('animation')).toBe(false);
+    const mask = rule('.ongoing-tile-glint');
+    const copy = rule('.ongoing-tile-glint::before');
+    expect(mask?.props.get('mask-image')).toContain('linear-gradient');
+    expect(mask?.props.get('animation')).toContain('ongoing-tile-sweep');
+    expect(copy?.props.get('content')).toBe('attr(data-label)');
+    expect(copy?.props.get('color')).toBe('var(--text-primary)');
+    expect(copy?.props.get('animation')).toBe('inherit');
+    expect(copy?.props.get('animation-direction')).toBe('reverse');
+
+    const props = new Set<string>();
+    postcss.parse(drawerCss).walkAtRules('keyframes', (at: AtRule) => {
+      if (at.params === 'ongoing-tile-sweep') {
+        at.walkDecls((d) => { props.add(d.prop); });
+      }
+    });
+    expect([...props]).toEqual(['transform']);
   });
 
-  it('restores solid --text-primary under reduced motion', () => {
-    const reduced = rule(':root[data-motion="reduce"] .ongoing-tile-selected .ongoing-tile-label.running-shimmer');
-    expect(reduced?.props.get('background')).toBe('none');
+  it('shows plain primary text under reduced motion', () => {
+    const reduced = rule(':root[data-motion="reduce"] .ongoing-tile-label-running');
     expect(reduced?.props.get('color')).toBe('var(--text-primary)');
+    const mask = rule(':root[data-motion="reduce"] .ongoing-tile-glint');
+    expect(mask?.props.get('animation')).toBe('none');
+    expect(mask?.props.get('display')).toBe('none');
   });
 });

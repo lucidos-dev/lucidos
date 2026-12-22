@@ -3,6 +3,7 @@ paths:
   - "scripts/build*.sh"
   - "scripts/check-staged-copies.sh"
   - "scripts/check-codegen-inputs.sh"
+  - "scripts/landing-check.sh"
   - "scripts/check-crate-*.sh"
   - "scripts/lib/check_crate_*_test.sh"
   - "scripts/lib/crate_guardrails*.py"
@@ -75,7 +76,7 @@ See `docs/release-pipeline-notes.md`.
   after landing and owns red-main repair. `/harden` reads it via
   `scripts/main-check-factory/status.py`.
 - **Each `install-smoke.yml` cron verifies something external.** Every job guards
-  on `github.event.schedule`, or the file's other jobs multiply their frequency.
+  on `github.event.schedule`, or the other jobs multiply its frequency.
 
 ### Toolchain pin: `rust-toolchain.toml` is authoritative
 
@@ -97,7 +98,7 @@ separate. `release_tarballs_gate_test.sh` enforces this contract.
 
 - **Every cargo build, test, check, clippy and run in `scripts/**` and `Makefile`
   passes `--locked`.** Every npm install site uses `npm ci`, never `npm install`.
-- **A dependency changes only through a deliberate `cargo update` or
+- **A dependency changes only through a `cargo update` or
   `npm install <pkg>` that commits the lockfile.** Never drop `--locked` to fix a
   lock failure. Manifests keep caret ranges, not exact `=` pins.
 

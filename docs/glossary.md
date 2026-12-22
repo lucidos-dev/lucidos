@@ -3019,7 +3019,11 @@ An explicit effort must be on the ladder and supported by the selected route.
 The code name for the Lucidos Agent's *intelligence ladder*: `LadderSurface::Chat`, `runtime::chat_ladder`, the `intelligence_ladder_chat` preference and the `chat` wire value. Code identifiers, comments and wire keys keep `chat`. Every user-facing string, refusal and tool description says the Lucidos Agent's ladder instead.
 
 ### Ladder edit
-One change to a *ladder surface*'s *intelligence ladder*: set the rungs that are on, remove a model, sort, set the default rung, or copy from the Lucidos Agent. `runtime::chat_ladder` holds every one. Each `/api/v1/intelligence-ladder/*` edit route passes the owner. An agent passes only by spending an `edit-intelligence-ladder` permission (`Action::EditIntelligenceLadder`). Its card offers Allow once and Allow for this thread, never Always allow (ADR 0750).
+One change to a *ladder surface*'s *intelligence ladder*.
+An edit can switch one rung on or off, replace the enabled list, remove a model or sort the list.
+It can also set the default, reset the ladder or copy from the Lucidos Agent.
+
+`runtime::chat_ladder` holds every one. Each `/api/v1/intelligence-ladder/*` edit route passes the owner. An agent passes only by spending an `edit-intelligence-ladder` permission (`Action::EditIntelligenceLadder`). Its card offers Allow once and Allow for this thread, never Always allow (ADR 0750).
 
 ### Intelligence profile (mechanism)
 The user-facing *intelligence profile* is defined in `system-knowhow/glossary.md`. `estimate_rungs.py` writes each pair's `general_band` and `coding_band` into the *rung estimates*. It validates one documented coding cohort and scales its Coding Agent Index by matching mean and spread over comparable overlap.
@@ -3753,6 +3757,11 @@ A fast marker certifies only an integrated sub-thread's work. An independent bra
 
 ### Integration readiness
 An integrated sub-thread's attestation that its targeted checks passed on a clean commit. `IntegrationCheckStarted` opens the attempt. `IntegrationReadyRecorded` names the attempt and the exact SHA it checked. Neither event certifies review or authorizes Apply. A newer attempt, new instructions or a settled report ends the attempt's authority.
+
+### Landing check
+A repository's own check of a merge no harden certificate covers. The *landing lane* runs it before `main` moves, when the candidate merge's tree differs from the certified commit's tree. It reads `scripts/landing-check.sh` from the candidate commit, committed as mode `100755`, and passes `<main side> <certified> <candidate>`. A failure, crash or timeout sets the member aside into a *lane batch*, with the output in the lane thread's prompt. On a disjoint catch-up, the certificate carries only when the check passes.
+
+Lucidos's own check runs `first-paint-growth.mjs landing`. The contract is in `system-knowhow/coding-agent-flows.md` § Adding a landing check. See [ADR 0922](adr/0922-landing-check-on-uncovered-merges.md).
 
 ### Landing merge
 The merge commit that lands one change: first parent what the change landed on, second parent the change's *snapshot*. A clean pass builds it with `git merge-tree --write-tree` and `git commit-tree`, so no worktree is touched. In a *lane batch*, the lane thread makes it with `git merge --no-ff` on the *integration branch*. `ChangeApplied.landing_merge_sha` records it, and Revert undoes exactly that commit with `git revert -m 1`.

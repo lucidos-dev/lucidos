@@ -1624,7 +1624,9 @@ mod tests {
     ///
     /// Raised by 13 when the command judge recheck landed beside integration checks.
     /// Each fit the old ceiling alone, and together they crossed it.
-    const ALWAYS_LOADED_BUDGET_CHARS: usize = 138_168;
+    ///
+    /// Raised by 169 for the intelligence ladder guide's routing line.
+    const ALWAYS_LOADED_BUDGET_CHARS: usize = 138_337;
 
     fn billed() -> ToolCapabilities {
         ToolCapabilities {

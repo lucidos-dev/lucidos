@@ -10,7 +10,7 @@ import {
   type ApplyPhase,
   type ApplyPhaseReading,
 } from '../store';
-import { PENDING_TITLE_PLACEHOLDER } from '../thread-events';
+import { PENDING_TITLE_PLACEHOLDER } from '../thread-events/thread-meta';
 import { changeToastMessage } from './changeToast';
 import { changeHeadline } from '../changeHeadline';
 import { focusThreadOrBootstrap } from './threads';

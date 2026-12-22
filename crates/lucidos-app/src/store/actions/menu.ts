@@ -18,17 +18,20 @@ import { revealContentPane } from './pane';
 import type { SettingsSubview } from '../store';
 import type { MenuItem } from '../types';
 import { loadCredentials } from './credentials';
-import { loadEnvironmentVariables } from './environmentVariables';
 import { loadDevices } from './devices';
 import { refreshActiveNotificationsTab } from './notifications';
-import { loadTriggers } from './triggers';
 import { loadApps } from './apps';
-import { loadInstalledPlugins } from './plugins';
-import { loadPluginCatalog } from './plugin-marketplaces';
 import { pushNavState } from './navigation';
 import { providerAnchor } from '../modelProviders';
 import { ensureArtifactsLoaded } from './artifacts';
-import { ensureChangesHistoryLoaded } from './chat-changes';
+import { lazyModule } from '../../utils/lazyComponent';
+
+const reads = lazyModule(() => import('./menuReads'));
+
+async function readMenuData(key: keyof typeof import('./menuReads')): Promise<void> {
+  if (!reads.isLoaded() && !await reads.preload()) return;
+  await reads.get()[key]();
+}
 
 export function setActiveMenu(item: MenuItem, overlay: PanelOverlay = null) {
   settingsSubview.value = 'main';
@@ -45,10 +48,10 @@ export function switchMenuItem(item: MenuItem) {
   setActiveMenu(item);
 
   if (item === 'files') ensureArtifactsLoaded();
-  if (item === 'changes') ensureChangesHistoryLoaded();
+  if (item === 'changes') void readMenuData('ensureChangesHistoryLoaded');
   if (item === 'apps') void loadApps();
-  if (item === 'plugins') void loadInstalledPlugins();
-  if (item === 'triggers') void loadTriggers();
+  if (item === 'plugins') void readMenuData('loadInstalledPlugins');
+  if (item === 'triggers') void readMenuData('loadTriggers');
   if (item === 'notifications') void refreshActiveNotificationsTab();
 
   pushNavState();
@@ -60,8 +63,8 @@ export function openSettingsSubview(key: Exclude<SettingsSubview, 'main'>) {
   settingsSubview.value = key;
   if (key === 'accounts') void loadCredentials();
   if (key === 'devices') void loadDevices();
-  if (key === 'environment-variables') void loadEnvironmentVariables();
-  if (key === 'marketplaces') void loadPluginCatalog();
+  if (key === 'environment-variables') void readMenuData('loadEnvironmentVariables');
+  if (key === 'marketplaces') void readMenuData('loadPluginCatalog');
   pushNavState();
   revealContentPane();
 }

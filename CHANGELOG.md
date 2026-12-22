@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.70.1 — 2026-12-22
+
+### Changed
+
+- **Intelligence ladders.** Ask your assistant to explain your intelligence ladders or edit them with your approval: toggle individual rungs, change defaults, copy rungs from chat, or reset a ladder to shipped defaults.
+- **Faster startup.** Optional views and transcript rendering load after initial boot, while files, search input and step details stay ready on cold loads.
+
+### Fixed
+
+- **Engine responsiveness.** Memory compaction, guard path checks and stalled runtime polls no longer block request handling or trigger 10-second timeouts.
+- **File preview and narrow screens.** Preview controls stay reachable on narrow screens, icon headers preserve space, and surface action buttons wrap as a group.
+- **macOS notifications.** Native banners no longer duplicate across multiple desktop windows. Tapping a native notification at startup holds saved-panel restore until navigation finishes.
+- **Thread drawer.** The running "In flight" label shimmers smoothly without blinking.
 ## v0.70.0 — 2026-12-22
 
 ### Added

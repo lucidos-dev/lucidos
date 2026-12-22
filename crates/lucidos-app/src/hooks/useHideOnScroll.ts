@@ -1,5 +1,6 @@
 import { useEffect } from 'preact/hooks';
-import { composeViewActive, mobileView, preferences } from '../store/store';
+import { mobileView, preferences } from '../store/store';
+import { composeViewActive } from '../store/activeExchanges';
 import { opensSoftwareKeyboard, getRemPx } from '../utils/dom';
 import { isOverlayField } from '../utils/softwareKeyboard';
 import { afterPressSettles } from '../utils/pointerPress';

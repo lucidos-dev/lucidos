@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::change_ops::revert_landing_merge;
+use crate::engine::landing_lane::landing_check::test_scope;
 use std::path::PathBuf;
 
 async fn git(repo: &Path, args: &[&str]) -> String {
@@ -70,6 +71,7 @@ async fn three_members_land_as_three_merges_in_first_parent_order() {
         &[],
         MainLocks::private_for_test(),
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(1, &a), input(2, &b), input(3, &c)],
     )
@@ -119,6 +121,7 @@ async fn a_conflicting_member_is_set_aside_and_the_rest_land() {
         &[],
         MainLocks::private_for_test(),
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(1, &clean), input(2, &clash), input(3, &later)],
     )
@@ -148,6 +151,7 @@ async fn a_batch_the_pass_opens_starts_on_main_as_the_pass_left_it() {
         &[],
         MainLocks::private_for_test(),
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(1, &clean), input(2, &clash)],
     )
@@ -163,6 +167,7 @@ async fn a_batch_the_pass_opens_starts_on_main_as_the_pass_left_it() {
         &[],
         MainLocks::private_for_test(),
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(2, &clash)],
     )
@@ -184,6 +189,7 @@ async fn a_member_already_on_main_lands_nothing() {
         &[],
         MainLocks::private_for_test(),
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(1, &base)],
     )
@@ -204,6 +210,7 @@ async fn an_unresolvable_snapshot_is_set_aside() {
         &[],
         MainLocks::private_for_test(),
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(1, missing)],
     )
@@ -230,6 +237,7 @@ async fn the_lane_lands_the_snapshot_and_keeps_a_later_commit_on_the_branch() {
         &[],
         MainLocks::private_for_test(),
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(1, &snapshot)],
     )
@@ -261,6 +269,7 @@ async fn recovery_finds_the_landing_merge_of_a_snapshot() {
         &[],
         MainLocks::private_for_test(),
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(1, &a), input(2, &b)],
     )
@@ -303,6 +312,7 @@ async fn a_revert_waits_for_a_landing_pass_and_cannot_fail_it() {
         &[],
         locks,
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(1, &first)],
     )
@@ -314,7 +324,7 @@ async fn a_revert_waits_for_a_landing_pass_and_cannot_fail_it() {
 
     let pass = locks.lock_merge().await;
     let base = git(&repo, &["rev-parse", "main"]).await;
-    let chain = build_landing_chain(&repo, &base, &[input(2, &second)]).await;
+    let chain = build_landing_chain(&repo, test_scope(), &base, &[input(2, &second)]).await;
 
     let revert_repo = repo.clone();
     let mut revert = tokio::spawn(async move {
@@ -358,6 +368,7 @@ async fn reverting_a_landing_merge_undoes_that_change_only() {
         &[],
         MainLocks::private_for_test(),
         &repo,
+        test_scope(),
         &LandingOrder::OriginFirst,
         &[input(1, &a), input(2, &b), input(3, &c)],
     )
@@ -389,9 +400,16 @@ mod with_origin {
         order: &LandingOrder,
         inputs: &[LandingInput],
     ) -> CleanPass {
-        publish_clean_pass(&[], MainLocks::private_for_test(), &f.repo, order, inputs)
-            .await
-            .unwrap()
+        publish_clean_pass(
+            &[],
+            MainLocks::private_for_test(),
+            &f.repo,
+            test_scope(),
+            order,
+            inputs,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -511,7 +529,7 @@ mod with_origin {
         let f = OriginFixture::new().await;
         let a = branch_writing(&f.repo, "b1", "a.txt", "a").await;
         let base = f.local_main().await;
-        let lost = build_landing_chain(&f.repo, &base, &[input(1, &a)]).await;
+        let lost = build_landing_chain(&f.repo, test_scope(), &base, &[input(1, &a)]).await;
         let merge = landed(&lost, 0);
         assert_eq!(
             push_to_origin_main(&f.repo, &lost.tip).await,
@@ -531,7 +549,7 @@ mod with_origin {
         let f = OriginFixture::new().await;
         let a = branch_writing(&f.repo, "b1", "a.txt", "a").await;
         let base = f.local_main().await;
-        let chain = build_landing_chain(&f.repo, &base, &[input(1, &a)]).await;
+        let chain = build_landing_chain(&f.repo, test_scope(), &base, &[input(1, &a)]).await;
         let merge = landed(&chain, 0);
         assert_eq!(
             push_to_origin_main(&f.repo, &chain.tip).await,

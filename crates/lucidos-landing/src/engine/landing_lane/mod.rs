@@ -2,6 +2,7 @@ mod driver;
 mod integration;
 mod lander_lock;
 mod landing;
+mod landing_check;
 mod lane_thread;
 mod recovery;
 mod remote;

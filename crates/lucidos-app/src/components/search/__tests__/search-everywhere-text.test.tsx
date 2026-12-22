@@ -38,7 +38,8 @@ vi.mock('../../layout/paneFocus', async (importOriginal) => ({
   focusPaneMainControl: (pane: unknown) => { paneFocus.focused.push(pane); },
 }));
 
-import { SERVER_DEBOUNCE_MS, SearchEverywhere, TEXT_TAB_WINDOW } from '../SearchEverywhere';
+import { SERVER_DEBOUNCE_MS, TEXT_TAB_WINDOW } from '../SearchResults';
+import { SearchEverywhere, searchResults } from '../SearchEverywhere';
 import { preferences, searchEverywhereOpen, settingsScrollTarget } from '../../../store/store';
 import { RECENTS_KEY } from '../../../store/actions/entityReferences';
 
@@ -93,7 +94,8 @@ function openTextTab() {
   act(() => { textTab().click(); });
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  await searchResults.preload();
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   engine.files = [];
   engine.text = {};

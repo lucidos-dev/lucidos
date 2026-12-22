@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::core::agent_sandbox::Sandbox;
 use crate::engine::agent_permission::{self, PermissionPromptContext};
+use crate::engine::blocking_guard::run_blocking_guard;
 use crate::engine::command_guard::{self, SecretPaths};
 use crate::engine::command_permission;
 use crate::engine::mcp_permission;
@@ -23,6 +24,13 @@ use crate::ports::guard::{
     StaticVerdict, TrustedHeads,
 };
 use crate::triggers::TriggerConfig;
+
+/// A secret check that could not run counts as a secret read, so the caller
+/// refuses or steers as it would for a real one.
+fn secret_check_failed(check: &str, err: &tokio::task::JoinError) -> bool {
+    crate::log_legacy!("[CommandGuard] blocking {check} secret check failed: {err}");
+    true
+}
 
 /// Live implementation of [`GuardService`] backed by `lucidos-guard`.
 pub struct LiveGuardService {
@@ -42,12 +50,22 @@ impl LiveGuardService {
     pub fn mcp(&self) -> &Arc<McpManager> {
         &self.mcp
     }
+}
 
-    fn secret_paths(&self, sandbox: Option<&Sandbox>) -> SecretPaths {
-        sandbox
-            .map(|s| SecretPaths::for_sandbox(s, self.host.workspace_path()))
-            .unwrap_or_else(SecretPaths::conservative)
-    }
+/// Builds the secret paths on the blocking pool. `policy_for` reads every
+/// registered workspace and resolves each path, which held a runtime worker for
+/// most of a second.
+async fn secret_paths(
+    sandbox: Option<&Sandbox>,
+    workspace: &Path,
+) -> Result<SecretPaths, tokio::task::JoinError> {
+    let sandbox = sandbox.cloned();
+    let workspace = workspace.to_path_buf();
+    run_blocking_guard(move || match sandbox {
+        Some(sandbox) => SecretPaths::for_sandbox(&sandbox, &workspace),
+        None => SecretPaths::conservative(),
+    })
+    .await
 }
 
 #[async_trait::async_trait]
@@ -67,7 +85,10 @@ impl GuardService for LiveGuardService {
         cancel_token: &CancellationToken,
         sandbox: Option<&Sandbox>,
     ) -> GuardDecision {
-        let paths = self.secret_paths(sandbox);
+        let paths = match secret_paths(sandbox, self.host.workspace_path()).await {
+            Ok(paths) => paths,
+            Err(err) => return command_permission::blocking_guard_refusal("secret paths", &err),
+        };
         command_permission::command_guard_decision(
             self.host.as_ref(),
             ctx,
@@ -402,11 +423,14 @@ impl GuardService for LiveGuardService {
         command_guard::catastrophic_reason_for_command_at(command, cwd)
     }
 
-    fn command_reads_secret(&self, command: &str) -> bool {
-        command_guard::command_reads_secret(command)
+    async fn command_reads_secret(&self, command: &str) -> bool {
+        let command = command.to_string();
+        run_blocking_guard(move || command_guard::command_reads_secret(&command))
+            .await
+            .unwrap_or_else(|err| secret_check_failed("command", &err))
     }
 
-    fn tool_reads_secret(
+    async fn tool_reads_secret(
         &self,
         sandbox: Option<&Sandbox>,
         workspace: &Path,
@@ -416,10 +440,10 @@ impl GuardService for LiveGuardService {
         let Some(text) = command_guard::command_text(tool_name, args) else {
             return false;
         };
-        let paths = sandbox
-            .map(|s| SecretPaths::for_sandbox(s, workspace))
-            .unwrap_or_else(SecretPaths::conservative);
-        paths.tool(tool_name, text)
+        match secret_paths(sandbox, workspace).await {
+            Ok(paths) => paths.tool(tool_name, text),
+            Err(err) => secret_check_failed("tool", &err),
+        }
     }
 
     fn static_classify(
@@ -461,5 +485,150 @@ impl GuardService for LiveGuardService {
             return None;
         }
         command_permission::trigger_program_pattern(tool, command, site, &paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::blocking_guard::{
+        BlockingTestHook, BlockingTestState, RuntimeTimerHandshake, BLOCKING_TEST_STATE,
+    };
+    use crate::llm::tool_names as tn;
+    use crate::test_host::TestGuardHost;
+    use crate::test_support::{seed_chat_thread, setup_test_db, teardown_test_db};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn live_service() -> (
+        LiveGuardService,
+        Arc<TestGuardHost>,
+        tempfile::TempDir,
+        String,
+    ) {
+        let (pool, db) = setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let host = TestGuardHost::new(pool.clone(), workspace.path().to_path_buf());
+        let mcp = Arc::new(McpManager::new(
+            pool,
+            host.event_bus.clone(),
+            workspace.path().to_path_buf(),
+        ));
+        (
+            LiveGuardService::new(host.clone(), mcp),
+            host,
+            workspace,
+            db,
+        )
+    }
+
+    fn failing_at(step: usize) -> Arc<BlockingTestState> {
+        Arc::new(BlockingTestState {
+            hook: BlockingTestHook::FailAt(step),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn bash(command: &str) -> Value {
+        serde_json::json!({ "command": command })
+    }
+
+    #[tokio::test]
+    async fn command_guard_decision_refuses_when_the_secret_paths_build_fails() {
+        let (service, host, _workspace, db) = live_service().await;
+        let thread_id = seed_chat_thread(&host.event_bus, "secret paths fail").await;
+        let state = failing_at(0);
+        let mut cache = HashMap::new();
+        let mut ctx = CommandGuardCtx {
+            enabled: true,
+            judge_enabled: false,
+            judge_cache: &mut cache,
+            bash_directory_resolution: None,
+        };
+        let decision = BLOCKING_TEST_STATE
+            .scope(
+                state.clone(),
+                service.command_guard_decision(
+                    &mut ctx,
+                    tn::RUN_BASH,
+                    &bash("git status"),
+                    thread_id,
+                    "fail-secret-paths",
+                    &EventMeta::NONE,
+                    &CancellationToken::new(),
+                    None,
+                ),
+            )
+            .await;
+        match decision {
+            GuardDecision::Refuse(message) => {
+                assert!(message.contains("(secret paths)"), "{message}");
+            }
+            other => panic!("a failed secret paths build must refuse: {other:?}"),
+        }
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn secret_checks_count_a_failed_blocking_step_as_a_secret_read() {
+        let (service, _host, workspace, db) = live_service().await;
+        let reads = BLOCKING_TEST_STATE
+            .scope(
+                failing_at(0),
+                service.tool_reads_secret(None, workspace.path(), tn::RUN_BASH, &bash("ls")),
+            )
+            .await;
+        assert!(
+            reads,
+            "a failed secret paths build must count as a secret read"
+        );
+        let reads = BLOCKING_TEST_STATE
+            .scope(failing_at(0), service.command_reads_secret("ls"))
+            .await;
+        assert!(
+            reads,
+            "a failed command secret check must count as a secret read"
+        );
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn secret_checks_pass_a_benign_command() {
+        let (service, _host, workspace, db) = live_service().await;
+        let args = bash("ls");
+        assert!(
+            !service
+                .tool_reads_secret(None, workspace.path(), tn::RUN_BASH, &args)
+                .await
+        );
+        assert!(!service.command_reads_secret("ls").await);
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tool_reads_secret_builds_secret_paths_without_starving_tokio_timer() {
+        let (service, _host, workspace, db) = live_service().await;
+        let timer = Arc::new(RuntimeTimerHandshake::default());
+        let state = Arc::new(BlockingTestState {
+            hook: BlockingTestHook::WaitForRuntimeTimer(timer.clone()),
+            calls: AtomicUsize::new(0),
+        });
+        let args = bash("ls");
+        let check = BLOCKING_TEST_STATE.scope(
+            state.clone(),
+            service.tool_reads_secret(None, workspace.path(), tn::RUN_BASH, &args),
+        );
+        let reads = tokio::select! {
+            reads = check => reads,
+            never = timer.release_steps_after_runtime_timer() => match never {},
+        };
+        assert!(!reads, "a benign command reads no secret");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !timer.starved(),
+            "the secret paths build starved the runtime"
+        );
+        teardown_test_db(&db).await;
     }
 }

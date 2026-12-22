@@ -93,7 +93,7 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Flag a recipe that still runs `lucidos threads pause-automation` as **stale**: it is a one-release alias of `lucidos threads hold`.
 
 - **Ladder edits assumed open to agents.** Check ladder recipes against `system-knowhow/lucidos-cli/subcommands-4.md` § Editing a ladder.
-  An agent's edit needs the owner's `edit-intelligence-ladder` permission.
+  Include resets, individual rung switches and copies from the Lucidos Agent in this check.
   Flag a recipe that writes a ladder preference directly, or skips the printed request id, as **broken**.
   An edit routed with `--to <workspace>` needs a grant that names that workspace.
   Flag a recipe that expects a local grant to pay for a routed edit as **broken**.
@@ -121,6 +121,9 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Compare estimates only against equal, present references.
   Handoff estimates read sample history cached for up to a minute, so a sample that just finished may not move them yet.
   Check generated model fallbacks against `system-knowhow/js-sdk/lucidos-preferences-user-settings.md` § Common keys before proposing changes to stored model pins.
+
+- **Landing checks that run the lander's copy.** Review a registered repository's `scripts/landing-check.sh` against `system-knowhow/coding-agent-flows` § Adding a landing check.
+  Flag a check that runs a helper from the working tree instead of the candidate commit as **broken**.
 
 - **Event query boundaries treated as inclusive.** CLI `events query` and `events count` use exclusive `since` and `until` bounds.
   Audit inventory windows against that contract before asserting event parity.

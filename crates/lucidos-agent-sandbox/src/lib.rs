@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,14 +25,14 @@ pub struct Policy {
 impl Policy {
     pub fn resolved(&self) -> Policy {
         let both = |paths: &[PathBuf]| -> Vec<PathBuf> {
-            let mut out = Vec::new();
+            let mut out = UniquePaths::default();
             for path in paths {
-                push_unique(&mut out, path.clone());
+                out.push(path.clone());
                 if let Ok(real) = std::fs::canonicalize(path) {
-                    push_unique(&mut out, real);
+                    out.push(real);
                 }
             }
-            out
+            out.into_vec()
         };
         let mut resolved = Policy {
             hidden: both(&self.hidden),
@@ -42,19 +43,21 @@ impl Policy {
             writable_within_read_only: Vec::new(),
             write_scope: self.write_scope.clone(),
         };
+        let mut writable = UniquePaths::default();
         for path in &self.writable_within_read_only {
             if resolved.hides_resolved(path) {
                 continue;
             }
             if !resolved.path_is_hidden(path) {
-                push_unique(&mut resolved.writable_within_read_only, path.clone());
+                writable.push(path.clone());
             }
             if let Ok(real) = std::fs::canonicalize(path) {
                 if !resolved.path_is_hidden(&real) {
-                    push_unique(&mut resolved.writable_within_read_only, real);
+                    writable.push(real);
                 }
             }
         }
+        resolved.writable_within_read_only = writable.into_vec();
         resolved
     }
 
@@ -132,17 +135,23 @@ impl Policy {
         workspaces: &[PathBuf],
         writable: &[&str],
     ) -> Policy {
-        let mut policy = Policy::default();
+        let mut hidden = UniquePaths::default();
         for data in data_dirs {
-            push_unique(&mut policy.hidden, data.clone());
+            hidden.push(data.clone());
         }
+        let (mut read_only, mut writable_within) = (UniquePaths::default(), UniquePaths::default());
         for ws in workspaces {
-            push_unique(&mut policy.read_only, ws.join(".lucidos"));
+            read_only.push(ws.join(".lucidos"));
             for subpath in writable {
-                push_unique(&mut policy.writable_within_read_only, ws.join(subpath));
+                writable_within.push(ws.join(subpath));
             }
         }
-        policy
+        Policy {
+            hidden: hidden.into_vec(),
+            read_only: read_only.into_vec(),
+            writable_within_read_only: writable_within.into_vec(),
+            ..Policy::default()
+        }
     }
 
     /// This policy with `dir` readable though it sits inside a hidden root, and
@@ -184,6 +193,26 @@ impl Policy {
             push_unique(&mut confined.writable_within_read_only, root);
         }
         confined
+    }
+}
+
+/// Paths in first-seen order without repeats. A registry of many workspaces
+/// builds lists in the thousands, where `push_unique` is quadratic.
+#[derive(Default)]
+struct UniquePaths {
+    seen: HashSet<PathBuf>,
+    paths: Vec<PathBuf>,
+}
+
+impl UniquePaths {
+    fn push(&mut self, path: PathBuf) {
+        if self.seen.insert(path.clone()) {
+            self.paths.push(path);
+        }
+    }
+
+    fn into_vec(self) -> Vec<PathBuf> {
+        self.paths
     }
 }
 
@@ -506,6 +535,97 @@ mod tests {
                 .contains(&top.join("alias/gw/workspaces/ws/.lucidos/frontend-preview")),
             "{:?}",
             resolved.writable_within_read_only
+        );
+    }
+
+    /// The `push_unique` builds `for_topology` and `resolved` replaced.
+    fn reference_topology(data: &[PathBuf], workspaces: &[PathBuf], writable: &[&str]) -> Policy {
+        let mut policy = Policy::default();
+        for dir in data {
+            push_unique(&mut policy.hidden, dir.clone());
+        }
+        for ws in workspaces {
+            push_unique(&mut policy.read_only, ws.join(".lucidos"));
+            for subpath in writable {
+                push_unique(&mut policy.writable_within_read_only, ws.join(subpath));
+            }
+        }
+        policy
+    }
+
+    fn reference_resolved(policy: &Policy) -> Policy {
+        let both = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            for path in paths {
+                push_unique(&mut out, path.clone());
+                if let Ok(real) = std::fs::canonicalize(path) {
+                    push_unique(&mut out, real);
+                }
+            }
+            out
+        };
+        let mut resolved = Policy {
+            hidden: both(&policy.hidden),
+            private: both(&policy.private),
+            connectable_sockets: both(&policy.connectable_sockets),
+            open_within_hidden: both(&policy.open_within_hidden),
+            read_only: both(&policy.read_only),
+            writable_within_read_only: Vec::new(),
+            write_scope: policy.write_scope.clone(),
+        };
+        for path in &policy.writable_within_read_only {
+            if resolved.hides_resolved(path) {
+                continue;
+            }
+            if !resolved.path_is_hidden(path) {
+                push_unique(&mut resolved.writable_within_read_only, path.clone());
+            }
+            if let Ok(real) = std::fs::canonicalize(path) {
+                if !resolved.path_is_hidden(&real) {
+                    push_unique(&mut resolved.writable_within_read_only, real);
+                }
+            }
+        }
+        resolved
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deduplicated_policies_match_the_push_unique_builds_in_order() {
+        let scratch = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(scratch.path()).unwrap();
+        for dir in ["gw", "gw/workspaces/a/.lucidos/worktrees", "b/.lucidos"] {
+            std::fs::create_dir_all(top.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(top.join("gw"), top.join("gw-link")).unwrap();
+        std::os::unix::fs::symlink(top.join("b"), top.join("b-link")).unwrap();
+        let a = top.join("gw/workspaces/a");
+        let data = [top.join("gw-link"), top.join("gw"), top.join("gw-link")];
+        let workspaces = [
+            top.join("b-link"),
+            a.clone(),
+            top.join("b"),
+            top.join("missing"),
+            top.join("b-link"),
+            top.join("gw-link/workspaces/a"),
+            a,
+        ];
+        let writable = [
+            ".lucidos/worktrees",
+            ".lucidos/runtime",
+            ".lucidos/worktrees",
+        ];
+
+        let policy = Policy::for_topology(&data, &workspaces, &writable);
+        assert_eq!(policy, reference_topology(&data, &workspaces, &writable));
+
+        let mut policy = policy;
+        policy.open_within_hidden = vec![top.join("gw-link/workspaces"), top.join("gw/workspaces")];
+        policy.private = vec![top.join("b-link/secret"), top.join("b-link/secret")];
+        assert_eq!(policy.resolved(), reference_resolved(&policy));
+        assert_eq!(
+            policy.resolved().hidden,
+            [top.join("gw-link"), top.join("gw")]
         );
     }
 

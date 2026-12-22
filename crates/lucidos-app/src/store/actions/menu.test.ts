@@ -61,7 +61,7 @@ describe('switchMenuItem', () => {
     ensureChangesHistoryLoaded.mockClear();
   });
 
-  it('requests the list belonging to the selected tab', () => {
+  it('requests the list belonging to the selected tab', async () => {
     switchMenuItem('apps');
     expect(ensureArtifactsLoaded).not.toHaveBeenCalled();
     expect(ensureChangesHistoryLoaded).not.toHaveBeenCalled();
@@ -72,7 +72,7 @@ describe('switchMenuItem', () => {
 
     switchMenuItem('changes');
     expect(ensureArtifactsLoaded).toHaveBeenCalledOnce();
-    expect(ensureChangesHistoryLoaded).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(ensureChangesHistoryLoaded).toHaveBeenCalledOnce());
   });
 
   it('clears app UI overlay when switching to a different menu item', () => {

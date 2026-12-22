@@ -25,7 +25,7 @@ import { installMarkdownImageLoading } from './utils/markdownImageLoading';
 import { installShellScrollGuard } from './utils/shellScrollGuard';
 import { reportShellSnapBack } from './utils/shellScrollProbe';
 import { pushTrafficLightOffset } from './store/actions/trafficLights';
-import * as scrollState from './components/chat/scrollState';
+import * as scrollState from './components/chat/shellScrollState';
 import { provideScrollState } from './components/chat/scrollStateHandle';
 import * as drawerOrder from './components/drawer/drawerOrder';
 import { provideDrawerOrder } from './store/drawerOrderHandle';

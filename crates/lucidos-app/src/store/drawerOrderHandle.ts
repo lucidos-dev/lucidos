@@ -15,3 +15,8 @@ export function orderedVisibleThreadIds(): string[] {
 export function activeViewKey(): string {
   return drawerOrder?.activeViewKey() ?? 'none';
 }
+
+export function openListedThread(...args: Parameters<DrawerOrder['openListedThread']>): void {
+  if (!drawerOrder) throw new Error('Cannot open a drawer row before the drawer is ready');
+  drawerOrder.openListedThread(...args);
+}

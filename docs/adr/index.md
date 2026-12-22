@@ -924,3 +924,5 @@ Create an entry with `./scripts/adr-new.sh`, never by hand. See
 - [0919: Claude 5.6 defaults keep 5.5 pins and step down on unavailable routes](0919-claude-5-6-defaults.md)
 - [0920: Main check coverage verifies the Git push identity and API reads separately](0920-verified-main-check-dispatch-identity.md)
 - [0921: Built-in model definitions coexist with workspace overrides across chat and coding agents](0921-model-workspace-overrides.md)
+- [0922: The landing lane runs the repository's landing check on a merge no harden certificate covers, before main moves; a failure resolves in a lane batch; amends 0463 and 0890](0922-landing-check-on-uncovered-merges.md)
+- [0923: The stall probe's OS thread spawns one no-op onto the runtime when the Tokio heartbeat is 700 ms late, so a long poll cannot orphan the I/O and timer driver; the runtime keeps at least two workers.](0923-stall-probe-driver-watchdog.md)

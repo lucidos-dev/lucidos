@@ -4,9 +4,16 @@ import type { Build, FirstPaintReport } from '../../first-paint-growth.mjs';
 import { FIRST_PAINT_BUDGET, FIRST_PAINT_REPORT_FILE } from '../../vite/chunkBudget';
 import { envWith, join, makeRepo, readIfPresent, removeDir, tempDir, writeAt, type Sandbox } from './gitSandbox.mjs';
 // @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 // @ts-expect-error: same
 import { dirname } from 'node:path';
+// @ts-expect-error: same
+import { execFileSync, spawnSync } from 'node:child_process';
+// @ts-expect-error: same
+import { fileURLToPath } from 'node:url';
+
+const LAUNCHER = fileURLToPath(new URL('../../../../scripts/landing-check.sh', import.meta.url));
+const HELPER = fileURLToPath(new URL('../../first-paint-growth.mjs', import.meta.url));
 
 const { GROWTH_THRESHOLD_BYTES, GROWTH_TRAILER } = growth;
 
@@ -117,7 +124,7 @@ describe('the ruler', () => {
   it("builds the tree's own config with this checkout's budget plugin added in report mode", () => {
     const source = growth.rulerConfigSource('/tree/app/vite.config.ts', '/checkout/app/vite/chunkBudget.ts');
     expect(source).toContain('import base from "/tree/app/vite.config.ts";');
-    expect(source).toContain('import { chunkBudget } from "/checkout/app/vite/chunkBudget.ts";');
+    expect(source).toContain('import { CHUNK_BUDGET_PLUGIN, chunkBudget } from "/checkout/app/vite/chunkBudget.ts";');
     expect(source).toContain('plugins: [...(config.plugins ?? []), chunkBudget(false, true)]');
     expect(source).toContain("typeof base === 'function' ? await base(env) : base");
   });
@@ -179,6 +186,22 @@ describe('runCheck against the merge base', { timeout: 30_000 }, () => {
     const result = check();
     expect(result.exitCode).toBe(0);
     expect(result.text).toContain('The new card draws on a cold open.');
+  });
+
+  it('allows excess bytes only on the archived side of the comparison', () => {
+    const limit = FIRST_PAINT_BUDGET.kb * 1000;
+    commitSize(limit + 1, 'oversized base');
+    git('checkout', '-q', '-b', 'feature');
+    commitSize(limit - 1, 'trim');
+    const build: Build = args => {
+      const size = Number(readIfPresent(join(args.appDir, 'src/size.txt')));
+      if (size > limit && !args.historical) throw new Error('over budget');
+      stubBuild(args);
+    };
+    const options = { build, measureHead: () => growth.measureWorktree(sandbox.root, build) };
+    expect(check(options).exitCode).toBe(0);
+    commitSize(limit + 2, 'overflow');
+    expect(check(options).text).toContain('over budget');
   });
 
   it('passes a shrink and prints it negative', () => {
@@ -474,5 +497,204 @@ describe('prepareGenerated', () => {
   it('fails when nothing is cached, rather than building without generated files', () => {
     expect(() => growth.prepareGenerated({ repoRoot: repoWithCache({}), sha: 'abc1234', tree: tempDir('first-paint-tree-') }))
       .toThrow(/codegen cache/);
+  });
+});
+
+it('replaces the strict budget plugin only when measuring archived trees', () => {
+  const historical = growth.rulerConfigSource('base', 'ruler', true);
+  expect(historical).toContain('chunkBudget(true, true)');
+  expect(historical).toContain('.flat(Infinity).filter((p) => p?.name !== CHUNK_BUDGET_PLUGIN)');
+  expect(growth.rulerConfigSource('base', 'ruler')).not.toContain('filter');
+});
+
+describe('landingVerdict', () => {
+  const CANDIDATE = 'c'.repeat(40);
+  const sides = [{ name: 'certified', sha: 's'.repeat(40) }, { name: 'main', sha: 'm'.repeat(40) }];
+
+  function verdict(paths: Record<string, string[]>, prints: Record<string, string>, buildCandidate: () => void) {
+    return growth.landingVerdict({
+      sides,
+      candidate: CANDIDATE,
+      changedPaths: (from: string) => paths[from[0]] ?? [],
+      fingerprint: (rev: string) => prints[rev[0]] ?? 'same',
+      buildCandidate,
+    });
+  }
+
+  it('builds nothing when a side differs from the merge only outside the build inputs', () => {
+    let built = false;
+    const result = verdict({ s: ['crates/lucidos-app/src/App.tsx'], m: ['docs/note.md'] }, {}, () => { built = true; });
+    expect(built).toBe(false);
+    expect(result.exitCode).toBe(0);
+    expect(result.text).toContain('main commit');
+  });
+
+  it('builds when a side differs only in a codegen input that is not Rust', () => {
+    let built = false;
+    const result = verdict(
+      { s: ['crates/lucidos-app/src/App.tsx'], m: ['crates/lucidos-events/src/llm/rung_estimates.json'] },
+      { c: 'merged', m: 'main' },
+      () => { built = true; },
+    );
+    expect(built).toBe(true);
+    expect(result.exitCode).toBe(0);
+  });
+
+  it('fails the merge when its build fails, with the build output', () => {
+    const result = verdict(
+      { s: ['crates/lucidos-app/src/App.tsx'], m: ['crates/lucidos-app/src/Drawer.tsx'] },
+      {},
+      () => { throw new Error('FIRST-PAINT SET OVER BUDGET: 1950.01 kB'); },
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.text).toContain('1950.01 kB');
+  });
+});
+
+describe('the landing check launcher', { timeout: 30_000 }, () => {
+  let repo: Sandbox;
+  let scratch: string;
+
+  beforeEach(() => {
+    repo = makeRepo();
+    scratch = tempDir('landing-check-scratch-');
+  });
+
+  afterEach(() => {
+    repo.remove();
+    removeDir(scratch);
+  });
+
+  function helper(says: string): string {
+    return `console.log('${says}', process.argv.slice(2).join(' '));\n`;
+  }
+
+  it("runs the candidate's helper, never the working tree's", () => {
+    repo.write('crates/lucidos-app/first-paint-growth.mjs', helper('working tree helper'));
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'main');
+    const main = repo.git('rev-parse', 'HEAD');
+    repo.git('checkout', '-q', '-b', 'candidate');
+    repo.write('crates/lucidos-app/first-paint-growth.mjs', helper('candidate helper'));
+    repo.git('commit', '-q', '-am', 'candidate');
+    const candidate = repo.git('rev-parse', 'HEAD');
+    repo.git('checkout', '-q', 'main');
+    const out = execFileSync('bash', [LAUNCHER, main, main, candidate], {
+      cwd: repo.root, encoding: 'utf8', env: envWith({ LUCIDOS_LANDING_CHECK_SCRATCH: scratch }),
+    });
+    expect(out).toContain('candidate helper');
+    expect(out).toContain(`landing --main-side ${main} --certified ${main} --candidate ${candidate}`);
+  });
+
+  it('gives a verdict when the scratch path runs through a symlink', () => {
+    repo.write('crates/lucidos-app/first-paint-growth.mjs', readFileSync(HELPER, 'utf8'));
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'main');
+    const main = repo.git('rev-parse', 'HEAD');
+    const linked = join(scratch, 'linked');
+    mkdirSync(join(scratch, 'real'));
+    symlinkSync(join(scratch, 'real'), linked);
+    const out = spawnSync('bash', [LAUNCHER, main, main, main], {
+      cwd: repo.root, encoding: 'utf8', env: envWith({ LUCIDOS_LANDING_CHECK_SCRATCH: linked }),
+    });
+    expect(out.stdout).toContain('so nothing to build');
+    expect(out.status).toBe(0);
+  });
+
+  it("fingerprints every side with the candidate's codegen rules", () => {
+    repo.write('scripts/lib/codegen.sh', 'codegen_fingerprint() { echo "main-rules-$2"; }\n');
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'main');
+    const main = repo.git('rev-parse', 'HEAD');
+    repo.write('scripts/lib/codegen.sh', 'codegen_fingerprint() { echo "candidate-rules-$2"; }\n');
+    repo.git('commit', '-q', '-am', 'candidate');
+    const candidate = repo.git('rev-parse', 'HEAD');
+    repo.git('reset', '-q', '--hard', main);
+    const fingerprint = growth.codegenFingerprinter({ repoRoot: repo.root, candidate, scratch });
+    expect(fingerprint(main)).toBe(`candidate-rules-${main}`);
+  });
+
+  it('lists both ends of a rename and a path git would quote', () => {
+    repo.write('crates/lucidos-app/src/unused.ts', 'export const unused = 1;\n');
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'main');
+    const main = repo.git('rev-parse', 'HEAD');
+    repo.write('crates/lucidos-app/e2e/unused.ts', 'export const unused = 1;\n');
+    repo.git('rm', '-q', 'crates/lucidos-app/src/unused.ts');
+    repo.write('crates/lucidos-app/src/émoji.ts', 'export {};\n');
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'move');
+    const paths = growth.revisionChangedPaths(repo.root, main, repo.git('rev-parse', 'HEAD'));
+    expect(paths).toContain('crates/lucidos-app/src/unused.ts');
+    expect(paths).toContain('crates/lucidos-app/src/émoji.ts');
+  });
+
+  it('fails closed when the codegen probe cannot read the candidate', () => {
+    expect(() => growth.codegenFingerprinter({ repoRoot: repo.root, candidate: 'no-such-commit', scratch }))
+      .toThrow(/reading/);
+  });
+
+  it('finds a node_modules above a directory, and none above a clean one', () => {
+    const root = tempDir('landing-ancestors-');
+    mkdirSync(join(root, 'node_modules'));
+    mkdirSync(join(root, 'scratch/candidate'), { recursive: true });
+    expect(growth.ancestorNodeModules(join(root, 'scratch/candidate'))).toBe(join(root, 'node_modules'));
+    expect(growth.ancestorNodeModules(join(scratch, 'candidate'))).toBeNull();
+    removeDir(root);
+  });
+
+  it('fails closed without a scratch directory', () => {
+    const result = growth.runLanding({ repoRoot: repo.root, mainSide: 'a', certified: 'b', candidate: 'c', scratch: undefined });
+    expect(result.exitCode).toBe(1);
+    expect(result.text).toContain(growth.LANDING_CHECK_SCRATCH_ENV);
+  });
+});
+
+describe('runLandingBuild', () => {
+  function treeWith(lock: string): string {
+    const tree = tempDir('landing-tree-');
+    mkdirSync(join(tree, 'crates/lucidos-app'), { recursive: true });
+    writeAt(join(tree, 'package-lock.json'), lock);
+    return tree;
+  }
+
+  const reportingBuild: Build = ({ reportPath }) => {
+    writeAt(reportPath, JSON.stringify({ firstPaint: { bytes: 1_000_000, gzipBytes: 300_000, budgetBytes: 1_950_000 } }));
+  };
+
+  it('links the source dependencies when the lockfiles match, and installs when they differ', () => {
+    const source = treeWith('{"v":1}');
+    mkdirSync(join(source, 'node_modules'));
+    const same = treeWith('{"v":1}');
+    const bumped = treeWith('{"v":2}');
+    const installed: string[] = [];
+    const install = (tree: string) => { installed.push(tree); };
+    growth.runLandingBuild({ tree: same, source, build: reportingBuild, install, render: () => {} });
+    growth.runLandingBuild({ tree: bumped, source, build: reportingBuild, install, render: () => {} });
+    expect(existsSync(join(same, 'node_modules'))).toBe(true);
+    expect(installed).toEqual([bumped]);
+  });
+
+  it('fails when the exact codegen rendering is missing, before any build', () => {
+    const tree = treeWith('{"v":1}');
+    let built = false;
+    expect(() => growth.runLandingBuild({
+      tree, source: tree, build: () => { built = true; }, render: () => { throw new Error('no wire rendering of HEAD'); },
+    })).toThrow(/no wire rendering/);
+    expect(built).toBe(false);
+  });
+});
+
+describe('prepareGenerated for a landing', () => {
+  it("refuses another tree's rendering when the exact one is missing", () => {
+    const root = tempDir('first-paint-codegen-');
+    mkdirSync(join(root, 'scripts'), { recursive: true });
+    const rendering = tempDir('first-paint-rendering-');
+    writeAt(
+      join(root, 'scripts/codegen.sh'),
+      `shift\nif [ "\${1:-}" = "--step" ]; then shift 2; fi\n[ -z "\${1:-}" ] && echo "${rendering}" && exit 0\nexit 1\n`,
+    );
+    expect(() => growth.prepareGenerated({ repoRoot: root, sha: 'abc1234', tree: tempDir('first-paint-tree-'), exact: true }))
+      .toThrow(/no wire rendering of abc1234/);
   });
 });

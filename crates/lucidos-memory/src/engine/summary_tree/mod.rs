@@ -8,6 +8,7 @@ pub mod fold;
 mod limit;
 pub(crate) mod log;
 pub mod module;
+mod off_worker;
 mod prompt;
 pub mod recall;
 mod shape;

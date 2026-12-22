@@ -32,7 +32,7 @@ vi.mock('../../../api/client', async (importOriginal) => ({
   },
 }));
 
-import { SearchEverywhere } from '../SearchEverywhere';
+import { SearchEverywhere, searchResults } from '../SearchEverywhere';
 import { ALL_TAB_LIMIT } from '../searchSections';
 import { preferences, searchEverywhereOpen } from '../../../store/store';
 import { SPINNER_DELAY_MS } from '../../../hooks/useDelayedLoading';
@@ -88,7 +88,8 @@ function selectedTitle(): string | null | undefined {
   return results().querySelector('.selected .search-everywhere-result-title')?.textContent;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  await searchResults.preload();
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   engine.answers = {};
   engine.asked = [];

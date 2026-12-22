@@ -624,6 +624,7 @@
 }
 
 .file-preview-modal .surface-title {
+    min-width: 25%;
     display: flex;
     flex-direction: column;
 }
@@ -632,9 +633,19 @@
     font-size: var(--font-size-xs);
     font-weight: 400;
     color: var(--text-secondary);
+}
+
+.file-preview-modal-name,
+.file-preview-modal-detail {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.file-preview-modal .surface-actions {
+    flex-shrink: 1;
+    min-width: 0;
+    flex-wrap: wrap;
 }
 
 .file-preview-modal .surface-actions .accent-link {

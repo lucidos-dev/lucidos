@@ -1,6 +1,8 @@
 import { effect, signal } from '@preact/signals';
 import { useRef } from 'preact/hooks';
 import { SplitLayout } from './components/layout/SplitLayout';
+import { SearchEverywhere } from './components/search/SearchEverywhere';
+import { StepDetailModal } from './components/chat/StepDetailModal';
 import { ThreadPane } from './components/layout/ThreadPane';
 import { ContentPane } from './components/layout/ContentPane';
 import { AppHeader } from './components/layout/AppHeader';
@@ -60,12 +62,10 @@ const FileSearchModal = lazyComponent(() => import('./components/files/FileSearc
 const ImagePopup = lazyComponent(() => import('./components/shared/ImagePopup').then(m => m.ImagePopup));
 const MessageRoutePanel = lazyComponent(() => import('./components/chat/MessageRoutePanel').then(m => m.MessageRoutePanel));
 const BuildLogModal = lazyComponent(() => import('./components/layout/BuildLogModal').then(m => m.BuildLogModal));
-const StepDetailModal = lazyComponent(() => import('./components/chat/StepDetailModal').then(m => m.StepDetailModal));
 const CheckpointDiffModal = lazyComponent(() => import('./components/chat/CheckpointDiffModal').then(m => m.CheckpointDiffModal));
 const ContextViewerModal = lazyComponent(() => import('./components/chat/ContextViewerModal').then(m => m.ContextViewerModal));
 const EventConditionPopover = lazyComponent(() => import('./components/chat/EventConditionPopover').then(m => m.EventConditionPopover));
 const ScaleModal = lazyComponent(() => import('./components/shared/ScaleModal').then(m => m.ScaleModal));
-const SearchEverywhere = lazyComponent(() => import('./components/search/SearchEverywhere').then(m => m.SearchEverywhere));
 const FilePreviewModal = lazyComponent(() => import('./components/files/FilePreviewModal').then(m => m.loadFilePreviewModal()));
 const ReleaseNoticeModal = lazyComponent(() => import('./components/shared/ReleaseNoticeModal').then(m => m.ReleaseNoticeModal));
 const MemoryChoice = lazyComponent(() => import('./components/settings/MemoryChoice').then(m => m.MemoryChoice));

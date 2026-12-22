@@ -203,15 +203,7 @@ pub async fn set_default_intelligence_rung(
                     .collect();
                 // INVARIANT: Work from the stored list so unavailable rungs and the old
                 // default's read-time placement do not change what is saved.
-                let insert_at = pairs
-                    .iter()
-                    .position(|pair| {
-                        served
-                            .position_of(pair)
-                            .is_some_and(|position| position > at)
-                    })
-                    .unwrap_or(pairs.len());
-                pairs.insert(insert_at, IntelligenceRung::new(&rung.model, &rung.effort));
+                served.update_saved_switch(&mut pairs, pick, true)?;
                 save(key, override_value(&pairs))
                     .await
                     .map_err(|e| e.to_string())?;
@@ -304,25 +296,90 @@ async fn default_model(
     }
 }
 
+pub async fn reset_ladder(
+    pool: &PgPool,
+    event_bus: &dyn EventEmitter,
+    registry: &dyn AgentLadderCatalog,
+    surface: LadderSurface,
+    actor: MessageOrigin,
+) -> Result<(), String> {
+    let key = ladder_pref_key(registry, &surface)?;
+    PreferenceStore::delete(pool, event_bus, key, Some(actor))
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("Could not reset the ladder: {e}"))
+}
+
+pub enum IntelligenceRungChange {
+    Set(Vec<IntelligenceRung>),
+    On(IntelligenceRung),
+    Off(IntelligenceRung),
+}
+
 pub async fn set_intelligence_rungs(
     pool: &PgPool,
     event_bus: &dyn EventEmitter,
     registry: &dyn AgentLadderCatalog,
     routes: &ModelRoutes,
     surface: LadderSurface,
-    asked: &[IntelligenceRung],
+    change: IntelligenceRungChange,
     actor: Option<MessageOrigin>,
 ) -> Result<Vec<IntelligenceRung>, String> {
     let served = ladder::load_with_registry(pool, registry, routes, surface.clone()).await;
-    let pairs = served
-        .intelligence_rungs_set_to(asked, default_model(pool, routes, &served).await.as_deref())?;
+    let default = default_model(pool, routes, &served).await;
+    let mut saved = None;
+    if served.customised && !matches!(change, IntelligenceRungChange::Set(_)) {
+        let key = ladder_pref_key(registry, &surface)?;
+        let raw = crate::core::preferences::try_read_pref_optional(pool, key)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("The ladder changed. Read it again.")?;
+        let entries = prefs::parse_intelligence_ladder(&raw, surface_efforts(registry, &surface))?;
+        saved = Some(
+            entries
+                .into_iter()
+                .map(|(model, effort)| IntelligenceRung::new(model, effort))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let pairs = match change {
+        IntelligenceRungChange::Set(pairs) => {
+            served.intelligence_rungs_set_to(&pairs, default.as_deref())?
+        }
+        IntelligenceRungChange::On(pair) => {
+            if served.on_position_of(&pair).is_some() {
+                return Err(format!("{pair} is already on."));
+            }
+            let asked = served
+                .on_with(&pair)
+                .ok_or_else(|| format!("{pair} is not offered on this ladder."))?;
+            if let Some(list) = &mut saved {
+                served.update_saved_switch(list, &pair, true)?;
+            }
+            served.validate_switch(&asked, default.as_deref())?
+        }
+        IntelligenceRungChange::Off(pair) => {
+            let at = served
+                .on_position_of(&pair)
+                .ok_or_else(|| format!("{pair} is already off or unavailable."))?;
+            let mut asked = served.pairs();
+            asked.remove(at);
+            if let Some(list) = &mut saved {
+                served.update_saved_switch(list, &pair, false)?;
+            }
+            served.validate_switch(&asked, default.as_deref())?
+        }
+    };
     save_override(
         pool,
         event_bus,
         registry,
         &surface,
         &served.shipped_intelligence_rungs,
-        &pairs,
+        saved
+            .as_deref()
+            .filter(|list| !list.is_empty())
+            .unwrap_or(&pairs),
         actor,
     )
     .await?;

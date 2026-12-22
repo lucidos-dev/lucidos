@@ -38,21 +38,24 @@ pub mod command_guard {
         }
     }
 
-    pub fn command_reads_secret(engine: &LucidosEngine, command: &str) -> bool {
+    pub async fn command_reads_secret(engine: &LucidosEngine, command: &str) -> bool {
         match engine.guard_service() {
-            Some(s) => s.command_reads_secret(command),
+            Some(s) => s.command_reads_secret(command).await,
             None => true,
         }
     }
 
-    pub fn tool_reads_secret(
+    pub async fn tool_reads_secret(
         engine: &LucidosEngine,
         sandbox: Option<&crate::core::agent_sandbox::Sandbox>,
         tool_name: &str,
         args: &Value,
     ) -> bool {
         match engine.guard_service() {
-            Some(s) => s.tool_reads_secret(sandbox, engine.workspace_path(), tool_name, args),
+            Some(s) => {
+                s.tool_reads_secret(sandbox, engine.workspace_path(), tool_name, args)
+                    .await
+            }
             None => true,
         }
     }

@@ -765,15 +765,16 @@ async fn unregistered_guard_facades_fail_closed() {
         )
         .is_some()
     );
-    assert!(lucidos_engine::engine::command_guard::command_reads_secret(
-        &engine, "echo hi"
-    ));
-    assert!(lucidos_engine::engine::command_guard::tool_reads_secret(
-        &engine,
-        None,
-        "run_bash",
-        &json!({ "command": "echo hi" }),
-    ));
+    assert!(lucidos_engine::engine::command_guard::command_reads_secret(&engine, "echo hi").await);
+    assert!(
+        lucidos_engine::engine::command_guard::tool_reads_secret(
+            &engine,
+            None,
+            "run_bash",
+            &json!({ "command": "echo hi" }),
+        )
+        .await
+    );
     assert_eq!(
         lucidos_engine::engine::command_guard::static_classify(
             &engine,

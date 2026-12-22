@@ -3,9 +3,10 @@ import { showToast, showConfirm, threadMap, applyingNowThreadIds, discardingCCTh
 import { closeDashboardPanel } from '../dashboards';
 import { revealThreadPane } from './pane';
 import type { ThreadMeta } from '../thread-events';
-import { deepLinkAnchorInThread, describeWaitSubscription, NO_CHANGE } from '../thread-events';
+import { describeWaitSubscription } from '../thread-events/event-waits';
+import { NO_CHANGE } from '../thread-events/thread-meta';
 import type { ConfirmDetailGroup, ConfirmDetails } from '../types';
-import { activeViewKey, orderedVisibleThreadIds } from '../drawerOrderHandle';
+import { activeViewKey, openListedThread, orderedVisibleThreadIds } from '../drawerOrderHandle';
 import { saveThread, unsaveThread, archiveThread, unarchiveThreads, type ArchiveSkippedMember } from '../../api/threads';
 import { ApiError, putComposeOnThread } from '../../api/client';
 import { threadQueueHolds } from './threadQueue';
@@ -13,7 +14,7 @@ import { abandonRowIntent, acknowledgeRowIntent, archiveRequestInFlight, holdRow
 import { loadThreadEvents, ensureThreadByIdInMap, prefetchThreadEvents, discardPrefetchedThreadEvents, refreshStaleThreadEvents, threadEventsStillArriving } from './thread-loading';
 import { clearDraft, draftPresentThreadIds, getDraft, setDraft, type ComposeDraft } from '../composeDrafts';
 import { acknowledgeComposeEdits, knownComposeEpoch, noteLocalComposeEdit, type ParsedComposeReport } from '../composeSync';
-import { scrollToEventAndPulse, scrollToChangeAndPulse, clearPendingEventScroll, stopFollowingBottom } from '../../components/chat/scrollStateHandle';
+import { deepLinkAnchorInThread, scrollToEventAndPulse, scrollToChangeAndPulse, clearPendingEventScroll, stopFollowingBottom } from '../../components/chat/scrollStateHandle';
 import { pushThreadNavState } from './thread-navigation';
 import { currentPerfBaseline } from '../../utils/renderPhaseTimers';
 import { isBootNotificationNavigation, markBootTargetPainted } from '../../utils/bootTiming';
@@ -22,7 +23,6 @@ import { errorDetail } from '../../utils/errorDetail';
 import { pruneRecents } from './searchRecents';
 import { BLOCKER_REASON, blockedRefusal, type BlockedRefusal } from './blockerCopy';
 import { collectThreadFamily } from './threadFamily';
-import { openListedThread } from './event-navigation';
 import { currentCacheCards } from './preferences';
 
 

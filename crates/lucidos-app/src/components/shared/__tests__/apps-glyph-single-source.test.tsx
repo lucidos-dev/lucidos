@@ -17,7 +17,7 @@ const APP_SURFACES = [
   '../../plugins/pluginCard.tsx',
   '../../layout/Drawer.tsx',
   '../../widgets/WidgetPickerItems.tsx',
-  '../../search/SearchEverywhere.tsx',
+  '../../search/SearchResults.tsx',
   '../../layout/ContentNav.tsx',
   '../../chat/MessageRoutePanel.tsx',
 ];

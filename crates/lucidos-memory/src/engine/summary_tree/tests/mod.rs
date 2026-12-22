@@ -4,6 +4,7 @@ mod compactor_breaker_tests;
 mod compactor_tests;
 mod fold_tests;
 mod log_tests;
+mod off_worker_tests;
 mod shape_tests;
 mod view_tests;
 

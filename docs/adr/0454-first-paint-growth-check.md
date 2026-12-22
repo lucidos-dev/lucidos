@@ -31,9 +31,9 @@ measured with the ADR 0436 set:
    merge base with main, raw, with gzip beside it.
 2. **The baseline is a build of the merge base.** `first-paint-growth.mjs`
    extracts that tree with `git archive` and builds it with its own Vite config.
-   Both builds measure through the checking tree's own `chunkBudget.ts`. A
-   wrapper config adds it to each tree's Vite config in report mode, and it
-   emits the measurement it judged as `first-paint-report.json`.
+   Both builds use the checking tree's `chunkBudget.ts` to emit `first-paint-report.json`.
+   Archived trees replace their budget plugin with a reporting instance so a trim can measure an oversized baseline.
+   The current build still enforces both limits. Other build failures still prevent comparison.
 3. **Growth over 2 kB raw needs a reason**: a `First-paint-growth: <why>`
    trailer on a commit of the change. Without one the gate fails. A shrink
    needs nothing and shows as negative.
@@ -73,6 +73,11 @@ the change counts, since the threshold is per change.
 plugin would compare two rulers whenever a change edits the plugin. It would
 also leave every base from before this ADR with nothing to report, this
 change's own included. The cached base result is keyed by the ruler too.
+
+**Why only the archived side is lenient.** A base over its budget is a red
+main, and the branch that repairs it must still get a baseline to shrink from.
+So the ruler replaces an archived tree's budget plugin with a reporting one.
+The head keeps its own plugin, so the check still fails a head over budget.
 
 **Why fail closed.** A gate that passes when it cannot measure is a gate a
 broken setup turns off silently. `/harden` merges main before it measures, so

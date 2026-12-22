@@ -44,6 +44,7 @@ use super::compaction_view::{self, CompactionView};
 use super::compactor_models::Tokens;
 use super::limit::{Lanes, MAX_LIMIT};
 use super::log::{self, EntryKind, LogEntry};
+use super::off_worker::off_worker;
 use super::shape::LeafOrder;
 use super::spend::{self, Episode, StartEstimate};
 use super::store::{self, StoredNode};
@@ -167,6 +168,16 @@ struct NodeCount {
 struct WorkspaceState {
     log: WorkspaceLog,
     nodes: HashMap<NodeAddr, StoredNode>,
+}
+
+/// Marks the workspace cache stale when dropped. `mem::forget` it once the
+/// drain has finished.
+struct StaleUnlessDone<'a>(&'a AtomicBool);
+
+impl Drop for StaleUnlessDone<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -995,17 +1006,29 @@ impl Compactor {
         Ok(outcome)
     }
 
+    /// INVARIANT: A workspace drain that errors, panics or is dropped leaves the
+    /// cache marked stale.
+    ///
+    /// `build` moves the cached node map off the worker and back. A drain that
+    /// stops between leaves the map empty, so the next drain reloads it.
+    /// `stale` is declared after the lock guard, so it drops first. The next
+    /// drain then never takes the lock before the flag is set.
     async fn drain_workspace(self: &Arc<Self>, urgent: bool) -> Result<Drained, BoxError> {
-        let result = self.drain_workspace_cached(urgent).await;
-        if result.is_err() {
-            self.workspace_stale.store(true, Ordering::SeqCst);
+        let mut guard = self.workspace.lock().await;
+        let stale = StaleUnlessDone(&self.workspace_stale);
+        let result = self.drain_workspace_locked(&mut guard, urgent).await;
+        if result.is_ok() {
+            std::mem::forget(stale);
         }
         result
     }
 
-    async fn drain_workspace_cached(self: &Arc<Self>, urgent: bool) -> Result<Drained, BoxError> {
+    async fn drain_workspace_locked(
+        self: &Arc<Self>,
+        guard: &mut Option<WorkspaceState>,
+        urgent: bool,
+    ) -> Result<Drained, BoxError> {
         let scope = SummaryScope::Workspace;
-        let mut guard = self.workspace.lock().await;
         let reading = self.reads.acquire().await.expect("never closed");
         if self.workspace_stale.swap(false, Ordering::SeqCst) {
             *guard = None;
@@ -1236,13 +1259,21 @@ impl Compactor {
         nodes: &mut HashMap<NodeAddr, StoredNode>,
     ) -> Result<Drained, BoxError> {
         let len = source.len();
-        let mut texts: HashMap<NodeAddr, String> =
-            nodes.iter().map(|(a, n)| (*a, n.text.clone())).collect();
-        let mut sizes: HashMap<NodeAddr, usize> = texts
-            .iter()
-            .map(|(a, t)| (*a, compaction_view::line_bytes(t)))
-            .collect();
-        let mut pending = shape::Pending::new(len, &texts);
+        // A workspace tree holds over 100 000 nodes, so the setup pass runs
+        // off the worker. The map travels into it and back.
+        let owned = std::mem::take(nodes);
+        let (owned, mut texts, mut sizes, mut pending) = off_worker(move || {
+            let texts: HashMap<NodeAddr, String> =
+                owned.iter().map(|(a, n)| (*a, n.text.clone())).collect();
+            let sizes: HashMap<NodeAddr, usize> = texts
+                .iter()
+                .map(|(a, t)| (*a, compaction_view::line_bytes(t)))
+                .collect();
+            let pending = shape::Pending::new(len, &texts);
+            (owned, texts, sizes, pending)
+        })
+        .await;
+        *nodes = owned;
         if self.count_nodes(scope, pending.remaining()) {
             self.announce_progress().await;
         }

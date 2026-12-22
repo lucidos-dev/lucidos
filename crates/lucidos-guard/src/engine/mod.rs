@@ -19,7 +19,7 @@ pub mod context {
 }
 
 pub mod agent_permission;
-mod blocking_guard;
+pub(crate) mod blocking_guard;
 pub mod coding_command_grants;
 pub mod command_guard;
 pub mod command_guard_corpus;

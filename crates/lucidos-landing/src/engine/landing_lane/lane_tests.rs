@@ -1024,6 +1024,7 @@ fn every_member_leaving_a_pass_settles_its_source_thread() {
         (&LandingStep::AlreadyOnMain(None), None, Some(true)),
         (&landed_earlier, Some("update-ref failed"), Some(true)),
         (&LandingStep::SetAside, None, None),
+        (&LandingStep::CheckFailed("over budget".into()), None, None),
     ];
     for (step, failed, settles) in cases {
         assert_eq!(

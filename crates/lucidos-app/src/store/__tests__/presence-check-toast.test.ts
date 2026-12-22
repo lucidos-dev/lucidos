@@ -33,7 +33,7 @@ vi.mock('../../api/client', () => ({ API_BASE: 'http://test', API: 'http://test/
 vi.mock('../actions/devices', () => ({ getDeviceId: () => 'dev-test' }));
 
 import type { Tap } from '@lucidos/sdk';
-import * as scrollState from '../../components/chat/scrollState';
+import * as scrollState from '../../components/chat/shellScrollState';
 import { provideScrollState } from '../../components/chat/scrollStateHandle';
 import { handleGlobalEvent } from '../actions/thread-sync';
 import { setEventStream } from '../actions/event-stream';

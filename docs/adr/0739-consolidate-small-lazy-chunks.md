@@ -20,6 +20,13 @@ sanitization, syntax highlighting, QR decoding and Mermaid.
 Production builds reject small deferred chunks and unexpected heavy-library promotion.
 Development build-watch reports graph violations without withholding refreshed output.
 
+## Amendment for optional surfaces
+
+The shell inventory eventually filled the first-paint budget. Keep modules needed by the initial render together with App.
+Group optional file and diff views, workspace management, search, credentials and thread panels by feature behind dynamic imports.
+Check every audited module against its assigned group and reject static paths to those deferred groups.
+Warm frequently used openers after the splash lifts. A direct link may still request its destination during startup.
+
 ## Rationale
 
 The measured graph fell from 130 JavaScript chunks to 27, with eight deferred chunks
